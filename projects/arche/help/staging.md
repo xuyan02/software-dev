@@ -34,3 +34,9 @@
   空提交需要 --allow-empty；
   checkout 有未提交修改时拒绝，--force 丢弃；
   rm 默认拒绝删除有子对象或仍被引用的对象。
+
+Pack：
+
+  arche repack 把 loose records 和已有 pack 合并成一个 pack，减少 inode；
+  已经只有一个 pack 且没有 loose records 时不重写；
+  push、clone、fetch 成功后会自动 repack。

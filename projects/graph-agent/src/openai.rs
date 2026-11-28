@@ -44,7 +44,7 @@ impl OpenAiCompatibleConfig {
             model,
             context_window,
             timeout: Duration::from_secs(120),
-            max_retries: 2,
+            max_retries: 3,
             thinking: true,
             reasoning_effort: Some("high".to_string()),
         }
@@ -118,16 +118,43 @@ impl ModelGateway for OpenAiCompatibleModel {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
-                        let text = response
-                            .text()
-                            .await
-                            .map_err(|error| ModelError::Backend(error.to_string()))?;
+                        let text = match response.text().await {
+                            Ok(text) => text,
+                            Err(error) => {
+                                if transient_attempt < self.config.max_retries {
+                                    tracing::warn!(
+                                        attempt = transient_attempt + 1,
+                                        error = %error,
+                                        "LLM response body decode failed; retrying"
+                                    );
+                                    sleep_backoff(transient_attempt).await;
+                                    transient_attempt = transient_attempt.saturating_add(1);
+                                    continue;
+                                }
+                                return Err(ModelError::Backend(error.to_string()));
+                            }
+                        };
                         let model = if request.model.as_str().is_empty() {
                             self.config.model.as_str()
                         } else {
                             request.model.as_str()
                         };
-                        return parse_response(&text, model);
+                        match parse_response(&text, model) {
+                            Ok(response) => return Ok(response),
+                            Err(error @ ModelError::InvalidResponse(_))
+                                if transient_attempt < self.config.max_retries =>
+                            {
+                                tracing::warn!(
+                                    attempt = transient_attempt + 1,
+                                    error = %error,
+                                    "LLM returned an invalid body; retrying"
+                                );
+                                sleep_backoff(transient_attempt).await;
+                                transient_attempt = transient_attempt.saturating_add(1);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     if status.as_u16() == 429 {
                         // A rate limit is not a terminal failure. Wait and
@@ -147,10 +174,22 @@ impl ModelGateway for OpenAiCompatibleModel {
                         rate_limit_attempt = rate_limit_attempt.saturating_add(1);
                         continue;
                     }
-                    let text = response
-                        .text()
-                        .await
-                        .map_err(|error| ModelError::Backend(error.to_string()))?;
+                    let text = match response.text().await {
+                        Ok(text) => text,
+                        Err(error) => {
+                            if transient_attempt < self.config.max_retries {
+                                tracing::warn!(
+                                    attempt = transient_attempt + 1,
+                                    error = %error,
+                                    "LLM error response body decode failed; retrying"
+                                );
+                                sleep_backoff(transient_attempt).await;
+                                transient_attempt = transient_attempt.saturating_add(1);
+                                continue;
+                            }
+                            return Err(ModelError::Backend(error.to_string()));
+                        }
+                    };
                     let message = format!("HTTP {status}: {text}");
                     if status.is_server_error() && transient_attempt < self.config.max_retries {
                         sleep_backoff(transient_attempt).await;
@@ -699,6 +738,47 @@ mod tests {
         let response = model.complete(request()).await.unwrap();
         assert_eq!(response.message.content, "done");
         assert_eq!(calls.load(Ordering::SeqCst), 31);
+    }
+
+    #[tokio::test]
+    async fn retries_invalid_success_body() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = calls.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let state = state.clone();
+                async move {
+                    let call = state.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        (StatusCode::OK, "not-json").into_response()
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": "done" }
+                            }]
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let model = OpenAiCompatibleModel::new(OpenAiCompatibleConfig::new(
+            format!("http://{addr}"),
+            "test-key",
+            "fallback-model",
+        ))
+        .unwrap();
+        let response = model.complete(request()).await.unwrap();
+        assert_eq!(response.message.content, "done");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

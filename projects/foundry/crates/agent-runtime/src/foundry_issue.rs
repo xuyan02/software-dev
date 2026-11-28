@@ -19,7 +19,7 @@ impl TaskLinksListTool {
 
 #[async_trait]
 impl Tool for TaskLinksListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_links_list".to_string(),
             description: "List the links attached to a Task, including its clarification Issue."
@@ -61,7 +61,7 @@ impl IssueGetTool {
 
 #[async_trait]
 impl Tool for IssueGetTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_get".to_string(),
             description: "Read an Issue and its comments.".to_string(),
@@ -100,7 +100,7 @@ impl IssueCommentTool {
 
 #[async_trait]
 impl Tool for IssueCommentTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_comment".to_string(),
             description: "Comment on an Issue. Use it for questions; finish your turn after \
@@ -169,7 +169,7 @@ impl IssueCreateTool {
 
 #[async_trait]
 impl Tool for IssueCreateTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_create".to_string(),
             description: "Create a project Issue to report a defect, design problem, requirement problem or other finding."
@@ -184,7 +184,7 @@ impl Tool for IssueCreateTool {
                     "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"] },
                     "area": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
-                    "pool": { "type": "string", "enum": ["design", "development", "requirements", "tests"] },
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "ui_design"] },
                     "environment": { "type": "string" },
                     "affected_versions": { "type": "array", "items": { "type": "string" } },
                     "reproduction": { "type": "string" },
@@ -225,7 +225,7 @@ impl IssueTransitionTool {
 
 #[async_trait]
 impl Tool for IssueTransitionTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_transition".to_string(),
             description: "Move an Issue to another status. Agents may start work or resolve an Issue; rejection, duplicate and closure are human dispositions."
@@ -238,7 +238,7 @@ impl Tool for IssueTransitionTool {
                     "to": { "type": "string", "enum": ["pooled", "in_progress", "resolved", "rejected", "duplicate", "closed", "open"] },
                     "resolution": { "type": "string" },
                     "duplicate_of": { "type": "string", "format": "uuid" },
-                    "pool": { "type": "string", "enum": ["design", "development", "requirements", "tests"] }
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "ui_design"] }
                 }
             }),
         }
@@ -318,7 +318,7 @@ impl IssueTriageBatchTool {
 
 #[async_trait]
 impl Tool for IssueTriageBatchTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_triage_batch".to_string(),
             description: "Return all Open issues that still need triage and the Open issues \
@@ -354,7 +354,7 @@ impl DesignPoolBatchTool {
 
 #[async_trait]
 impl Tool for DesignPoolBatchTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "design_pool_batch".to_string(),
             description: "Return every Issue waiting in the design pool. \
@@ -373,6 +373,130 @@ impl Tool for DesignPoolBatchTool {
     }
 }
 
+pub struct ArchitectureDesignPoolBatchTool {
+    client: Arc<FoundryClient>,
+}
+
+impl ArchitectureDesignPoolBatchTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl Tool for ArchitectureDesignPoolBatchTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "architecture_design_pool_batch".to_string(),
+            description: "Return every Issue waiting in the architecture design pool. \
+                          Call this once when planning an architecture design iteration."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn call(
+        &self,
+        _arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        pooled_issues(&self.client, "architecture_design").await
+    }
+}
+
+pub struct DetailedDesignPoolBatchTool {
+    client: Arc<FoundryClient>,
+}
+
+impl DetailedDesignPoolBatchTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl Tool for DetailedDesignPoolBatchTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "detailed_design_pool_batch".to_string(),
+            description: "Return every Issue waiting in the detailed design pool. \
+                          Call this once when planning a detailed design iteration."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn call(
+        &self,
+        _arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        pooled_issues(&self.client, "detailed_design").await
+    }
+}
+
+pub struct InteractionPoolBatchTool {
+    client: Arc<FoundryClient>,
+}
+
+impl InteractionPoolBatchTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl Tool for InteractionPoolBatchTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "interaction_pool_batch".to_string(),
+            description: "Return every Issue waiting in the interaction pool. \
+                          Call this once when planning an interaction design iteration."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn call(
+        &self,
+        _arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        pooled_issues(&self.client, "interaction").await
+    }
+}
+
+pub struct UiDesignPoolBatchTool {
+    client: Arc<FoundryClient>,
+}
+
+impl UiDesignPoolBatchTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl Tool for UiDesignPoolBatchTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ui_design_pool_batch".to_string(),
+            description: "Return every Issue waiting in the UI design pool. \
+                          Call this once when planning a UI design iteration."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn call(
+        &self,
+        _arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        pooled_issues(&self.client, "ui_design").await
+    }
+}
+
 pub struct DevelopmentPoolBatchTool {
     client: Arc<FoundryClient>,
 }
@@ -385,7 +509,7 @@ impl DevelopmentPoolBatchTool {
 
 #[async_trait]
 impl Tool for DevelopmentPoolBatchTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "development_pool_batch".to_string(),
             description: "Return every Issue waiting in the development pool. \
@@ -416,7 +540,7 @@ impl RequirementsPoolBatchTool {
 
 #[async_trait]
 impl Tool for RequirementsPoolBatchTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "requirements_pool_batch".to_string(),
             description: "Return every Issue waiting in the requirements pool.".to_string(),
@@ -445,7 +569,7 @@ impl TestsPoolBatchTool {
 
 #[async_trait]
 impl Tool for TestsPoolBatchTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "tests_pool_batch".to_string(),
             description: "Return every Issue waiting in the tests pool.".to_string(),
@@ -495,7 +619,7 @@ impl IssueListTool {
 
 #[async_trait]
 impl Tool for IssueListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_list".to_string(),
             description:
@@ -534,7 +658,7 @@ impl IssueTriageResultTool {
 
 #[async_trait]
 impl Tool for IssueTriageResultTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_triage_result".to_string(),
             description:
@@ -589,7 +713,7 @@ impl TriggerCreateTool {
 
 #[async_trait]
 impl Tool for TriggerCreateTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "trigger_create".to_string(),
             description:
@@ -637,7 +761,7 @@ impl TriggerListTool {
 
 #[async_trait]
 impl Tool for TriggerListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "trigger_list".to_string(),
             description: "List project triggers. Use it before creating a default trigger."

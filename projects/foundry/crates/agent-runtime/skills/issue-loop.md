@@ -25,13 +25,13 @@ git check-ignore -q .arche || printf '\n.arche/\n' >> "$ROOT/.git/info/exclude"
 git diff --cached --name-only | grep -q '^\.arche/' && { echo 'refusing to commit .arche'; exit 1; }
 ```
 
-绝不把 `.arche/` 提交进源码。代码修复在 `/work/<project-id>/repo` 提交，不在 Arche 工作区提交源码。
+绝不把 `.arche/` 提交进源码。代码修复在 `/home/project` 提交，不在 Arche 工作区提交源码。
 
 代码仓库和设计空间路径：
 
 ```text
-/work/<project-id>/repo
-/work/<project-id>/arche
+/home/project
+/home/project
 ```
 
 ## 关闭责任
@@ -40,12 +40,16 @@ git diff --cached --name-only | grep -q '^\.arche/' && { echo 'refusing to commi
 
 | Issue | 关闭者 | 终态 |
 |---|---|---|
-| 轮次设计议题（`design-iteration-round`） | design_iteration 的 verifier | closed，写完验收结论后 |
-| 具体设计议题 | design_iteration 的 verifier，验收通过后 | closed |
+| 轮次架构设计议题 | architecture_design_iteration 的 verifier | closed，写完验收结论后 |
+| 轮次详细设计议题 | detailed_design_iteration 的 verifier | closed，写完验收结论后 |
+| 具体交互设计议题 | interaction_design_iteration 的 verifier，验收通过后 | closed |
+| 具体架构设计议题 | architecture_design_iteration 的 verifier，验收通过后 | closed |
+| 具体详细设计议题 | detailed_design_iteration 的 verifier，验收通过后 | closed |
+| 旧设计池议题（`design`） | design_iteration 的 verifier，验收通过后 | closed |
 | 具体开发议题 | development_iteration 的 verifier，验收通过后 | closed |
 | 重复议题 | triage | duplicate（终态，不再关闭） |
 | 拒绝或非问题 | 人类 | rejected |
-| 无法完成的需求/设计/开发/测试议题 | 不关闭 | 退回对应的 `pooled(pool=requirements\|design\|development\|tests)`，等下一轮 |
+| 无法完成的需求/交互设计/UI 设计/架构设计/详细设计/开发/测试议题 | 不关闭 | 退回对应的 `pooled(pool=requirements\|interaction\|ui_design\|architecture_design\|detailed_design\|development\|tests)`，等下一轮 |
 | 需要返工的议题 | 不关闭 | 转交给同类型后续任务，原任务不再持有 |
 
 agent 可以关闭已经 resolved 的 Issue，但不能代替人类拒绝或重开终态 Issue。
@@ -78,16 +82,28 @@ agent 可以关闭已经 resolved 的 Issue，但不能代替人类拒绝或重�
    然后按结论路由：
 
    - **重复**：`issue_transition` 置为 `duplicate`，`duplicate_of` 指向更早的 canonical Issue；在重复 Issue 和 canonical Issue 各写一条合并评论；不创建任务。重复是终态，不需要再关闭。
-   - **需要设计**（设计缺失、新的设计决定、边界/契约/状态变化，包括带 `design-space-missing` 标签的 Issue）：
-     - `issue_transition` 置为 `pooled(pool=design)`；
+   - **需要架构设计**（系统边界、模块划分、层级、关键接口或整体结构变化，包括带 `design-space-missing` 标签的 Issue）：
+     - `issue_transition` 置为 `pooled(pool=architecture_design)`；
      - 用 `issue_comment` 写清问题、目标、范围、约束、证据；
      - **不创建任务，不把 Issue 置为 `in_progress`**。
+   - **需要详细设计**（类、结构、函数、字段、状态机等局部实现设计）：
+     - `issue_transition` 置为 `pooled(pool=detailed_design)`；
+     - 用 `issue_comment` 写清需要细化的对象、接口、数据和约束；
+     - 不创建任务。
    - **局部设计错误或不一致，答案已确定**：
      - 用 `task_create_follow_up` 创建 `design_correction` 任务；
      - 这是分诊唯一直接创建任务的场景。
    - **需求缺陷或需求缺口**：
      - `issue_transition` 置为 `pooled(pool=requirements)`；
      - 用 `issue_comment` 写清需求问题、目标和证据；
+     - 不创建任务。
+   - **交互设计缺陷、交互对象或 Flow 与需求不一致**：
+     - `issue_transition` 置为 `pooled(pool=interaction)`；
+     - 用 `issue_comment` 写清需要更新的交互对象、Flow、相关需求和证据；
+     - 不创建任务。
+   - **UI 效果图缺失、与交互设计不一致或视觉呈现不合格**：
+     - `issue_transition` 置为 `pooled(pool=ui_design)`；
+     - 用 `issue_comment` 写清元素 qname、状态、图片 qname 和问题；
      - 不创建任务。
    - **代码缺陷、可直接实现的增强、task_request**：
      - `issue_transition` 置为 `pooled(pool=development)`；
@@ -107,8 +123,9 @@ agent 可以关闭已经 resolved 的 Issue，但不能代替人类拒绝或重�
 Issue 带 `design-space-missing` 标签，或代码存在但设计空间为空时：
 
 - 这只说明“需要设计”，不是分诊创建基线任务的依据；
-- 必须 `pooled(pool=design)`，把代码范围、文件数量、证据和要求写进 Issue 评论；
-- 由 `design_iteration` 分派器读取设计池，检查设计空间后决定 `design_baseline` 还是 `design`，并创建对应子任务；
+- 必须 `pooled(pool=architecture_design)`，把代码范围、文件数量、证据和要求写进 Issue 评论；
+- 由 `architecture_design_iteration` 分派器读取架构设计池，检查设计空间后决定 `design_baseline` 还是 `design`，并在 `design_scope=architecture` 下创建对应子任务；
+- 架构设计验收后把后续工作交给详细设计池，由 `detailed_design_iteration` 在 `design_scope=detailed` 下继续细化；
 - 同一个设计问题涉及多个 Issue 时，分派器会合并成一个设计任务；分诊不要自己合并成任务。
 
 ### 不要做的事
@@ -128,7 +145,7 @@ Issue 带 `design-space-missing` 标签，或代码存在但设计空间为空�
 2. 检查 technical 设计对象和设计字段是否存在：
 
 ```bash
-cd /work/<project-id>/arche
+cd /home/project
 arche checkout source
 arche pull
 arche ls
@@ -158,7 +175,7 @@ arche pull
    - 目录设计字段写在 `technical/directory/<path>` 的 position 字段；
    - 命名空间设计字段写在 `technical/namespace/<name>` 的 position 字段；
    - 不要创建自由格式设计对象或临时目录。
-2. 运行 `arche doc check`、`arche structure check`、`arche check`；不通过不要提交。
+2. 运行 `arche check`、`arche structure check`；不通过不要提交。
 3. 提交并推送设计变更分支：
 
 ```bash
@@ -171,8 +188,8 @@ arche push
 
 ### design_review（design_reviewer）
 
-1. 检出并拉取 `design-change/<task-id>`，检查设计是否真正解决 Issue、是否与需求/架构一致、是否引入新的边界问题；运行 `arche doc check`，失败即打回。
-2. 发现问题：写 arche 评论，`arche add -A`、`arche commit`、`arche push` 到设计变更分支，发送 `design_review:rejected`。
+1. 检出并拉取 `design-change/<task-id>`，检查设计是否真正解决 Issue、是否与需求/架构一致、是否引入新的边界问题；运行 `arche check`，失败即打回。
+2. 发现问题：写 arche 评论，`arche push` 到设计变更分支；评论不属于对象提交，不需要 `arche add` 或 `arche commit`，然后发送 `design_review:rejected`。
 3. 通过时：用 `merge_request` 工具 `create_for_task` 创建或刷新 MR：
    - source_branch = `design-change/<task-id>`
    - target_branch = `source`
@@ -200,9 +217,9 @@ arche push
 1. 读取 Issue、分诊报告、修复计划、设计空间 source。
 2. 更新代码仓库：
 ```bash
-git -C /work/<project-id>/repo fetch --all --prune
-git -C /work/<project-id>/repo checkout <project.git_branch>
-git -C /work/<project-id>/repo pull --ff-only
+git -C /home/project fetch --all --prune
+git -C /home/project checkout <project.git_branch>
+git -C /home/project pull --ff-only
 ```
 3. 写实现方案、影响文件、测试计划，`task_comment`，发送 `plan:planned`。
 
@@ -210,24 +227,24 @@ git -C /work/<project-id>/repo pull --ff-only
 
 1. 基于目标分支创建 `code/<issue-id>`：
 ```bash
-git -C /work/<project-id>/repo checkout -B code/<issue-id> origin/<project.git_branch>
+git -C /home/project checkout -B code/<issue-id> origin/<project.git_branch>
 ```
 2. 实现修复，补测试；只改本 Issue 范围。
 3. 本地运行构建/测试，记录命令和结果。
 4. 提交并推送（提交前确保 `.arche/` 在 `.gitignore` 中且不在暂存区）：
 ```bash
-if [ -d /work/<project-id>/repo/.arche ]; then
-  grep -qxF '.arche/' /work/<project-id>/repo/.gitignore 2>/dev/null \
-    || printf '.arche/\n' >> /work/<project-id>/repo/.gitignore
+if [ -d /home/project/.arche ]; then
+  grep -qxF '.arche/' /home/project/.gitignore 2>/dev/null \
+    || printf '.arche/\n' >> /home/project/.gitignore
 fi
-git -C /work/<project-id>/repo check-ignore -q .arche || printf '\n.arche/\n' >> /work/<project-id>/repo/.git/info/exclude
-git -C /work/<project-id>/repo add -A
-if git -C /work/<project-id>/repo diff --cached --name-only | grep -q '^\.arche/'; then
+git -C /home/project check-ignore -q .arche || printf '\n.arche/\n' >> /home/project/.git/info/exclude
+git -C /home/project add -A
+if git -C /home/project diff --cached --name-only | grep -q '^\.arche/'; then
   echo 'refusing to commit .arche' >&2
   exit 1
 fi
-git -C /work/<project-id>/repo commit -m "Fix issue <issue-id>: <summary>"
-git -C /work/<project-id>/repo push -u origin code/<issue-id>
+git -C /home/project commit -m "Fix issue <issue-id>: <summary>"
+git -C /home/project push -u origin code/<issue-id>
 ```
 5. `task_comment` 写变更摘要、测试证据，发送 `implement:implemented`。
 
@@ -252,10 +269,10 @@ git -C /work/<project-id>/repo push -u origin code/<issue-id>
 1. 核对 `code/<issue-id>` 的 head 必须是 tester 记录的同一个提交；如果分支在测试后前进，停止并发送 `merge:failed`。
 2. 将 `code/<issue-id>` 合入目标分支：
 ```bash
-git -C /work/<project-id>/repo checkout <project.git_branch>
-git -C /work/<project-id>/repo pull --ff-only
-git -C /work/<project-id>/repo merge --ff-only code/<issue-id>
-git -C /work/<project-id>/repo push origin <project.git_branch>
+git -C /home/project checkout <project.git_branch>
+git -C /home/project pull --ff-only
+git -C /home/project merge --ff-only code/<issue-id>
+git -C /home/project push origin <project.git_branch>
 ```
 3. 用 `issue_transition` 将 Issue 推进到 `resolved`，resolution 写清代码分支、合入提交、测试证据。
 4. 发送 `merge:merged`；失败发送 `merge:failed`。

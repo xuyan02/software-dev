@@ -158,6 +158,7 @@ async fn run(
                 content,
                 is_error: !output.status.success(),
                 images: Vec::new(),
+                structured: None,
             })
         }
     }
@@ -175,7 +176,7 @@ impl WorkspaceListTool {
 
 #[async_trait]
 impl Tool for WorkspaceListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "workspace_list".to_string(),
             description: "List files and directories in the project workspace.".to_string(),
@@ -227,7 +228,7 @@ impl WorkspaceReadTool {
 
 #[async_trait]
 impl Tool for WorkspaceReadTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "workspace_read".to_string(),
             description: "Read a file from the project workspace.".to_string(),
@@ -285,7 +286,7 @@ impl WorkspaceWriteTool {
 
 #[async_trait]
 impl Tool for WorkspaceWriteTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "workspace_write".to_string(),
             description: "Create or replace a file in the project workspace.".to_string(),
@@ -356,7 +357,7 @@ impl WorkspaceRunTool {
 
 #[async_trait]
 impl Tool for WorkspaceRunTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "workspace_run".to_string(),
             description: "Run a command inside the project workspace with a timeout.".to_string(),
@@ -415,7 +416,7 @@ impl WorkspaceDiffTool {
 
 #[async_trait]
 impl Tool for WorkspaceDiffTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "workspace_diff".to_string(),
             description: "Show the Git diff in the project workspace.".to_string(),
@@ -456,11 +457,11 @@ pub fn register(
     base: impl Into<PathBuf>,
 ) -> Result<(), ToolError> {
     let workspace = Arc::new(ProjectWorkspace::new(base)?);
-    registry.register(Arc::new(WorkspaceListTool::new(Arc::clone(&workspace))));
-    registry.register(Arc::new(WorkspaceReadTool::new(Arc::clone(&workspace))));
-    registry.register(Arc::new(WorkspaceWriteTool::new(Arc::clone(&workspace))));
-    registry.register(Arc::new(WorkspaceRunTool::new(Arc::clone(&workspace))));
-    registry.register(Arc::new(WorkspaceDiffTool::new(workspace)));
+    let _ = registry.register(Arc::new(WorkspaceListTool::new(Arc::clone(&workspace))));
+    let _ = registry.register(Arc::new(WorkspaceReadTool::new(Arc::clone(&workspace))));
+    let _ = registry.register(Arc::new(WorkspaceWriteTool::new(Arc::clone(&workspace))));
+    let _ = registry.register(Arc::new(WorkspaceRunTool::new(Arc::clone(&workspace))));
+    let _ = registry.register(Arc::new(WorkspaceDiffTool::new(workspace)));
     Ok(())
 }
 
@@ -470,8 +471,9 @@ mod tests {
 
     fn context(project: &str) -> ToolContext {
         ToolContext {
-            agent_id: "a".to_string(),
-            task_id: "t".to_string(),
+            run_id: "t".to_string(),
+            agent_id: Some("a".to_string()),
+            task_id: Some("t".to_string()),
             project_id: Some(project.to_string()),
         }
     }

@@ -33,3 +33,9 @@ push：
   - 非 force 要求 fast-forward；
   - 多个 ref 使用 refs.transaction；
   - 受保护分支只能由 admin token 更新。
+
+pack：
+
+  push、clone、fetch 成功后自动 repack；
+  自动 repack 会合并 loose records 和已有 pack，减少 inode；
+  已经只有一个 pack 且没有 loose records 时不重写。

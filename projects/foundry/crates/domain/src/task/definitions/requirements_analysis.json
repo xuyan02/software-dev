@@ -2,10 +2,10 @@
   "schema_version": 1,
   "roles": [
     {"name": "analyst", "kind": "agent", "assignment": "requirements_analysis"},
+    {"name": "definition_reviewer", "kind": "agent", "assignment": "requirements_analysis"},
+    {"name": "content_reviewer", "kind": "agent", "assignment": "requirements_analysis"},
     {"name": "style_reviewer", "kind": "agent", "assignment": "requirements_analysis"},
-    {"name": "requirements_reviewer", "kind": "agent", "assignment": "requirements_analysis"},
-    {"name": "feasibility_reviewer", "kind": "agent", "assignment": "requirements_analysis"},
-    {"name": "acceptor", "kind": "human", "assignment": "acceptor"}
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "requirements_analysis"}
   ],
   "initial_stage": "work",
   "stages": [
@@ -21,18 +21,72 @@
           "display_name": "Start",
           "description": "Claim and start analyzing requirements.",
           "roles": ["analyst"],
-          "action": ""
+          "action": "completed = false"
         },
         {
           "name": "completed",
           "display_name": "Submit for review",
-          "description": "Submit the structured requirements for style review.",
+          "description": "Submit the structured requirements for format review.",
           "roles": ["analyst"],
           "action": "completed = true"
         }
       ],
       "transitions": [
-        {"on": "completed", "to": "style_review"}
+        {"on": "completed", "to": "definition_review"}
+      ]
+    },
+    {
+      "name": "definition_review",
+      "active_roles": ["definition_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {
+          "name": "approved",
+          "display_name": "Approve",
+          "description": "The requirement objects match the Arche definitions; move to content review.",
+          "roles": ["definition_reviewer"],
+          "action": "decision = 'approved'"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "The requirement objects do not match the Arche definitions; return to the analyst.",
+          "roles": ["definition_reviewer"],
+          "action": "decision = 'rejected'"
+        }
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "content_review"},
+        {"on": "decision == 'rejected'", "to": "work"}
+      ]
+    },
+    {
+      "name": "content_review",
+      "active_roles": ["content_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {
+          "name": "approved",
+          "display_name": "Approve",
+          "description": "The requirements are complete, clear and correct; move to style review.",
+          "roles": ["content_reviewer"],
+          "action": "decision = 'approved'"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "The requirements need content fixes; return to the analyst.",
+          "roles": ["content_reviewer"],
+          "action": "decision = 'rejected'"
+        }
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "style_review"},
+        {"on": "decision == 'rejected'", "to": "work"}
       ]
     },
     {
@@ -45,7 +99,7 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The requirements are clear; move to requirements review.",
+          "description": "The requirements are clear and readable; create the merge request.",
           "roles": ["style_reviewer"],
           "action": "decision = 'approved'"
         },
@@ -58,91 +112,25 @@
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "requirements_review"},
+        {"on": "decision == 'approved'", "to": "merge_request"},
         {"on": "decision == 'rejected'", "to": "work"}
       ]
     },
     {
-      "name": "requirements_review",
-      "active_roles": ["requirements_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
+      "name": "merge_request",
+      "active_roles": ["merge_request_creator"],
       "operations": [
         {
-          "name": "approved",
-          "display_name": "Approve",
-          "description": "The requirements are complete and testable; move to feasibility review.",
-          "roles": ["requirements_reviewer"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "The requirements need revision; return to the analyst.",
-          "roles": ["requirements_reviewer"],
-          "action": "decision = 'rejected'"
+          "name": "created",
+          "display_name": "Create merge request",
+          "description": "Create the requirements merge request and finish the analysis task.",
+          "roles": ["merge_request_creator"],
+          "action": "result = 'completed'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "feasibility_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "result == 'completed'", "to": "ended"}
       ]
-    },
-    {
-      "name": "feasibility_review",
-      "active_roles": ["feasibility_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {
-          "name": "approved",
-          "display_name": "Approve",
-          "description": "The requirements are technically feasible; open the merge request for human approval.",
-          "roles": ["feasibility_reviewer"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "Feasibility concerns; return to the analyst.",
-          "roles": ["feasibility_reviewer"],
-          "action": "decision = 'rejected'"
-        }
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "human_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
-      ]
-    },
-    {
-      "name": "human_review",
-      "active_roles": ["acceptor"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {
-          "name": "merge",
-          "display_name": "批准并合并",
-          "description": "Approve the requirements merge request and complete the task.",
-          "roles": ["acceptor"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "Reject the requirements change and return to the analyst.",
-          "roles": ["acceptor"],
-          "action": "decision = 'rejected'"
-        }
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "action": "result = 'approved'", "to": "ended"},
-        {"on": "decision == 'rejected'", "to": "work"}
-      ],
-      "reject_to": "work"
     }
   ]
 }

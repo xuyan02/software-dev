@@ -1024,6 +1024,24 @@ impl DocumentHtml {
     }
 }
 
+impl DocumentImage {
+    pub fn qname(&self) -> StringRef {
+        StringRef(self.qname)
+    }
+    pub fn name(&self) -> StringRef {
+        StringRef(self.name)
+    }
+    pub fn parent(&self) -> StringRef {
+        StringRef(self.parent)
+    }
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 impl Concept {
     pub fn qname(&self) -> StringRef {
         StringRef(self.qname)
@@ -1088,29 +1106,29 @@ impl RequirementStory {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+    pub fn protagonist(&self) -> StringRef {
+        StringRef(self.protagonist)
+    }
+    pub fn supporters(&self) -> StringRefList {
+        StringRefList(self.supporters.clone())
+    }
     pub fn preconditions(&self) -> ObjectRef {
         ObjectRef(self.preconditions)
     }
     pub fn frequency(&self) -> u8 {
         self.frequency
     }
-    pub fn description(&self) -> ObjectRef {
-        ObjectRef(self.description)
-    }
-    pub fn requirement(&self) -> ObjectRef {
-        ObjectRef(self.requirement)
-    }
-    pub fn users(&self) -> StringRefList {
-        StringRefList(self.users.clone())
+    pub fn narrative(&self) -> ObjectRef {
+        ObjectRef(self.narrative)
     }
     pub fn functions(&self) -> StringRefList {
         StringRefList(self.functions.clone())
     }
-    pub fn protagonist(&self) -> StringRef {
-        StringRef(self.protagonist)
-    }
-    pub fn flow(&self) -> ObjectRef {
-        ObjectRef(self.flow)
+    pub fn requirement(&self) -> ObjectRef {
+        ObjectRef(self.requirement)
     }
 }
 
@@ -1172,43 +1190,90 @@ impl RequirementFunction {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn flow(&self) -> ObjectRef {
-        ObjectRef(self.flow)
+    pub fn display_name(&self) -> &str {
+        &self.display_name
     }
-    pub fn interactions(&self) -> ObjectRef {
-        ObjectRef(self.interactions)
+    pub fn function_type(&self) -> u8 {
+        self.function_type
     }
-    pub fn initiator(&self) -> ObjectRef {
-        ObjectRef(self.initiator)
-    }
-    pub fn system_change(&self) -> ObjectRef {
-        ObjectRef(self.system_change)
+    pub fn position(&self) -> ObjectRef {
+        ObjectRef(self.position)
     }
     pub fn preconditions(&self) -> ObjectRef {
         ObjectRef(self.preconditions)
     }
-    pub fn feedback(&self) -> ObjectRef {
-        ObjectRef(self.feedback)
+    pub fn inputs(&self) -> ObjectRef {
+        ObjectRef(self.inputs)
     }
-    pub fn description(&self) -> ObjectRef {
-        ObjectRef(self.description)
+    pub fn outputs(&self) -> ObjectRef {
+        ObjectRef(self.outputs)
+    }
+    pub fn effects(&self) -> ObjectRef {
+        ObjectRef(self.effects)
     }
 }
 
-impl RequirementInteraction {
-    pub fn qname(&self) -> StringRef {
-        StringRef(self.qname)
-    }
-    pub fn name(&self) -> StringRef {
-        StringRef(self.name)
-    }
-    pub fn parent(&self) -> StringRef {
-        StringRef(self.parent)
-    }
-    pub fn description(&self) -> ObjectRef {
-        ObjectRef(self.description)
-    }
-    pub fn ui(&self) -> ObjectRef {
-        ObjectRef(self.ui)
-    }
+impl InteractionRoot {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn system(&self) -> ObjectRef { ObjectRef(self.system) }
+    pub fn flow(&self) -> ObjectRef { ObjectRef(self.flow) }
+}
+
+impl InteractionSystemRoot {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn systems(&self) -> ObjectRefList { ObjectRefList(self.systems.clone()) }
+}
+
+impl InteractionFlowRoot {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn directories(&self) -> ObjectRefList { ObjectRefList(self.directories.clone()) }
+    pub fn flows(&self) -> ObjectRefList { ObjectRefList(self.flows.clone()) }
+}
+
+impl InteractionFlowDirectory {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn directories(&self) -> ObjectRefList { ObjectRefList(self.directories.clone()) }
+    pub fn flows(&self) -> ObjectRefList { ObjectRefList(self.flows.clone()) }
+}
+
+impl InteractionSystem {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn requirement_system(&self) -> StringRef { StringRef(self.requirement_system) }
+    pub fn medium(&self) -> u8 { self.medium }
+    pub fn top_level(&self) -> ObjectRefList { ObjectRefList(self.top_level.clone()) }
+    pub fn entry(&self) -> StringRef { StringRef(self.entry) }
+}
+
+impl InteractionElement {
+    pub fn qname(&self) -> StringRef { StringRef(self.common.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.common.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.common.parent) }
+    pub fn kind(&self) -> InteractionElementKind { self.data.kind() }
+    pub fn kind_str(&self) -> &'static str { self.kind().as_str() }
+    pub fn display_name(&self) -> &str { &self.common.display_name }
+    pub fn position(&self) -> &str { &self.common.position }
+    pub fn notes(&self) -> &[String] { &self.common.notes }
+    pub fn children(&self) -> ObjectRefList { ObjectRefList(self.common.children.clone()) }
+    pub fn ui_mockups(&self) -> ObjectRef { ObjectRef(self.common.ui_mockups) }
+    pub fn element_data(&self) -> &InteractionElementData { &self.data }
+    pub fn properties_json(&self) -> String { self.data.to_json() }
+}
+
+impl InteractionFlow {
+    pub fn qname(&self) -> StringRef { StringRef(self.qname) }
+    pub fn name(&self) -> StringRef { StringRef(self.name) }
+    pub fn parent(&self) -> StringRef { StringRef(self.parent) }
+    pub fn function(&self) -> StringRef { StringRef(self.function) }
+    pub fn elements(&self) -> ObjectRefList { ObjectRefList(self.elements.clone()) }
+    pub fn description(&self) -> &str { &self.description }
 }

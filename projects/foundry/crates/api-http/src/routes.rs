@@ -3760,7 +3760,13 @@ pub async fn start_task(
             id,
             session.account.id,
             OperationName::new(foundry_domain::START_OPERATION),
-            foundry_domain::START_OPERATION.to_string(),
+            // A task can return to the ready pool after a failure or reset.
+            // Reusing a constant key would make every later start an
+            // idempotent no-op and leave the task pending forever.
+            format!(
+                "start:{id}:{}",
+                OffsetDateTime::now_utc().unix_timestamp_nanos()
+            ),
         )
         .await?;
     // Starting a task makes it the Issue's current handler; previous handlers

@@ -140,6 +140,7 @@ impl McpClient {
             content: parts.join("\n"),
             is_error,
             images: Vec::new(),
+            structured: None,
         })
     }
 
@@ -202,7 +203,7 @@ impl McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: self.spec.name.clone(),
             description: self.spec.description.clone(),
@@ -373,7 +374,7 @@ mod tests {
         client.initialize().await.unwrap();
         let tools = client.tools().await.unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].spec().name, "echo");
+        assert_eq!(tools[0].spec.name, "echo");
         let output = client
             .call_tool("echo", json!({ "text": "hi" }))
             .await

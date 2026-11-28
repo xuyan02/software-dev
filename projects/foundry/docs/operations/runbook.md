@@ -252,18 +252,18 @@ cargo xtask check
 
 1. `triage` 在 `waiting` 阶段等待 `foundry_issue_changes` 唤醒；有待分诊 Issue 时发送 `waiting:issue_arrived` 进入 `triage`；
 2. `triage` 一次读取全部待分诊 Issue，分类、判断重复；
-3. 需要较大设计（新的设计决定、边界/契约变化或设计缺失）的 Issue 置为 `pooled(pool=design)`，并在 Issue 中写清要求；不直接创建设计任务；
+3. 需要架构设计（系统边界、模块划分、层级、关键接口或整体结构变化）的 Issue 置为 `pooled(pool=architecture_design)`；需要详细设计（类、结构、函数、字段、状态机等局部实现设计）的 Issue 置为 `pooled(pool=detailed_design)`；并在 Issue 中写清要求，不直接创建设计任务；
 4. 局部设计修正创建 `design_correction` 后续任务，不进入设计池；
 5. 重复 Issue 直接转 `Duplicate`，写入 `duplicate_of`，不创建任务；
 6. 分诊完成后发送 `triage:done` 回到 `waiting`。
 
-设计迭代由 `design_iteration` 任务驱动：设计分派智能体读取设计池，判断 `design` / `design_baseline`，创建子设计任务；Task Dispatcher 按空闲智能体分配，一个智能体同时只做一个任务。一轮验收通过后任务回到 `dispatch` 继续取下一批；设计池为空时进入 `waiting` 保持等待。需求、开发、测试迭代使用相同模型。
+设计分成两个迭代：`architecture_design_iteration` 读取架构设计池，`detailed_design_iteration` 读取详细设计池。两个分派器都判断 `design` / `design_baseline` 并创建子设计任务，通过 `input.design_scope` 限定架构或详细设计范围；Task Dispatcher 按空闲智能体分配，一个智能体同时只做一个任务。一轮验收通过后交互设计把 Issue 交给 UI 设计池，UI 设计把 Issue 交给架构设计池，架构设计把 Issue 交给详细设计池，详细设计把 Issue 交给开发池；池为空时进入 `waiting` 保持等待。需求设计、UI 设计、开发、测试迭代使用相同模型。
 
 迭代不使用触发器。控制平面监听 Issue 变化：对应池首次出现 pooled Issue 时创建迭代任务；已有任务在 `waiting` 时发送 `waiting:work_arrived` 唤醒。另有 30 秒对账兜底通知丢失。旧 `triage_check` 和两级分诊已移除。
 
-触发器只用于日常检查等显式计划任务；上一轮任务未 `Completed` 时不会重叠创建。`daily_check` 每天并行运行需求设计检查、技术设计检查、代码检查、日常测试四个子任务，结束后统一汇总并分流到四个 Issue 池。
+触发器只用于日常检查等显式计划任务；上一轮任务未 `Completed` 时不会重叠创建。`daily_check` 每天并行运行需求设计检查、技术设计检查、代码检查、日常测试四个子任务，结束后统一汇总并分流到七个 Issue 池。
 
-当前自动处理范围是设计基线和设计缺陷：`design_baseline`、`design_correction`、`design`。旧 `issue_triage` 任务已停用。
+当前自动处理范围是架构设计、详细设计、设计基线和设计缺陷：`design_baseline`、`design_correction`、`design`。旧 `issue_triage` 任务已停用。
 
 任务进入 `InProgress` 后，Agent 进程在启动、重连和收到 `foundry_task_changes` 通知时，查询自己是 active actor 的任务，并自行决定是否执行。通知是瞬时的：不写 durable queue、不重试、不补发；通知丢失时，下一次通知或 Agent 重启会重新扫描。`issue_commented` 也走同一通知通道，因此人类在 Issue 回复会唤醒 Agent。
 

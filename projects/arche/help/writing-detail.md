@@ -332,33 +332,35 @@ Part 不关联设计文档，不建文档字段。
 
 - RequirementSystem：用户能够单独感知、识别和使用的一个应用；同一产品的不同形态是不同系统；
 - RequirementModule：围绕一个需求概念的一组功能，完成该概念的功能闭环，例如“账户管理”；
-- RequirementFunction：用户与系统的一次有意义的交互，或系统自身的一次有意义的动作，
-  标准是产生有意义的系统数据变化或信息展示，例如“创建单据”；
-- RequirementInteraction：用户对系统的一次操作或观察、或系统的一次通知，本身可能不产生
-  有意义的系统变化，例如“填写单据名称”；若干交互共同构成一次功能。
+  模块名称和定位概括概念或闭环，不列举具体功能；
+- RequirementFunction：系统能力的最基本单位；每次执行形成一次完整的用户与系统之间的
+  信息流动，按发起者和流向分为操作、动作、展示、通知，例如“创建单据”。
 
 RequirementUser：
 
 用户字段、`display_name`、`situations` 和 `needs` 的完整写作规则见
 `arche help requirement-user`。
 
-RequirementStory（v2）：
+RequirementStory（v3）：
 
 ```text
+display_name         String                用户可见的故事名称
+protagonist          SymbolHash            主角
+supporters     Vec<SymbolHash>       辅助用户，不含主角
 preconditions        DocumentList          前置条件
-frequency            u8                    频率
-users                Vec<SymbolHash>       参与本故事的所有 RequirementUser
-protagonist          SymbolHash            主角，users 中的一个 RequirementUser
-description          DocumentParagraphList 完整用户旅程，普通段落
-flow                 DocumentMermaid       用户旅程流程图
+frequency            u8                    主角经历故事的频率：always/often/sometimes/rarely
+narrative              DocumentParagraphList 故事详情，完整用户旅程，普通段落
 functions            Vec<SymbolHash>       故事中出现过的 RequirementFunction
-requirement          DocumentList          每项满足用户的什么需求
+requirement          DocumentList          每项满足主角的什么需求
 ```
 
 故事正文用连续普通段落写完整旅程：主角目标、每一步调用的功能、其他用户如何配合、
-每步结果。`flow` 画同一旅程。`users`、`protagonist`、`functions` 用
-`arche update <story> --ref <field>=<qname>[,<qname>...]` 写入。详见
-`arche help story`。
+每步结果。每个与系统交互的动作都必须对应一个功能；电话、会议、手工交接等线下活动
+也要写，但不列功能。故事必须涵盖满足需求的全部过程，从触发、正常路径、结果确认到
+异常处理和恢复。`protagonist`、`supporters`、`functions` 分别用
+`--protagonist`、`--supporter`、`--function` 写入。详见
+`arche help requirement-story`。主角和辅助用户按故事判定：同一用户在一段故事里是主角，在另一段
+故事里可以是辅助用户。
 
 RequirementSystem：
 
@@ -378,23 +380,16 @@ position             DocumentText
 functions            ObjectList<RequirementFunction>
 ```
 
-RequirementFunction：
+RequirementFunction（v2）：
 
 ```text
-flow                 DocumentMermaid
-interactions         ObjectList<RequirementInteraction>
-initiator            DocumentText
-system_change        DocumentParagraphList
-preconditions        DocumentParagraphList
-feedback             DocumentText
-description          DocumentParagraphList
-```
-
-RequirementInteraction：
-
-```text
-description          DocumentParagraphList
-ui                   DocumentParagraphList
+display_name         String
+type                 u8                     operation / action / display / notification
+position             DocumentText
+preconditions        DocumentList
+inputs               DocumentList
+outputs              DocumentList
+effects              DocumentList
 ```
 
 ### 3.14 Concept
@@ -532,11 +527,7 @@ TechnicalReturnValue { source, ty, position }
 
 ### 4.10 代码块 / 图表 / HTML
 
-```bash
-arche doc code add <qname> <field> --language rust "source"
-arche doc mermaid set <qname> <field> "graph TD; A-->B;"
-arche doc html add <qname> <field> "<b>preview</b>"
-```
+用 `arche update <qname> --json <file|->` 写入；块类型分别是 code、mermaid、html。
 
 - 代码块保留 language；
 - Mermaid 和 HTML 使用各自围栏；
@@ -548,13 +539,11 @@ arche doc html add <qname> <field> "<b>preview</b>"
 
 ```bash
 arche init
-arche create technical-system --name app
-arche doc text set technical/app position "认证与授权服务。"
-arche doc list item add technical/app responsibilities "签发令牌"
+arche create technical-system --name app --position "认证与授权服务。"
 arche create technical-namespace --name core --parent technical
-arche create technical-class --name Login --namespace technical/namespace/core
-arche doc text set technical/namespace/core/Login position "登录入口。"
-arche doc list item add technical/namespace/core/Login responsibilities "校验凭据"
+arche create technical-class --name Login --namespace technical/namespace/core \
+  --position "登录入口。"
+arche update technical/app --json app.json   # responsibilities 等文档字段
 arche create technical-method --parent technical/namespace/core/Login \
   --prototype "login(String, String) -> Token"
 arche add -A
@@ -570,18 +559,15 @@ arche create requirement-module --name inbound \
   --parent requirement/system/warehouse \
   --display-name "入库管理" --position "围绕入库概念，完成收货到上架的管理"
 arche create requirement-function --name receive --parent \
-  requirement/system/warehouse/inbound
-arche doc text set requirement/system/warehouse app_form "Web 应用"
+  requirement/system/warehouse/inbound --display-name "收货" --type operation \
+  --position "登记收到的货物"
 arche update requirement/system/warehouse \
-  --ref users=requirement/user/warehouse-admin
-arche create requirement-story --name receive-goods
+  --app-form "Web 应用" \
+  --user requirement/user/warehouse-admin
+arche create requirement-story --name receive-goods --display-name "收货"
 arche update requirement/story/receive-goods \
-  --ref users=requirement/user/<id>
-arche update requirement/story/receive-goods \
-  --ref protagonist=requirement/user/<id>
-arche update requirement/story/receive-goods \
-  --ref functions=requirement/system/warehouse/inbound/receive
-arche doc mermaid set requirement/story/receive-goods flow "graph TD; A-->B;"
+  --protagonist requirement/user/<id> \
+  --function requirement/system/warehouse/inbound/receive
 ```
 
 ### 5.3 概念
@@ -597,7 +583,7 @@ arche concept create concept/domain/identity/agent \
 
 ```bash
 arche batch plan.json
-arche doc import technical/app fields.json
+arche update technical/app --json fields.json
 arche show technical/app --format json
 arche show technical/app --format md
 ```
@@ -607,11 +593,14 @@ arche show technical/app --format md
 ```bash
 arche status
 arche check
-arche doc lint
 arche add -A
 arche commit -m "design update"
 ```
 
+- `arche check` 检查所有设计空间；目前只实现了需求空间检查；
+- `arche check requirement` 只检查需求空间中的每个对象和字段：必填字段是否为空、
+  值类型、枚举范围、文档字段类型和引用目标类型；
+- `arche check` 无论是否发现问题都以 0 退出：通过输出判断是否有错误，成功时无输出；
 - 未暂存的修改不会进入提交；
 - `show --format md` 从字段生成文档，不存在独立 Document 对象；
 - 不要用 git 命令访问设计空间远程。

@@ -2,9 +2,10 @@
   "schema_version": 1,
   "roles": [
     {"name": "designer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "definition_reviewer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "content_reviewer", "kind": "agent", "assignment": "interaction_design"},
     {"name": "style_reviewer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "interaction_reviewer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "acceptor", "kind": "human", "assignment": "acceptor"}
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "interaction_design"}
   ],
   "initial_stage": "work",
   "stages": [
@@ -14,26 +15,78 @@
       "vars": {
         "completed": {"type": "bool", "display_name": "Completed"}
       },
-      "created": [
-      ],
       "operations": [
         {
           "name": "started",
           "display_name": "Start",
-          "description": "Claim and start interaction design.",
+          "description": "Claim and start designing the interaction space.",
           "roles": ["designer"],
-          "action": ""
+          "action": "completed = false"
         },
         {
           "name": "completed",
           "display_name": "Submit for review",
-          "description": "Submit the interaction design for review.",
+          "description": "Submit the interaction design for definition review.",
           "roles": ["designer"],
           "action": "completed = true"
         }
       ],
       "transitions": [
-        {"on": "completed", "to": "style_review"}
+        {"on": "completed", "to": "definition_review"}
+      ]
+    },
+    {
+      "name": "definition_review",
+      "active_roles": ["definition_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {
+          "name": "approved",
+          "display_name": "Approve",
+          "description": "The interaction objects match the Arche definitions; move to content review.",
+          "roles": ["definition_reviewer"],
+          "action": "decision = 'approved'"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "The interaction objects do not match the Arche definitions; return to the designer.",
+          "roles": ["definition_reviewer"],
+          "action": "decision = 'rejected'"
+        }
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "content_review"},
+        {"on": "decision == 'rejected'", "to": "work"}
+      ]
+    },
+    {
+      "name": "content_review",
+      "active_roles": ["content_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {
+          "name": "approved",
+          "display_name": "Approve",
+          "description": "The interaction design is complete and consistent with the requirements; move to style review.",
+          "roles": ["content_reviewer"],
+          "action": "decision = 'approved'"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "The interaction design needs content fixes; return to the designer.",
+          "roles": ["content_reviewer"],
+          "action": "decision = 'rejected'"
+        }
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "style_review"},
+        {"on": "decision == 'rejected'", "to": "work"}
       ]
     },
     {
@@ -46,79 +99,38 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The wording is clear; move to interaction review.",
+          "description": "The interaction wording is clear and readable; create the merge request.",
           "roles": ["style_reviewer"],
           "action": "decision = 'approved'"
         },
         {
           "name": "rejected",
           "display_name": "Reject",
-          "description": "The wording is unclear; return to the designer.",
+          "description": "The interaction wording is unclear or ambiguous; return to the designer.",
           "roles": ["style_reviewer"],
           "action": "decision = 'rejected'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "interaction_review"},
+        {"on": "decision == 'approved'", "to": "merge_request"},
         {"on": "decision == 'rejected'", "to": "work"}
       ]
     },
     {
-      "name": "interaction_review",
-      "active_roles": ["interaction_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
+      "name": "merge_request",
+      "active_roles": ["merge_request_creator"],
       "operations": [
         {
-          "name": "approved",
-          "display_name": "Approve",
-          "description": "The interaction design is complete; move to human review.",
-          "roles": ["interaction_reviewer"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "The interaction design needs revision; return to the designer.",
-          "roles": ["interaction_reviewer"],
-          "action": "decision = 'rejected'"
+          "name": "created",
+          "display_name": "Create merge request",
+          "description": "Create the interaction merge request and finish the design task.",
+          "roles": ["merge_request_creator"],
+          "action": "result = 'completed'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "human_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "result == 'completed'", "to": "ended"}
       ]
-    },
-    {
-      "name": "human_review",
-      "active_roles": ["acceptor"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "created": [
-      ],
-      "operations": [
-        {
-          "name": "approved",
-          "display_name": "Approve and publish",
-          "description": "The human accepts the interaction design.",
-          "roles": ["acceptor"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "The human rejects the interaction design; return to the designer.",
-          "roles": ["acceptor"],
-          "action": "decision = 'rejected'"
-        }
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "action": "result = 'approved'", "to": "ended"},
-        {"on": "decision == 'rejected'", "to": "work"}
-      ],
-      "reject_to": "work"
     }
   ]
 }

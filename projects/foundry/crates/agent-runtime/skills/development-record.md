@@ -19,7 +19,7 @@
 
 ## 工作区
 
-工作区固定为 `/work/<project-id>/repo`。Git 凭据已经由 agentd 配好，直接用 `shell` 执行 `git`、`rg`、`cat`、构建和测试命令。
+工作区固定为 `/home/project`。Git 凭据已经由 agentd 配好，直接用 `shell` 执行 `git`、`rg`、`cat`、构建和测试命令。
 
 每次开始前先查看 `git status`、`git log`，确认当前分支和基础提交。
 
@@ -41,7 +41,7 @@
    - 记录分支和 commit hash；需要时推送当前开发分支。
 5. 用 `task_comment` 写开发记录，标题用迭代任务标题，内容包含：
    - `实现说明：` 完成了什么、对应哪些模块和需求、没有做什么。
-   - `代码引用：` 工作区 `/work/<project-id>/repo`、分支、base/head commit、diff 范围。
+   - `代码引用：` 工作区 `/home/project`、分支、base/head commit、diff 范围。
    - `构建与静态检查：` 实际命令和退出码、关键输出摘要。
    - `测试证据：` 实际测试命令、通过/失败/跳过数量、关键失败输出。
    - `关联需求：` 对应功能或需求名称。

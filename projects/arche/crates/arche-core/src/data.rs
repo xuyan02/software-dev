@@ -13,6 +13,7 @@ use crate::source::{SourcePath, SourceSpan};
 pub trait InputObject {
     fn version(&self) -> u8;
     fn kind(&self) -> ObjectKind;
+    fn remaining(&self) -> usize;
 
     fn u8(&mut self) -> Result<u8>;
     fn bool(&mut self) -> Result<bool> {

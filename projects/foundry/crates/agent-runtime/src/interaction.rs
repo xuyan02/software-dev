@@ -87,7 +87,7 @@ impl HumanAskTool {
 
 #[async_trait]
 impl Tool for HumanAskTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "human_ask".to_string(),
             description: "Ask the human one question and wait for the answer. Use this \
@@ -185,8 +185,9 @@ mod tests {
             .call(
                 json!({ "prompt": "问题的影响有多大？" }),
                 &ToolContext {
-                    agent_id: "a".to_string(),
-                    task_id: "t".to_string(),
+                    run_id: "t".to_string(),
+                    agent_id: Some("a".to_string()),
+                    task_id: Some("t".to_string()),
                     project_id: None,
                 },
             )
@@ -209,8 +210,9 @@ mod tests {
             .call(
                 json!({ "prompt": "优先级？" }),
                 &ToolContext {
-                    agent_id: "a".to_string(),
-                    task_id: "t".to_string(),
+                    run_id: "t".to_string(),
+                    agent_id: Some("a".to_string()),
+                    task_id: Some("t".to_string()),
                     project_id: None,
                 },
             )

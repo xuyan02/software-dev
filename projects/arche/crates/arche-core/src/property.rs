@@ -2,16 +2,20 @@ use std::fmt;
 
 use crate::hash::{GitCommit, ObjectHash, SymbolHash};
 use crate::object::{
-    Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentList, DocumentMermaid,
-    DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectList, ProjectDocument,
-    ProjectRoot, RequirementFunction, RequirementInteraction, RequirementModule, RequirementRoot,
+    Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentImage, DocumentList,
+    DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectList,
+    ProjectDocument,
+    InteractionElement, InteractionElementData, InteractionElementKind, InteractionFlow,
+    InteractionFlowDirectory, InteractionFlowRoot, InteractionRoot, InteractionSystem,
+    InteractionSystemRoot, ProjectRoot, RequirementFunction,
+    RequirementModule, RequirementRoot,
     RequirementStory, RequirementSystem, RequirementUser, Root, TechnicalArgument, TechnicalClass,
     TechnicalConstant, TechnicalDirectory, TechnicalEnum, TechnicalEnumValue, TechnicalFile,
     TechnicalFunction, TechnicalInterface, TechnicalLayer, TechnicalMember, TechnicalMethod,
     TechnicalMixin, TechnicalModule, TechnicalNamespace, TechnicalPart, TechnicalProperty,
     TechnicalReturnValue, TechnicalRoot, TechnicalStruct, TechnicalSystem, TechnicalVariable,
 };
-use crate::refs::StringRefList;
+use crate::refs::{ObjectRefList, StringRefList};
 use crate::source::{SourcePath, SourceSpan};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,7 +26,9 @@ pub enum PropertyValue {
     GitCommit(GitCommit),
     StringRef(SymbolHash),
     StringRefList(StringRefList),
+    StringList(Vec<String>),
     ObjectRef(ObjectHash),
+    ObjectRefList(ObjectRefList),
     SourcePath(SourcePath),
     SourceSpan(SourceSpan),
 }
@@ -36,7 +42,9 @@ impl PropertyValue {
             Self::GitCommit(_) => ValueKind::GitCommit,
             Self::StringRef(_) => ValueKind::StringRef,
             Self::StringRefList(_) => ValueKind::StringRefList,
+            Self::StringList(_) => ValueKind::StringList,
             Self::ObjectRef(_) => ValueKind::ObjectRef,
+            Self::ObjectRefList(_) => ValueKind::ObjectRefList,
             Self::SourcePath(_) => ValueKind::SourcePath,
             Self::SourceSpan(_) => ValueKind::SourceSpan,
         }
@@ -51,7 +59,9 @@ pub enum ValueKind {
     GitCommit,
     StringRef,
     StringRefList,
+    StringList,
     ObjectRef,
+    ObjectRefList,
     SourcePath,
     SourceSpan,
 }
@@ -160,6 +170,56 @@ impl PropertyField for Vec<SymbolHash> {
                 Ok(())
             }
             value => Err(type_mismatch(property, ValueKind::StringRefList, &value)),
+        }
+    }
+}
+
+impl PropertyField for Vec<ObjectHash> {
+    fn to_property(&self) -> PropertyValue {
+        PropertyValue::ObjectRefList(ObjectRefList(self.clone()))
+    }
+
+    fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
+        match value {
+            PropertyValue::ObjectRefList(value) => {
+                *self = value.0;
+                Ok(())
+            }
+            value => Err(type_mismatch(property, ValueKind::ObjectRefList, &value)),
+        }
+    }
+}
+
+impl PropertyField for Vec<String> {
+    fn to_property(&self) -> PropertyValue {
+        PropertyValue::StringList(self.clone())
+    }
+
+    fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
+        match value {
+            PropertyValue::StringList(value) => {
+                *self = value;
+                Ok(())
+            }
+            value => Err(type_mismatch(property, ValueKind::StringList, &value)),
+        }
+    }
+}
+
+impl PropertyField for InteractionElementKind {
+    fn to_property(&self) -> PropertyValue {
+        PropertyValue::String(self.as_str().to_owned())
+    }
+
+    fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
+        match value {
+            PropertyValue::String(value) => {
+                *self = InteractionElementKind::from_str(&value).ok_or_else(|| {
+                    PropertyError::ValueOutOfRange(property.to_owned())
+                })?;
+                Ok(())
+            }
+            value => Err(type_mismatch(property, ValueKind::String, &value)),
         }
     }
 }
@@ -410,6 +470,7 @@ impl_properties!(Root {
     "technical" => technical : ObjectRef,
     "requirement" => requirement : ObjectRef,
     "concept" => concept : ObjectRef,
+    "interaction" => interaction : ObjectRef,
 });
 
 impl_properties!(ProjectRoot {
@@ -420,6 +481,109 @@ impl_properties!(ProjectRoot {
 impl_properties!(ProjectDocument {
     "parent" => parent : StringRef,
     "document" => document : ObjectRef,
+});
+
+impl_properties!(InteractionRoot {
+    "system" => system : ObjectRef,
+    "flow" => flow : ObjectRef,
+});
+
+impl_properties!(InteractionSystemRoot {
+    "parent" => parent : StringRef,
+    "systems" => systems : ObjectRefList,
+});
+
+impl_properties!(InteractionFlowRoot {
+    "parent" => parent : StringRef,
+    "directories" => directories : ObjectRefList,
+    "flows" => flows : ObjectRefList,
+});
+
+impl_properties!(InteractionFlowDirectory {
+    "parent" => parent : StringRef,
+    "directories" => directories : ObjectRefList,
+    "flows" => flows : ObjectRefList,
+});
+
+impl_properties!(InteractionSystem {
+    "parent" => parent : StringRef,
+    "requirement_system" => requirement_system : StringRef,
+    "medium" => medium : Int,
+    "top_level" => top_level : ObjectRefList,
+    "entry" => entry : StringRef,
+});
+
+impl PropertyAccess for InteractionElement {
+    fn properties(&self) -> Vec<PropertySpec> {
+        vec![
+            PropertySpec { name: "qname".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "name".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "parent".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "display_name".into(), kind: ValueKind::String },
+            PropertySpec { name: "position".into(), kind: ValueKind::String },
+            PropertySpec { name: "notes".into(), kind: ValueKind::StringList },
+            PropertySpec { name: "children".into(), kind: ValueKind::ObjectRefList },
+            PropertySpec { name: "ui_mockups".into(), kind: ValueKind::ObjectRef },
+            PropertySpec { name: "properties".into(), kind: ValueKind::String },
+        ]
+    }
+
+    fn get_property(&self, name: &str) -> Result<PropertyValue, PropertyError> {
+        match name {
+            "qname" => Ok(PropertyValue::StringRef(self.common.qname)),
+            "name" => Ok(PropertyValue::StringRef(self.common.name)),
+            "parent" => Ok(PropertyValue::StringRef(self.common.parent)),
+            "display_name" => Ok(PropertyValue::String(self.common.display_name.clone())),
+            "position" => Ok(PropertyValue::String(self.common.position.clone())),
+            "notes" => Ok(PropertyValue::StringList(self.common.notes.clone())),
+            "children" => Ok(PropertyValue::ObjectRefList(ObjectRefList(
+                self.common.children.clone(),
+            ))),
+            "ui_mockups" => Ok(PropertyValue::ObjectRef(self.common.ui_mockups)),
+            "properties" => Ok(PropertyValue::String(self.data.to_json())),
+            _ => Err(PropertyError::UnknownProperty(name.to_owned())),
+        }
+    }
+
+    fn set_property(
+        &mut self,
+        name: &str,
+        value: PropertyValue,
+    ) -> Result<(), PropertyError> {
+        match name {
+            "qname" | "name" => Err(PropertyError::ReadOnly(name.to_owned())),
+            "parent" => PropertyField::set_property(&mut self.common.parent, name, value),
+            "display_name" => {
+                PropertyField::set_property(&mut self.common.display_name, name, value)
+            }
+            "position" => PropertyField::set_property(&mut self.common.position, name, value),
+            "notes" => PropertyField::set_property(&mut self.common.notes, name, value),
+            "children" => PropertyField::set_property(&mut self.common.children, name, value),
+            "ui_mockups" => match value {
+                PropertyValue::ObjectRef(hash) => {
+                    self.common.ui_mockups = hash;
+                    Ok(())
+                }
+                value => Err(type_mismatch(name, ValueKind::ObjectRef, &value)),
+            },
+            "properties" => match value {
+                PropertyValue::String(text) => {
+                    self.data = InteractionElementData::from_json(self.kind(), &text)
+                        .map_err(|_| PropertyError::ValueOutOfRange(name.to_owned()))?;
+                    Ok(())
+                }
+                value => Err(type_mismatch(name, ValueKind::String, &value)),
+            },
+            _ => Err(PropertyError::UnknownProperty(name.to_owned())),
+        }
+    }
+}
+
+impl_properties!(InteractionFlow {
+    "parent" => parent : StringRef,
+    "function" => function : StringRef,
+    "elements" => elements : ObjectRefList,
+    "description" => description : String,
 });
 
 impl_properties!(ObjectList {
@@ -442,6 +606,33 @@ impl_properties!(DocumentMermaid {});
 
 impl_properties!(DocumentHtml {});
 
+impl PropertyAccess for DocumentImage {
+    fn properties(&self) -> Vec<PropertySpec> {
+        vec![
+            PropertySpec { name: "qname".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "name".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "parent".into(), kind: ValueKind::StringRef },
+            PropertySpec { name: "media_type".into(), kind: ValueKind::String },
+            PropertySpec { name: "size".into(), kind: ValueKind::Int },
+        ]
+    }
+
+    fn get_property(&self, name: &str) -> Result<PropertyValue, PropertyError> {
+        match name {
+            "qname" => Ok(PropertyValue::StringRef(self.qname)),
+            "name" => Ok(PropertyValue::StringRef(self.name)),
+            "parent" => Ok(PropertyValue::StringRef(self.parent)),
+            "media_type" => Ok(PropertyValue::String(self.media_type.clone())),
+            "size" => Ok(PropertyValue::Int(self.data.len() as i64)),
+            _ => Err(PropertyError::UnknownProperty(name.to_owned())),
+        }
+    }
+
+    fn set_property(&mut self, name: &str, _value: PropertyValue) -> Result<(), PropertyError> {
+        Err(PropertyError::ReadOnly(name.to_owned()))
+    }
+}
+
 impl_properties!(Concept {
     "display_name" => display_name : String,
     "explanation" => explanation : ObjectRef,
@@ -459,14 +650,14 @@ impl_properties!(RequirementUser {
 });
 
 impl_properties!(RequirementStory {
+    "display_name" => display_name : String,
+    "protagonist" => protagonist : StringRef,
+    "supporters" => supporters : StringRefList,
     "preconditions" => preconditions : ObjectRef,
     "frequency" => frequency : Int,
-    "description" => description : ObjectRef,
-    "requirement" => requirement : ObjectRef,
-    "users" => users : StringRefList,
+    "narrative" => narrative : ObjectRef,
     "functions" => functions : StringRefList,
-    "protagonist" => protagonist : StringRef,
-    "flow" => flow : ObjectRef,
+    "requirement" => requirement : ObjectRef,
 });
 
 impl_properties!(RequirementSystem {
@@ -487,19 +678,9 @@ impl_properties!(RequirementModule {
 
 impl_properties!(RequirementFunction {
     "parent" => parent : StringRef,
-    "flow" => flow : ObjectRef,
-    "interactions" => interactions : ObjectRef,
-    "initiator" => initiator : ObjectRef,
-    "system_change" => system_change : ObjectRef,
+    "display_name" => display_name : String,
+    "type" => function_type : Int,
     "preconditions" => preconditions : ObjectRef,
-    "feedback" => feedback : ObjectRef,
-    "description" => description : ObjectRef,
-});
-
-impl_properties!(RequirementInteraction {
-    "parent" => parent : StringRef,
-    "description" => description : ObjectRef,
-    "ui" => ui : ObjectRef,
 });
 
 impl_properties!(TechnicalDirectory {
@@ -740,13 +921,13 @@ impl PropertyAccess for Object {
             Self::DocumentCode(value) => value.properties(),
             Self::DocumentMermaid(value) => value.properties(),
             Self::DocumentHtml(value) => value.properties(),
+            Self::DocumentImage(value) => value.properties(),
             Self::Concept(value) => value.properties(),
             Self::RequirementUser(value) => value.properties(),
             Self::RequirementStory(value) => value.properties(),
             Self::RequirementSystem(value) => value.properties(),
             Self::RequirementModule(value) => value.properties(),
             Self::RequirementFunction(value) => value.properties(),
-            Self::RequirementInteraction(value) => value.properties(),
             Self::TechnicalDirectory(value) => value.properties(),
             Self::TechnicalFile(value) => value.properties(),
             Self::TechnicalLayer(value) => value.properties(),
@@ -768,6 +949,13 @@ impl PropertyAccess for Object {
             Self::TechnicalReturnValue(value) => value.properties(),
             Self::ProjectRoot(value) => value.properties(),
             Self::ProjectDocument(value) => value.properties(),
+            Self::InteractionRoot(value) => value.properties(),
+            Self::InteractionSystemRoot(value) => value.properties(),
+            Self::InteractionFlowRoot(value) => value.properties(),
+            Self::InteractionSystem(value) => value.properties(),
+            Self::InteractionElement(value) => value.properties(),
+            Self::InteractionFlow(value) => value.properties(),
+            Self::InteractionFlowDirectory(value) => value.properties(),
         }
     }
 
@@ -787,13 +975,13 @@ impl PropertyAccess for Object {
             Self::DocumentCode(value) => value.get_property(name),
             Self::DocumentMermaid(value) => value.get_property(name),
             Self::DocumentHtml(value) => value.get_property(name),
+            Self::DocumentImage(value) => value.get_property(name),
             Self::Concept(value) => value.get_property(name),
             Self::RequirementUser(value) => value.get_property(name),
             Self::RequirementStory(value) => value.get_property(name),
             Self::RequirementSystem(value) => value.get_property(name),
             Self::RequirementModule(value) => value.get_property(name),
             Self::RequirementFunction(value) => value.get_property(name),
-            Self::RequirementInteraction(value) => value.get_property(name),
             Self::TechnicalDirectory(value) => value.get_property(name),
             Self::TechnicalFile(value) => value.get_property(name),
             Self::TechnicalLayer(value) => value.get_property(name),
@@ -815,6 +1003,13 @@ impl PropertyAccess for Object {
             Self::TechnicalReturnValue(value) => value.get_property(name),
             Self::ProjectRoot(value) => value.get_property(name),
             Self::ProjectDocument(value) => value.get_property(name),
+            Self::InteractionRoot(value) => value.get_property(name),
+            Self::InteractionSystemRoot(value) => value.get_property(name),
+            Self::InteractionFlowRoot(value) => value.get_property(name),
+            Self::InteractionSystem(value) => value.get_property(name),
+            Self::InteractionElement(value) => value.get_property(name),
+            Self::InteractionFlow(value) => value.get_property(name),
+            Self::InteractionFlowDirectory(value) => value.get_property(name),
         }
     }
 
@@ -834,13 +1029,13 @@ impl PropertyAccess for Object {
             Self::DocumentCode(object) => object.set_property(name, value),
             Self::DocumentMermaid(object) => object.set_property(name, value),
             Self::DocumentHtml(object) => object.set_property(name, value),
+            Self::DocumentImage(object) => object.set_property(name, value),
             Self::Concept(object) => object.set_property(name, value),
             Self::RequirementUser(object) => object.set_property(name, value),
             Self::RequirementStory(object) => object.set_property(name, value),
             Self::RequirementSystem(object) => object.set_property(name, value),
             Self::RequirementModule(object) => object.set_property(name, value),
             Self::RequirementFunction(object) => object.set_property(name, value),
-            Self::RequirementInteraction(object) => object.set_property(name, value),
             Self::TechnicalDirectory(object) => object.set_property(name, value),
             Self::TechnicalFile(object) => object.set_property(name, value),
             Self::TechnicalLayer(object) => object.set_property(name, value),
@@ -862,6 +1057,13 @@ impl PropertyAccess for Object {
             Self::TechnicalReturnValue(object) => object.set_property(name, value),
             Self::ProjectRoot(object) => object.set_property(name, value),
             Self::ProjectDocument(object) => object.set_property(name, value),
+            Self::InteractionRoot(object) => object.set_property(name, value),
+            Self::InteractionSystemRoot(object) => object.set_property(name, value),
+            Self::InteractionFlowRoot(object) => object.set_property(name, value),
+            Self::InteractionSystem(object) => object.set_property(name, value),
+            Self::InteractionElement(object) => object.set_property(name, value),
+            Self::InteractionFlow(object) => object.set_property(name, value),
+            Self::InteractionFlowDirectory(object) => object.set_property(name, value),
         }
     }
 }

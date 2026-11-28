@@ -3,10 +3,11 @@
 //! Foundry supplies the system/user prompt and Foundry tools. graph-agent owns
 //! the model protocol, provider calls, tool loop and message history.
 
-use crate::graph_tools::adapt_registry;
 use crate::{
     ContextBundle, DeterministicMode, RunError, Shell, ToolRegistry, codesummary, design_baseline,
-    deterministic,
+    deterministic, interaction_design, interaction_merge_request, requirement_content_review,
+    requirement_definition_review, requirement_merge_request, requirement_style_review,
+    requirements_analysis, ui_design, ui_design_merge_request,
 };
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
@@ -77,6 +78,19 @@ pub struct AgentRuntime {
 enum RuntimeMode {
     Generic,
     CodeSummary,
+    RequirementAnalysis,
+    RequirementDefinitionReview,
+    RequirementContentReview,
+    RequirementStyleReview,
+    RequirementsMergeRequest,
+    InteractionDesign,
+    InteractionDefinitionReview,
+    InteractionContentReview,
+    InteractionStyleReview,
+    InteractionMergeRequest,
+    UiDesign,
+    UiReview,
+    UiMergeRequest,
     Deterministic(DeterministicMode),
     Hybrid(DeterministicMode),
     DesignBaseline { state_dir: PathBuf },
@@ -102,6 +116,172 @@ impl AgentRuntime {
             tools,
             shell: Some(shell),
             mode: RuntimeMode::CodeSummary,
+        }
+    }
+
+    pub fn new_requirement_analysis(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::RequirementAnalysis,
+        }
+    }
+
+    pub fn new_requirement_definition_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::RequirementDefinitionReview,
+        }
+    }
+
+    pub fn new_requirement_content_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::RequirementContentReview,
+        }
+    }
+
+    pub fn new_requirement_style_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::RequirementStyleReview,
+        }
+    }
+
+    pub fn new_requirements_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::RequirementsMergeRequest,
+        }
+    }
+
+    pub fn new_interaction_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::InteractionDesign,
+        }
+    }
+
+    pub fn new_interaction_definition_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::InteractionDefinitionReview,
+        }
+    }
+
+    pub fn new_interaction_content_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::InteractionContentReview,
+        }
+    }
+
+    pub fn new_interaction_style_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::InteractionStyleReview,
+        }
+    }
+
+    pub fn new_interaction_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::InteractionMergeRequest,
+        }
+    }
+
+    pub fn new_ui_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::UiDesign,
+        }
+    }
+
+    pub fn new_ui_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        shell: Arc<dyn Shell>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: Some(shell),
+            mode: RuntimeMode::UiReview,
+        }
+    }
+
+    pub fn new_ui_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::UiMergeRequest,
         }
     }
 
@@ -151,6 +331,108 @@ impl AgentRuntime {
         match &self.mode {
             RuntimeMode::Generic => self.run_generic(request).await,
             RuntimeMode::CodeSummary => self.run_codesummary(request).await,
+            RuntimeMode::RequirementAnalysis => {
+                requirements_analysis::run(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementDefinitionReview => {
+                requirement_definition_review::run(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementContentReview => {
+                requirement_content_review::run(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementStyleReview => {
+                requirement_style_review::run(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementsMergeRequest => {
+                requirement_merge_request::run(&self.tools, request).await
+            }
+            RuntimeMode::InteractionDesign => {
+                interaction_design::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionDefinitionReview => {
+                interaction_design::run_review(
+                    interaction_design::InteractionReviewKind::Definition,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionContentReview => {
+                interaction_design::run_review(
+                    interaction_design::InteractionReviewKind::Content,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionStyleReview => {
+                interaction_design::run_review(
+                    interaction_design::InteractionReviewKind::Style,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionMergeRequest => {
+                interaction_merge_request::run(&self.tools, request).await
+            }
+            RuntimeMode::UiDesign => {
+                ui_design::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::UiReview => {
+                ui_design::run_review(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    self.shell.clone(),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::UiMergeRequest => {
+                ui_design_merge_request::run(&self.tools, request).await
+            }
             RuntimeMode::Deterministic(mode) => {
                 deterministic::run(*mode, &self.tools, self.shell.as_ref(), request).await
             }
@@ -162,11 +444,9 @@ impl AgentRuntime {
                 }
             }
             RuntimeMode::DesignBaseline { state_dir } => {
-                let tools = adapt_registry(&self.tools)
-                    .map_err(|error| RunError::Graph(format!("tool registry: {error}")))?;
                 design_baseline::run(
                     Arc::clone(&self.model),
-                    Arc::new(tools),
+                    Arc::clone(&self.tools),
                     self.shell.clone(),
                     request,
                     state_dir.clone(),
@@ -177,11 +457,9 @@ impl AgentRuntime {
     }
 
     async fn run_codesummary(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
-        let tools = adapt_registry(&self.tools)
-            .map_err(|error| RunError::Graph(format!("tool registry: {error}")))?;
         codesummary::run(
             Arc::clone(&self.model),
-            Arc::new(tools),
+            Arc::clone(&self.tools),
             self.shell.clone(),
             request,
         )
@@ -197,11 +475,8 @@ impl AgentRuntime {
         };
         let node = FoundryLlmNode {
             system: PromptTemplate::literal(request.system_prompt),
-            user: PromptTemplate::parse(
-                "{{input}}\n\nReturn exactly one JSON object with the key \"message\" whose \
-                 value is your complete final reply to the user. Do not add prose outside the JSON.",
-            )
-            .expect("valid generic user template"),
+            user: PromptTemplate::parse(include_str!("../prompts/generic/llm.user.md"))
+                .expect("valid generic user template"),
         };
         let graph = Graph::builder("foundry-agent")
             .entry("agent")
@@ -210,11 +485,9 @@ impl AgentRuntime {
             .edge("agent", 0, "done")
             .build()
             .map_err(|error| RunError::Graph(error.to_string()))?;
-        let tools = adapt_registry(&self.tools)
-            .map_err(|error| RunError::Graph(format!("tool registry: {error}")))?;
         let llm = Arc::new(LlmRuntime::new(
             Arc::clone(&self.model),
-            Arc::new(tools),
+            Arc::clone(&self.tools),
             Arc::new(NoSkills),
         ));
         let agent = Agent::new("foundry-agent", graph, llm);

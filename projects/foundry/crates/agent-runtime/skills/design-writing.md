@@ -1848,17 +1848,14 @@ topic 标题：缓存
 
 写作规则：
 
-- 必须说明语言：`--language rust`、`json`、`sql`、`mermaid`、`text` 等；没有合适的语言用 `text`；
+- DocumentCode 必须写 `language`，例如 `rust`、`json`、`sql`、`mermaid`、`text` 等；没有合适的语言用 `text`；
 - 代码块要短，只保留说明设计所必需的部分；不要贴大段源码，源码通过代码对象引用；
 - 不要用代码块写实现细节、内部流程或可以写进正文的普通说明；
 - 代码内容按原样保留，不渲染 `[[concept:...]]` 引用；需要解释术语时写在代码块前后的正文里；
 - 代码块前后要有正文说明它展示什么、约束是什么，不能只放一个孤立的代码块；
 - 代码块只能放在 设计字段正文或 Topic 段落里，不能作为列表项。
 
-```bash
-arche doc code add <qname> <field> --language rust "let token = login();"
-arche doc code add <qname> <field> --language text "新的内容"
-```
+用 `arche update <qname> --json <file|->` 写入 DocumentCode 块。
 
 ### 3.15 图表（Mermaid）
 
@@ -1878,10 +1875,7 @@ arche doc code add <qname> <field> --language text "新的内容"
 - Mermaid 源码不渲染 `[[concept:...]]` 引用，术语解释写在正文里；
 - 没有信息量的图不要加。
 
-```bash
-arche doc mermaid set <qname> <field> "flowchart TD; A-->B; B-->|失败| C"
-arche doc mermaid set <qname> <field> "flowchart LR; A --> B"
-```
+用 `arche update <qname> --json <file|->` 写入 DocumentMermaid 块。
 
 Foundry 设计空间会把 Mermaid 源码渲染成图；存储里只保留源码，不保存图片。
 
@@ -1899,10 +1893,6 @@ Foundry 设计空间会把 Mermaid 源码渲染成图；存储里只保留源码
 - 默认预览高度 360px，内容超出时可滚动；布局按这个尺寸设计，或让内容自然滚动；
 - HTML/SVG 源码不渲染 `[[concept:...]]` 引用，术语解释写在正文里。
 
-```bash
-arche doc html add <qname> <field> '<div style="padding:12px">登录页效果图</div>'
-arche doc html add <qname> <field> '<svg viewBox="0 0 100 40"><rect width="100" height="40" fill="#eee"/></svg>'
-arche doc html add <qname> <field> '<div>新的效果图</div>'
-```
+用 `arche update <qname> --json <file|->` 写入 DocumentHtml 块。
 
 Foundry 设计空间在无脚本沙箱 iframe 中渲染，存储里只保留源码。

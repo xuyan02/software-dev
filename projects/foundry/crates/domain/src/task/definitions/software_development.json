@@ -12,13 +12,31 @@
         {
           "create_child": {
             "workflow": "requirements_iteration",
-            "title": "需求迭代"
+            "title": "需求设计迭代"
           }
         },
         {
           "create_child": {
-            "workflow": "design_iteration",
-            "title": "设计迭代"
+            "workflow": "interaction_design_iteration",
+            "title": "交互设计迭代"
+          }
+        },
+        {
+          "create_child": {
+            "workflow": "ui_design_iteration",
+            "title": "UI 设计迭代"
+          }
+        },
+        {
+          "create_child": {
+            "workflow": "architecture_design_iteration",
+            "title": "架构设计迭代"
+          }
+        },
+        {
+          "create_child": {
+            "workflow": "detailed_design_iteration",
+            "title": "详细设计迭代"
           }
         },
         {

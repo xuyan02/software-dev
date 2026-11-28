@@ -1,0 +1,25 @@
+interaction-switch
+
+  定位：
+    开关。用于立即生效的开/关设置。
+
+  字段：
+    --label       开关名称，必填
+    --default     true 或 false；设计默认值
+    --position    一句话说明开关控制什么
+    --note        特殊状态说明
+
+  宿主：
+    page、panel、dialog 或 menu。
+
+  写法：
+    - 需要提交的表单用 checkbox；多选用 checkbox。
+    - 不用于不可逆操作。
+
+  创建：
+    arche create interaction-switch --parent <宿主> --name <name> \
+      --position <一句话作用> --label "启用自动重试" --default false
+
+  更新：
+    arche update <switch> --default true
+

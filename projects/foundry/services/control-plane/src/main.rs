@@ -456,37 +456,64 @@ async fn shutdown_signal() {
 
 /// Ensure exactly one long-lived iteration task exists for each non-empty
 /// Issue pool, and wake it when it is waiting for work.
+#[derive(Clone, Copy)]
+struct IterationSpec {
+    workflow: &'static str,
+    pool: &'static str,
+    title: &'static str,
+    description: &'static str,
+}
+
+const ITERATIONS: &[IterationSpec] = &[
+    IterationSpec {
+        workflow: "requirements_iteration",
+        pool: "requirements",
+        title: "需求设计迭代",
+        description: "处理需求池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "interaction_design_iteration",
+        pool: "interaction",
+        title: "交互设计迭代",
+        description: "处理交互池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "ui_design_iteration",
+        pool: "ui_design",
+        title: "UI 设计迭代",
+        description: "处理 UI 设计池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "architecture_design_iteration",
+        pool: "architecture_design",
+        title: "架构设计迭代",
+        description: "处理架构设计池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "detailed_design_iteration",
+        pool: "detailed_design",
+        title: "详细设计迭代",
+        description: "处理详细设计池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "development_iteration",
+        pool: "development",
+        title: "开发迭代",
+        description: "处理开发池中的 Issue。",
+    },
+    IterationSpec {
+        workflow: "test_iteration",
+        pool: "tests",
+        title: "测试迭代",
+        description: "处理测试池中的 Issue。",
+    },
+];
+
 async fn reconcile_iterations(
     store: &PostgresStore,
     tasks: &dyn TaskUseCases,
     issues: &dyn IssueUseCases,
 ) {
-    let iterations = [
-        (
-            "requirements_iteration",
-            "requirements",
-            "需求迭代",
-            "处理需求池中的 Issue。",
-        ),
-        (
-            "design_iteration",
-            "design",
-            "设计迭代",
-            "处理设计池中的 Issue。",
-        ),
-        (
-            "development_iteration",
-            "development",
-            "开发迭代",
-            "处理开发池中的 Issue。",
-        ),
-        (
-            "test_iteration",
-            "tests",
-            "测试迭代",
-            "处理测试池中的 Issue。",
-        ),
-    ];
     let projects = match ProjectRepository::list(store, ProjectFilter::default()).await {
         Ok(projects) => projects,
         Err(error) => {
@@ -519,66 +546,100 @@ async fn reconcile_iterations(
                 continue;
             }
         };
-        for (workflow, pool, title, description) in iterations {
-            if !pooled.contains(pool) {
+        let root = match tasks.get(project.id, root_id, TaskViewer::system()).await {
+            Ok(root) => Some(root),
+            Err(error) => {
+                tracing::warn!(project_id = %project.id, %error, "cannot read project root task");
+                None
+            }
+        };
+        // Projects started before the iteration split keep an old root task.
+        // Its `created` block does not run again, so backfill the current
+        // iterations here. Only active `software_development` roots get the
+        // full set; other roots create an iteration when its pool has work.
+        let backfill = root.as_ref().is_some_and(|root| {
+            root.workflow.as_str() == "software_development"
+                && !matches!(root.state, TaskState::Completed | TaskState::Failed)
+        });
+        for spec in ITERATIONS {
+            if !backfill && !pooled.contains(spec.pool) {
                 continue;
             }
-            let filter = TaskFilter {
-                workflow: Some(WorkflowId::new(workflow)),
-                ..TaskFilter::default()
-            };
-            let active = match tasks.list(project.id, filter, TaskViewer::system()).await {
-                Ok(tasks) => tasks
-                    .into_iter()
-                    .find(|task| task.state != TaskState::Completed),
-                Err(error) => {
-                    tracing::warn!(project_id = %project.id, %error, "cannot list iteration tasks");
-                    continue;
-                }
-            };
-            let Some(task) = active else {
-                if let Err(error) = tasks
-                    .create_task(
-                        project.id,
-                        NewTask {
-                            parent_id: root_id,
-                            workflow: workflow.to_string(),
-                            title: title.to_string(),
-                            description: description.to_string(),
-                            input: serde_json::json!({}),
-                        },
-                        owner.account_id,
-                    )
-                    .await
-                {
-                    tracing::warn!(project_id = %project.id, workflow, %error, "cannot create iteration task");
-                }
-                continue;
-            };
-            if task.stage.as_ref().map(StageKey::as_str) != Some("waiting") {
-                continue;
-            }
-            let Some(actor) = task
-                .actors
-                .iter()
-                .find(|actor| actor.role_key.as_str() == "dispatcher" && actor.active)
-            else {
-                tracing::warn!(task_id = %task.id, "waiting iteration has no active dispatcher");
-                continue;
-            };
-            if let Err(error) = tasks
-                .send_operation(
-                    project.id,
-                    task.id,
-                    actor.account_id,
-                    OperationName::new("waiting:work_arrived"),
-                    format!("wake:{}", uuid::Uuid::now_v7()),
-                )
-                .await
-            {
-                tracing::warn!(task_id = %task.id, %error, "cannot wake waiting iteration");
-            }
+            ensure_iteration_task(
+                tasks,
+                project.id,
+                root_id,
+                owner.account_id,
+                spec,
+                pooled.contains(spec.pool),
+            )
+            .await;
         }
+    }
+}
+
+async fn ensure_iteration_task(
+    tasks: &dyn TaskUseCases,
+    project_id: uuid::Uuid,
+    root_id: uuid::Uuid,
+    owner_id: uuid::Uuid,
+    spec: &IterationSpec,
+    has_work: bool,
+) {
+    let filter = TaskFilter {
+        workflow: Some(WorkflowId::new(spec.workflow)),
+        ..TaskFilter::default()
+    };
+    let active = match tasks.list(project_id, filter, TaskViewer::system()).await {
+        Ok(tasks) => tasks
+            .into_iter()
+            .find(|task| task.state != TaskState::Completed),
+        Err(error) => {
+            tracing::warn!(%project_id, %error, "cannot list iteration tasks");
+            return;
+        }
+    };
+    let Some(task) = active else {
+        if let Err(error) = tasks
+            .create_task(
+                project_id,
+                NewTask {
+                    parent_id: root_id,
+                    workflow: spec.workflow.to_string(),
+                    title: spec.title.to_string(),
+                    description: spec.description.to_string(),
+                    input: serde_json::json!({}),
+                },
+                owner_id,
+            )
+            .await
+        {
+            tracing::warn!(%project_id, workflow = spec.workflow, %error, "cannot create iteration task");
+        }
+        return;
+    };
+    if !has_work || task.stage.as_ref().map(StageKey::as_str) != Some("waiting") {
+        return;
+    }
+    let Some(actor) = task
+        .actors
+        .iter()
+        .find(|actor| actor.role_key.as_str() == "dispatcher" && actor.active)
+    else {
+        tracing::warn!(task_id = %task.id, "waiting iteration has no active dispatcher");
+        return;
+    };
+    if let Err(error) = tasks
+        .send_operation(
+            project_id,
+            task.id,
+            actor.account_id,
+            OperationName::new("waiting:work_arrived"),
+            format!("wake:{}", uuid::Uuid::now_v7()),
+        )
+        .await
+    {
+        tracing::warn!(task_id = %task.id, %error, "cannot wake waiting iteration");
     }
 }
 
@@ -606,6 +667,8 @@ fn design_space_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
     match workflow {
         "goal_clarification" => Some(format!("project-document-{task_id}")),
         "requirements_analysis" => Some(format!("requirements/{task_id}")),
+        "interaction_design" => Some(format!("interaction/{task_id}")),
+        "ui_design" => Some(format!("ui/{task_id}")),
         "design" => Some(format!("design/{task_id}")),
         "design_change" => Some(format!("design-change/{task_id}")),
         "design_correction" => Some(format!("design-correction/{task_id}")),

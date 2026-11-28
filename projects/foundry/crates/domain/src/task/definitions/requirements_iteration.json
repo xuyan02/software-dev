@@ -20,15 +20,15 @@
       "operations": [
         {
           "name": "dispatched",
-          "display_name": "需求任务已创建",
-          "description": "已从需求池选批，并创建需求分析任务。",
+          "display_name": "需求设计任务已创建",
+          "description": "已从需求池选批，并创建需求设计任务。",
           "roles": ["dispatcher"],
           "action": "done = 0\nfailed = 0\nexpected = count_children('requirements_analysis')"
         },
         {
           "name": "nothing",
           "display_name": "没有可处理的议题",
-          "description": "需求池为空，或当前没有可以立即处理的需求议题。",
+          "description": "需求池为空，或当前没有可以立即处理的需求设计议题。",
           "roles": ["dispatcher"],
           "action": "no_work = true"
         }

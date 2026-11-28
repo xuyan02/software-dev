@@ -105,28 +105,40 @@ impl StateMachine for IssueStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssuePool {
+    ArchitectureDesign,
     Design,
+    DetailedDesign,
     Development,
+    Interaction,
     Requirements,
     Tests,
+    UiDesign,
 }
 
 impl IssuePool {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ArchitectureDesign => "architecture_design",
             Self::Design => "design",
+            Self::DetailedDesign => "detailed_design",
             Self::Development => "development",
+            Self::Interaction => "interaction",
             Self::Requirements => "requirements",
             Self::Tests => "tests",
+            Self::UiDesign => "ui_design",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "architecture_design" => Some(Self::ArchitectureDesign),
             "design" => Some(Self::Design),
+            "detailed_design" => Some(Self::DetailedDesign),
             "development" => Some(Self::Development),
+            "interaction" => Some(Self::Interaction),
             "requirements" => Some(Self::Requirements),
             "tests" => Some(Self::Tests),
+            "ui_design" => Some(Self::UiDesign),
             _ => None,
         }
     }
@@ -554,6 +566,22 @@ mod tests {
             Actor::human("support-1"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn issue_pools_round_trip() {
+        for pool in [
+            IssuePool::Requirements,
+            IssuePool::Interaction,
+            IssuePool::ArchitectureDesign,
+            IssuePool::DetailedDesign,
+            IssuePool::Design,
+            IssuePool::Development,
+            IssuePool::Tests,
+            IssuePool::UiDesign,
+        ] {
+            assert_eq!(IssuePool::parse(pool.as_str()), Some(pool));
+        }
     }
 
     #[test]

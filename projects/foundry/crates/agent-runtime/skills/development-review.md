@@ -1,5 +1,9 @@
 # 开发记录审查技能
 
+## 审查完整性
+
+一次审查必须覆盖当前任务的全部开发记录、变更集和证据：先读完再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修复阶段反复返工。
+
 ## 目标
 
 审查任务评论中的开发记录是否真实、完整、可复核：每个变更集是否关联需求、代码、构建和测试证据，是否与设计、架构和测试计划一致。
@@ -14,7 +18,7 @@
 4. 用 `shell` 在 Arche 工作区执行 `arche pull`，用 `arche show` / `arche search --kind requirement-*` 读取需求和交互；用 `arche ls` / `arche show` 读取技术设计对象。
 5. 读取任务评论中的开发记录和已有评审意见。
 6. `task_allowed_operations` 确认当前允许的操作。
-7. 用 `shell` 在 `/work/<project-id>/repo` 检查实际代码和 diff，并重跑构建和测试（存在 `scripts/verify.sh` 时优先运行它）。
+7. 用 `shell` 在 `/home/project` 检查实际代码和 diff，并重跑构建和测试（存在 `scripts/verify.sh` 时优先运行它）。
 
 你不修改代码或文档。
 
@@ -29,7 +33,7 @@
 
 ### 2. 代码与证据
 
-- 开发记录中的 commit、分支和 diff 是否与 `/work/<project-id>/repo` 一致？
+- 开发记录中的 commit、分支和 diff 是否与 `/home/project` 一致？
 - 用 `git diff <base>..<head>` 检查实际 diff；用 `sed` / `cat` 检查关键文件。
 - 用 `shell` 重跑构建、格式、lint 和测试；结果是否与记录一致？
 - 单测、集成测试、验收测试是否真实执行过？

@@ -33,6 +33,12 @@ impl Graph {
         &self.entry
     }
 
+    /// Exit ids in ascending order. This is also the order used by
+    /// [`crate::GraphNode`] for its local transitions.
+    pub fn exits(&self) -> impl Iterator<Item = &NodeId> {
+        self.exits.iter()
+    }
+
     /// Execute until an exit is reached.
     ///
     /// Exits are virtual: they are not executable nodes, and reaching one ends
@@ -313,6 +319,9 @@ pub enum GraphError {
 
     #[error("unreachable exit: {0}")]
     UnreachableExit(NodeId),
+
+    #[error("unknown exit: {0}")]
+    UnknownExit(NodeId),
 
     #[error("current node not found: {0}")]
     NodeNotFound(NodeId),

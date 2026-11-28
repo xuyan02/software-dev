@@ -11,7 +11,7 @@ struct FailingTool;
 
 #[async_trait]
 impl Tool for FailingTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "fail".to_owned(),
             description: "Always fails.".to_owned(),
@@ -36,7 +36,7 @@ fn runtime(responses: Vec<LlmResponse>, tools: ToolRegistry) -> (AgentRuntime, A
 #[tokio::test]
 async fn tool_call_then_final_answer() {
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(EchoTool));
+    let _ = tools.register(Arc::new(EchoTool));
     let (runtime, model) = runtime(
         vec![
             LlmResponse::tool_call("echo", json!({ "text": "hello" })),
@@ -87,7 +87,7 @@ async fn context_is_rendered_into_the_user_message() {
 #[tokio::test]
 async fn tool_errors_are_fed_back_to_the_model() {
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(FailingTool));
+    let _ = tools.register(Arc::new(FailingTool));
     let (runtime, model) = runtime(
         vec![
             LlmResponse::tool_call("fail", json!({})),

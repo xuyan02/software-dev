@@ -1,0 +1,25 @@
+interaction-page
+
+  定位：
+    用户在同一个任务上下文里持续停留的界面。一个页面围绕一个用户任务或稳定的
+    工作上下文，不按数据库表、代码模块或接口划分。
+
+  字段：
+    --display-name   页面标题，必填
+    --position       一句话说明页面让用户完成什么任务
+    --note           特殊状态或边界说明
+
+  宿主：
+    InteractionSystem；page 是顶层对象，自动进入系统 top_level。
+
+  写法：
+    - children 只放 UI 元素和 panel；不要放 command、mode、menu、notification、tooltip。
+    - 不设 route、users、states、layout、operations。
+
+  创建：
+    arche create interaction-page --parent interaction/system/<system> \
+      --name <name> --display-name <标题> --position <一句话作用>
+
+  更新：
+    arche update <page> --display-name <标题> --position <一句话作用> [--note <说明>]
+

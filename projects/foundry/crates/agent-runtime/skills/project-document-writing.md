@@ -22,10 +22,10 @@
    - 不存在时：
 
      ```bash
-     mkdir -p /work/<project-id>
-     arche clone <design_space_url> /work/<project-id>/arche \
+     mkdir -p /home/project
+     arche clone <design_space_url> /home/project \
        --branch <design_space_branch>
-     cd /work/<project-id>/arche
+     cd /home/project
      arche fetch
      arche checkout project-document-<task-id> \
        || arche checkout -b project-document-<task-id>
@@ -36,7 +36,7 @@
    - 已存在时：
 
      ```bash
-     cd /work/<project-id>/arche
+     cd /home/project
      arche fetch
      arche status
      ```
@@ -87,7 +87,7 @@
 ## 写作流程
 
 1. 按《项目文档写作说明书》准备每个章节的内容。
-2. 在 `/work/<project-id>/project-document.json` 写完整的导入文件，例如：
+2. 在 `/home/project/project-document.json` 写完整的导入文件，例如：
 
    ```json
    {
@@ -145,8 +145,8 @@
 3. 导入：
 
    ```bash
-   cd /work/<project-id>/arche
-   arche doc import project/document /work/<project-id>/project-document.json
+   cd /home/project
+   arche update project/document --json /home/project/project-document.json
    ```
 
 4. 用 `arche show project/document --format md` 检查导入结果；章节缺失、重复或顺序错误时修正 JSON 后重新导入。
@@ -164,10 +164,9 @@
 ## 校验与提交
 
 ```bash
-cd /work/<project-id>/arche
+cd /home/project
 arche status
 # 必须显示 branch: project-document-<task-id>
-arche doc check
 arche check
 arche add -A
 arche commit -m "Write the project specification"
@@ -183,14 +182,14 @@ arche push
 1. `task_get` 读取任务详情和打回原因。
 2. 确认仍在写作分支：
    ```bash
-   cd /work/<project-id>/arche
+   cd /home/project
    arche fetch
    arche checkout project-document-<task-id>
    arche pull
    arche status
    ```
 3. `arche comment list project/document --open` 读取全部未解决意见。
-4. 逐条修改 JSON 并重新 `arche doc import`；不要漏掉意见。
+4. 逐条修改 JSON 并重新执行 `arche update project/document --json <file>`；不要漏掉意见。
 5. 重新校验、`arche add -A`、`arche commit`、`arche push`。
 6. 每条已处理的意见用：
 

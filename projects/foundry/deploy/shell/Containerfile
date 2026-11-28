@@ -48,4 +48,4 @@ RUN printf '%s\n' \
       '    directory = *' \
       > /etc/gitconfig
 
-WORKDIR /work
+WORKDIR /home

@@ -239,26 +239,45 @@ mod tests {
     }
 
     #[test]
-    fn arche_skill_covers_object_kinds_and_documents() {
+    fn arche_skill_points_to_help_instead_of_duplicating_it() {
         let skill = skill("arche").expect("arche skill");
-        for kind in [
-            "Directory",
-            "File",
-            "Namespace",
-            "Class",
-            "Struct",
-            "Enum",
-            "Interface",
-            "Method",
-            "Function",
-            "Part",
-            "Mixin",
+        for topic in [
+            "arche help requirement",
+            "arche help requirement-system",
+            "arche help technical",
+            "arche help staging",
+            "arche help source",
+            "arche help remote",
         ] {
-            assert!(skill.prompt.contains(kind), "missing {kind}");
+            assert!(skill.prompt.contains(topic), "missing {topic}");
         }
-        assert!(skill.prompt.contains("documents"));
-        assert!(skill.prompt.contains("design-writing"));
-        assert!(skill.prompt.contains("arche source sync"));
-        assert!(skill.prompt.contains("变体携带数据"));
+        assert!(skill.prompt.contains("以 `arche help` 为准"));
+        assert!(!skill.prompt.contains("technical-class"));
+        assert!(!skill.prompt.contains("arche source sync"));
+        assert!(!skill.prompt.contains("变体携带数据"));
+    }
+
+    #[test]
+    fn review_skills_require_one_complete_pass() {
+        for id in [
+            "code-inspection",
+            "design-consistency",
+            "design-content-review",
+            "development-review",
+            "project-document-content-review",
+            "requirements-arche-review",
+            "style-review",
+            "test-report-review",
+        ] {
+            let skill = skill(id).expect("review skill");
+            assert!(
+                skill.prompt.contains("一次性提出所有发现"),
+                "{id} must require one complete review pass"
+            );
+            assert!(
+                skill.prompt.contains("少量问题反复提出"),
+                "{id} must explain the rework cost"
+            );
+        }
     }
 }

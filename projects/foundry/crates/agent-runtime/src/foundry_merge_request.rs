@@ -19,7 +19,7 @@ impl MergeRequestTool {
 
 #[async_trait]
 impl Tool for MergeRequestTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "merge_request".to_string(),
             description: "Create, read, merge or clean up a design-space merge request. create_for_task attaches the MR to the current task and reuses the existing MR on retry."

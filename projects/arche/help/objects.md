@@ -41,7 +41,6 @@ hash8 由参数类型和修饰符计算；参数只取类型，不含参数名�
     requirement/system/<name>              RequirementSystem
     <system>/<name>                        RequirementModule
     <module>/<name>                        RequirementFunction
-    <function>/<name>                      RequirementInteraction
 
 概念对象：
 

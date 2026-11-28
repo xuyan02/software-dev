@@ -1,5 +1,9 @@
 # 项目说明书内容审查技能
 
+## 评审完整性
+
+一次评审必须覆盖整份项目说明书：先读完全部章节，再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修改阶段反复返工。
+
 ## 目标
 
 审查 Arche 对象 `project/document`（项目说明书）的内容是否符合《项目文档写作说明书》，是否完整、一致、可度量和可执行。
@@ -18,10 +22,10 @@
 2. 用 `project` 工具读取 design_space_url、design_space_branch、git_repository，然后准备 Arche 工作区：
 
    ```bash
-   mkdir -p /work/<project-id>
-   arche clone <design_space_url> /work/<project-id>/arche \
+   mkdir -p /home/project
+   arche clone <design_space_url> /home/project \
      --branch <design_space_branch>
-   cd /work/<project-id>/arche
+   cd /home/project
    arche fetch
    arche checkout project-document-<task-id>
    arche pull
@@ -73,17 +77,16 @@
 - 每条意见用一条 Arche 评论：
 
   ```bash
-  cd /work/<project-id>/arche
+  cd /home/project
   arche comment add project/document "<章节>：<违反的说明书要求>；通过条件：<可验证的通过条件>"
   ```
 
 - 评论正文必须写明章节（例如“定位 / 不是什么”），因为 Arche 评论只挂在对象上，没有字段级锚点。
 - 只指出问题，不给修改方案；不重复已有未解决评论。
 - 不修改项目说明书正文。
-- 评论必须提交并推送到写作分支，否则 Writer 看不到：
+- 评论必须推送到写作分支，否则 Writer 看不到。评论不属于对象提交，不需要
+  `arche add` 或 `arche commit`：
   ```bash
-  arche add -A
-  arche commit -m "Project document content review comments" --author content-review
   arche push
   ```
 
@@ -96,10 +99,9 @@
      ```bash
      arche comment clear project/document
      ```
-     有变化时提交并推送：
+     有变化时直接推送；评论清理不属于对象提交，不需要 `arche add` 或
+     `arche commit`：
      ```bash
-     arche add -A
-     arche commit -m "Clear resolved project document comments"
      arche push
      ```
    - 用 `merge_request` 工具创建或刷新 MR：

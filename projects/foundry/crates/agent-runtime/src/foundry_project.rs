@@ -18,7 +18,7 @@ impl ProjectTool {
 
 #[async_trait]
 impl Tool for ProjectTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "project".to_string(),
             description: "Read project information. action=get returns the current project, \

@@ -24,7 +24,7 @@ impl ArtifactStartTool {
 
 #[async_trait]
 impl Tool for ArtifactStartTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "artifact_start".to_string(),
             description: "Start the final artifact as a long-running process inside the capsule. Returns a PID and log path; use artifact_status/logs to inspect it."
@@ -34,7 +34,7 @@ impl Tool for ArtifactStartTool {
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string", "description": "Shell command that starts the artifact" },
-                    "cwd": { "type": "string", "description": "Working directory; defaults to /work/<project>/repo" },
+                    "cwd": { "type": "string", "description": "Working directory; defaults to /home/<project>/repo" },
                     "name": { "type": "string", "description": "Artifact handle; defaults to artifact" }
                 }
             }),
@@ -77,7 +77,7 @@ impl ArtifactStatusTool {
 
 #[async_trait]
 impl Tool for ArtifactStatusTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "artifact_status".to_string(),
             description:
@@ -121,7 +121,7 @@ impl ArtifactLogsTool {
 
 #[async_trait]
 impl Tool for ArtifactLogsTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "artifact_logs".to_string(),
             description: "Read the tail of the artifact log.".to_string(),
@@ -169,7 +169,7 @@ impl ArtifactStopTool {
 
 #[async_trait]
 impl Tool for ArtifactStopTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "artifact_stop".to_string(),
             description: "Stop the artifact process started by artifact_start.".to_string(),
@@ -218,7 +218,7 @@ impl BrowserTool {
 
 #[async_trait]
 impl Tool for BrowserTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "browser".to_string(),
             description: "Operate a headless browser: goto, click, fill, press, wait, read text, and screenshot. Screenshots are returned as images for visual inspection."
@@ -336,7 +336,7 @@ impl DesktopScreenshotTool {
 
 #[async_trait]
 impl Tool for DesktopScreenshotTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "desktop_screenshot".to_string(),
             description: "Capture the desktop capsule screen and return it as an image for visual inspection."
@@ -375,7 +375,7 @@ impl DesktopInputTool {
 
 #[async_trait]
 impl Tool for DesktopInputTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "desktop_input".to_string(),
             description: "Send one mouse or keyboard event to the desktop capsule.".to_string(),
@@ -474,8 +474,8 @@ fn default_cwd(context: &ToolContext) -> String {
     context
         .project_id
         .as_deref()
-        .map(|project| format!("/work/{project}/repo"))
-        .unwrap_or_else(|| "/work".to_string())
+        .map(|_| "/home/project".to_owned())
+        .unwrap_or_else(|| "/home".to_string())
 }
 
 fn quote(value: &str) -> String {
@@ -510,15 +510,16 @@ mod tests {
     #[test]
     fn default_cwd_uses_the_project_repo() {
         let context = ToolContext {
-            agent_id: "agent".to_string(),
-            task_id: "task".to_string(),
+            run_id: "task".to_string(),
+            agent_id: Some("agent".to_string()),
+            task_id: Some("task".to_string()),
             project_id: Some("project".to_string()),
         };
-        assert_eq!(default_cwd(&context), "/work/project/repo");
+        assert_eq!(default_cwd(&context), "/home/project");
         let context = ToolContext {
             project_id: None,
             ..context
         };
-        assert_eq!(default_cwd(&context), "/work");
+        assert_eq!(default_cwd(&context), "/home");
     }
 }

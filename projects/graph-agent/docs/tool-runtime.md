@@ -23,13 +23,16 @@ pub struct ToolDefinition {
 ```
 
 ```rust
-pub enum ToolOutput {
-    Text(String),
-    Json(Value),
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+    pub images: Vec<ToolImage>,
+    pub structured: Option<Value>,
 }
 ```
 
-`Text` 只用于文本；结构化结果必须用 `Json`，不允许在文本里塞 JSON。
+`content` 是模型可读的文本结果；`structured` 保存固定节点需要的机器可读数据；
+`is_error` 表示模型可见的工具失败。
 
 ```rust
 pub struct ToolError {
@@ -188,19 +191,15 @@ LLM 节点看到固定结构：
 }
 ```
 
-## 8. Foundry 适配
+## 8. Foundry 工具
 
-`foundry-agent-runtime::graph_tools` 提供：
+工具契约由 graph-agent 定义，Foundry 只实现 `graph_agent::Tool` 并注册到
+`graph_agent::ToolRegistry`。Foundry 的 `tool` 模块只做类型转发，不再定义自己的
+工具契约或适配器。
 
-```rust
-pub fn adapt_registry(
-    registry: &foundry_agent_runtime::ToolRegistry,
-) -> Result<graph_agent::ToolRegistry, graph_agent::RegistryError>;
-```
-
-- 每个 Foundry `Tool` 包装成一个 graph-agent `Tool`；
-- Foundry 的文本输出映射为 `ToolOutput::Text`；
-- Foundry 错误映射到 graph-agent 的整型 code；
+- 工具成功返回 `ToolOutput { content, images, structured, .. }`；
+- 工具失败返回 `Err(ToolError { code, message })`；
+- `structured` 供固定节点读取机器可读结果；
 - 工具系统不包含暂停。
 
 ## 9. 暂停

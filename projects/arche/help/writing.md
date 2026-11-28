@@ -86,8 +86,5 @@ design_points：
 
 代码块 / 图表 / HTML
 
-  arche doc code add <qname> <field> --language rust "source"
-  arche doc mermaid set <qname> <field> "graph TD; A-->B;"
-  arche doc html add <qname> <field> "<b>preview</b>"
-
+用 `arche update <qname> --json <file|->` 写入；块类型分别是 code、mermaid、html。
 代码块保留 language；Mermaid 和 HTML 使用各自围栏，不写在普通文本里。

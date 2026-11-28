@@ -2,12 +2,15 @@ pub mod codec;
 pub mod comment;
 pub mod commit;
 pub mod data;
+pub mod frequency;
+pub mod function_type;
 pub mod hash;
 pub mod object;
 pub mod pack;
 pub mod priority;
 pub mod protocol;
 pub mod refs;
+pub mod requirement_check;
 
 pub use object::{construct, io, property, repo};
 pub mod snapshot;
@@ -19,12 +22,20 @@ pub mod util;
 pub use comment::{Comment, CommentStore};
 pub use commit::Commit;
 pub use data::{InputObject, OutputObject};
+pub use frequency::{
+    FREQUENCY_LEVELS, frequency_display, frequency_label, frequency_slug, parse_frequency,
+};
+pub use function_type::{
+    FUNCTION_TYPES, function_type_display, function_type_label, function_type_slug,
+    parse_function_type,
+};
 pub use hash::{CommitHash, GitCommit, Hash32, ObjectHash, SymbolHash};
 pub use io::ObjectCodec;
 pub use object::{
-    Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentList, DocumentMermaid,
-    DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectKind, ObjectList,
-    RequirementFunction, RequirementInteraction, RequirementModule, RequirementRoot,
+    Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentImage, DocumentList,
+    DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectKind,
+    ObjectList,
+    RequirementFunction, RequirementModule, RequirementRoot,
     RequirementStory, RequirementSystem, RequirementUser, Root, TechnicalDirectory, TechnicalFile,
     TechnicalModule, TechnicalRoot, TechnicalSystem,
 };

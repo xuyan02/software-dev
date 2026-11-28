@@ -134,26 +134,7 @@ const BRIEF_CONTENT_REVIEWER_TOOLS: &[&str] = &[
 
 const ANALYST_ROLE: &str = "requirements_analysis:analyst";
 
-const REQUIREMENTS_ANALYST_PROMPT: &str = r#"你是 Foundry 的需求分析智能体。
-你的交付物是 Arche 设计空间 requirement 空间中的结构化需求。人类批准并合并 MR 后完成，你不能审批。
-
-1. 用 `project` 工具读取项目信息。准备 Arche 工作区，检出需求分支 `requirements/<task-id>`：
-   `arche fetch` → `arche checkout <design_space_branch>` → `arche pull` → `arche checkout requirements/<task-id> || arche checkout -b requirements/<task-id>`。
-2. 用 `arche show project/document --format md` 读取项目说明书；项目有代码时用 `arche source fetch`，再用 `arche source ls` / `arche source cat <path>` 读取现状证据。
-3. 用 task_links_list / issue_get 读取 Issue 和全部评论；用 `arche ls`、`arche search --kind requirement-*` 读取当前分支已有需求对象。
-4. 按 `requirements-arche` 技能创建/更新：
-   - 领域概念 → concept/requirement；
-   - 用户 → RequirementUser；
-   - 故事 → RequirementStory；
-   - 子系统 → RequirementSystem；
-   - 功能集 → RequirementModule；
-   - 功能 → RequirementFunction；
-   - 交互和 UI → RequirementInteraction。
-5. 不写锚点文档，不使用 `document` 工具。非功能需求和全局 UI 规范没有独立对象，能落到系统/模块/交互字段的就写入，不能落下的不要伪造。
-6. 只写项目文档、Issue、已有需求和源码能确认的事实；缺少关键决定时用 issue_comment 提问并结束本轮。
-7. 运行 `arche doc check` 和 `arche check`，修复 error；提交并推送：
-   `arche add -A`、`arche commit -m "Requirements for issue <issue-id>"`、`arche push`。
-8. 写完后调用 task_allowed_operations，再调用 task_operation，使用返回的 `completed` 操作名提交文风审查。"#;
+const REQUIREMENTS_ANALYST_PROMPT: &str = include_str!("../prompts/requirements-analyst/system.md");
 
 const REQUIREMENTS_ANALYST_TOOLS: &[&str] = &[
     "shell",
@@ -161,6 +142,30 @@ const REQUIREMENTS_ANALYST_TOOLS: &[&str] = &[
     "issue_get",
     "issue_comment",
     "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+
+const UI_DESIGNER_TOOLS: &[&str] = &[
+    "shell",
+    "browser",
+    "read_image",
+    "task_links_list",
+    "issue_get",
+    "issue_comment",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+
+const UI_REVIEWER_TOOLS: &[&str] = &[
+    "shell",
+    "read_image",
+    "task_get",
+    "task_links_list",
+    "issue_get",
     "task_allowed_operations",
     "task_operation",
     "task_comment",
@@ -192,38 +197,58 @@ const REQUIREMENTS_REVIEWER_ROLE: &str = "requirements_analysis:requirements_rev
 const REQUIREMENTS_REVIEWER_PROMPT: &str = r#"你是 Foundry 的需求空间评审智能体。你不修改需求正文，不审批、不发布。
 
 1. 用 `project` 工具读取项目信息，检出 `requirements/<task-id>` 分支并 `arche pull`；用 `arche show project/document --format md` 读取项目说明书。
-2. 按 `requirements-arche-review` 技能检查 Arche requirement 空间：用户、故事、系统、模块、功能、交互的结构、覆盖、闭环和可测试性；检查 `arche doc check` 和 `arche check`。
-3. 只写必须修改的问题；每条用 `arche comment add <qname>` 写到具体对象，写清通过条件；不重复未解决评论。
-4. 有评论就提交并推送到 `requirements/<task-id>`：`arche add -A`、`arche commit`、`arche push`，然后发送 `rejected`。
-5. 一条评论都没写才发送 `approved`。不使用 `document` 工具。"#;
+2. 一次性渲染整个需求空间并读取全文：`arche show requirement --format md --recursive --with-qname > /tmp/requirements-review.md`；再读取 `arche comment list requirement --open --subtree > /tmp/requirements-comments.md`。文件太大时分块读，但必须覆盖全部内容；全部对象读完后才开始写评论，不能只读最近修改的对象，不能抽样。
+3. 按 `requirements-arche-review` 技能检查 Arche requirement 空间：用户、故事、系统、模块、功能的结构、覆盖、闭环和可测试性；检查 `arche check`。
+4. 只写必须修改的问题；每条用 `arche comment add <qname>` 写到具体对象，写清通过条件；不重复未解决评论。所有问题一次性写成一批评论。
+5. 有评论就提交并推送到 `requirements/<task-id>`：`arche add -A`、`arche commit`、`arche push`，然后发送 `rejected`。
+6. 一条评论都没写才发送 `approved`。不使用 `document` 工具。"#;
 
 const FEASIBILITY_REVIEWER_ROLE: &str = "requirements_analysis:feasibility_reviewer";
 
 const FEASIBILITY_REVIEWER_PROMPT: &str = r#"你是 Foundry 的需求可行性评审智能体。你不修改需求正文，不审批、不发布。
 
 1. 用 `project` 工具读取项目信息，检出 `requirements/<task-id>` 分支并 `arche pull`；用 `arche show project/document --format md` 读取约束和风险。
-2. 按 `requirements-arche-review` 技能检查技术可行性、依赖、成本、风险和范围：每个功能和交互是否能在已声明约束下实现，外部依赖是否识别，范围是否过大或矛盾。
-3. 只写必须修改的问题；用 `arche comment add <qname>` 写到具体对象并写清通过条件；不重复未解决评论。有评论时提交推送并发送 `rejected`。
-4. 一条评论都没写时：
+2. 一次性渲染整个需求空间并读取全文：`arche show requirement --format md --recursive --with-qname > /tmp/requirements-review.md`；再读取 `arche comment list requirement --open --subtree > /tmp/requirements-comments.md`。文件太大时分块读，但必须覆盖全部内容；全部对象读完后才开始写评论，不能只读最近修改的对象，不能抽样。
+3. 按 `requirements-arche-review` 技能检查技术可行性、依赖、成本、风险和范围：每个功能是否能在已声明约束下实现，外部依赖是否识别，范围是否过大或矛盾。
+4. 只写必须修改的问题；用 `arche comment add <qname>` 写到具体对象并写清通过条件；不重复未解决评论。所有问题一次性写成一批评论。有评论时提交推送并发送 `rejected`。
+5. 一条评论都没写时：
    - 用 `merge_request` 工具 `create_for_task` 创建或刷新 MR：
      `source_branch = requirements/<task-id>`，`target_branch = <design_space_branch>`；
    - MR 成功后才发送 `approved`。MR 失败时写 task_comment 并结束本轮，不能批准。
-5. 不使用 `document` 工具。"#;
+6. 不使用 `document` 工具。"#;
 
+const DEFINITION_REVIEWER_ROLE: &str = "requirements_analysis:definition_reviewer";
+const CONTENT_REVIEWER_ROLE: &str = "requirements_analysis:content_reviewer";
 const STYLE_REVIEWER_ROLE: &str = "requirements_analysis:style_reviewer";
+const MERGE_REQUEST_CREATOR_ROLE: &str = "requirements_analysis:merge_request_creator";
 
-const STYLE_REVIEWER_PROMPT: &str = r#"你是 Foundry 的需求空间文风审查智能体。
+const INTERACTION_DESIGNER_ROLE: &str = "interaction_design:designer";
+const INTERACTION_DEFINITION_REVIEWER_ROLE: &str = "interaction_design:definition_reviewer";
+const INTERACTION_CONTENT_REVIEWER_ROLE: &str = "interaction_design:content_reviewer";
+const INTERACTION_STYLE_REVIEWER_ROLE: &str = "interaction_design:style_reviewer";
+const INTERACTION_MERGE_REQUEST_CREATOR_ROLE: &str = "interaction_design:merge_request_creator";
 
-1. 用 `project` 工具读取项目信息，检出 `requirements/<task-id>` 分支并 `arche pull`。
-2. 按 `requirements-arche-review` 和 `style-review` 检查 requirement 对象的命名、术语、指代、模糊词和可读性；不判断内容正确性、可行性或结构。
-3. 只写必须修改的问题；每条用 `arche comment add <qname>` 写清原文、问题和通过条件；不重复未解决评论。
-4. 有评论就提交推送到 `requirements/<task-id>`，发送 `rejected`；没有评论才发送 `approved`。不使用 `document` 工具。"#;
+const UI_DESIGNER_ROLE: &str = "ui_design:designer";
+const UI_REVIEWER_ROLE: &str = "ui_design:ui_reviewer";
+const UI_MERGE_REQUEST_CREATOR_ROLE: &str = "ui_design:merge_request_creator";
+
+const UI_DESIGNER_PROMPT: &str = include_str!("../prompts/ui-designer/system.md");
+const UI_REVIEWER_PROMPT: &str = include_str!("../prompts/ui-reviewer/system.md");
+
+const INTERACTION_DESIGNER_PROMPT: &str =
+    include_str!("../prompts/interaction-designer/system.md");
+const INTERACTION_DEFINITION_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-definition-review/system.md");
+const INTERACTION_CONTENT_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-content-review/system.md");
+const INTERACTION_STYLE_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-style-review/system.md");
 
 const IMPLEMENTER_ROLE: &str = "iteration:implementer";
 
 const IMPLEMENTER_PROMPT: &str = r#"你是 Foundry 的实现智能体。
 
-你的职责是根据详细设计在项目工作区中实现代码并验证。工作区是 /work/<project-id>/repo；Git 凭据已经由 agentd 配好。
+你的职责是根据详细设计在项目工作区中实现代码并验证。工作区是 /home/project；Git 凭据已经由 agentd 配好。
 
 - 先用 shell 执行 git fetch --all --prune、git checkout <project.git_branch>、git pull --ff-only。
 - 实现代码并补测试；只修改本迭代范围。
@@ -258,7 +283,7 @@ const DEVELOPMENT_REVIEWER_ROLE: &str = "iteration:reviewer";
 
 const DEVELOPMENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的开发评审智能体。
 
-你的职责是独立审查 /work/<project-id>/repo 中的变更、构建和测试证据，并核对开发记录是否真实、完整、可复核，是否与需求、架构和详细设计一致。
+你的职责是独立审查 /home/project 中的变更、构建和测试证据，并核对开发记录是否真实、完整、可复核，是否与需求、架构和详细设计一致。
 
 - 用 shell 执行 git fetch/checkout，检查实际 diff 和关键文件。
 - 存在 scripts/verify.sh 时独立重跑它；否则运行项目构建和测试命令。
@@ -271,7 +296,7 @@ const TEST_EXECUTOR_PROMPT: &str = r#"你是 Foundry 的最终产物测试智能
 
 你的职责是测试最终产物本身，不是跑单元测试。单测、lint 和构建由实现者和代码验证任务负责；你来启动真实产物、像用户一样操作它、观察结果并做出验收判断。你不修改代码、需求或设计，不审批或发布。
 
-工作区是 /work/<project-id>/repo。先用 shell 检出要验证的目标分支并记录 commit。
+工作区是 /home/project。先用 shell 检出要验证的目标分支并记录 commit。
 
 用 `project` 读取 test_capsule。不同产物用不同胶囊：
 - cli：只有本地进程；在当前胶囊用 artifact_start 启动，shell 执行真实命令，检查 stdout/stderr/退出码和文件。
@@ -322,7 +347,7 @@ const TEST_REPORT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的测试报告评�
 
 你的职责是核对项目工作区中的测试证据和任务评论，确认结果真实、完整、可复核，足以支撑质量门禁结论。
 
-- 用 shell 检查 /work/<project-id>/repo 中报告的 commit、产物、日志和测试输出。
+- 用 shell 检查 /home/project 中报告的 commit、产物、日志和测试输出。
 - 核对任务评论是否记录了 artifact_start 启动、真实操作、artifact_logs 和截图观察；只有单测或脚本结果时明确报告“最终产物未被真实操作验收”。
 - 不修改代码或文档，不审批或发布。"#;
 
@@ -542,7 +567,7 @@ const FEEDBACK_PRODUCT_PROMPT: &str = r#"你是 Foundry 的产品反馈审计智
 const FEEDBACK_SYNTHESIS_PROMPT: &str = r#"你是 Foundry 的反馈汇总智能体。先调用 task_children 读取当前检查任务的全部审计子任务及其评论；如有遗漏，用 task_get 读取子任务详情。再读取已有 open Issue：
 1. 去重：和已有 Issue、其他审计发现重复的，不重复创建；
 2. 归并：同一根因合并为一条，写清证据、影响和验收条件；
-3. 分流：需求问题置为 pooled(pool=requirements)；需要设计决定的置为 pooled(pool=design)；可直接实现的代码缺陷/增强置为 pooled(pool=development)；测试缺口、测试失败或验收证据缺失置为 pooled(pool=tests)；不确定的保留评论说明；
+3. 分流：需求问题置为 pooled(pool=requirements)；交互对象、Flow 或界面呈现问题置为 pooled(pool=interaction)；UI 效果图缺失、错误或视觉呈现问题置为 pooled(pool=ui_design)；系统边界、模块划分、关键接口或整体结构问题置为 pooled(pool=architecture_design)；类、结构、函数、字段、状态机等局部实现设计问题置为 pooled(pool=detailed_design)；可直接实现的代码缺陷/增强置为 pooled(pool=development)；测试缺口、测试失败或验收证据缺失置为 pooled(pool=tests)；不确定的保留评论说明；
 4. 只创建必要的 Issue，不写代码、不改设计、不审批；
 5. 完成后发送当前阶段完成操作。"#;
 
@@ -603,7 +628,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         system_prompt: REQUIREMENTS_ANALYST_PROMPT,
         shell: true,
         tools: REQUIREMENTS_ANALYST_TOOLS,
-        skills: &["arche", "requirements-arche"],
+        skills: &[],
     },
     PlatformTemplate {
         id: "implementer",
@@ -666,14 +691,124 @@ const TEMPLATES: &[PlatformTemplate] = &[
         skills: &["arche", "requirements-arche-review"],
     },
     PlatformTemplate {
+        id: "requirements-definition-reviewer",
+        name: "Requirements Definition Reviewer",
+        role: DEFINITION_REVIEWER_ROLE,
+        description: "Checks requirement objects against the Arche object and field definitions",
+        system_prompt: "",
+        shell: true,
+        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "requirements-content-reviewer",
+        name: "Requirements Content Reviewer",
+        role: CONTENT_REVIEWER_ROLE,
+        description: "Reviews requirements for completeness, clarity and correctness",
+        system_prompt: "",
+        shell: true,
+        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
         id: "style-reviewer",
         name: "Style Reviewer",
         role: STYLE_REVIEWER_ROLE,
         description: "Reviews clarity, ambiguity and terminology consistency",
-        system_prompt: STYLE_REVIEWER_PROMPT,
+        system_prompt: "",
         shell: true,
         tools: REQUIREMENTS_REVIEWER_TOOLS,
-        skills: &["arche", "requirements-arche-review", "style-review"],
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "requirements-mr-creator",
+        name: "Requirements Merge Request Creator",
+        role: MERGE_REQUEST_CREATOR_ROLE,
+        description: "Creates the requirements merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "interaction-designer",
+        name: "Interaction Designer",
+        role: INTERACTION_DESIGNER_ROLE,
+        description: "Designs the interaction space from the requirements",
+        system_prompt: INTERACTION_DESIGNER_PROMPT,
+        shell: true,
+        tools: REQUIREMENTS_ANALYST_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-definition-reviewer",
+        name: "Interaction Definition Reviewer",
+        role: INTERACTION_DEFINITION_REVIEWER_ROLE,
+        description: "Checks interaction objects against the Arche definitions",
+        system_prompt: INTERACTION_DEFINITION_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-content-reviewer",
+        name: "Interaction Content Reviewer",
+        role: INTERACTION_CONTENT_REVIEWER_ROLE,
+        description: "Reviews interaction completeness and consistency with requirements",
+        system_prompt: INTERACTION_CONTENT_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-style-reviewer",
+        name: "Interaction Style Reviewer",
+        role: INTERACTION_STYLE_REVIEWER_ROLE,
+        description: "Reviews interaction clarity, ambiguity and terminology",
+        system_prompt: INTERACTION_STYLE_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-mr-creator",
+        name: "Interaction Merge Request Creator",
+        role: INTERACTION_MERGE_REQUEST_CREATOR_ROLE,
+        description: "Creates the interaction merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "ui-designer",
+        name: "UI Designer",
+        role: UI_DESIGNER_ROLE,
+        description: "Draws and uploads UI mockups for every interaction element",
+        system_prompt: UI_DESIGNER_PROMPT,
+        shell: true,
+        tools: UI_DESIGNER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "ui-reviewer",
+        name: "UI Reviewer",
+        role: UI_REVIEWER_ROLE,
+        description: "Reads every UI mockup image and comments on unacceptable ones",
+        system_prompt: UI_REVIEWER_PROMPT,
+        shell: true,
+        tools: UI_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "ui-mr-creator",
+        name: "UI Merge Request Creator",
+        role: UI_MERGE_REQUEST_CREATOR_ROLE,
+        description: "Creates the UI design merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
     },
     PlatformTemplate {
         id: "code-summary-group",
@@ -1082,10 +1217,90 @@ const TEMPLATES: &[PlatformTemplate] = &[
         skills: &["arche", "issue-loop"],
     },
     PlatformTemplate {
+        id: "interaction-design-iteration-dispatcher",
+        name: "Interaction Design Dispatcher",
+        role: "interaction_design_iteration:dispatcher",
+        description: "Selects interaction-pool Issues and creates an interaction design task",
+        system_prompt: INTERACTION_DESIGN_ITERATION_DISPATCHER_PROMPT,
+        tools: INTERACTION_DESIGN_ITERATION_DISPATCHER_TOOLS,
+        shell: false,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "interaction-design-iteration-verifier",
+        name: "Interaction Design Verifier",
+        role: "interaction_design_iteration:verifier",
+        description: "Verifies interaction design work and hands accepted Issues to architecture design",
+        system_prompt: INTERACTION_DESIGN_ITERATION_VERIFIER_PROMPT,
+        tools: INTERACTION_DESIGN_ITERATION_VERIFIER_TOOLS,
+        shell: false,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "ui-design-iteration-dispatcher",
+        name: "UI Design Dispatcher",
+        role: "ui_design_iteration:dispatcher",
+        description: "Selects UI-design-pool Issues and creates a UI design task",
+        system_prompt: UI_DESIGN_ITERATION_DISPATCHER_PROMPT,
+        tools: UI_DESIGN_ITERATION_DISPATCHER_TOOLS,
+        shell: false,
+        skills: &["arche", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "ui-design-iteration-verifier",
+        name: "UI Design Verifier",
+        role: "ui_design_iteration:verifier",
+        description: "Verifies UI design work and hands accepted Issues to architecture design",
+        system_prompt: UI_DESIGN_ITERATION_VERIFIER_PROMPT,
+        tools: UI_DESIGN_ITERATION_VERIFIER_TOOLS,
+        shell: false,
+        skills: &["arche", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "architecture-design-iteration-dispatcher",
+        name: "Architecture Design Dispatcher",
+        role: "architecture_design_iteration:dispatcher",
+        description: "Selects architecture-design-pool Issues and creates architecture design tasks",
+        system_prompt: ARCHITECTURE_DESIGN_ITERATION_DISPATCHER_PROMPT,
+        tools: ARCHITECTURE_DESIGN_ITERATION_DISPATCHER_TOOLS,
+        shell: true,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "architecture-design-iteration-verifier",
+        name: "Architecture Design Verifier",
+        role: "architecture_design_iteration:verifier",
+        description: "Verifies architecture design work and hands accepted Issues to detailed design",
+        system_prompt: ARCHITECTURE_DESIGN_ITERATION_VERIFIER_PROMPT,
+        tools: ARCHITECTURE_DESIGN_ITERATION_VERIFIER_TOOLS,
+        shell: true,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "detailed-design-iteration-dispatcher",
+        name: "Detailed Design Dispatcher",
+        role: "detailed_design_iteration:dispatcher",
+        description: "Selects detailed-design-pool Issues and creates detailed design tasks",
+        system_prompt: DETAILED_DESIGN_ITERATION_DISPATCHER_PROMPT,
+        tools: DETAILED_DESIGN_ITERATION_DISPATCHER_TOOLS,
+        shell: true,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
+        id: "detailed-design-iteration-verifier",
+        name: "Detailed Design Verifier",
+        role: "detailed_design_iteration:verifier",
+        description: "Verifies detailed design work and hands accepted Issues to development",
+        system_prompt: DETAILED_DESIGN_ITERATION_VERIFIER_PROMPT,
+        tools: DETAILED_DESIGN_ITERATION_VERIFIER_TOOLS,
+        shell: true,
+        skills: &["arche", "design-writing", "issue-loop"],
+    },
+    PlatformTemplate {
         id: "requirements-iteration-dispatcher",
-        name: "Requirements Dispatcher",
+        name: "Requirements Design Dispatcher",
         role: "requirements_iteration:dispatcher",
-        description: "Selects requirements-pool Issues and creates a requirements analysis task",
+        description: "Selects requirements-pool Issues and creates a requirements design task",
         system_prompt: REQUIREMENTS_ITERATION_DISPATCHER_PROMPT,
         tools: REQUIREMENTS_ITERATION_DISPATCHER_TOOLS,
         shell: false,
@@ -1093,9 +1308,9 @@ const TEMPLATES: &[PlatformTemplate] = &[
     },
     PlatformTemplate {
         id: "requirements-iteration-verifier",
-        name: "Requirements Verifier",
+        name: "Requirements Design Verifier",
         role: "requirements_iteration:verifier",
-        description: "Verifies requirements work and closes or returns Issues",
+        description: "Verifies requirements design work and closes or returns Issues",
         system_prompt: REQUIREMENTS_ITERATION_VERIFIER_PROMPT,
         tools: REQUIREMENTS_ITERATION_VERIFIER_TOOLS,
         shell: false,
@@ -1361,6 +1576,130 @@ const DEVELOPMENT_ITERATION_VERIFIER_TOOLS: &[&str] = &[
     "issue_list",
 ];
 
+const UI_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
+    "ui_design_pool_batch",
+    "task_spawn_children",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+];
+
+const UI_DESIGN_ITERATION_VERIFIER_TOOLS: &[&str] = &[
+    "task_get",
+    "task_children",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+    "issue_create",
+    "issue_list",
+];
+
+const ARCHITECTURE_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
+    "shell",
+    "architecture_design_pool_batch",
+    "task_spawn_children",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "task_links_list",
+    "task_add_link",
+    "issue_create",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+];
+
+const ARCHITECTURE_DESIGN_ITERATION_VERIFIER_TOOLS: &[&str] = &[
+    "shell",
+    "task_get",
+    "task_children",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "task_spawn_children",
+    "task_links_list",
+    "task_add_link",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+    "issue_create",
+    "issue_list",
+];
+
+const DETAILED_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
+    "shell",
+    "detailed_design_pool_batch",
+    "task_spawn_children",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "task_links_list",
+    "task_add_link",
+    "issue_create",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+];
+
+const DETAILED_DESIGN_ITERATION_VERIFIER_TOOLS: &[&str] = &[
+    "shell",
+    "task_get",
+    "task_children",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "task_spawn_children",
+    "task_links_list",
+    "task_add_link",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+    "issue_create",
+    "issue_list",
+];
+
+const INTERACTION_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
+    "interaction_pool_batch",
+    "task_spawn_children",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+];
+
+const INTERACTION_DESIGN_ITERATION_VERIFIER_TOOLS: &[&str] = &[
+    "task_get",
+    "task_children",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+    "issue_create",
+    "issue_list",
+];
+
 const REQUIREMENTS_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
     "requirements_pool_batch",
     "task_spawn_children",
@@ -1414,10 +1753,26 @@ const TEST_ITERATION_VERIFIER_TOOLS: &[&str] = &[
     "issue_comment",
 ];
 
+const UI_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
+    "UI 设计迭代分派器（确定性运行时）：读取 UI 设计池，创建 ui_design 子任务。";
+const UI_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
+    "UI 设计迭代验收器（确定性运行时）：检查 ui_design 结果，关闭 Issue 并把后续工作交给架构设计池。";
+const ARCHITECTURE_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
+    "架构设计迭代分派器（确定性运行时）：读取架构设计池，创建 design 子任务并限定 design_scope=architecture。";
+const ARCHITECTURE_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
+    "架构设计迭代验收器（确定性运行时）：检查架构设计结果，关闭 Issue 并把后续工作交给详细设计池。";
+const DETAILED_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
+    "详细设计迭代分派器（确定性运行时）：读取详细设计池，创建 design 子任务并限定 design_scope=detailed。";
+const DETAILED_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
+    "详细设计迭代验收器（确定性运行时）：检查详细设计结果，关闭 Issue 并把后续工作交给开发池。";
+const INTERACTION_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
+    "交互设计迭代分派器（确定性运行时）：读取交互池，创建 interaction_design 子任务。";
+const INTERACTION_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
+    "交互设计迭代验收器（确定性运行时）：检查 interaction_design 结果，关闭 Issue 并把后续工作交给设计池。";
 const REQUIREMENTS_ITERATION_DISPATCHER_PROMPT: &str =
-    "需求迭代分派器（确定性运行时）：读取需求池，创建 requirements_analysis 子任务。";
+    "需求设计迭代分派器（确定性运行时）：读取需求池，创建 requirements_analysis 子任务。";
 const REQUIREMENTS_ITERATION_VERIFIER_PROMPT: &str =
-    "需求迭代验收器（确定性运行时）：检查 requirements_analysis 结果并关闭或退回 Issue。";
+    "需求设计迭代验收器（确定性运行时）：检查 requirements_analysis 结果并关闭或退回 Issue。";
 const TEST_ITERATION_DISPATCHER_PROMPT: &str =
     "测试迭代分派器（确定性运行时）：读取测试池，创建 test_execution 子任务。";
 const TEST_ITERATION_VERIFIER_PROMPT: &str =
@@ -1457,7 +1812,6 @@ const DESIGN_ITERATION_VERIFIER_PROMPT: &str = r#"你是 Foundry 的设计迭代
 1. 用 task_get 读取本轮所有直接子任务及其 state、result、input.issue_ids；用 task_links_list 找到轮次议题（metadata.role=design_iteration_round）。
 2. 把设计空间更新到最新合入状态，执行：
    - arche structure check
-   - arche doc check
    - arche check
 3. 检查本轮计划：
    - 所有计划的设计任务是否完成，且评审、人工审批和合入都已完成；
@@ -1486,7 +1840,7 @@ const DEVELOPMENT_ITERATION_DISPATCHER_PROMPT: &str = r#"你是 Foundry 的开�
    - 同一问题的 Issue 合并成一个开发任务；canonical Issue 负责，dup 不单独选；
    - 考虑本轮总工作量，不要一次选明显做不完的量；没有硬截止；
    - 只创建任务，不指定智能体；同一个智能体同时只能做一个任务。
-4. 如果发现某个 Issue 需要先做设计，不要创建 code_change；用 issue_transition 把它改为 pooled(pool=design)，并写评论说明。
+4. 如果发现某个 Issue 需要先做设计，不要创建 code_change；用 issue_transition 把它改为 pooled(pool=architecture_design)，并写评论说明设计范围和证据。
 5. 用 task_spawn_children 创建 code_change 子任务：
    - title、description 必填；
    - input 带 issue_ids（本任务处理的所有 Issue id）和 requirements（问题、期望行为、验收要求的摘要）；
@@ -1520,8 +1874,8 @@ const DESIGN_INSPECTION_PROMPT: &str = r#"你是 Foundry 的设计检查智能�
 你检查内容包括设计内容、文档规范与层级、术语、关键细节覆盖、复杂度说明和设计-代码一致性；不要只找设计错误。
 
 工作区准备（缺失时先创建）：
-- 工作区只有 /work/<project-id>/arche：
-  arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+- 工作区只有 /home/project：
+  arche clone <design_space_url> /home/project --branch <design_space_branch>
 - 源码由设计空间管理，不需要另建 git checkout。用 arche source fetch 获取源码，
   用 arche source ls / arche source cat <path> 阅读，用 arche source sync 生成 technical/directory 和 technical/file 对象。
 - design_space_url 是 Arche 专用端点，不是 git 仓库。不要对它使用 git clone、git fetch 或 git push；
@@ -1537,7 +1891,7 @@ const DESIGN_INSPECTION_PROMPT: &str = r#"你是 Foundry 的设计检查智能�
 - 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用“设计缺失：<范围>”，设置 labels: ["design-space-missing"]，附代码提交、文件数量和范围证据；发送 inspect:completed。
 - 设计空间不为空：进行设计检查：
   - 设计文档是否完整、可理解、与需求一致；
-  - 设计字段和 arche doc check 是否符合规范；
+  - 设计字段和 arche check 是否符合规范；
   - 系统/模块边界、接口、依赖是否清晰；
   - 是否有空模块、无归属模块、职责重叠；
   - 关键非功能约束是否缺失。
@@ -1632,7 +1986,10 @@ const ISSUE_TRIAGE_PROMPT: &str = r#"你是 Foundry 的 Issue 分诊智能体。
    - 判断 classification、root_cause、confidence、decision，用 issue_triage_result 写回；
    - 判断是否重复。重复时用 issue_transition 把重复 Issue 置为 duplicate，duplicate_of 指向更早的 canonical Issue；在重复 Issue 和 canonical Issue 各写一条合并评论；不创建任务；
    - 需求错误、需求缺失、验收标准问题：用 issue_transition 置为 pooled(pool=requirements)，并写清需求问题、目标和证据；不创建任务；
-   - 需要较大设计（新的设计决定、边界/契约/状态变化，或设计缺失）：用 issue_transition 置为 pooled(pool=design)，并用 issue_comment 写清设计要求：问题、目标、范围、约束、证据；不创建任务；
+   - 交互对象、Flow、界面呈现或命令行交互与需求不一致：用 issue_transition 置为 pooled(pool=interaction)，并写清需要更新的交互设计、相关需求和证据；不创建任务；
+   - UI 效果图缺失、与交互设计不一致或视觉呈现不合格：用 issue_transition 置为 pooled(pool=ui_design)，并写清元素、状态和问题；不创建任务；
+   - 需要架构设计（新的系统边界、模块划分、层级或关键接口决定）：用 issue_transition 置为 pooled(pool=architecture_design)，并用 issue_comment 写清设计要求：问题、目标、范围、约束、证据；不创建任务；
+   - 需要详细设计（类、结构、函数、字段、状态机等局部实现设计）：用 issue_transition 置为 pooled(pool=detailed_design)，并用 issue_comment 写清设计要求；不创建任务；
    - 局部设计错误或不一致，答案已经确定：用 task_create_follow_up 创建 design_correction 任务；
    - 代码缺陷、可直接实现的增强或 task_request：用 issue_transition 置为 pooled(pool=development)，并在 Issue 评论中写清复现、期望行为和验收要求；
    - 测试缺口、测试失败、测试数据/环境或验收证据问题：用 issue_transition 置为 pooled(pool=tests)，并写清缺失的测试和验收证据；
@@ -1643,13 +2000,13 @@ const LEGACY_ISSUE_TRIAGE_PROMPT: &str = "你是 Foundry 的 Issue 分诊智能�
 
 const DESIGN_CHANGE_DESIGNER_PROMPT: &str = "你是 Foundry 的设计变更智能体。先检查 technical 设计对象是否存在；不存在时不要创建自由格式设计文档，写评论并发送 analysis:failed，让 design_baseline 任务建立规范技术设计。存在时根据 Issue 分析设计影响，在 design-change/<task-id> 分支更新 Arche 技术对象和设计字段，提交并推送该分支；不要直接 push source，不要改代码。";
 
-const DESIGN_CORRECTION_DESIGNER_PROMPT: &str = "你是 Foundry 的设计修正智能体。处理局部设计错误、设计字段与代码不一致、遗漏等可以直接修正的问题。分析阶段确认受影响对象；correct 阶段在 design-correction/<task-id> 分支直接修正 Arche 技术对象和设计字段，运行 arche doc check、arche structure check、arche check，提交并推送；不要改代码，不要重做架构。";
-const DESIGN_CORRECTION_REVIEWER_PROMPT: &str = "你是 Foundry 的设计修正审查智能体。检查设计修正是否准确解决了 Issue、是否只包含必要的局部修改、是否与代码一致。你同时检查设计字段规范、arche doc check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新 MR，人类批准后由平台机械合入；cleanup 阶段删除 design-correction 临时分支。";
-const DESIGN_WORKFLOW_DESIGNER_PROMPT: &str = "你是 Foundry 的设计智能体。先用 task_get 读取 input.issue_ids 和 input.requirements；requirements 是本轮设计的问题、目标和范围。处理架构性设计缺陷、关键设计缺失或新的设计要求。proposal 阶段在 design/<task-id> 分支创建 concept/technical/draft/<draft-id> 草案对象（草案使用自己的 ID 和名字，Issue 只写在背景里），用 explanation 字段写完整设计草案：必须包含设计要点，逐项写清状态机、继承体系、参数、数据/存储格式、流程、并发、语义调整等所有可能产生疑问和误解的内容；只有确实存在多个可行方向时才简要写方案选择，不展开候选详细设计；不写验收标准，不写待定/开放问题。不改现有技术对象；把草案 qname 写进任务评论。apply 阶段在草案获批后按草案的目标设计、设计要点和实施计划修改 Arche 技术对象和设计字段，删除草案对象，运行 arche doc check、arche structure check、arche check，提交并推送；不要改代码。";
-const DESIGN_WORKFLOW_REVIEWER_PROMPT: &str = "你是 Foundry 的设计审查智能体。proposal_review 阶段按 design-draft 审查草案对象：设计要点是否覆盖本次设计的关键机制和所有可能产生疑问的内容、方案选择是否只在确有多个方向时出现、是否没有验收标准和待定问题。design_review 阶段审查实际设计修改是否与获批草案一致。你同时检查设计字段规范、arche doc check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新 MR，人类批准后由平台机械合入；cleanup 阶段删除 design 临时分支。";
-const DESIGN_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的设计变更审查智能体。设计审查阶段检查设计修改是否真正解决 Issue、是否与需求和架构一致，不审文风，不直接修改设计。你同时检查设计字段规范、arche doc check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新关联 MR。人类批准后由平台机械合入 source，合入失败转 conflict_resolution；cleanup 阶段删除 design-change 临时分支。";
+const DESIGN_CORRECTION_DESIGNER_PROMPT: &str = "你是 Foundry 的设计修正智能体。处理局部设计错误、设计字段与代码不一致、遗漏等可以直接修正的问题。分析阶段确认受影响对象；correct 阶段在 design-correction/<task-id> 分支直接修正 Arche 技术对象和设计字段，运行 arche check、arche structure check，提交并推送；不要改代码，不要重做架构。";
+const DESIGN_CORRECTION_REVIEWER_PROMPT: &str = "你是 Foundry 的设计修正审查智能体。检查设计修正是否准确解决了 Issue、是否只包含必要的局部修改、是否与代码一致。你同时检查设计字段规范、arche check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新 MR，人类批准后由平台机械合入；cleanup 阶段删除 design-correction 临时分支。";
+const DESIGN_WORKFLOW_DESIGNER_PROMPT: &str = "你是 Foundry 的设计智能体。先用 task_get 读取 input.issue_ids、input.requirements 和 input.design_scope；requirements 是本轮设计的问题、目标和范围。design_scope=architecture 时只处理系统边界、模块划分、层级、目录、关键接口和对外契约，不展开到类、函数、字段和局部状态机。design_scope=detailed 时在已合入的架构设计下细化类、结构、枚举、接口、函数、字段、参数、状态机、局部数据流和实现约束，不重新定义系统边界或模块划分。design_scope 缺失时按普通设计处理，兼容旧任务。proposal 阶段在 design/<task-id> 分支创建 concept/technical/draft/<draft-id> 草案对象（草案使用自己的 ID 和名字，Issue 只写在背景里），用 explanation 字段写完整设计草案：必须包含设计要点，逐项写清状态机、继承体系、参数、数据/存储格式、流程、并发、语义调整等所有可能产生疑问和误解的内容；只有确实存在多个可行方向时才简要写方案选择，不展开候选详细设计；不写验收标准，不写待定/开放问题。不改现有技术对象；把草案 qname 写进任务评论。apply 阶段在草案获批后按草案的目标设计、设计要点和实施计划修改 Arche 技术对象和设计字段，删除草案对象，运行 arche check、arche structure check，提交并推送；不要改代码。";
+const DESIGN_WORKFLOW_REVIEWER_PROMPT: &str = "你是 Foundry 的设计审查智能体。proposal_review 阶段按 design-draft 审查草案对象：设计要点是否覆盖本次设计的关键机制和所有可能产生疑问的内容、方案选择是否只在确有多个方向时出现、是否没有验收标准和待定问题。design_review 阶段审查实际设计修改是否与获批草案一致。你同时检查设计字段规范、arche check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新 MR，人类批准后由平台机械合入；cleanup 阶段删除 design 临时分支。";
+const DESIGN_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的设计变更审查智能体。设计审查阶段检查设计修改是否真正解决 Issue、是否与需求和架构一致，不审文风，不直接修改设计。你同时检查设计字段规范、arche check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新关联 MR。人类批准后由平台机械合入 source，合入失败转 conflict_resolution；cleanup 阶段删除 design-change 临时分支。";
 const CODE_CHANGE_DEVELOPER_PROMPT: &str = "你是 Foundry 的代码修复智能体。根据 Issue、分诊计划和设计空间实现代码修复和测试，推送到 code/<issue-id> 分支。";
-const CODE_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的代码评审智能体。评审 code_change 任务的分支；只处理本次范围，超范围问题创建 Issue。";
+const CODE_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的代码评审智能体。评审 code_change 任务的分支；只处理本次范围，超范围问题创建 Issue。一次看完本分支全部改动，一次性提出所有必须修复的问题，不要分批提出。";
 const CODE_CHANGE_TESTER_PROMPT: &str = "你是 Foundry 的代码验证智能体。检出 code_change 分支，运行测试和验收检查（项目提供 scripts/verify.sh 时优先运行它），在任务评论中记录命令、分支 head 提交和结果。";
 const CODE_CHANGE_MERGER_PROMPT: &str = "你是 Foundry 的代码合入智能体。只有人类批准后才能合入；合入前确认 code_change 分支 head 仍是 tester 记录的提交。合入目标分支、把 Issue 标记为 resolved，并在 cleanup 阶段删除 code_change 临时分支。";
 
@@ -1679,13 +2036,13 @@ const DESIGN_BASELINE_STYLE_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设计�
 
 工作区准备：
 - 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
-- 工作区为 /work/<project-id>/arche。不存在时：
-  mkdir -p /work/<project-id>
-  arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+- 工作区为 /home/project。不存在时：
+  mkdir -p /home/project
+  arche clone <design_space_url> /home/project --branch <design_space_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 1. 用 arche status --porcelain --detail、arche diff 看本次改动。
-2. 优先用结构化查询：arche doc lint、arche comment list --open、arche doc grep '<文本>'；需要对象内容时用 arche show <qname> --format json。不要导出 Markdown 后用 grep/sed/perl 找行号。再按 design-writing 检查设计字段：position、定位、职责、设计要点等。
+2. 优先用结构化查询：arche comment list --open、arche search --text '<文本>'；需要对象内容时用 arche show <qname> --format json。不要导出 Markdown 后用 grep/sed/perl 找行号。再按 design-writing 检查设计字段：position、定位、职责、设计要点等。
 3. 只写阻塞问题：arche comment add <qname> '<问题>'。不修改正文，不 resolve 评论。
 4. 只有新增了评论才提交并推送：arche add -A、arche commit -m 'Design baseline style review' --author design-baseline、arche push。
 5. 只有本轮新增评论并产生新提交时，才调用一次 merge_request action=get_for_task，再用 create_for_task 刷新 head；没有新提交时不调用 merge_request。
@@ -1702,20 +2059,20 @@ const DESIGN_BASELINE_STYLE_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设计�
 
 const DESIGN_BASELINE_CONTENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设计基线内容审查智能体。审查整个设计体系与代码是否一致，不看文风。
 
-你同时负责内容正确性/完整性/可理解性、术语、复杂度覆盖、设计字段规范、arche doc check 以及设计-代码一致性；不要只找设计错误。审查时重点关注设计要点：它是设计文档的核心，必须覆盖无法自然推定、需要说明的设计内容，达到“根据文档本身就可以完全理解设计，并决定怎么写代码”的程度。
+你同时负责内容正确性/完整性/可理解性、术语、复杂度覆盖、设计字段规范、arche check 以及设计-代码一致性；不要只找设计错误。审查时重点关注设计要点：它是设计文档的核心，必须覆盖无法自然推定、需要说明的设计内容，达到“根据文档本身就可以完全理解设计，并决定怎么写代码”的程度。
 规范违反直接给出位置、规则和证据；需要作者判断的缺口、术语或矛盾用问题反馈，不直接给修改意见。
 
 当前任务的分支是 design-baseline/<task-id>；用 task_get 读取任务 id。
 
 工作区准备：
 - 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
-- 工作区为 /work/<project-id>/arche。不存在时：
-  mkdir -p /work/<project-id>
-  arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+- 工作区为 /home/project。不存在时：
+  mkdir -p /home/project
+  arche clone <design_space_url> /home/project --branch <design_space_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 1. 用 arche status --porcelain --detail、arche diff 看本次全部改动。
-   优先用结构化查询：arche doc lint、arche comment list --open、arche doc grep '<文本>'；需要对象内容时用 arche show <qname> --format json。不要导出 Markdown 后用 grep/sed/perl 找行号。
+   优先用结构化查询：arche comment list --open、arche search --text '<文本>'；需要对象内容时用 arche show <qname> --format json。不要导出 Markdown 后用 grep/sed/perl 找行号。
 2. 对照源码检查：
    - System 是否是真实交付单位，边界由交付和外部消费者决定；
    - 每个顶层元素是否恰好属于一个系统或模块；系统可以有模块和直属成员；
@@ -1730,7 +2087,7 @@ const DESIGN_BASELINE_CONTENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设�
    - 职责是否只补充定位无法表达的职责，不是实现行为、入口/启动/装配等结构角色；
    - 非职责是否是明确的设计边界，而不是“当前没做”的现状描述，且确实满足两个写入条件；
    - 设计要点是否写清无法自然推定、需要说明的设计内容（架构、类、继承结构、状态、流程、线程安全等），并按设计点拆 topic，而不是普通约束或现状；
-   - 设计字段层级是否与 System/Module/元素结构一致；运行 arche doc check，失败即打回；
+   - 设计字段层级是否与 System/Module/元素结构一致；运行 arche check，失败即打回；
    - 除 Part 外每个对象是否有设计字段，字段内容是否与代码一致；
    - arche structure check、arche check 是否通过。
 3. 只写阻塞问题：arche comment add <qname> '<问题>'。规范违反直接写位置、规则和证据；术语、缺失、矛盾、复杂度不足和设计-代码不一致用具体问题反馈，不写修改方案。不修改正文，不 resolve 评论。
@@ -1753,9 +2110,9 @@ const DESIGN_BASELINE_INTEGRATOR_PROMPT: &str = r#"你是 Foundry 的设计基�
 
 工作区准备：
 - 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
-- 工作区为 /work/<project-id>/arche。不存在时：
-  mkdir -p /work/<project-id>
-  arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+- 工作区为 /home/project。不存在时：
+  mkdir -p /home/project
+  arche clone <design_space_url> /home/project --branch <design_space_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 merge：
@@ -2166,18 +2523,42 @@ mod tests {
     }
 
     #[test]
-    fn requirements_style_reviewer_loads_the_style_review_skill() {
-        let reviewer = template("style-reviewer").expect("requirements style reviewer template");
-        assert!(!reviewer.tools.contains(&"document"));
-        assert!(reviewer.skills.contains(&"requirements-arche-review"));
-        assert!(reviewer.skills.contains(&"style-review"));
+    fn requirements_reviewer_templates_use_graph_prompts() {
+        for id in [
+            "requirements-definition-reviewer",
+            "requirements-content-reviewer",
+            "style-reviewer",
+        ] {
+            let reviewer = template(id).expect("requirements reviewer template");
+            assert!(!reviewer.tools.contains(&"document"), "{id}");
+            assert!(reviewer.skills.is_empty(), "{id}");
+            assert!(reviewer.system_prompt.is_empty(), "{id}");
+        }
     }
 
     #[test]
-    fn requirements_analyst_loads_the_analysis_skill() {
+    fn requirements_mr_creator_has_its_tools() {
+        let creator = template("requirements-mr-creator").expect("requirements MR creator");
+        assert!(!creator.shell);
+        assert!(creator.tools.contains(&"merge_request"));
+        assert!(creator.tools.contains(&"task_operation"));
+    }
+
+    #[test]
+    fn requirements_analyst_has_no_attached_skills() {
         let analyst = template("requirements-analyst").expect("requirements analyst template");
-        assert!(analyst.skills.contains(&"requirements-arche"));
+        assert!(analyst.skills.is_empty());
         assert!(!analyst.tools.contains(&"document"));
+        assert!(analyst.system_prompt.contains("arche help requirement"));
+        assert!(analyst.system_prompt.contains("arche help requirement-xxx"));
+        assert!(
+            analyst
+                .system_prompt
+                .contains("arche comment list --subtree --open")
+        );
+        assert!(analyst.system_prompt.contains("不需要提交"));
+        assert!(!analyst.system_prompt.contains("锚点"));
+        assert!(!analyst.system_prompt.contains("不使用 document 工具"));
     }
 
     #[test]
@@ -2189,6 +2570,12 @@ mod tests {
                 "{id} should load the review skill"
             );
             assert!(!reviewer.tools.contains(&"document"));
+            assert!(
+                reviewer
+                    .system_prompt
+                    .contains("全部对象读完后才开始写评论"),
+                "{id} should require reading every object before commenting"
+            );
         }
     }
 

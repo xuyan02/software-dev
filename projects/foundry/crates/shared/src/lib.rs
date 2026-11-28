@@ -275,7 +275,7 @@ pub fn default_foundry_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(CONFIG_DIR))
 }
 
-/// The persistent host directory mounted at `/work` in one agent's shell.
+/// The persistent host directory mounted at `/home` in one agent's shell.
 pub fn default_agent_workspace_dir(agent_id: &str) -> PathBuf {
     default_foundry_dir().join("workspaces").join(agent_id)
 }

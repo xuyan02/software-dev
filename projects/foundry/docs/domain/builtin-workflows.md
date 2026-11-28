@@ -1,6 +1,6 @@
 # 内置流程
 
-当前实现 44 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
+当前实现 48 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
 
 RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响应和项目退役；下表后半部分是尚未实现的计划项，落地时必须按“新增流程”更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和本文档。
 
@@ -10,9 +10,13 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 |---|---|---|---|
 | `empty` | Empty (no-op) | 不声明阶段和角色；用于测试和空 Task | 已实现 |
 | `project` | Project lifecycle | 旧项目生命周期模板（不再是根流程） | 已实现 |
-| `software_development` | Software development | 迭代式根流程：创建项目澄清、需求/设计/开发/测试四个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
+| `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/UI 设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
 | `feedback_cycle` | Continuous feedback cycle | 并行审计需求、技术设计、代码、测试和产品试用，去重后转成后续 Issue | 已实现 |
-| `requirements_iteration` | Requirements iteration | 从需求池选批，创建 `requirements_analysis` 任务，验收后关闭 Issue | 已实现 |
+| `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirements_analysis` 任务，验收后把后续工作交给交互池 | 已实现 |
+| `interaction_design_iteration` | Interaction design iteration | 从交互池选批，创建 `interaction_design` 任务，验收后把后续工作交给 UI 设计池 | 已实现 |
+| `ui_design_iteration` | UI design iteration | 从 UI 设计池选批，创建 `ui_design` 任务，验收后把后续工作交给架构设计池 | 已实现 |
+| `architecture_design_iteration` | Architecture design iteration | 从架构设计池选批，创建 `design` 任务并限定 `design_scope=architecture`，验收后把后续工作交给详细设计池 | 已实现 |
+| `detailed_design_iteration` | Detailed design iteration | 从详细设计池选批，创建 `design` 任务并限定 `design_scope=detailed`，验收后把后续工作交给开发池 | 已实现 |
 | `test_iteration` | Test iteration | 从测试池选批，创建 `test_execution` 任务，验收后关闭 Issue | 已实现 |
 | `requirements_audit` | Requirements audit | 需求反馈审计叶子流程 | 已实现 |
 | `design_audit` | Design audit | 技术设计反馈审计叶子流程 | 已实现 |
@@ -20,13 +24,13 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `test_audit` | Test audit | 测试反馈审计叶子流程 | 已实现 |
 | `product_audit` | Product audit | 产品试用反馈审计叶子流程 | 已实现 |
 | `maintenance_development` | Maintenance development | 长期运行的维护根流程；创建分诊子任务，适合已经完成生命周期、只需要持续维护的项目 | 已实现 |
-| `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求（含交互/UI）→ 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已实现 |
-| `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后进入四个 Issue 池 | 已实现 |
+| `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求 → 交互设计 → 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已实现 |
+| `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后进入六个 Issue 池 | 已实现 |
 | `goal_clarification` | 项目文档撰写 | 澄清并撰写项目文档；Clarifier → Writer → 文风 Reviewer → 内容 Reviewer → 人类合并请求审批 | 已实现 |
 | `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已实现 |
-| `requirements_analysis` | Requirements analysis | 在设计空间 requirement 空间中工作；Analyst → Style/Requirements/Feasibility Reviewer → 人类合并请求审批 | 已实现 |
-| `interaction_design` | Interaction design | 手动/legacy；交互设计已并入需求分析 | 已停用 |
-| `ui_design` | UI design | 手动/legacy；UI 设计已并入需求分析 | 已停用 |
+| `requirements_analysis` | Requirements analysis | 在设计空间 requirement 空间中工作；Analyst → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
+| `interaction_design` | Interaction design | 在设计空间 interaction 空间中工作；Designer → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
+| `ui_design` | UI design | 为每个 UI 交互元素绘制并上传效果图；Designer → UI Reviewer → 合并请求审批 | 已实现 |
 | `architecture_design` | Architecture design | 旧锚点文档流程 | 已停用 |
 | `detailed_design` | Detailed design | 旧锚点文档流程 | 已停用 |
 | `test_planning` | Test planning | 旧锚点文档流程 | 已停用 |
@@ -55,7 +59,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 ## 自主生产线与人工角色
 
 - 项目只能由人类账户创建；智能体不能创建项目。
-- `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求/设计/开发/测试四个长期迭代和分诊。澄清、需求、设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
+- `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求设计/交互设计/UI 设计/架构设计/详细设计/开发/测试七个长期迭代和分诊。澄清、需求设计、交互设计、UI 设计、架构设计、详细设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
 - `autonomous_software_development` 保留为早期完整生命周期实现；`maintenance_development` 用于只需长期维护的项目。
 - 人类只承担三类工作：创建项目、回答澄清、审批。其他撰写、实现、评审、测试、合入、发布均由平台 Agent 执行。
 - 项目设置中的“跳过所有人工审批”开启后，所有人类审批阶段自动通过，包括设计空间合并请求：
@@ -111,7 +115,8 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | Stage | 创建的子流程 | 子 Task 完成后的转移 |
 |---|---|---|
 | `goal` | `goal_clarification` | `approved` → `requirements_analysis`；失败结果 → 完成任务，`result = 'failed'` |
-| `requirements_analysis` | `requirements_analysis` | `approved` → `architecture`；交互设计和 UI 设计已在需求阶段完成；失败结果 → 完成任务，`result = 'failed'` |
+| `requirements_analysis` | `requirements_analysis` | `approved` → `interaction_design`；失败结果 → 完成任务，`result = 'failed'` |
+| `interaction_design` | `interaction_design` | `approved` → `architecture`；失败结果 → 完成任务，`result = 'failed'` |
 | `architecture` | `architecture_design` | `approved` → `detailed_design`；失败结果 → 完成任务，`result = 'failed'` |
 | `detailed_design` | `detailed_design` | `approved` → `test_planning`；失败结果 → 完成任务，`result = 'failed'` |
 | `test_planning` | `test_planning` | `approved` → `iteration`；失败结果 → 完成任务，`result = 'failed'` |
@@ -187,25 +192,42 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `work` | 第一位角色（`discoverer` / `planner` / `reviewer`） | `started`；`completed` 写 `completed = true` → `human_review` |
 | `human_review` | `acceptor` | `approved` 写 `decision = 'approved'`，完成并设置 `result = 'approved'`；`rejected` 写 `decision = 'rejected'` → `work` |
 
-`requirements_analysis` 的 `analyst` 是 agent 角色，由 Requirements Analyst 模板承接；需求写入设计空间 Arche requirement 空间，位于 `requirements/<task-id>` 分支。评审通过后由 Feasibility Reviewer 创建到 `design_space_branch` 的合并请求，人类审批合并后任务完成。它的完整链路是：
+`requirements_analysis` 的 `analyst` 是 agent 角色，由 Requirements Analyst 模板承接；需求写入设计空间 Arche requirement 空间，位于 `requirements/<task-id>` 分支。评审通过后由 Merge Request Creator 创建到 `design_space_branch` 的合并请求，人类审批合并后任务完成。它的完整链路是：
 
 ```text
 work (analyst)
+  → definition_review (definition_reviewer agent)
+  → content_review (content_reviewer agent)
   → style_review (style_reviewer agent)
-  → requirements_review (requirements_reviewer agent)
-  → feasibility_review (feasibility_reviewer agent)
-  → human_review (acceptor human)
-  → ended (result = approved)
+  → merge_request (merge_request_creator agent)
+  → ended (result = completed)
 ```
 
-每个 review stage 的 `rejected` 回到 `work`；Reviewer 用 `arche comment add` 写评审意见，Analyst 读取并解决后再提交。`human_review` 只通过合并请求审批，没有 MR 时批准会被拒绝。
+每个 review stage 的 `rejected` 回到 `work`；Reviewer 用 `arche comment add` 写评审意见，Analyst 读取并解决后再提交。
+
+`interaction_design` 与需求分析同构：Designer 在 `interaction/<task-id>` 分支写交互空间，Definition Reviewer 检查对象和字段定义，Content Reviewer 检查交互完整性和与需求的一致性，Style Reviewer 检查语言和术语，Merge Request Creator 创建到 `design_space_branch` 的合并请求。它的完整链路是：
+
+```text
+work (designer)
+  → definition_review (definition_reviewer agent)
+  → content_review (content_reviewer agent)
+  → style_review (style_reviewer agent)
+  → merge_request (merge_request_creator agent)
+  → ended (result = completed)
+```
+
+交互设计只覆盖有用户可见交互的功能；纯后台功能不建 Flow。每个 Review 的 `rejected` 回到 `work`，Designer 读取评论、修复根因并重新提交。
+
+需求设计迭代验收通过后，`requirements_iteration` 的 Verifier 不把 Issue 直接交给设计池，而是置为 `pooled(pool=interaction)`，要求先更新交互设计。`interaction_design_iteration` 验收后再交给 UI 设计池；`ui_design_iteration` 为每个交互元素补齐效果图后交给架构设计池；`architecture_design_iteration` 验收后交给详细设计池；`detailed_design_iteration` 验收后才交给开发池。这样变更总是经过需求设计 → 交互设计 → UI 设计 → 架构设计 → 详细设计 → 开发的链路。
+
+两个设计迭代都创建 `design` 子任务，通过 `input.design_scope` 区分：`architecture` 只处理系统边界、模块划分、层级和关键接口；`detailed` 在已合入架构下细化类、结构、函数、字段、状态机和局部实现约束。`design_baseline` 仍用于技术设计为空时建立基线。
 
 ## 执行方式：确定性代码优先
 
 平台按“能用代码完成就不用 LLM”执行任务：
 
 - **平台代码直接完成**：Task 状态机、阶段转移、子任务创建/等待、触发器防重叠、跳过人工审批、设计空间 MR 自动快进合入、Task Dispatcher 分配、Agent 生命周期管理。
-- **确定性运行时（不调用 LLM）**：`software_development:assessor`、`code_change:tester`、`code_change:merger`、`requirements_iteration:dispatcher`、`requirements_iteration:verifier`、`design_iteration:dispatcher`、`design_iteration:verifier`、`development_iteration:dispatcher`、`development_iteration:verifier`、`test_iteration:dispatcher`、`test_iteration:verifier`、`code_summary_group:merger`、`design_consistency_maintenance:scanner`、`release:release_manager`、`release:verifier`、`release:deployer`、`release:observer`。这些运行时代码直接读取项目、执行 git/shell/scripts、操作 Issue/任务/MR、写任务评论并发送阶段操作。
+- **确定性运行时（不调用 LLM）**：`software_development:assessor`、`code_change:tester`、`code_change:merger`、`requirements_iteration:dispatcher`、`requirements_iteration:verifier`、`interaction_design_iteration:dispatcher`、`interaction_design_iteration:verifier`、`ui_design_iteration:dispatcher`、`ui_design_iteration:verifier`、`architecture_design_iteration:dispatcher`、`architecture_design_iteration:verifier`、`detailed_design_iteration:dispatcher`、`detailed_design_iteration:verifier`、`design_iteration:dispatcher`、`design_iteration:verifier`、`development_iteration:dispatcher`、`development_iteration:verifier`、`test_iteration:dispatcher`、`test_iteration:verifier`、`code_summary_group:merger`、`design_consistency_maintenance:scanner`、`release:release_manager`、`release:verifier`、`release:deployer`、`release:observer`。这些运行时代码直接读取项目、执行 git/shell/scripts、操作 Issue/任务/MR、写任务评论并发送阶段操作。
 - **混合运行时**：`design_consistency_maintenance:integrator` 的集成 MR 创建、最终合入和 clean up，`design_baseline:integrator` 的 cleanup，以及 `design` / `design_change` / `design_correction` 审查者的 cleanup 阶段由代码完成；同一角色的设计内容审查、冲突解决等判断阶段仍走 LLM。
 - **已有确定性控制流程**：`code_summary_group:summarizer`、`design_baseline:architect` 使用专用图运行时，按固定步骤执行；内容判断仍可能调用模型。
 - **需要 LLM 的环节**：目标澄清、需求/交互/UI/架构/详细设计写作与评审、测试计划与测试报告、代码实现与代码评审、分诊、代码/设计检查、反馈审计与汇总、发布风险审批，以及各类 merge conflict 的语义解决。这些环节需要理解、创作、审查或权衡，不能仅靠固定命令完成。
@@ -273,8 +295,8 @@ setup（project_setup 智能体）
 3. `code_audit`：代码检查；
 4. `test_audit`：日常测试。
 
-四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体读取所有子任务评论，去重、归并并把后续工作分流到需求池/设计池/开发池/测试池。任一审计失败时本轮检查结果为 `failed`。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
+四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/架构设计池/详细设计池/开发池/测试池。任一审计失败时本轮检查结果为 `failed`。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
 
 触发器在创建任务前检查自己上一轮的任务：只要该任务还不是 `Completed`（包括 `Pending`、`InProgress` 和待重试的 `Failed`），本轮就跳过，避免同一触发器重叠运行。
 
-四个迭代不使用触发器。控制平面在 Issue 进入对应池时确保该池只有一个活动迭代任务：不存在就创建，处于 `waiting` 就发送 `waiting:work_arrived` 唤醒；池空时任务保持 InProgress 等待。控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。
+七个迭代不使用触发器。控制平面在 Issue 进入对应池时确保该池只有一个活动迭代任务：不存在就创建，处于 `waiting` 就发送 `waiting:work_arrived` 唤醒；池空时任务保持 InProgress 等待。控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。

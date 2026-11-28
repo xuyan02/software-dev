@@ -183,6 +183,20 @@ impl Context {
         &mut self.history
     }
 
+    /// Clear the conversation history for a self-contained subgraph.
+    ///
+    /// Nodes can save `history().clone()`, clear it, run a subgraph whose LLM
+    /// nodes must not inherit the parent conversation, and restore it after.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Replace the conversation history, typically to restore it after a
+    /// self-contained subgraph.
+    pub fn replace_history(&mut self, history: History) {
+        self.history = history;
+    }
+
     /// LLM settings for the node currently being executed.
     pub fn current_llm_config(&self) -> Result<&LlmConfig, ContextError> {
         let node = self

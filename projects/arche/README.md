@@ -33,23 +33,25 @@ Initial implementation slice:
 - HTTP server library (`arche_server::serve`) and `arche serve`;
 - SSH stdio server library (`arche_server::serve_stdio`) and `arche serve --stdio`;
 - branches and `checkout`;
-- JSON and Markdown `show --format`;
+- JSON and Markdown `show --format`, including recursive Markdown subtree export
+  with `--recursive` and `--with-qname`;
 - requirement `ui` HTML and `flow` Mermaid validation;
 - `source sync`, `source ls`, `source cat`, and `add --file` for tracked source
   files;
 - code authoring with `--file`, `--module`, and `--source` on create;
 - structure membership: `structure assign/list/unassigned/check`;
-- document coverage checks (`doc check`) and graph checks (`check`);
+- document coverage and graph checks (`check`);
 - PUSH2 bundles with incoming quarantine, fast-forward checks and ref CAS;
 - SSH forced-command and AuthorizedKeysCommand deployment scripts;
 - `commit --author` for audit trails;
 - CLI: `init [--source]`, `clone`, `remote add/show`, `push`, `fetch`, `pull`,
   `branch list/create/delete`, `checkout`, `create technical-*`,
-  `structure assign/list/unassigned/check`, `doc text/list/topic/code/mermaid/html`,
-  `doc check`, `comment add/list/resolve/clear`, `concept mkdir/create/list`,
+  `structure assign/list/unassigned/check`, `update`, `comment add/list/resolve/clear`,
+  `concept mkdir/create/list`,
   `requirement create/list`, `source fetch/checkout/worktree/status/ls/cat/sync`,
   `search`, `check`, `add [--file]`, `unstage`, `status`, `diff`,
-  `commit [--author]`, `reset`, `show --format text|json|md`, `ls`, `log`.
+  `commit [--author]`, `reset`, `show --format text|json|md
+  [--recursive] [--with-qname]`, `ls`, `log`.
 
 Foundry integration:
 
@@ -90,7 +92,7 @@ cargo test -p arche -p arche-core -p arche-client -p arche-server
 cargo run -p arche -- init /tmp/design
 cd /tmp/design
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- create technical-system app
-cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- doc text set technical/app position '应用入口。'
+cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- update technical/app --position '应用入口。'
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- add -A
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- commit -m 'add app'
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- show technical/app

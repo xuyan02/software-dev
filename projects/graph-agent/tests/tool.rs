@@ -31,7 +31,7 @@ impl Tool for EchoTool {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::new(codes::INVALID_ARGUMENTS, "missing text"))?;
-        Ok(ToolOutput::Text(text.to_owned()))
+        Ok(ToolOutput::success(text.to_owned()))
     }
 }
 
@@ -52,7 +52,8 @@ impl Tool for JsonTool {
         _arguments: Value,
         _context: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        Ok(ToolOutput::Json(json!({ "ok": true })))
+        let value = json!({ "ok": true });
+        Ok(ToolOutput::success(value.to_string()).with_structured(value))
     }
 }
 
@@ -88,10 +89,11 @@ async fn registers_definitions_and_calls_tools() {
         .call("echo", json!({ "text": "hello" }), &context)
         .await
         .unwrap();
-    assert_eq!(output, ToolOutput::Text("hello".to_owned()));
+    assert_eq!(output, ToolOutput::success("hello".to_owned()));
 
     let output = registry.call("json", json!({}), &context).await.unwrap();
-    assert_eq!(output, ToolOutput::Json(json!({ "ok": true })));
+    assert_eq!(output.content, json!({ "ok": true }).to_string());
+    assert_eq!(output.structured, Some(json!({ "ok": true })));
 
     let error = registry
         .call("missing", json!({}), &context)
@@ -166,5 +168,5 @@ async fn deterministic_nodes_call_the_same_registry() {
         .unwrap();
     assert_eq!(output.exit.as_str(), "done");
     let result: ToolOutput = serde_json::from_value(output.output).unwrap();
-    assert_eq!(result, ToolOutput::Text("from-node".to_owned()));
+    assert_eq!(result, ToolOutput::success("from-node".to_owned()));
 }

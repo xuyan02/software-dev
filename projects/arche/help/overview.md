@@ -5,8 +5,7 @@ Arche 是版本化的设计仓库。它保存技术、需求和概念设计对�
 
   arche init
   arche create ...          创建设计对象
-  arche update ...          修改对象字段（参数同 create）
-  arche doc ...             写文档字段正文
+  arche update ...          修改对象字段（参数同 create，文档字段用 --json）
   arche status              查看 worktree/index/HEAD 差异
   arche add ...             暂存
   arche commit -m "..."     提交 index
@@ -17,6 +16,9 @@ TechnicalMethod 等由使用者根据源码手工创建。source sync 只维护
 TechnicalDirectory 和 TechnicalFile。
 
 文档没有独立对象树。文档就是对象字段；show --format json|md 从字段动态生成。
+用 `arche show <qname> --format md --recursive --with-qname` 可以把整棵子树渲染成
+一个 Markdown 文件；`--with-qname` 会在每个字段和文档段落前附加 qname，不替换
+原标题。
 
 查看帮助主题：
 
@@ -30,13 +32,11 @@ TechnicalDirectory 和 TechnicalFile。
   arche help technical
   arche help requirement
   arche help requirement-user
-  arche help story
+  arche help requirement-story
   arche help requirement-system
   arche help requirement-module
   arche help requirement-function
-  arche help requirement-interaction
   arche help concept
-  arche help document
   arche help staging
   arche help source
   arche help remote

@@ -63,8 +63,8 @@ impl ServiceCapsules {
         let container = capsule.name().to_string();
         let cwd = cwd
             .map(str::to_string)
-            .or_else(|| project_id.map(|project| format!("/work/{project}/repo")))
-            .unwrap_or_else(|| "/work".to_string());
+            .or_else(|| project_id.map(|_| "/home/project".to_owned()))
+            .unwrap_or_else(|| "/home".to_string());
         let log = format!("/tmp/foundry-services/{handle}.log");
         let script = format!(
             "mkdir -p /tmp/foundry-services; cd {cwd}; nohup sh -c {command} > {log} 2>&1 & pid=$!; echo \"$pid\" > /tmp/foundry-services/{handle}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid\"; else echo 'service failed to start'; tail -n 100 {log} 2>/dev/null || true; exit 1; fi",
@@ -157,7 +157,7 @@ impl ServiceStartTool {
 
 #[async_trait]
 impl Tool for ServiceStartTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "service_start".to_string(),
             description: "Start a server/backend component in its own capsule on the shared network. Returns a hostname and URL the client capsule can reach."
@@ -169,7 +169,7 @@ impl Tool for ServiceStartTool {
                     "name": { "type": "string", "description": "Service handle, e.g. backend" },
                     "command": { "type": "string", "description": "Command that starts the server; bind 0.0.0.0" },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                    "cwd": { "type": "string", "description": "Defaults to /work/<project>/repo" },
+                    "cwd": { "type": "string", "description": "Defaults to /home/<project>/repo" },
                     "image": { "type": "string", "description": "Optional capsule image override" }
                 }
             }),
@@ -215,7 +215,7 @@ impl ServiceStatusTool {
 
 #[async_trait]
 impl Tool for ServiceStatusTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "service_status".to_string(),
             description: "Check a service capsule's process and log tail.".to_string(),
@@ -254,7 +254,7 @@ impl ServiceLogsTool {
 
 #[async_trait]
 impl Tool for ServiceLogsTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "service_logs".to_string(),
             description: "Read a service capsule log tail.".to_string(),
@@ -300,7 +300,7 @@ impl ServiceStopTool {
 
 #[async_trait]
 impl Tool for ServiceStopTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "service_stop".to_string(),
             description: "Stop and remove a service capsule.".to_string(),

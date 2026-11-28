@@ -921,24 +921,24 @@ RequirementUser
   `arche help requirement-user`。
 
 RequirementStory
-  定义：用户故事。
-  创建：arche create requirement-story --name <name>
+  定义：需求故事。
+  创建：arche create requirement-story --name <name> --display-name <故事名称>
   修改：arche update <qname> [与 create 相同的字段参数]
-  字段：preconditions, frequency, users, protagonist, description, flow,
-        functions, requirement。
-  写法见 `arche help story`。
+  字段：display_name, protagonist, supporters, preconditions, frequency,
+        narrative, functions, requirement。
+  写法见 `arche help requirement-story`。
 
-RequirementSystem / RequirementModule / RequirementFunction / RequirementInteraction
-  定义：需求空间的分层：系统 -> 模块 -> 功能 -> 交互。
+RequirementSystem / RequirementModule / RequirementFunction
+  定义：需求空间的分层：系统 -> 模块 -> 功能。
   系统：用户能够单独感知、识别和使用的一个应用；边界按用户理解决定，不按技术实现。
   创建：
     arche create requirement-system --name <name> --display-name <系统名称>
     arche create requirement-module --name <name> --parent <system> --display-name <模块名称>
-    arche create requirement-function --name <name> --parent <module>
-    arche create requirement-interaction --name <name> --parent <function>
+    arche create requirement-function --name <name> --parent <module> --display-name <功能名称> \
+      --type <operation|action|display|notification> --position "<功能定位>"
   修改：arche update <qname> [与 create 相同的字段参数]
   判断：按需求层级归属，不按代码结构。
-  写法见 `arche help requirement-system/module/function/interaction`。
+  写法见 `arche help requirement-system/module/function`。
 
 Concept
   定义：需要明确定义的领域术语。

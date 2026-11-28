@@ -19,7 +19,7 @@ impl AgentsListTool {
 
 #[async_trait]
 impl Tool for AgentsListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "agents_list".to_string(),
             description: "List this agent's project's agents with their role, enabled flag and process status."
@@ -60,7 +60,7 @@ impl AgentTemplatesListTool {
 
 #[async_trait]
 impl Tool for AgentTemplatesListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_templates_list".to_string(),
             description: "List platform agent templates for a workflow role.".to_string(),
@@ -99,7 +99,7 @@ impl AgentCreateForRoleTool {
 
 #[async_trait]
 impl Tool for AgentCreateForRoleTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_create_for_role".to_string(),
             description: "Create a new project agent from a template for an unassigned task role."
@@ -145,7 +145,7 @@ impl AgentAssignTool {
 
 #[async_trait]
 impl Tool for AgentAssignTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_assign".to_string(),
             description: "Assign an agent to an unassigned task role.".to_string(),

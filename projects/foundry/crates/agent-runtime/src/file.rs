@@ -30,7 +30,7 @@ impl ReadFileTool {
 
 #[async_trait]
 impl Tool for ReadFileTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".to_string(),
             description: "Read a text file from the agent's shell. Use `offset` and `limit` \
@@ -73,7 +73,7 @@ impl WriteFileTool {
 
 #[async_trait]
 impl Tool for WriteFileTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".to_string(),
             description: "Write a text file in the agent's shell, replacing it if it exists. \
@@ -122,7 +122,7 @@ impl EditFileTool {
 
 #[async_trait]
 impl Tool for EditFileTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".to_string(),
             description: "Replace an exact string in a text file in the agent's shell. \
@@ -363,8 +363,9 @@ mod tests {
 
     fn context() -> ToolContext {
         ToolContext {
-            agent_id: "agent".to_owned(),
-            task_id: "task".to_owned(),
+            run_id: "task".to_owned(),
+            agent_id: Some("agent".to_owned()),
+            task_id: Some("task".to_owned()),
             project_id: None,
         }
     }
@@ -378,20 +379,20 @@ mod tests {
 
         write
             .call(
-                json!({"path": "/work/a.txt", "content": "hello\nworld\n"}),
+                json!({"path": "/home/a.txt", "content": "hello\nworld\n"}),
                 &context(),
             )
             .await
             .unwrap();
         let output = read
-            .call(json!({"path": "/work/a.txt"}), &context())
+            .call(json!({"path": "/home/a.txt"}), &context())
             .await
             .unwrap();
         assert_eq!(output.content, "hello\nworld\n");
 
         edit.call(
             json!({
-                "path": "/work/a.txt",
+                "path": "/home/a.txt",
                 "old_string": "world",
                 "new_string": "rust"
             }),
@@ -399,7 +400,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(shell.content("/work/a.txt"), "hello\nrust\n");
+        assert_eq!(shell.content("/home/a.txt"), "hello\nrust\n");
     }
 
     #[tokio::test]
@@ -409,7 +410,7 @@ mod tests {
         let edit = EditFileTool::new(shell.clone());
         write
             .call(
-                json!({"path": "/work/a.txt", "content": "x\nx\n"}),
+                json!({"path": "/home/a.txt", "content": "x\nx\n"}),
                 &context(),
             )
             .await
@@ -417,7 +418,7 @@ mod tests {
 
         let error = edit
             .call(
-                json!({"path": "/work/a.txt", "old_string": "x", "new_string": "y"}),
+                json!({"path": "/home/a.txt", "old_string": "x", "new_string": "y"}),
                 &context(),
             )
             .await
@@ -426,7 +427,7 @@ mod tests {
 
         edit.call(
             json!({
-                "path": "/work/a.txt",
+                "path": "/home/a.txt",
                 "old_string": "x",
                 "new_string": "y",
                 "replace_all": true
@@ -435,7 +436,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(shell.content("/work/a.txt"), "y\ny\n");
+        assert_eq!(shell.content("/home/a.txt"), "y\ny\n");
     }
 
     #[tokio::test]
@@ -445,14 +446,14 @@ mod tests {
         let read = ReadFileTool::new(shell.clone());
         write
             .call(
-                json!({"path": "/work/a.txt", "content": "one\ntwo\nthree\n"}),
+                json!({"path": "/home/a.txt", "content": "one\ntwo\nthree\n"}),
                 &context(),
             )
             .await
             .unwrap();
         let output = read
             .call(
-                json!({"path": "/work/a.txt", "offset": 2, "limit": 1}),
+                json!({"path": "/home/a.txt", "offset": 2, "limit": 1}),
                 &context(),
             )
             .await
@@ -466,12 +467,12 @@ mod tests {
         let write = WriteFileTool::new(shell.clone());
         let edit = EditFileTool::new(shell.clone());
         write
-            .call(json!({"path": "/work/a.txt", "content": "abc"}), &context())
+            .call(json!({"path": "/home/a.txt", "content": "abc"}), &context())
             .await
             .unwrap();
         let error = edit
             .call(
-                json!({"path": "/work/a.txt", "old_string": "missing", "new_string": "x"}),
+                json!({"path": "/home/a.txt", "old_string": "missing", "new_string": "x"}),
                 &context(),
             )
             .await

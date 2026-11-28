@@ -168,7 +168,6 @@ RequirementStory
 RequirementSystem
 RequirementModule
 RequirementFunction
-RequirementInteraction
 ```
 
 ### 4.3 概念对象
@@ -893,7 +892,6 @@ RequirementRoot
 └─ system: ObjectList
    └─ modules: ObjectList
       └─ functions: ObjectList
-         └─ interactions: ObjectList
 ```
 
 ```rust
@@ -941,23 +939,33 @@ pub struct RequirementRoot {
 
 ### 9.3 RequirementStory
 
-对象名称是故事名称。格式版本为 2。
+对象名称是故事名称。格式版本为 3。
 
 | 字段 | 目标类型 | 说明 |
 |---|---|---|
+| `display_name` | `String` | 用户可见的故事名称 |
+| `protagonist` | `SymbolHash` | 主角，必须是 RequirementUser |
+| `supporters` | `Vec<SymbolHash>` | 辅助用户 qname；不含主角 |
 | `preconditions` | `DocumentList` | 前置条件 |
 | `frequency` | `u8` | 频率 |
-| `users` | `Vec<SymbolHash>` | 参与本故事的所有用户 qname |
-| `protagonist` | `SymbolHash` | 主角，`users` 中的一个用户 qname |
-| `description` | `DocumentParagraphList` | 完整用户旅程，普通段落而不是 topic |
-| `flow` | `DocumentMermaid` | 用户旅程流程图 |
+| `narrative` | `DocumentParagraphList` | 故事详情，完整情节和用户旅程，普通段落而不是 topic |
 | `functions` | `Vec<SymbolHash>` | 故事中出现过的所有功能 qname |
-| `requirement` | `DocumentList` | 每一项写满足用户的什么需求 |
+| `requirement` | `DocumentList` | 每一项写满足主角的什么需求 |
 
-`description` 必须按时间顺序写清主角如何用一系列功能完成旅程、其他用户如何配合、
-每一步的结果；`flow` 是同一旅程的流程图；`functions` 必须覆盖旅程里用到的全部功能。
-`users`、`protagonist`、`functions` 用 `arche update --ref` 写入，`flow` 用
-`arche doc mermaid set` 写入。
+`narrative` 必须按时间顺序写清主角如何用一系列功能完成旅程、其他用户如何配合、
+每一步的结果；每个与系统交互的动作都必须对应 `functions` 中的功能；电话、会议、
+手工交接等线下活动也要写，但不列功能；故事必须涵盖满足需求的全部过程，从触发、
+正常路径、结果确认到异常处理和恢复；`functions` 必须覆盖旅程里用到的全部系统
+功能。`protagonist`、`supporters`、`functions` 分别用 `--protagonist`、
+`--supporter`、`--function` 写入。
+
+主角和辅助用户按故事判定，不按用户本身固定。例如“发送快递”里快递员是主角，
+仓库管理员是辅助用户；“管理仓库货物”里角色翻转，仓库管理员是主角，快递员是
+辅助用户。故事的目的是满足主角的需求，辅助用户只帮助主角完成旅程。
+
+`frequency` 是主角经历本故事的频繁程度，不是所有用户或辅助用户的平均频率。
+底层存为 `u8`：1 `always`、2 `often`、3 `sometimes`、4 `rarely`；命令层和
+展示层使用名称。
 
 一条用户需求通常由一组故事共同满足，而不是一个故事对应一条需求。覆盖同一需求的
 故事集合必须形成闭环，覆盖正常路径、需求前问题、进行中问题和完成后问题，并为每个
@@ -992,6 +1000,7 @@ pub modules: ObjectHash, // ObjectList
 
 格式版本为 2。围绕一个需求概念的一组功能，完成与该概念相关的功能闭环，例如
 “账户管理”。`name` 是 qname 的本地 key，`display_name` 是用户可见的模块名称。
+名称和 `position` 都具有概括性，不列举模块内的具体功能。
 
 | 字段 | 目标类型 |
 |---|---|
@@ -1004,42 +1013,37 @@ v1 的 `core_concept`、`included_concepts`、`concept_relations`、`boundary` �
 
 ### 9.6 RequirementFunction
 
-用户与系统的一次有意义的交互，或系统自身的一次有意义的动作；标准是产生有意义的
-系统数据变化或信息展示，例如“创建单据”。对象名称是功能名称。
+格式版本为 2。功能是系统能力的最基本单位；每执行一次功能，形成一次完整的用户与
+系统之间的信息流动。按发起者和流向分为四类：
+
+- 操作：用户发起，用户 → 系统；
+- 动作：系统发起，系统 → 系统；
+- 展示：用户发起，系统 → 用户；
+- 通知：系统发起，系统 → 用户。
+
+判断依据：独立产生信息流动（用户可感知的状态改变或信息展示），且不可再拆分成
+更小的功能。`name` 是 qname 的本地 key，`display_name` 是用户可见的功能名称。
 
 | 字段 | 目标类型 |
 |---|---|
-| `initiator` | `DocumentText` |
-| `system_change` | `DocumentParagraphList` |
-| `preconditions` | `DocumentParagraphList` |
-| `feedback` | `DocumentText` |
-| `description` | `DocumentParagraphList` |
-| `flow` | `DocumentMermaid` |
-| `interactions` | `ObjectList` |
+| `display_name` | `String` |
+| `type` | `u8` |
+| `position` | `DocumentText` |
+| `preconditions` | `DocumentList` |
+| `inputs` | `DocumentList` |
+| `outputs` | `DocumentList` |
+| `effects` | `DocumentList` |
 
-- `flow` 是一个 Mermaid 对象，qname 为 `<function>/flow`；
-- 交互是显式对象，不从 Mermaid 解析；
-- 交互列表顺序就是流程图顺序。
-
-### 9.7 RequirementInteraction
-
-用户对系统的一次操作或观察、或系统的一次通知，本身可能不产生有意义的系统变化，
-例如“填写单据名称”；若干次交互共同构成一次功能。对象名称是交互名称。
-
-| 字段 | 目标类型 |
-|---|---|
-| `description` | `DocumentParagraphList` |
-| `ui` | `DocumentParagraphList` |
-
-UI 图直接挂在交互下：
-
-```text
-<interaction>/ui
-<interaction>/ui#a1b2c3d4    DocumentHtml
-<interaction>/ui#e5f60718    DocumentHtml
-```
-
-不建 `RequirementUi` 对象。
+- `type` 底层存为 `u8`：1 操作、2 动作、3 展示、4 通知；命令层和展示层使用
+  `operation`、`action`、`display`、`notification`；
+- `position` 用一句简短的话描述功能作用，例如“创建一个新订单”；
+- `preconditions` 是列表：操作和展示写系统执行前必须满足的条件，动作和通知写
+  触发条件；没有前置条件时省略；
+- `inputs` 是列表：操作和展示写用户需要填写的信息；动作和通知必须为空；没有
+  输入信息时省略；
+- `outputs` 是列表：操作写完成后的用户反馈，展示和通知写用户看到的信息；
+  动作必须为空；
+- `effects` 是列表：操作和动作写导致的系统状态改变；展示和通知必须为空。
 
 ## 10. 概念空间
 
@@ -1154,7 +1158,6 @@ TechnicalClass
 TechnicalClass/position
 TechnicalClass/responsibilities#a1b2c3d4
 TechnicalClass/usage#e5f60718
-RequirementInteraction/ui#9021abcd
 ```
 
 ## 12. 存储格式
@@ -1245,7 +1248,9 @@ PAK2 包含对象、符号和提交记录。读取时优先 loose file，找不�
 - GC 从 refs 和 Root 出发计算可达对象；
 - 删除不可达对象、符号、提交；
 - 评论不在对象图中，不参与 GC；
-- repack 把 loose records 收进 pack；
+- repack 把 loose records 和已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose
+  records；已经只有一个 pack 且没有 loose records 时不重写；
+- push、clone、fetch 成功后自动 repack；失败只记录日志，不影响已经完成的传输；
 - 未引用但已校验的上传记录由 GC 回收。
 
 ## 13. 工作区、暂存和源码
@@ -1277,12 +1282,12 @@ PAK2 包含对象、符号和提交记录。读取时优先 loose file，找不�
 
 ### 13.3 源码 worktree
 
-- `.arche/source` 是 bare Git clone；
-- 根目录 `.git` 是指向 `.arche/source/worktrees/root` 的文件；
-- `.arche/` 通过 `.arche/source/info/exclude` 隐藏；
+- 根目录 `.git` 是普通非裸 Git 仓库的元数据目录；
+- 源码文件直接位于仓库根目录，与 `.arche/` 并存；
+- `.arche/` 通过 `.git/info/exclude` 和 `.gitignore` 隐藏；
 - hooks、submodule 自动执行禁用；
-- `source fetch` 更新 bare clone 并创建/复用 worktree；
-- `source checkout` 更新 `source-head`；
+- `source fetch` 初始化或 fetch 普通非裸仓库；
+- `source checkout` 更新源码 HEAD；
 - `source sync` 对齐 File/Directory 对象与源码树；
 - `source changes` 输出 A/M/D/R；
 - `source ls/cat/log/status` 保留；
@@ -1418,7 +1423,7 @@ arche ls --documents
 arche ls --design
 ```
 
-文档搜索不再使用 `documents` 树；`arche doc grep` 保留为 `arche search --text` 的便捷命令。
+文档搜索不再使用 `documents` 树；使用 `arche search --text`。
 
 ## 16. 校验
 
@@ -1434,6 +1439,8 @@ arche ls --design
 - 继承、接口、混入、extends、on 不能成环；
 - 结构关系自动计入显式依赖；
 - 字段目标类型符合 schema；
+- 设计对象缺少设计字段；
+- 单段文本和 topic 标题不含换行；
 - `DocumentList` 项类型正确；
 - `DocumentTopic.body` 必须是 `DocumentParagraphList`；
 - 概念引用能解析；
@@ -1442,7 +1449,7 @@ arche ls --design
 - 流程图是 Mermaid；
 - 文档 HTML/Mermaid 格式合法。
 
-`arche doc lint` 保留参数、返回值、字段格式等规则检查。
+`arche check` 保留参数、返回值、字段格式等规则检查。
 
 ## 17. CLI
 
@@ -1471,10 +1478,13 @@ arche create <kind> --name <name> [options]
 arche update <qname> [与 create 相同的字段选项]
 arche rm <qname> [--force] [--recursive]
 arche dep add/rm/list
-arche show <qname> [--source] [--staged] [--format text|json|md]
+arche show <qname> [--source] [--staged] [--format text|json|md] [--recursive] [--with-qname]
 arche ls [...]
 arche search ...
 ```
+
+`--recursive` 只与 `--format md` 连用，把整棵子树渲染成一个 Markdown 文档；
+`--with-qname` 在每个字段和文档段落前附加 qname，不替换原标题。
 
 `kind` 使用 v2 类型名，例如：
 
@@ -1490,26 +1500,10 @@ concept
 
 ### 17.3 文档内容
 
-```bash
-arche doc text add <target> --text <text>
-arche doc text set <qname> --text <text>
-arche doc list add <target>
-arche doc list item add <target> --text <text>
-arche doc topic add <target> --title <text>
-arche doc paragraph add <target>
-arche doc code add/set <target/qname> [--language <lang>] --text <text>
-arche doc mermaid add/set <target/qname> --text <text>
-arche doc html add/set <target/qname> --text <text>
-arche doc show <qname> [--format text|json|md]
-arche doc import --file <path>
-arche doc grep <pattern>
-arche doc lint
-arche doc layout
-arche doc check
-arche batch --file <path>
-```
-
-参数和返回值仍使用 `DocumentList`、`DocumentText`。
+文档字段通过 `arche update <qname> --json <file|->` 写入，字段类型仍使用
+`DocumentText`、`DocumentList`、`DocumentParagraphList` 等。`arche search --text
+<pattern>` 搜索文档内容，`arche check` 校验文档和对象。批量写入使用
+`arche batch --file <path>`。
 
 ### 17.4 结构
 
@@ -1600,11 +1594,11 @@ arche repack
 | 文档评论 | 独立评论存储，按 target 挂接，不进入对象图 |
 | 概念空间 | 三个目录 + 一个 `Concept` 类型 + 文字 relations |
 | 需求锚点文档 | 需求对象树 |
-| `doc import` / JSON / Markdown | 对象字段投影的 JSON / Markdown |
-| `doc grep/lint/check` | `arche search --text` / `arche doc lint` / `arche check` |
-| `doc layout` | schema 字段顺序和投影顺序 |
+| JSON / Markdown | 对象字段投影的 JSON / Markdown，用 `arche update --json` 写入 |
+| 文档搜索 | `arche search --text` |
+| 文档校验 | `arche check` |
 | `batch` 计划 | `arche batch --file`，格式升级到 v2 |
-| `doc comment` | `arche comment` |
+| 评论 | `arche comment` |
 | 暂存/add/reset/diff/status/commit | 保留 |
 | `add --file/--directory` | 保留 |
 | `status --porcelain` | 保留 |
@@ -1708,8 +1702,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 
 ### 20.3 需求和概念技能
 
-- 需求分析、交互设计、UI 设计技能改为写入需求对象；
-- 交互设计使用 `RequirementFunction.flow` Mermaid 和 `RequirementInteraction.ui` HTML；
+- 需求分析技能改为写入需求对象；
 - 概念写作技能区分 `concept/domain`、`concept/requirement`、`concept/technical`；
 - 同名概念必须建立 link 并写清差异。
 
@@ -1794,7 +1787,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 **2026-11-24 补充**：
 
 - 创作能力补齐：`create` 支持 `--file`、`--module`、`--source`；新增
-  `structure assign/list/unassigned/check`、`doc check`、`comment clear`、
+  `structure assign/list/unassigned/check`、`arche check`、`comment clear`、
   `commit --author`、`source ls`、`source cat`。
 - PUSH2 bundle、`incoming/` quarantine、fast-forward 检查和 ref CAS 已落地；
   `deploy/` 提供 SSH forced command 和 AuthorizedKeysCommand。
@@ -1814,8 +1807,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 - `TechnicalVariable`、`TechnicalConstant`、`TechnicalMember`、`TechnicalProperty`、`TechnicalEnumValue`、`TechnicalArgument`、`TechnicalReturnValue`；
 - `DocumentText`、`DocumentList`、`DocumentParagraphList`、`DocumentTopic`、`DocumentMermaid`、`DocumentHtml`；
 - 技术、需求和概念的文档字段写入与类型校验；
-- 需求用户、故事、系统、模块、功能、交互对象；
-- `RequirementFunction.flow` 和 `RequirementInteraction.ui`；
+- 需求用户、故事、系统、模块、功能对象；
 - 独立评论存储、按 target 查询、解决和 check；
 - 三个概念目录、同名概念；
 - `search`、`check`、`show --format text|json|md`；
@@ -1904,9 +1896,9 @@ Arche 内部**不提供源码 AST 解析**：
 
 还需要：
 
-- `doc code add/set`；
-- `doc import` 和 batch envelope；
-- `doc grep`、`doc lint`、`doc layout`；
+- `arche update --json` 写入所有文档字段；
+- batch envelope；
+- `arche search --text` 和统一的 `arche check`；
 - `show --format json` 输出完整对象字段和文档内容，而不只是字段引用；
 - `arche log` 展示提交快照；
 - `arche check` 的完整 schema 校验；

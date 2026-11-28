@@ -28,6 +28,7 @@
 mod agent;
 mod context;
 mod graph;
+mod graph_node;
 mod id;
 mod llm;
 mod message;
@@ -41,6 +42,7 @@ mod variable;
 pub use agent::{Agent, AgentOutput};
 pub use context::{Context, ContextError, History};
 pub use graph::{Edge, Graph, GraphBuilder, GraphError, GraphOutput};
+pub use graph_node::GraphNode;
 pub use id::{NodeId, TransitionIndex};
 pub(crate) use llm::LlmNodeAdapter;
 pub use llm::{
@@ -53,6 +55,7 @@ pub use openai::{OpenAiCompatibleConfig, OpenAiCompatibleModel, context_window_f
 pub use scripted::ScriptedModel;
 pub use template::{PromptTemplate, TemplateError};
 pub use tool::{
-    RegistryError, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry, codes,
+    RegistryError, Tool, ToolContext, ToolDefinition, ToolError, ToolImage, ToolOutput,
+    ToolRegistry, codes,
 };
 pub use variable::{MapSource, VariableError, VariablePath, VariableSource};

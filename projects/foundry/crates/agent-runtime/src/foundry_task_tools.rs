@@ -23,7 +23,7 @@ impl TasksReadyListTool {
 
 #[async_trait]
 impl Tool for TasksReadyListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "tasks_ready_list".to_string(),
             description:
@@ -158,7 +158,7 @@ impl TaskStartTool {
 
 #[async_trait]
 impl Tool for TaskStartTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_start".to_string(),
             description:
@@ -200,7 +200,7 @@ impl TasksListTool {
 
 #[async_trait]
 impl Tool for TasksListTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "tasks_list".to_string(),
             description: "List tasks in the current project, optionally filtered.".to_string(),
@@ -253,7 +253,7 @@ impl TaskGetTool {
 
 #[async_trait]
 impl Tool for TaskGetTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_get".to_string(),
             description: "Read one task with actors, role specs, operations and comments."
@@ -295,7 +295,7 @@ impl TaskAllowedOperationsTool {
 
 #[async_trait]
 impl Tool for TaskAllowedOperationsTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_allowed_operations".to_string(),
             description: "List the operations the current account may send on a task.".to_string(),
@@ -336,7 +336,7 @@ impl TaskOperationTool {
 
 #[async_trait]
 impl Tool for TaskOperationTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_operation".to_string(),
             description: "Send a stage-qualified task operation such as clarification:completed or content_review:approved.".to_string(),
@@ -395,7 +395,7 @@ impl TaskCommentTool {
 
 #[async_trait]
 impl Tool for TaskCommentTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_comment".to_string(),
             description: "Add a comment to a task.".to_string(),
@@ -452,7 +452,7 @@ impl TaskHistoryTool {
 
 #[async_trait]
 impl Tool for TaskHistoryTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_history".to_string(),
             description: "Read a task's operation history.".to_string(),
@@ -493,7 +493,7 @@ impl TaskAddLinkTool {
 
 #[async_trait]
 impl Tool for TaskAddLinkTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_add_link".to_string(),
             description: "Add a link from a task to an Issue, document or URL.".to_string(),
@@ -545,7 +545,7 @@ impl TaskRemoveLinkTool {
 
 #[async_trait]
 impl Tool for TaskRemoveLinkTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_remove_link".to_string(),
             description: "Remove a link from a task.".to_string(),
@@ -590,7 +590,7 @@ impl TaskAssignAgentTool {
 
 #[async_trait]
 impl Tool for TaskAssignAgentTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_assign_agent".to_string(),
             description: "Assign an agent to a task role.".to_string(),
@@ -672,7 +672,7 @@ impl TaskSpawnChildrenTool {
 
 #[async_trait]
 impl Tool for TaskSpawnChildrenTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_spawn_children".to_string(),
             description: "Create child tasks under the current task. Each child carries its own immutable input. Set sequential=true to chain dependencies and run one child at a time."
@@ -740,7 +740,7 @@ impl TaskChildrenTool {
 
 #[async_trait]
 impl Tool for TaskChildrenTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_children".to_string(),
             description: "List the direct child tasks of a task, including each child's comments. Defaults to the current task."
@@ -761,6 +761,8 @@ impl Tool for TaskChildrenTool {
                 .map_err(|_| ToolError::InvalidArguments("invalid task_id".to_string()))?,
             None => context
                 .task_id
+                .as_deref()
+                .ok_or_else(|| ToolError::InvalidArguments("missing current task_id".to_string()))?
                 .parse::<Uuid>()
                 .map_err(|_| ToolError::InvalidArguments("invalid current task_id".to_string()))?,
         };
@@ -800,7 +802,7 @@ impl TaskCreateFollowUpTool {
 
 #[async_trait]
 impl Tool for TaskCreateFollowUpTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_create_follow_up".to_string(),
             description: "Create a design follow-up task under the project root and make it \
@@ -860,7 +862,7 @@ impl TaskBindActorTool {
 
 #[async_trait]
 impl Tool for TaskBindActorTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_bind_actor".to_string(),
             description: "Bind an active human project member to a human task role. \

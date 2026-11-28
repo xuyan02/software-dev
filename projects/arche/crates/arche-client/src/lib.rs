@@ -10,25 +10,33 @@ use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bund
 use arche_core::protocol::{local_refs, read_ref_file, record_files};
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
 
+fn repack_quiet(repo: &Repository, context: &str) {
+    if let Err(error) = repo.repack() {
+        eprintln!("arche: repack after {context} failed: {error:#}");
+    }
+}
+
 pub fn push(repo: &Repository, force: bool) -> Result<()> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     if is_http(remote_url) {
-        return http_push(repo, remote_url, force);
+        http_push(repo, remote_url, force)?;
+    } else if is_ssh(remote_url) {
+        ssh_push(repo, remote_url, force)?;
+    } else {
+        let remote = Repository::open(remote_url)?;
+        for name in ["objects", "symbols", "commits", "packs"] {
+            copy_tree(&repo.dir().join(name), &remote.dir().join(name))?;
+        }
+        let branch = repo.current_branch()?;
+        let name = format!("refs/heads/{branch}");
+        let head = repo.head_commit()?;
+        let expected = remote.ref_hash(&name)?;
+        remote.update_ref_checked(&name, expected, head, force)?;
+        let merged = remote.import_comments(&repo.export_comments()?, false)?;
+        repo.replace_comments(&merged)?;
+        repack_quiet(&remote, "local push");
     }
-    if is_ssh(remote_url) {
-        return ssh_push(repo, remote_url, force);
-    }
-    let remote = Repository::open(remote_url)?;
-    for name in ["objects", "symbols", "commits"] {
-        copy_tree(&repo.dir().join(name), &remote.dir().join(name))?;
-    }
-    let branch = repo.current_branch()?;
-    let name = format!("refs/heads/{branch}");
-    let head = repo.head_commit()?;
-    let expected = remote.ref_hash(&name)?;
-    remote.update_ref_checked(&name, expected, head, force)?;
-    let merged = remote.import_comments(&repo.export_comments()?, false)?;
-    repo.replace_comments(&merged)?;
+    repack_quiet(repo, "push");
     Ok(())
 }
 
@@ -36,20 +44,19 @@ pub fn fetch(repo: &Repository) -> Result<()> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     if is_http(remote_url) {
         http_fetch(repo, remote_url)?;
-        return Ok(());
-    }
-    if is_ssh(remote_url) {
+    } else if is_ssh(remote_url) {
         ssh_fetch(repo, remote_url)?;
-        return Ok(());
+    } else {
+        let remote = Repository::open(remote_url)?;
+        for name in ["objects", "symbols", "commits", "packs"] {
+            copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
+        }
+        let branch = repo.current_branch()?;
+        let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
+        repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+        repo.import_comments(&remote.export_comments()?, true)?;
     }
-    let remote = Repository::open(remote_url)?;
-    for name in ["objects", "symbols", "commits"] {
-        copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
-    }
-    let branch = repo.current_branch()?;
-    let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
-    repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
-    repo.import_comments(&remote.export_comments()?, true)?;
+    repack_quiet(repo, "fetch");
     Ok(())
 }
 
@@ -105,13 +112,14 @@ pub fn clone_from(
         repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
         repo.set_head(&branch)?;
         repo.adopt_commit(hash)?;
+        repack_quiet(&repo, "clone");
         return Repository::open(&path);
     }
 
     let remote = Repository::open(remote_path)?;
     let branch = branch.unwrap_or(&remote.current_branch()?).to_owned();
     let repo = Repository::init_with_source(&path, remote.source_url())?;
-    for name in ["objects", "symbols", "commits"] {
+    for name in ["objects", "symbols", "commits", "packs"] {
         copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
     }
     let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
@@ -123,6 +131,7 @@ pub fn clone_from(
     }
     repo.adopt_commit(remote_head)?;
     repo.set_remote(remote_path)?;
+    repack_quiet(&repo, "clone");
     Repository::open(&path)
 }
 

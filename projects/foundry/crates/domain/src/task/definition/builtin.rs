@@ -11,6 +11,7 @@ const REQUIREMENTS_DISCOVERY: &str = include_str!("../definitions/requirements_d
 const REQUIREMENTS_ANALYSIS: &str = include_str!("../definitions/requirements_analysis.json");
 const INTERACTION_DESIGN: &str = include_str!("../definitions/interaction_design.json");
 const UI_DESIGN: &str = include_str!("../definitions/ui_design.json");
+const UI_DESIGN_ITERATION: &str = include_str!("../definitions/ui_design_iteration.json");
 const ARCHITECTURE_DESIGN: &str = include_str!("../definitions/architecture_design.json");
 const DETAILED_DESIGN: &str = include_str!("../definitions/detailed_design.json");
 const TEST_PLANNING: &str = include_str!("../definitions/test_planning.json");
@@ -47,6 +48,12 @@ const CODE_AUDIT: &str = include_str!("../definitions/code_audit.json");
 const TEST_AUDIT: &str = include_str!("../definitions/test_audit.json");
 const PRODUCT_AUDIT: &str = include_str!("../definitions/product_audit.json");
 const REQUIREMENTS_ITERATION: &str = include_str!("../definitions/requirements_iteration.json");
+const INTERACTION_DESIGN_ITERATION: &str =
+    include_str!("../definitions/interaction_design_iteration.json");
+const ARCHITECTURE_DESIGN_ITERATION: &str =
+    include_str!("../definitions/architecture_design_iteration.json");
+const DETAILED_DESIGN_ITERATION: &str =
+    include_str!("../definitions/detailed_design_iteration.json");
 const TEST_ITERATION: &str = include_str!("../definitions/test_iteration.json");
 const AUTONOMOUS_SOFTWARE_DEVELOPMENT: &str =
     include_str!("../definitions/autonomous_software_development.json");
@@ -131,8 +138,24 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("product_audit", "Product audit", PRODUCT_AUDIT),
     (
         "requirements_iteration",
-        "Requirements iteration",
+        "Requirements design iteration",
         REQUIREMENTS_ITERATION,
+    ),
+    (
+        "interaction_design_iteration",
+        "Interaction design iteration",
+        INTERACTION_DESIGN_ITERATION,
+    ),
+    ("ui_design_iteration", "UI design iteration", UI_DESIGN_ITERATION),
+    (
+        "architecture_design_iteration",
+        "Architecture design iteration",
+        ARCHITECTURE_DESIGN_ITERATION,
+    ),
+    (
+        "detailed_design_iteration",
+        "Detailed design iteration",
+        DETAILED_DESIGN_ITERATION,
     ),
     ("test_iteration", "Test iteration", TEST_ITERATION),
     (
@@ -188,8 +211,6 @@ pub const DISABLED_WORKFLOWS: &[&str] = &[
     "iteration",
     "architecture_design",
     "detailed_design",
-    "interaction_design",
-    "ui_design",
     "test_planning",
 ];
 

@@ -3353,11 +3353,10 @@ fn element_kind_label(kind: &str) -> &str {
         "document-mermaid" => "流程图",
         "document-html" => "HTML 预览",
         "requirement-user" => "需求用户",
-        "requirement-story" => "需求故事",
+        "requirement-story" => "故事",
         "requirement-system" => "需求系统",
         "requirement-module" => "需求模块",
         "requirement-function" => "需求功能",
-        "requirement-interaction" => "交互",
         other => other,
     }
 }
@@ -3634,7 +3633,7 @@ pub fn design_space_element(detail: &DesignSpaceDetail, source_url: &str) -> Str
                 r#"<div class="ds-empty">该系统或模块还没有关联设计文档。</div>"#.to_string()
             }
             None => {
-                r#"<div class="ds-empty">尚未为该元素编写设计。可在本地使用 <code>arche doc</code> 补充。</div>"#
+                r#"<div class="ds-empty">尚未为该元素编写设计。可在本地使用 <code>arche update --json</code> 补充。</div>"#
                     .to_string()
             }
         }
@@ -4277,8 +4276,7 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
     'requirement-story': '故事',
     'requirement-system': '系统',
     'requirement-module': '模块',
-    'requirement-function': '功能',
-    'requirement-interaction': '交互'
+    'requirement-function': '功能'
   };
   const shortName = (name) => { const parts = String(name).split(/::|\//); return parts[parts.length - 1] || String(name); };
   const skeletonQnames = new Set([

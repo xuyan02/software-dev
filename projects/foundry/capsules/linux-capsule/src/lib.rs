@@ -326,7 +326,7 @@ impl LinuxCapsule {
     }
 
     /// Headless capsule using a specific base image with a persistent host
-    /// directory mounted at `/work`. The directory is created if missing and
+    /// directory mounted at `/home`. The directory is created if missing and
     /// survives container replacement.
     pub async fn headless_with_image_and_workspace(
         image: impl Into<String>,
@@ -335,7 +335,7 @@ impl LinuxCapsule {
         Self::headless_with_image_workspace_and_labels(image, workspace, Vec::new()).await
     }
 
-    /// Headless capsule with a persistent `/work` directory and extra labels.
+    /// Headless capsule with a persistent `/home` directory and extra labels.
     pub async fn headless_with_image_workspace_and_labels(
         image: impl Into<String>,
         workspace: impl Into<std::path::PathBuf>,
@@ -346,7 +346,7 @@ impl LinuxCapsule {
             image: image.into(),
             volumes: vec![VolumeMount {
                 host: workspace.into(),
-                container: "/work".to_string(),
+                container: "/home".to_string(),
             }],
             labels,
             ..LinuxCapsuleSpec::default()
@@ -354,7 +354,7 @@ impl LinuxCapsule {
         .await
     }
 
-    /// Desktop capsule with a persistent `/work` directory and extra labels.
+    /// Desktop capsule with a persistent `/home` directory and extra labels.
     /// Screenshot and input are available through the desktop sidecar.
     pub async fn desktop_with_image_workspace_and_labels(
         image: impl Into<String>,
@@ -367,7 +367,7 @@ impl LinuxCapsule {
             app: Vec::new(),
             volumes: vec![VolumeMount {
                 host: workspace.into(),
-                container: "/work".to_string(),
+                container: "/home".to_string(),
             }],
             labels,
             ..LinuxCapsuleSpec::default()
@@ -786,8 +786,8 @@ mod tests {
         let spec = LinuxCapsuleSpec {
             mode: LinuxCapsuleMode::Headless,
             volumes: vec![VolumeMount {
-                host: Path::new("/home/agent/workspaces/one").to_path_buf(),
-                container: "/work".to_string(),
+                host: Path::new("/home/agent/homespaces/one").to_path_buf(),
+                container: "/home".to_string(),
             }],
             ..LinuxCapsuleSpec::default()
         };
@@ -801,7 +801,7 @@ mod tests {
             None,
         );
         let joined = args.join(" ");
-        assert!(joined.contains("-v /home/agent/workspaces/one:/work:rw"));
+        assert!(joined.contains("-v /home/agent/homespaces/one:/home:rw"));
     }
 
     #[test]

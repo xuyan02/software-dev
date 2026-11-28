@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::hash::{GitCommit, ObjectHash, SymbolHash};
 use crate::source::{SourcePath, SourceSpan};
@@ -16,15 +17,16 @@ pub mod repo;
 
 pub(crate) const OBJECT_VERSION: u8 = 1;
 
-/// Per-kind object format version. RequirementUser, RequirementStory and
-/// RequirementModule have a v2, RequirementSystem has a v3; every other kind
-/// keeps the original version.
+/// Per-kind object format version. RequirementUser and RequirementModule have
+/// a v2; RequirementStory and RequirementSystem have a v3;
+/// RequirementFunction has a v6; every other kind keeps the original version.
 pub(crate) fn object_version(kind: ObjectKind) -> u8 {
     match kind {
-        ObjectKind::RequirementUser
-        | ObjectKind::RequirementStory
-        | ObjectKind::RequirementModule => 2,
-        ObjectKind::RequirementSystem => 3,
+        ObjectKind::RequirementUser | ObjectKind::RequirementModule => 2,
+        ObjectKind::RequirementStory | ObjectKind::RequirementSystem => 3,
+        ObjectKind::RequirementFunction => 6,
+        ObjectKind::Root => 2,
+        ObjectKind::InteractionElement => 2,
         _ => OBJECT_VERSION,
     }
 }
@@ -45,13 +47,13 @@ pub enum ObjectKind {
     DocumentCode,
     DocumentMermaid,
     DocumentHtml,
+    DocumentImage,
     Concept,
     RequirementUser,
     RequirementStory,
     RequirementSystem,
     RequirementModule,
     RequirementFunction,
-    RequirementInteraction,
     TechnicalDirectory,
     TechnicalFile,
     TechnicalLayer,
@@ -73,6 +75,13 @@ pub enum ObjectKind {
     TechnicalReturnValue,
     ProjectRoot,
     ProjectDocument,
+    InteractionRoot,
+    InteractionSystemRoot,
+    InteractionFlowRoot,
+    InteractionSystem,
+    InteractionElement,
+    InteractionFlow,
+    InteractionFlowDirectory,
 }
 
 impl ObjectKind {
@@ -98,7 +107,6 @@ impl ObjectKind {
             Self::RequirementSystem => 18,
             Self::RequirementModule => 19,
             Self::RequirementFunction => 20,
-            Self::RequirementInteraction => 21,
             Self::TechnicalDirectory => 22,
             Self::TechnicalFile => 23,
             Self::TechnicalLayer => 24,
@@ -120,6 +128,14 @@ impl ObjectKind {
             Self::TechnicalReturnValue => 40,
             Self::ProjectRoot => 41,
             Self::ProjectDocument => 42,
+            Self::InteractionRoot => 43,
+            Self::InteractionSystemRoot => 44,
+            Self::InteractionFlowRoot => 45,
+            Self::InteractionSystem => 46,
+            Self::InteractionElement => 53,
+            Self::InteractionFlow => 54,
+            Self::InteractionFlowDirectory => 55,
+            Self::DocumentImage => 56,
         }
     }
 
@@ -145,7 +161,6 @@ impl ObjectKind {
             18 => Self::RequirementSystem,
             19 => Self::RequirementModule,
             20 => Self::RequirementFunction,
-            21 => Self::RequirementInteraction,
             22 => Self::TechnicalDirectory,
             23 => Self::TechnicalFile,
             24 => Self::TechnicalLayer,
@@ -167,6 +182,14 @@ impl ObjectKind {
             40 => Self::TechnicalReturnValue,
             41 => Self::ProjectRoot,
             42 => Self::ProjectDocument,
+            43 => Self::InteractionRoot,
+            44 => Self::InteractionSystemRoot,
+            45 => Self::InteractionFlowRoot,
+            46 => Self::InteractionSystem,
+            53 => Self::InteractionElement,
+            54 => Self::InteractionFlow,
+            55 => Self::InteractionFlowDirectory,
+            56 => Self::DocumentImage,
             _ => bail!("unknown object kind tag {tag}"),
         })
     }
@@ -187,13 +210,13 @@ impl ObjectKind {
             Self::DocumentCode => "DocumentCode",
             Self::DocumentMermaid => "DocumentMermaid",
             Self::DocumentHtml => "DocumentHtml",
+            Self::DocumentImage => "DocumentImage",
             Self::Concept => "Concept",
             Self::RequirementUser => "RequirementUser",
             Self::RequirementStory => "RequirementStory",
             Self::RequirementSystem => "RequirementSystem",
             Self::RequirementModule => "RequirementModule",
             Self::RequirementFunction => "RequirementFunction",
-            Self::RequirementInteraction => "RequirementInteraction",
             Self::TechnicalDirectory => "TechnicalDirectory",
             Self::TechnicalFile => "TechnicalFile",
             Self::TechnicalLayer => "TechnicalLayer",
@@ -215,6 +238,13 @@ impl ObjectKind {
             Self::TechnicalReturnValue => "TechnicalReturnValue",
             Self::ProjectRoot => "ProjectRoot",
             Self::ProjectDocument => "ProjectDocument",
+            Self::InteractionRoot => "InteractionRoot",
+            Self::InteractionSystemRoot => "InteractionSystemRoot",
+            Self::InteractionFlowRoot => "InteractionFlowRoot",
+            Self::InteractionSystem => "InteractionSystem",
+            Self::InteractionElement => "InteractionElement",
+            Self::InteractionFlow => "InteractionFlow",
+            Self::InteractionFlowDirectory => "InteractionFlowDirectory",
         }
     }
 }
@@ -270,6 +300,531 @@ pub struct ProjectDocument {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionRoot {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash, // Root qname
+    system: ObjectHash,
+    flow: ObjectHash,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionSystemRoot {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    systems: Vec<ObjectHash>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionFlowRoot {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    directories: Vec<ObjectHash>,
+    flows: Vec<ObjectHash>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionFlowDirectory {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    directories: Vec<ObjectHash>,
+    flows: Vec<ObjectHash>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionSystem {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    requirement_system: SymbolHash,
+    medium: u8,
+    top_level: Vec<ObjectHash>,
+    entry: SymbolHash,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum InteractionElementKind {
+    #[default]
+    Button = 0,
+    Link = 1,
+    Text = 2,
+    Image = 3,
+    Badge = 4,
+    Avatar = 5,
+    Progress = 6,
+    Chart = 7,
+    Divider = 8,
+    TextInput = 9,
+    NumberInput = 10,
+    PasswordInput = 11,
+    Textarea = 12,
+    Select = 13,
+    Combobox = 14,
+    Checkbox = 15,
+    RadioGroup = 16,
+    Switch = 17,
+    DatePicker = 18,
+    DateRangePicker = 19,
+    TimePicker = 20,
+    Slider = 21,
+    FileUpload = 22,
+    RichTextEditor = 23,
+    CodeEditor = 24,
+    Table = 25,
+    List = 26,
+    Tree = 27,
+    Pagination = 28,
+    Page = 29,
+    Panel = 30,
+    Dialog = 31,
+    Menu = 32,
+    Notification = 33,
+    Tooltip = 34,
+    Command = 35,
+    Mode = 36,
+}
+
+impl InteractionElementKind {
+    pub const ALL: [Self; 37] = [
+        Self::Button,
+        Self::Link,
+        Self::Text,
+        Self::Image,
+        Self::Badge,
+        Self::Avatar,
+        Self::Progress,
+        Self::Chart,
+        Self::Divider,
+        Self::TextInput,
+        Self::NumberInput,
+        Self::PasswordInput,
+        Self::Textarea,
+        Self::Select,
+        Self::Combobox,
+        Self::Checkbox,
+        Self::RadioGroup,
+        Self::Switch,
+        Self::DatePicker,
+        Self::DateRangePicker,
+        Self::TimePicker,
+        Self::Slider,
+        Self::FileUpload,
+        Self::RichTextEditor,
+        Self::CodeEditor,
+        Self::Table,
+        Self::List,
+        Self::Tree,
+        Self::Pagination,
+        Self::Page,
+        Self::Panel,
+        Self::Dialog,
+        Self::Menu,
+        Self::Notification,
+        Self::Tooltip,
+        Self::Command,
+        Self::Mode,
+    ];
+
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.tag() == tag)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Button => "button",
+            Self::Link => "link",
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Badge => "badge",
+            Self::Avatar => "avatar",
+            Self::Progress => "progress",
+            Self::Chart => "chart",
+            Self::Divider => "divider",
+            Self::TextInput => "text-input",
+            Self::NumberInput => "number-input",
+            Self::PasswordInput => "password-input",
+            Self::Textarea => "textarea",
+            Self::Select => "select",
+            Self::Combobox => "combobox",
+            Self::Checkbox => "checkbox",
+            Self::RadioGroup => "radio-group",
+            Self::Switch => "switch",
+            Self::DatePicker => "date-picker",
+            Self::DateRangePicker => "date-range-picker",
+            Self::TimePicker => "time-picker",
+            Self::Slider => "slider",
+            Self::FileUpload => "file-upload",
+            Self::RichTextEditor => "rich-text-editor",
+            Self::CodeEditor => "code-editor",
+            Self::Table => "table",
+            Self::List => "list",
+            Self::Tree => "tree",
+            Self::Pagination => "pagination",
+            Self::Page => "page",
+            Self::Panel => "panel",
+            Self::Dialog => "dialog",
+            Self::Menu => "menu",
+            Self::Notification => "notification",
+            Self::Tooltip => "tooltip",
+            Self::Command => "command",
+            Self::Mode => "mode",
+        }
+    }
+
+    pub fn from_str(text: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == text)
+    }
+
+    pub const fn is_container(self) -> bool {
+        matches!(
+            self,
+            Self::Page
+                | Self::Panel
+                | Self::Dialog
+                | Self::Menu
+                | Self::Notification
+                | Self::Tooltip
+        )
+    }
+
+    pub const fn requires_display_name(self) -> bool {
+        matches!(self, Self::Page | Self::Panel | Self::Dialog)
+    }
+
+    /// Whether this element is rendered by a UI rather than by a CLI.
+    pub const fn is_ui(self) -> bool {
+        !matches!(self, Self::Command | Self::Mode)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandParameterKind {
+    #[default]
+    Argument,
+    Option,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandParameter {
+    pub name: String,
+    pub kind: CommandParameterKind,
+    pub description: String,
+    pub required: bool,
+    pub value_name: Option<String>,
+    pub default: Option<String>,
+    pub multiple: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionElementCommon {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    display_name: String,
+    position: String,
+    notes: Vec<String>,
+    children: Vec<ObjectHash>,
+    ui_mockups: ObjectHash, // DocumentParagraphList
+}
+
+macro_rules! define_element_data {
+    ($( $variant:ident => $ty:ident { $( $field:ident : $fty:ty ),* $(,)? } ),+ $(,)?) => {
+        $(
+            #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+            #[serde(default, deny_unknown_fields)]
+            pub struct $ty {
+                $( pub $field: $fty, )*
+            }
+        )+
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum InteractionElementData {
+            $( $variant($ty), )+
+        }
+
+        impl InteractionElementData {
+            pub fn kind(&self) -> InteractionElementKind {
+                match self {
+                    $( Self::$variant(_) => InteractionElementKind::$variant, )+
+                }
+            }
+
+            pub fn to_json(&self) -> String {
+                match self {
+                    $( Self::$variant(value) => serde_json::to_string(value)
+                        .unwrap_or_else(|_| "{}".to_owned()), )+
+                }
+            }
+
+            pub fn from_json(kind: InteractionElementKind, text: &str) -> Result<Self> {
+                match kind {
+                    $( InteractionElementKind::$variant => {
+                        Ok(Self::$variant(serde_json::from_str(text)?))
+                    } )+
+                }
+            }
+
+            pub fn default_for(kind: InteractionElementKind) -> Self {
+                match kind {
+                    $( InteractionElementKind::$variant => Self::$variant($ty::default()), )+
+                }
+            }
+        }
+    };
+}
+
+define_element_data! {
+    Button => InteractionButtonData { text: String },
+    Link => InteractionLinkData { text: String },
+    Text => InteractionTextData { content: String },
+    Image => InteractionImageData {},
+    Badge => InteractionBadgeData { text: String },
+    Avatar => InteractionAvatarData {},
+    Progress => InteractionProgressData {
+        label: Option<String>,
+        value_description: String,
+    },
+    Chart => InteractionChartData {
+        chart_type: String,
+        data_description: String,
+        axes_description: Option<String>,
+    },
+    Divider => InteractionDividerData { orientation: Option<String> },
+    TextInput => InteractionTextInputData {
+        label: String,
+        placeholder: Option<String>,
+        required: Option<bool>,
+        default: Option<String>,
+        validation: Option<String>,
+    },
+    NumberInput => InteractionNumberInputData {
+        label: String,
+        placeholder: Option<String>,
+        required: Option<bool>,
+        default: Option<String>,
+        min: Option<i64>,
+        max: Option<i64>,
+        step: Option<i64>,
+        validation: Option<String>,
+    },
+    PasswordInput => InteractionPasswordInputData {
+        label: String,
+        placeholder: Option<String>,
+        required: Option<bool>,
+        validation: Option<String>,
+    },
+    Textarea => InteractionTextareaData {
+        label: String,
+        placeholder: Option<String>,
+        required: Option<bool>,
+        default: Option<String>,
+        rows: Option<u32>,
+        validation: Option<String>,
+    },
+    Select => InteractionSelectData {
+        label: String,
+        options_description: String,
+        multiple: Option<bool>,
+        required: Option<bool>,
+        default: Option<String>,
+        placeholder: Option<String>,
+    },
+    Combobox => InteractionComboboxData {
+        label: String,
+        options_description: String,
+        multiple: Option<bool>,
+        required: Option<bool>,
+        default: Option<String>,
+        placeholder: Option<String>,
+    },
+    Checkbox => InteractionCheckboxData {
+        label: String,
+        default: Option<bool>,
+        required: Option<bool>,
+    },
+    RadioGroup => InteractionRadioGroupData {
+        label: String,
+        options_description: String,
+        required: Option<bool>,
+        default: Option<String>,
+    },
+    Switch => InteractionSwitchData {
+        label: String,
+        default: Option<bool>,
+    },
+    DatePicker => InteractionDatePickerData {
+        label: String,
+        placeholder: Option<String>,
+        format: String,
+        required: Option<bool>,
+        validation: Option<String>,
+    },
+    DateRangePicker => InteractionDateRangePickerData {
+        label: String,
+        format: String,
+        required: Option<bool>,
+        validation: Option<String>,
+    },
+    TimePicker => InteractionTimePickerData {
+        label: String,
+        placeholder: Option<String>,
+        format: String,
+        required: Option<bool>,
+        validation: Option<String>,
+    },
+    Slider => InteractionSliderData {
+        label: String,
+        min: i64,
+        max: i64,
+        step: Option<i64>,
+        default: Option<i64>,
+    },
+    FileUpload => InteractionFileUploadData {
+        label: String,
+        accept: Vec<String>,
+        max_size: Option<u64>,
+        multiple: Option<bool>,
+        required: Option<bool>,
+    },
+    RichTextEditor => InteractionRichTextEditorData {
+        label: String,
+        placeholder: Option<String>,
+        required: Option<bool>,
+        toolbar: Vec<String>,
+        validation: Option<String>,
+    },
+    CodeEditor => InteractionCodeEditorData {
+        label: String,
+        language: Option<String>,
+        required: Option<bool>,
+        validation: Option<String>,
+    },
+    Table => InteractionTableData {
+        columns: Vec<String>,
+        data_description: String,
+        selection: Option<String>,
+    },
+    List => InteractionListData {
+        data_description: String,
+        item_description: String,
+        selection: Option<String>,
+    },
+    Tree => InteractionTreeData {
+        data_description: String,
+        node_description: String,
+        selection: Option<String>,
+    },
+    Pagination => InteractionPaginationData { page_size: u32 },
+    Page => InteractionPageData {},
+    Panel => InteractionPanelData {},
+    Dialog => InteractionDialogData { modal: bool },
+    Menu => InteractionMenuData {},
+    Notification => InteractionNotificationData {},
+    Tooltip => InteractionTooltipData { anchor: String },
+    Command => InteractionCommandData {
+        parameters: Vec<CommandParameter>,
+        subcommands: Vec<String>,
+    },
+    Mode => InteractionModeData {
+        prompt_text: String,
+        commands: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionElement {
+    common: InteractionElementCommon,
+    data: InteractionElementData,
+}
+
+impl Default for InteractionElementData {
+    fn default() -> Self {
+        Self::Button(InteractionButtonData::default())
+    }
+}
+
+impl InteractionElementData {
+    pub fn has_field(&self, name: &str) -> bool {
+        let text = |value: &str| !value.trim().is_empty();
+        match (self, name) {
+            (Self::Button(v), "text") => text(&v.text),
+            (Self::Link(v), "text") => text(&v.text),
+            (Self::Text(v), "content") => text(&v.content),
+            (Self::Badge(v), "text") => text(&v.text),
+            (Self::Progress(v), "value_description") => text(&v.value_description),
+            (Self::Chart(v), "chart_type") => text(&v.chart_type),
+            (Self::Chart(v), "data_description") => text(&v.data_description),
+            (Self::TextInput(v), "label") => text(&v.label),
+            (Self::NumberInput(v), "label") => text(&v.label),
+            (Self::PasswordInput(v), "label") => text(&v.label),
+            (Self::Textarea(v), "label") => text(&v.label),
+            (Self::Select(v), "label") => text(&v.label),
+            (Self::Select(v), "options_description") => text(&v.options_description),
+            (Self::Combobox(v), "label") => text(&v.label),
+            (Self::Combobox(v), "options_description") => text(&v.options_description),
+            (Self::Checkbox(v), "label") => text(&v.label),
+            (Self::RadioGroup(v), "label") => text(&v.label),
+            (Self::RadioGroup(v), "options_description") => text(&v.options_description),
+            (Self::Switch(v), "label") => text(&v.label),
+            (Self::DatePicker(v), "label") => text(&v.label),
+            (Self::DatePicker(v), "format") => text(&v.format),
+            (Self::DateRangePicker(v), "label") => text(&v.label),
+            (Self::DateRangePicker(v), "format") => text(&v.format),
+            (Self::TimePicker(v), "label") => text(&v.label),
+            (Self::TimePicker(v), "format") => text(&v.format),
+            (Self::Slider(v), "label") => text(&v.label),
+            (Self::Slider(_), "min" | "max") => true,
+            (Self::FileUpload(v), "label") => text(&v.label),
+            (Self::RichTextEditor(v), "label") => text(&v.label),
+            (Self::CodeEditor(v), "label") => text(&v.label),
+            (Self::Table(v), "columns") => !v.columns.is_empty(),
+            (Self::Table(v), "data_description") => text(&v.data_description),
+            (Self::List(v), "data_description") => text(&v.data_description),
+            (Self::List(v), "item_description") => text(&v.item_description),
+            (Self::Tree(v), "data_description") => text(&v.data_description),
+            (Self::Tree(v), "node_description") => text(&v.node_description),
+            (Self::Pagination(_), "page_size") => true,
+            (Self::Mode(v), "prompt_text") => text(&v.prompt_text),
+            _ => false,
+        }
+    }
+}
+
+impl InteractionElement {
+    pub fn new(common: InteractionElementCommon, data: InteractionElementData) -> Self {
+        Self { common, data }
+    }
+
+    pub fn data(&self) -> &InteractionElementData {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut InteractionElementData {
+        &mut self.data
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionFlow {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash,
+    function: SymbolHash,
+    elements: Vec<ObjectHash>,
+    description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TechnicalSystem {
     qname: SymbolHash,
     name: SymbolHash,
@@ -321,6 +876,7 @@ pub struct Root {
     technical: ObjectHash,   // TechnicalRoot
     requirement: ObjectHash, // RequirementRoot
     concept: ObjectHash,     // ConceptDirectory
+    interaction: ObjectHash, // InteractionRoot
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -390,6 +946,15 @@ pub struct DocumentHtml {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentImage {
+    qname: SymbolHash,
+    name: SymbolHash,
+    parent: SymbolHash, // owner object qname
+    media_type: String,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Concept {
     qname: SymbolHash,
     name: SymbolHash,
@@ -417,15 +982,15 @@ pub struct RequirementUser {
 pub struct RequirementStory {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,        // RequirementRoot qname
+    parent: SymbolHash, // RequirementRoot qname
+    display_name: String,
     preconditions: ObjectHash, // DocumentList
     frequency: u8,
-    description: ObjectHash, // DocumentParagraphList: one continuous user journey
+    narrative: ObjectHash, // DocumentParagraphList: the detailed story narrative
     requirement: ObjectHash, // DocumentList: each item names the user need it satisfies
-    users: Vec<SymbolHash>,  // Vec<RequirementUser qname>: every user in the story
+    supporters: Vec<SymbolHash>, // Vec<RequirementUser qname>: users other than the protagonist
     functions: Vec<SymbolHash>, // Vec<RequirementFunction qname>: every function used
     protagonist: SymbolHash, // RequirementUser qname: whose need the story serves
-    flow: ObjectHash,        // DocumentMermaid: the story flow chart
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -454,23 +1019,14 @@ pub struct RequirementModule {
 pub struct RequirementFunction {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,        // RequirementModule qname
-    flow: ObjectHash,          // DocumentMermaid
-    interactions: ObjectHash,  // ObjectList<RequirementInteraction>
-    initiator: ObjectHash,     // DocumentText
-    system_change: ObjectHash, // DocumentParagraphList
-    preconditions: ObjectHash, // DocumentParagraphList
-    feedback: ObjectHash,      // DocumentText
-    description: ObjectHash,   // DocumentParagraphList
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RequirementInteraction {
-    qname: SymbolHash,
-    name: SymbolHash,
-    parent: SymbolHash,      // RequirementFunction qname
-    description: ObjectHash, // DocumentParagraphList
-    ui: ObjectHash,          // DocumentParagraphList
+    parent: SymbolHash, // RequirementModule qname
+    display_name: String,
+    function_type: u8,         // 1 operation, 2 action, 3 display, 4 notification
+    position: ObjectHash,      // DocumentText
+    preconditions: ObjectHash, // DocumentList
+    inputs: ObjectHash,        // DocumentList
+    outputs: ObjectHash,       // DocumentList
+    effects: ObjectHash,       // DocumentList
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -768,13 +1324,13 @@ pub enum Object {
     DocumentCode(DocumentCode),
     DocumentMermaid(DocumentMermaid),
     DocumentHtml(DocumentHtml),
+    DocumentImage(DocumentImage),
     Concept(Concept),
     RequirementUser(RequirementUser),
     RequirementStory(RequirementStory),
     RequirementSystem(RequirementSystem),
     RequirementModule(RequirementModule),
     RequirementFunction(RequirementFunction),
-    RequirementInteraction(RequirementInteraction),
     TechnicalDirectory(TechnicalDirectory),
     TechnicalFile(TechnicalFile),
     TechnicalLayer(TechnicalLayer),
@@ -796,6 +1352,13 @@ pub enum Object {
     TechnicalReturnValue(TechnicalReturnValue),
     ProjectRoot(ProjectRoot),
     ProjectDocument(ProjectDocument),
+    InteractionRoot(InteractionRoot),
+    InteractionSystemRoot(InteractionSystemRoot),
+    InteractionFlowRoot(InteractionFlowRoot),
+    InteractionSystem(InteractionSystem),
+    InteractionElement(InteractionElement),
+    InteractionFlow(InteractionFlow),
+    InteractionFlowDirectory(InteractionFlowDirectory),
 }
 
 impl Object {
@@ -815,13 +1378,13 @@ impl Object {
             Self::DocumentCode(_) => ObjectKind::DocumentCode,
             Self::DocumentMermaid(_) => ObjectKind::DocumentMermaid,
             Self::DocumentHtml(_) => ObjectKind::DocumentHtml,
+            Self::DocumentImage(_) => ObjectKind::DocumentImage,
             Self::Concept(_) => ObjectKind::Concept,
             Self::RequirementUser(_) => ObjectKind::RequirementUser,
             Self::RequirementStory(_) => ObjectKind::RequirementStory,
             Self::RequirementSystem(_) => ObjectKind::RequirementSystem,
             Self::RequirementModule(_) => ObjectKind::RequirementModule,
             Self::RequirementFunction(_) => ObjectKind::RequirementFunction,
-            Self::RequirementInteraction(_) => ObjectKind::RequirementInteraction,
             Self::TechnicalDirectory(_) => ObjectKind::TechnicalDirectory,
             Self::TechnicalFile(_) => ObjectKind::TechnicalFile,
             Self::TechnicalLayer(_) => ObjectKind::TechnicalLayer,
@@ -843,6 +1406,13 @@ impl Object {
             Self::TechnicalReturnValue(_) => ObjectKind::TechnicalReturnValue,
             Self::ProjectRoot(_) => ObjectKind::ProjectRoot,
             Self::ProjectDocument(_) => ObjectKind::ProjectDocument,
+            Self::InteractionRoot(_) => ObjectKind::InteractionRoot,
+            Self::InteractionSystemRoot(_) => ObjectKind::InteractionSystemRoot,
+            Self::InteractionFlowRoot(_) => ObjectKind::InteractionFlowRoot,
+            Self::InteractionSystem(_) => ObjectKind::InteractionSystem,
+            Self::InteractionElement(_) => ObjectKind::InteractionElement,
+            Self::InteractionFlow(_) => ObjectKind::InteractionFlow,
+            Self::InteractionFlowDirectory(_) => ObjectKind::InteractionFlowDirectory,
         }
     }
 
@@ -862,13 +1432,13 @@ impl Object {
             Self::DocumentCode(value) => value.qname,
             Self::DocumentMermaid(value) => value.qname,
             Self::DocumentHtml(value) => value.qname,
+            Self::DocumentImage(value) => value.qname,
             Self::Concept(value) => value.qname,
             Self::RequirementUser(value) => value.qname,
             Self::RequirementStory(value) => value.qname,
             Self::RequirementSystem(value) => value.qname,
             Self::RequirementModule(value) => value.qname,
             Self::RequirementFunction(value) => value.qname,
-            Self::RequirementInteraction(value) => value.qname,
             Self::TechnicalDirectory(value) => value.qname,
             Self::TechnicalFile(value) => value.qname,
             Self::TechnicalLayer(value) => value.qname,
@@ -890,6 +1460,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.qname,
             Self::ProjectRoot(value) => value.qname,
             Self::ProjectDocument(value) => value.qname,
+            Self::InteractionRoot(value) => value.qname,
+            Self::InteractionSystemRoot(value) => value.qname,
+            Self::InteractionFlowRoot(value) => value.qname,
+            Self::InteractionSystem(value) => value.qname,
+            Self::InteractionElement(value) => value.common.qname,
+            Self::InteractionFlow(value) => value.qname,
+            Self::InteractionFlowDirectory(value) => value.qname,
         }
     }
 
@@ -961,9 +1538,8 @@ impl Object {
             }
             Self::RequirementStory(value) => {
                 opt_ref(f, &mut value.preconditions);
-                opt_ref(f, &mut value.description);
+                opt_ref(f, &mut value.narrative);
                 opt_ref(f, &mut value.requirement);
-                opt_ref(f, &mut value.flow);
             }
             Self::RequirementSystem(value) => {
                 opt_ref(f, &mut value.modules);
@@ -975,17 +1551,11 @@ impl Object {
                 opt_ref(f, &mut value.position);
             }
             Self::RequirementFunction(value) => {
-                opt_ref(f, &mut value.flow);
-                opt_ref(f, &mut value.interactions);
-                opt_ref(f, &mut value.initiator);
-                opt_ref(f, &mut value.system_change);
+                opt_ref(f, &mut value.position);
                 opt_ref(f, &mut value.preconditions);
-                opt_ref(f, &mut value.feedback);
-                opt_ref(f, &mut value.description);
-            }
-            Self::RequirementInteraction(value) => {
-                opt_ref(f, &mut value.description);
-                opt_ref(f, &mut value.ui);
+                opt_ref(f, &mut value.inputs);
+                opt_ref(f, &mut value.outputs);
+                opt_ref(f, &mut value.effects);
             }
             Self::TechnicalDirectory(value) => {
                 opt_ref(f, &mut value.children);
@@ -1087,10 +1657,30 @@ impl Object {
             Self::TechnicalReturnValue(value) => opt_ref(f, &mut value.position),
             Self::ProjectRoot(value) => opt_ref(f, &mut value.document),
             Self::ProjectDocument(value) => opt_ref(f, &mut value.document),
+            Self::InteractionRoot(value) => {
+                opt_ref(f, &mut value.system);
+                opt_ref(f, &mut value.flow);
+            }
+            Self::InteractionSystemRoot(value) => list_ref(f, &mut value.systems),
+            Self::InteractionFlowRoot(value) => {
+                list_ref(f, &mut value.directories);
+                list_ref(f, &mut value.flows);
+            }
+            Self::InteractionFlowDirectory(value) => {
+                list_ref(f, &mut value.directories);
+                list_ref(f, &mut value.flows);
+            }
+            Self::InteractionSystem(value) => list_ref(f, &mut value.top_level),
+            Self::InteractionElement(value) => {
+                list_ref(f, &mut value.common.children);
+                opt_ref(f, &mut value.common.ui_mockups);
+            }
+            Self::InteractionFlow(value) => list_ref(f, &mut value.elements),
             Self::DocumentText(_)
             | Self::DocumentCode(_)
             | Self::DocumentMermaid(_)
-            | Self::DocumentHtml(_) => {}
+            | Self::DocumentHtml(_)
+            | Self::DocumentImage(_) => {}
         }
     }
 
@@ -1121,13 +1711,13 @@ impl Object {
             Self::DocumentCode(value) => value.parent,
             Self::DocumentMermaid(value) => value.parent,
             Self::DocumentHtml(value) => value.parent,
+            Self::DocumentImage(value) => value.parent,
             Self::Concept(value) => value.parent,
             Self::RequirementUser(value) => value.parent,
             Self::RequirementStory(value) => value.parent,
             Self::RequirementSystem(value) => value.parent,
             Self::RequirementModule(value) => value.parent,
             Self::RequirementFunction(value) => value.parent,
-            Self::RequirementInteraction(value) => value.parent,
             Self::TechnicalDirectory(value) => value.parent,
             Self::TechnicalFile(value) => value.parent,
             Self::TechnicalLayer(value) => value.parent,
@@ -1149,6 +1739,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.parent,
             Self::ProjectRoot(value) => value.parent,
             Self::ProjectDocument(value) => value.parent,
+            Self::InteractionRoot(value) => value.parent,
+            Self::InteractionSystemRoot(value) => value.parent,
+            Self::InteractionFlowRoot(value) => value.parent,
+            Self::InteractionSystem(value) => value.parent,
+            Self::InteractionElement(value) => value.common.parent,
+            Self::InteractionFlow(value) => value.parent,
+            Self::InteractionFlowDirectory(value) => value.parent,
         }
     }
 
@@ -1175,13 +1772,13 @@ impl Object {
             Self::DocumentCode(value) => value.name,
             Self::DocumentMermaid(value) => value.name,
             Self::DocumentHtml(value) => value.name,
+            Self::DocumentImage(value) => value.name,
             Self::Concept(value) => value.name,
             Self::RequirementUser(value) => value.name,
             Self::RequirementStory(value) => value.name,
             Self::RequirementSystem(value) => value.name,
             Self::RequirementModule(value) => value.name,
             Self::RequirementFunction(value) => value.name,
-            Self::RequirementInteraction(value) => value.name,
             Self::TechnicalDirectory(value) => value.name,
             Self::TechnicalFile(value) => value.name,
             Self::TechnicalLayer(value) => value.name,
@@ -1203,6 +1800,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.name,
             Self::ProjectRoot(value) => value.name,
             Self::ProjectDocument(value) => value.name,
+            Self::InteractionRoot(value) => value.name,
+            Self::InteractionSystemRoot(value) => value.name,
+            Self::InteractionFlowRoot(value) => value.name,
+            Self::InteractionSystem(value) => value.name,
+            Self::InteractionElement(value) => value.common.name,
+            Self::InteractionFlow(value) => value.name,
+            Self::InteractionFlowDirectory(value) => value.name,
         }
     }
 }

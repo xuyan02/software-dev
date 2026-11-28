@@ -29,17 +29,56 @@ pub struct ToolDefinition {
     pub input_schema: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ToolOutput {
-    Text(String),
-    Json(Value),
-    /// Text plus one or more images. The runtime appends the text as the
-    /// tool result and sends the images in a follow-up user message so
-    /// vision-capable models can inspect them.
-    Multimodal {
-        text: String,
-        images: Vec<crate::message::LlmImage>,
-    },
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImage {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutput {
+    /// Textual result shown to the model and returned to deterministic nodes.
+    pub content: String,
+    /// When true, the result is a model-visible tool failure.
+    #[serde(default)]
+    pub is_error: bool,
+    /// Images are appended to the conversation after the text result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
+    /// Optional machine-readable result for callers that need more than the
+    /// rendered text, such as a shell exit code and streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
+}
+
+impl ToolOutput {
+    pub fn success(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            images: Vec::new(),
+            structured: None,
+        }
+    }
+
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            images: Vec::new(),
+            structured: None,
+        }
+    }
+
+    pub fn with_structured(mut self, structured: Value) -> Self {
+        self.structured = Some(structured);
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ToolImage>) -> Self {
+        self.images = images;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -58,6 +97,25 @@ impl ToolError {
             code,
             message: message.into(),
         }
+    }
+
+    /// Foundry-compatible constructor for tool argument errors.
+    #[allow(non_snake_case)]
+    pub fn InvalidArguments(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_ARGUMENTS, message)
+    }
+
+    /// Foundry-compatible constructor for general tool failures.
+    #[allow(non_snake_case)]
+    pub fn Failed(message: impl Into<String>) -> Self {
+        Self::new(1000, message)
+    }
+
+    /// Foundry-compatible constructor for unknown tools.
+    #[allow(non_snake_case)]
+    pub fn Unknown(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self::new(codes::UNKNOWN_TOOL, format!("unknown tool: {name}"))
     }
 }
 

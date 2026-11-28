@@ -1,0 +1,27 @@
+interaction-list
+
+  定位：
+    列表。用于展示一组同类条目。
+
+  字段：
+    --data-description    列表数据，必填
+    --item-description    每一项显示什么，必填
+    --selection           none、single 或 multiple；不填默认 none
+    --position            一句话说明列表让用户查看什么
+    --note                特殊状态说明
+
+  宿主：
+    page、panel 或 dialog。
+
+  写法：
+    - 不写实际条目；多列结构化数据用 table。
+
+  创建：
+    arche create interaction-list --parent <宿主> --name <name> \
+      --position <一句话作用> \
+      --data-description "当前任务的评论。" \
+      --item-description "每条显示评论人、时间和正文。"
+
+  更新：
+    arche update <list> --selection single
+

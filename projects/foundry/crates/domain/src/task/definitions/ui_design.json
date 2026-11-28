@@ -2,9 +2,8 @@
   "schema_version": 1,
   "roles": [
     {"name": "designer", "kind": "agent", "assignment": "ui_design"},
-    {"name": "style_reviewer", "kind": "agent", "assignment": "ui_design"},
     {"name": "ui_reviewer", "kind": "agent", "assignment": "ui_design"},
-    {"name": "acceptor", "kind": "human", "assignment": "acceptor"}
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "ui_design"}
   ],
   "initial_stage": "work",
   "stages": [
@@ -14,53 +13,24 @@
       "vars": {
         "completed": {"type": "bool", "display_name": "Completed"}
       },
-      "created": [
-      ],
       "operations": [
         {
           "name": "started",
           "display_name": "Start",
-          "description": "Claim and start UI design.",
+          "description": "Claim and start drawing UI mockups for interaction elements.",
           "roles": ["designer"],
-          "action": ""
+          "action": "completed = false"
         },
         {
           "name": "completed",
           "display_name": "Submit for review",
-          "description": "Submit the UI design for review.",
+          "description": "Submit the UI mockups for UI review.",
           "roles": ["designer"],
           "action": "completed = true"
         }
       ],
       "transitions": [
-        {"on": "completed", "to": "style_review"}
-      ]
-    },
-    {
-      "name": "style_review",
-      "active_roles": ["style_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {
-          "name": "approved",
-          "display_name": "Approve",
-          "description": "The UI design language is clear; move to UI review.",
-          "roles": ["style_reviewer"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "The UI design language is unclear; return to the designer.",
-          "roles": ["style_reviewer"],
-          "action": "decision = 'rejected'"
-        }
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "ui_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "completed", "to": "ui_review"}
       ]
     },
     {
@@ -73,52 +43,38 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The UI design is complete; move to human review.",
+          "description": "Every interaction element has acceptable UI mockups; create the merge request.",
           "roles": ["ui_reviewer"],
           "action": "decision = 'approved'"
         },
         {
           "name": "rejected",
           "display_name": "Reject",
-          "description": "The UI design needs revision; return to the designer.",
+          "description": "Some UI mockups are missing or unacceptable; return to the designer.",
           "roles": ["ui_reviewer"],
           "action": "decision = 'rejected'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "human_review"},
+        {"on": "decision == 'approved'", "to": "merge_request"},
         {"on": "decision == 'rejected'", "to": "work"}
       ]
     },
     {
-      "name": "human_review",
-      "active_roles": ["acceptor"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "created": [
-      ],
+      "name": "merge_request",
+      "active_roles": ["merge_request_creator"],
       "operations": [
         {
-          "name": "approved",
-          "display_name": "Approve and publish",
-          "description": "The human accepts the UI design.",
-          "roles": ["acceptor"],
-          "action": "decision = 'approved'"
-        },
-        {
-          "name": "rejected",
-          "display_name": "Reject",
-          "description": "The human rejects the UI design; return to the designer.",
-          "roles": ["acceptor"],
-          "action": "decision = 'rejected'"
+          "name": "created",
+          "display_name": "Create merge request",
+          "description": "Create the UI design merge request and finish the task.",
+          "roles": ["merge_request_creator"],
+          "action": "result = 'completed'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "action": "result = 'approved'", "to": "ended"},
-        {"on": "decision == 'rejected'", "to": "work"}
-      ],
-      "reject_to": "work"
+        {"on": "result == 'completed'", "to": "ended"}
+      ]
     }
   ]
 }

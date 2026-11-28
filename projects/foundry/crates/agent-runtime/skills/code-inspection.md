@@ -1,5 +1,9 @@
 # 代码检查技能
 
+## 检查完整性
+
+一次检查必须覆盖当前检查重点涉及的全部代码和证据：先读完再一次性提出所有发现的问题。不要只报前几个问题，不要分批创建 Issue，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修复阶段反复返工。
+
 本技能用于日常检查任务：`style_inspection`、`logic_inspection`、`cohesion_inspection`、`consistency_inspection`、`design_inspection`。
 
 ## 共同规则
@@ -20,13 +24,13 @@ Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 
 设计空间工作区：
 
 ```text
-/work/<project-id>/arche
+/home/project
 ```
 
 缺失时创建：
 
 ```bash
-arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+arche clone <design_space_url> /home/project --branch <design_space_branch>
 ```
 
 源码由设计空间管理，不需要另建 git checkout：

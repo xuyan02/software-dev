@@ -18,21 +18,25 @@
   arche update <qname> [与 create 相同的字段参数]
   arche update <qname> --namespace <namespace> --file <file> --module <module>
   arche update <qname> --source <path:start-end>
-  arche update <qname> --field <字段>=<值> --ref <引用字段>=<目标>[,<目标>...]
 
 `--parent` 和 `--prototype` 是对象身份的一部分，不能通过 update 修改，需要按新值
-重新创建对象。文档字段的正文仍用 `arche doc` 命令修改。
+重新创建对象。文档字段用 `arche update <qname> --json <file|->` 写入。
 
-常用文档写入：
+JSON 的 `fields` 使用 DocumentText、DocumentList、DocumentParagraphList、
+DocumentCode、DocumentMermaid、DocumentHtml 等类型。例如：
 
-  arche doc text set <qname> position "一句话定位"
-  arche doc list item add <qname> responsibilities "职责"
-  arche doc list item add <qname> features "特性"
-  arche doc topic add <qname> usage "使用场景"
-  arche doc text set <qname> design_points "设计要点"   # 仅 DocumentText 字段
-  arche doc code add <qname> usage --language rust "fn main() {}"
-  arche doc mermaid set <qname> flow "graph TD; A-->B;"
-  arche doc html add <qname> usage "<b>预览</b>"
+  {
+    "fields": {
+      "position": {
+        "type": "DocumentText",
+        "content": [{"type": "text", "text": "一句话定位"}]
+      },
+      "responsibilities": {
+        "type": "DocumentList",
+        "items": [{"type": "text", "text": "职责"}]
+      }
+    }
+  }
 
-注意：usage/design_points 通常是 DocumentParagraphList；用 topic/code/html
-追加块，不要用 doc text set。
+注意：usage/design_points 通常是 DocumentParagraphList；块类型用 topic、code、
+mermaid 或 html，不要用 DocumentText 代替。

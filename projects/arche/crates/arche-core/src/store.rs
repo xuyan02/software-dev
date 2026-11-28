@@ -88,6 +88,10 @@ impl InputObject for LooseInputObject {
         self.kind
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.position)
+    }
+
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }

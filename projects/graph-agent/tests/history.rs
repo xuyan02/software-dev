@@ -28,7 +28,7 @@ impl Tool for EchoTool {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::new(graph_agent::codes::INVALID_ARGUMENTS, "missing text"))?;
-        Ok(ToolOutput::Text(text.to_owned()))
+        Ok(ToolOutput::success(text.to_owned()))
     }
 }
 

@@ -51,6 +51,7 @@ impl Object {
             ObjectKind::DocumentCode => Self::DocumentCode(DocumentCode::default()),
             ObjectKind::DocumentMermaid => Self::DocumentMermaid(DocumentMermaid::default()),
             ObjectKind::DocumentHtml => Self::DocumentHtml(DocumentHtml::default()),
+            ObjectKind::DocumentImage => Self::DocumentImage(DocumentImage::default()),
             ObjectKind::Concept => Self::Concept(Concept::default()),
             ObjectKind::RequirementUser => Self::RequirementUser(RequirementUser::default()),
             ObjectKind::RequirementStory => Self::RequirementStory(RequirementStory::default()),
@@ -58,9 +59,6 @@ impl Object {
             ObjectKind::RequirementModule => Self::RequirementModule(RequirementModule::default()),
             ObjectKind::RequirementFunction => {
                 Self::RequirementFunction(RequirementFunction::default())
-            }
-            ObjectKind::RequirementInteraction => {
-                Self::RequirementInteraction(RequirementInteraction::default())
             }
             ObjectKind::TechnicalDirectory => {
                 Self::TechnicalDirectory(TechnicalDirectory::default())
@@ -93,6 +91,21 @@ impl Object {
             }
             ObjectKind::ProjectRoot => Self::ProjectRoot(ProjectRoot::default()),
             ObjectKind::ProjectDocument => Self::ProjectDocument(ProjectDocument::default()),
+            ObjectKind::InteractionRoot => Self::InteractionRoot(InteractionRoot::default()),
+            ObjectKind::InteractionSystemRoot => {
+                Self::InteractionSystemRoot(InteractionSystemRoot::default())
+            }
+            ObjectKind::InteractionFlowRoot => {
+                Self::InteractionFlowRoot(InteractionFlowRoot::default())
+            }
+            ObjectKind::InteractionSystem => Self::InteractionSystem(InteractionSystem::default()),
+            ObjectKind::InteractionElement => {
+                Self::InteractionElement(InteractionElement::default())
+            }
+            ObjectKind::InteractionFlow => Self::InteractionFlow(InteractionFlow::default()),
+            ObjectKind::InteractionFlowDirectory => {
+                Self::InteractionFlowDirectory(InteractionFlowDirectory::default())
+            }
         }
     }
 
@@ -269,6 +282,7 @@ impl Object {
         technical: ObjectHash,
         requirement: ObjectHash,
         concept: ObjectHash,
+        interaction: ObjectHash,
     ) -> Self {
         Self::Root(Root {
             qname,
@@ -277,6 +291,7 @@ impl Object {
             technical,
             requirement,
             concept,
+            interaction,
         })
     }
 
@@ -400,6 +415,23 @@ impl Object {
         }))
     }
 
+    pub fn new_document_image(
+        store: &dyn Store,
+        parent_qname: &str,
+        name: Option<&str>,
+        media_type: String,
+        data: Vec<u8>,
+    ) -> Result<Self> {
+        let (qname, name, parent) = new_identity(store, parent_qname, name)?;
+        Ok(Self::DocumentImage(DocumentImage {
+            qname,
+            name,
+            parent,
+            media_type,
+            data,
+        }))
+    }
+
     pub fn new_concept(
         qname: SymbolHash,
         name: SymbolHash,
@@ -448,27 +480,27 @@ impl Object {
         qname: SymbolHash,
         name: SymbolHash,
         parent: SymbolHash,
+        display_name: String,
         preconditions: ObjectHash,
         frequency: u8,
-        description: ObjectHash,
+        narrative: ObjectHash,
         requirement: ObjectHash,
-        users: Vec<SymbolHash>,
+        supporters: Vec<SymbolHash>,
         functions: Vec<SymbolHash>,
         protagonist: SymbolHash,
-        flow: ObjectHash,
     ) -> Self {
         Self::RequirementStory(RequirementStory {
             qname,
             name,
             parent,
+            display_name,
             preconditions,
             frequency,
-            description,
+            narrative,
             requirement,
-            users,
+            supporters,
             functions,
             protagonist,
-            flow,
         })
     }
 
@@ -491,7 +523,6 @@ impl Object {
             app_form,
             users,
             modules,
-            ..Default::default()
         })
     }
 
@@ -517,41 +548,25 @@ impl Object {
         qname: SymbolHash,
         name: SymbolHash,
         parent: SymbolHash,
-        flow: ObjectHash,
-        interactions: ObjectHash,
-        initiator: ObjectHash,
-        system_change: ObjectHash,
+        display_name: String,
+        function_type: u8,
+        position: ObjectHash,
         preconditions: ObjectHash,
-        feedback: ObjectHash,
-        description: ObjectHash,
+        inputs: ObjectHash,
+        outputs: ObjectHash,
+        effects: ObjectHash,
     ) -> Self {
         Self::RequirementFunction(RequirementFunction {
             qname,
             name,
             parent,
-            flow,
-            interactions,
-            initiator,
-            system_change,
+            display_name,
+            function_type,
+            position,
             preconditions,
-            feedback,
-            description,
-        })
-    }
-
-    pub fn new_requirement_interaction(
-        qname: SymbolHash,
-        name: SymbolHash,
-        parent: SymbolHash,
-        description: ObjectHash,
-        ui: ObjectHash,
-    ) -> Self {
-        Self::RequirementInteraction(RequirementInteraction {
-            qname,
-            name,
-            parent,
-            description,
-            ui,
+            inputs,
+            outputs,
+            effects,
         })
     }
 

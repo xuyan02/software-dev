@@ -395,8 +395,8 @@ curl -s http://127.0.0.1:8080/mcp \
 
 需求和技术的唯一权威载体是设计空间中的 Arche 对象，不再提供数据库文档接口或 `document`
 工具。需求使用 `requirement` 空间中的 `RequirementUser`、`RequirementStory`、
-`RequirementSystem`、`RequirementModule`、`RequirementFunction` 和
-`RequirementInteraction`，领域概念使用 `concept/requirement`。技术设计使用现有的技术对象
+`RequirementSystem`、`RequirementModule` 和 `RequirementFunction`，领域概念使用
+`concept/requirement`。交互设计使用独立的 interaction 空间。技术设计使用现有的技术对象
 （系统、模块、命名空间、目录、文件、类型和函数等）。
 
 需求分析和设计任务在独立分支工作，通过设计空间合并请求提交人类审批：

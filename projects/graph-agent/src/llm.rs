@@ -1,5 +1,5 @@
-use crate::message::{LlmMessage, LlmRole, Usage};
-use crate::tool::{ToolDefinition, ToolOutput, ToolRegistry, codes};
+use crate::message::{LlmImage, LlmMessage, LlmRole, Usage};
+use crate::tool::{ToolDefinition, ToolRegistry, codes};
 use crate::{Context, Node, NodeError, PromptTemplate, TransitionIndex};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -292,12 +292,21 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                         .call(&call.name, call.arguments, &tool_context)
                         .await
                     {
-                        Ok(ToolOutput::Text(text)) => (text, Vec::new()),
-                        Ok(ToolOutput::Json(value)) => (
-                            serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned()),
+                        Ok(output) if output.is_error => (
+                            tool_error_json(&call.name, 1000, &output.content),
                             Vec::new(),
                         ),
-                        Ok(ToolOutput::Multimodal { text, images }) => (text, images),
+                        Ok(output) => (
+                            output.content,
+                            output
+                                .images
+                                .into_iter()
+                                .map(|image| LlmImage {
+                                    media_type: image.media_type,
+                                    data_base64: image.data_base64,
+                                })
+                                .collect(),
+                        ),
                         Err(error) => (
                             tool_error_json(&call.name, error.code, &error.message),
                             Vec::new(),
@@ -682,7 +691,7 @@ mod tests {
             _arguments: Value,
             _context: &ToolContext,
         ) -> Result<ToolOutput, ToolError> {
-            Ok(ToolOutput::Text("x".repeat(10_000)))
+            Ok(ToolOutput::success("x".repeat(10_000)))
         }
     }
 

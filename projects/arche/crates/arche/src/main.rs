@@ -7,10 +7,11 @@ use anyhow::{Context, Result, bail};
 use arche_core::snapshot::Snapshot;
 use arche_core::{
     DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue, Repository, SymbolHash,
-    parse_priority, priority_display, priority_slug,
+    frequency_display, frequency_slug, function_type_display, function_type_slug, parse_frequency,
+    parse_function_type, parse_priority, priority_display, priority_slug,
 };
 use arche_server::{ServerOptions, serve, serve_stdio};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 mod help;
 
@@ -22,8 +23,8 @@ mod help;
     long_about = "Arche is a versioned design repository for technical, requirement and concept \
 design objects. Documents are object fields; Arche does not parse source ASTs.",
     after_help = "Run `arche help` for full built-in documentation: objects, fields, design, \
-writing, writing-detail, kinds, naming, technical, requirement, concept, document, staging, \
-source, remote, examples.",
+writing, writing-detail, kinds, naming, technical, requirement, concept, staging, source, \
+remote, examples.",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -33,8 +34,9 @@ struct Cli {
 
 /// Field arguments shared by `create` and `update`.
 ///
-/// `arche update` accepts the same field flags as `arche create`, plus generic
-/// `--field NAME=VALUE` and `--ref FIELD=TARGET[,TARGET...]` escape hatches.
+/// `arche update` accepts the same dedicated field flags as `arche create`.
+/// Scalars and references each use their property flag, such as `--display-name`,
+/// `--user`, `--protagonist`, `--supporter`, and `--function`.
 #[derive(Debug, clap::Args)]
 struct ObjectFieldArgs {
     /// Parent qname for nested objects.
@@ -61,12 +63,159 @@ struct ObjectFieldArgs {
     /// Application form text for `requirement-system`, for example `Web 应用`.
     #[arg(long)]
     app_form: Option<String>,
-    /// Using-user qname for `requirement-system`/`requirement-story`; repeatable.
+    /// Using-user qname for `requirement-system`; repeatable.
     #[arg(long = "user")]
     users: Vec<String>,
-    /// Display name for requirement-user or requirement-system.
+    /// Requirement story protagonist qname.
+    #[arg(long)]
+    protagonist: Option<String>,
+    /// Requirement story supporter qname; repeatable.
+    #[arg(long = "supporter", alias = "supporting-user")]
+    supporters: Vec<String>,
+    /// Requirement story function qname; repeatable.
+    #[arg(long = "function")]
+    functions: Vec<String>,
+    /// Display name for a requirement object.
     #[arg(long)]
     display_name: Option<String>,
+    /// Requirement function type: operation, action, display, or notification.
+    #[arg(long = "type")]
+    function_type: Option<String>,
+    /// Interaction medium: ui or cli.
+    #[arg(long)]
+    medium: Option<String>,
+    /// Requirement system qname for interaction-system.
+    #[arg(long)]
+    requirement_system: Option<String>,
+    /// Entry interaction object qname for interaction-system.
+    #[arg(long)]
+    entry: Option<String>,
+    /// Tooltip anchor element qname.
+    #[arg(long)]
+    anchor: Option<String>,
+    /// Dialog modal flag (`true` or `false`).
+    #[arg(long)]
+    modal: Option<bool>,
+    /// Interaction flow description.
+    #[arg(long)]
+    description: Option<String>,
+    /// Interaction element/container note; repeatable and replaces the list.
+    #[arg(long = "note")]
+    notes: Vec<String>,
+    /// Interaction flow element qname; repeatable and replaces the list.
+    #[arg(long = "element")]
+    elements: Vec<String>,
+    /// Hidden compatibility JSON for interaction elements.
+    #[arg(long, hide = true)]
+    properties: Option<String>,
+    /// Visible text for button/link/badge/text.
+    #[arg(long)]
+    text: Option<String>,
+    /// Field or control label.
+    #[arg(long)]
+    label: Option<String>,
+    /// Static text content.
+    #[arg(long)]
+    content: Option<String>,
+    /// Empty-value hint.
+    #[arg(long)]
+    placeholder: Option<String>,
+    /// Fixed options or data-source description.
+    #[arg(long)]
+    options_description: Option<String>,
+    /// Table column label; repeatable.
+    #[arg(long = "column")]
+    columns: Vec<String>,
+    /// Rich-text formatting capability; repeatable.
+    #[arg(long = "toolbar")]
+    toolbar: Vec<String>,
+    /// Validation rule or message.
+    #[arg(long)]
+    validation: Option<String>,
+    /// Date/time display format.
+    #[arg(long)]
+    format: Option<String>,
+    /// Code-editor language.
+    #[arg(long)]
+    language: Option<String>,
+    /// Whether the field is required.
+    #[arg(long)]
+    required: Option<bool>,
+    /// Default value for the concrete type.
+    #[arg(long = "default")]
+    default_value: Option<String>,
+    /// Numeric minimum.
+    #[arg(long)]
+    min: Option<i64>,
+    /// Numeric maximum.
+    #[arg(long)]
+    max: Option<i64>,
+    /// Numeric step.
+    #[arg(long)]
+    step: Option<i64>,
+    /// Whether multiple values are allowed.
+    #[arg(long)]
+    multiple: Option<bool>,
+    /// Table/list/tree selection: none, single, or multiple.
+    #[arg(long)]
+    selection: Option<String>,
+    /// Accepted file type; repeatable.
+    #[arg(long = "accept")]
+    accept: Vec<String>,
+    /// Maximum file size in bytes.
+    #[arg(long)]
+    max_size: Option<u64>,
+    /// Visible textarea rows.
+    #[arg(long)]
+    rows: Option<u32>,
+    /// Pagination page size.
+    #[arg(long)]
+    page_size: Option<u32>,
+    /// Divider orientation: horizontal or vertical.
+    #[arg(long)]
+    orientation: Option<String>,
+    /// Chart type: line, bar, pie, area, or scatter.
+    #[arg(long)]
+    chart_type: Option<String>,
+    /// Data description.
+    #[arg(long)]
+    data_description: Option<String>,
+    /// Chart axes description.
+    #[arg(long)]
+    axes_description: Option<String>,
+    /// Progress value description.
+    #[arg(long)]
+    value_description: Option<String>,
+    /// List item description.
+    #[arg(long)]
+    item_description: Option<String>,
+    /// Tree node description.
+    #[arg(long)]
+    node_description: Option<String>,
+    /// CLI mode prompt text.
+    #[arg(long)]
+    prompt_text: Option<String>,
+    /// CLI mode root command qname; repeatable.
+    #[arg(long = "command")]
+    commands: Vec<String>,
+    /// Command parameter JSON; repeatable.
+    #[arg(long = "parameter")]
+    parameters: Vec<String>,
+    /// Requirement function precondition; repeatable and replaces the list.
+    #[arg(long = "precondition")]
+    preconditions: Vec<String>,
+    /// Requirement function input; repeatable and replaces the list.
+    #[arg(long = "input")]
+    inputs: Vec<String>,
+    /// Requirement function output; repeatable and replaces the list.
+    #[arg(long = "output")]
+    outputs: Vec<String>,
+    /// Requirement function effect; repeatable and replaces the list.
+    #[arg(long = "effect")]
+    effects: Vec<String>,
+    /// Requirement story frequency: always, often, sometimes, or rarely.
+    #[arg(long)]
+    frequency: Option<String>,
     /// Requirement user age.
     #[arg(long)]
     age: Option<String>,
@@ -88,22 +237,24 @@ struct ObjectFieldArgs {
     /// Requirement story qname for the user's stories; repeatable.
     #[arg(long = "story")]
     stories: Vec<String>,
-    /// Set one scalar field: NAME=VALUE. Repeatable.
-    #[arg(long = "field", value_name = "NAME=VALUE")]
-    fields: Vec<String>,
-    /// Replace one reference field: FIELD=TARGET[,TARGET...]. Repeatable.
-    #[arg(long = "ref", value_name = "FIELD=TARGET")]
-    refs: Vec<String>,
     /// Apply a JSON object, path, or `-` for stdin. JSON wins over other flags.
     #[arg(long, value_name = "FILE|JSON")]
     json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CheckSpace {
+    /// Requirement users, stories, systems, modules, and functions.
+    Requirement,
+    /// Interaction systems, surfaces, elements and flows.
+    Interaction,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show built-in documentation for objects, fields and workflows.
     Help {
-        /// Topic: objects, fields, technical, requirement, concept, document,
+        /// Topic: objects, fields, technical, requirement, interaction, concept,
         /// staging, source, remote, examples.
         topic: Option<String>,
     },
@@ -188,10 +339,11 @@ enum Command {
         after_help = "Kinds: technical-system, technical-module, technical-layer, \
 technical-namespace, technical-class, technical-struct, technical-enum, technical-interface, \
 technical-mixin, technical-function, technical-method, technical-part, requirement-user, \
-requirement-story, requirement-system, requirement-module, requirement-function, \
-requirement-interaction. Run `arche help technical` or `arche help requirement` for qnames \
-and fields. All named objects take --name <name>; technical-method is unnamed. Use --json \
-FILE to pass all fields at once."
+requirement-story, requirement-system, requirement-module, requirement-function. \
+Run `arche help technical` or `arche help requirement` for qnames \
+and fields. All named objects take --name <name>; technical-method is unnamed. Requirement \
+user, story, system, module and function take --display-name. Use --json FILE to pass all \
+fields at once."
     )]
     Create {
         /// Object kind, for example technical-system or requirement-user.
@@ -206,9 +358,10 @@ FILE to pass all fields at once."
     #[command(
         after_help = "Accepts the same field flags as `arche create`. Scalars are \
 replaced; --situation/--hobby/--need add list items; --story replaces the stories list. \
-Use --field NAME=VALUE for any scalar and --ref FIELD=TARGET[,TARGET...] for any reference \
-list. Use --json FILE|JSON to update all fields at once; JSON wins over flags. Parent and \
-prototype are part of object identity and cannot be updated."
+Scalar fields and references use their dedicated flags, for example --display-name, \
+--user, --protagonist, --supporter, or --function. Use --json FILE|JSON to update \
+all fields at once; JSON wins over flags. Parent and prototype are part of object identity \
+and cannot be updated."
     )]
     Update {
         /// Existing object qname.
@@ -221,32 +374,10 @@ prototype are part of object identity and cannot be updated."
         #[command(subcommand)]
         command: StructureCommand,
     },
-    /// Document content operations.
-    #[command(
-        after_help = "Fields are DocumentText, DocumentList, DocumentParagraphList or \
-DocumentMermaid depending on the object. Run `arche help document` for field rules and import \
-JSON format."
-    )]
-    Doc {
-        #[command(subcommand)]
-        command: DocCommand,
-    },
     /// Comment operations.
     Comment {
         #[command(subcommand)]
         command: CommentCommand,
-    },
-    /// Reference field operations (legacy; prefer `arche update --ref`).
-    #[command(hide = true)]
-    Ref {
-        #[command(subcommand)]
-        command: RefCommand,
-    },
-    /// Scalar field operations (legacy; prefer `arche update --field`).
-    #[command(hide = true)]
-    Field {
-        #[command(subcommand)]
-        command: FieldCommand,
     },
     /// Concept operations.
     Concept {
@@ -258,17 +389,45 @@ JSON format."
         #[command(subcommand)]
         command: RequirementCommand,
     },
-    /// Show one object by qname.
+    /// Show one object or a subtree by qname.
     Show {
         /// Qualified name, for example technical/app.
         qname: String,
         /// Output format: text, json, or md.
         #[arg(long, default_value = "text")]
         format: String,
+        /// Render the whole subtree as one Markdown document.
+        #[arg(long)]
+        recursive: bool,
+        /// Annotate each field and document paragraph with its qname in Markdown.
+        #[arg(long = "with-qname")]
+        with_qname: bool,
+    },
+    /// Upload a PNG into a document paragraph list.
+    Upload {
+        /// Owner qname of the document field.
+        qname: String,
+        /// Document field qname, for example ui-mockups or body.
+        #[arg(long)]
+        field: String,
+        /// Local PNG file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Optional topic title. When set, creates a topic whose body holds the image.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Download a DocumentImage to a local file.
+    Download {
+        /// DocumentImage qname.
+        qname: String,
+        /// Destination file.
+        #[arg(long)]
+        file: PathBuf,
     },
     /// List all object qnames.
     Ls,
-    /// Search objects by qname, name, kind, or design presence.
+    /// Search objects by qname, name, kind, design presence, or document text.
     Search {
         /// Text matched against qname and name.
         query: Option<String>,
@@ -278,9 +437,19 @@ JSON format."
         /// Only objects with document fields.
         #[arg(long = "has-design")]
         has_design: bool,
+        /// Text matched against document text.
+        #[arg(long)]
+        text: Option<String>,
     },
-    /// Validate the worktree object graph.
-    Check,
+    /// Validate every design space. Only the requirement space is checked for now.
+    Check {
+        /// Check one design space instead of every space.
+        #[arg(value_enum)]
+        space: Option<CheckSpace>,
+        /// Require every UI interaction element to have at least one mockup.
+        #[arg(long = "require-ui-mockups")]
+        require_ui_mockups: bool,
+    },
     /// Stage worktree objects.
     Add {
         /// Stage every worktree change.
@@ -356,68 +525,13 @@ JSON format."
     },
     /// Remove unreachable loose objects.
     Gc,
-    /// Pack all loose records into one pack file.
+    /// Merge loose records and existing packs into one pack file.
     Repack,
     /// Show commit history.
     Log {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocCommand {
-    /// Work with text fields.
-    Text {
-        #[command(subcommand)]
-        command: DocTextCommand,
-    },
-    /// Work with list fields.
-    List {
-        #[command(subcommand)]
-        command: DocListCommand,
-    },
-    /// Work with paragraph-list fields.
-    Topic {
-        #[command(subcommand)]
-        command: DocTopicCommand,
-    },
-    /// Set a Mermaid field.
-    Mermaid {
-        #[command(subcommand)]
-        command: DocMermaidCommand,
-    },
-    /// Add HTML content.
-    Html {
-        #[command(subcommand)]
-        command: DocHtmlCommand,
-    },
-    /// Add a code block.
-    Code {
-        #[command(subcommand)]
-        command: DocCodeCommand,
-    },
-    /// Search document text.
-    Grep {
-        /// Text to search for.
-        text: String,
-    },
-    /// Check document text rules.
-    Lint,
-    /// Print the projected field order of one object.
-    Layout {
-        /// Object qname.
-        qname: String,
-    },
-    /// Import document fields from a JSON projection.
-    Import {
-        /// Object qname.
-        qname: String,
-        /// JSON file, or "-" for stdin.
-        file: String,
-    },
-    /// Validate that design objects carry document fields.
-    Check,
 }
 
 #[derive(Debug, Subcommand)]
@@ -436,111 +550,6 @@ enum StructureCommand {
     Unassigned,
     /// Validate membership.
     Check,
-}
-
-#[derive(Debug, Subcommand)]
-enum DocTextCommand {
-    /// Set a text field on an object.
-    Set {
-        /// Object qname.
-        qname: String,
-        /// Field name, currently position.
-        field: String,
-        /// Text content.
-        text: String,
-    },
-    /// Alias for set.
-    Add {
-        /// Object qname.
-        qname: String,
-        /// Field name, currently position.
-        field: String,
-        /// Text content.
-        text: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocListCommand {
-    /// Create or ensure a list field.
-    Add {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-    },
-    /// Append a text item to a list field.
-    Item {
-        #[command(subcommand)]
-        command: DocListItemCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocListItemCommand {
-    Add {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-        /// Item text.
-        text: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocTopicCommand {
-    /// Append a topic to a paragraph-list field.
-    Add {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-        /// Topic title.
-        title: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocMermaidCommand {
-    /// Set a Mermaid field.
-    Set {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-        /// Mermaid source.
-        source: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocHtmlCommand {
-    /// Append an HTML preview to a paragraph-list field.
-    Add {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-        /// HTML/SVG source.
-        source: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DocCodeCommand {
-    /// Append a code block to a paragraph-list field.
-    Add {
-        /// Object qname.
-        owner: String,
-        /// Field name.
-        field: String,
-        /// Code language.
-        #[arg(long)]
-        language: String,
-        /// Code source.
-        source: String,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -578,32 +587,6 @@ enum CommentCommand {
     Clear {
         /// Target object qname.
         target: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum FieldCommand {
-    /// Set one scalar field: String, bool or integer.
-    Set {
-        /// Object qname.
-        qname: String,
-        /// Field name, for example display_name, age or priority.
-        field: String,
-        /// Field value.
-        value: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum RefCommand {
-    /// Replace a reference field with one or more qnames.
-    Set {
-        /// Object qname.
-        qname: String,
-        /// Reference field, for example users, protagonist or functions.
-        field: String,
-        /// Target qnames. Omit to clear the field.
-        targets: Vec<String>,
     },
 }
 
@@ -666,11 +649,6 @@ enum RequirementCreateCommand {
         name: String,
     },
     Function {
-        #[arg(long)]
-        parent: String,
-        name: String,
-    },
-    Interaction {
         #[arg(long)]
         parent: String,
         name: String,
@@ -868,10 +846,27 @@ fn main() -> Result<()> {
         }
         Command::Create { kind, name, fields } => {
             let repo = Repository::open(".")?;
+            if let Some(element_kind) = interaction_element_kind(&kind) {
+                interaction_data_patch(element_kind, &fields)?;
+            } else if interaction_data_flags_present(&fields) {
+                bail!("interaction fields only apply to interaction objects");
+            }
             let json = fields.json.as_deref().map(read_json_value).transpose()?;
             let json_display_name = json.as_ref().and_then(json_display_name);
             let display_name = fields.display_name.as_deref().or(json_display_name);
+            let json_function_type = if kind == "requirement-function" {
+                json.as_ref().and_then(json_function_type)
+            } else {
+                None
+            };
+            let function_type = json_function_type.or(fields.function_type.as_deref());
+            if fields.frequency.is_some() && kind != "requirement-story" {
+                bail!("--frequency only applies to requirement-story");
+            }
             let qname = if kind == "requirement-user" {
+                if fields.function_type.is_some() {
+                    bail!("--type only applies to requirement-function");
+                }
                 let name = name
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("requirement-user requires --name <role-id>"))?;
@@ -896,12 +891,35 @@ fn main() -> Result<()> {
                     fields.file.as_deref(),
                     fields.module.as_deref(),
                     display_name,
+                    function_type,
+                    fields.medium.as_deref(),
+                    fields.requirement_system.as_deref(),
+                    fields.anchor.as_deref(),
+                    fields.modal,
+                    fields.description.as_deref(),
+                    fields.functions.first().map(String::as_str),
                 )?
                 .0
             };
             let qname_text = repo.resolve(qname)?;
             if let Some(position) = fields.position.as_deref() {
-                repo.set_document_text(&qname_text, "position", position)?;
+                repo.set_position(&qname_text, position)?;
+            }
+            if !fields.notes.is_empty() {
+                repo.set_strings(&qname_text, "notes", &fields.notes)?;
+            }
+            if let Some(entry) = fields.entry.as_deref() {
+                repo.set_refs(&qname_text, "entry", &[entry.to_owned()])?;
+            }
+            if !fields.elements.is_empty() {
+                repo.set_object_refs(&qname_text, "elements", &fields.elements)?;
+            }
+            if let Some(properties) = fields.properties.as_deref() {
+                repo.set_scalar(&qname_text, "properties", properties)?;
+            }
+            apply_interaction_data(&repo, &qname_text, &fields)?;
+            if let Some(frequency) = fields.frequency.as_deref() {
+                set_frequency(&repo, &qname_text, frequency)?;
             }
             apply_generic_assignments(&repo, &qname_text, &fields)?;
             if let Some(json) = &json {
@@ -947,145 +965,6 @@ fn main() -> Result<()> {
                         }
                         bail!("structure check failed");
                     }
-                }
-            }
-        }
-        Command::Doc { command } => {
-            let repo = Repository::open(".")?;
-            match command {
-                DocCommand::Text { command } => match command {
-                    DocTextCommand::Set { qname, field, text }
-                    | DocTextCommand::Add { qname, field, text } => {
-                        let (field_qname, hash) = repo.set_document_text(&qname, &field, &text)?;
-                        println!("{}", repo.resolve(field_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::List { command } => match command {
-                    DocListCommand::Add { owner, field } => {
-                        let (field_qname, hash) = repo.doc_list_add(&owner, &field)?;
-                        println!("{}", repo.resolve(field_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                    DocListCommand::Item {
-                        command: DocListItemCommand::Add { owner, field, text },
-                    } => {
-                        let (item_qname, hash) = repo.doc_list_item_add(&owner, &field, &text)?;
-                        println!("{}", repo.resolve(item_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::Topic { command } => match command {
-                    DocTopicCommand::Add {
-                        owner,
-                        field,
-                        title,
-                    } => {
-                        let (topic_qname, hash) = repo.doc_topic_add(&owner, &field, &title)?;
-                        println!("{}", repo.resolve(topic_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::Mermaid { command } => match command {
-                    DocMermaidCommand::Set {
-                        owner,
-                        field,
-                        source,
-                    } => {
-                        let (field_qname, hash) = repo.doc_mermaid_set(&owner, &field, &source)?;
-                        println!("{}", repo.resolve(field_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::Html { command } => match command {
-                    DocHtmlCommand::Add {
-                        owner,
-                        field,
-                        source,
-                    } => {
-                        let (html_qname, hash) = repo.doc_html_add(&owner, &field, &source)?;
-                        println!("{}", repo.resolve(html_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::Code { command } => match command {
-                    DocCodeCommand::Add {
-                        owner,
-                        field,
-                        language,
-                        source,
-                    } => {
-                        let (code_qname, hash) =
-                            repo.doc_code_add(&owner, &field, &language, &source)?;
-                        println!("{}", repo.resolve(code_qname)?);
-                        println!("object {}", hash.to_hex());
-                    }
-                },
-                DocCommand::Grep { text } => {
-                    doc_grep(&repo, &text)?;
-                }
-                DocCommand::Lint => {
-                    let errors = repo.doc_lint()?;
-                    if errors.is_empty() {
-                        println!("ok");
-                    } else {
-                        for error in errors {
-                            println!("{error}");
-                        }
-                        bail!("doc lint failed");
-                    }
-                }
-                DocCommand::Layout { qname } => {
-                    doc_layout(&repo, &qname)?;
-                }
-                DocCommand::Import { qname, file } => {
-                    let text = if file == "-" {
-                        let mut text = String::new();
-                        std::io::stdin().read_to_string(&mut text)?;
-                        text
-                    } else {
-                        std::fs::read_to_string(&file)?
-                    };
-                    let count = repo.import_doc_json(&qname, &text)?;
-                    println!("imported {count} document fields");
-                }
-                DocCommand::Check => {
-                    let errors = repo.doc_check()?;
-                    if errors.is_empty() {
-                        println!("ok");
-                    } else {
-                        for error in errors {
-                            println!("{error}");
-                        }
-                        bail!("doc check failed");
-                    }
-                }
-            }
-        }
-        Command::Field { command } => {
-            let repo = Repository::open(".")?;
-            match command {
-                FieldCommand::Set {
-                    qname,
-                    field,
-                    value,
-                } => {
-                    let value = normalize_scalar_value(&field, &value)?;
-                    repo.set_scalar(&qname, &field, &value)?;
-                    println!("updated {qname}.{field}");
-                }
-            }
-        }
-        Command::Ref { command } => {
-            let repo = Repository::open(".")?;
-            match command {
-                RefCommand::Set {
-                    qname,
-                    field,
-                    targets,
-                } => {
-                    repo.set_refs(&qname, &field, &targets)?;
-                    println!("updated {qname}.{field}");
                 }
             }
         }
@@ -1183,9 +1062,6 @@ fn main() -> Result<()> {
                         RequirementCreateCommand::Function { parent, name } => {
                             repo.create_requirement_function(&parent, &name)?
                         }
-                        RequirementCreateCommand::Interaction { parent, name } => {
-                            repo.create_requirement_interaction(&parent, &name)?
-                        }
                     };
                     println!("{}", repo.resolve(qname)?);
                     println!("object {}", hash.to_hex());
@@ -1203,7 +1079,6 @@ fn main() -> Result<()> {
                                 "system" => "RequirementSystem",
                                 "module" => "RequirementModule",
                                 "function" => "RequirementFunction",
-                                "interaction" => "RequirementInteraction",
                                 other => bail!("unknown requirement kind {other}"),
                             };
                             if object_kind != expected {
@@ -1215,22 +1090,67 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Show { qname, format } => {
+        Command::Show {
+            qname,
+            format,
+            recursive,
+            with_qname,
+        } => {
             let repo = Repository::open(".")?;
-            let (hash, object) = repo.show_qname(&qname)?;
-            match format.as_str() {
-                "text" => show_object(&repo, hash, &object)?,
-                "json" => show_json(&repo, hash, &object)?,
-                "md" => show_markdown(&repo, hash, &object)?,
-                other => bail!("unknown show format {other}"),
+            if recursive {
+                if format != "md" {
+                    bail!("--recursive requires --format md");
+                }
+                show_markdown_tree(&repo, &qname, with_qname)?;
+            } else {
+                let (hash, object) = repo.show_qname(&qname)?;
+                match format.as_str() {
+                    "text" => show_object(&repo, hash, &object)?,
+                    "json" => show_json(&repo, hash, &object)?,
+                    "md" => show_markdown(&repo, hash, &object, with_qname)?,
+                    other => bail!("unknown show format {other}"),
+                }
             }
+        }
+        Command::Upload {
+            qname,
+            field,
+            file,
+            title,
+        } => {
+            let repo = Repository::open(".")?;
+            let data = std::fs::read(&file)
+                .with_context(|| format!("read image {}", file.display()))?;
+            if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                bail!("{} is not a PNG file", file.display());
+            }
+            if let Some(title) = title.as_deref() {
+                let (topic, _) = repo.doc_topic_add(&qname, &field, title)?;
+                let topic = repo.resolve(topic)?;
+                let (image, _) =
+                    repo.doc_image_add(&topic, "body", "image/png", data)?;
+                println!("{topic}");
+                println!("{}", repo.resolve(image)?);
+            } else {
+                let (image, _) = repo.doc_image_add(&qname, &field, "image/png", data)?;
+                println!("{}", repo.resolve(image)?);
+            }
+        }
+        Command::Download { qname, file } => {
+            let repo = Repository::open(".")?;
+            let (_, object) = repo.show_qname(&qname)?;
+            let Object::DocumentImage(image) = object else {
+                bail!("{qname} is not a DocumentImage");
+            };
+            std::fs::write(&file, image.data())
+                .with_context(|| format!("write image {}", file.display()))?;
         }
         Command::Ls => {
             let repo = Repository::open(".")?;
             let mut rows = Vec::new();
             for (_, object) in repo.list_objects()? {
                 let qname = repo.resolve(object.qname())?;
-                rows.push((qname, object.kind().name()));
+                rows.push((qname, object_kind_label(&object)));
             }
             rows.sort();
             for (qname, kind) in rows {
@@ -1241,26 +1161,37 @@ fn main() -> Result<()> {
             query,
             kind,
             has_design,
+            text,
         } => {
             let repo = Repository::open(".")?;
-            for (_, object) in repo.search(query.as_deref(), &kind, has_design)? {
-                println!(
-                    "{}\t{}",
-                    object.kind().name(),
-                    repo.resolve(object.qname())?
-                );
+            if let Some(text) = text.as_deref() {
+                search_text(&repo, text)?;
+            } else {
+                for (_, object) in repo.search(query.as_deref(), &kind, has_design)? {
+                    println!(
+                        "{}\t{}",
+                        object_kind_label(&object),
+                        repo.resolve(object.qname())?
+                    );
+                }
             }
         }
-        Command::Check => {
+        Command::Check {
+            space,
+            require_ui_mockups,
+        } => {
             let repo = Repository::open(".")?;
-            let errors = repo.check()?;
-            if errors.is_empty() {
-                println!("ok");
-            } else {
-                for error in errors {
-                    println!("{error}");
+            // Other design spaces do not have field checkers yet. `check`
+            // therefore reports only the requirement-space diagnostics it can
+            // currently produce.
+            let errors = match space {
+                Some(CheckSpace::Requirement) | None => repo.check_requirement_space()?,
+                Some(CheckSpace::Interaction) => {
+                    repo.check_interaction_space_with_ui(require_ui_mockups)?
                 }
-                bail!("check failed");
+            };
+            for error in errors {
+                println!("{error}");
             }
         }
         Command::Add {
@@ -1358,13 +1289,20 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn object_kind_label(object: &Object) -> String {
+    match object {
+        Object::InteractionElement(value) => format!("interaction-{}", value.kind_str()),
+        _ => object.kind().name().to_owned(),
+    }
+}
+
 fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object) -> Result<()> {
     println!("qname: {}", repo.resolve(object.qname())?);
     let name = object.name();
     if !name.is_zero() {
         println!("name:  {}", repo.resolve(name)?);
     }
-    println!("kind:  {}", object.kind().name());
+    println!("kind:  {}", object_kind_label(object));
     println!("hash:  {}", hash.to_hex());
 
     match object {
@@ -1675,22 +1613,17 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_symbol_list(repo, "stories", &value.stories())?;
         }
         Object::RequirementStory(value) => {
-            print_design_fields(
-                repo,
-                &[
-                    ("preconditions", value.preconditions()),
-                    ("description", value.description()),
-                    ("flow", value.flow()),
-                    ("requirement", value.requirement()),
-                ],
-            )?;
-            println!("frequency: {}", value.frequency());
+            println!("display_name: {}", value.display_name());
             println!(
                 "protagonist: {}",
                 optional_symbol(repo, value.protagonist())?
             );
-            print_symbol_list(repo, "users", &value.users())?;
+            print_symbol_list(repo, "supporters", &value.supporters())?;
+            print_design_fields(repo, &[("preconditions", value.preconditions())])?;
+            println!("frequency: {}", frequency_display(value.frequency()));
+            print_design_fields(repo, &[("narrative", value.narrative())])?;
             print_symbol_list(repo, "functions", &value.functions())?;
+            print_design_fields(repo, &[("requirement", value.requirement())])?;
         }
         Object::RequirementSystem(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1713,27 +1646,17 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::RequirementFunction(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            println!("flow: {}", optional_symbol(repo, value.flow())?);
-            println!(
-                "interactions: {}",
-                optional_symbol(repo, value.interactions())?
-            );
+            println!("display_name: {}", value.display_name());
+            println!("type: {}", function_type_display(value.function_type()));
             print_design_fields(
                 repo,
                 &[
-                    ("initiator", value.initiator()),
-                    ("system_change", value.system_change()),
+                    ("position", value.position()),
                     ("preconditions", value.preconditions()),
-                    ("feedback", value.feedback()),
-                    ("description", value.description()),
+                    ("inputs", value.inputs()),
+                    ("outputs", value.outputs()),
+                    ("effects", value.effects()),
                 ],
-            )?;
-        }
-        Object::RequirementInteraction(value) => {
-            println!("parent: {}", repo.resolve(value.parent())?);
-            print_design_fields(
-                repo,
-                &[("description", value.description()), ("ui", value.ui())],
             )?;
         }
         Object::ObjectList(value) => {
@@ -1755,6 +1678,11 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::DocumentText(value) => {
             println!("text: {}", value.content());
+        }
+        Object::DocumentImage(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            println!("media_type: {}", value.media_type());
+            println!("size: {}", value.data().len());
         }
         Object::DocumentTopic(value) => {
             println!("title: {}", value.title());
@@ -1818,6 +1746,50 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("parent: {}", repo.resolve(value.parent())?);
             print_design_fields(repo, &[("document", value.document())])?;
         }
+        Object::InteractionRoot(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            println!("system: {}", optional_symbol(repo, value.system())?);
+            println!("flow: {}", optional_symbol(repo, value.flow())?);
+        }
+        Object::InteractionSystemRoot(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            print_object_list(repo, "systems", &value.systems())?;
+        }
+        Object::InteractionFlowRoot(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            print_object_list(repo, "directories", &value.directories())?;
+            print_object_list(repo, "flows", &value.flows())?;
+        }
+        Object::InteractionFlowDirectory(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            print_object_list(repo, "directories", &value.directories())?;
+            print_object_list(repo, "flows", &value.flows())?;
+        }
+        Object::InteractionSystem(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            println!("requirement_system: {}", repo.resolve(value.requirement_system())?);
+            println!("medium: {}", value.medium());
+            print_object_list(repo, "top_level", &value.top_level())?;
+            println!("entry: {}", optional_symbol(repo, value.entry())?);
+        }
+        Object::InteractionElement(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            println!("display_name: {}", value.display_name());
+            println!("position: {}", value.position());
+            print_strings("notes", value.notes());
+            print_object_list(repo, "children", &value.children())?;
+            if !value.ui_mockups().is_zero() {
+                let mockups = repo.read(value.ui_mockups().get())?;
+                println!("ui_mockups: {}", repo.resolve(mockups.qname())?);
+            }
+            println!("properties: {}", value.properties_json());
+        }
+        Object::InteractionFlow(value) => {
+            println!("parent: {}", repo.resolve(value.parent())?);
+            println!("function: {}", repo.resolve(value.function())?);
+            print_object_list(repo, "elements", &value.elements())?;
+            println!("description: {}", value.description());
+        }
         _ => {}
     }
     Ok(())
@@ -1828,7 +1800,7 @@ fn show_json(repo: &Repository, hash: ObjectHash, object: &Object) -> Result<()>
     print!(
         "{{\"qname\":\"{}\",\"kind\":\"{}\",\"hash\":\"{}\"",
         json_escape(&qname),
-        object.kind().name(),
+        object_kind_label(object),
         hash.to_hex()
     );
     let name = object.name();
@@ -1860,14 +1832,23 @@ fn show_json(repo: &Repository, hash: ObjectHash, object: &Object) -> Result<()>
             if index > 0 {
                 print!(",");
             }
-            let value = if name == "priority" {
-                value
+            let value = match name.as_str() {
+                "priority" => value
                     .parse::<u8>()
                     .ok()
                     .and_then(priority_slug)
-                    .unwrap_or(value.as_str())
-            } else {
-                value.as_str()
+                    .unwrap_or(value.as_str()),
+                "type" => value
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(function_type_slug)
+                    .unwrap_or(value.as_str()),
+                "frequency" => value
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(frequency_slug)
+                    .unwrap_or(value.as_str()),
+                _ => value.as_str(),
             };
             print!("\"{}\":\"{}\"", json_escape(name), json_escape(value));
         }
@@ -1938,15 +1919,68 @@ fn json_block(repo: &Repository, object: &Object) -> Result<String> {
             "{{\"type\":\"html\",\"source\":\"{}\"}}",
             json_escape(value.source())
         ),
+        Object::DocumentImage(value) => format!(
+            "{{\"type\":\"image\",\"qname\":\"{}\",\"media_type\":\"{}\",\"size\":{}}}",
+            json_escape(&repo.resolve(value.qname())?),
+            json_escape(value.media_type()),
+            value.data().len()
+        ),
         other => format!(
             "{{\"type\":\"{}\",\"qname\":\"{}\"}}",
-            other.kind().name(),
+            object_kind_label(other),
             json_escape(&repo.resolve(other.qname())?)
         ),
     })
 }
 
-fn show_markdown(repo: &Repository, _hash: ObjectHash, object: &Object) -> Result<()> {
+fn show_markdown(
+    repo: &Repository,
+    hash: ObjectHash,
+    object: &Object,
+    with_qname: bool,
+) -> Result<()> {
+    print_markdown_object(repo, hash, object, with_qname, 1)
+}
+
+fn show_markdown_tree(repo: &Repository, qname: &str, with_qname: bool) -> Result<()> {
+    let (root_hash, root_object) = repo.show_qname(qname)?;
+    let mut rows = vec![(qname.to_owned(), root_hash, root_object)];
+    let prefix = format!("{qname}/");
+    for (hash, object) in repo.list_objects()? {
+        let object_qname = repo.resolve(object.qname())?;
+        if object_qname == qname || !object_qname.starts_with(&prefix) {
+            continue;
+        }
+        if matches!(
+            object,
+            Object::ObjectList(_)
+                | Object::DocumentText(_)
+                | Object::DocumentList(_)
+                | Object::DocumentParagraphList(_)
+                | Object::DocumentTopic(_)
+                | Object::DocumentCode(_)
+                | Object::DocumentMermaid(_)
+                | Object::DocumentHtml(_)
+                | Object::DocumentImage(_)
+        ) {
+            continue;
+        }
+        rows.push((object_qname, hash, object));
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    for (_, hash, object) in rows {
+        print_markdown_object(repo, hash, &object, with_qname, 1)?;
+    }
+    Ok(())
+}
+
+fn print_markdown_object(
+    repo: &Repository,
+    _hash: ObjectHash,
+    object: &Object,
+    with_qname: bool,
+    level: usize,
+) -> Result<()> {
     let qname = repo.resolve(object.qname())?;
     let name = object.name();
     let title = if name.is_zero() {
@@ -1954,55 +1988,153 @@ fn show_markdown(repo: &Repository, _hash: ObjectHash, object: &Object) -> Resul
     } else {
         repo.resolve(name)?
     };
-    println!("# {title}\n");
+    println!("{} {title}\n", "#".repeat(level));
     println!("- qname: `{qname}`");
-    println!("- kind: `{}`\n", object.kind().name());
+    println!("- kind: `{}`\n", object_kind_label(object));
+    let attributes = repo.object_attributes(object)?;
+    if !attributes.is_empty() {
+        for (name, value) in attributes {
+            let value = match (name.as_str(), object) {
+                ("type", Object::RequirementFunction(function)) => {
+                    function_type_display(function.function_type()).to_string()
+                }
+                ("frequency", Object::RequirementStory(story)) => {
+                    frequency_display(story.frequency()).to_string()
+                }
+                ("priority", Object::RequirementUser(user)) => {
+                    priority_display(user.priority()).to_string()
+                }
+                _ => value,
+            };
+            println!("- {name}: {value}");
+        }
+        println!();
+    }
     for (field, value) in arche_core::repo::doc_fields(object) {
         if value.is_zero() {
             continue;
         }
         let field_object = repo.read(value)?;
-        println!("## {field}\n");
-        print_markdown_block(repo, &field_object, 2)?;
+        if with_qname && !matches!(field_object, Object::DocumentText(_)) {
+            println!("（qname: `{}`）", repo.resolve(field_object.qname())?);
+        }
+        println!("{} {field}\n", "#".repeat(level + 1));
+        print_markdown_block(repo, &field_object, level + 1, with_qname)?;
     }
     Ok(())
 }
 
-fn print_markdown_block(repo: &Repository, object: &Object, level: usize) -> Result<()> {
+fn print_markdown_block(
+    repo: &Repository,
+    object: &Object,
+    level: usize,
+    with_qname: bool,
+) -> Result<()> {
     match object {
         Object::DocumentText(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
             println!("{}\n", value.content());
         }
         Object::DocumentList(value) => {
             for hash in value.items().iter() {
-                if let Object::DocumentText(text) = repo.read(*hash)? {
-                    println!("- {}", text.content());
+                let item = repo.read(*hash)?;
+                match &item {
+                    Object::DocumentText(text) => {
+                        if with_qname {
+                            println!(
+                                "- （qname: `{}`） {}",
+                                repo.resolve(item.qname())?,
+                                text.content()
+                            );
+                        } else {
+                            println!("- {}", text.content());
+                        }
+                    }
+                    other => {
+                        if with_qname {
+                            println!("（qname: `{}`）", repo.resolve(item.qname())?);
+                        }
+                        println!(
+                            "- {}: `{}`",
+                            object_kind_label(other),
+                            repo.resolve(other.qname())?
+                        );
+                    }
                 }
             }
             println!();
         }
         Object::DocumentParagraphList(value) => {
             for hash in value.items().iter() {
-                print_markdown_block(repo, &repo.read(*hash)?, level + 1)?;
+                print_markdown_block(repo, &repo.read(*hash)?, level + 1, with_qname)?;
             }
         }
         Object::DocumentTopic(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
             println!("{} {}\n", "#".repeat(level), value.title());
-            print_markdown_block(repo, &repo.read(value.body().get())?, level + 1)?;
+            print_markdown_block(repo, &repo.read(value.body().get())?, level + 1, with_qname)?;
         }
         Object::DocumentCode(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
             println!("```{}\n{}\n```\n", value.language(), value.source());
         }
         Object::DocumentMermaid(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
             println!("```mermaid\n{}\n```\n", value.source());
         }
         Object::DocumentHtml(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
             println!("```html\n{}\n```\n", value.source());
         }
+        Object::DocumentImage(value) => {
+            println!(
+                "- image: `{}` ({}, {} bytes)\n",
+                repo.resolve(object.qname())?,
+                value.media_type(),
+                value.data().len()
+            );
+        }
+        Object::InteractionElement(value) => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+            }
+            println!("{} {}\n", "#".repeat(level), repo.resolve(value.name())?);
+            println!("- kind: `interaction-{}`", value.kind_str());
+            if !value.display_name().is_empty() {
+                println!("- display_name: {}", value.display_name());
+            }
+            println!("- position: {}", value.position());
+            for note in value.notes() {
+                println!("- note: {note}");
+            }
+            if !value.ui_mockups().is_zero() {
+                println!();
+                print_markdown_block(
+                    repo,
+                    &repo.read(value.ui_mockups().get())?,
+                    level + 1,
+                    with_qname,
+                )?;
+            }
+            println!();
+        }
         other => {
+            if with_qname {
+                println!("（qname: `{}`）", repo.resolve(other.qname())?);
+            }
             println!(
                 "- {}: `{}`\n",
-                other.kind().name(),
+                object_kind_label(other),
                 repo.resolve(other.qname())?
             );
         }
@@ -2077,7 +2209,7 @@ fn status_porcelain(
             let source = object_source_path(repo, &object)?;
             println!(
                 "{status}\t{}\t{source}\t{}",
-                object.kind().name(),
+                object_kind_label(&object),
                 repo.resolve(qname)?
             );
         } else {
@@ -2136,6 +2268,18 @@ fn json_display_name(value: &serde_json::Value) -> Option<&str> {
             value
                 .get("attributes")
                 .and_then(|value| value.get("display_name"))
+                .and_then(|value| value.as_str())
+        })
+}
+
+fn json_function_type(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("type")
+        .and_then(|value| value.as_str())
+        .or_else(|| {
+            value
+                .get("attributes")
+                .and_then(|value| value.get("type"))
                 .and_then(|value| value.as_str())
         })
 }
@@ -2236,6 +2380,15 @@ fn apply_json_field(
     if value.is_null() {
         return Ok(());
     }
+    let (_, object) = repo.show_qname(qname)?;
+    // Accept pre-rename field names for stories.
+    let field = if matches!(object, Object::RequirementStory(_))
+        && matches!(field, "users" | "supporting_users")
+    {
+        "supporters"
+    } else {
+        field
+    };
     if let Ok(kind) = repo.document_field_kind(qname, field) {
         let document = json_document_value(kind, value)?;
         let projection = serde_json::json!({"fields": {field: document}});
@@ -2243,7 +2396,6 @@ fn apply_json_field(
         return Ok(());
     }
 
-    let (_, object) = repo.show_qname(qname)?;
     match object.get_property(field) {
         Ok(PropertyValue::String(_)) | Ok(PropertyValue::Int(_)) | Ok(PropertyValue::Bool(_)) => {
             let value = json_scalar_text(value)?;
@@ -2291,16 +2443,65 @@ fn apply_json_fields(repo: &Repository, qname: &str, value: &serde_json::Value) 
 }
 
 fn normalize_scalar_value(field: &str, value: &str) -> Result<String> {
-    if field != "priority" {
-        return Ok(value.to_owned());
+    match field {
+        "priority" => parse_priority(value)
+            .map(|priority| priority.to_string())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid priority {value:?}; use core, primary, secondary, or peripheral"
+                )
+            }),
+        "type" => parse_function_type(value)
+            .map(|function_type| function_type.to_string())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid function type {value:?}; use operation, action, display, or notification"
+                )
+            }),
+        "frequency" => parse_frequency(value)
+            .map(|frequency| frequency.to_string())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid frequency {value:?}; use always, often, sometimes, or rarely"
+                )
+            }),
+        _ => Ok(value.to_owned()),
     }
-    parse_priority(value)
-        .map(|priority| priority.to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid priority {value:?}; use core, primary, secondary, or peripheral"
-            )
-        })
+}
+
+fn set_frequency(repo: &Repository, qname: &str, value: &str) -> Result<()> {
+    let (_, object) = repo.show_qname(qname)?;
+    if !matches!(object, Object::RequirementStory(_)) {
+        bail!("--frequency only applies to requirement-story");
+    }
+    let value = normalize_scalar_value("frequency", value)?;
+    repo.set_scalar(qname, "frequency", &value)?;
+    Ok(())
+}
+
+fn set_function_type(repo: &Repository, qname: &str, value: &str) -> Result<()> {
+    let value = normalize_scalar_value("type", value)?;
+    repo.set_scalar(qname, "type", &value)?;
+    Ok(())
+}
+
+fn replace_document_list(
+    repo: &Repository,
+    qname: &str,
+    field: &str,
+    values: &[String],
+) -> Result<()> {
+    let items = values
+        .iter()
+        .map(|text| serde_json::json!({"type": "text", "text": text}))
+        .collect::<Vec<_>>();
+    let projection = serde_json::json!({
+        "fields": {
+            field: {"type": "DocumentList", "items": items}
+        }
+    });
+    repo.import_doc_json(qname, &projection.to_string())?;
+    Ok(())
 }
 
 fn apply_generic_assignments(
@@ -2314,25 +2515,39 @@ fn apply_generic_assignments(
     if !fields.users.is_empty() {
         repo.set_refs(qname, "users", &fields.users)?;
     }
-    for assignment in &fields.fields {
-        let (field, value) = assignment
-            .split_once('=')
-            .with_context(|| format!("--field expects NAME=VALUE, got {assignment:?}"))?;
-        let field = field.trim();
-        let value = normalize_scalar_value(field, value)?;
-        repo.set_scalar(qname, field, &value)?;
+    if let Some(protagonist) = fields.protagonist.as_deref() {
+        repo.set_refs(qname, "protagonist", &[protagonist.to_owned()])?;
     }
-    for assignment in &fields.refs {
-        let (field, targets) = assignment.split_once('=').with_context(|| {
-            format!("--ref expects FIELD=TARGET[,TARGET...], got {assignment:?}")
-        })?;
-        let targets = targets
-            .split(',')
-            .map(str::trim)
-            .filter(|target| !target.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        repo.set_refs(qname, field.trim(), &targets)?;
+    if !fields.supporters.is_empty() {
+        repo.set_refs(qname, "supporters", &fields.supporters)?;
+    }
+    if !fields.functions.is_empty() {
+        let (_, object) = repo.show_qname(qname)?;
+        if matches!(object, Object::InteractionFlow(_)) {
+            if fields.functions.len() != 1 {
+                bail!("interaction-flow accepts exactly one --function");
+            }
+            repo.set_refs(qname, "function", &fields.functions)?;
+        } else {
+            repo.set_refs(qname, "functions", &fields.functions)?;
+        }
+    }
+    let function_lists = [
+        ("preconditions", fields.preconditions.as_slice()),
+        ("inputs", fields.inputs.as_slice()),
+        ("outputs", fields.outputs.as_slice()),
+        ("effects", fields.effects.as_slice()),
+    ];
+    if function_lists.iter().any(|(_, values)| !values.is_empty()) {
+        let (_, object) = repo.show_qname(qname)?;
+        if !matches!(object, Object::RequirementFunction(_)) {
+            bail!("--precondition/--input/--output/--effect only apply to requirement-function");
+        }
+        for (field, values) in function_lists {
+            if !values.is_empty() {
+                replace_document_list(repo, qname, field, values)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2379,7 +2594,24 @@ fn update_object(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -> Re
     }
 
     let (_, object) = repo.show_qname(qname)?;
+    match &object {
+        Object::InteractionElement(element) => {
+            interaction_data_patch(element.kind_str(), fields)?;
+        }
+        _ if interaction_data_flags_present(fields) => {
+            bail!("interaction fields only apply to interaction objects");
+        }
+        _ => {}
+    }
     let is_user = matches!(object, Object::RequirementUser(_));
+    let is_function = matches!(object, Object::RequirementFunction(_));
+    let is_story = matches!(object, Object::RequirementStory(_));
+    if fields.function_type.is_some() && !is_function {
+        bail!("--type only applies to requirement-function");
+    }
+    if fields.frequency.is_some() && !is_story {
+        bail!("--frequency only applies to requirement-story");
+    }
     let user_only = fields.age.is_some()
         || fields.occupation.is_some()
         || fields.priority.is_some()
@@ -2401,6 +2633,23 @@ fn update_object(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -> Re
         repo.set_scalar(qname, "display_name", display_name)?;
         changed = true;
     }
+    if let Some(function_type) = fields.function_type.as_deref() {
+        set_function_type(repo, qname, function_type)?;
+        changed = true;
+    }
+    if let Some(requirement_system) = fields.requirement_system.as_deref() {
+        repo.set_refs(qname, "requirement_system", &[requirement_system.to_owned()])?;
+        changed = true;
+    }
+    if let Some(medium) = fields.medium.as_deref() {
+        let value = match medium {
+            "ui" => "1",
+            "cli" => "2",
+            other => bail!("invalid medium {other:?}; use ui or cli"),
+        };
+        repo.set_scalar(qname, "medium", value)?;
+        changed = true;
+    }
     for (field, value) in [
         ("namespace", fields.namespace.as_deref()),
         ("file", fields.file.as_deref()),
@@ -2416,13 +2665,45 @@ fn update_object(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -> Re
         changed = true;
     }
     if let Some(position) = fields.position.as_deref() {
-        repo.set_document_text(qname, "position", position)?;
+        repo.set_position(qname, position)?;
+        changed = true;
+    }
+    if !fields.notes.is_empty() {
+        repo.set_strings(qname, "notes", &fields.notes)?;
+        changed = true;
+    }
+    if let Some(entry) = fields.entry.as_deref() {
+        repo.set_refs(qname, "entry", &[entry.to_owned()])?;
+        changed = true;
+    }
+    if !fields.elements.is_empty() {
+        repo.set_object_refs(qname, "elements", &fields.elements)?;
+        changed = true;
+    }
+    if let Some(properties) = fields.properties.as_deref() {
+        repo.set_scalar(qname, "properties", properties)?;
+        changed = true;
+    }
+    if apply_interaction_data(repo, qname, fields)? {
+        changed = true;
+    }
+    if let Some(description) = fields.description.as_deref() {
+        repo.set_scalar(qname, "description", description)?;
+        changed = true;
+    }
+    if let Some(frequency) = fields.frequency.as_deref() {
+        set_frequency(repo, qname, frequency)?;
         changed = true;
     }
     if fields.app_form.is_some()
         || !fields.users.is_empty()
-        || !fields.fields.is_empty()
-        || !fields.refs.is_empty()
+        || fields.protagonist.is_some()
+        || !fields.supporters.is_empty()
+        || !fields.functions.is_empty()
+        || !fields.preconditions.is_empty()
+        || !fields.inputs.is_empty()
+        || !fields.outputs.is_empty()
+        || !fields.effects.is_empty()
     {
         apply_generic_assignments(repo, qname, fields)?;
         changed = true;
@@ -2438,6 +2719,334 @@ fn update_object(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -> Re
     Ok(())
 }
 
+const INTERACTION_ELEMENT_KINDS: &[&str] = &[
+    "page",
+    "panel",
+    "dialog",
+    "menu",
+    "notification",
+    "tooltip",
+    "button",
+    "link",
+    "text",
+    "image",
+    "badge",
+    "avatar",
+    "progress",
+    "chart",
+    "divider",
+    "text-input",
+    "number-input",
+    "password-input",
+    "textarea",
+    "select",
+    "combobox",
+    "checkbox",
+    "radio-group",
+    "switch",
+    "date-picker",
+    "date-range-picker",
+    "time-picker",
+    "slider",
+    "file-upload",
+    "rich-text-editor",
+    "code-editor",
+    "table",
+    "list",
+    "tree",
+    "pagination",
+    "command",
+    "mode",
+];
+
+/// Maps a concrete CLI kind such as `interaction-text-input` to its element kind.
+fn interaction_element_kind(kind: &str) -> Option<&'static str> {
+    let suffix = kind.strip_prefix("interaction-")?;
+    INTERACTION_ELEMENT_KINDS
+        .iter()
+        .copied()
+        .find(|element_kind| *element_kind == suffix)
+}
+
+/// Returns whether a data field belongs to a concrete interaction type.
+fn interaction_field_allowed(kind: &str, field: &str) -> bool {
+    match (kind, field) {
+        ("button" | "link" | "badge", "text") => true,
+        ("text", "content") => true,
+        ("progress", "label" | "value_description") => true,
+        ("chart", "chart_type" | "data_description" | "axes_description") => true,
+        ("divider", "orientation") => true,
+        (
+            "text-input",
+            "label" | "placeholder" | "required" | "default" | "validation",
+        ) => true,
+        (
+            "number-input",
+            "label" | "placeholder" | "required" | "default" | "min" | "max" | "step"
+            | "validation",
+        ) => true,
+        ("password-input", "label" | "placeholder" | "required" | "validation") => true,
+        (
+            "textarea",
+            "label" | "placeholder" | "required" | "default" | "rows" | "validation",
+        ) => true,
+        (
+            "select" | "combobox",
+            "label" | "options_description" | "multiple" | "required" | "default"
+            | "placeholder",
+        ) => true,
+        ("checkbox", "label" | "default" | "required") => true,
+        ("radio-group", "label" | "options_description" | "required" | "default") => true,
+        ("switch", "label" | "default") => true,
+        (
+            "date-picker",
+            "label" | "placeholder" | "format" | "required" | "validation",
+        ) => true,
+        ("date-range-picker", "label" | "format" | "required" | "validation") => true,
+        (
+            "time-picker",
+            "label" | "placeholder" | "format" | "required" | "validation",
+        ) => true,
+        ("slider", "label" | "min" | "max" | "step" | "default") => true,
+        (
+            "file-upload",
+            "label" | "accept" | "max_size" | "multiple" | "required",
+        ) => true,
+        (
+            "rich-text-editor",
+            "label" | "placeholder" | "required" | "toolbar" | "validation",
+        ) => true,
+        ("code-editor", "label" | "language" | "required" | "validation") => true,
+        ("table", "columns" | "data_description" | "selection") => true,
+        ("list", "data_description" | "item_description" | "selection") => true,
+        ("tree", "data_description" | "node_description" | "selection") => true,
+        ("pagination", "page_size") => true,
+        ("dialog", "modal") => true,
+        ("tooltip", "anchor") => true,
+        ("command", "parameters") => true,
+        ("mode", "prompt_text" | "commands") => true,
+        _ => false,
+    }
+}
+
+fn interaction_data_flags_present(fields: &ObjectFieldArgs) -> bool {
+    fields.text.is_some()
+        || fields.label.is_some()
+        || fields.content.is_some()
+        || fields.placeholder.is_some()
+        || fields.options_description.is_some()
+        || !fields.columns.is_empty()
+        || !fields.toolbar.is_empty()
+        || fields.validation.is_some()
+        || fields.format.is_some()
+        || fields.language.is_some()
+        || fields.required.is_some()
+        || fields.default_value.is_some()
+        || fields.min.is_some()
+        || fields.max.is_some()
+        || fields.step.is_some()
+        || fields.multiple.is_some()
+        || fields.selection.is_some()
+        || !fields.accept.is_empty()
+        || fields.max_size.is_some()
+        || fields.rows.is_some()
+        || fields.page_size.is_some()
+        || fields.orientation.is_some()
+        || fields.chart_type.is_some()
+        || fields.data_description.is_some()
+        || fields.axes_description.is_some()
+        || fields.value_description.is_some()
+        || fields.item_description.is_some()
+        || fields.node_description.is_some()
+        || fields.prompt_text.is_some()
+        || !fields.commands.is_empty()
+        || !fields.parameters.is_empty()
+        || fields.modal.is_some()
+        || fields.anchor.is_some()
+}
+
+/// Builds and validates the typed fields for a concrete interaction type.
+fn interaction_data_patch(
+    kind: &str,
+    fields: &ObjectFieldArgs,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut data = serde_json::Map::new();
+    let mut insert = |field: &str, value: serde_json::Value| -> Result<()> {
+        if !interaction_field_allowed(kind, field) {
+            bail!("interaction-{kind} has no field {field}");
+        }
+        data.insert(field.to_owned(), value);
+        Ok(())
+    };
+
+    if let Some(text) = fields.text.as_deref() {
+        insert("text", text.into())?;
+    }
+    if let Some(label) = fields.label.as_deref() {
+        insert("label", label.into())?;
+    }
+    if let Some(content) = fields.content.as_deref() {
+        insert("content", content.into())?;
+    }
+    if let Some(placeholder) = fields.placeholder.as_deref() {
+        insert("placeholder", placeholder.into())?;
+    }
+    if let Some(options) = fields.options_description.as_deref() {
+        insert("options_description", options.into())?;
+    }
+    if !fields.columns.is_empty() {
+        insert("columns", serde_json::json!(fields.columns))?;
+    }
+    if !fields.toolbar.is_empty() {
+        insert("toolbar", serde_json::json!(fields.toolbar))?;
+    }
+    if let Some(validation) = fields.validation.as_deref() {
+        insert("validation", validation.into())?;
+    }
+    if let Some(format) = fields.format.as_deref() {
+        insert("format", format.into())?;
+    }
+    if let Some(language) = fields.language.as_deref() {
+        insert("language", language.into())?;
+    }
+    if let Some(required) = fields.required {
+        insert("required", required.into())?;
+    }
+    if let Some(default) = fields.default_value.as_deref() {
+        let value = match kind {
+            "checkbox" | "switch" => match default {
+                "true" => serde_json::Value::Bool(true),
+                "false" => serde_json::Value::Bool(false),
+                _ => bail!("interaction-{kind} --default expects true or false"),
+            },
+            "slider" => serde_json::Value::Number(
+                default
+                    .parse::<i64>()
+                    .with_context(|| "interaction-slider --default expects an integer")?
+                    .into(),
+            ),
+            _ => default.into(),
+        };
+        insert("default", value)?;
+    }
+    if let Some(min) = fields.min {
+        insert("min", min.into())?;
+    }
+    if let Some(max) = fields.max {
+        insert("max", max.into())?;
+    }
+    if let Some(step) = fields.step {
+        insert("step", step.into())?;
+    }
+    if let Some(multiple) = fields.multiple {
+        insert("multiple", multiple.into())?;
+    }
+    if let Some(selection) = fields.selection.as_deref() {
+        match selection {
+            "none" | "single" | "multiple" => {}
+            other => bail!("invalid selection {other:?}; use none, single, or multiple"),
+        }
+        insert("selection", selection.into())?;
+    }
+    if !fields.accept.is_empty() {
+        insert("accept", serde_json::json!(fields.accept))?;
+    }
+    if let Some(max_size) = fields.max_size {
+        insert("max_size", max_size.into())?;
+    }
+    if let Some(rows) = fields.rows {
+        insert("rows", rows.into())?;
+    }
+    if let Some(page_size) = fields.page_size {
+        insert("page_size", page_size.into())?;
+    }
+    if let Some(orientation) = fields.orientation.as_deref() {
+        match orientation {
+            "horizontal" | "vertical" => {}
+            other => bail!("invalid orientation {other:?}; use horizontal or vertical"),
+        }
+        insert("orientation", orientation.into())?;
+    }
+    if let Some(chart_type) = fields.chart_type.as_deref() {
+        match chart_type {
+            "line" | "bar" | "pie" | "area" | "scatter" => {}
+            other => bail!(
+                "invalid chart type {other:?}; use line, bar, pie, area, or scatter"
+            ),
+        }
+        insert("chart_type", chart_type.into())?;
+    }
+    if let Some(description) = fields.data_description.as_deref() {
+        insert("data_description", description.into())?;
+    }
+    if let Some(description) = fields.axes_description.as_deref() {
+        insert("axes_description", description.into())?;
+    }
+    if let Some(description) = fields.value_description.as_deref() {
+        insert("value_description", description.into())?;
+    }
+    if let Some(description) = fields.item_description.as_deref() {
+        insert("item_description", description.into())?;
+    }
+    if let Some(description) = fields.node_description.as_deref() {
+        insert("node_description", description.into())?;
+    }
+    if let Some(prompt_text) = fields.prompt_text.as_deref() {
+        insert("prompt_text", prompt_text.into())?;
+    }
+    if !fields.commands.is_empty() {
+        insert("commands", serde_json::json!(fields.commands))?;
+    }
+    if !fields.parameters.is_empty() {
+        let mut parameters = Vec::with_capacity(fields.parameters.len());
+        for parameter in &fields.parameters {
+            let value: serde_json::Value = serde_json::from_str(parameter)
+                .with_context(|| format!("parse --parameter {parameter:?}"))?;
+            if !value.is_object() {
+                bail!("--parameter expects a JSON object, got {parameter:?}");
+            }
+            parameters.push(value);
+        }
+        insert("parameters", serde_json::Value::Array(parameters))?;
+    }
+    if let Some(modal) = fields.modal {
+        insert("modal", modal.into())?;
+    }
+    if let Some(anchor) = fields.anchor.as_deref() {
+        insert("anchor", anchor.into())?;
+    }
+
+    Ok(data)
+}
+
+/// Applies typed interaction fields after the object exists.
+///
+/// Returns whether any field was applied. Fields that do not belong to the
+/// concrete interaction type are rejected.
+fn apply_interaction_data(
+    repo: &Repository,
+    qname: &str,
+    fields: &ObjectFieldArgs,
+) -> Result<bool> {
+    if !interaction_data_flags_present(fields) {
+        return Ok(false);
+    }
+    let (_, object) = repo.show_qname(qname)?;
+    let Object::InteractionElement(element) = object else {
+        bail!("interaction fields only apply to interaction objects");
+    };
+    let kind = element.kind_str();
+    let existing = element.properties_json();
+    let mut data: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&existing)
+        .with_context(|| format!("{qname}.properties is not valid JSON"))?;
+    data.extend(interaction_data_patch(kind, fields)?);
+    let text = serde_json::to_string(&serde_json::Value::Object(data))
+        .context("serialize interaction properties")?;
+    repo.set_scalar(qname, "properties", &text)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_object(
     repo: &Repository,
     kind: &str,
@@ -2449,18 +3058,48 @@ fn create_object(
     file: Option<&str>,
     module: Option<&str>,
     display_name: Option<&str>,
+    function_type: Option<&str>,
+    medium: Option<&str>,
+    requirement_system: Option<&str>,
+    anchor: Option<&str>,
+    modal: Option<bool>,
+    description: Option<&str>,
+    flow_function: Option<&str>,
 ) -> Result<(SymbolHash, ObjectHash)> {
+    if kind != "requirement-function" && function_type.is_some() {
+        bail!("--type only applies to requirement-function");
+    }
     let require_parent =
         || parent.ok_or_else(|| anyhow::anyhow!("{kind} requires --parent <qname>"));
     let require_name = || name.ok_or_else(|| anyhow::anyhow!("{kind} requires --name <name>"));
     let required_display_name = match kind {
+        "requirement-story" => Some(display_name.ok_or_else(|| {
+            anyhow::anyhow!("requirement-story requires --display-name <故事名称>")
+        })?),
         "requirement-system" => Some(display_name.ok_or_else(|| {
             anyhow::anyhow!("requirement-system requires --display-name <系统名称>")
         })?),
         "requirement-module" => Some(display_name.ok_or_else(|| {
             anyhow::anyhow!("requirement-module requires --display-name <模块名称>")
         })?),
+        "requirement-function" => Some(display_name.ok_or_else(|| {
+            anyhow::anyhow!("requirement-function requires --display-name <功能名称>")
+        })?),
         _ => None,
+    };
+    let required_function_type = if kind == "requirement-function" {
+        let text = function_type.ok_or_else(|| {
+            anyhow::anyhow!(
+                "requirement-function requires --type operation|action|display|notification"
+            )
+        })?;
+        Some(parse_function_type(text).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid function type {text:?}; use operation, action, display, or notification"
+            )
+        })?)
+    } else {
+        None
     };
     let (qname, _) = match kind {
         "technical-system" => repo.create_technical_system(require_name()?),
@@ -2503,8 +3142,54 @@ fn create_object(
         "requirement-function" => {
             repo.create_requirement_function(require_parent()?, require_name()?)
         }
-        "requirement-interaction" => {
-            repo.create_requirement_interaction(require_parent()?, require_name()?)
+        "interaction-system" => {
+            let requirement_system = requirement_system
+                .ok_or_else(|| anyhow::anyhow!("interaction-system requires --requirement-system <qname>"))?;
+            let medium = match medium.unwrap_or("ui") {
+                "ui" => 1,
+                "cli" => 2,
+                other => bail!("invalid medium {other:?}; use ui or cli"),
+            };
+            repo.create_interaction_system(require_name()?, requirement_system, medium)
+        }
+        "interaction-page" => repo.create_interaction_page(
+            require_parent()?,
+            require_name()?,
+            display_name.ok_or_else(|| anyhow::anyhow!("interaction-page requires --display-name"))?,
+        ),
+        "interaction-panel" => repo.create_interaction_panel(
+            require_parent()?,
+            require_name()?,
+            display_name.ok_or_else(|| anyhow::anyhow!("interaction-panel requires --display-name"))?,
+        ),
+        "interaction-dialog" => repo.create_interaction_dialog(
+            require_parent()?,
+            require_name()?,
+            display_name.ok_or_else(|| anyhow::anyhow!("interaction-dialog requires --display-name"))?,
+            modal.unwrap_or(true),
+        ),
+        "interaction-menu" => repo.create_interaction_menu(require_parent()?, require_name()?),
+        "interaction-notification" => {
+            repo.create_interaction_notification(require_parent()?, require_name()?)
+        }
+        "interaction-tooltip" => {
+            let anchor = anchor
+                .ok_or_else(|| anyhow::anyhow!("interaction-tooltip requires --anchor <qname>"))?;
+            repo.create_interaction_tooltip(require_parent()?, require_name()?, anchor)
+        }
+        other if interaction_element_kind(other).is_some() => {
+            let element_kind = interaction_element_kind(other).expect("checked");
+            repo.create_interaction_element(require_parent()?, require_name()?, element_kind)
+        }
+        "interaction-flow-directory" => {
+            repo.create_interaction_flow_directory(require_parent()?, require_name()?)
+        }
+        "interaction-flow" => {
+            let function = flow_function
+                .ok_or_else(|| anyhow::anyhow!("interaction-flow requires --function <qname>"))?;
+            let description = description
+                .ok_or_else(|| anyhow::anyhow!("interaction-flow requires --description"))?;
+            repo.create_interaction_flow(require_parent()?, function, description)
         }
         other => bail!(
             "unsupported object kind {other}; supported: technical-system, \
@@ -2512,12 +3197,17 @@ fn create_object(
              technical-struct, technical-enum, technical-interface, technical-method, \
              technical-function, technical-mixin, technical-part, requirement-user, \
              requirement-story, requirement-system, requirement-module, \
-             requirement-function, requirement-interaction"
+             requirement-function, interaction-system, interaction-flow, \
+             interaction-flow-directory, interaction-page, interaction-button, ... \
+             (run `arche help interaction` for all interaction types)"
         ),
     }?;
     let qname_text = repo.resolve(qname)?;
     if let Some(display_name) = required_display_name {
         repo.set_scalar(&qname_text, "display_name", display_name)?;
+    }
+    if let Some(function_type) = required_function_type {
+        repo.set_scalar(&qname_text, "type", &function_type.to_string())?;
     }
     if let Some(file) = file {
         repo.set_string_ref(&qname_text, "file", file)?;
@@ -2548,13 +3238,13 @@ fn batch(repo: &Repository, file: &str) -> Result<()> {
         for object in objects {
             let field = |name: &str| object.get(name).and_then(|value| value.as_str());
             let kind = field("kind").context("batch object requires kind")?;
-            let (qname, hash) = if kind == "requirement-user" {
+            let (qname, _) = if kind == "requirement-user" {
                 let name = field("name").context("requirement-user requires name")?;
                 let display_name =
                     field("display_name").context("requirement-user requires display_name")?;
                 let (qname, _) = repo.create_requirement_user(name, display_name)?;
                 let qname_text = repo.resolve(qname)?;
-                apply_batch_user_fields(repo, &qname_text, &object)?;
+                apply_batch_user_fields(repo, &qname_text, object)?;
                 let hash = repo.find_by_qname(&qname_text)?;
                 (qname, hash)
             } else {
@@ -2569,15 +3259,33 @@ fn batch(repo: &Repository, file: &str) -> Result<()> {
                     field("file"),
                     field("module"),
                     field("display_name"),
+                    field("type"),
+                    field("medium"),
+                    field("requirement_system"),
+                    field("anchor"),
+                    None,
+                    field("description"),
+                    field("function"),
                 )?
             };
             let qname_text = repo.resolve(qname)?;
-            let hash = if let Some(position) = field("position") {
-                repo.set_document_text(&qname_text, "position", position)?;
-                repo.find_by_qname(&qname_text)?
-            } else {
-                hash
-            };
+            if let Some(position) = field("position") {
+                repo.set_position(&qname_text, position)?;
+            }
+            if kind == "requirement-story"
+                && let Some(frequency) = field("frequency")
+            {
+                set_frequency(repo, &qname_text, frequency)?;
+            }
+            if kind == "requirement-function" {
+                apply_batch_function_fields(repo, &qname_text, object)?;
+            }
+            if interaction_element_kind(kind).is_some()
+                && let Some(properties) = object.get("properties")
+            {
+                repo.set_scalar(&qname_text, "properties", &properties.to_string())?;
+            }
+            let hash = repo.find_by_qname(&qname_text)?;
             println!("{qname_text}");
             println!("object {}", hash.to_hex());
             created += 1;
@@ -2642,7 +3350,24 @@ fn apply_batch_user_fields(
     Ok(())
 }
 
-fn doc_grep(repo: &Repository, text: &str) -> Result<()> {
+fn apply_batch_function_fields(
+    repo: &Repository,
+    qname: &str,
+    object: &serde_json::Value,
+) -> Result<()> {
+    for field in ["preconditions", "inputs", "outputs", "effects"] {
+        if let Some(values) = object.get(field).and_then(|value| value.as_array()) {
+            let values = values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            replace_document_list(repo, qname, field, &values)?;
+        }
+    }
+    Ok(())
+}
+
+fn search_text(repo: &Repository, text: &str) -> Result<()> {
     for (_, object) in repo.list_objects()? {
         let haystack = match &object {
             Object::DocumentText(value) => value.content(),
@@ -2655,15 +3380,6 @@ fn doc_grep(repo: &Repository, text: &str) -> Result<()> {
         if haystack.contains(text) {
             println!("{}\t{haystack}", repo.resolve(object.qname())?);
         }
-    }
-    Ok(())
-}
-
-fn doc_layout(repo: &Repository, qname: &str) -> Result<()> {
-    let (_, object) = repo.show_qname(qname)?;
-    println!("{}", object.kind().name());
-    for property in arche_core::PropertyAccess::properties(&object) {
-        println!("{}\t{:?}", property.name, property.kind);
     }
     Ok(())
 }
@@ -2741,9 +3457,9 @@ fn diff(repo: &Repository, staged: bool) -> Result<()> {
             println!(
                 "  old {} ({}), new {} ({})",
                 old_hash.to_hex(),
-                old_object.kind().name(),
+                object_kind_label(&old_object),
                 new_hash.to_hex(),
-                new_object.kind().name()
+                object_kind_label(&new_object)
             );
         }
     }
@@ -2866,4 +3582,23 @@ fn print_symbol_list(
         .join(", ");
     println!("{label}: {values}");
     Ok(())
+}
+
+fn print_object_list(
+    repo: &Repository,
+    label: &str,
+    values: &arche_core::ObjectRefList,
+) -> Result<()> {
+    let values = values
+        .as_slice()
+        .iter()
+        .map(|value| repo.resolve(repo.read(*value)?.qname()))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    println!("{label}: {values}");
+    Ok(())
+}
+
+fn print_strings(label: &str, values: &[String]) {
+    println!("{label}: {}", values.join(", "));
 }

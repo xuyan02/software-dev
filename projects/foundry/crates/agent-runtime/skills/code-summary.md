@@ -127,7 +127,7 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 6. 更新 File、Namespace 和除 Part 外代码对象的设计字段；
 7. 按 `design-writing` 写文档：
    - File、Namespace 写一个单句；
-   - Class、Struct、Enum、Interface、Method、Function、Mixin 的设计要点写成 `arche doc topic`；
+   - Class、Struct、Enum、Interface、Method、Function、Mixin 的设计要点写成 `arche update --json` 的 DocumentTopic；
    - 设计要点写反推出的设计，不写代码流水账；
 8. 不确定的设计点写成文档评论；
 9. 输出 `{"ok":true}`。

@@ -1,139 +1,243 @@
 需求功能 RequirementFunction
 
-定义：用户与系统的一次有意义的交互，或系统自身的一次有意义的动作。标准是产生
-一次有意义的系统数据变化或信息展示，例如“创建单据”。
+定义：功能是系统能力的最基本单位。每执行一次功能，结果都是一次完整的用户与系统
+之间的信息流动。
 
-判断：
+根据发起者和信息流动方向，功能分为四类：
 
-- 一次功能必须产生有意义的系统数据变化或信息展示；
-- 功能可以由若干次交互组成，但交互本身不产生完整业务结果；
-- 功能属于一个需求模块，必须能追溯到模块的中心概念。
+  操作：用户发起，用户 → 系统，形成一次从用户到系统的信息流入。
+        例：创建单据、审核单据。
+  动作：系统发起，系统 → 系统，形成一次系统内部的信息流动。
+        例：关闭超过支付期限的未支付订单、生成库存预警记录。
+  展示：用户发起，系统 → 用户，形成一次从系统到用户的信息流动。
+        例：用户查询库存，系统显示库存列表和明细。
+  通知：系统发起，系统 → 用户，形成一次从系统到用户的信息流动。
+        例：库存低于阈值时，系统向用户发送预警通知。
 
-反例：“填写单据名称”本身不改变系统数据，是交互，不是功能。
+判断是否是需求功能的依据：
 
-优先级与功能设计：
+  1. 独立产生信息流动，满足以下任一条件：
+     a. 系统产生了用户可感知的状态改变；
+     b. 系统展示了用户可感知的信息。
+  2. 原子性：无法再拆分成更小的功能。
 
-- core 用户的核心功能优先设计，并优先形成闭环；
-- core 用户执行核心功能时，flow 中的步骤、分支和等待应尽量少；
-- 低频用户或低频场景的功能可以放到次级入口，不要拉长 core 用户的核心流程。
+  两条必须同时满足。
 
-创建：
+补充说明：
 
-  arche create requirement-function --name <name> --parent <module>
+  1. “用户可感知的系统状态”是指用户能够通过系统提供的正常途径明确看见的状态。
+     例如，订单状态可以通过订单查询功能观察得知，是用户可感知的状态；订单在磁盘
+     上的数据无法通过系统提供的任何方式观察得知，因此不是用户可感知的状态。
 
-修改：
+  2. “动作”的必要条件之一是“系统自动发起”，而不是“由用户操作间接导致”，即动作
+     和用户的历史操作之间不能存在用户认知上的必然因果性。这里强调的是用户认知上
+     的必然因果性，不是事实上的必然因果性。
+     例如，系统设计成创建订单时必然同时产生一条“创建订单记录”，从用户认知看，
+     “创建订单记录”是“创建订单”的必然结果，因此它本身不是一个动作。
+     相反，“自动删除过期订单”虽然最初是由“创建订单”操作触发的，但从用户视角看，
+     两者不具备必然因果性，更像是系统自发产生的，因此它是一个动作。
+     通常，用户会认为时间间隔越长的事件越缺乏因果性，因此判断是否存在用户认知上
+     的必然因果性，往往取决于两件事的时间间隔。
 
-  arche update <qname> --field <字段>=<值>
-  arche update <qname> --ref <引用字段>=<目标>[,<目标>...]
+示例：
 
-`arche update` 只修改传入的字段，create 支持的字段参数同样适用；文档字段的正文
-仍用 `arche doc` 命令修改。
+  正例：
+    - 创建单据：用户发起，系统产生一条单据，因此是“操作”。
+    - 审核单据：用户发起，单据状态改变，因此是“操作”。
+    - 关闭超过支付期限的未支付订单：系统发起，订单关闭，因此是“动作”。
+    - 查询库存：用户发起，系统显示库存列表和明细，因此是“展示”。
+    - 库存不足通知：系统发起，用户收到库存不足通知，因此是“通知”。
+
+  反例：
+    - 填写单据名称：只有输入，系统没有用户可感知的状态改变或信息展示，不能独立
+      产生信息流动，因此不是功能，是交互。
+    - 点击“提交”按钮：提交产生的状态改变由点击之前的填写等操作共同完成，不是
+      由点击单独完成，因此不是一个完整功能。
+    - 创建并审核单据：包含创建和审核两个可以独立完成的信息流动，可以继续拆分，
+      不满足原子性，因此不是单个功能。
+    - 按钮高亮、输入框获得焦点：只是界面状态，不是用户可感知的系统状态改变或
+      信息展示，因此不是功能，是交互。
+    - 调用 DocumentService.create、写入 document 表：这是实现方式，不是用户可
+      感知的功能。
+    - 只写一条无人消费的日志：没有用户可感知的状态改变或信息展示，因此不构成
+      功能。
+
+优先级如何影响功能设计，见 `arche help requirement`。
+
+创建（一次传入全部字段）：
+
+  arche create requirement-function --name <name> --parent <module> \
+    --display-name "<功能名称>" --type <operation|action|display|notification> \
+    --position "<功能定位>" \
+    --precondition "<前置条件>" --precondition "<另一个前置条件>" \
+    --input "<输入信息>" --input "<另一项输入信息>" \
+    --output "<输出信息>" --output "<另一项输出信息>" \
+    --effect "<系统状态改变>" --effect "<另一项系统状态改变>"
+
+修改（只传要改的字段，参数同创建）：
+
+  arche update <qname> \
+    --display-name "<新功能名称>" \
+    --type <operation|action|display|notification> \
+    --position "<新功能定位>" \
+    --precondition "<前置条件>" \
+    --input "<输入信息>" \
+    --output "<输出信息>" \
+    --effect "<系统状态改变>"
+
+`--precondition`、`--input`、`--output`、`--effect` 可以重复传入；update 时只要
+传入其中任意一个，就替换该字段的完整列表，不追加。`arche update` 只修改传入的
+字段。
+
+JSON 创建和更新：
+
+  arche create requirement-function --name <name> --parent <module> --json function.json
+  arche update <qname> --json function.json
+
+  {
+    "display_name": "创建单据",
+    "type": "operation",
+    "position": "创建一个新单据",
+    "preconditions": ["单据类型已经配置。"],
+    "inputs": ["单据类型", "单头信息", "单据明细"],
+    "outputs": ["创建单据是否成功", "新单据编号"],
+    "effects": ["产生一条新单据", "单据状态变为“待审核”"]
+  }
+
+`--json` 可以传文件路径、`-`（stdin）或直接传 JSON 对象。JSON 支持
+`display_name`、`type`、`position`、`preconditions`、`inputs`、`outputs`、
+`effects` 等当前对象的全部字段；JSON 最后应用，优先于普通参数。复杂文档字段也
+可以用 `"fields": {"<field>": {"type": ...}}` 传入，格式同 `arche show --format json`。
+
+JSON 批量创建：
+
+  arche batch functions.json
+
+  {
+    "objects": [
+      {
+        "kind": "requirement-function",
+        "name": "create-order",
+        "parent": "requirement/system/warehouse-android/order-management",
+        "display_name": "创建订单",
+        "type": "operation",
+        "position": "创建一个新订单",
+        "preconditions": ["用户已登录"],
+        "inputs": ["订单商品", "订单数量"],
+        "outputs": ["创建订单是否成功", "新订单编号"],
+        "effects": ["产生一条新订单", "订单状态变为“待审核”"]
+      }
+    ]
+  }
 
 字段顺序：
 
-  flow
-  interactions
-  initiator
-  system_change
+  display_name
+  type
+  position
   preconditions
-  feedback
-  description
+  inputs
+  outputs
+  effects
 
-flow  DocumentMermaid
-  含义：功能内部从触发到系统变化和信息反馈的流程。
-  写法：画一张 Mermaid flowchart 或 sequenceDiagram；节点对应交互或处理步骤；
-        每个条件分支写清条件和结果；失败、取消、权限不足、校验不通过等异常路径
-        必须画出来；不画实现模块、接口或数据表。
+display_name  String
+  含义：功能的用户可见名称，例如“创建订单”“查询库存”。
+  写法：智能体必须为功能起一个简短、稳定的业务名称；用用户能理解的名称，不用
+        qname key、技术函数名或“功能1”这类占位名。
+  正例：创建订单；审核订单；查询库存；库存不足通知。
+  反例：create-order；RequirementFunction；功能1；核心功能。
+  约束：name 是 qname 的本地 key；display_name 用于目录树和页面展示，同一模块
+        内保持唯一和稳定。
+
+type  功能类型
+  含义：功能按发起者和信息流动方向划分的类型。
+  写法：先判断谁发起、信息往哪个方向流动，再选一个类型：
+
+        operation     操作：用户发起，用户 → 系统
+        action        动作：系统发起，系统 → 系统
+        display       展示：用户发起，系统 → 用户
+        notification  通知：系统发起，系统 → 用户
+
+        命令接受英文名和中文名，例如 --type operation 或 --type 操作。新建功能时
+        必须指定一个类型，且只能指定一个。
+  正例：operation（用户提交单据，系统生成待审核单据）；action（系统关闭超过
+        支付期限的未支付订单）；display（用户查询库存，系统显示库存明细）；
+        notification（系统向用户发送库存不足预警）。
+  反例：operate；用户操作；既像操作又像通知；同一功能填写多个类型。
+  约束：类型必须与 effects 和故事中的使用方式一致；动作必须
+        由系统自动发起，并与用户历史操作没有用户认知上的必然因果性。
+
+position  DocumentText
+  含义：用简短的语言描述这个功能的作用，例如“创建一个新订单”。
+  写法：用一句话写功能完成什么，通常是动词性短语；写用户或系统视角下可理解的
+        作用，不写实现方式、界面步骤或交互细节。如果功能的定位已经非常清晰，
+        定位可以是显示名的同义反复。
+  正例：创建一个新订单。关闭超过支付期限的未支付订单。展示当前库存列表。
+  反例：订单。订单相关功能。调用 OrderService 创建订单。用户点击“新建”按钮。
+  约束：与 type、effects 和故事中的使用方式一致；不要把多个功能的作用
+        写进同一条定位。
+
+preconditions  DocumentList
+  含义：功能执行前必须满足的条件。对操作和展示，是系统执行该功能前必须满足的
+        条件；对动作和通知，是触发该功能的条件。
+  写法：每条写一个可以核对的条件。操作和展示写登录状态、权限、对象状态等系统
+        必须满足的条件；动作和通知写触发条件，例如超过期限、收到消息或数据达到阈值。
+        没有前置条件时省略，不写空项；不写操作步骤、目的或期望。
   正例：
-    arche doc mermaid set <function-qname> flow \
-      "flowchart TD
-         A[打开新建单据] --> B[填写单头和明细]
-         B --> C[提交]
-         C --> D{校验通过}
-         D -- 是 --> E[生成待审核单据]
-         D -- 否 --> F[显示错误并保留输入]
-         E --> G[新单据出现在待审核列表]"
-  反例：只画正常路径；节点写“调用 Service”“写数据库”；一张图里混入其他功能。
-  约束：节点应覆盖 description 的关键步骤；与 interactions 对应；异常结果必须
-        在 description 中有文字说明。
+    操作/展示：用户已登录。用户具有管理员权限。订单不处于关闭状态。
+    动作/通知：订单未支付状态超过 24 小时。对方用户成功发送消息。
+  反例：用户打开页面。系统运行正常（无法核对）。先点击“新建”（这是操作步骤）。
+        用户想创建订单（这是目的）。系统会自动处理（这不是条件）。
+  约束：与 type 一致；操作/展示的条件由系统在功能开始时检查，动作/通知的触发
+        条件应能解释系统为什么在此刻发起；与故事的 preconditions 不矛盾。
 
-interactions  ObjectList<RequirementInteraction>（自动）
-  含义：组成这个功能的交互。
-  写法：用 `arche create requirement-interaction --name <name> --parent <function>` 创建，不手工
-        写这个字段；按执行顺序排列。
+inputs  DocumentList
+  含义：操作和展示功能需要用户填写、选择或录入的信息。
+  写法：每条写一项用户必须提供的信息；只写用户提供的信息，不写系统自动生成、
+        自动带出或根据当前上下文计算的字段；没有需要输入的信息时省略。动作和
+        通知一定没有输入信息，必须留空。
   正例：
-    arche create requirement-interaction --name fill-document-name \
-      --parent requirement/system/warehouse-android/account-management/create-document
-  反例：把整个功能拆成一次交互；把交互建在模块下；交互之间没有顺序关系。
-  约束：若干交互共同构成一次功能；交互合起来应产生 system_change 描述的结果。
+    创建入库单：入库商品。入库数量。实际到货时间。
+    查询库存：商品关键词。仓库。日期范围。
+  反例：单据 ID（系统自动生成）。创建者（系统根据当前用户填写）。创建时间
+        （系统生成）。订单状态（系统计算）。点击“提交”按钮（这是交互）。
+  约束：只有 operation 和 display 可以填写 inputs；action 和 notification 必须
+        为空。每条对应一项用户需要提供的信息，不写界面控件名称或实现字段名。
 
-initiator  DocumentText
-  含义：谁或什么触发这个功能。
-  写法：一句话，写用户名称、系统任务或外部系统；与故事 users 和系统定位保持一致。
-  正例：仓管员。系统定时任务。ERP 回调。
-  反例：用户（太泛）；系统（不知道是哪个系统）；管理员点击按钮（这是操作，不是
-        触发者）。
-  约束：如果触发者是人，必须是 RequirementUser 并在相关故事 users 中；外部系统
-        应在相关故事或功能描述中写清来源。
+outputs  DocumentList
+  含义：操作完成后向用户展示的反馈，或者展示、通知向用户显示的信息。
+  写法：操作写完成后返回给用户的反馈，例如是否成功、生成的关键编号；展示和通知
+        写界面上实际显示的信息项。只写用户可见的输出，不写系统日志、内部字段或
+        数据库记录；动作不直接向用户展示信息，必须留空。
+  正例：
+    操作：创建订单是否成功。新订单编号。
+    展示：单据编号。单据创建时间。单据状态。
+    通知：库存不足的商品。当前库存。建议补货数量。
+  反例：订单表记录。系统日志。数据库行。按钮点击（这是交互）。动作填写输出信息。
+  约束：action 必须为空；operation、display、notification 的 outputs 要与 type
+        和 effects 一致；不写实现字段名。
 
-system_change  DocumentParagraphList
-  含义：这个功能产生的有意义的系统数据变化或信息展示。
-  写法：用段落写清新增、修改、删除或展示了什么数据或状态，以及谁能在哪里看到；
-        这是功能成立的核心判据。
-  正例：创建一条待审核单据，写入创建人、时间和明细；提交后新单据出现在待审核
-        列表并显示单号。
-  反例：界面刷新。用户点击提交。写入一条日志（如果日志没有被任何功能消费）。
-  约束：变化必须能被其他功能消费；如果没有任何有意义的系统变化或信息展示，应
-        拆成 RequirementInteraction，而不是建功能。
+effects  DocumentList
+  含义：操作或动作导致的系统状态改变。
+  写法：每条写一项可以核对的状态改变，用“产生”“变为”“删除”“更新”等动词
+        短语；只写系统状态本身，不写用户看到的反馈、通知内容、界面展示或系统
+        日志。展示和通知不导致系统改变，必须留空。
+  正例：
+    操作：产生一条新订单。订单状态变为“待审核”。
+    动作：订单状态变为关闭。库存数量减少 1。
+  反例：显示订单详情。用户看到创建成功提示。发送库存不足通知。写入一条系统
+        日志。点击“提交”按钮（这是交互）。
+  约束：operation 和 action 可以填写；display 和 notification 必须为空；只列
+        状态改变本身。
 
-preconditions  DocumentParagraphList
-  含义：功能开始前必须成立的状态和权限。
-  写法：用段落写清必要的数据状态、用户权限、前置功能结果；没有时省略；不写操作
-        步骤。
-  正例：单据类型已经配置；当前用户具有“创建单据”权限；商品基础数据已从 ERP
-        同步。
-  反例：用户打开页面。系统正在运行。先点击新建按钮。
-  约束：与故事的 preconditions 一致；前置功能产生的状态应能对应到某个
-        system_change。
-
-feedback  DocumentText
-  含义：用户或调用方最终看到的结果。
-  写法：一句话，写可观察的结果、位置和关键信息；失败时也应有对应反馈，可在
-        description 中展开。
-  正例：新单据出现在待审核列表，并显示单号。提交失败时表单保留输入并显示原因。
-  反例：操作成功。系统返回 200。数据已保存（用户看不到）。
-  约束：与 system_change、flow 的结束节点一致；不要只写技术状态码。
-
-description  DocumentParagraphList
-  含义：功能的完整文字说明。
-  写法：用段落依次写触发、参与的交互、系统处理、结果和异常；正常路径和异常路径
-        都要覆盖；用业务语言，不写实现接口、数据库或内部算法。
-  正例：仓管员在待审核列表点击“新建单据”，依次填写单头、明细并提交。系统校验
-        必填项和商品有效性；校验通过后生成待审核单据并返回列表。校验失败时定位
-        到第一个错误字段并保留已填内容；无权限时拒绝提交并提示联系管理员。
-  反例：调用 DocumentService.create，写入 document 表并发送 MQ 消息。只写正常
-        路径，不写拒绝、失败、取消和超时。
-  约束：覆盖 flow 的每个分支；异常结果要写清触发条件、系统结果、用户看到什么、
-        如何恢复；与 interactions 和 system_change 对应。
-
-覆盖与闭环要求：
-
-- 每个功能都必须至少被一个故事覆盖，并出现在该故事的 functions 中；
-- 功能产生的系统变化必须能被其他功能消费：后续功能可以在前置条件或描述中引用
-  这次变化产生的数据、状态或信息；
-- 只产生无人消费的数据、或只展示不可继续使用的信息，不构成完整功能；
-- 功能必须包含异常处理：拒绝、失败、取消、权限不足、输入非法、超时、重复提交、
-  并发冲突、外部依赖失败等；异常结果写进 flow 和 description。
+功能如何被故事覆盖、如何闭环以及异常完整性要求，见 `arche help requirement`。
 
 示例：
 
   arche create requirement-function --name create-document \
-    --parent requirement/system/warehouse-android/account-management
-  arche doc text set requirement/system/warehouse-android/account-management/create-document \
-    initiator "仓管员"
-  arche doc text set requirement/system/warehouse-android/account-management/create-document \
-    feedback "新单据出现在待审核列表，并显示单号。"
-  arche doc list item add requirement/system/warehouse-android/account-management/create-document \
-    system_change "创建一条待审核单据，写入创建人、时间和明细。"
-  arche doc mermaid set requirement/system/warehouse-android/account-management/create-document \
-    flow "flowchart TD; A[打开新建单据] --> B[填写单头和明细]; B --> C[提交]; C --> D{校验通过}; D -- 是 --> E[生成待审核单据]; D -- 否 --> F[显示错误]"
+    --parent requirement/system/warehouse-android/account-management \
+    --display-name "创建单据" --type operation --position "创建一个新单据"
+  arche update requirement/system/warehouse-android/account-management/create-document \
+    --input "单据类型" --input "单头信息" \
+    --output "创建单据是否成功" --output "新单据编号" \
+    --effect "产生一条新单据"

@@ -9,7 +9,7 @@ pub struct EchoTool;
 
 #[async_trait]
 impl Tool for EchoTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "echo".to_string(),
             description: "Echo the provided text. Useful for smoke tests.".to_string(),

@@ -34,11 +34,6 @@
     --user <user-qname> \
     --user <another-user-qname>
 
-通用修改：
-
-  arche update <qname> --field <字段>=<值>
-  arche update <qname> --ref <引用字段>=<目标>[,<目标>...]
-
 JSON 创建和更新：
 
   arche create requirement-system --name <name> --json system.json
@@ -103,11 +98,13 @@ users  Vec<SymbolHash>
     requirement/user/platform-admin
   反例：仓管员（应写用户 qname）；运维人员（只维护服务器）；所有员工（范围不清）。
   约束：每个 qname 必须指向 RequirementUser；这些用户应当出现在本系统模块下的
-        故事 users 中；未出现在任何故事中的用户要说明原因或删除。
+        故事的 protagonist 或 supporters 中；未出现在任何故事中的用户要
+        说明原因或删除。
 
   修改：
     arche update requirement/system/<name> \
-      --ref users=requirement/user/warehouse-admin,requirement/user/platform-admin
+      --user requirement/user/warehouse-admin \
+      --user requirement/user/platform-admin
 
 modules  ObjectList<RequirementModule>（自动）
   含义：这个系统包含的需求模块。

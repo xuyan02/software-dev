@@ -13,13 +13,14 @@ const NAMING: &str = include_str!("../../../help/naming.md");
 const TECHNICAL: &str = include_str!("../../../help/technical.md");
 const REQUIREMENT: &str = include_str!("../../../help/requirement.md");
 const REQUIREMENT_USER: &str = include_str!("../../../help/requirement-user.md");
-const STORY: &str = include_str!("../../../help/story.md");
+const REQUIREMENT_STORY: &str = include_str!("../../../help/requirement-story.md");
 const REQUIREMENT_SYSTEM: &str = include_str!("../../../help/requirement-system.md");
 const REQUIREMENT_MODULE: &str = include_str!("../../../help/requirement-module.md");
 const REQUIREMENT_FUNCTION: &str = include_str!("../../../help/requirement-function.md");
-const REQUIREMENT_INTERACTION: &str = include_str!("../../../help/requirement-interaction.md");
+const INTERACTION: &str = include_str!("../../../help/interaction.md");
+const INTERACTION_SYSTEM: &str = include_str!("../../../help/interaction-system.md");
+const INTERACTION_FLOW: &str = include_str!("../../../help/interaction-flow.md");
 const CONCEPT: &str = include_str!("../../../help/concept.md");
-const DOCUMENT: &str = include_str!("../../../help/document.md");
 const STAGING: &str = include_str!("../../../help/staging.md");
 const SOURCE: &str = include_str!("../../../help/source.md");
 const REMOTE: &str = include_str!("../../../help/remote.md");
@@ -52,8 +53,62 @@ const DESIGN_KINDS: &[&str] = &[
     "RequirementSystem",
     "RequirementModule",
     "RequirementFunction",
-    "RequirementInteraction",
 ];
+
+fn interaction_type_help(topic: &str) -> Option<&'static str> {
+    Some(match topic {
+        "interaction-page" => include_str!("../../../help/interaction-page.md"),
+        "interaction-panel" => include_str!("../../../help/interaction-panel.md"),
+        "interaction-dialog" => include_str!("../../../help/interaction-dialog.md"),
+        "interaction-menu" => include_str!("../../../help/interaction-menu.md"),
+        "interaction-notification" => include_str!("../../../help/interaction-notification.md"),
+        "interaction-tooltip" => include_str!("../../../help/interaction-tooltip.md"),
+        "interaction-button" => include_str!("../../../help/interaction-button.md"),
+        "interaction-link" => include_str!("../../../help/interaction-link.md"),
+        "interaction-text" => include_str!("../../../help/interaction-text.md"),
+        "interaction-image" => include_str!("../../../help/interaction-image.md"),
+        "interaction-badge" => include_str!("../../../help/interaction-badge.md"),
+        "interaction-avatar" => include_str!("../../../help/interaction-avatar.md"),
+        "interaction-progress" => include_str!("../../../help/interaction-progress.md"),
+        "interaction-chart" => include_str!("../../../help/interaction-chart.md"),
+        "interaction-divider" => include_str!("../../../help/interaction-divider.md"),
+        "interaction-text-input" => include_str!("../../../help/interaction-text-input.md"),
+        "interaction-number-input" => include_str!("../../../help/interaction-number-input.md"),
+        "interaction-password-input" => {
+            include_str!("../../../help/interaction-password-input.md")
+        }
+        "interaction-textarea" => include_str!("../../../help/interaction-textarea.md"),
+        "interaction-select" => include_str!("../../../help/interaction-select.md"),
+        "interaction-combobox" => include_str!("../../../help/interaction-combobox.md"),
+        "interaction-checkbox" => include_str!("../../../help/interaction-checkbox.md"),
+        "interaction-radio-group" => include_str!("../../../help/interaction-radio-group.md"),
+        "interaction-switch" => include_str!("../../../help/interaction-switch.md"),
+        "interaction-date-picker" => include_str!("../../../help/interaction-date-picker.md"),
+        "interaction-date-range-picker" => {
+            include_str!("../../../help/interaction-date-range-picker.md")
+        }
+        "interaction-time-picker" => include_str!("../../../help/interaction-time-picker.md"),
+        "interaction-slider" => include_str!("../../../help/interaction-slider.md"),
+        "interaction-file-upload" => include_str!("../../../help/interaction-file-upload.md"),
+        "interaction-rich-text-editor" => {
+            include_str!("../../../help/interaction-rich-text-editor.md")
+        }
+        "interaction-code-editor" => include_str!("../../../help/interaction-code-editor.md"),
+        "interaction-table" => include_str!("../../../help/interaction-table.md"),
+        "interaction-list" => include_str!("../../../help/interaction-list.md"),
+        "interaction-tree" => include_str!("../../../help/interaction-tree.md"),
+        "interaction-pagination" => include_str!("../../../help/interaction-pagination.md"),
+        "interaction-command" => include_str!("../../../help/interaction-command.md"),
+        "interaction-mode" => include_str!("../../../help/interaction-mode.md"),
+        _ => return None,
+    })
+}
+
+fn print_interaction_type(topic: &str) {
+    if let Some(text) = interaction_type_help(topic) {
+        print!("{text}");
+    }
+}
 
 fn design_kind(topic: &str) -> Option<&'static str> {
     DESIGN_KINDS
@@ -95,14 +150,23 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         }
         Some("technical") => print!("{TECHNICAL}"),
         Some("requirement") | Some("requirements") => print!("{REQUIREMENT}"),
-        Some("story") | Some("stories") => print!("{STORY}"),
+        Some("requirement-story") => print!("{REQUIREMENT_STORY}"),
         Some("requirement-user") => print!("{REQUIREMENT_USER}"),
         Some("requirement-system") => print!("{REQUIREMENT_SYSTEM}"),
         Some("requirement-module") => print!("{REQUIREMENT_MODULE}"),
         Some("requirement-function") => print!("{REQUIREMENT_FUNCTION}"),
-        Some("requirement-interaction") => print!("{REQUIREMENT_INTERACTION}"),
+        Some("interaction") | Some("interactions") => print!("{INTERACTION}"),
+        Some("interaction-system") => print!("{INTERACTION_SYSTEM}"),
+        Some("interaction-flow") | Some("interaction-flow-directory") => {
+            print!("{INTERACTION_FLOW}")
+        }
+        Some(topic) if interaction_type_help(topic).is_some() => print_interaction_type(topic),
+        Some(topic) if topic.starts_with("interaction-system") => print!("{INTERACTION_SYSTEM}"),
+        Some(topic) if topic.starts_with("interaction-flow") => print!("{INTERACTION_FLOW}"),
+        Some(topic) if topic.starts_with("interaction") => {
+            bail!("unknown help topic {topic}")
+        }
         Some("concept") | Some("concepts") => print!("{CONCEPT}"),
-        Some("document") | Some("documents") => print!("{DOCUMENT}"),
         Some("staging") | Some("index") => print!("{STAGING}"),
         Some("source") => print!("{SOURCE}"),
         Some("remote") => print!("{REMOTE}"),
@@ -110,7 +174,6 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         Some(topic) if topic.starts_with("technical") => print!("{FIELDS}"),
         Some(topic) if topic.starts_with("requirement") => print!("{REQUIREMENT}"),
         Some(topic) if topic.starts_with("concept") => print!("{CONCEPT}"),
-        Some(topic) if topic.starts_with("document") => print!("{DOCUMENT}"),
         Some(other) => bail!("unknown help topic {other}"),
     }
     Ok(())

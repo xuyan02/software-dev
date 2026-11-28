@@ -109,7 +109,7 @@ Bug 有额外字段（环境、影响版本、复现步骤、预期、实际）�
 
 ## 需求（Requirements）
 
-需求回答“为谁做、做什么”，唯一权威载体是设计空间 Arche 仓库中的 requirement 空间。领域概念使用 `concept/requirement`；用户使用 `RequirementUser`，故事使用 `RequirementStory`，子系统使用 `RequirementSystem`，功能集使用 `RequirementModule`，功能使用 `RequirementFunction`，交互和 UI 使用 `RequirementInteraction`。非功能需求和全局 UI 规范没有独立对象，能写入系统、模块或交互字段的写入字段，不能写入的不伪造。
+需求回答“为谁做、做什么”，唯一权威载体是设计空间 Arche 仓库中的 requirement 空间。领域概念使用 `concept/requirement`；用户使用 `RequirementUser`，需求故事使用 `RequirementStory`，子系统使用 `RequirementSystem`，功能集使用 `RequirementModule`，功能使用 `RequirementFunction`。交互和 UI 使用独立的交互空间。非功能需求和全局 UI 规范没有独立对象，能写入系统、模块或功能字段的就写入，不能写入的不伪造。
 
 需求分析在 `requirements/<task-id>` 分支工作，评审通过后创建设计空间合并请求，由人类审批合并。
 

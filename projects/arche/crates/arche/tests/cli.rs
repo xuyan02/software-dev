@@ -107,9 +107,16 @@ fn imports_documents_and_applies_batch() {
         r#"{"fields":{"position":{"type":"DocumentText","content":[{"type":"text","text":"应用入口"}]}}}"#,
     )
     .unwrap();
-    run(&["doc", "import", "technical/app", document.to_str().unwrap()]);
+    run(&[
+        "update",
+        "technical/app",
+        "--json",
+        document.to_str().unwrap(),
+    ]);
     let shown = run(&["show", "technical/app", "--format", "json"]);
     assert!(shown.contains("应用入口"), "{shown}");
+    let searched = run(&["search", "--text", "应用入口"]);
+    assert!(searched.contains("technical/app"), "{searched}");
 
     let plan = temp.path().join("plan.json");
     std::fs::write(
@@ -123,6 +130,23 @@ fn imports_documents_and_applies_batch() {
     run(&["batch", plan.to_str().unwrap()]);
     let module = run(&["show", "technical/app/core"]);
     assert!(module.contains("核心模块"), "{module}");
+
+    let tree = run(&[
+        "show",
+        "technical",
+        "--format",
+        "md",
+        "--recursive",
+        "--with-qname",
+    ]);
+    assert!(tree.contains("# technical\n"), "{tree}");
+    assert!(tree.contains("# app\n"), "{tree}");
+    assert!(tree.contains("- qname: `technical/app`"), "{tree}");
+    assert!(
+        tree.contains("（qname: `technical/app/position`）"),
+        "{tree}"
+    );
+    assert!(tree.contains("应用入口"), "{tree}");
 }
 
 #[test]
@@ -160,7 +184,17 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(technical.status.success(), "{technical:?}");
     let text = String::from_utf8(technical.stdout).unwrap();
     assert!(text.contains("arche create technical-class"));
-    assert!(text.contains("arche doc list item add"));
+    assert!(text.contains("DocumentList"));
+
+    let document = arche().args(["help", "document"]).output().unwrap();
+    assert!(!document.status.success(), "{document:?}");
+    let doc = arche().args(["doc"]).output().unwrap();
+    assert!(!doc.status.success(), "{doc:?}");
+    let show = arche().args(["show", "--help"]).output().unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let show = String::from_utf8(show.stdout).unwrap();
+    assert!(show.contains("--recursive"), "{show}");
+    assert!(show.contains("--with-qname"), "{show}");
 
     let fields = arche().args(["help", "fields"]).output().unwrap();
     assert!(fields.status.success(), "{fields:?}");
@@ -168,7 +202,10 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(text.contains("TechnicalClass"));
     assert!(text.contains("DocumentParagraphList"));
 
-    let story = arche().args(["help", "story"]).output().unwrap();
+    let story = arche()
+        .args(["help", "requirement-story"])
+        .output()
+        .unwrap();
     assert!(story.status.success(), "{story:?}");
     let text = String::from_utf8(story.stdout).unwrap();
     assert!(text.contains("RequirementStory"));
@@ -176,28 +213,51 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(text.contains("protagonist"));
     assert!(text.contains("用户旅程"));
     assert!(text.contains("arche update"));
-    assert!(text.contains("--ref users="));
+    assert!(text.contains("--supporter"));
+    assert!(text.contains("快递员"));
+    assert!(text.contains("仓库管理员"));
+    assert!(text.contains("全部过程"));
+    assert!(text.contains("always"));
+    assert!(text.contains("rarely"));
+    assert!(text.contains("主角经历本故事"));
+    assert!(text.contains("客户回访"));
+    assert!(text.contains("罗大虎"));
+    assert!(text.contains("多渠道订单履约"));
+    assert!(text.contains("陈立"));
+    assert!(text.contains("常见反例"));
+    assert!(text.contains("线下活动"));
+    assert!(text.contains("系统交互"));
+    assert!(text.contains("requirement/system/governance"));
+    assert!(!text.contains("requirement/system/治理"));
+
+    let removed_story_help = arche().args(["help", "story"]).output().unwrap();
+    assert!(
+        !removed_story_help.status.success(),
+        "{removed_story_help:?}"
+    );
 
     let requirement = arche().args(["help", "requirement"]).output().unwrap();
     let requirement = String::from_utf8(requirement.stdout).unwrap();
-    assert!(requirement.contains("用户划分原则"));
-    assert!(requirement.contains("公司职员"));
-    assert!(requirement.contains("需求完整性原则"));
-    assert!(requirement.contains("一组故事完备覆盖"));
-    assert!(requirement.contains("退货"));
-    assert!(requirement.contains("每个功能都必须至少被一个故事覆盖"));
-    assert!(requirement.contains("功能必须闭环"));
+    assert!(requirement.contains("项目启动阶段"));
+    assert!(requirement.contains("交叉验证阶段"));
+    assert!(requirement.contains("验证规则 1：用户需求分析"));
+    assert!(requirement.contains("验证规则 20：越界与术语"));
+    assert!(requirement.contains("现有实现核对"));
+    assert!(requirement.contains("行为差异"));
+    assert!(requirement.contains("衍生需求"));
+    assert!(requirement.contains("需求的故事集合完整性"));
+    assert!(requirement.contains("模块功能闭环"));
     assert!(requirement.contains("arche help requirement-user"));
+    assert!(!requirement.contains("display_name, age, occupation"));
+    assert!(!requirement.contains("arche create requirement-user"));
 
     let user = arche().args(["help", "requirement-user"]).output().unwrap();
     assert!(user.status.success(), "{user:?}");
     let user = String::from_utf8(user.stdout).unwrap();
     assert!(user.contains("display_name  String"));
     assert!(user.contains("写法："));
-    assert!(user.contains("用户设计原则"));
-    assert!(user.contains("学生"));
-    assert!(user.contains("公司职员"));
-    assert!(user.contains("操作路径"));
+    assert!(user.contains("人物设定约束"));
+    assert!(user.contains("arche help requirement"));
     assert!(user.contains("arche update <user-qname>"));
     assert!(user.contains("假想使用者"));
     assert!(user.contains("不是真实人物"));
@@ -210,13 +270,172 @@ fn built_in_help_covers_objects_and_fields() {
     for (topic, expected) in [
         ("requirement-system", "用户能够单独感知、识别和使用"),
         ("requirement-module", "完成与该概念相关的功能闭环"),
-        ("requirement-function", "有意义的系统数据变化或信息展示"),
-        ("requirement-interaction", "若干次交互共同构成一次功能"),
+        ("requirement-function", "独立产生信息流动"),
+        ("interaction", "把需求功能落成用户可感知的界面或命令行描述"),
+        ("interaction-system", "InteractionSystem 是一个 RequirementSystem 在交互空间中的对应物"),
+        ("interaction-page", "用户在同一个任务上下文里持续停留的界面"),
+        ("interaction-flow", "一个有用户可见交互的 RequirementFunction"),
     ] {
         let output = arche().args(["help", topic]).output().unwrap();
         assert!(output.status.success(), "{topic}: {output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(expected), "{topic}: {text}");
+    }
+
+    let module = arche()
+        .args(["help", "requirement-module"])
+        .output()
+        .unwrap();
+    let module = String::from_utf8(module.stdout).unwrap();
+    assert!(module.contains("订单管理"), "{module}");
+    assert!(module.contains("测试流程"), "{module}");
+    assert!(module.contains("不列举模块内的具体功能"), "{module}");
+    assert!(module.contains("订单的创建、编辑和删除"), "{module}");
+
+    let function = arche()
+        .args(["help", "requirement-function"])
+        .output()
+        .unwrap();
+    let function = String::from_utf8(function.stdout).unwrap();
+    assert!(function.contains("type  功能类型"), "{function}");
+    assert!(function.contains("position  DocumentText"), "{function}");
+    assert!(function.contains("inputs  DocumentList"), "{function}");
+    assert!(function.contains("outputs  DocumentList"), "{function}");
+    assert!(function.contains("effects  DocumentList"), "{function}");
+    assert!(function.contains("--precondition"), "{function}");
+    assert!(function.contains("--input"), "{function}");
+    assert!(function.contains("--output"), "{function}");
+    assert!(function.contains("--effect"), "{function}");
+    assert!(function.contains("arche batch"), "{function}");
+    assert!(
+        function.contains("--type <operation|action|display|notification>"),
+        "{function}"
+    );
+}
+
+#[test]
+fn requirement_function_create_update_and_batch_accept_all_fields() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "shop",
+        "--display-name",
+        "商城",
+    ]);
+    run(&[
+        "create",
+        "requirement-module",
+        "--name",
+        "order",
+        "--parent",
+        "requirement/system/shop",
+        "--display-name",
+        "订单管理",
+    ]);
+
+    let created = run(&[
+        "create",
+        "requirement-function",
+        "--name",
+        "create-order",
+        "--parent",
+        "requirement/system/shop/order",
+        "--display-name",
+        "创建订单",
+        "--type",
+        "operation",
+        "--position",
+        "创建一个新订单",
+        "--precondition",
+        "用户已登录",
+        "--precondition",
+        "订单不处于关闭状态",
+        "--input",
+        "订单商品",
+        "--input",
+        "订单数量",
+        "--output",
+        "创建订单是否成功",
+        "--output",
+        "新订单编号",
+        "--effect",
+        "产生一条新订单",
+        "--effect",
+        "订单状态变为待审核",
+    ]);
+    let qname = created.lines().next().unwrap().to_string();
+    let shown = run(&["show", &qname, "--format", "json"]);
+    for expected in [
+        "用户已登录",
+        "订单不处于关闭状态",
+        "订单商品",
+        "订单数量",
+        "创建订单是否成功",
+        "新订单编号",
+        "产生一条新订单",
+        "订单状态变为待审核",
+    ] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+
+    run(&[
+        "update",
+        &qname,
+        "--precondition",
+        "用户具有管理员权限",
+        "--output",
+        "创建订单结果",
+    ]);
+    let shown = run(&["show", &qname, "--format", "json"]);
+    assert!(shown.contains("用户具有管理员权限"), "{shown}");
+    assert!(shown.contains("创建订单结果"), "{shown}");
+    assert!(!shown.contains("用户已登录"), "{shown}");
+    assert!(!shown.contains("创建订单是否成功"), "{shown}");
+
+    let plan = temp.path().join("functions.json");
+    fs::write(
+        &plan,
+        r#"{
+          "objects": [
+            {
+              "kind": "requirement-function",
+              "name": "cancel-order",
+              "parent": "requirement/system/shop/order",
+              "display_name": "取消订单",
+              "type": "operation",
+              "position": "取消一个未完成订单",
+              "preconditions": ["用户已登录"],
+              "inputs": ["取消原因"],
+              "outputs": ["取消是否成功"],
+              "effects": ["订单状态变为已取消"]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    run(&["batch", plan.to_str().unwrap()]);
+    let shown = run(&[
+        "show",
+        "requirement/system/shop/order/cancel-order",
+        "--format",
+        "json",
+    ]);
+    for expected in ["取消订单", "取消原因", "取消是否成功", "订单状态变为已取消"]
+    {
+        assert!(shown.contains(expected), "{shown}");
     }
 }
 
@@ -271,14 +490,9 @@ fn init_create_show() {
 
     let doc = arche()
         .current_dir(temp.path())
-        .arg("doc")
-        .arg("text")
-        .arg("set")
-        .arg("technical/app")
-        .arg("position")
-        .arg("应用入口。")
+        .args(["update", "technical/app", "--position", "应用入口。"])
         .output()
-        .expect("run arche doc text set");
+        .expect("run arche update position");
     assert!(doc.status.success(), "{:?}", doc);
 
     let show = arche()
@@ -510,8 +724,8 @@ fn init_create_show() {
         .args([
             "update",
             "requirement/system/仓库系统",
-            "--ref",
-            &format!("users={user_qname}"),
+            "--user",
+            &user_qname,
         ])
         .output()
         .expect("run arche update system users");
@@ -668,15 +882,21 @@ fn init_create_show() {
     let function = arche()
         .current_dir(temp.path())
         .args([
-            "requirement",
             "create",
-            "function",
+            "requirement-function",
+            "--name",
             "创建订单",
             "--parent",
             "requirement/system/仓库系统/订单管理",
+            "--display-name",
+            "创建订单",
+            "--type",
+            "operation",
+            "--position",
+            "创建一个新订单",
         ])
         .output()
-        .expect("run arche requirement create function");
+        .expect("run arche create requirement-function");
     assert!(function.status.success(), "{:?}", function);
     let function_qname = String::from_utf8(function.stdout)
         .unwrap()
@@ -684,6 +904,95 @@ fn init_create_show() {
         .next()
         .unwrap()
         .to_string();
+    let shown_function = arche()
+        .current_dir(temp.path())
+        .args(["show", &function_qname, "--format", "json"])
+        .output()
+        .expect("run arche show requirement-function");
+    let shown_function = String::from_utf8(shown_function.stdout).unwrap();
+    assert!(
+        shown_function.contains("\"display_name\":\"创建订单\""),
+        "{shown_function}"
+    );
+    assert!(
+        shown_function.contains("\"type\":\"operation\""),
+        "{shown_function}"
+    );
+    assert!(
+        shown_function.contains("创建一个新订单"),
+        "{shown_function}"
+    );
+
+    let fields = arche()
+        .current_dir(temp.path())
+        .args([
+            "update",
+            &function_qname,
+            "--precondition",
+            "用户已登录",
+            "--input",
+            "入库商品",
+            "--output",
+            "创建订单是否成功",
+            "--effect",
+            "产生一条新订单",
+        ])
+        .output()
+        .expect("run arche update function fields");
+    assert!(fields.status.success(), "{fields:?}");
+    let shown_function = arche()
+        .current_dir(temp.path())
+        .args(["show", &function_qname, "--format", "json"])
+        .output()
+        .expect("run arche show requirement-function preconditions");
+    let shown_function = String::from_utf8(shown_function.stdout).unwrap();
+    assert!(
+        shown_function.contains("\"type\":\"DocumentList\""),
+        "{shown_function}"
+    );
+    assert!(shown_function.contains("用户已登录"), "{shown_function}");
+    assert!(shown_function.contains("入库商品"), "{shown_function}");
+    assert!(
+        shown_function.contains("创建订单是否成功"),
+        "{shown_function}"
+    );
+    assert!(
+        shown_function.contains("产生一条新订单"),
+        "{shown_function}"
+    );
+
+    let missing_type = arche()
+        .current_dir(temp.path())
+        .args([
+            "create",
+            "requirement-function",
+            "--name",
+            "缺少类型",
+            "--parent",
+            "requirement/system/仓库系统/订单管理",
+            "--display-name",
+            "缺少类型",
+        ])
+        .output()
+        .expect("run arche create requirement-function without type");
+    assert!(!missing_type.status.success(), "{missing_type:?}");
+
+    let updated_function = arche()
+        .current_dir(temp.path())
+        .args(["update", &function_qname, "--type", "display"])
+        .output()
+        .expect("run arche update requirement-function type");
+    assert!(updated_function.status.success(), "{updated_function:?}");
+    let shown_function = arche()
+        .current_dir(temp.path())
+        .args(["show", &function_qname, "--format", "json"])
+        .output()
+        .expect("run arche show updated requirement-function");
+    let shown_function = String::from_utf8(shown_function.stdout).unwrap();
+    assert!(
+        shown_function.contains("\"type\":\"display\""),
+        "{shown_function}"
+    );
 
     let story = arche()
         .current_dir(temp.path())
@@ -697,34 +1006,49 @@ fn init_create_show() {
         .next()
         .unwrap()
         .to_string();
+    let frequency = arche()
+        .current_dir(temp.path())
+        .args(["update", &story_qname, "--frequency", "often"])
+        .output()
+        .expect("run arche update story frequency");
+    assert!(frequency.status.success(), "{frequency:?}");
 
-    for (field, target) in [
-        ("users", user_qname.as_str()),
-        ("protagonist", user_qname.as_str()),
-        ("functions", function_qname.as_str()),
-    ] {
-        let assignment = format!("{field}={target}");
-        let set = arche()
-            .current_dir(temp.path())
-            .args(["update", &story_qname, "--ref", &assignment])
-            .output()
-            .expect("run arche update --ref");
-        assert!(set.status.success(), "{field}: {set:?}");
-    }
-    let flow = arche()
+    let supporter = arche()
         .current_dir(temp.path())
         .args([
-            "doc",
-            "mermaid",
-            "set",
-            &story_qname,
-            "flow",
-            "graph TD; A-->B;",
+            "create",
+            "requirement-user",
+            "--name",
+            "order-reviewer",
+            "--display-name",
+            "王芳",
+            "--occupation",
+            "审核员",
+            "--priority",
+            "secondary",
         ])
         .output()
-        .expect("run arche doc mermaid set");
-    assert!(flow.status.success(), "{flow:?}");
+        .expect("run arche create requirement-user for story supporter");
+    assert!(supporter.status.success(), "{supporter:?}");
+    let supporter_qname = String::from_utf8(supporter.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
 
+    for (flag, target) in [
+        ("--protagonist", user_qname.as_str()),
+        ("--supporter", supporter_qname.as_str()),
+        ("--function", function_qname.as_str()),
+    ] {
+        let set = arche()
+            .current_dir(temp.path())
+            .args(["update", &story_qname, flag, target])
+            .output()
+            .expect("run arche update reference flag");
+        assert!(set.status.success(), "{flag}: {set:?}");
+    }
     let shown = arche()
         .current_dir(temp.path())
         .args(["show", &story_qname])
@@ -733,9 +1057,34 @@ fn init_create_show() {
     assert!(shown.status.success(), "{shown:?}");
     let shown = String::from_utf8(shown.stdout).unwrap();
     assert!(shown.contains("protagonist"), "{shown}");
+    assert!(shown.contains("supporters"), "{shown}");
+    assert!(shown.contains("经常（often）"), "{shown}");
     assert!(shown.contains(&user_qname), "{shown}");
+    assert!(shown.contains(&supporter_qname), "{shown}");
     assert!(shown.contains(&function_qname), "{shown}");
-    assert!(shown.contains("flow"), "{shown}");
+
+    let tree = arche()
+        .current_dir(temp.path())
+        .args([
+            "show",
+            "requirement",
+            "--format",
+            "md",
+            "--recursive",
+            "--with-qname",
+        ])
+        .output()
+        .expect("run arche show recursive requirements");
+    assert!(tree.status.success(), "{tree:?}");
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    assert!(tree.contains("# requirement\n"), "{tree}");
+    assert!(tree.contains(&format!("- qname: `{user_qname}`")), "{tree}");
+    assert!(tree.contains(&function_qname), "{tree}");
+    assert!(tree.contains("type: 展示"), "{tree}");
+    assert!(
+        tree.contains(&format!("（qname: `{user_qname}/needs`）")),
+        "{tree}"
+    );
 
     let list = arche()
         .current_dir(temp.path())
@@ -821,16 +1170,19 @@ fn structure_and_doc_checks_cover_authoring_commands() {
     assert!(run(&["structure", "unassigned"]).trim().is_empty());
     run(&["structure", "check"]);
 
-    fail(&["doc", "check"]);
+    assert!(run(&["check"]).is_empty());
+    let requirement_check = run(&["check", "requirement"]);
+    assert!(requirement_check.is_empty(), "{requirement_check}");
+    fail(&["check", "technical"]);
     for qname in [
         "technical/app",
         "technical/app/core",
         "technical/namespace/ns",
         "technical/namespace/ns/Foo",
     ] {
-        run(&["doc", "text", "set", qname, "position", "定位"]);
+        run(&["update", qname, "--position", "定位"]);
     }
-    run(&["doc", "check"]);
+    assert!(run(&["check"]).is_empty());
 
     run(&["comment", "add", "technical/namespace/ns/Foo", "需要补充"]);
     let listed = run(&["comment", "list", "--open"]);
@@ -1042,6 +1394,121 @@ fn clone_inherits_the_source_url() {
 }
 
 #[test]
+fn requirement_check_reports_each_field_as_a_diagnostic() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    run(&[
+        "create",
+        "requirement-user",
+        "--name",
+        "alice",
+        "--display-name",
+        "张三",
+    ]);
+
+    let output = arche()
+        .current_dir(temp.path())
+        .args(["check", "requirement"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("error[missing-field]:"), "{stdout}");
+    for expected in [
+        "requirement/user/alice (RequirementUser)",
+        "field: occupation",
+        "field: situations",
+        "field: needs",
+        "field: priority",
+        "field: stories",
+        "= help: 运行 `arche help requirement-user`",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}:\n{stdout}");
+    }
+}
+
+#[test]
+fn requirement_check_rejects_fields_forbidden_by_function_type() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "app",
+        "--display-name",
+        "应用",
+    ]);
+    run(&[
+        "create",
+        "requirement-module",
+        "--name",
+        "core",
+        "--parent",
+        "requirement/system/app",
+        "--display-name",
+        "核心",
+    ]);
+    run(&[
+        "create",
+        "requirement-function",
+        "--name",
+        "close",
+        "--parent",
+        "requirement/system/app/core",
+        "--display-name",
+        "关闭",
+        "--type",
+        "action",
+    ]);
+    run(&[
+        "update",
+        "requirement/system/app/core/close",
+        "--input",
+        "不应出现的输入",
+        "--output",
+        "不应出现的输出",
+    ]);
+
+    let output = arche()
+        .current_dir(temp.path())
+        .args(["check", "requirement"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("field-not-allowed"), "{stdout}");
+    for expected in [
+        "动作由系统发起，不能有用户输入",
+        "动作不直接向用户展示信息，不能有输出",
+        "field: inputs",
+        "field: outputs",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}:\n{stdout}");
+    }
+}
+
+#[test]
 fn clone_stops_when_ssh_closes_the_connection() {
     let bin = TempDir::new().unwrap();
     let ssh = bin.path().join("ssh");
@@ -1109,4 +1576,357 @@ fn stdio_serves_the_recorded_source_url() {
     assert_eq!(String::from_utf8(body).unwrap(), source);
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn requirement_story_display_name_is_required_and_updated() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let missing = arche()
+        .current_dir(temp.path())
+        .args(["create", "requirement-story", "--name", "checkout"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("requires --display-name"),
+        "{missing:?}"
+    );
+
+    run(&[
+        "create",
+        "requirement-story",
+        "--name",
+        "checkout",
+        "--display-name",
+        "结账",
+    ]);
+    let shown = run(&["show", "requirement/story/checkout", "--format", "json"]);
+    assert!(shown.contains("\"display_name\":\"结账\""), "{shown}");
+
+    run(&[
+        "update",
+        "requirement/story/checkout",
+        "--display-name",
+        "重新结账",
+    ]);
+    let shown = run(&["show", "requirement/story/checkout", "--format", "json"]);
+    assert!(
+        shown.contains("\"display_name\":\"重新结账\""),
+        "{shown}"
+    );
+}
+
+#[test]
+fn interaction_space_create_show_check() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "platform",
+        "--display-name",
+        "平台",
+    ]);
+    run(&[
+        "create",
+        "requirement-module",
+        "--parent",
+        "requirement/system/platform",
+        "--name",
+        "task",
+        "--display-name",
+        "任务",
+    ]);
+    run(&[
+        "create",
+        "requirement-function",
+        "--parent",
+        "requirement/system/platform/task",
+        "--name",
+        "start",
+        "--display-name",
+        "启动任务",
+        "--type",
+        "operation",
+    ]);
+    run(&[
+        "create",
+        "interaction-system",
+        "--name",
+        "platform",
+        "--requirement-system",
+        "requirement/system/platform",
+        "--medium",
+        "ui",
+    ]);
+    run(&[
+        "create",
+        "interaction-page",
+        "--parent",
+        "interaction/system/platform",
+        "--name",
+        "home",
+        "--display-name",
+        "首页",
+        "--position",
+        "显示首页",
+    ]);
+    run(&[
+        "create",
+        "interaction-button",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "start",
+        "--position",
+        "启动任务",
+    ]);
+    run(&[
+        "create",
+        "interaction-flow",
+        "--parent",
+        "interaction/flow",
+        "--function",
+        "requirement/system/platform/task/start",
+        "--description",
+        "用户点击启动按钮。",
+    ]);
+    run(&[
+        "update",
+        "interaction/system/platform",
+        "--entry",
+        "interaction/system/platform/page/home",
+    ]);
+    run(&[
+        "update",
+        "interaction/flow/start",
+        "--element",
+        "interaction/system/platform/page/home",
+        "--element",
+        "interaction/system/platform/page/home/element/start",
+    ]);
+
+    let before = run(&["check", "interaction"]);
+    assert!(before.contains("properties.text: missing"), "{before}");
+    run(&[
+        "update",
+        "interaction/system/platform/page/home/element/start",
+        "--text",
+        "启动",
+    ]);
+    let after = run(&["check", "interaction"]);
+    assert!(after.trim().is_empty(), "{after}");
+
+    let shown = run(&["show", "interaction", "--format", "md", "--recursive"]);
+    assert!(shown.contains("# interaction"), "{shown}");
+    assert!(shown.contains("interaction/flow/start"), "{shown}");
+    let help = run(&["help", "interaction"]);
+    assert!(help.contains("交互空间"), "{help}");
+}
+
+#[test]
+fn interaction_surfaces_and_flow_directory_round_trip() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    run(&["create", "requirement-system", "--name", "platform", "--display-name", "平台"]);
+    run(&[
+        "create", "interaction-system", "--name", "platform",
+        "--requirement-system", "requirement/system/platform", "--medium", "ui",
+    ]);
+    run(&[
+        "create", "interaction-page", "--parent", "interaction/system/platform",
+        "--name", "home", "--display-name", "首页", "--position", "显示首页",
+    ]);
+    run(&[
+        "create", "interaction-button", "--parent", "interaction/system/platform/page/home",
+        "--name", "save", "--position", "保存", "--text", "保存",
+    ]);
+    run(&[
+        "create", "interaction-panel", "--parent", "interaction/system/platform/page/home",
+        "--name", "filters", "--display-name", "筛选", "--position", "筛选任务",
+    ]);
+    run(&[
+        "create", "interaction-dialog", "--parent", "interaction/system/platform",
+        "--name", "confirm", "--display-name", "确认", "--position", "确认操作", "--modal", "false",
+    ]);
+    run(&[
+        "create", "interaction-menu", "--parent", "interaction/system/platform/page/home",
+        "--name", "actions", "--position", "更多操作",
+    ]);
+    run(&[
+        "create", "interaction-notification", "--parent", "interaction/system/platform/page/home",
+        "--name", "saved", "--position", "保存成功",
+    ]);
+    run(&[
+        "create", "interaction-tooltip", "--parent", "interaction/system/platform/page/home",
+        "--name", "save-hint", "--position", "保存提示",
+        "--anchor", "interaction/system/platform/page/home/element/save",
+    ]);
+    run(&[
+        "create", "interaction-flow-directory", "--parent", "interaction/flow", "--name", "task",
+    ]);
+    run(&[
+        "update", "interaction/system/platform",
+        "--entry", "interaction/system/platform/page/home",
+    ]);
+
+    let check = run(&["check", "interaction"]);
+    assert!(check.trim().is_empty(), "{check}");
+
+    let page = run(&["show", "interaction/system/platform/page/home"]);
+    assert!(page.contains("filters"), "{page}");
+    let menu = run(&["show", "interaction/system/platform/page/home/menu/actions"]);
+    assert!(menu.contains("更多操作"), "{menu}");
+    let dialog = run(&["show", "interaction/system/platform/dialog/confirm"]);
+    assert!(dialog.contains("\"modal\":false"), "{dialog}");
+    let tooltip = run(&["show", "interaction/system/platform/page/home/tooltip/save-hint"]);
+    assert!(tooltip.contains("\"anchor\":"), "{tooltip}");
+    let directory = run(&["show", "interaction/flow/task"]);
+    assert!(directory.contains("InteractionFlowDirectory"), "{directory}");
+}
+
+#[test]
+fn interaction_cli_elements_use_hierarchical_qnames() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    run(&["create", "requirement-system", "--name", "cli", "--display-name", "CLI"]);
+    run(&[
+        "create", "interaction-system", "--name", "cli",
+        "--requirement-system", "requirement/system/cli", "--medium", "cli",
+    ]);
+    run(&[
+        "create", "interaction-command", "--parent", "interaction/system/cli",
+        "--name", "issue", "--position", "管理 Issue",
+    ]);
+    run(&[
+        "create", "interaction-command", "--parent", "interaction/system/cli/command/issue",
+        "--name", "list", "--position", "列出 Issue",
+    ]);
+    run(&[
+        "create", "interaction-mode", "--parent", "interaction/system/cli",
+        "--name", "shell", "--position", "交互式命令行",
+        "--prompt-text", "foundry> ",
+    ]);
+    run(&["update", "interaction/system/cli", "--entry", "interaction/system/cli/command/issue"]);
+
+    let check = run(&["check", "interaction"]);
+    assert!(check.trim().is_empty(), "{check}");
+    let parent = run(&["show", "interaction/system/cli/command/issue"]);
+    assert!(parent.contains("interaction/system/cli/command/issue/list"), "{parent}");
+    let child = run(&["show", "interaction/system/cli/command/issue/list"]);
+    assert!(child.contains("parent: interaction/system/cli/command/issue"), "{child}");
+    let mode = run(&["show", "interaction/system/cli/mode/shell"]);
+    assert!(mode.contains("prompt_text"), "{mode}");
+}
+
+#[test]
+fn uploads_and_downloads_ui_mockup_images() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let png = b"\x89PNG\r\n\x1a\nmockup".to_vec();
+    let source = temp.path().join("mockup.png");
+    fs::write(&source, &png).unwrap();
+
+    run(&["create", "requirement-system", "--name", "app", "--display-name", "App"]);
+    run(&[
+        "create", "interaction-system", "--name", "app",
+        "--requirement-system", "requirement/system/app", "--medium", "ui",
+    ]);
+    run(&[
+        "create", "interaction-page", "--parent", "interaction/system/app",
+        "--name", "home", "--display-name", "首页", "--position", "首页",
+    ]);
+    run(&[
+        "create", "interaction-button", "--parent", "interaction/system/app/page/home",
+        "--name", "start", "--position", "启动", "--text", "启动",
+    ]);
+
+    let before = run(&["check", "interaction", "--require-ui-mockups"]);
+    assert!(before.contains("ui_mockups: missing"), "{before}");
+
+    let page = run(&[
+        "upload", "interaction/system/app/page/home", "--field", "ui-mockups",
+        "--title", "默认", "--file", source.to_str().unwrap(),
+    ]);
+    let lines = page.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{page}");
+    let page_image = lines[1].to_owned();
+    let button = run(&[
+        "upload", "interaction/system/app/page/home/element/start", "--field", "ui-mockups",
+        "--title", "默认", "--file", source.to_str().unwrap(),
+    ]);
+    let button_image = button.lines().nth(1).unwrap().to_owned();
+
+    let after = run(&["check", "interaction", "--require-ui-mockups"]);
+    assert!(!after.contains("ui_mockups: missing"), "{after}");
+
+    let md = run(&["show", "interaction/system/app/page/home", "--format", "md", "--recursive", "--with-qname"]);
+    assert!(md.contains(&page_image), "{md}");
+    assert!(md.contains("image:"), "{md}");
+
+    let downloaded = temp.path().join("downloaded.png");
+    run(&["download", &button_image, "--file", downloaded.to_str().unwrap()]);
+    assert_eq!(fs::read(&downloaded).unwrap(), png);
 }

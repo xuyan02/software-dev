@@ -13,15 +13,18 @@ use foundry_adapter_postgres::{
 };
 use foundry_agent_runtime::{
     AgentCreateForRoleTool, AgentRunRequest, AgentRuntime, AgentTemplatesListTool, AgentsListTool,
-    ArtifactLogsTool, ArtifactStartTool, ArtifactStatusTool, ArtifactStopTool, BrowserTool,
-    DesignPoolBatchTool, DesktopInputTool, DesktopScreenshotTool, DeterministicMode,
-    DevelopmentPoolBatchTool, EditFileTool, FoundryClient, IssueCommentTool, IssueCreateTool,
-    IssueGetTool, IssueListTool, IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool,
-    MergeRequestTool, ProjectTool, ReadFileTool, RequirementsPoolBatchTool, Shell, ShellOutput,
+    ArchitectureDesignPoolBatchTool, ArtifactLogsTool, ArtifactStartTool, ArtifactStatusTool,
+    ArtifactStopTool, BrowserTool, DesignPoolBatchTool, DesktopInputTool, DesktopScreenshotTool,
+    DetailedDesignPoolBatchTool, DeterministicMode,
+    DevelopmentPoolBatchTool, EditFileTool, FoundryClient, InteractionPoolBatchTool,
+    IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool, IssueTransitionTool,
+    IssueTriageBatchTool, IssueTriageResultTool,
+    MergeRequestTool, ProjectTool, ReadFileTool, ReadImageTool, RequirementsPoolBatchTool, Shell,
+    ShellOutput,
     ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool,
     TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool,
     TaskLinksListTool, TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
-    TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool,
+    TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool, UiDesignPoolBatchTool,
     TriggerListTool, WriteFileTool, compose_system_prompt,
 };
 use foundry_domain::{AgentDefinition, CapsuleProfile};
@@ -283,7 +286,7 @@ async fn install_arche_credential(
     // A project's URL can change when the deployment moves its SSH endpoint,
     // so refresh the workspace remote from the credential.
     if let Some(url) = url {
-        let workspace = format!("/work/{}/arche", definition.project_id);
+        let workspace = "/home/project".to_owned();
         let config = format!("{workspace}/.arche/config");
         shell_ok(
             shell,
@@ -1427,6 +1430,130 @@ fn build_runtime(
             shell,
             state_dir,
         ))
+    } else if definition.role == "requirements_analysis:analyst" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a requirements analyst but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_requirement_analysis(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "requirements_analysis:definition_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a format reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_requirement_definition_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "requirements_analysis:content_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a content reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_requirement_content_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "requirements_analysis:style_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a style reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_requirement_style_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "requirements_analysis:merge_request_creator" {
+        Ok(AgentRuntime::new_requirements_merge_request(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "interaction_design:designer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is an interaction designer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_interaction_design(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "interaction_design:definition_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is an interaction definition reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_interaction_definition_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "interaction_design:content_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is an interaction content reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_interaction_content_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "interaction_design:style_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is an interaction style reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_interaction_style_review(
+            model,
+            Arc::new(tools),
+            shell,
+        ))
+    } else if definition.role == "interaction_design:merge_request_creator" {
+        Ok(AgentRuntime::new_interaction_merge_request(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "ui_design:designer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a UI designer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_ui_design(model, Arc::new(tools), shell))
+    } else if definition.role == "ui_design:ui_reviewer" {
+        let shell = shell.ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {} is a UI reviewer but has no shell",
+                definition.name
+            )
+        })?;
+        Ok(AgentRuntime::new_ui_review(model, Arc::new(tools), shell))
+    } else if definition.role == "ui_design:merge_request_creator" {
+        Ok(AgentRuntime::new_ui_merge_request(model, Arc::new(tools)))
     } else if definition.role.ends_with(":summarizer") {
         let shell = shell.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1465,8 +1592,28 @@ fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
         }
         "design_iteration:dispatcher" => Some(DeterministicMode::DesignDispatcher),
         "design_iteration:verifier" => Some(DeterministicMode::DesignVerifier),
+        "architecture_design_iteration:dispatcher" => {
+            Some(DeterministicMode::ArchitectureDesignDispatcher)
+        }
+        "architecture_design_iteration:verifier" => {
+            Some(DeterministicMode::ArchitectureDesignVerifier)
+        }
+        "detailed_design_iteration:dispatcher" => {
+            Some(DeterministicMode::DetailedDesignDispatcher)
+        }
+        "detailed_design_iteration:verifier" => {
+            Some(DeterministicMode::DetailedDesignVerifier)
+        }
         "development_iteration:dispatcher" => Some(DeterministicMode::DevelopmentDispatcher),
         "development_iteration:verifier" => Some(DeterministicMode::DevelopmentVerifier),
+        "interaction_design_iteration:dispatcher" => {
+            Some(DeterministicMode::InteractionDesignDispatcher)
+        }
+        "interaction_design_iteration:verifier" => {
+            Some(DeterministicMode::InteractionDesignVerifier)
+        }
+        "ui_design_iteration:dispatcher" => Some(DeterministicMode::UiDesignDispatcher),
+        "ui_design_iteration:verifier" => Some(DeterministicMode::UiDesignVerifier),
         "requirements_iteration:dispatcher" => Some(DeterministicMode::RequirementsDispatcher),
         "requirements_iteration:verifier" => Some(DeterministicMode::RequirementsVerifier),
         "test_iteration:dispatcher" => Some(DeterministicMode::TestDispatcher),
@@ -1501,147 +1648,165 @@ fn build_tools(
     services: Arc<ServiceCapsules>,
 ) -> anyhow::Result<ToolRegistry> {
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
     if definition.role == "dispatcher" {
-        tools.register(Arc::new(TasksReadyListTool::new(Arc::clone(client))));
-        tools.register(Arc::new(AgentsListTool::new(Arc::clone(client))));
-        tools.register(Arc::new(AgentTemplatesListTool::new(Arc::clone(client))));
-        tools.register(Arc::new(AgentCreateForRoleTool::new(Arc::clone(client))));
-        tools.register(Arc::new(TaskAssignAgentTool::new(Arc::clone(client))));
-        tools.register(Arc::new(TaskStartTool::new(Arc::clone(client))));
-        tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
-        tools.register(Arc::new(TaskBindActorTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TasksReadyListTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(AgentsListTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(AgentTemplatesListTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(AgentCreateForRoleTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskAssignAgentTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskStartTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskBindActorTool::new(Arc::clone(client))));
     }
     for tool in &definition.tools {
         match tool.as_str() {
             "task_get" => {
-                tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
             }
             "task_allowed_operations" => {
-                tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
+                let _ =
+                    tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
             }
             "task_operation" => {
-                tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
             }
             "task_comment" => {
-                tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
             }
             "task_history" => {
-                tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
             }
             "task_children" => {
-                tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
             }
             "task_spawn_children" => {
-                tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
             }
             "task_create_follow_up" => {
-                tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
             }
             "task_add_link" => {
-                tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
             }
             "task_remove_link" => {
-                tools.register(Arc::new(TaskRemoveLinkTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskRemoveLinkTool::new(Arc::clone(client))));
             }
             "task_links_list" => {
-                tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
             }
             "issue_get" => {
-                tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
             }
             "issue_comment" => {
-                tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
             }
             "issue_create" => {
-                tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));
             }
             "issue_list" => {
-                tools.register(Arc::new(IssueListTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueListTool::new(Arc::clone(client))));
             }
             "issue_triage_batch" => {
-                tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
             }
             "design_pool_batch" => {
-                tools.register(Arc::new(DesignPoolBatchTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(DesignPoolBatchTool::new(Arc::clone(client))));
             }
             "development_pool_batch" => {
-                tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
+            }
+            "architecture_design_pool_batch" => {
+                let _ = tools.register(Arc::new(ArchitectureDesignPoolBatchTool::new(Arc::clone(
+                    client,
+                ))));
+            }
+            "detailed_design_pool_batch" => {
+                let _ = tools.register(Arc::new(DetailedDesignPoolBatchTool::new(Arc::clone(
+                    client,
+                ))));
+            }
+            "interaction_pool_batch" => {
+                let _ = tools.register(Arc::new(InteractionPoolBatchTool::new(Arc::clone(client))));
+            }
+            "ui_design_pool_batch" => {
+                let _ = tools.register(Arc::new(UiDesignPoolBatchTool::new(Arc::clone(client))));
             }
             "requirements_pool_batch" => {
-                tools.register(Arc::new(RequirementsPoolBatchTool::new(Arc::clone(client))));
+                let _ =
+                    tools.register(Arc::new(RequirementsPoolBatchTool::new(Arc::clone(client))));
             }
             "tests_pool_batch" => {
-                tools.register(Arc::new(TestsPoolBatchTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TestsPoolBatchTool::new(Arc::clone(client))));
             }
             "issue_transition" => {
-                tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
             }
             "issue_triage_result" => {
-                tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
             }
             "trigger_create" => {
-                tools.register(Arc::new(TriggerCreateTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TriggerCreateTool::new(Arc::clone(client))));
             }
             "trigger_list" => {
-                tools.register(Arc::new(TriggerListTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(TriggerListTool::new(Arc::clone(client))));
             }
             "merge_request" => {
-                tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
+                let _ = tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
             }
             "artifact_start" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("artifact_start requires a shell"))?;
-                tools.register(Arc::new(ArtifactStartTool::new(shell)));
+                let _ = tools.register(Arc::new(ArtifactStartTool::new(shell)));
             }
             "artifact_status" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("artifact_status requires a shell"))?;
-                tools.register(Arc::new(ArtifactStatusTool::new(shell)));
+                let _ = tools.register(Arc::new(ArtifactStatusTool::new(shell)));
             }
             "artifact_logs" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("artifact_logs requires a shell"))?;
-                tools.register(Arc::new(ArtifactLogsTool::new(shell)));
+                let _ = tools.register(Arc::new(ArtifactLogsTool::new(shell)));
             }
             "artifact_stop" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("artifact_stop requires a shell"))?;
-                tools.register(Arc::new(ArtifactStopTool::new(shell)));
+                let _ = tools.register(Arc::new(ArtifactStopTool::new(shell)));
             }
             "browser" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("browser requires a shell"))?;
-                tools.register(Arc::new(BrowserTool::new(shell)));
+                let _ = tools.register(Arc::new(BrowserTool::new(shell)));
             }
             "desktop_screenshot" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("desktop_screenshot requires a shell"))?;
-                tools.register(Arc::new(DesktopScreenshotTool::new(shell)));
+                let _ = tools.register(Arc::new(DesktopScreenshotTool::new(shell)));
             }
             "desktop_input" => {
                 let shell = shell
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("desktop_input requires a shell"))?;
-                tools.register(Arc::new(DesktopInputTool::new(shell)));
+                let _ = tools.register(Arc::new(DesktopInputTool::new(shell)));
             }
             "service_start" => {
-                tools.register(Arc::new(ServiceStartTool::new(Arc::clone(&services))));
+                let _ = tools.register(Arc::new(ServiceStartTool::new(Arc::clone(&services))));
             }
             "service_status" => {
-                tools.register(Arc::new(ServiceStatusTool::new(Arc::clone(&services))));
+                let _ = tools.register(Arc::new(ServiceStatusTool::new(Arc::clone(&services))));
             }
             "service_logs" => {
-                tools.register(Arc::new(ServiceLogsTool::new(Arc::clone(&services))));
+                let _ = tools.register(Arc::new(ServiceLogsTool::new(Arc::clone(&services))));
             }
             "service_stop" => {
-                tools.register(Arc::new(ServiceStopTool::new(Arc::clone(&services))));
+                let _ = tools.register(Arc::new(ServiceStopTool::new(Arc::clone(&services))));
             }
             _ => {}
         }
@@ -1653,10 +1818,11 @@ fn build_tools(
                 definition.name
             )
         })?;
-        tools.register(Arc::new(ShellTool::new(Arc::clone(&shell))));
-        tools.register(Arc::new(ReadFileTool::new(Arc::clone(&shell))));
-        tools.register(Arc::new(WriteFileTool::new(Arc::clone(&shell))));
-        tools.register(Arc::new(EditFileTool::new(shell)));
+        let _ = tools.register(Arc::new(ShellTool::new(Arc::clone(&shell))));
+        let _ = tools.register(Arc::new(ReadFileTool::new(Arc::clone(&shell))));
+        let _ = tools.register(Arc::new(ReadImageTool::new(Arc::clone(&shell))));
+        let _ = tools.register(Arc::new(WriteFileTool::new(Arc::clone(&shell))));
+        let _ = tools.register(Arc::new(EditFileTool::new(shell)));
     }
     Ok(tools)
 }
@@ -1675,8 +1841,16 @@ mod tests {
             "design_consistency_maintenance:scanner",
             "design_iteration:dispatcher",
             "design_iteration:verifier",
+            "architecture_design_iteration:dispatcher",
+            "architecture_design_iteration:verifier",
+            "detailed_design_iteration:dispatcher",
+            "detailed_design_iteration:verifier",
             "development_iteration:dispatcher",
             "development_iteration:verifier",
+            "interaction_design_iteration:dispatcher",
+            "interaction_design_iteration:verifier",
+            "ui_design_iteration:dispatcher",
+            "ui_design_iteration:verifier",
             "requirements_iteration:dispatcher",
             "requirements_iteration:verifier",
             "test_iteration:dispatcher",

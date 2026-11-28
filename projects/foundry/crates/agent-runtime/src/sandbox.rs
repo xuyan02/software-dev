@@ -38,7 +38,7 @@ impl LocalSandbox {
 
 #[async_trait]
 impl Tool for LocalSandbox {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "sandbox_run_command".to_string(),
             description: "Run a program inside the workspace with a timeout. \
@@ -117,6 +117,7 @@ impl Tool for LocalSandbox {
                     content,
                     is_error: !output.status.success(),
                     images: Vec::new(),
+                    structured: None,
                 })
             }
         }
@@ -155,8 +156,9 @@ mod tests {
 
     fn context() -> ToolContext {
         ToolContext {
-            agent_id: "a".to_string(),
-            task_id: "t".to_string(),
+            run_id: "t".to_string(),
+            agent_id: Some("a".to_string()),
+            task_id: Some("t".to_string()),
             project_id: None,
         }
     }

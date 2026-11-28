@@ -24,6 +24,12 @@ fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     Ok(())
 }
 
+fn repack_quiet(repo: &Repository, context: &str) {
+    if let Err(error) = repo.repack() {
+        eprintln!("arche-server: repack after {context} failed: {error:#}");
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// Directory containing Arche repositories.
@@ -289,6 +295,7 @@ fn route(
                     if let Err(error) = repo.update_refs_transaction(&updates) {
                         return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
                     }
+                    repack_quiet(&repo, "HTTP push");
                     Ok(("200 OK", Vec::new()))
                 }
                 ("POST", "push") => {
@@ -320,6 +327,7 @@ fn route(
                     if let Err(error) = repo.update_refs_transaction(&updates) {
                         return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
                     }
+                    repack_quiet(&repo, "HTTP push");
                     Ok(("200 OK", Vec::new()))
                 }
                 ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
@@ -460,7 +468,10 @@ fn run_stdio(root: &Path) -> Result<()> {
                 repo.update_refs_transaction(&updates)
             })();
             match result {
-                Ok(()) => output.write_all(b"OK\n")?,
+                Ok(()) => {
+                    repack_quiet(&repo, "SSH bundle push");
+                    output.write_all(b"OK\n")?;
+                }
                 Err(error) => {
                     eprintln!("{error:#}");
                     write_error(&mut output, &error)?;
@@ -512,7 +523,11 @@ fn run_stdio(root: &Path) -> Result<()> {
                 output.flush()?;
                 continue;
             }
-            let bytes = fs::read(repo.dir().join(relative))?;
+            let Some(bytes) = repo.record_bytes(relative)? else {
+                writeln!(output, "ERR record not found")?;
+                output.flush()?;
+                continue;
+            };
             writeln!(output, "OK {}", bytes.len())?;
             output.write_all(&bytes)?;
             output.flush()?;
@@ -577,7 +592,10 @@ fn run_stdio(root: &Path) -> Result<()> {
                 }
             }
             match result {
-                Ok(()) => output.write_all(b"OK\n")?,
+                Ok(()) => {
+                    repack_quiet(&repo, "SSH ref push");
+                    output.write_all(b"OK\n")?;
+                }
                 Err(error) => {
                     eprintln!("{error:#}");
                     write_error(&mut output, &error)?;

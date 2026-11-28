@@ -16,8 +16,12 @@ use crate::commit::Commit;
 use crate::data::{InputObject, OutputObject};
 use crate::hash::{CommitHash, GitCommit, Hash32, ObjectHash, SymbolHash};
 use crate::object::{
-    Concept, ConceptDirectory, DocumentList, DocumentMermaid, DocumentParagraphList, Object,
-    ObjectKind, ObjectList, RequirementFunction, RequirementInteraction, RequirementModule,
+    Concept, ConceptDirectory, DocumentList, DocumentMermaid, DocumentParagraphList,
+    InteractionDialogData, InteractionElement, InteractionElementCommon,
+    InteractionElementData, InteractionElementKind, InteractionFlow, InteractionFlowDirectory,
+    InteractionFlowRoot, InteractionRoot, InteractionSystem, InteractionSystemRoot,
+    InteractionTooltipData, Object, ObjectKind, ObjectList,
+    RequirementFunction, RequirementModule,
     RequirementRoot, RequirementStory, RequirementSystem, RequirementUser, Root, TechnicalClass,
     TechnicalDirectory, TechnicalEnum, TechnicalFile, TechnicalFunction, TechnicalInterface,
     TechnicalLayer, TechnicalMethod, TechnicalMixin, TechnicalNamespace, TechnicalRoot,
@@ -109,7 +113,6 @@ enum ListField {
     Systems,
     Modules,
     Functions,
-    Interactions,
 }
 
 impl ListField {
@@ -120,7 +123,6 @@ impl ListField {
             Self::Systems => "system",
             Self::Modules => "modules",
             Self::Functions => "functions",
-            Self::Interactions => "interactions",
         }
     }
 
@@ -131,7 +133,6 @@ impl ListField {
             (Self::Systems, Object::RequirementRoot(value)) => value.system,
             (Self::Modules, Object::RequirementSystem(value)) => value.modules,
             (Self::Functions, Object::RequirementModule(value)) => value.functions,
-            (Self::Interactions, Object::RequirementFunction(value)) => value.interactions,
             (_, other) => bail!("{} has no {} list", other.kind().name(), self.name()),
         })
     }
@@ -143,9 +144,6 @@ impl ListField {
             (Self::Systems, Object::RequirementRoot(object)) => object.system = value,
             (Self::Modules, Object::RequirementSystem(object)) => object.modules = value,
             (Self::Functions, Object::RequirementModule(object)) => object.functions = value,
-            (Self::Interactions, Object::RequirementFunction(object)) => {
-                object.interactions = value;
-            }
             (_, other) => bail!("{} has no {} list", other.kind().name(), self.name()),
         }
         Ok(())
@@ -206,7 +204,6 @@ fn object_list_field(object: &Object, field: &str) -> Result<ObjectHash> {
         (Object::RequirementRoot(value), "system") => value.system,
         (Object::RequirementSystem(value), "modules") => value.modules,
         (Object::RequirementModule(value), "functions") => value.functions,
-        (Object::RequirementFunction(value), "interactions") => value.interactions,
         _ => bail!("{} has no list field {field}", object.kind().name()),
     })
 }
@@ -256,10 +253,19 @@ fn set_object_list_field(object: &mut Object, field: &str, value: ObjectHash) ->
         (Object::RequirementRoot(object), "system") => object.system = value,
         (Object::RequirementSystem(object), "modules") => object.modules = value,
         (Object::RequirementModule(object), "functions") => object.functions = value,
-        (Object::RequirementFunction(object), "interactions") => object.interactions = value,
         _ => bail!("object has no list field {field}"),
     }
     Ok(())
+}
+
+fn normalize_doc_field<'a>(object: &Object, field: &'a str) -> &'a str {
+    if matches!(object, Object::RequirementStory(_)) && matches!(field, "description" | "journey") {
+        "narrative"
+    } else if matches!(object, Object::InteractionElement(_)) && field == "ui-mockups" {
+        "ui_mockups"
+    } else {
+        field
+    }
 }
 
 fn doc_field_kind(object: &Object, field: &str) -> Result<DocFieldKind> {
@@ -344,8 +350,7 @@ fn doc_field_kind(object: &Object, field: &str) -> Result<DocFieldKind> {
         },
         Object::RequirementStory(_) => match field {
             "preconditions" | "requirement" => DocFieldKind::List,
-            "description" => DocFieldKind::ParagraphList,
-            "flow" => DocFieldKind::Mermaid,
+            "narrative" | "description" | "journey" => DocFieldKind::ParagraphList,
             _ => bail!("RequirementStory has no field {field}"),
         },
         Object::RequirementSystem(_) => match field {
@@ -357,14 +362,17 @@ fn doc_field_kind(object: &Object, field: &str) -> Result<DocFieldKind> {
             _ => bail!("RequirementModule has no field {field}"),
         },
         Object::RequirementFunction(_) => match field {
-            "initiator" | "feedback" => DocFieldKind::Text,
-            "system_change" | "preconditions" | "description" => DocFieldKind::ParagraphList,
-            "flow" => DocFieldKind::Mermaid,
+            "position" => DocFieldKind::Text,
+            "preconditions" | "inputs" | "outputs" | "effects" => DocFieldKind::List,
             _ => bail!("RequirementFunction has no field {field}"),
         },
-        Object::RequirementInteraction(_) => match field {
-            "description" | "ui" => DocFieldKind::ParagraphList,
-            _ => bail!("RequirementInteraction has no field {field}"),
+        Object::InteractionElement(_) => match field {
+            "ui_mockups" => DocFieldKind::ParagraphList,
+            _ => bail!("InteractionElement has no field {field}"),
+        },
+        Object::DocumentTopic(_) => match field {
+            "body" => DocFieldKind::ParagraphList,
+            _ => bail!("DocumentTopic has no field {field}"),
         },
         Object::Concept(_) => match field {
             "explanation" => DocFieldKind::ParagraphList,
@@ -489,9 +497,8 @@ fn set_doc_field(object: &mut Object, field: &str, value: ObjectHash) -> Result<
         },
         Object::RequirementStory(object) => match field {
             "preconditions" => object.preconditions = value,
-            "description" => object.description = value,
+            "narrative" | "description" | "journey" => object.narrative = value,
             "requirement" => object.requirement = value,
-            "flow" => object.flow = value,
             _ => bail!("RequirementStory has no field {field}"),
         },
         Object::RequirementSystem(object) => match field {
@@ -504,18 +511,20 @@ fn set_doc_field(object: &mut Object, field: &str, value: ObjectHash) -> Result<
             _ => bail!("RequirementModule has no field {field}"),
         },
         Object::RequirementFunction(object) => match field {
-            "flow" => object.flow = value,
-            "initiator" => object.initiator = value,
-            "system_change" => object.system_change = value,
+            "position" => object.position = value,
             "preconditions" => object.preconditions = value,
-            "feedback" => object.feedback = value,
-            "description" => object.description = value,
+            "inputs" => object.inputs = value,
+            "outputs" => object.outputs = value,
+            "effects" => object.effects = value,
             _ => bail!("RequirementFunction has no field {field}"),
         },
-        Object::RequirementInteraction(object) => match field {
-            "description" => object.description = value,
-            "ui" => object.ui = value,
-            _ => bail!("RequirementInteraction has no field {field}"),
+        Object::InteractionElement(object) => match field {
+            "ui_mockups" => object.common.ui_mockups = value,
+            _ => bail!("InteractionElement has no field {field}"),
+        },
+        Object::DocumentTopic(object) => match field {
+            "body" => object.body = value,
+            _ => bail!("DocumentTopic has no field {field}"),
         },
         Object::Concept(object) => match field {
             "explanation" => object.explanation = value,
@@ -528,6 +537,37 @@ fn set_doc_field(object: &mut Object, field: &str, value: ObjectHash) -> Result<
         other => bail!("{} has no document fields", other.kind().name()),
     }
     Ok(())
+}
+
+pub fn interaction_element_required(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "button" | "link" | "badge" => &["text"],
+        "text" => &["content"],
+        "image" | "avatar" => &[],
+        "progress" => &["value_description"],
+        "chart" => &["chart_type", "data_description"],
+        "divider" => &[],
+        "text-input"
+        | "number-input"
+        | "password-input"
+        | "textarea"
+        | "checkbox"
+        | "switch"
+        | "file-upload"
+        | "rich-text-editor"
+        | "code-editor" => &["label"],
+        "select" | "combobox" | "radio-group" => &["label", "options_description"],
+        "date-picker" | "date-range-picker" | "time-picker" => &["label", "format"],
+        "slider" => &["label", "min", "max"],
+        "table" => &["columns", "data_description"],
+        "list" => &["data_description", "item_description"],
+        "tree" => &["data_description", "node_description"],
+        "pagination" => &["page_size"],
+        "page" | "panel" | "dialog" | "menu" | "notification" | "tooltip" => &[],
+        "command" => &[],
+        "mode" => &["prompt_text"],
+        _ => return None,
+    })
 }
 
 pub fn doc_fields(object: &Object) -> Vec<(&'static str, ObjectHash)> {
@@ -615,27 +655,23 @@ pub fn doc_fields(object: &Object) -> Vec<(&'static str, ObjectHash)> {
         ],
         Object::RequirementStory(value) => vec![
             ("preconditions", value.preconditions),
-            ("description", value.description),
+            ("narrative", value.narrative),
             ("requirement", value.requirement),
-            ("flow", value.flow),
         ],
         Object::RequirementSystem(value) => {
             vec![("position", value.position), ("app_form", value.app_form)]
         }
         Object::RequirementModule(value) => vec![("position", value.position)],
         Object::RequirementFunction(value) => vec![
-            ("flow", value.flow),
-            ("initiator", value.initiator),
-            ("system_change", value.system_change),
+            ("position", value.position),
             ("preconditions", value.preconditions),
-            ("feedback", value.feedback),
-            ("description", value.description),
+            ("inputs", value.inputs),
+            ("outputs", value.outputs),
+            ("effects", value.effects),
         ],
-        Object::RequirementInteraction(value) => {
-            vec![("description", value.description), ("ui", value.ui)]
-        }
         Object::Concept(value) => vec![("explanation", value.explanation)],
         Object::ProjectDocument(value) => vec![("document", value.document)],
+        Object::InteractionElement(value) => vec![("ui_mockups", value.common.ui_mockups)],
         _ => Vec::new(),
     }
 }
@@ -647,6 +683,19 @@ fn expected_doc_kind(kind: DocFieldKind) -> crate::object::ObjectKind {
         DocFieldKind::ParagraphList => crate::object::ObjectKind::DocumentParagraphList,
         DocFieldKind::Mermaid => crate::object::ObjectKind::DocumentMermaid,
     }
+}
+
+/// RequirementFunction.preconditions used to be a paragraph list. Keep those
+/// objects readable until the field is rewritten as a list.
+fn is_legacy_doc_field(object: &Object, field: &str, value: &Object) -> bool {
+    matches!(
+        (object, field, value),
+        (
+            Object::RequirementFunction(_),
+            "preconditions",
+            Object::DocumentParagraphList(_)
+        )
+    )
 }
 
 impl Repository {
@@ -707,7 +756,9 @@ impl Repository {
             source_url,
             remote_url,
         };
+        repo.migrate_source_cache()?;
         repo.recover_ref_transaction()?;
+        repo.ensure_interaction_root()?;
         Ok(repo)
     }
 
@@ -779,6 +830,52 @@ impl Repository {
     /// Atomically write one record file. Used by client fetch and the server.
     pub fn write_record(&self, relative: &str, bytes: &[u8]) -> Result<()> {
         write_atomic(&self.dir.join(relative), bytes, &self.tmp)
+    }
+
+    /// Read a transferable record, falling back to packed records.
+    ///
+    /// Auto-repack can remove a loose file between `LIST` and `GET`. The
+    /// fallback keeps an in-flight fetch working when that happens.
+    pub fn record_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.dir.join(relative)) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        if relative.starts_with("objects/") {
+            let Ok(hash) = ObjectHash::from_hex(name) else {
+                return Ok(None);
+            };
+            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Object, hash.0)? {
+                let mut bytes = b"DSO2".to_vec();
+                bytes.extend_from_slice(&payload);
+                return Ok(Some(bytes));
+            }
+        } else if relative.starts_with("symbols/") {
+            let Ok(hash) = SymbolHash::from_hex(name) else {
+                return Ok(None);
+            };
+            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Symbol, hash.0)? {
+                return Ok(Some(payload));
+            }
+        } else if relative.starts_with("commits/") {
+            let Ok(hash) = CommitHash::from_hex(name) else {
+                return Ok(None);
+            };
+            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Commit, hash.0)? {
+                return Ok(Some(payload));
+            }
+        } else if relative.starts_with("packs/") {
+            for path in list_files(&self.dir.join("packs"))? {
+                if path.extension().and_then(|value| value.to_str()) == Some("pack") {
+                    return Ok(Some(fs::read(path)?));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn root(&self) -> &Path {
@@ -954,9 +1051,44 @@ impl Repository {
         Ok(())
     }
 
+    /// Merge loose records and every existing pack into one pack.
+    ///
+    /// Repacking is intentionally idempotent: a repository that already has a
+    /// single pack and no loose records is left untouched.
     pub fn repack(&self) -> Result<usize> {
         let _lock = self.lock_refs()?;
-        let mut records = Vec::new();
+        let packs_dir = self.dir.join("packs");
+        let mut old_packs = Vec::new();
+        let mut records: HashMap<(PackKind, Hash32), PackRecord> = HashMap::new();
+
+        if packs_dir.is_dir() {
+            for path in list_files(&packs_dir)? {
+                if path.extension().and_then(|value| value.to_str()) != Some("pack") {
+                    continue;
+                }
+                let bytes = fs::read(&path)?;
+                let packed = crate::pack::decode(&bytes)
+                    .with_context(|| format!("decode pack {}", path.display()))?;
+                for record in packed {
+                    if record.hash.is_zero() {
+                        continue;
+                    }
+                    if record.kind == PackKind::Pack {
+                        for inner in crate::pack::decode(&record.payload)
+                            .with_context(|| format!("decode nested pack {}", path.display()))?
+                        {
+                            if !inner.hash.is_zero() {
+                                records.insert((inner.kind, inner.hash), inner);
+                            }
+                        }
+                    } else {
+                        records.insert((record.kind, record.hash), record);
+                    }
+                }
+                old_packs.push(path);
+            }
+        }
+
         let mut loose = Vec::new();
         for path in list_files(&self.dir.join("objects"))? {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -967,11 +1099,14 @@ impl Repository {
             };
             let bytes = fs::read(&path)?;
             if bytes.starts_with(b"DSO2") {
-                records.push(PackRecord {
-                    kind: PackKind::Object,
-                    hash: hash.0,
-                    payload: bytes[4..].to_vec(),
-                });
+                records.insert(
+                    (PackKind::Object, hash.0),
+                    PackRecord {
+                        kind: PackKind::Object,
+                        hash: hash.0,
+                        payload: bytes[4..].to_vec(),
+                    },
+                );
                 loose.push(path);
             }
         }
@@ -982,11 +1117,14 @@ impl Repository {
             let Ok(hash) = SymbolHash::from_hex(name) else {
                 continue;
             };
-            records.push(PackRecord {
-                kind: PackKind::Symbol,
-                hash: hash.0,
-                payload: fs::read(&path)?,
-            });
+            records.insert(
+                (PackKind::Symbol, hash.0),
+                PackRecord {
+                    kind: PackKind::Symbol,
+                    hash: hash.0,
+                    payload: fs::read(&path)?,
+                },
+            );
             loose.push(path);
         }
         for path in list_files(&self.dir.join("commits"))? {
@@ -996,24 +1134,36 @@ impl Repository {
             let Ok(hash) = CommitHash::from_hex(name) else {
                 continue;
             };
-            records.push(PackRecord {
-                kind: PackKind::Commit,
-                hash: hash.0,
-                payload: fs::read(&path)?,
-            });
+            records.insert(
+                (PackKind::Commit, hash.0),
+                PackRecord {
+                    kind: PackKind::Commit,
+                    hash: hash.0,
+                    payload: fs::read(&path)?,
+                },
+            );
             loose.push(path);
         }
+
         if records.is_empty() {
             return Ok(0);
         }
+        if loose.is_empty() && old_packs.len() <= 1 {
+            return Ok(0);
+        }
+
+        let mut records = records.into_values().collect::<Vec<_>>();
+        records.sort_by_key(|record| (record.kind.tag(), record.hash));
         let bytes = crate::pack::encode(&records);
         let pack = Hash32::sha256(&bytes);
-        let path = self
-            .dir
-            .join("packs")
-            .join(format!("{}.pack", pack.to_hex()));
-        fs::create_dir_all(self.dir.join("packs"))?;
+        let path = packs_dir.join(format!("{}.pack", pack.to_hex()));
+        fs::create_dir_all(&packs_dir)?;
         write_atomic(&path, &bytes, &self.tmp)?;
+        for old in old_packs {
+            if old != path {
+                fs::remove_file(old)?;
+            }
+        }
         for path in loose {
             fs::remove_file(path)?;
         }
@@ -1268,43 +1418,149 @@ impl Repository {
             .source_url
             .as_deref()
             .context("repository has no source URL")?;
-        let cache = self.source_cache();
-        if !source_cache_ready(&cache) {
-            if cache.exists() {
-                fs::remove_dir_all(&cache)?;
-            }
-            if let Some(parent) = cache.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut command = Command::new("git");
-            command.args(["clone", "--bare", "--quiet", url]);
-            command.arg(&cache);
-            run_git(command, "clone source")?;
-            if !source_cache_ready(&cache) {
-                let _ = fs::remove_dir_all(&cache);
-                bail!("source clone did not produce a valid HEAD");
-            }
-        } else {
-            let mut command = Command::new("git");
-            command.arg("-C").arg(&cache).args([
-                "fetch",
-                "--prune",
-                "--tags",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ]);
-            run_git(command, "fetch source")?;
+        let root_git = self.root.join(".git");
+        if root_git.is_dir() {
+            self.set_source_origin(url)?;
+            self.fetch_source_refs()?;
+            self.ensure_source_exclude()?;
+            return Ok(());
         }
-        self.source_worktree()?;
+        if root_git.is_file() {
+            self.migrate_linked_source(url)?;
+            return Ok(());
+        }
+        self.init_normal_source(url)?;
+        let _ = fs::remove_dir_all(self.source_cache());
+        Ok(())
+    }
+
+    fn init_normal_source(&self, url: &str) -> Result<()> {
+        let mut command = Command::new("git");
+        command.arg("init").arg("--quiet").arg(&self.root);
+        run_git(command, "init source")?;
+        self.set_source_origin(url)?;
+        self.fetch_source_refs()?;
+        self.checkout_source_default()?;
+        self.ensure_source_exclude()?;
+        Ok(())
+    }
+
+    fn set_source_origin(&self, url: &str) -> Result<()> {
+        if url.trim().is_empty() {
+            bail!("source URL must not be empty");
+        }
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .context("read source remote")?;
+        let has_origin = output.status.success();
+        let current = String::from_utf8_lossy(&output.stdout);
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.root).args(["remote"]);
+        if has_origin {
+            if current.trim() == url {
+                return Ok(());
+            }
+            command.args(["set-url", "origin", url]);
+        } else {
+            command.args(["add", "origin", url]);
+        }
+        run_git(command, "configure source remote")
+    }
+
+    fn fetch_source_refs(&self) -> Result<()> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.root).args([
+            "fetch",
+            "--prune",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        run_git(command, "fetch source")
+    }
+
+    fn checkout_source_default(&self) -> Result<()> {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["remote", "set-head", "origin", "--auto"])
+            .output();
+        let branch = self
+            .source_git_text(
+                &self.root,
+                ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            )
+            .ok()
+            .and_then(|value| value.trim().strip_prefix("origin/").map(str::to_owned))
+            .or_else(|| {
+                self.source_git_text(
+                    &self.root,
+                    [
+                        "for-each-ref",
+                        "--format=%(refname:short)",
+                        "refs/remotes/origin",
+                    ],
+                )
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|line| *line != "origin/HEAD")
+                        .and_then(|line| line.strip_prefix("origin/"))
+                        .map(str::to_owned)
+                })
+            });
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.root).args([
+            "checkout",
+            "-B",
+            &branch,
+            &format!("origin/{branch}"),
+        ]);
+        run_git(command, "checkout source")
+    }
+
+    fn migrate_linked_source(&self, url: &str) -> Result<()> {
+        let root_git = self.root.join(".git");
+        let dirty = self.source_git_text(&self.root, ["status", "--porcelain"])?;
+        if !dirty.trim().is_empty() {
+            bail!(
+                "source worktree has uncommitted changes; commit or discard them before migration"
+            );
+        }
+        let head = self
+            .source_git_text(&self.root, ["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned();
+        fs::remove_file(&root_git)?;
+        self.init_normal_source(url)?;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&self.root)
+            .args(["reset", "--hard", &head]);
+        run_git(command, "restore source commit")?;
+        let _ = fs::remove_dir_all(self.source_cache());
+        self.ensure_source_exclude()?;
         Ok(())
     }
 
     pub fn source_worktree(&self) -> Result<PathBuf> {
         let root_git = self.root.join(".git");
-        if root_git.exists() {
+        if root_git.is_dir() {
+            self.ensure_source_exclude()?;
+            return Ok(self.root.clone());
+        }
+        if root_git.is_file() {
             let text = fs::read_to_string(&root_git)
                 .with_context(|| format!("read {}", root_git.display()))?;
-            if !text.contains(".arche/source/worktrees/root") {
+            if !text.contains(".arche/source.git/worktrees/root") {
                 bail!("workspace root has a different .git pointer");
             }
             self.ensure_source_exclude()?;
@@ -1378,7 +1634,7 @@ impl Repository {
         }
         fs::create_dir_all(&worktrees)?;
         fs::rename(&admin, &final_admin)?;
-        fs::write(root_git, "gitdir: .arche/source/worktrees/root\n")?;
+        fs::write(root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
         fs::write(final_admin.join("gitdir"), "../../../.git\n")?;
         let _ = fs::remove_dir_all(&temp);
         self.ensure_source_exclude()?;
@@ -1397,7 +1653,7 @@ impl Repository {
         let ref_text = git_ref.trim();
         let commit = self
             .source_git_text(
-                &self.source_cache(),
+                &worktree,
                 [
                     "rev-parse",
                     "--verify",
@@ -1406,7 +1662,7 @@ impl Repository {
             )
             .or_else(|_| {
                 self.source_git_text(
-                    &self.source_cache(),
+                    &worktree,
                     ["rev-parse", "--verify", &format!("{ref_text}^{{commit}}")],
                 )
             })?;
@@ -1426,7 +1682,8 @@ impl Repository {
     }
 
     pub fn source_status(&self) -> Result<String> {
-        if !self.root.join(".git").is_file() {
+        let root_git = self.root.join(".git");
+        if !root_git.is_dir() && !root_git.is_file() {
             return Ok("no source worktree\n".to_owned());
         }
         self.source_git_text(&self.root, ["status", "--porcelain"])
@@ -1905,11 +2162,35 @@ impl Repository {
     }
 
     fn source_cache(&self) -> PathBuf {
-        self.dir.join("source")
+        self.dir.join("source.git")
+    }
+
+    /// Move the pre-rename `.arche/source` bare cache to `.arche/source.git`
+    /// and update the workspace `.git` pointer.
+    fn migrate_source_cache(&self) -> Result<()> {
+        let old = self.dir.join("source");
+        let new = self.dir.join("source.git");
+        if old.is_dir() && !new.exists() {
+            fs::rename(&old, &new)
+                .with_context(|| format!("rename {} to {}", old.display(), new.display()))?;
+        }
+        let root_git = self.root.join(".git");
+        if let Ok(text) = fs::read_to_string(&root_git)
+            && text.contains(".arche/source/worktrees/root")
+        {
+            fs::write(&root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
+        }
+        Ok(())
     }
 
     fn ensure_source_exclude(&self) -> Result<()> {
-        let info = self.source_cache().join("info");
+        let root_git = self.root.join(".git");
+        let git_dir = if root_git.is_dir() {
+            root_git
+        } else {
+            self.source_cache()
+        };
+        let info = git_dir.join("info");
         fs::create_dir_all(&info)?;
         let path = info.join("exclude");
         let mut text = fs::read_to_string(&path).unwrap_or_default();
@@ -1920,10 +2201,21 @@ impl Repository {
             text.push_str(".arche/\n");
         }
         fs::write(path, text)?;
-        // `.git/info/exclude` is the local, non-tracked way to ignore
-        // `.arche/`. Also install a hook so even `git add -f .arche` cannot
-        // commit design-space data into the source repository.
-        let hooks = self.source_cache().join("hooks");
+
+        // `.gitignore` is the tracked, project-visible place for this rule.
+        let gitignore = self.root.join(".gitignore");
+        let mut ignore = fs::read_to_string(&gitignore).unwrap_or_default();
+        if !ignore.lines().any(|line| line.trim() == ".arche/") {
+            if !ignore.is_empty() && !ignore.ends_with('\n') {
+                ignore.push('\n');
+            }
+            ignore.push_str(".arche/\n");
+            fs::write(&gitignore, ignore)?;
+        }
+
+        // `.git/info/exclude` remains a local fallback. Also install a hook so
+        // even `git add -f .arche` cannot commit design-space data into source.
+        let hooks = git_dir.join("hooks");
         fs::create_dir_all(&hooks)?;
         let hook = hooks.join("pre-commit");
         fs::write(
@@ -2174,12 +2466,13 @@ impl Repository {
     ) -> Result<ObjectHash> {
         let value_hash = self.save_object(&value)?;
         let owner_symbol = self.intern(owner_qname)?;
-        let field_qname = self.intern(&format!("{owner_qname}/{field}"))?;
-        snapshot.insert(field_qname, value_hash);
         let owner_hash = snapshot
             .get(owner_symbol)
             .with_context(|| format!("{owner_qname} not found"))?;
         let mut owner = self.read(owner_hash)?;
+        let field = normalize_doc_field(&owner, field);
+        let field_qname = self.intern(&format!("{owner_qname}/{field}"))?;
+        snapshot.insert(field_qname, value_hash);
         set_doc_field(&mut owner, field, value_hash)?;
         let owner_hash = self.save_object(&owner)?;
         snapshot.insert(owner_symbol, owner_hash);
@@ -2226,6 +2519,14 @@ impl Repository {
             self.ensure_doc_container(owner_qname, field, &[DocFieldKind::List])?;
         let mut list = match self.read(field_hash)? {
             Object::DocumentList(value) => value,
+            // RequirementFunction.preconditions used to be a paragraph list.
+            // Appending one item upgrades the field to a list.
+            Object::DocumentParagraphList(value) => DocumentList {
+                qname: value.qname,
+                name: value.name,
+                parent: value.parent,
+                items: value.items,
+            },
             other => bail!("{} is {}", self.resolve(field_qname)?, other.kind().name()),
         };
         let item = Object::new_document_text(self, owner_qname, None, text.to_owned())?;
@@ -2369,6 +2670,46 @@ impl Repository {
         Ok((html_qname, html_hash))
     }
 
+    pub fn doc_image_add(
+        &self,
+        owner_qname: &str,
+        field: &str,
+        media_type: &str,
+        data: Vec<u8>,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        if data.is_empty() {
+            bail!("image data is empty");
+        }
+        if media_type != "image/png" {
+            bail!("only image/png is supported");
+        }
+        let (mut snapshot, field_qname, field_hash, _) =
+            self.ensure_doc_container(owner_qname, field, &[DocFieldKind::ParagraphList])?;
+        let mut list = match self.read(field_hash)? {
+            Object::DocumentParagraphList(value) => value,
+            other => bail!("{} is {}", self.resolve(field_qname)?, other.kind().name()),
+        };
+        let image = Object::new_document_image(
+            self,
+            owner_qname,
+            None,
+            media_type.to_owned(),
+            data,
+        )?;
+        let image_qname = image.qname();
+        let image_hash = self.save_object(&image)?;
+        list.items.push(image_hash);
+        self.replace_doc_container(
+            &mut snapshot,
+            owner_qname,
+            field,
+            Object::DocumentParagraphList(list),
+        )?;
+        snapshot.insert(image_qname, image_hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((image_qname, image_hash))
+    }
+
     fn ensure_doc_container(
         &self,
         owner_qname: &str,
@@ -2381,6 +2722,7 @@ impl Repository {
             .get(owner_symbol)
             .with_context(|| format!("{owner_qname} not found"))?;
         let mut owner = self.read(owner_hash)?;
+        let field = normalize_doc_field(&owner, field);
         let kind = doc_field_kind(&owner, field)?;
         if !allowed.contains(&kind) {
             bail!("{field} on {owner_qname} is a {kind:?} field");
@@ -3122,14 +3464,14 @@ impl Repository {
             qname,
             name: self.intern(name)?,
             parent,
+            display_name: String::new(),
             preconditions: ObjectHash::ZERO,
             frequency: 0,
-            description: ObjectHash::ZERO,
+            narrative: ObjectHash::ZERO,
             requirement: ObjectHash::ZERO,
-            users: Vec::new(),
+            supporters: Vec::new(),
             functions: Vec::new(),
             protagonist: SymbolHash::ZERO,
-            flow: ObjectHash::ZERO,
         });
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Stories, hash)?;
@@ -3156,7 +3498,6 @@ impl Repository {
             app_form: ObjectHash::ZERO,
             users: Vec::new(),
             modules: ObjectHash::ZERO,
-            ..Default::default()
         });
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Systems, hash)?;
@@ -3222,13 +3563,13 @@ impl Repository {
             qname,
             name: self.intern(name)?,
             parent,
-            flow: ObjectHash::ZERO,
-            interactions: ObjectHash::ZERO,
-            initiator: ObjectHash::ZERO,
-            system_change: ObjectHash::ZERO,
+            display_name: String::new(),
+            function_type: 0,
+            position: ObjectHash::ZERO,
             preconditions: ObjectHash::ZERO,
-            feedback: ObjectHash::ZERO,
-            description: ObjectHash::ZERO,
+            inputs: ObjectHash::ZERO,
+            outputs: ObjectHash::ZERO,
+            effects: ObjectHash::ZERO,
         });
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Functions, hash)?;
@@ -3237,12 +3578,407 @@ impl Repository {
         Ok((qname, hash))
     }
 
-    pub fn create_requirement_interaction(
+    pub fn create_interaction_system(
+        &self,
+        name: &str,
+        requirement_system: &str,
+        medium: u8,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        if medium != 1 && medium != 2 {
+            bail!("interaction medium must be 1 (ui) or 2 (cli)");
+        }
+        let qname_text = format!("interaction/system/{name}");
+        let qname = self.intern(&qname_text)?;
+        let parent = self.intern("interaction/system")?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let requirement = self.intern(requirement_system)?;
+        let requirement_hash = snapshot
+            .get(requirement)
+            .with_context(|| format!("{requirement_system} not found"))?;
+        if !matches!(self.read(requirement_hash)?, Object::RequirementSystem(_)) {
+            bail!("{requirement_system} is not a RequirementSystem");
+        }
+        let object = Object::InteractionSystem(InteractionSystem {
+            qname,
+            name: self.intern(name)?,
+            parent,
+            requirement_system: requirement,
+            medium,
+            top_level: Vec::new(),
+            entry: SymbolHash::ZERO,
+        });
+        let hash = self.save_object(&object)?;
+        let root_hash = snapshot
+            .get(parent)
+            .context("interaction/system root not found")?;
+        let mut root = self.read(root_hash)?;
+        let Object::InteractionSystemRoot(value) = &mut root else {
+            bail!("interaction/system is not an InteractionSystemRoot");
+        };
+        value.systems.push(hash);
+        let root_hash = self.save_object(&root)?;
+        snapshot.insert(parent, root_hash);
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    pub fn create_interaction_page(
+        &self,
+        system_qname: &str,
+        name: &str,
+        display_name: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        self.create_interaction_titled_container(
+            system_qname,
+            "page",
+            name,
+            display_name,
+            true,
+        )
+    }
+
+    pub fn create_interaction_panel(
+        &self,
+        host_qname: &str,
+        name: &str,
+        display_name: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        self.create_interaction_titled_container(host_qname, "panel", name, display_name, true)
+    }
+
+    fn create_interaction_titled_container(
+        &self,
+        host_qname: &str,
+        segment: &str,
+        name: &str,
+        display_name: &str,
+        append_child: bool,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        let host = self.intern(host_qname)?;
+        let qname_text = format!("{host_qname}/{segment}/{name}");
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let host_hash = snapshot
+            .get(host)
+            .with_context(|| format!("{host_qname} not found"))?;
+        let host_object = self.read(host_hash)?;
+        match segment {
+            "page" => {
+                if !matches!(host_object, Object::InteractionSystem(_)) {
+                    bail!("{host_qname} is not an InteractionSystem");
+                }
+            }
+            "panel" => {
+                let kind = match &host_object {
+                    Object::InteractionElement(value) => Some(value.kind()),
+                    _ => None,
+                };
+                if !matches!(
+                    kind,
+                    Some(
+                        InteractionElementKind::Page
+                            | InteractionElementKind::Panel
+                            | InteractionElementKind::Dialog
+                    )
+                ) {
+                    bail!("{host_qname} is not a page, panel or dialog");
+                }
+            }
+            _ => bail!("unsupported interaction container segment {segment}"),
+        }
+        let kind = InteractionElementKind::from_str(segment)
+            .ok_or_else(|| anyhow::anyhow!("invalid interaction kind {segment}"))?;
+        let common = InteractionElementCommon {
+            qname,
+            name: self.intern(name)?,
+            parent: host,
+            display_name: display_name.to_owned(),
+            position: String::new(),
+            notes: Vec::new(),
+            children: Vec::new(),
+            ui_mockups: ObjectHash::ZERO,
+        };
+        let object = Object::InteractionElement(InteractionElement::new(
+            common,
+            InteractionElementData::default_for(kind),
+        ));
+        let hash = self.save_object(&object)?;
+        if append_child {
+            self.append_interaction_child(&mut snapshot, host, hash)?;
+        }
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    pub fn create_interaction_dialog(
+        &self,
+        system_qname: &str,
+        name: &str,
+        display_name: &str,
+        modal: bool,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        let parent = self.intern(system_qname)?;
+        let qname_text = format!("{system_qname}/dialog/{name}");
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let parent_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("{system_qname} not found"))?;
+        if !matches!(self.read(parent_hash)?, Object::InteractionSystem(_)) {
+            bail!("{system_qname} is not an InteractionSystem");
+        }
+        let common = InteractionElementCommon {
+            qname,
+            name: self.intern(name)?,
+            parent,
+            display_name: display_name.to_owned(),
+            position: String::new(),
+            notes: Vec::new(),
+            children: Vec::new(),
+            ui_mockups: ObjectHash::ZERO,
+        };
+        let object = Object::InteractionElement(InteractionElement::new(
+            common,
+            InteractionElementData::Dialog(InteractionDialogData { modal }),
+        ));
+        let hash = self.save_object(&object)?;
+        self.append_interaction_child(&mut snapshot, parent, hash)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    pub fn create_interaction_menu(
+        &self,
+        host_qname: &str,
+        name: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        self.create_interaction_overlay(host_qname, "menu", name)
+    }
+
+    pub fn create_interaction_notification(
+        &self,
+        host_qname: &str,
+        name: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        self.create_interaction_overlay(host_qname, "notification", name)
+    }
+
+    fn create_interaction_overlay(
+        &self,
+        host_qname: &str,
+        segment: &str,
+        name: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        let parent = self.intern(host_qname)?;
+        let qname_text = format!("{host_qname}/{segment}/{name}");
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let host_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("{host_qname} not found"))?;
+        let host_object = self.read(host_hash)?;
+        let host_kind = match &host_object {
+            Object::InteractionElement(value) => Some(value.kind()),
+            _ => None,
+        };
+        if !matches!(
+            host_kind,
+            Some(
+                InteractionElementKind::Page
+                    | InteractionElementKind::Panel
+                    | InteractionElementKind::Dialog
+            )
+        ) {
+            bail!("{host_qname} is not a page, panel or dialog");
+        }
+        let kind = InteractionElementKind::from_str(segment)
+            .ok_or_else(|| anyhow::anyhow!("invalid interaction kind {segment}"))?;
+        let common = InteractionElementCommon {
+            qname,
+            name: self.intern(name)?,
+            parent,
+            display_name: String::new(),
+            position: String::new(),
+            notes: Vec::new(),
+            children: Vec::new(),
+            ui_mockups: ObjectHash::ZERO,
+        };
+        let object = Object::InteractionElement(InteractionElement::new(
+            common,
+            InteractionElementData::default_for(kind),
+        ));
+        let hash = self.save_object(&object)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    pub fn create_interaction_tooltip(
+        &self,
+        host_qname: &str,
+        name: &str,
+        anchor_qname: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        let parent = self.intern(host_qname)?;
+        let anchor = self.intern(anchor_qname)?;
+        let qname_text = format!("{host_qname}/tooltip/{name}");
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let anchor_hash = snapshot
+            .get(anchor)
+            .with_context(|| format!("{anchor_qname} not found"))?;
+        if !matches!(self.read(anchor_hash)?, Object::InteractionElement(_)) {
+            bail!("{anchor_qname} is not an interaction object");
+        }
+        let common = InteractionElementCommon {
+            qname,
+            name: self.intern(name)?,
+            parent,
+            display_name: String::new(),
+            position: String::new(),
+            notes: Vec::new(),
+            children: Vec::new(),
+            ui_mockups: ObjectHash::ZERO,
+        };
+        let object = Object::InteractionElement(InteractionElement::new(
+            common,
+            InteractionElementData::Tooltip(InteractionTooltipData {
+                anchor: anchor_qname.to_owned(),
+            }),
+        ));
+        let hash = self.save_object(&object)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    pub fn create_interaction_element(
+        &self,
+        parent_qname: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        validate_local_name(name)?;
+        let parent = self.intern(parent_qname)?;
+        let parent_hash = self
+            .worktree_snapshot()?
+            .get(parent)
+            .with_context(|| format!("{parent_qname} not found"))?;
+        let parent_object = self.read(parent_hash)?;
+        let parent_kind = match &parent_object {
+            Object::InteractionElement(value) => Some(value.kind()),
+            _ => None,
+        };
+        let element_kind = InteractionElementKind::from_str(kind)
+            .ok_or_else(|| anyhow::anyhow!("invalid interaction kind {kind}"))?;
+        let qname_text = match &parent_object {
+            Object::InteractionSystem(_) => match element_kind {
+                InteractionElementKind::Command => format!("{parent_qname}/command/{name}"),
+                InteractionElementKind::Mode => format!("{parent_qname}/mode/{name}"),
+                _ => bail!("top-level elements must be command or mode"),
+            },
+            Object::InteractionElement(_) => match parent_kind {
+                Some(InteractionElementKind::Command) => format!("{parent_qname}/{name}"),
+                Some(
+                    InteractionElementKind::Page
+                    | InteractionElementKind::Panel
+                    | InteractionElementKind::Dialog
+                    | InteractionElementKind::Menu
+                    | InteractionElementKind::Notification
+                    | InteractionElementKind::Tooltip,
+                ) => format!("{parent_qname}/element/{name}"),
+                _ => bail!("{parent_qname} cannot contain an element"),
+            },
+            _ => bail!("{parent_qname} cannot contain an interaction object"),
+        };
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let common = InteractionElementCommon {
+            qname,
+            name: self.intern(name)?,
+            parent,
+            display_name: String::new(),
+            position: String::new(),
+            notes: Vec::new(),
+            children: Vec::new(),
+            ui_mockups: ObjectHash::ZERO,
+        };
+        let object = Object::InteractionElement(InteractionElement::new(
+            common,
+            InteractionElementData::default_for(element_kind),
+        ));
+        let hash = self.save_object(&object)?;
+        if parent_kind != Some(InteractionElementKind::Command) {
+            self.append_interaction_child(&mut snapshot, parent, hash)?;
+        }
+        if parent_kind == Some(InteractionElementKind::Command) {
+            // Subcommands are stored in the parent's typed properties.
+            let mut parent_object = self.read(parent_hash)?;
+            if let Object::InteractionElement(value) = &mut parent_object
+                && let InteractionElementData::Command(command) = &mut value.data
+            {
+                command.subcommands.push(qname_text.clone());
+                let parent_hash = self.save_object(&parent_object)?;
+                snapshot.insert(parent, parent_hash);
+            }
+        }
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    fn append_interaction_child(
+        &self,
+        snapshot: &mut Snapshot,
+        parent: SymbolHash,
+        child: ObjectHash,
+    ) -> Result<()> {
+        let parent_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("parent {} not found", parent.to_hex()))?;
+        let mut object = self.read(parent_hash)?;
+        match &mut object {
+            Object::InteractionSystem(value) => value.top_level.push(child),
+            Object::InteractionElement(value) => value.common.children.push(child),
+            _ => bail!("parent does not accept interaction children"),
+        }
+        let hash = self.save_object(&object)?;
+        snapshot.insert(parent, hash);
+        Ok(())
+    }
+
+    pub fn create_interaction_flow_directory(
         &self,
         parent_qname: &str,
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
-        validate_requirement_name(name)?;
+        validate_local_name(name)?;
         let parent = self.intern(parent_qname)?;
         let qname_text = format!("{parent_qname}/{name}");
         let qname = self.intern(&qname_text)?;
@@ -3253,21 +3989,100 @@ impl Repository {
         let parent_hash = snapshot
             .get(parent)
             .with_context(|| format!("{parent_qname} not found"))?;
-        if !matches!(self.read(parent_hash)?, Object::RequirementFunction(_)) {
-            bail!("{parent_qname} is not a RequirementFunction");
+        if !matches!(
+            self.read(parent_hash)?,
+            Object::InteractionFlowRoot(_) | Object::InteractionFlowDirectory(_)
+        ) {
+            bail!("{parent_qname} is not a flow root or directory");
         }
-        let object = Object::RequirementInteraction(RequirementInteraction {
+        let object = Object::InteractionFlowDirectory(InteractionFlowDirectory {
             qname,
             name: self.intern(name)?,
             parent,
-            description: ObjectHash::ZERO,
-            ui: ObjectHash::ZERO,
+            directories: Vec::new(),
+            flows: Vec::new(),
         });
         let hash = self.save_object(&object)?;
-        self.append_child(&mut snapshot, parent, ListField::Interactions, hash)?;
+        self.append_flow_member(&mut snapshot, parent, hash, true)?;
         snapshot.insert(qname, hash);
         self.write_snapshot("worktree", &snapshot)?;
         Ok((qname, hash))
+    }
+
+    pub fn create_interaction_flow(
+        &self,
+        parent_qname: &str,
+        function_qname: &str,
+        description: &str,
+    ) -> Result<(SymbolHash, ObjectHash)> {
+        let function = self.intern(function_qname)?;
+        let function_text = function_qname.rsplit('/').next().unwrap_or(function_qname);
+        validate_requirement_name(function_text)?;
+        let parent = self.intern(parent_qname)?;
+        let qname_text = format!("{parent_qname}/{function_text}");
+        let qname = self.intern(&qname_text)?;
+        let mut snapshot = self.worktree_snapshot()?;
+        if snapshot.get(qname).is_some() {
+            bail!("object {qname_text} already exists");
+        }
+        let parent_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("{parent_qname} not found"))?;
+        if !matches!(
+            self.read(parent_hash)?,
+            Object::InteractionFlowRoot(_) | Object::InteractionFlowDirectory(_)
+        ) {
+            bail!("{parent_qname} is not a flow root or directory");
+        }
+        if snapshot.get(function).is_none() {
+            bail!("{function_qname} not found");
+        }
+        let object = Object::InteractionFlow(InteractionFlow {
+            qname,
+            name: self.intern(function_text)?,
+            parent,
+            function,
+            elements: Vec::new(),
+            description: description.to_owned(),
+        });
+        let hash = self.save_object(&object)?;
+        self.append_flow_member(&mut snapshot, parent, hash, false)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok((qname, hash))
+    }
+
+    fn append_flow_member(
+        &self,
+        snapshot: &mut Snapshot,
+        parent: SymbolHash,
+        child: ObjectHash,
+        directory: bool,
+    ) -> Result<()> {
+        let parent_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("parent {} not found", parent.to_hex()))?;
+        let mut object = self.read(parent_hash)?;
+        match &mut object {
+            Object::InteractionFlowRoot(value) => {
+                if directory {
+                    value.directories.push(child);
+                } else {
+                    value.flows.push(child);
+                }
+            }
+            Object::InteractionFlowDirectory(value) => {
+                if directory {
+                    value.directories.push(child);
+                } else {
+                    value.flows.push(child);
+                }
+            }
+            _ => bail!("parent is not a flow root or directory"),
+        }
+        let hash = self.save_object(&object)?;
+        snapshot.insert(parent, hash);
+        Ok(())
     }
 
     fn append_child(
@@ -3328,7 +4143,18 @@ impl Repository {
         for (qname, hash) in snapshot.entries() {
             let object = self.read(*hash)?;
             let kind = object.kind().name().to_lowercase();
-            if !normalized_kinds.is_empty() && !normalized_kinds.contains(&kind) {
+            let concrete_kind = match &object {
+                Object::InteractionElement(value) => {
+                    Some(format!("interaction{}", value.kind_str()).replace('-', ""))
+                }
+                _ => None,
+            };
+            if !normalized_kinds.is_empty()
+                && !normalized_kinds.contains(&kind)
+                && !concrete_kind
+                    .as_deref()
+                    .is_some_and(|kind| normalized_kinds.iter().any(|k| k == kind))
+            {
                 continue;
             }
             if has_design
@@ -3390,6 +4216,91 @@ impl Repository {
         Ok(())
     }
 
+    pub fn set_object_refs(
+        &self,
+        qname_text: &str,
+        field: &str,
+        targets: &[String],
+    ) -> Result<()> {
+        let mut snapshot = self.worktree_snapshot()?;
+        let qname = self.intern(qname_text)?;
+        let hash = snapshot
+            .get(qname)
+            .with_context(|| format!("{qname_text} not found"))?;
+        let mut object = self.read(hash)?;
+        let kind = object
+            .get_property(field)
+            .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?
+            .kind();
+        if kind != ValueKind::ObjectRefList {
+            bail!("{qname_text}.{field} is {kind:?}, not an object reference list");
+        }
+        let mut values = Vec::with_capacity(targets.len());
+        for target in targets {
+            let symbol = self.intern(target)?;
+            let target_hash = snapshot
+                .get(symbol)
+                .with_context(|| format!("{target} not found"))?;
+            values.push(target_hash);
+        }
+        object
+            .set_property(
+                field,
+                PropertyValue::ObjectRefList(crate::refs::ObjectRefList(values)),
+            )
+            .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
+        let hash = self.save_object(&object)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok(())
+    }
+
+    pub fn set_strings(&self, qname_text: &str, field: &str, values: &[String]) -> Result<()> {
+        let mut snapshot = self.worktree_snapshot()?;
+        let qname = self.intern(qname_text)?;
+        let hash = snapshot
+            .get(qname)
+            .with_context(|| format!("{qname_text} not found"))?;
+        let mut object = self.read(hash)?;
+        let kind = object
+            .get_property(field)
+            .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?
+            .kind();
+        let value = match kind {
+            ValueKind::StringList => PropertyValue::StringList(values.to_vec()),
+            other => bail!("{qname_text}.{field} is {other:?}, not a string list"),
+        };
+        object
+            .set_property(field, value)
+            .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
+        let hash = self.save_object(&object)?;
+        snapshot.insert(qname, hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok(())
+    }
+
+    /// Set `position` whether the object stores it as a string or a
+    /// DocumentText object.
+    pub fn set_position(&self, qname_text: &str, text: &str) -> Result<()> {
+        let snapshot = self.worktree_snapshot()?;
+        let qname = self.intern(qname_text)?;
+        let hash = snapshot
+            .get(qname)
+            .with_context(|| format!("{qname_text} not found"))?;
+        let object = self.read(hash)?;
+        match object.get_property("position").map(|value| value.kind()) {
+            Ok(ValueKind::String) => self.set_scalar(qname_text, "position", text),
+            Ok(ValueKind::ObjectRef) => self
+                .set_document_text(qname_text, "position", text)
+                .map(|_| ()),
+            Ok(other) => bail!("{qname_text}.position is {other:?}"),
+            // Some requirement objects expose position only as a document field.
+            Err(_) => self
+                .set_document_text(qname_text, "position", text)
+                .map(|_| ()),
+        }
+    }
+
     pub fn import_doc_json(&self, owner_qname: &str, text: &str) -> Result<usize> {
         let value: Value = serde_json::from_str(text).context("parse document JSON")?;
         let Some(fields) = value
@@ -3426,7 +4337,8 @@ impl Repository {
                     continue;
                 }
             };
-            documents.push((field.clone(), spec.clone(), kind));
+            let field = normalize_doc_field(&owner, field).to_owned();
+            documents.push((field, spec.clone(), kind));
         }
         if scalar_changed {
             let hash = self.save_object(&owner)?;
@@ -3665,7 +4577,9 @@ impl Repository {
                 let field_object = self.read(value)?;
                 let kind = doc_field_kind(&object, field)?;
                 let expected = expected_doc_kind(kind);
-                if field_object.kind() != expected {
+                if field_object.kind() != expected
+                    && !is_legacy_doc_field(&object, field, &field_object)
+                {
                     errors.push(format!(
                         "{qname}: field {field} must be {}, found {}",
                         expected.name(),
@@ -3700,22 +4614,10 @@ impl Repository {
                         errors.push(format!("{qname}: topic body is missing"));
                     }
                 }
-                Object::RequirementInteraction(value) => {
-                    if !value.ui.is_zero()
-                        && let Ok(Object::DocumentParagraphList(list)) = self.read(value.ui)
-                    {
-                        for item in &list.items {
-                            if let Ok(Object::DocumentHtml(_)) = self.read(*item) {
-                            } else {
-                                errors.push(format!("{qname}: ui item must be DocumentHtml"));
-                            }
-                        }
-                    }
-                }
                 Object::RequirementStory(value) => {
-                    for user in &value.users {
+                    for user in &value.supporters {
                         let Ok(user_qname) = self.resolve(*user) else {
-                            errors.push(format!("{qname}: user {} is missing", user.to_hex()));
+                            errors.push(format!("{qname}: supporter {} is missing", user.to_hex()));
                             continue;
                         };
                         match self.find_by_qname(&user_qname) {
@@ -3745,9 +4647,10 @@ impl Repository {
                     if !value.protagonist.is_zero() {
                         match self.find_by_qname(&self.resolve(value.protagonist)?) {
                             Ok(hash) if matches!(self.read(hash)?, Object::RequirementUser(_)) => {
-                                if !value.users.contains(&value.protagonist) {
-                                    errors
-                                        .push(format!("{qname}: protagonist must be one of users"));
+                                if value.supporters.contains(&value.protagonist) {
+                                    errors.push(format!(
+                                        "{qname}: protagonist must not be in supporters"
+                                    ));
                                 }
                             }
                             Ok(_) => errors.push(format!(
@@ -3762,17 +4665,18 @@ impl Repository {
                     }
                 }
                 Object::RequirementFunction(value) => {
-                    if !value.interactions.is_zero()
-                        && let Ok(Object::ObjectList(list)) = self.read(value.interactions)
-                    {
-                        for item in list.items {
-                            if !matches!(self.read(item)?, Object::RequirementInteraction(_)) {
-                                errors.push(format!(
-                                    "{qname}: interaction {} has wrong kind",
-                                    item.to_hex()
-                                ));
-                            }
-                        }
+                    if matches!(value.function_type(), 2 | 4) && !value.inputs().is_zero() {
+                        errors.push(format!(
+                            "{qname}: action and notification functions must not have inputs"
+                        ));
+                    }
+                    if value.function_type() == 2 && !value.outputs().is_zero() {
+                        errors.push(format!("{qname}: action functions must not have outputs"));
+                    }
+                    if matches!(value.function_type(), 3 | 4) && !value.effects().is_zero() {
+                        errors.push(format!(
+                            "{qname}: display and notification functions must not have effects"
+                        ));
                     }
                 }
                 Object::RequirementSystem(value) => {
@@ -3806,7 +4710,423 @@ impl Repository {
                 _ => {}
             }
         }
+        errors.extend(self.doc_lint()?);
+        errors.extend(self.doc_check()?);
+        errors.sort();
         Ok(errors)
+    }
+
+    /// Validate every object and field in the requirement space.
+    ///
+    /// Required fields must be present and non-empty, references must point to
+    /// the documented object kinds, and enum-like values must be in range.
+    /// Diagnostics are formatted for the compiler-like CLI output.
+    pub fn check_interaction_space(&self) -> Result<Vec<String>> {
+        self.check_interaction_space_inner(false)
+    }
+
+    /// `require_ui` additionally requires every UI element to have at least one
+    /// mockup topic. The interaction-design stage uses the plain check so it can
+    /// finish before the UI-design stage creates images.
+    pub fn check_interaction_space_with_ui(&self, require_ui: bool) -> Result<Vec<String>> {
+        self.check_interaction_space_inner(require_ui)
+    }
+
+    fn check_interaction_space_inner(&self, require_ui: bool) -> Result<Vec<String>> {
+        let mut errors = Vec::new();
+        let mut flow_functions = HashMap::new();
+        let objects = self.list_objects()?;
+        for (_hash, object) in &objects {
+            let qname = self.resolve(object.qname())?;
+            match object {
+                Object::InteractionRoot(value) => {
+                    for (label, hash, expected) in [
+                        ("system", value.system().get(), ObjectKind::InteractionSystemRoot),
+                        ("flow", value.flow().get(), ObjectKind::InteractionFlowRoot),
+                    ] {
+                        if hash.is_zero() {
+                            errors.push(format!("{qname}.{label}: missing"));
+                        } else if let Ok(target) = self.read(hash)
+                            && target.kind() != expected
+                        {
+                            errors.push(format!("{qname}.{label}: expected {}", expected.name()));
+                        }
+                    }
+                    if self.resolve(value.parent())? != "root" {
+                        errors.push(format!("{qname}.parent: expected root"));
+                    }
+                }
+                Object::InteractionSystemRoot(value) => {
+                    if self.resolve(value.parent())? != "interaction" {
+                        errors.push(format!("{qname}.parent: expected interaction"));
+                    }
+                    for hash in value.systems().as_slice() {
+                        match self.read(*hash) {
+                            Ok(Object::InteractionSystem(_)) => {}
+                            Ok(_) => errors.push(format!("{qname}.systems: non-system member")),
+                            Err(_) => errors.push(format!("{qname}.systems: dangling reference")),
+                        }
+                    }
+                }
+                Object::InteractionFlowRoot(value) => {
+                    if self.resolve(value.parent())? != "interaction" {
+                        errors.push(format!("{qname}.parent: expected interaction"));
+                    }
+                    for hash in value.directories().as_slice() {
+                        if !matches!(self.read(*hash), Ok(Object::InteractionFlowDirectory(_))) {
+                            errors.push(format!("{qname}.directories: non-directory member"));
+                        }
+                    }
+                    for hash in value.flows().as_slice() {
+                        if !matches!(self.read(*hash), Ok(Object::InteractionFlow(_))) {
+                            errors.push(format!("{qname}.flows: non-flow member"));
+                        }
+                    }
+                }
+                Object::InteractionFlowDirectory(value) => {
+                    let parent = self.resolve(value.parent())?;
+                    let parent_ok = self
+                        .find_by_qname(&parent)
+                        .ok()
+                        .and_then(|hash| self.read(hash).ok())
+                        .is_some_and(|object| {
+                            matches!(
+                                object,
+                                Object::InteractionFlowRoot(_)
+                                    | Object::InteractionFlowDirectory(_)
+                            )
+                        });
+                    if !parent_ok {
+                        errors.push(format!("{qname}.parent: invalid flow container"));
+                    }
+                    for hash in value.directories().as_slice() {
+                        if !matches!(self.read(*hash), Ok(Object::InteractionFlowDirectory(_))) {
+                            errors.push(format!("{qname}.directories: non-directory member"));
+                        }
+                    }
+                    for hash in value.flows().as_slice() {
+                        if !matches!(self.read(*hash), Ok(Object::InteractionFlow(_))) {
+                            errors.push(format!("{qname}.flows: non-flow member"));
+                        }
+                    }
+                }
+                Object::InteractionSystem(value) => {
+                    if self.resolve(value.parent())? != "interaction/system" {
+                        errors.push(format!("{qname}.parent: expected interaction/system"));
+                    }
+                    if value.medium() != 1 && value.medium() != 2 {
+                        errors.push(format!("{qname}.medium: must be ui or cli"));
+                    }
+                    if value.requirement_system().is_zero() {
+                        errors.push(format!("{qname}.requirement_system: missing"));
+                    } else {
+                        let target = self.resolve(value.requirement_system())?;
+                        match self.find_by_qname(&target) {
+                            Ok(hash) if matches!(self.read(hash), Ok(Object::RequirementSystem(_))) => {}
+                            _ => errors.push(format!("{qname}.requirement_system: not a RequirementSystem")),
+                        }
+                    }
+                    for hash in value.top_level().as_slice() {
+                        match self.read(*hash) {
+                            Ok(Object::InteractionElement(element)) => {
+                                let kind = element.kind();
+                                let ok = match value.medium() {
+                                    1 => {
+                                        kind == InteractionElementKind::Page
+                                            || kind == InteractionElementKind::Dialog
+                                    }
+                                    2 => {
+                                        kind == InteractionElementKind::Command
+                                            || kind == InteractionElementKind::Mode
+                                    }
+                                    _ => false,
+                                };
+                                if !ok {
+                                    errors.push(format!(
+                                        "{qname}.top_level: {} does not match medium",
+                                        kind.as_str()
+                                    ));
+                                }
+                            }
+                            Ok(_) => errors.push(format!(
+                                "{qname}.top_level: object does not match medium"
+                            )),
+                            Err(_) => {
+                                errors.push(format!("{qname}.top_level: dangling reference"))
+                            }
+                        }
+                    }
+                    if value.entry().is_zero() {
+                        errors.push(format!("{qname}.entry: missing"));
+                    } else {
+                        let entry = self.resolve(value.entry())?;
+                        if self.find_by_qname(&entry).is_err() {
+                            errors.push(format!("{qname}.entry: missing {entry}"));
+                        }
+                    }
+                }
+                Object::InteractionElement(value) => {
+                    let kind = value.kind();
+                    let data = value.element_data();
+                    if let Some(required) = interaction_element_required(kind.as_str()) {
+                        for field in required {
+                            if !data.has_field(field) {
+                                errors.push(format!(
+                                    "{qname}.properties.{field}: missing for kind {}",
+                                    kind.as_str()
+                                ));
+                            }
+                        }
+                    }
+                    if let InteractionElementData::Tooltip(tooltip) = data {
+                        if self.find_by_qname(&tooltip.anchor).is_err() {
+                            errors.push(format!(
+                                "{qname}.properties.anchor: missing {}",
+                                tooltip.anchor
+                            ));
+                        }
+                    }
+                    if matches!(
+                        kind,
+                        InteractionElementKind::Menu | InteractionElementKind::Notification
+                    ) {
+                        let parent = self.resolve(value.parent())?;
+                        let parent_kind = self
+                            .find_by_qname(&parent)
+                            .ok()
+                            .and_then(|hash| self.read(hash).ok())
+                            .and_then(|object| match object {
+                                Object::InteractionElement(element) => Some(element.kind()),
+                                _ => None,
+                            });
+                        if !matches!(
+                            parent_kind,
+                            Some(
+                                InteractionElementKind::Page
+                                    | InteractionElementKind::Panel
+                                    | InteractionElementKind::Dialog
+                            )
+                        ) {
+                            errors.push(format!(
+                                "{qname}.parent: menu/notification host must be a page, panel or dialog"
+                            ));
+                        }
+                    }
+                    let allow_panel = matches!(
+                        kind,
+                        InteractionElementKind::Page
+                            | InteractionElementKind::Panel
+                            | InteractionElementKind::Dialog
+                    );
+                    self.check_interaction_children(
+                        &qname,
+                        value.children().as_slice(),
+                        allow_panel,
+                        &mut errors,
+                    );
+                    if kind.requires_display_name() && value.display_name().trim().is_empty() {
+                        errors.push(format!("{qname}.display_name: must not be empty"));
+                    }
+                    if !kind.is_container() && !value.children().as_slice().is_empty() {
+                        errors.push(format!(
+                            "{qname}.children: non-container kind must not have children"
+                        ));
+                    }
+                    if value.position().trim().is_empty() {
+                        errors.push(format!("{qname}.position: must not be empty"));
+                    }
+                    self.check_ui_mockups(&qname, value, require_ui, &mut errors);
+                }
+                Object::InteractionFlow(value) => {
+                    let function = self.resolve(value.function())?;
+                    if flow_functions.insert(value.function(), qname.clone()).is_some() {
+                        errors.push(format!("{qname}: duplicate Flow for function {function}"));
+                    }
+                    let function_name = function.rsplit('/').next().unwrap_or("");
+                    if self.resolve(value.name())? != function_name {
+                        errors.push(format!("{qname}.name: must equal function name {function_name}"));
+                    }
+                    if qname.rsplit('/').next().unwrap_or("") != function_name {
+                        errors.push(format!("{qname}: last qname segment must equal function name"));
+                    }
+                    match self.find_by_qname(&function) {
+                        Ok(hash) if matches!(self.read(hash), Ok(Object::RequirementFunction(_))) => {}
+                        _ => errors.push(format!("{qname}.function: not a RequirementFunction")),
+                    }
+                    if value.elements().as_slice().is_empty() {
+                        errors.push(format!("{qname}.elements: must not be empty"));
+                    }
+                    if value.description().trim().is_empty() {
+                        errors.push(format!("{qname}.description: must not be empty"));
+                    }
+                    let mut has_element = false;
+                    for hash in value.elements().as_slice() {
+                        match self.read(*hash) {
+                            Ok(Object::InteractionElement(element)) => {
+                                if !element.kind().is_container() {
+                                    has_element = true;
+                                }
+                            }
+                            Ok(Object::InteractionFlow(_) | Object::InteractionFlowDirectory(_)) => {
+                                errors.push(format!("{qname}.elements: structural reference"));
+                            }
+                            Ok(_) => {}
+                            Err(_) => errors.push(format!("{qname}.elements: dangling reference")),
+                        }
+                    }
+                    if !has_element {
+                        errors.push(format!("{qname}.elements: must include a basic element"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        errors.sort();
+        Ok(errors)
+    }
+
+    fn check_ui_mockups(
+        &self,
+        qname: &str,
+        element: &InteractionElement,
+        require_ui: bool,
+        errors: &mut Vec<String>,
+    ) {
+        let mockups = element.ui_mockups();
+        if mockups.is_zero() {
+            if require_ui && element.kind().is_ui() {
+                errors.push(format!("{qname}.ui_mockups: missing"));
+            }
+            return;
+        }
+        let mockups = match self.read(mockups.get()) {
+            Ok(Object::DocumentParagraphList(value)) => value,
+            Ok(other) => {
+                errors.push(format!(
+                    "{qname}.ui_mockups: must be a DocumentParagraphList, got {}",
+                    other.kind().name()
+                ));
+                return;
+            }
+            Err(_) => {
+                errors.push(format!("{qname}.ui_mockups: dangling reference"));
+                return;
+            }
+        };
+        if mockups.items().is_empty() {
+            errors.push(format!("{qname}.ui_mockups: must not be empty"));
+        }
+        for (index, hash) in mockups.items().iter().enumerate() {
+            let topic = match self.read(*hash) {
+                Ok(Object::DocumentTopic(value)) => value,
+                Ok(other) => {
+                    errors.push(format!(
+                        "{qname}.ui_mockups[{index}]: must be a DocumentTopic, got {}",
+                        other.kind().name()
+                    ));
+                    continue;
+                }
+                Err(_) => {
+                    errors.push(format!("{qname}.ui_mockups[{index}]: dangling reference"));
+                    continue;
+                }
+            };
+            if topic.title().trim().is_empty() {
+                errors.push(format!(
+                    "{qname}.ui_mockups[{index}]: topic title must not be empty"
+                ));
+            }
+            let body = match self.read(topic.body().get()) {
+                Ok(Object::DocumentParagraphList(value)) => value,
+                Ok(other) => {
+                    errors.push(format!(
+                        "{qname}.ui_mockups[{index}].body: must be a DocumentParagraphList, got {}",
+                        other.kind().name()
+                    ));
+                    continue;
+                }
+                Err(_) => {
+                    errors.push(format!("{qname}.ui_mockups[{index}].body: dangling reference"));
+                    continue;
+                }
+            };
+            if body.items().len() != 1 {
+                errors.push(format!(
+                    "{qname}.ui_mockups[{index}].body: must contain exactly one DocumentImage"
+                ));
+                continue;
+            }
+            match self.read(body.items()[0]) {
+                Ok(Object::DocumentImage(image)) => {
+                    if image.media_type() != "image/png" {
+                        errors.push(format!(
+                            "{qname}.ui_mockups[{index}].body: image must be image/png"
+                        ));
+                    }
+                    if image.data().is_empty() {
+                        errors.push(format!(
+                            "{qname}.ui_mockups[{index}].body: image data must not be empty"
+                        ));
+                    }
+                }
+                Ok(other) => errors.push(format!(
+                    "{qname}.ui_mockups[{index}].body: must contain a DocumentImage, got {}",
+                    other.kind().name()
+                )),
+                Err(_) => errors.push(format!(
+                    "{qname}.ui_mockups[{index}].body: dangling image reference"
+                )),
+            }
+        }
+    }
+
+    fn check_interaction_children(
+        &self,
+        qname: &str,
+        children: &[ObjectHash],
+        allow_panel: bool,
+        errors: &mut Vec<String>,
+    ) {
+        let mut seen = HashSet::new();
+        for hash in children {
+            if !seen.insert(*hash) {
+                errors.push(format!("{qname}.children: duplicate reference"));
+            }
+            match self.read(*hash) {
+                Ok(Object::InteractionElement(child)) => {
+                    let kind = child.kind();
+                    if matches!(
+                        kind,
+                        InteractionElementKind::Command | InteractionElementKind::Mode
+                    ) {
+                        errors.push(format!(
+                            "{qname}.children: {} cannot be nested",
+                            kind.as_str()
+                        ));
+                    } else if kind == InteractionElementKind::Panel && !allow_panel {
+                        errors.push(format!("{qname}.children: panel not allowed"));
+                    } else if matches!(
+                        kind,
+                        InteractionElementKind::Page
+                            | InteractionElementKind::Dialog
+                            | InteractionElementKind::Menu
+                            | InteractionElementKind::Notification
+                            | InteractionElementKind::Tooltip
+                    ) {
+                        errors.push(format!(
+                            "{qname}.children: {} cannot be a child",
+                            kind.as_str()
+                        ));
+                    }
+                }
+                Ok(_) => errors.push(format!("{qname}.children: invalid child type")),
+                Err(_) => errors.push(format!("{qname}.children: dangling reference")),
+            }
+        }
+    }
+
+    pub fn check_requirement_space(&self) -> Result<Vec<String>> {
+        crate::requirement_check::check(self)
     }
 
     /// Update one string-reference field (for example `file` or `module`) and
@@ -3854,6 +5174,16 @@ impl Repository {
                     .map(|value| self.resolve(*value))
                     .collect::<Result<Vec<_>>>()?
                     .join("、"),
+                PropertyValue::StringList(values) if !values.is_empty() => values.join("、"),
+                PropertyValue::ObjectRef(value) if !value.is_zero() => {
+                    self.resolve(self.read(value)?.qname())?
+                }
+                PropertyValue::ObjectRefList(values) if !values.is_empty() => values
+                    .as_slice()
+                    .iter()
+                    .map(|value| Ok(self.resolve(self.read(*value)?.qname())?))
+                    .collect::<Result<Vec<String>>>()?
+                    .join("、"),
                 _ => continue,
             };
             attributes.push((spec.name, rendered));
@@ -3871,6 +5201,14 @@ impl Repository {
             .get(qname)
             .with_context(|| format!("{qname_text} not found"))?;
         let mut object = self.read(hash)?;
+        // Accept pre-rename field names for stories.
+        let field = if matches!(object, Object::RequirementStory(_))
+            && matches!(field, "users" | "supporting_users")
+        {
+            "supporters"
+        } else {
+            field
+        };
         let kind = object
             .get_property(field)
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?
@@ -4141,6 +5479,72 @@ impl Repository {
         Ok((hash, object))
     }
 
+    fn ensure_interaction_root(&self) -> Result<()> {
+        let mut snapshot = self.worktree_snapshot()?;
+        let root_qname = self.intern("root")?;
+        let Some(root_hash) = snapshot.get(root_qname) else {
+            return Ok(());
+        };
+        let Object::Root(mut root) = self.read(root_hash)? else {
+            return Ok(());
+        };
+        if !root.interaction.is_zero() {
+            return Ok(());
+        }
+        let interaction_name = self.intern("interaction")?;
+        let interaction_system_root_name = self.intern("interaction/system")?;
+        let interaction_flow_root_name = self.intern("interaction/flow")?;
+        let system_root_hash = match snapshot.get(interaction_system_root_name) {
+            Some(hash) => hash,
+            None => {
+                let object = Object::InteractionSystemRoot(InteractionSystemRoot {
+                    qname: interaction_system_root_name,
+                    name: self.intern("system")?,
+                    parent: interaction_name,
+                    systems: Vec::new(),
+                });
+                let hash = self.save_object(&object)?;
+                snapshot.insert(interaction_system_root_name, hash);
+                hash
+            }
+        };
+        let flow_root_hash = match snapshot.get(interaction_flow_root_name) {
+            Some(hash) => hash,
+            None => {
+                let object = Object::InteractionFlowRoot(InteractionFlowRoot {
+                    qname: interaction_flow_root_name,
+                    name: self.intern("flow")?,
+                    parent: interaction_name,
+                    directories: Vec::new(),
+                    flows: Vec::new(),
+                });
+                let hash = self.save_object(&object)?;
+                snapshot.insert(interaction_flow_root_name, hash);
+                hash
+            }
+        };
+        let interaction_hash = match snapshot.get(interaction_name) {
+            Some(hash) => hash,
+            None => {
+                let object = Object::InteractionRoot(InteractionRoot {
+                    qname: interaction_name,
+                    name: interaction_name,
+                    parent: root_qname,
+                    system: system_root_hash,
+                    flow: flow_root_hash,
+                });
+                let hash = self.save_object(&object)?;
+                snapshot.insert(interaction_name, hash);
+                hash
+            }
+        };
+        root.interaction = interaction_hash;
+        let root_hash = self.save_object(&Object::Root(root))?;
+        snapshot.insert(root_qname, root_hash);
+        self.write_snapshot("worktree", &snapshot)?;
+        Ok(())
+    }
+
     fn bootstrap(&self) -> Result<()> {
         let mut config = String::from("format = 2\n");
         if let Some(source_url) = &self.source_url {
@@ -4260,6 +5664,33 @@ impl Repository {
 
         self.bootstrap_project(root_name)?;
 
+        let interaction_name = self.intern("interaction")?;
+        let interaction_system_root_name = self.intern("interaction/system")?;
+        let interaction_flow_root_name = self.intern("interaction/flow")?;
+        let interaction_system_root = Object::InteractionSystemRoot(InteractionSystemRoot {
+            qname: interaction_system_root_name,
+            name: self.intern("system")?,
+            parent: interaction_name,
+            systems: Vec::new(),
+        });
+        let interaction_system_root_hash = self.save_object(&interaction_system_root)?;
+        let interaction_flow_root = Object::InteractionFlowRoot(InteractionFlowRoot {
+            qname: interaction_flow_root_name,
+            name: self.intern("flow")?,
+            parent: interaction_name,
+            directories: Vec::new(),
+            flows: Vec::new(),
+        });
+        let interaction_flow_root_hash = self.save_object(&interaction_flow_root)?;
+        let interaction = Object::InteractionRoot(InteractionRoot {
+            qname: interaction_name,
+            name: interaction_name,
+            parent: root_name,
+            system: interaction_system_root_hash,
+            flow: interaction_flow_root_hash,
+        });
+        let interaction_hash = self.save_object(&interaction)?;
+
         let root = Object::Root(Root {
             qname: root_name,
             name: root_name,
@@ -4267,6 +5698,7 @@ impl Repository {
             technical: technical_hash,
             requirement: requirements_hash,
             concept: concepts_hash,
+            interaction: interaction_hash,
         });
         let root_hash = self.save_object(&root)?;
         let snapshot = self.snapshot_from_store()?;
@@ -4650,6 +6082,9 @@ impl Repository {
         let concept = index
             .get(qname("concept"))
             .context("missing concept root")?;
+        let interaction = index
+            .get(qname("interaction"))
+            .context("missing interaction root")?;
         let source_commit = match self
             .worktree_snapshot()?
             .get(qname("root"))
@@ -4668,6 +6103,7 @@ impl Repository {
             technical,
             requirement,
             concept,
+            interaction,
         });
         let root_hash = self.save_object(&root)?;
         index.insert(qname("root"), root_hash);
@@ -4715,18 +6151,6 @@ impl Repository {
         let path = self.dir.join(name);
         write_atomic(&path, format!("{}\n", hash.to_hex()).as_bytes(), &self.tmp)
     }
-}
-
-fn source_cache_ready(cache: &Path) -> bool {
-    if !cache.join("HEAD").is_file() {
-        return false;
-    }
-    Command::new("git")
-        .arg("--git-dir")
-        .arg(cache)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 fn run_git(mut command: Command, label: &str) -> Result<()> {
@@ -4943,6 +6367,69 @@ mod tests {
     }
 
     #[test]
+    fn source_fetch_uses_a_normal_git_directory() {
+        let source = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(source.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Tester"]);
+        fs::write(source.path().join("README.md"), "source\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        let workspace = TempDir::new().unwrap();
+        let repo = Repository::init(workspace.path()).unwrap();
+        repo.set_source_url(source.path().to_str().unwrap())
+            .unwrap();
+        drop(repo);
+        let repo = Repository::open(workspace.path()).unwrap();
+        repo.source_fetch().unwrap();
+
+        assert!(workspace.path().join(".git").is_dir());
+        assert!(!workspace.path().join(".arche/source.git").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("README.md")).unwrap(),
+            "source\n"
+        );
+        let ignore = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
+        assert!(ignore.lines().any(|line| line.trim() == ".arche/"));
+        repo.source_status().unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_source_cache_directory() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let old = temp.path().join(".arche/source");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            temp.path().join(".git"),
+            "gitdir: .arche/source/worktrees/root\n",
+        )
+        .unwrap();
+        drop(repo);
+
+        Repository::open(temp.path()).unwrap();
+
+        assert!(temp.path().join(".arche/source.git/HEAD").is_file());
+        assert!(!old.exists());
+        let pointer = fs::read_to_string(temp.path().join(".git")).unwrap();
+        assert!(
+            pointer.contains(".arche/source.git/worktrees/root"),
+            "{pointer}"
+        );
+    }
+
+    #[test]
     fn checkout_tracks_a_fetched_remote_branch() {
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
@@ -5127,11 +6614,13 @@ mod tests {
     }
 
     #[test]
-    fn requirement_story_v2_links_users_functions_protagonist_and_flow() {
+    fn requirement_story_v2_links_supporters_functions_and_protagonist() {
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
-        let (user, _) = repo.create_requirement_user("protagonist", "主角").unwrap();
-        let user = repo.resolve(user).unwrap();
+        let (protagonist, _) = repo.create_requirement_user("protagonist", "主角").unwrap();
+        let protagonist = repo.resolve(protagonist).unwrap();
+        let (support, _) = repo.create_requirement_user("support", "辅助用户").unwrap();
+        let support = repo.resolve(support).unwrap();
         repo.create_requirement_system("系统").unwrap();
         repo.create_requirement_module("requirement/system/系统", "模块")
             .unwrap();
@@ -5142,15 +6631,14 @@ mod tests {
         let (story, _) = repo.create_requirement_story("旅程").unwrap();
         let story = repo.resolve(story).unwrap();
 
-        repo.set_refs(&story, "users", &[user.clone()]).unwrap();
-        repo.set_refs(&story, "protagonist", &[user]).unwrap();
-        repo.set_refs(&story, "functions", &[function]).unwrap();
-        repo.doc_mermaid_set(&story, "flow", "graph TD; A-->B;")
+        repo.set_refs(&story, "supporters", &[support]).unwrap();
+        repo.set_refs(&story, "protagonist", &[protagonist])
             .unwrap();
+        repo.set_refs(&story, "functions", &[function]).unwrap();
         repo.import_doc_json(
             &story,
             r#"{"fields":{
-                "description":{"type":"DocumentParagraphList","items":[
+                "narrative":{"type":"DocumentParagraphList","items":[
                     {"type":"DocumentText","content":[{"type":"text","text":"主角打开列表，选择一项并完成操作。"}]},
                     {"type":"DocumentText","content":[{"type":"text","text":"其他用户收到结果并确认。"}]}
                 ]},
@@ -5165,11 +6653,16 @@ mod tests {
         let Object::RequirementStory(story) = repo.read(hash).unwrap() else {
             panic!("not a story");
         };
-        assert_eq!(story.users().len(), 1);
+        assert_eq!(story.supporters().len(), 1);
+        assert!(
+            !story
+                .supporters()
+                .as_slice()
+                .contains(&story.protagonist().get())
+        );
         assert_eq!(story.functions().len(), 1);
         assert!(!story.protagonist().is_zero());
-        assert!(!story.flow().is_zero());
-        assert!(story.description().get() != ObjectHash::ZERO);
+        assert!(story.narrative().get() != ObjectHash::ZERO);
         assert!(story.requirement().get() != ObjectHash::ZERO);
     }
 
@@ -5225,12 +6718,6 @@ mod tests {
         let (function, _) = repo
             .create_requirement_function("requirement/system/仓库系统/订单管理", "创建订单")
             .unwrap();
-        let (interaction, _) = repo
-            .create_requirement_interaction(
-                "requirement/system/仓库系统/订单管理/创建订单",
-                "填写订单",
-            )
-            .unwrap();
         assert_eq!(repo.resolve(system).unwrap(), "requirement/system/仓库系统");
         assert_eq!(
             repo.resolve(module).unwrap(),
@@ -5239,10 +6726,6 @@ mod tests {
         assert_eq!(
             repo.resolve(function).unwrap(),
             "requirement/system/仓库系统/订单管理/创建订单"
-        );
-        assert_eq!(
-            repo.resolve(interaction).unwrap(),
-            "requirement/system/仓库系统/订单管理/创建订单/填写订单"
         );
         assert!(
             repo.find_by_qname("requirement/system/仓库系统/订单管理")
@@ -5256,45 +6739,117 @@ mod tests {
         let repo = Repository::init(temp.path()).unwrap();
         let system = "requirement/system/仓库系统";
         let module = "requirement/system/仓库系统/订单管理";
-        let function = "requirement/system/仓库系统/订单管理/创建订单";
-        let interaction = "requirement/system/仓库系统/订单管理/创建订单/填写订单";
         repo.create_requirement_system("仓库系统").unwrap();
         repo.create_requirement_module(system, "订单管理").unwrap();
         repo.create_requirement_function(module, "创建订单")
             .unwrap();
-        repo.create_requirement_interaction(function, "填写订单")
-            .unwrap();
         let story = "requirement/story/order-story";
         repo.create_requirement_story("order-story").unwrap();
 
-        repo.doc_mermaid_set(function, "flow", "flowchart TD\nA-->B")
-            .unwrap();
-        let (html_qname, _) = repo
-            .doc_html_add(interaction, "ui", "<div>UI</div>")
-            .unwrap();
         repo.doc_list_add(story, "requirement").unwrap();
         let (requirement_item, _) = repo
             .doc_list_item_add(story, "requirement", "满足创建订单的需求")
             .unwrap();
-        let (topic_qname, _) = repo
-            .doc_topic_add(function, "description", "创建订单")
-            .unwrap();
 
-        assert!(repo.find_by_qname(&format!("{function}/flow")).is_ok());
-        assert!(
-            repo.resolve(html_qname)
-                .unwrap()
-                .starts_with(&format!("{interaction}/"))
-        );
         assert!(
             repo.resolve(requirement_item)
                 .unwrap()
                 .starts_with(&format!("{story}/"))
         );
+    }
+
+    #[test]
+    fn action_functions_reject_inputs_and_outputs() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let system = "requirement/system/仓库系统";
+        let module = "requirement/system/仓库系统/订单管理";
+        let function = "requirement/system/仓库系统/订单管理/关闭订单";
+        repo.create_requirement_system("仓库系统").unwrap();
+        repo.create_requirement_module(system, "订单管理").unwrap();
+        repo.create_requirement_function(module, "关闭订单")
+            .unwrap();
+        repo.set_scalar(function, "type", "2").unwrap();
+        repo.doc_list_item_add(function, "inputs", "关闭原因")
+            .unwrap();
+        repo.doc_list_item_add(function, "outputs", "关闭结果")
+            .unwrap();
+        let errors = repo.check().unwrap();
         assert!(
-            repo.resolve(topic_qname)
-                .unwrap()
-                .starts_with(&format!("{function}/"))
+            errors
+                .iter()
+                .any(|error| error.contains("must not have inputs")),
+            "{errors:?}"
         );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("must not have outputs")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn display_and_notification_functions_reject_effects() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let system = "requirement/system/仓库系统";
+        let module = "requirement/system/仓库系统/订单管理";
+        let display_function = "requirement/system/仓库系统/订单管理/查看订单";
+        let notification_function = "requirement/system/仓库系统/订单管理/订单通知";
+        repo.create_requirement_system("仓库系统").unwrap();
+        repo.create_requirement_module(system, "订单管理").unwrap();
+        repo.create_requirement_function(module, "查看订单")
+            .unwrap();
+        repo.create_requirement_function(module, "订单通知")
+            .unwrap();
+        repo.set_scalar(display_function, "type", "3").unwrap();
+        repo.set_scalar(notification_function, "type", "4").unwrap();
+        repo.doc_list_item_add(display_function, "effects", "订单状态变为关闭")
+            .unwrap();
+        repo.doc_list_item_add(notification_function, "effects", "订单状态变为关闭")
+            .unwrap();
+        let errors = repo.check().unwrap();
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|error| error.contains("must not have effects"))
+                .count(),
+            2,
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn repack_consolidates_loose_records_and_existing_packs() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("one").unwrap();
+        assert!(repo.repack().unwrap() > 0);
+        let pack_count = || {
+            fs::read_dir(repo.dir().join("packs"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "pack")
+                })
+                .count()
+        };
+        assert_eq!(pack_count(), 1);
+
+        repo.create_technical_system("two").unwrap();
+        assert!(repo.repack().unwrap() > 0);
+        assert_eq!(pack_count(), 1);
+        assert!(repo.find_by_qname("technical/one").is_ok());
+        assert!(repo.find_by_qname("technical/two").is_ok());
+
+        let hash = repo.find_by_qname("technical/one").unwrap();
+        let hex = hash.to_hex();
+        let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+        let bytes = repo.record_bytes(&relative).unwrap().unwrap();
+        assert!(bytes.starts_with(b"DSO2"));
     }
 }

@@ -19,7 +19,7 @@
 
 ## 最终产物测试
 
-工作区固定为 `/work/<project-id>/repo`。Git 凭据已经由 agentd 配好。
+工作区固定为 `/home/project`。Git 凭据已经由 agentd 配好。
 
 用 `project` 读取 `test_capsule`。不同产物使用不同客户端胶囊；有服务端时，服务端必须运行在独立服务胶囊：
 
@@ -31,7 +31,7 @@
 通用工具：
 - `service_start`：在独立胶囊启动服务端，返回 host/url/port/日志；服务端必须监听 0.0.0.0。
 - `service_status` / `service_logs` / `service_stop`：管理服务胶囊。
-- `artifact_start`：在当前胶囊启动本地长驻产物，返回 PID 和日志路径；cwd 默认 `/work/<project-id>/repo`。
+- `artifact_start`：在当前胶囊启动本地长驻产物，返回 PID 和日志路径；cwd 默认 `/home/project`。
 - `artifact_status` / `artifact_logs` / `artifact_stop`：管理本地产物。
 - `shell`：构建产物、发真实 HTTP/CLI 请求、检查文件和进程。
 - `browser`：当前浏览器胶囊操作；支持 goto、click、fill、press、wait、text、screenshot。截图会作为图片返回，必须实际查看。

@@ -8,14 +8,18 @@ Foundry 的 Agent 运行时。图执行、模型消息协议、模型 Provider�
 AgentRuntime
   ├─ graph-agent Agent/Graph    一次 Run = 一个 LLM 节点
   ├─ ModelGateway               模型调用（graph-agent 定义，OpenAI 兼容 / Scripted）
-  ├─ Foundry ToolRegistry       Foundry 工具实现
-  ├─ graph_tools                把 Foundry 工具适配进 graph-agent
+  ├─ graph-agent ToolRegistry   工具契约和注册表
   └─ ContextBundle              显式上下文，渲染进用户消息
 ```
 
 `AgentRuntime::run` 把系统提示词和用户消息交给 graph-agent 的 LLM 节点，返回 `RunResult { final_message }`。模型返回工具调用时，由 graph-agent 执行工具并把结果继续送回模型，直到模型给出最终答案。
 
-Foundry 工具的 `spec()` 直接使用 graph-agent 的 `ToolDefinition`。`adapt_registry` 把整个 Foundry `ToolRegistry` 包装成 graph-agent 的注册表，因此固定图节点和 LLM 节点使用同一套工具。工具失败以错误码和消息回传给模型。
+工具契约由 graph-agent 定义。Foundry 工具实现 `graph_agent::Tool`，直接注册到
+`graph_agent::ToolRegistry`；固定图节点和 LLM 节点使用同一套工具。工具成功返回
+`ToolOutput`，失败返回带稳定 code 的 `ToolError`。
+
+LLM 节点的提示词全部位于 `prompts/` 下的 Markdown 文件，并由节点模块通过
+`include_str!` 引用；不要在 `.rs` 文件中写提示词正文。
 
 ## 当前工具面
 
@@ -44,12 +48,12 @@ prepare
 ```
 
 - `prepare` 在常驻 shell 里 clone/fetch/checkout、执行 `arche source sync` 生成 Directory/File 对象；待处理项由 `select_item` 从 `arche status --porcelain --detail` 读取；
-- 文件/目录总结由 `summarize` LLM 节点通过 `shell` 工具完成：用 `arche create` 创建对象，用 `arche doc` 写设计字段，不直接返回设计文本；
+- 文件/目录总结由 `summarize` LLM 节点通过 `shell` 工具完成：用 `arche create` 创建对象，用 `arche update --json` 写设计字段，不直接返回设计文本；
 - 修改由独立的 `fix` LLM 节点完成：Review 不通过时只告诉 `fix` “未通过，请查看评论列表”；`fix` 自己找到当前工作项相关文档的 open 评论，重新核对代码和设计后修改文档或对象。Review 输出的 Section 只用于内部路由，不进入 `fix` 提示词；
 - CodeSummary 没有按节点加载不同技能的能力；`arche`、`design-writing`、`code-summary` 作为共享技能提供给所有阶段，当前阶段提示词追加在共享技能之后；
 - `review` 节点用 `arche status --porcelain --detail` / `arche diff` / `arche show` 检查 worktree；阻塞问题写成对应对象的 `arche comment add`，JSON 只返回 `passed` 和 `sections` 路由。`apply` 节点通过则 `arche add --file` / `arche add --directory`，不通过则进入 `fix`；进入 `fix` 的提示词只说明未通过并查看评论，不传递 Review 的问题正文；
 - `review_all` 用 `arche diff --staged` / `arche status --porcelain --detail` 检查已暂存内容，阻塞问题同样写成评论；它返回多个文件/目录，不直接进入单工作项的 `fix`。不通过时 `apply_all` 用 `arche unstage` 退回问题文件/目录，并把对象列表交给 `select_item`，由 `select_item` 分发到 `fix`；
-- `verify` 执行 `arche check`、`arche doc check`、`arche structure check`，通过后 commit/push；失败则流程失败；
+- `verify` 执行 `arche check`、`arche structure check`，通过后 commit/push；失败则流程失败；
 - 关系允许前向引用，最终由 `arche check` 解析。
 
 Agent 定义 `shell = true`，工具面为 `project` + `shell`，技能为 `arche`、
@@ -116,8 +120,8 @@ cargo run -p foundry-agent-runtime --bin foundry-agent -- clarify \
 ## 组成
 
 - `AgentRuntime` / `AgentRunRequest` / `RunResult`：一次 Agent 执行。
-- `Tool` / `ToolRegistry` / `ToolContext` / `ToolSpec`：Foundry 工具契约。
-- `graph_tools`：Foundry 工具到 graph-agent 工具系统的适配。
+- `Tool` / `ToolRegistry` / `ToolContext` / `ToolOutput` / `ToolError`：graph-agent
+  工具契约，Foundry 通过 `tool` 模块直接转发。
 - `ContextBundle`：按 kind/source 引用并渲染进用户消息的上下文。
 - `FoundryClient`：需求、项目、Anchor 文档、Issue 等 Foundry HTTP 接口。
 - MCP 客户端、本地沙箱、评测、提示词、技能。

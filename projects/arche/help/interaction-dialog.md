@@ -1,0 +1,28 @@
+interaction-dialog
+
+  定位：
+    需要用户集中注意力的短任务或确认。可以模态，也可以非模态。它不是页面的内容区，
+    也不是页面的一部分。
+
+  字段：
+    --display-name   对话框标题，必填
+    --position       一句话说明对话框让用户完成什么
+    --modal          true 模态，false 非模态；必填
+    --note           特殊状态或边界说明
+
+  宿主：
+    InteractionSystem；dialog 是顶层对象，自动进入系统 top_level。
+
+  写法：
+    - children 只放 UI 元素或 panel。
+    - 用于确认、短表单、集中决策；不要用 dialog 承载完整页面或长流程。
+    - 触发 dialog 的元素和打开条件写在 Flow。
+
+  创建：
+    arche create interaction-dialog --parent interaction/system/<system> \
+      --name <name> --display-name <标题> --position <一句话作用> \
+      --modal true|false
+
+  更新：
+    arche update <dialog> --display-name <标题> --modal true|false
+

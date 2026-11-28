@@ -10,7 +10,7 @@ use std::path::Path;
 
 use arche_core::{
     Commit, CommitHash, Object, ObjectHash, PropertyAccess, PropertyValue, Repository, SymbolHash,
-    priority_display,
+    frequency_display, function_type_display, priority_display,
 };
 use foundry_domain::{
     MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff, MergeRequestFieldChange,
@@ -112,6 +112,7 @@ fn is_root(object: &Object) -> bool {
             | Object::TechnicalRoot(_)
             | Object::RequirementRoot(_)
             | Object::ProjectRoot(_)
+            | Object::InteractionRoot(_)
     )
 }
 
@@ -148,6 +149,9 @@ const SKELETON_QNAMES: &[&str] = &[
     "requirement/user",
     "requirement/story",
     "requirement/system",
+    "interaction",
+    "interaction/system",
+    "interaction/flow",
     "concept",
     "concept/concepts",
     "concept/directories",
@@ -170,7 +174,7 @@ fn is_tree_object(qname: &str, object: &Object) -> bool {
     is_skeleton_qname(qname) || is_element(object)
 }
 
-fn kind_label(object: &Object) -> &'static str {
+fn kind_label(object: &Object) -> String {
     match object {
         Object::Root(_)
         | Object::TechnicalRoot(_)
@@ -206,9 +210,16 @@ fn kind_label(object: &Object) -> &'static str {
         Object::RequirementSystem(_) => "requirement-system",
         Object::RequirementModule(_) => "requirement-module",
         Object::RequirementFunction(_) => "requirement-function",
-        Object::RequirementInteraction(_) => "requirement-interaction",
+        Object::InteractionSystemRoot(_) | Object::InteractionFlowRoot(_) => "interaction-structure",
+        Object::InteractionSystem(_) => "interaction-system",
+        Object::InteractionElement(value) => {
+            return format!("interaction-{}", value.kind_str());
+        }
+        Object::InteractionFlow(_) => "interaction-flow",
+        Object::InteractionFlowDirectory(_) => "interaction-flow-directory",
         _ => "object",
     }
+    .to_owned()
 }
 
 fn is_structure(object: &Object) -> bool {
@@ -228,7 +239,7 @@ struct Element {
     hash: ObjectHash,
     qname: String,
     name: String,
-    kind: &'static str,
+    kind: String,
     path: String,
     start_line: u32,
     end_line: u32,
@@ -291,7 +302,7 @@ fn collect_skeleton(repo: &Repository, commit: &Commit) -> Result<Vec<DesignSpac
     Ok(elements)
 }
 
-type ChildIndex = BTreeMap<String, Vec<(ObjectHash, String, String, &'static str)>>;
+type ChildIndex = BTreeMap<String, Vec<(ObjectHash, String, String, String)>>;
 
 fn children(repo: &Repository, commit: &Commit) -> Result<ChildIndex, String> {
     let mut entries = Vec::new();
@@ -751,9 +762,11 @@ fn attribute_label(object: &Object, name: &str) -> String {
         "age" => "年龄".to_string(),
         "occupation" => "职业".to_string(),
         "priority" => "优先级".to_string(),
+        "type" if matches!(object, Object::RequirementFunction(_)) => "类型".to_string(),
         "stories" => "关联故事".to_string(),
         "frequency" => "频率".to_string(),
         "users" => "参与用户".to_string(),
+        "supporters" => "辅助用户".to_string(),
         "protagonist" => "主角".to_string(),
         "functions" => "涉及功能".to_string(),
         other => other.to_string(),
@@ -766,20 +779,16 @@ fn doc_field_label(object: &Object, field: &str) -> String {
         (Object::RequirementUser(_), "hobbies") => "爱好",
         (Object::RequirementUser(_), "needs") => "需求",
         (Object::RequirementStory(_), "preconditions") => "前置条件",
-        (Object::RequirementStory(_), "description") => "用户旅程",
+        (Object::RequirementStory(_), "narrative") => "故事详情",
         (Object::RequirementStory(_), "requirement") => "需求",
-        (Object::RequirementStory(_), "flow") => "流程图",
         (Object::RequirementSystem(_), "position") => "定位",
         (Object::RequirementSystem(_), "app_form") => "应用形态",
         (Object::RequirementModule(_), "position") => "定位",
-        (Object::RequirementFunction(_), "initiator") => "发起者",
-        (Object::RequirementFunction(_), "system_change") => "系统变化",
+        (Object::RequirementFunction(_), "position") => "定位",
+        (Object::RequirementFunction(_), "inputs") => "输入信息",
+        (Object::RequirementFunction(_), "outputs") => "输出信息",
+        (Object::RequirementFunction(_), "effects") => "作用",
         (Object::RequirementFunction(_), "preconditions") => "前置条件",
-        (Object::RequirementFunction(_), "feedback") => "反馈",
-        (Object::RequirementFunction(_), "description") => "描述",
-        (Object::RequirementFunction(_), "flow") => "流程图",
-        (Object::RequirementInteraction(_), "description") => "描述",
-        (Object::RequirementInteraction(_), "ui") => "界面",
         _ => field,
     };
     label.to_string()
@@ -809,6 +818,18 @@ fn attribute_value(
         if let Ok(priority) = value.parse::<u8>() {
             return priority_display(priority);
         }
+    }
+    if name == "type"
+        && matches!(object, Object::RequirementFunction(_))
+        && let Ok(function_type) = value.parse::<u8>()
+    {
+        return function_type_display(function_type);
+    }
+    if name == "frequency"
+        && matches!(object, Object::RequirementStory(_))
+        && let Ok(frequency) = value.parse::<u8>()
+    {
+        return frequency_display(frequency);
     }
     match object.get_property(name) {
         Ok(PropertyValue::StringRef(hash)) if !hash.is_zero() => repo

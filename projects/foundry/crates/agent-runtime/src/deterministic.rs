@@ -37,8 +37,84 @@ const MANIFESTS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesignIterationScope {
+    Architecture,
+    Detailed,
+    Legacy,
+}
+
+impl DesignIterationScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Architecture => "架构设计",
+            Self::Detailed => "详细设计",
+            Self::Legacy => "设计",
+        }
+    }
+
+    fn pool(self) -> &'static str {
+        match self {
+            Self::Architecture => "architecture_design",
+            Self::Detailed => "detailed_design",
+            Self::Legacy => "design",
+        }
+    }
+
+    fn pool_tool(self) -> &'static str {
+        match self {
+            Self::Architecture => "architecture_design_pool_batch",
+            Self::Detailed => "detailed_design_pool_batch",
+            Self::Legacy => "design_pool_batch",
+        }
+    }
+
+    fn child_scope(self) -> Option<&'static str> {
+        match self {
+            Self::Architecture => Some("architecture"),
+            Self::Detailed => Some("detailed"),
+            Self::Legacy => None,
+        }
+    }
+
+    fn round_role(self) -> &'static str {
+        match self {
+            Self::Architecture => "architecture_design_iteration_round",
+            Self::Detailed => "detailed_design_iteration_round",
+            Self::Legacy => "design_iteration_round",
+        }
+    }
+
+    fn next_pool(self) -> &'static str {
+        match self {
+            Self::Architecture => "detailed_design",
+            Self::Detailed | Self::Legacy => "development",
+        }
+    }
+
+    fn next_title_prefix(self) -> &'static str {
+        match self {
+            Self::Architecture => "Detailed design",
+            Self::Detailed | Self::Legacy => "Development",
+        }
+    }
+
+    fn next_description(self) -> &'static str {
+        match self {
+            Self::Architecture => {
+                "根据已合入的架构设计进行详细设计。读取架构设计、交互设计、需求文档和项目说明书，细化模块接口、数据结构、状态机与实现约束，提交详细设计 MR。"
+            }
+            Self::Detailed | Self::Legacy => {
+                "根据已合入的详细设计实现需求。读取来源 Issue、需求文档、交互设计和设计空间，完成代码、测试和合入。"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeterministicMode {
     Assessor,
+    ArchitectureDesignDispatcher,
+    ArchitectureDesignVerifier,
     CodeTester,
     CodeMerger,
     CodeSummaryMerger,
@@ -50,8 +126,14 @@ pub enum DeterministicMode {
     DesignCleanupDesignBaseline,
     DesignDispatcher,
     DesignVerifier,
+    DetailedDesignDispatcher,
+    DetailedDesignVerifier,
     DevelopmentDispatcher,
     DevelopmentVerifier,
+    InteractionDesignDispatcher,
+    InteractionDesignVerifier,
+    UiDesignDispatcher,
+    UiDesignVerifier,
     RequirementsDispatcher,
     RequirementsVerifier,
     TestDispatcher,
@@ -84,8 +166,9 @@ pub async fn run(
     request: AgentRunRequest,
 ) -> Result<RunResult, RunError> {
     let context = ToolContext {
-        agent_id: request.agent_id.clone(),
-        task_id: request.task_id.clone(),
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     };
     let task_id = parse_task_id(&request)?;
@@ -118,11 +201,35 @@ pub async fn run(
         DeterministicMode::DesignVerifier => {
             design_verifier(tools, shell, &context, &request, task_id).await
         }
+        DeterministicMode::ArchitectureDesignDispatcher => {
+            architecture_design_dispatcher(tools, shell, &context, &request, task_id).await
+        }
+        DeterministicMode::ArchitectureDesignVerifier => {
+            architecture_design_verifier(tools, shell, &context, &request, task_id).await
+        }
+        DeterministicMode::DetailedDesignDispatcher => {
+            detailed_design_dispatcher(tools, shell, &context, &request, task_id).await
+        }
+        DeterministicMode::DetailedDesignVerifier => {
+            detailed_design_verifier(tools, shell, &context, &request, task_id).await
+        }
         DeterministicMode::DevelopmentDispatcher => {
             development_dispatcher(tools, &context, &request, task_id).await
         }
         DeterministicMode::DevelopmentVerifier => {
             development_verifier(tools, &context, &request, task_id).await
+        }
+        DeterministicMode::InteractionDesignDispatcher => {
+            interaction_design_dispatcher(tools, &context, &request, task_id).await
+        }
+        DeterministicMode::InteractionDesignVerifier => {
+            interaction_design_verifier(tools, &context, &request, task_id).await
+        }
+        DeterministicMode::UiDesignDispatcher => {
+            ui_design_dispatcher(tools, &context, &request, task_id).await
+        }
+        DeterministicMode::UiDesignVerifier => {
+            ui_design_verifier(tools, &context, &request, task_id).await
         }
         DeterministicMode::RequirementsDispatcher => {
             requirements_dispatcher(tools, &context, &request, task_id).await
@@ -270,7 +377,7 @@ async fn code_tester(
 ) -> Result<String, RunError> {
     let shell = required_shell(shell)?;
     let project = project_info(tools, context).await?;
-    let project_id = context
+    let _project_id = context
         .project_id
         .as_deref()
         .or_else(|| project.get("id").and_then(Value::as_str))
@@ -306,7 +413,7 @@ async fn code_tester(
         send(tools, context, task_id, "test:failed").await?;
         return Ok(evidence);
     }
-    let repo = format!("/work/{project_id}/repo");
+    let repo = "/home/project".to_owned();
     let prepared = prepare_checkout(shell, &repo, url, branch).await?;
     if prepared.exit_code != Some(0) {
         let evidence = evidence(
@@ -422,7 +529,8 @@ async fn code_summary_merger(
                 json!({ "action": "delete_branch", "branch": branch }),
                 context,
             )
-            .await;
+            .await
+            .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
         let cleaned = !output.is_error;
         let evidence = evidence(
             "CodeSummary 清理",
@@ -455,7 +563,8 @@ async fn code_summary_merger(
             json!({ "action": "merge", "merge_request_id": merge_request_id }),
             context,
         )
-        .await;
+        .await
+        .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
     let (operation, evidence) = if output.is_error {
         let operation = if output.content.to_ascii_lowercase().contains("conflict") {
             "merge:conflict"
@@ -496,7 +605,8 @@ async fn design_consistency_integrator(
                 }),
                 context,
             )
-            .await;
+            .await
+            .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
         let (operation, evidence) = if created.is_error {
             (
                 "integration_review:failed",
@@ -523,7 +633,8 @@ async fn design_consistency_integrator(
                 json!({ "action": "delete_branch", "branch": branch }),
                 context,
             )
-            .await;
+            .await
+            .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
         let cleaned = !output.is_error;
         let evidence = evidence(
             "设计一致性清理",
@@ -573,7 +684,8 @@ async fn design_consistency_integrator(
             json!({ "action": "merge", "merge_request_id": merge_request_id }),
             context,
         )
-        .await;
+        .await
+        .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
     let (operation, evidence) = if output.is_error {
         let operation = if output.content.to_ascii_lowercase().contains("conflict") {
             "merge:conflict"
@@ -612,7 +724,8 @@ async fn design_cleanup(
             json!({ "action": "delete_branch", "branch": branch }),
             context,
         )
-        .await;
+        .await
+        .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
     let cleaned = !output.is_error;
     let evidence = evidence(
         "设计分支清理",
@@ -818,27 +931,78 @@ async fn design_dispatcher(
     request: &AgentRunRequest,
     task_id: Uuid,
 ) -> Result<String, RunError> {
+    design_dispatcher_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Legacy,
+    )
+    .await
+}
+
+async fn architecture_design_dispatcher(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    design_dispatcher_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Architecture,
+    )
+    .await
+}
+
+async fn detailed_design_dispatcher(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    design_dispatcher_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Detailed,
+    )
+    .await
+}
+
+async fn design_dispatcher_for(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+    scope: DesignIterationScope,
+) -> Result<String, RunError> {
     let shell = required_shell(shell)?;
     let waiting = request.stage.as_deref() == Some("waiting");
-    let pooled = tool_json(tools, context, "design_pool_batch", json!({})).await?;
+    let pooled = tool_json(tools, context, scope.pool_tool(), json!({})).await?;
     let selected = select_pool_issues(&pooled, DESIGN_BATCH_LIMIT);
     if selected.is_empty() {
-        comment(tools, context, task_id, "设计池没有可立即开始的任务。").await?;
+        let message = format!("{}池没有可立即开始的任务。", scope.label());
+        comment(tools, context, task_id, &message).await?;
         if !waiting {
             send(tools, context, task_id, "dispatch:nothing").await?;
         }
-        return Ok("设计池没有可立即开始的任务。".to_string());
+        return Ok(message);
     }
     if waiting {
-        comment(
-            tools,
-            context,
-            task_id,
-            "设计池有新的可开始任务，重新分派。",
-        )
-        .await?;
+        let message = format!("{}池有新的可开始任务，重新分派。", scope.label());
+        comment(tools, context, task_id, &message).await?;
         send(tools, context, task_id, "waiting:work_arrived").await?;
-        return Ok("设计池有新的可开始任务。".to_string());
+        return Ok(message);
     }
     let project = project_info(tools, context).await?;
     let project_id = context
@@ -857,10 +1021,12 @@ async fn design_dispatcher(
         return Ok(evidence);
     }
     let has_design = design_has_objects(shell, &arche).await?;
-    let round_title = format!("设计迭代 {}", &task_id.to_string()[..8]);
+    let round_title = format!("{}迭代 {}", scope.label(), &task_id.to_string()[..8]);
     let round_description = format!(
-        "本轮设计目标：处理 {} 个设计池 Issue。\n\n{}",
+        "本轮{}目标：处理 {} 个{}池 Issue。\n\n{}",
+        scope.label(),
         selected.len(),
+        scope.label(),
         selected
             .iter()
             .map(|issue| format!(
@@ -871,6 +1037,7 @@ async fn design_dispatcher(
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let round_label = format!("{}-iteration-round", scope.pool().replace('_', "-"));
     let round = tool_json(
         tools,
         context,
@@ -879,15 +1046,15 @@ async fn design_dispatcher(
             "title": round_title,
             "description": round_description,
             "kind": "task_request",
-            "labels": ["design-iteration-round"],
+            "labels": [round_label],
         }),
     )
     .await?;
     let Some(round_id) = issue_id(&round) else {
-        let evidence = "无法创建设计轮次 Issue。";
-        comment(tools, context, task_id, evidence).await?;
+        let evidence = format!("无法创建{}轮次 Issue。", scope.label());
+        comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "failed").await?;
-        return Ok(evidence.to_string());
+        return Ok(evidence);
     };
     transition_issue(tools, context, &round_id, "in_progress", None).await?;
     tool_json(
@@ -901,7 +1068,7 @@ async fn design_dispatcher(
             "title": round_title,
             "relation": "references",
             "active": true,
-            "metadata": { "role": "design_iteration_round" }
+            "metadata": { "role": scope.round_role() }
         }),
     )
     .await?;
@@ -917,14 +1084,18 @@ async fn design_dispatcher(
             let id = issue_id(issue).unwrap_or_default();
             let title = issue_title(issue);
             let description = issue_description(issue);
+            let mut input = json!({
+                "issue_ids": [id],
+                "requirements": description,
+            });
+            if let Some(design_scope) = scope.child_scope() {
+                input["design_scope"] = json!(design_scope);
+            }
             json!({
                 "workflow": workflow,
-                "title": format!("Design: {title}"),
+                "title": format!("{}: {title}", scope.label()),
                 "description": description,
-                "input": {
-                    "issue_ids": [id],
-                    "requirements": description,
-                }
+                "input": input,
             })
         })
         .collect::<Vec<_>>();
@@ -941,17 +1112,21 @@ async fn design_dispatcher(
     .await?;
     let spawned_count = spawned.as_array().map(Vec::len).unwrap_or(0);
     if spawned_count == 0 {
-        let evidence = "设计任务创建失败：没有返回子任务。";
-        comment(tools, context, task_id, evidence).await?;
+        let evidence = format!("{}任务创建失败：没有返回子任务。", scope.label());
+        comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "failed").await?;
-        return Ok(evidence.to_string());
+        return Ok(evidence);
     }
     for issue in &selected {
         if let Some(id) = issue_id(issue) {
             transition_issue(tools, context, &id, "in_progress", None).await?;
         }
     }
-    let evidence = format!("已创建 {spawned_count} 个 {workflow} 子任务，轮次 Issue {round_id}。");
+    let evidence = format!(
+        "已创建 {spawned_count} 个{}{}子任务，轮次 Issue {round_id}。",
+        scope.label(),
+        workflow
+    );
     comment(tools, context, task_id, &evidence).await?;
     send(tools, context, task_id, "dispatch:dispatched").await?;
     Ok(evidence)
@@ -963,6 +1138,61 @@ async fn design_verifier(
     context: &ToolContext,
     request: &AgentRunRequest,
     task_id: Uuid,
+) -> Result<String, RunError> {
+    design_verifier_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Legacy,
+    )
+    .await
+}
+
+async fn architecture_design_verifier(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    design_verifier_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Architecture,
+    )
+    .await
+}
+
+async fn detailed_design_verifier(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    design_verifier_for(
+        tools,
+        shell,
+        context,
+        request,
+        task_id,
+        DesignIterationScope::Detailed,
+    )
+    .await
+}
+
+async fn design_verifier_for(
+    tools: &ToolRegistry,
+    shell: Option<&Arc<dyn Shell>>,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+    scope: DesignIterationScope,
 ) -> Result<String, RunError> {
     let shell = required_shell(shell)?;
     let children = children(tools, context, task_id).await?;
@@ -988,18 +1218,33 @@ async fn design_verifier(
         .or_else(|| project.get("id").and_then(Value::as_str))
         .ok_or_else(|| RunError::Graph("design verify requires a project id".to_string()))?;
     let (arche, prepared) = ensure_arche(shell, &project, project_id).await?;
-    let checks = if prepared.exit_code == Some(0) {
-        shell
-            .exec(&format!(
-                "cd {} && arche structure check && arche doc check && arche check",
-                quote(&arche)
-            ))
+    let prepared_ok = prepared.exit_code == Some(0);
+    let checks = if prepared_ok {
+        let structure = shell
+            .exec(&format!("cd {} && arche structure check", quote(&arche)))
             .await
-            .map_err(shell_error)?
+            .map_err(shell_error)?;
+        let check = shell
+            .exec(&format!("cd {} && arche check", quote(&arche)))
+            .await
+            .map_err(shell_error)?;
+        let check_ok = check.exit_code == Some(0)
+            && check.stdout.trim().is_empty()
+            && check.stderr.trim().is_empty();
+        if structure.exit_code == Some(0) && check_ok {
+            check
+        } else if structure.exit_code != Some(0) {
+            structure
+        } else {
+            check
+        }
     } else {
         prepared
     };
-    let checks_passed = checks.exit_code == Some(0);
+    let checks_passed = prepared_ok
+        && checks.exit_code == Some(0)
+        && checks.stdout.trim().is_empty()
+        && checks.stderr.trim().is_empty();
 
     let mut issues = issue_ids(request);
     for child in &designed {
@@ -1021,16 +1266,17 @@ async fn design_verifier(
             actionable.push(issue_id);
         }
     }
-    let round_id = design_round_issue(tools, context, task_id).await?;
+    let round_id = design_round_issue(tools, context, task_id, scope.round_role()).await?;
     if completed && checks_passed {
+        let resolution = format!("{}已完成、评审通过并合入。", scope.label());
         for issue_id in &actionable {
             handoff_issue(
                 tools,
                 context,
                 issue_id,
-                "development",
-                "Development",
-                "根据设计空间 source 分支中已合入的设计实现需求。读取来源 Issue、需求文档和设计空间，完成代码、测试和合入。",
+                scope.next_pool(),
+                scope.next_title_prefix(),
+                scope.next_description(),
             )
             .await?;
             transition_issue(
@@ -1038,31 +1284,39 @@ async fn design_verifier(
                 context,
                 issue_id,
                 "resolved",
-                Some("Design completed, reviewed, approved and merged."),
+                Some(resolution.as_str()),
             )
             .await?;
             transition_issue(tools, context, issue_id, "closed", None).await?;
         }
         if let Some(round_id) = &round_id {
-            close_issue(tools, context, round_id, "Design round completed.").await?;
+            close_issue(
+                tools,
+                context,
+                round_id,
+                &format!("{}轮次已完成。", scope.label()),
+            )
+            .await?;
         }
         let evidence = format!(
-            "本轮 {} 个设计任务全部完成，arche 检查通过，{} 个 Issue 已关闭。",
+            "本轮 {} 个{}任务全部完成，arche 检查通过，{} 个 Issue 已关闭。",
             designed.len(),
+            scope.label(),
             actionable.len()
         );
         comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "verify:ready").await?;
         return Ok(evidence);
     }
+    let blocked_resolution = format!("{}轮次未完成或 arche 检查失败。", scope.label());
     for issue_id in &actionable {
         transition_issue_pool(
             tools,
             context,
             issue_id,
             "pooled",
-            Some("Design round did not complete or arche checks failed."),
-            Some("design"),
+            Some(blocked_resolution.as_str()),
+            Some(scope.pool()),
         )
         .await?;
     }
@@ -1071,12 +1325,12 @@ async fn design_verifier(
             tools,
             context,
             round_id,
-            "Design round blocked; issues returned to the design pool.",
+            &format!("{}轮次受阻；议题已退回{}池。", scope.label(), scope.label()),
         )
         .await?;
     }
     let evidence = evidence(
-        "设计验收",
+        &format!("{}验收", scope.label()),
         &format!(
             "completed={completed}\nchecks_passed={checks_passed}\nissues_returned={}\n{}",
             actionable.len(),
@@ -1091,7 +1345,7 @@ async fn design_verifier(
 async fn ensure_arche(
     shell: &Arc<dyn Shell>,
     project: &Value,
-    project_id: &str,
+    _project_id: &str,
 ) -> Result<(String, ShellOutput), RunError> {
     let url = project
         .get("design_space_url")
@@ -1102,7 +1356,7 @@ async fn ensure_arche(
         .and_then(Value::as_str)
         .filter(|branch| !branch.is_empty())
         .unwrap_or("source");
-    let arche = format!("/work/{project_id}/arche");
+    let arche = "/home/project".to_owned();
     let command = format!(
         "mkdir -p $(dirname {dir}) && if [ -d {dir}/.arche ]; then cd {dir} && arche checkout {branch} && arche pull; else arche clone {url} {dir} --branch {branch}; fi",
         dir = quote(&arche),
@@ -1125,6 +1379,7 @@ async fn design_round_issue(
     tools: &ToolRegistry,
     context: &ToolContext,
     task_id: Uuid,
+    round_role: &str,
 ) -> Result<Option<String>, RunError> {
     let links = tool_json(
         tools,
@@ -1140,7 +1395,7 @@ async fn design_round_issue(
                 link.get("metadata")
                     .and_then(|metadata| metadata.get("role"))
                     .and_then(Value::as_str)
-                    == Some("design_iteration_round")
+                    == Some(round_role)
             })
             .max_by_key(|link| link.get("created_at").and_then(Value::as_str).unwrap_or(""))
             .and_then(|link| {
@@ -1170,7 +1425,7 @@ async fn code_merger(
 ) -> Result<String, RunError> {
     let shell = required_shell(shell)?;
     let project = project_info(tools, context).await?;
-    let project_id = context
+    let _project_id = context
         .project_id
         .as_deref()
         .or_else(|| project.get("id").and_then(Value::as_str))
@@ -1193,7 +1448,7 @@ async fn code_merger(
         )
         .await;
     }
-    let repo = format!("/work/{project_id}/repo");
+    let repo = "/home/project".to_owned();
     let stage = request.stage.as_deref().unwrap_or("");
     let prepared = match prepare_checkout(shell, &repo, url, target).await {
         Ok(prepared) => prepared,
@@ -1517,6 +1772,86 @@ async fn development_verifier(
     Ok(evidence)
 }
 
+async fn interaction_design_dispatcher(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    batch_dispatcher(
+        tools,
+        context,
+        task_id,
+        request.stage.as_deref() == Some("waiting"),
+        "interaction_pool_batch",
+        "interaction_design",
+        "交互设计",
+    )
+    .await
+}
+
+async fn interaction_design_verifier(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    batch_verifier(
+        tools,
+        context,
+        request,
+        task_id,
+        "interaction_design",
+        "interaction",
+        "交互设计",
+        Some("ui_design"),
+        "UI design",
+        "为已更新的交互元素补全 UI 效果图。读取交互设计、需求文档和项目说明书，为每个交互元素绘制并上传效果图，提交 UI 设计 MR。",
+        false,
+    )
+    .await
+}
+
+async fn ui_design_dispatcher(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    batch_dispatcher(
+        tools,
+        context,
+        task_id,
+        request.stage.as_deref() == Some("waiting"),
+        "ui_design_pool_batch",
+        "ui_design",
+        "UI 设计",
+    )
+    .await
+}
+
+async fn ui_design_verifier(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    batch_verifier(
+        tools,
+        context,
+        request,
+        task_id,
+        "ui_design",
+        "ui_design",
+        "UI 设计",
+        Some("architecture_design"),
+        "Architecture design",
+        "根据已更新的交互设计和 UI 效果图进行架构设计。读取交互设计、UI 效果图、需求文档和项目说明书，定义系统、模块、层和关键接口，提交架构设计 MR。",
+        false,
+    )
+    .await
+}
+
 async fn requirements_dispatcher(
     tools: &ToolRegistry,
     context: &ToolContext,
@@ -1647,9 +1982,9 @@ async fn requirements_verifier(
         "requirements_analysis",
         "requirements",
         "需求",
-        Some("design"),
-        "Design",
-        "根据需求文档和来源 Issue 进行设计。读取设计空间 source 分支、需求文档和项目说明书，更新设计对象并提交设计 MR。",
+        Some("interaction"),
+        "Interaction design",
+        "根据需求变更更新交互设计。读取需求文档、交互设计文档和项目说明书，更新交互对象与 Flow 并提交交互设计 MR。",
         false,
     )
     .await
@@ -2204,7 +2539,7 @@ async fn prepare_release_repo(
     _request: &AgentRunRequest,
 ) -> Result<String, RunError> {
     let project = project_info(tools, context).await?;
-    let project_id = context
+    let _project_id = context
         .project_id
         .as_deref()
         .or_else(|| project.get("id").and_then(Value::as_str))
@@ -2217,7 +2552,7 @@ async fn prepare_release_repo(
         .get("git_branch")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let repo = format!("/work/{project_id}/repo");
+    let repo = "/home/project".to_owned();
     let prepared = prepare_checkout(shell, &repo, url, branch).await?;
     if prepared.exit_code != Some(0) {
         return Err(RunError::Graph(format!(
@@ -2239,8 +2574,21 @@ async fn prepare_checkout(
     } else {
         format!("git checkout {} && git pull --ff-only", quote(branch))
     };
+    let source_checkout = if branch.is_empty() {
+        "arche source fetch".to_string()
+    } else {
+        format!(
+            "arche source fetch && arche source checkout {}",
+            quote(branch)
+        )
+    };
+    let source_url = if url.is_empty() {
+        String::new()
+    } else {
+        format!("arche source set-url {} && ", quote(url))
+    };
     let command = format!(
-        "mkdir -p $(dirname {dir}) && if [ -d {dir}/.git ]; then cd {dir} && git remote set-url origin {url} && git fetch --all --prune && {checkout}; else git clone {branch_arg} {url} {dir}; fi",
+        "mkdir -p $(dirname {dir}) && if [ -d {dir}/.arche ]; then cd {dir} && {source_url}{source_checkout}; elif [ -d {dir}/.git ]; then cd {dir} && git remote set-url origin {url} && git fetch --all --prune && {checkout}; else git clone {branch_arg} {url} {dir}; fi",
         dir = quote(dir),
         url = quote(url),
         branch_arg = if branch.is_empty() {
@@ -2248,6 +2596,8 @@ async fn prepare_checkout(
         } else {
             format!("--branch {}", quote(branch))
         },
+        source_url = source_url,
+        source_checkout = source_checkout,
         checkout = if checkout.is_empty() {
             "git fetch --all --prune".to_string()
         } else {
@@ -2307,7 +2657,10 @@ async fn tool_json(
     name: &str,
     arguments: Value,
 ) -> Result<Value, RunError> {
-    let output = tools.call(name, arguments, context).await;
+    let output = tools
+        .call(name, arguments, context)
+        .await
+        .map_err(|error| RunError::Graph(format!("{name} failed: {error}")))?;
     if output.is_error {
         return Err(RunError::Graph(format!(
             "{name} failed: {}",
@@ -2330,7 +2683,8 @@ async fn comment(
             json!({ "task_id": task_id, "body": body }),
             context,
         )
-        .await;
+        .await
+        .map_err(|error| RunError::Graph(format!("task_comment failed: {error}")))?;
     if output.is_error {
         return Err(RunError::Graph(format!(
             "task_comment failed: {}",
@@ -2352,7 +2706,8 @@ async fn send(
             json!({ "task_id": task_id, "operation": operation }),
             context,
         )
-        .await;
+        .await
+        .map_err(|error| RunError::Graph(format!("task_operation {operation} failed: {error}")))?;
     if output.is_error {
         return Err(RunError::Graph(format!(
             "task_operation {operation} failed: {}",

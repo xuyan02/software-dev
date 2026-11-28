@@ -1,5 +1,9 @@
 # 文风审查技能
 
+## 评审完整性
+
+一次评审必须覆盖当前任务要求的全部章节、设计字段和对象：先读完再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修改阶段反复返工。
+
 ## 目标
 
 审查分配给当前任务的设计字段和锚点文档的语言与表达，找出会让读者误解的地方。
@@ -9,42 +13,50 @@
 ## 审查前读取
 
 1. 用 `task_get` 读取任务详情，确认当前任务要审查的设计字段或锚点文档，以及任务所属的 workflow 和角色。
-2. 读取内容：
+2. 检出并拉取待审查分支：
    - 项目说明书：检出写作分支 `project-document-<task-id>`，不要读 `<design_space_branch>`：
      ```bash
-     cd /work/<project-id>/arche
+     cd /home/project
      arche fetch
      arche checkout project-document-<task-id>
      arche pull
      arche status
      ```
-     确认 `branch: project-document-<task-id>` 后，用
-     `arche show project/document --format md` 读取全文，用
-     `arche comment list --open project/document` 读取已有意见。
-   - 需求空间（`requirements_analysis`）：检出 `requirements/<task-id>`，用 Arche 读取：
+     确认 `branch: project-document-<task-id>`。
+   - 需求空间（`requirements_analysis`）：检出 `requirements/<task-id>`：
      ```bash
-     cd /work/<project-id>/arche
+     cd /home/project
      arche fetch
      arche checkout requirements/<task-id>
      arche pull
-     arche ls
-     arche show <qname> --format json
-     arche comment list --open <qname>
      ```
      不读锚点文档，不使用 `document` 工具。
-   - 设计空间设计字段：使用 `arche` 命令。先确定分支：
+   - 设计空间设计字段：先确定分支，再检出并拉取：
      - `code_summary_group`：`design-consistency-groups/<task-id>`；
      - `design_consistency_maintenance`：任务 `input.target_branch`，或当前集成分支；
      - `design_baseline`：`design-baseline/<task-id>`。
-     然后执行：
+3. 一次性把整个审查范围渲染成一个 Markdown 文件，不要用循环逐个 `show`：
+   - 需求空间：
      ```bash
-     arche checkout <branch>
-     arche pull
-     arche show <qname>
-     arche show <qname> --format json
-     arche comment list --open <section>
+     arche show requirement --format md --recursive --with-qname > /tmp/requirements-review.md
+     arche comment list requirement --open --subtree > /tmp/requirements-comments.md
      ```
-3. 需要了解背景且工具可用时，用 `task_links_list` 找到当前任务关联的 Issue，再用
+   - 项目说明书：
+     ```bash
+     arche show project/document --format md > /tmp/project-document-review.md
+     arche comment list project/document --open > /tmp/project-document-comments.md
+     ```
+   - 设计空间设计字段：
+     ```bash
+     arche show <task-root-qname> --format md --recursive --with-qname > /tmp/design-review.md
+     arche comment list <task-root-qname> --open --subtree > /tmp/design-comments.md
+     ```
+   文件中的 qname 就是对象标识；不要再用 `arche show` 逐个对象读取。
+4. 读取渲染文件和评论文件全文；文件太大时分块读，但必须覆盖全部内容。不要只读
+   最近修改的部分，不要抽样。
+5. 全部内容读完后，才开始判断和写评论。先把发现的问题记在草稿里，最后一次性
+   写成评论；不要读到第一个问题就停下来写，也不要在不同轮次分批提交。
+6. 需要了解背景且工具可用时，用 `task_links_list` 找到当前任务关联的 Issue，再用
    `issue_get` 读取标题、正文和评论。只读取，不发表评论；没有这些工具时，直接依据文档和
    任务详情判断。
 
@@ -80,10 +92,11 @@
 
   ```bash
   arche comment add project/document '章节：...。原文：...。问题：...。为什么：...。通过条件：...。'
-  arche add -A
-  arche commit -m "Project document style review comments" --author style-review
   arche push
   ```
+
+  评论不属于对象提交，不需要 `arche add` 或 `arche commit`；`arche push`
+  会同步当前分支的评论。
 
 - 需求文档等锚点文档：用 `document` 的 `action = "annotate"`；
   `anchor` 传问题所在章节的 key，从 `toc` 获取；无法定位到具体锚点时，标注最近的父章节；
@@ -95,16 +108,26 @@
   ```
 
   评论直接挂在对象 qname 上；对象还没有设计字段时，评论写到所属 File/Directory 对象。
-  评论必须提交并推送到当前分支，否则修改阶段看不到：
+  评论必须推送到当前分支，否则修改阶段看不到。评论不属于对象提交，不需要
+  `arche add` 或 `arche commit`：
 
   ```bash
-  arche add -A
-  arche commit -m "Design style review comments" --author style-review
   arche push
   ```
 - 对“系统平台原生”这类难以理解的表达，指出它可能表示哪几种意思，再要求改成具体说法或补充定义。
 - 不重复已有标注。
 - 不修改设计字段。
+
+## 完成前自检
+
+提交结论前逐项确认：
+
+- 渲染文件中的每个对象、章节或设计字段都已读完全文；
+- 每个对象都已检查，不是只读了最近修改的部分；
+- 本轮发现的所有问题都已写成评论，没有留在草稿里；
+- 没有重复已有评论；
+- 没有因为已经发现问题就停止读取或提前结束；
+- 没有把内容完整性、正确性、可行性或结构问题写成文风评论。
 
 ## 结论
 

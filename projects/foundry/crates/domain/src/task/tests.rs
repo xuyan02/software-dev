@@ -152,7 +152,16 @@ fn workflow_roles_carry_an_assignment() {
 
 #[test]
 fn iteration_workflows_wait_for_the_dispatcher_after_creation() {
-    for id in ["design_iteration", "development_iteration"] {
+    for id in [
+        "requirements_iteration",
+        "interaction_design_iteration",
+        "ui_design_iteration",
+        "architecture_design_iteration",
+        "detailed_design_iteration",
+        "design_iteration",
+        "development_iteration",
+        "test_iteration",
+    ] {
         let workflow = builtin(id);
         let state = aggregate(task(id, TaskState::Pending, None), vec![], vec![], vec![]);
         let created = apply(&workflow, state, TaskEvent::Created, now()).unwrap();
@@ -166,8 +175,12 @@ fn iteration_workflows_wait_for_the_dispatcher_after_creation() {
 fn iteration_waits_for_work_after_the_pool_is_empty() {
     for (workflow_id, child_workflow) in [
         ("design_iteration", "design"),
+        ("architecture_design_iteration", "design"),
+        ("detailed_design_iteration", "design"),
         ("development_iteration", "code_change"),
         ("requirements_iteration", "requirements_analysis"),
+        ("interaction_design_iteration", "interaction_design"),
+        ("ui_design_iteration", "ui_design"),
         ("test_iteration", "test_execution"),
     ] {
         let workflow = builtin(workflow_id);
@@ -245,6 +258,7 @@ fn builtin_definitions_parse_validate_and_round_trip() {
         ids,
         vec![
             "architecture_design",
+            "architecture_design_iteration",
             "autonomous_software_development",
             "code_audit",
             "code_change",
@@ -262,11 +276,13 @@ fn builtin_definitions_parse_validate_and_round_trip() {
             "design_iteration",
             "design_space_merge",
             "detailed_design",
+            "detailed_design_iteration",
             "development_iteration",
             "empty",
             "feedback_cycle",
             "goal_clarification",
             "interaction_design",
+            "interaction_design_iteration",
             "issue_triage",
             "iteration",
             "logic_inspection",
@@ -288,6 +304,7 @@ fn builtin_definitions_parse_validate_and_round_trip() {
             "test_planning",
             "triage",
             "ui_design",
+            "ui_design_iteration",
         ]
     );
 
@@ -995,7 +1012,8 @@ fn project_walks_lifecycle_numbers_iterations_and_completes() {
 
     let steps = [
         ("goal_clarification", "requirements_analysis"),
-        ("requirements_analysis", "architecture"),
+        ("requirements_analysis", "interaction_design"),
+        ("interaction_design", "architecture"),
         ("architecture_design", "detailed_design"),
         ("detailed_design", "test_planning"),
         ("test_planning", "iteration"),
@@ -1985,7 +2003,10 @@ fn software_development_creates_direct_children() {
     for workflow in [
         "goal_clarification",
         "requirements_iteration",
-        "design_iteration",
+        "interaction_design_iteration",
+        "ui_design_iteration",
+        "architecture_design_iteration",
+        "detailed_design_iteration",
         "development_iteration",
         "test_iteration",
         "triage",
@@ -1995,6 +2016,120 @@ fn software_development_creates_direct_children() {
             "missing direct child {workflow}: {children:?}"
         );
     }
+}
+
+#[test]
+fn requirements_analysis_runs_format_content_style_and_merge_request() {
+    let workflow = builtin("requirements_analysis");
+    let task = task("requirements_analysis", TaskState::Pending, None);
+    let task_id = task.id;
+    let analyst = Uuid::now_v7();
+    let definition_reviewer = Uuid::now_v7();
+    let content_reviewer = Uuid::now_v7();
+    let style_reviewer = Uuid::now_v7();
+    let mr_creator = Uuid::now_v7();
+    let state = aggregate(
+        task,
+        vec![
+            actor(task_id, "analyst", analyst, false),
+            actor(task_id, "definition_reviewer", definition_reviewer, false),
+            actor(task_id, "content_reviewer", content_reviewer, false),
+            actor(task_id, "style_reviewer", style_reviewer, false),
+            actor(task_id, "merge_request_creator", mr_creator, false),
+        ],
+        vec![],
+        vec![],
+    );
+    let mut state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+
+    state = aggregate_of(operation(&workflow, state, "completed", analyst));
+    assert_eq!(state.task.stage.as_deref(), Some("definition_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", definition_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+    state = aggregate_of(operation(&workflow, state, "started", analyst));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", analyst));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("content_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", content_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", analyst));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", content_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("style_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", style_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", analyst));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", content_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", style_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("merge_request"));
+    let completed = operation(&workflow, state, "created", mr_creator);
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(
+        completed.task.result.as_ref().map(TaskResult::as_str),
+        Some("completed")
+    );
+}
+
+#[test]
+fn interaction_design_runs_definition_content_style_and_merge_request() {
+    let workflow = builtin("interaction_design");
+    let task = task("interaction_design", TaskState::Pending, None);
+    let task_id = task.id;
+    let designer = Uuid::now_v7();
+    let definition_reviewer = Uuid::now_v7();
+    let content_reviewer = Uuid::now_v7();
+    let style_reviewer = Uuid::now_v7();
+    let mr_creator = Uuid::now_v7();
+    let state = aggregate(
+        task,
+        vec![
+            actor(task_id, "designer", designer, false),
+            actor(task_id, "definition_reviewer", definition_reviewer, false),
+            actor(task_id, "content_reviewer", content_reviewer, false),
+            actor(task_id, "style_reviewer", style_reviewer, false),
+            actor(task_id, "merge_request_creator", mr_creator, false),
+        ],
+        vec![],
+        vec![],
+    );
+    let mut state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+
+    state = aggregate_of(operation(&workflow, state, "completed", designer));
+    assert_eq!(state.task.stage.as_deref(), Some("definition_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", definition_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+    state = aggregate_of(operation(&workflow, state, "started", designer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", designer));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("content_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", content_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", designer));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", content_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("style_review"));
+    state = aggregate_of(operation(&workflow, state, "rejected", style_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("work"));
+
+    state = aggregate_of(operation(&workflow, state, "completed", designer));
+    state = aggregate_of(operation(&workflow, state, "approved", definition_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", content_reviewer));
+    state = aggregate_of(operation(&workflow, state, "approved", style_reviewer));
+    assert_eq!(state.task.stage.as_deref(), Some("merge_request"));
+    let completed = operation(&workflow, state, "created", mr_creator);
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(
+        completed.task.result.as_ref().map(TaskResult::as_str),
+        Some("completed")
+    );
 }
 
 #[test]

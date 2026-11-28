@@ -125,7 +125,6 @@
 - 草案内容如何落到正式对象设计字段：
 - 验证方式：
   - arche structure check
-  - arche doc check
   - arche check
 - 实施风险：
 

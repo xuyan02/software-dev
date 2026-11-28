@@ -1,5 +1,9 @@
 # 技术设计一致性维护技能
 
+## 评审完整性
+
+一次评审必须覆盖当前任务要求的全部范围：先读完全部相关对象、变更和证据，再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修改阶段反复返工。
+
 本技能说明 `design_consistency_maintenance` 根任务和 `code_summary_group` 组任务中各角色的职责。当前阶段以任务上下文中的 `stage` 为准；只执行当前阶段的操作，不要越过当前阶段。
 
 ## 1. 共同规则
@@ -63,14 +67,14 @@ design-consistency/<根任务 id>
 首次克隆：
 
 ```bash
-mkdir -p /work/<project-id>
-arche clone <design_space_url> /work/<project-id>/arche --branch <design_space_branch>
+mkdir -p /home/project
+arche clone <design_space_url> /home/project --branch <design_space_branch>
 ```
 
 扫描：
 
 ```bash
-cd /work/<project-id>/arche
+cd /home/project
 arche source fetch
 arche source checkout <git_branch>
 CHANGED=$(arche source changes)
@@ -96,7 +100,7 @@ arche source changes   # 此时应为空
 
 ### structure_survey（architect）
 
-不修改设计空间，只产出结构盘点草稿。写入 `/work/<project-id>/structure-survey.json`，并在任务评论中写简短摘要。
+不修改设计空间，只产出结构盘点草稿。写入 `/home/project/structure-survey.json`，并在任务评论中写简短摘要。
 
 1. 检出并更新集成分支。
 2. Arche 的根对象由 `arche init` 创建；不要重新初始化或删除根对象。
@@ -133,7 +137,7 @@ arche create technical-module --name <module> --parent technical/<system>
 
 3. 用 `arche structure assign <element> --parent <system-or-module-or-layer>` 加入成员。一个顶层元素恰好属于一个系统、模块或层；跨容器共用关系用依赖表达，不要重复归属。简单系统可以把元素直接挂在系统下；程序入口不是模块。
 4. 模块资格、复杂度判断、子模块拆分和兜底模块规则见 `design-writing` 的 Module 章节；层资格和顺序规则见 Layer 章节。
-5. 每个系统、模块和层都要有设计字段，字段内容见 `design-writing` 的 System、Module、层章节。先创建对象，再用 `arche doc` 写字段。System/Module/层不要写“组成”“成员”清单；成员关系用 `arche structure assign` 表达。
+5. 每个系统、模块和层都要有设计字段，字段内容见 `design-writing` 的 System、Module、层章节。先创建对象，再用 `arche update --json` 写字段。System/Module/层不要写“组成”“成员”清单；成员关系用 `arche structure assign` 表达。
 6. 每完成一个系统，执行：
 
 ```bash
@@ -210,7 +214,7 @@ arche push
 1. 检出集成分支并拉取最新提交。
 
 ```bash
-cd /work/<project-id>/arche
+cd /home/project
 arche checkout design-consistency/<根任务 id>
 arche pull
 ```
@@ -221,15 +225,14 @@ arche pull
 arche comment clear
 ```
 
-如果输出不是 `no comments`，提交并推送清理提交：
+如果输出不是 `no comments`，推送评论清理。评论不属于对象提交，不需要
+`arche add` 或 `arche commit`：
 
 ```bash
-arche add -A
-arche commit -m "Remove review comments before merge" --author design-consistency
 arche push
 ```
 
-3. 用 `merge_request` 工具 `get_for_task` 读取最终 MR 的 title/source_branch/target_branch，再用 `create_for_task` 刷新 MR head 到清理提交。
+3. 用 `merge_request` 工具 `get_for_task` 读取最终 MR 的 title/source_branch/target_branch；评论清理不产生新提交，MR head 保持当前分支提交。
 4. 用 `merge_request` 工具 `merge` 合并最终 MR。
 5. 成功由 merge 接口发送 `merge:merge`。
 6. 冲突发送 `merge:conflict`。
@@ -278,11 +281,9 @@ arche pull
 ```
 
 2. 发现问题时用 `arche comment add <section> ...` 写评论。
-3. 提交并推送评论：
+3. 推送评论。评论不属于对象提交，不需要 `arche add` 或 `arche commit`：
 
 ```bash
-arche add -A
-arche commit -m "Group style review comments" --author design-consistency
 arche push
 ```
 
@@ -293,7 +294,7 @@ arche push
 检查本组全部设计内容：对象、关系、设计字段、设计字段引用、遗漏、删除和重命名。
 
 1. 同样检出并拉取 `design-consistency-groups/<task-id>`。
-2. 发现问题写 arche 评论，然后 `arche add -A`、`arche commit`、`arche push` 到组分支。
+2. 发现问题写 arche 评论，然后 `arche push` 到组分支；评论不属于对象提交，不需要 `arche add` 或 `arche commit`。
 3. 有阻塞问题发送 `content_review:rejected`；没有写任何新评论才发送 `content_review:approved`。
 
 ### merge（merger）

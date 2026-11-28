@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 
@@ -8,7 +10,7 @@ use crate::hash::{CommitHash, Hash32};
 pub const PACK_MAGIC: &[u8; 4] = b"PAK2";
 const PACK_VERSION: u8 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackKind {
     Object,
     Symbol,
@@ -17,7 +19,7 @@ pub enum PackKind {
 }
 
 impl PackKind {
-    fn tag(self) -> u8 {
+    pub(crate) fn tag(self) -> u8 {
         match self {
             Self::Object => 0,
             Self::Symbol => 1,
@@ -185,6 +187,30 @@ fn read_hash(bytes: &[u8], position: &mut usize) -> Result<Hash32> {
     Ok(Hash32::from_bytes(value.try_into().expect("32 bytes")))
 }
 
+type PackIndex = HashMap<(PackKind, Hash32), Vec<u8>>;
+
+static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<PackIndex>>>> = OnceLock::new();
+
+fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
+    let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(index) = cache.lock().expect("pack cache poisoned").get(path) {
+        return Ok(Arc::clone(index));
+    }
+    let bytes = fs::read(path)?;
+    let mut index = PackIndex::new();
+    for record in decode(&bytes)? {
+        index
+            .entry((record.kind, record.hash))
+            .or_insert(record.payload);
+    }
+    let index = Arc::new(index);
+    cache
+        .lock()
+        .expect("pack cache poisoned")
+        .insert(path.to_path_buf(), Arc::clone(&index));
+    Ok(index)
+}
+
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
     let packs = dir.join("packs");
     if !packs.is_dir() {
@@ -195,11 +221,9 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let bytes = fs::read(entry.path())?;
-        for record in decode(&bytes)? {
-            if record.kind == kind && record.hash == hash {
-                return Ok(Some(record.payload));
-            }
+        let index = pack_index(&entry.path())?;
+        if let Some(payload) = index.get(&(kind, hash)) {
+            return Ok(Some(payload.clone()));
         }
     }
     Ok(None)

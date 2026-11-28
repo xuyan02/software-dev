@@ -75,7 +75,7 @@ impl ShellTool {
 
 #[async_trait]
 impl Tool for ShellTool {
-    fn spec(&self) -> ToolSpec {
+    fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "shell".to_string(),
             description: "Run one command in the agent's shell. The shell keeps its files \
@@ -100,7 +100,15 @@ impl Tool for ShellTool {
             .get("command")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("missing command".to_string()))?;
-        let output = self.shell.exec(command).await?;
+        let output = match self.shell.exec(command).await {
+            Ok(output) => output,
+            Err(error) => {
+                let message = error.to_string();
+                return Ok(
+                    ToolOutput::error(message.clone()).with_structured(json!({ "error": message }))
+                );
+            }
+        };
         let text = format!(
             "exit code: {}\nstdout:\n{}\nstderr:\n{}",
             output
@@ -110,7 +118,17 @@ impl Tool for ShellTool {
             output.stdout,
             output.stderr,
         );
-        Ok(ToolOutput::success(truncate(text)))
+        let structured = json!({
+            "exit_code": output.exit_code,
+            "stdout": output.stdout,
+            "stderr": output.stderr,
+        });
+        let result = if output.exit_code == Some(0) {
+            ToolOutput::success(truncate(text))
+        } else {
+            ToolOutput::error(truncate(text))
+        };
+        Ok(result.with_structured(structured))
     }
 }
 
@@ -148,6 +166,13 @@ mod tests {
             if command == "fail" {
                 return Err(ToolError::Failed("shell failed".to_owned()));
             }
+            if command == "exit1" {
+                return Ok(ShellOutput {
+                    exit_code: Some(1),
+                    stdout: "bad out".to_owned(),
+                    stderr: "bad err".to_owned(),
+                });
+            }
             Ok(ShellOutput {
                 exit_code: Some(0),
                 stdout: "out".to_owned(),
@@ -158,8 +183,9 @@ mod tests {
 
     fn context() -> ToolContext {
         ToolContext {
-            agent_id: "agent".to_owned(),
-            task_id: "task".to_owned(),
+            run_id: "task".to_owned(),
+            agent_id: Some("agent".to_owned()),
+            task_id: Some("task".to_owned()),
             project_id: None,
         }
     }
@@ -175,16 +201,40 @@ mod tests {
         assert!(output.content.contains("exit code: 0"));
         assert!(output.content.contains("stdout:\nout"));
         assert!(output.content.contains("stderr:\nerr"));
+        assert_eq!(output.structured.as_ref().unwrap()["exit_code"], 0);
+        assert_eq!(output.structured.as_ref().unwrap()["stdout"], "out");
+        assert_eq!(output.structured.as_ref().unwrap()["stderr"], "err");
     }
 
     #[tokio::test]
-    async fn reports_shell_failures() {
+    async fn returns_structured_data_for_a_non_zero_exit() {
         let tool = ShellTool::new(Arc::new(FakeShell));
-        let error = tool
+        let output = tool
+            .call(json!({ "command": "exit1" }), &context())
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert!(output.content.contains("exit code: 1"));
+        assert_eq!(output.structured.as_ref().unwrap()["exit_code"], 1);
+        assert_eq!(output.structured.as_ref().unwrap()["stdout"], "bad out");
+        assert_eq!(output.structured.as_ref().unwrap()["stderr"], "bad err");
+    }
+
+    #[tokio::test]
+    async fn returns_structured_data_when_the_shell_itself_fails() {
+        let tool = ShellTool::new(Arc::new(FakeShell));
+        let output = tool
             .call(json!({ "command": "fail" }), &context())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("shell failed"));
+            .unwrap();
+        assert!(output.is_error);
+        assert!(output.content.contains("shell failed"));
+        assert!(
+            output.structured.as_ref().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("shell failed")
+        );
     }
 
     #[tokio::test]

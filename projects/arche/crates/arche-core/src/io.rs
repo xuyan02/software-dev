@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::data::{InputObject, OutputObject};
@@ -105,13 +106,13 @@ impl Object {
             Self::DocumentCode(value) => value.load_into(input),
             Self::DocumentMermaid(value) => value.load_into(input),
             Self::DocumentHtml(value) => value.load_into(input),
+            Self::DocumentImage(value) => value.load_into(input),
             Self::Concept(value) => value.load_into(input),
             Self::RequirementUser(value) => value.load_into(input),
             Self::RequirementStory(value) => value.load_into(input),
             Self::RequirementSystem(value) => value.load_into(input),
             Self::RequirementModule(value) => value.load_into(input),
             Self::RequirementFunction(value) => value.load_into(input),
-            Self::RequirementInteraction(value) => value.load_into(input),
             Self::TechnicalDirectory(value) => value.load_into(input),
             Self::TechnicalFile(value) => value.load_into(input),
             Self::TechnicalLayer(value) => value.load_into(input),
@@ -133,6 +134,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.load_into(input),
             Self::ProjectRoot(value) => value.load_into(input),
             Self::ProjectDocument(value) => value.load_into(input),
+            Self::InteractionRoot(value) => value.load_into(input),
+            Self::InteractionSystemRoot(value) => value.load_into(input),
+            Self::InteractionFlowRoot(value) => value.load_into(input),
+            Self::InteractionSystem(value) => value.load_into(input),
+            Self::InteractionElement(value) => value.load_into(input),
+            Self::InteractionFlow(value) => value.load_into(input),
+            Self::InteractionFlowDirectory(value) => value.load_into(input),
         }
     }
 
@@ -153,13 +161,13 @@ impl Object {
             Self::DocumentCode(value) => value.save(output.as_mut())?,
             Self::DocumentMermaid(value) => value.save(output.as_mut())?,
             Self::DocumentHtml(value) => value.save(output.as_mut())?,
+            Self::DocumentImage(value) => value.save(output.as_mut())?,
             Self::Concept(value) => value.save(output.as_mut())?,
             Self::RequirementUser(value) => value.save(output.as_mut())?,
             Self::RequirementStory(value) => value.save(output.as_mut())?,
             Self::RequirementSystem(value) => value.save(output.as_mut())?,
             Self::RequirementModule(value) => value.save(output.as_mut())?,
             Self::RequirementFunction(value) => value.save(output.as_mut())?,
-            Self::RequirementInteraction(value) => value.save(output.as_mut())?,
             Self::TechnicalDirectory(value) => value.save(output.as_mut())?,
             Self::TechnicalFile(value) => value.save(output.as_mut())?,
             Self::TechnicalLayer(value) => value.save(output.as_mut())?,
@@ -181,6 +189,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.save(output.as_mut())?,
             Self::ProjectRoot(value) => value.save(output.as_mut())?,
             Self::ProjectDocument(value) => value.save(output.as_mut())?,
+            Self::InteractionRoot(value) => value.save(output.as_mut())?,
+            Self::InteractionSystemRoot(value) => value.save(output.as_mut())?,
+            Self::InteractionFlowRoot(value) => value.save(output.as_mut())?,
+            Self::InteractionSystem(value) => value.save(output.as_mut())?,
+            Self::InteractionElement(value) => value.save(output.as_mut())?,
+            Self::InteractionFlow(value) => value.save(output.as_mut())?,
+            Self::InteractionFlowDirectory(value) => value.save(output.as_mut())?,
         };
         let hash = ObjectHash(object_hash);
         output.commit(hash)?;
@@ -194,7 +209,7 @@ impl Object {
             Self::ConceptDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::TechnicalSystem(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::TechnicalModule(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::Root(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::Root(value) => value.compute_object_hash(object_version(ObjectKind::Root)),
             Self::ObjectList(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::DocumentText(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::DocumentList(value) => value.compute_object_hash(OBJECT_VERSION),
@@ -203,6 +218,7 @@ impl Object {
             Self::DocumentCode(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::DocumentMermaid(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::DocumentHtml(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::DocumentImage(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::Concept(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::RequirementUser(value) => {
                 value.compute_object_hash(object_version(ObjectKind::RequirementUser))
@@ -213,9 +229,12 @@ impl Object {
             Self::RequirementSystem(value) => {
                 value.compute_object_hash(object_version(ObjectKind::RequirementSystem))
             }
-            Self::RequirementModule(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::RequirementFunction(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::RequirementInteraction(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::RequirementModule(value) => {
+                value.compute_object_hash(object_version(ObjectKind::RequirementModule))
+            }
+            Self::RequirementFunction(value) => {
+                value.compute_object_hash(object_version(ObjectKind::RequirementFunction))
+            }
             Self::TechnicalDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::TechnicalFile(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::TechnicalLayer(value) => value.compute_object_hash(OBJECT_VERSION),
@@ -237,6 +256,13 @@ impl Object {
             Self::TechnicalReturnValue(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::ProjectRoot(value) => value.compute_object_hash(OBJECT_VERSION),
             Self::ProjectDocument(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionRoot(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionSystemRoot(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionFlowRoot(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionSystem(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionElement(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionFlow(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::InteractionFlowDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
         }
     }
 }
@@ -532,6 +558,7 @@ impl ObjectCodec for Root {
     fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
+            2 => self.load_v2(input),
             version => bail!("unsupported Root version {version}"),
         }
     }
@@ -544,6 +571,9 @@ impl ObjectCodec for Root {
         output.object(self.technical);
         output.object(self.requirement);
         output.object(self.concept);
+        if output.version() >= 2 {
+            output.object(self.interaction);
+        }
         Ok(object_hash)
     }
 }
@@ -556,6 +586,13 @@ impl Root {
         self.technical = input.object()?;
         self.requirement = input.object()?;
         self.concept = input.object()?;
+        self.interaction = ObjectHash::ZERO;
+        Ok(())
+    }
+
+    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.load_v1(input)?;
+        self.interaction = input.object()?;
         Ok(())
     }
 
@@ -567,6 +604,9 @@ impl Root {
         object.hash(self.technical);
         object.hash(self.requirement);
         object.hash(self.concept);
+        if version >= 2 {
+            object.hash(self.interaction);
+        }
         object.finish()
     }
 }
@@ -947,6 +987,53 @@ impl DocumentHtml {
     }
 }
 
+impl ObjectCodec for DocumentImage {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        match input.version() {
+            1 => self.load_v1(input),
+            version => bail!("unsupported DocumentImage version {version}"),
+        }
+    }
+
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let object_hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.text(&self.media_type);
+        output.text(&self.encoded_data());
+        Ok(object_hash)
+    }
+}
+
+impl DocumentImage {
+    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.media_type = input.text()?;
+        let encoded = input.text()?;
+        self.data = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|error| anyhow::anyhow!("invalid DocumentImage data: {error}"))?;
+        Ok(())
+    }
+
+    fn encoded_data(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.data)
+    }
+
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::DocumentImage, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.text(&self.media_type);
+        object.text(&self.encoded_data());
+        object.finish()
+    }
+}
+
 impl ObjectCodec for Concept {
     fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
         match input.version() {
@@ -1051,24 +1138,28 @@ impl ObjectCodec for RequirementStory {
         match input.version() {
             1 => self.load_v1(input),
             2 => self.load_v2(input),
+            3 => self.load_v3(input),
             version => bail!("unsupported RequirementStory version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        self.supporters.retain(|user| *user != self.protagonist);
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
         output.object(self.preconditions);
         output.u8(self.frequency);
-        output.object(self.description);
+        output.object(self.narrative);
         output.object(self.requirement);
-        output.symbols(&self.users);
+        output.symbols(&self.supporters);
         output.symbols(&self.functions);
         if output.version() >= 2 {
             output.symbol(self.protagonist);
-            output.object(self.flow);
+        }
+        if output.version() >= 3 {
+            output.text(&self.display_name);
         }
         Ok(object_hash)
     }
@@ -1081,20 +1172,44 @@ impl RequirementStory {
         self.parent = input.symbol()?;
         self.preconditions = input.object()?;
         self.frequency = input.u8()?;
-        self.description = input.object()?;
+        self.narrative = input.object()?;
         self.requirement = input.object()?;
-        self.users = input.symbols()?;
+        self.supporters = input.symbols()?;
         self.functions = input.symbols()?;
-        // v1 had no protagonist or flow field.
+        // v1 had no protagonist or display_name fields.
         self.protagonist = SymbolHash::ZERO;
-        self.flow = ObjectHash::ZERO;
+        self.display_name.clear();
         Ok(())
     }
 
     fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
         self.load_v1(input)?;
         self.protagonist = input.symbol()?;
-        self.flow = input.object()?;
+        self.supporters.retain(|user| *user != self.protagonist);
+        // Old v2 stories stored a trailing flow document.
+        match input.remaining() {
+            0 => {}
+            32 => {
+                let _ = input.object()?;
+            }
+            remaining => bail!(
+                "unsupported RequirementStory v2 payload: {remaining} bytes after protagonist"
+            ),
+        }
+        Ok(())
+    }
+
+    fn load_v3(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.load_v1(input)?;
+        self.protagonist = input.symbol()?;
+        self.supporters.retain(|user| *user != self.protagonist);
+        self.display_name = input.text()?;
+        if input.remaining() != 0 {
+            bail!(
+                "unsupported RequirementStory v3 payload: {} bytes after display_name",
+                input.remaining()
+            );
+        }
         Ok(())
     }
 
@@ -1105,13 +1220,15 @@ impl RequirementStory {
         object.symbol(self.parent);
         object.hash(self.preconditions);
         object.u8(self.frequency);
-        object.hash(self.description);
+        object.hash(self.narrative);
         object.hash(self.requirement);
-        object.symbols(&self.users);
+        object.symbols(&self.supporters);
         object.symbols(&self.functions);
         if version >= 2 {
             object.symbol(self.protagonist);
-            object.hash(self.flow);
+        }
+        if version >= 3 {
+            object.text(&self.display_name);
         }
         object.finish()
     }
@@ -1265,22 +1382,31 @@ impl ObjectCodec for RequirementFunction {
     fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
+            2 => self.load_v2(input),
+            3 => self.load_v3(input),
+            4 => self.load_v4(input),
+            5 => self.load_v5(input),
+            6 => self.load_v6(input),
             version => bail!("unsupported RequirementFunction version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 6 {
+            bail!("RequirementFunction v{version} is read-only; save it as v6");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
-        output.object(self.flow);
-        output.object(self.interactions);
-        output.object(self.initiator);
-        output.object(self.system_change);
+        output.text(&self.display_name);
+        output.u8(self.function_type);
+        output.object(self.position);
         output.object(self.preconditions);
-        output.object(self.feedback);
-        output.object(self.description);
+        output.object(self.inputs);
+        output.object(self.outputs);
+        output.object(self.effects);
         Ok(object_hash)
     }
 }
@@ -1290,13 +1416,119 @@ impl RequirementFunction {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
-        self.flow = input.object()?;
-        self.interactions = input.object()?;
-        self.initiator = input.object()?;
-        self.system_change = input.object()?;
+        let _ = input.object()?; // legacy flow
+        let _ = input.object()?; // removed interactions field
+        let _ = input.object()?; // legacy initiator
+        let _ = input.object()?; // legacy system_change
         self.preconditions = input.object()?;
-        self.feedback = input.object()?;
-        self.description = input.object()?;
+        let _ = input.object()?; // legacy feedback
+        let _ = input.object()?; // legacy description
+        Ok(())
+    }
+
+    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        self.position = input.object()?;
+        self.preconditions = input.object()?;
+        self.inputs = input.object()?;
+        self.outputs = input.object()?;
+        // v2 was extended in place. Detect the layouts from the remaining
+        // record length instead of invalidating objects written earlier.
+        self.effects = match input.remaining() {
+            224 | 96 | 64 => input.object()?,
+            192 => ObjectHash::ZERO,
+            remaining => {
+                bail!("unsupported RequirementFunction v2 payload: {remaining} bytes after outputs")
+            }
+        };
+        match input.remaining() {
+            192 => {
+                let _ = input.object()?; // legacy flow
+                let _ = input.object()?; // removed interactions field
+                let _ = input.object()?; // legacy initiator
+                let _ = input.object()?; // legacy system_change
+                let _ = input.object()?; // legacy feedback
+                let _ = input.object()?; // legacy description
+            }
+            64 => {
+                let _ = input.object()?; // legacy flow
+                let _ = input.object()?; // removed interactions field
+            }
+            32 => {
+                let _ = input.object()?; // removed interactions field
+            }
+            remaining => {
+                bail!("unsupported RequirementFunction v2 payload: {remaining} bytes after effects")
+            }
+        }
+        Ok(())
+    }
+
+    fn load_v3(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        let _ = input.object()?; // legacy flow
+        let _ = input.object()?; // removed interactions field
+        let _ = input.object()?; // legacy initiator
+        let _ = input.object()?; // legacy system_change
+        self.preconditions = input.object()?;
+        let _ = input.object()?; // legacy feedback
+        let _ = input.object()?; // legacy description
+        Ok(())
+    }
+
+    fn load_v4(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        self.position = input.object()?;
+        let _ = input.object()?; // legacy flow
+        let _ = input.object()?; // removed interactions field
+        let _ = input.object()?; // legacy initiator
+        let _ = input.object()?; // legacy system_change
+        self.preconditions = input.object()?;
+        let _ = input.object()?; // legacy feedback
+        let _ = input.object()?; // legacy description
+        Ok(())
+    }
+
+    fn load_v5(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        self.position = input.object()?;
+        self.preconditions = input.object()?;
+        let _ = input.object()?; // legacy flow
+        let _ = input.object()?; // removed interactions field
+        let _ = input.object()?; // legacy initiator
+        let _ = input.object()?; // legacy system_change
+        let _ = input.object()?; // legacy feedback
+        let _ = input.object()?; // legacy description
+        Ok(())
+    }
+
+    fn load_v6(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        self.position = input.object()?;
+        self.preconditions = input.object()?;
+        self.inputs = input.object()?;
+        self.outputs = input.object()?;
+        self.effects = input.object()?;
         Ok(())
     }
 
@@ -1305,53 +1537,13 @@ impl RequirementFunction {
         object.symbol(self.qname);
         object.symbol(self.name);
         object.symbol(self.parent);
-        object.hash(self.flow);
-        object.hash(self.interactions);
-        object.hash(self.initiator);
-        object.hash(self.system_change);
+        object.text(&self.display_name);
+        object.u8(self.function_type);
+        object.hash(self.position);
         object.hash(self.preconditions);
-        object.hash(self.feedback);
-        object.hash(self.description);
-        object.finish()
-    }
-}
-
-impl ObjectCodec for RequirementInteraction {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        match input.version() {
-            1 => self.load_v1(input),
-            version => bail!("unsupported RequirementInteraction version {version}"),
-        }
-    }
-
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.object(self.description);
-        output.object(self.ui);
-        Ok(object_hash)
-    }
-}
-
-impl RequirementInteraction {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.description = input.object()?;
-        self.ui = input.object()?;
-        Ok(())
-    }
-
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::RequirementInteraction, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.hash(self.description);
-        object.hash(self.ui);
+        object.hash(self.inputs);
+        object.hash(self.outputs);
+        object.hash(self.effects);
         object.finish()
     }
 }
@@ -2564,6 +2756,7 @@ mod tests {
                 technical: a,
                 requirement: b,
                 concept: c,
+                interaction: ObjectHash::ZERO,
             }),
             Object::ObjectList(ObjectList {
                 qname: sym("list"),
@@ -2639,14 +2832,14 @@ mod tests {
                 qname: sym("requirement/story/s"),
                 name: sym("s"),
                 parent: sym("requirement"),
+                display_name: "Story".to_owned(),
                 preconditions: a,
                 frequency: 2,
-                description: c,
+                narrative: c,
                 requirement: d,
-                users: Vec::new(),
+                supporters: Vec::new(),
                 functions: Vec::new(),
                 protagonist: sym("requirement/user/u"),
-                flow: a,
             }),
             Object::RequirementSystem(RequirementSystem {
                 qname: sym("requirement/system/sys"),
@@ -2657,7 +2850,6 @@ mod tests {
                 modules: a,
                 app_form: b,
                 users: vec![sym("requirement/user/u")],
-                ..Default::default()
             }),
             Object::RequirementModule(RequirementModule {
                 qname: sym("requirement/system/sys/module"),
@@ -2671,20 +2863,13 @@ mod tests {
                 qname: sym("requirement/system/sys/module/function"),
                 name: sym("function"),
                 parent: sym("requirement/system/sys/module"),
-                flow: a,
-                interactions: b,
-                initiator: c,
-                system_change: d,
+                display_name: "创建订单".to_owned(),
+                function_type: 1,
+                position: h,
                 preconditions: e,
-                feedback: f,
-                description: g,
-            }),
-            Object::RequirementInteraction(RequirementInteraction {
-                qname: sym("requirement/system/sys/module/function/interaction"),
-                name: sym("interaction"),
-                parent: sym("requirement/system/sys/module/function"),
-                description: a,
-                ui: b,
+                inputs: i,
+                outputs: j,
+                effects: k,
             }),
             Object::TechnicalDirectory(TechnicalDirectory {
                 qname: sym("technical/directory"),
@@ -3007,5 +3192,233 @@ mod tests {
                 object.kind().name()
             );
         }
+    }
+}
+
+impl ObjectCodec for InteractionRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 { bail!("unsupported InteractionRoot version {}", input.version()); }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.system = input.object()?;
+        self.flow = input.object()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.object(self.system);
+        output.object(self.flow);
+        Ok(hash)
+    }
+}
+impl InteractionRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionRoot, version);
+        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
+        object.hash(self.system); object.hash(self.flow); object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionSystemRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 { bail!("unsupported InteractionSystemRoot version {}", input.version()); }
+        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
+        self.systems = input.objects()?; Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
+        output.objects(&self.systems); Ok(hash)
+    }
+}
+impl InteractionSystemRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionSystemRoot, version);
+        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
+        object.objects(&self.systems); object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlowRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 { bail!("unsupported InteractionFlowRoot version {}", input.version()); }
+        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
+        self.directories = input.objects()?; self.flows = input.objects()?; Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
+        output.objects(&self.directories); output.objects(&self.flows); Ok(hash)
+    }
+}
+impl InteractionFlowRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowRoot, version);
+        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
+        object.objects(&self.directories); object.objects(&self.flows); object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlowDirectory {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 { bail!("unsupported InteractionFlowDirectory version {}", input.version()); }
+        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
+        self.directories = input.objects()?; self.flows = input.objects()?; Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
+        output.objects(&self.directories); output.objects(&self.flows); Ok(hash)
+    }
+}
+impl InteractionFlowDirectory {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowDirectory, version);
+        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
+        object.objects(&self.directories); object.objects(&self.flows); object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionSystem {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 { bail!("unsupported InteractionSystem version {}", input.version()); }
+        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
+        self.requirement_system = input.symbol()?; self.medium = input.u8()?;
+        self.top_level = input.objects()?; self.entry = input.symbol()?; Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
+        output.symbol(self.requirement_system); output.u8(self.medium);
+        output.objects(&self.top_level); output.symbol(self.entry); Ok(hash)
+    }
+}
+impl InteractionSystem {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionSystem, version);
+        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
+        object.symbol(self.requirement_system); object.u8(self.medium);
+        object.objects(&self.top_level); object.symbol(self.entry); object.finish()
+    }
+}
+
+fn write_texts(output: &mut dyn OutputObject, values: &[String]) {
+    output.u32(values.len() as u32);
+    for value in values {
+        output.text(value);
+    }
+}
+
+fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
+    let len = input.u32()? as usize;
+    let mut values = Vec::with_capacity(len);
+    for _ in 0..len {
+        values.push(input.text()?);
+    }
+    Ok(values)
+}
+
+fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
+    object.u32(values.len() as u32);
+    for value in values {
+        object.text(value);
+    }
+}
+
+
+impl ObjectCodec for InteractionElement {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        match input.version() {
+            1 | 2 => {}
+            version => bail!("unsupported InteractionElement version {version}"),
+        }
+        let version = input.version();
+        self.common.qname = input.symbol()?;
+        self.common.name = input.symbol()?;
+        self.common.parent = input.symbol()?;
+        self.common.display_name = input.text()?;
+        self.common.position = input.text()?;
+        self.common.notes = read_texts(input)?;
+        self.common.children = input.objects()?;
+        if version >= 2 {
+            self.common.ui_mockups = input.object()?;
+        }
+        let kind = InteractionElementKind::from_tag(input.u8()?)
+            .ok_or_else(|| anyhow::anyhow!("invalid InteractionElement kind tag"))?;
+        self.data = InteractionElementData::from_json(kind, &input.text()?)?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.common.qname);
+        output.symbol(self.common.name);
+        output.symbol(self.common.parent);
+        output.text(&self.common.display_name);
+        output.text(&self.common.position);
+        write_texts(output, &self.common.notes);
+        output.objects(&self.common.children);
+        output.object(self.common.ui_mockups);
+        output.u8(self.data.kind().tag());
+        output.text(&self.data.to_json());
+        Ok(hash)
+    }
+}
+impl InteractionElement {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionElement, version);
+        object.symbol(self.common.qname);
+        object.symbol(self.common.name);
+        object.symbol(self.common.parent);
+        object.text(&self.common.display_name);
+        object.text(&self.common.position);
+        hash_texts(&mut object, &self.common.notes);
+        object.objects(&self.common.children);
+        if version >= 2 {
+            object.hash(self.common.ui_mockups.0);
+        }
+        object.u8(self.data.kind().tag());
+        object.text(&self.data.to_json());
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlow {
+    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionFlow version {}", input.version());
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.function = input.symbol()?;
+        self.elements = input.objects()?;
+        self.description = input.text()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.symbol(self.function);
+        output.objects(&self.elements);
+        output.text(&self.description);
+        Ok(hash)
+    }
+}
+impl InteractionFlow {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlow, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.symbol(self.function);
+        object.objects(&self.elements);
+        object.text(&self.description);
+        object.finish()
     }
 }

@@ -612,9 +612,9 @@ where
         self.ensure_continuous_iteration(
             project_id,
             "requirements_iteration",
-            "需求迭代",
+            "需求设计迭代",
             "只要有需求议题就持续运行，空闲后定期检查。",
-            "需求迭代",
+            "需求设计迭代",
             "从需求池选批并处理。",
         )
         .await

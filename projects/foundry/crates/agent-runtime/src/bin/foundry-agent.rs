@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn demo() -> Result<(), Box<dyn std::error::Error>> {
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(EchoTool));
+    let _ = tools.register(Arc::new(EchoTool));
 
     let model = Arc::new(ScriptedModel::new(vec![
         graph_agent::LlmResponse::tool_call("echo", json!({ "text": "hello" })),
@@ -120,9 +120,9 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     ))?);
 
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(EchoTool));
+    let _ = tools.register(Arc::new(EchoTool));
     if let Some(root) = &args.sandbox_root {
-        tools.register(Arc::new(LocalSandbox::new(root)?));
+        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
     }
 
     match (&args.foundry_url, &args.foundry_token, &args.project_id) {
@@ -158,17 +158,17 @@ async fn clarify(args: ClarifyArgs) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(EchoTool));
-    tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(
+    let _ = tools.register(Arc::new(EchoTool));
+    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(
         &client,
     ))));
-    tools.register(Arc::new(TaskOperationTool::new(Arc::clone(&client))));
-    tools.register(Arc::new(TaskCommentTool::new(Arc::clone(&client))));
-    tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(&client))));
-    tools.register(Arc::new(IssueGetTool::new(Arc::clone(&client))));
-    tools.register(Arc::new(IssueCommentTool::new(Arc::clone(&client))));
+    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(&client))));
+    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(&client))));
+    let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(&client))));
+    let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(&client))));
+    let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(&client))));
     if let Some(root) = &args.sandbox_root {
-        tools.register(Arc::new(LocalSandbox::new(root)?));
+        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
     }
 
     let mut context = ContextBundle::default();
