@@ -550,7 +550,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - `assignment` 必填：智能体角色填需要执行的 workflow，人类角色填需要的人类身份。
 - name 创建后不可修改。原因：`active_actors('role')` 在脚本里以字符串引用角色，改名无法安全重写脚本。需要改名时新建角色、更新引用、删除旧角色；检查器要解释这一点。
 - 添加后选中新角色，检查器可编辑类型和 assignment。
-- 角色列表显示本地化摘要，例如“人类 · design_space_reviewer”“智能体 · design_baseline”。
+- 角色列表显示本地化摘要，例如“人类 · arche_reviewer”“智能体 · design_baseline”。
 
 ### 12.7 变量
 
@@ -736,7 +736,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 | 上下文 | 可读 |
 |---|---|
-| 所有 action / `on` | task 变量、当前 stage 变量、`result`、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、字面量 |
+| 所有 action / `on` | task 变量、当前 stage 变量、`result`、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、字面量 |
 | operation action | 额外：`event.actor` |
 | `task.created` action | 无额外字段 |
 | `task.state_changed` action | 额外：`event.state` |

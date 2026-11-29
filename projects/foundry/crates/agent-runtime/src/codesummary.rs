@@ -98,8 +98,8 @@ struct ProjectInfo {
     id: String,
     git_repository: String,
     git_branch: String,
-    design_space_url: String,
-    design_space_branch: String,
+    arche_url: String,
+    arche_branch: String,
 }
 
 fn stage_system(base: &str, stage: &str) -> String {
@@ -382,7 +382,7 @@ impl Node for PrepareNode {
             .as_ref()
             .map(|group| group.target_branch.trim())
             .filter(|branch| !branch.is_empty())
-            .unwrap_or(project.design_space_branch.as_str())
+            .unwrap_or(project.arche_branch.as_str())
             .to_string();
         let source_branch = if group.is_some() {
             ctx.var::<String>("task_id")
@@ -429,7 +429,7 @@ impl Node for PrepareNode {
         ctx.set_var("project_id", project.id.clone())?;
         ctx.set_var("git_branch", project.git_branch.clone())?;
         ctx.set_var("git_repository", project.git_repository.clone())?;
-        ctx.set_var("design_space_url", project.design_space_url.clone())?;
+        ctx.set_var("arche_url", project.arche_url.clone())?;
         ctx.set_var("seen", Vec::<String>::new())?;
 
         if let Some(group) = group {
@@ -492,7 +492,7 @@ impl Node for PrepareNode {
             ctx.set_var("group_source_branch", source_branch.clone())?;
             ctx.set_var("design_branch", source_branch.clone())?;
         } else {
-            ctx.set_var("design_branch", project.design_space_branch.clone())?;
+            ctx.set_var("design_branch", project.arche_branch.clone())?;
             // Align File/Directory objects with the source tree. Pending work
             // is derived from Arche status, not from an in-memory queue.
             arche_ok(&self.shell, &arche_workspace, "source sync".to_owned()).await?;
@@ -720,7 +720,7 @@ async fn clone_workspace(
         shell,
         format!(
             "arche clone {} {} --branch {}",
-            q(&project.design_space_url),
+            q(&project.arche_url),
             q(arche_workspace),
             q(branch)
         ),
@@ -765,17 +765,17 @@ async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
         id: field("id"),
         git_repository: field("git_repository"),
         git_branch: field("git_branch"),
-        design_space_url: field("design_space_url"),
-        design_space_branch: field("design_space_branch"),
+        arche_url: field("arche_url"),
+        arche_branch: field("arche_branch"),
     };
     if project.git_repository.is_empty() {
         return Err(NodeError::failed(
             "project has no git repository; set it before running CodeSummary".to_string(),
         ));
     }
-    if project.design_space_url.is_empty() {
+    if project.arche_url.is_empty() {
         return Err(NodeError::failed(
-            "project has no design space; create the project repository before running CodeSummary"
+            "project has no Arche repository; create the project repository before running CodeSummary"
                 .to_string(),
         ));
     }

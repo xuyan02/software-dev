@@ -128,7 +128,7 @@ struct PurgeCleanup {
 impl PurgeCleanup {
     async fn run(self) {
         self.wait_for_agents().await;
-        self.remove_design_space();
+        self.remove_arche();
         self.remove_source_cache();
         for definition in &self.definitions {
             self.remove_workspace(definition);
@@ -152,17 +152,17 @@ impl PurgeCleanup {
         }
     }
 
-    fn remove_design_space(&self) {
+    fn remove_arche(&self) {
         let repo = self.design_root.join(self.project_id.to_string());
         if !repo.starts_with(&self.design_root) {
-            tracing::warn!(path = %repo.display(), "refusing to remove design space outside root");
+            tracing::warn!(path = %repo.display(), "refusing to remove Arche repository outside root");
             return;
         }
         match std::fs::remove_dir_all(&repo) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(path = %repo.display(), %error, "cannot remove design space")
+                tracing::warn!(path = %repo.display(), %error, "cannot remove Arche repository")
             }
         }
     }

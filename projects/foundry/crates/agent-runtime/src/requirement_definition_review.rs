@@ -48,7 +48,7 @@ impl RequirementDefinitionReviewAgent {
                 REVIEW_NODE,
                 RequirementDefinitionReviewNode { system, user },
             )
-            .node(UPLOAD_NODE, ArcheUploadNode::new(Arc::clone(&shell))?)
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(
                 DECIDE_NODE,
                 RequirementReviewDecisionNode::new(Arc::clone(&shell)),

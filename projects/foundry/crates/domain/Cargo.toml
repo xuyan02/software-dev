@@ -12,3 +12,8 @@ sha2.workspace = true
 uuid.workspace = true
 time.workspace = true
 thiserror.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -54,7 +54,7 @@ impl RequirementAnalysisAgent {
                 VERIFY_NODE,
                 RequirementAnalysisVerifyNode::new(Arc::clone(&shell)),
             )
-            .node(UPLOAD_NODE, ArcheUploadNode::new(shell)?)
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(COMPLETE_NODE, TaskCompleteNode)
             .edge(PREPARE_NODE, 0, ANALYSIS_NODE)
             .edge(PREPARE_NODE, 1, FAILED_EXIT)

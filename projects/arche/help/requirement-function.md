@@ -111,7 +111,7 @@ JSON 创建和更新：
 
 JSON 批量创建：
 
-  arche batch functions.json
+  arche batch --json functions.json
 
   {
     "objects": [
@@ -177,7 +177,7 @@ position  DocumentText
   约束：与 type、effects 和故事中的使用方式一致；不要把多个功能的作用
         写进同一条定位。
 
-preconditions  DocumentList
+preconditions  字符串列表
   含义：功能执行前必须满足的条件。对操作和展示，是系统执行该功能前必须满足的
         条件；对动作和通知，是触发该功能的条件。
   写法：每条写一个可以核对的条件。操作和展示写登录状态、权限、对象状态等系统
@@ -191,7 +191,7 @@ preconditions  DocumentList
   约束：与 type 一致；操作/展示的条件由系统在功能开始时检查，动作/通知的触发
         条件应能解释系统为什么在此刻发起；与故事的 preconditions 不矛盾。
 
-inputs  DocumentList
+inputs  字符串列表
   含义：操作和展示功能需要用户填写、选择或录入的信息。
   写法：每条写一项用户必须提供的信息；只写用户提供的信息，不写系统自动生成、
         自动带出或根据当前上下文计算的字段；没有需要输入的信息时省略。动作和
@@ -204,7 +204,7 @@ inputs  DocumentList
   约束：只有 operation 和 display 可以填写 inputs；action 和 notification 必须
         为空。每条对应一项用户需要提供的信息，不写界面控件名称或实现字段名。
 
-outputs  DocumentList
+outputs  字符串列表
   含义：操作完成后向用户展示的反馈，或者展示、通知向用户显示的信息。
   写法：操作写完成后返回给用户的反馈，例如是否成功、生成的关键编号；展示和通知
         写界面上实际显示的信息项。只写用户可见的输出，不写系统日志、内部字段或
@@ -217,7 +217,7 @@ outputs  DocumentList
   约束：action 必须为空；operation、display、notification 的 outputs 要与 type
         和 effects 一致；不写实现字段名。
 
-effects  DocumentList
+effects  字符串列表
   含义：操作或动作导致的系统状态改变。
   写法：每条写一项可以核对的状态改变，用“产生”“变为”“删除”“更新”等动词
         短语；只写系统状态本身，不写用户看到的反馈、通知内容、界面展示或系统

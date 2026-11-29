@@ -12,7 +12,7 @@
 
 1. `task_links_list` 找到当前任务的 Issue。
 2. `issue_get` 读取 Issue 正文和全部评论。
-3. 用 `project` 工具读取项目信息（git_repository、git_branch、design_space_url、design_space_branch、test_capsule）。
+3. 用 `project` 工具读取项目信息（git_repository、git_branch、arche_url、arche_branch、test_capsule）。
 4. 用 `shell` 在 Arche 工作区执行 `arche pull`，用 `arche show` / `arche search --kind requirement-*` 读取需求；用 `arche ls` / `arche show` 读取技术设计对象。
 5. 读取 Issue 和任务评论中的测试计划、开发记录和已有证据。
 6. `task_allowed_operations` 确认当前允许的操作。

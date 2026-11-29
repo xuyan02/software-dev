@@ -5,11 +5,6 @@
     {"name": "verifier", "kind": "agent", "assignment": "design_iteration"}
   ],
   "vars": {
-    "expected": {
-      "type": "int",
-      "display_name": "Expected design tasks",
-      "initial": -1
-    },
     "done": {
       "type": "int",
       "display_name": "Completed design tasks"
@@ -22,10 +17,6 @@
       "type": "bool",
       "display_name": "No work"
     },
-    "did_work": {
-      "type": "bool",
-      "display_name": "Did work"
-    },
     "outcome": {
       "type": "string",
       "display_name": "Outcome"
@@ -36,13 +27,16 @@
     {
       "name": "dispatch",
       "active_roles": ["dispatcher"],
+      "vars": {
+        "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
+      },
       "operations": [
         {
           "name": "dispatched",
           "display_name": "设计任务已创建",
           "description": "已从设计池选批，并为每个设计工作创建了子任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nexpected = count_children('design') + count_children('design_baseline')"
+          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -54,8 +48,8 @@
       ],
       "transitions": [
         {"on": "no_work", "to": "waiting"},
-        {"on": "expected > 0", "action": "did_work = true", "to": "working"},
-        {"on": "expected == 0", "to": "waiting"}
+        {"on": "attempted and (count_active_children('design') + count_active_children('design_baseline')) > 0", "to": "working"},
+        {"on": "attempted and (count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "waiting"}
       ]
     },
     {
@@ -87,7 +81,7 @@
         }
       ],
       "transitions": [
-        {"on": "done + failed == expected", "to": "verify"}
+        {"on": "(count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "verify"}
       ]
     },
     {
@@ -113,7 +107,7 @@
           "display_name": "需要继续完善",
           "description": "存在不合格但可继续完善的设计；已创建同类型后续任务并转交议题。",
           "roles": ["verifier"],
-          "action": "outcome = 'rework'\nexpected = count_children('design') + count_children('design_baseline')"
+          "action": "outcome = 'rework'"
         }
       ],
       "transitions": [

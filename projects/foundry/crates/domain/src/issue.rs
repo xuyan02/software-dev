@@ -112,7 +112,7 @@ pub enum IssuePool {
     Interaction,
     Requirements,
     Tests,
-    UiDesign,
+    Visual,
 }
 
 impl IssuePool {
@@ -125,7 +125,7 @@ impl IssuePool {
             Self::Interaction => "interaction",
             Self::Requirements => "requirements",
             Self::Tests => "tests",
-            Self::UiDesign => "ui_design",
+            Self::Visual => "visual",
         }
     }
 
@@ -138,7 +138,7 @@ impl IssuePool {
             "interaction" => Some(Self::Interaction),
             "requirements" => Some(Self::Requirements),
             "tests" => Some(Self::Tests),
-            "ui_design" => Some(Self::UiDesign),
+            "visual" | "ui_design" => Some(Self::Visual),
             _ => None,
         }
     }
@@ -578,7 +578,7 @@ mod tests {
             IssuePool::Design,
             IssuePool::Development,
             IssuePool::Tests,
-            IssuePool::UiDesign,
+            IssuePool::Visual,
         ] {
             assert_eq!(IssuePool::parse(pool.as_str()), Some(pool));
         }

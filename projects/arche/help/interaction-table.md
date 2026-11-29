@@ -4,6 +4,7 @@ interaction-table
     表格。用于展示多列结构化数据。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --column              列名和顺序；可重复，必填
     --data-description    数据来源和范围，必填
     --selection           none、single 或 multiple；不填默认 none
@@ -14,11 +15,13 @@ interaction-table
     page、panel 或 dialog。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写实际行数据、排序、分页；分页用 pagination 元素。
     - columns 写用户可见列名，不写数据库字段。
 
   创建：
     arche create interaction-table --parent <宿主> --name <name> \
+      --display-name "任务表格" \
       --position <一句话作用> --column 任务 --column 状态 --column 执行者 \
       --data-description "当前项目的任务。" --selection single
 

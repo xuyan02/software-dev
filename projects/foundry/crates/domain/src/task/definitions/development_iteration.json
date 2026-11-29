@@ -5,11 +5,6 @@
     {"name": "verifier", "kind": "agent", "assignment": "development_iteration"}
   ],
   "vars": {
-    "expected": {
-      "type": "int",
-      "display_name": "Expected development tasks",
-      "initial": -1
-    },
     "done": {
       "type": "int",
       "display_name": "Completed development tasks"
@@ -22,10 +17,6 @@
       "type": "bool",
       "display_name": "No work"
     },
-    "did_work": {
-      "type": "bool",
-      "display_name": "Did work"
-    },
     "ready": {
       "type": "bool",
       "display_name": "Ready"
@@ -36,13 +27,16 @@
     {
       "name": "dispatch",
       "active_roles": ["dispatcher"],
+      "vars": {
+        "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
+      },
       "operations": [
         {
           "name": "dispatched",
           "display_name": "开发任务已创建",
-          "description": "已从开发池选批，并为每个开发工作创建了 code_change 子任务。",
+          "description": "已从开发池选批，并为每个开发工作创建了 code_develop 子任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nexpected = count_children('code_change')"
+          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -54,8 +48,8 @@
       ],
       "transitions": [
         {"on": "no_work", "to": "waiting"},
-        {"on": "expected > 0", "action": "did_work = true", "to": "working"},
-        {"on": "expected == 0", "to": "waiting"}
+        {"on": "attempted and count_active_children('code_develop') > 0", "to": "working"},
+        {"on": "attempted and count_active_children('code_develop') == 0", "to": "waiting"}
       ]
     },
     {
@@ -83,11 +77,11 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'code_change' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'code_change' and event.child.state == 'failed' { failed = failed + 1 }"
+          "action": "if event.child.workflow == 'code_develop' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'code_develop' and event.child.state == 'failed' { failed = failed + 1 }"
         }
       ],
       "transitions": [
-        {"on": "done + failed == expected", "to": "verify"}
+        {"on": "count_active_children('code_develop') == 0", "to": "verify"}
       ]
     },
     {

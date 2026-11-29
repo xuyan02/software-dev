@@ -9,18 +9,20 @@ const EMPTY: &str = include_str!("../definitions/empty.json");
 const GOAL_CLARIFICATION: &str = include_str!("../definitions/goal_clarification.json");
 const REQUIREMENTS_DISCOVERY: &str = include_str!("../definitions/requirements_discovery.json");
 const REQUIREMENTS_ANALYSIS: &str = include_str!("../definitions/requirements_analysis.json");
+const REQUIREMENT_DESIGN: &str = include_str!("../definitions/requirement_design.json");
 const INTERACTION_DESIGN: &str = include_str!("../definitions/interaction_design.json");
-const UI_DESIGN: &str = include_str!("../definitions/ui_design.json");
-const UI_DESIGN_ITERATION: &str = include_str!("../definitions/ui_design_iteration.json");
+const VISUAL_DESIGN: &str = include_str!("../definitions/visual_design.json");
+const VISUAL_DESIGN_ITERATION: &str = include_str!("../definitions/visual_design_iteration.json");
 const ARCHITECTURE_DESIGN: &str = include_str!("../definitions/architecture_design.json");
 const DETAILED_DESIGN: &str = include_str!("../definitions/detailed_design.json");
 const TEST_PLANNING: &str = include_str!("../definitions/test_planning.json");
 const TEST_EXECUTION: &str = include_str!("../definitions/test_execution.json");
+const INTEGRATION_TEST: &str = include_str!("../definitions/integration_test.json");
 const ROADMAP: &str = include_str!("../definitions/roadmap.json");
 const ITERATION: &str = include_str!("../definitions/iteration.json");
 const RELEASE: &str = include_str!("../definitions/release.json");
 const PROJECT_REVIEW: &str = include_str!("../definitions/project_review.json");
-const DESIGN_SPACE_MERGE: &str = include_str!("../definitions/design_space_merge.json");
+const ARCHE_MERGE: &str = include_str!("../definitions/arche_merge.json");
 const CODE_SUMMARY_GROUP: &str = include_str!("../definitions/code_summary_group.json");
 const DESIGN_BASELINE: &str = include_str!("../definitions/design_baseline.json");
 const DESIGN_ITERATION: &str = include_str!("../definitions/design_iteration.json");
@@ -32,7 +34,7 @@ const TRIAGE: &str = include_str!("../definitions/triage.json");
 const DESIGN_CHANGE: &str = include_str!("../definitions/design_change.json");
 const DESIGN_CORRECTION: &str = include_str!("../definitions/design_correction.json");
 const DESIGN: &str = include_str!("../definitions/design.json");
-const CODE_CHANGE: &str = include_str!("../definitions/code_change.json");
+const CODE_DEVELOP: &str = include_str!("../definitions/code_develop.json");
 const STYLE_INSPECTION: &str = include_str!("../definitions/style_inspection.json");
 const LOGIC_INSPECTION: &str = include_str!("../definitions/logic_inspection.json");
 const COHESION_INSPECTION: &str = include_str!("../definitions/cohesion_inspection.json");
@@ -72,12 +74,13 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "Requirements analysis",
         REQUIREMENTS_ANALYSIS,
     ),
+    ("requirement_design", "Requirement design", REQUIREMENT_DESIGN),
     (
         "interaction_design",
         "Interaction design",
         INTERACTION_DESIGN,
     ),
-    ("ui_design", "UI design", UI_DESIGN),
+    ("visual_design", "Visual design", VISUAL_DESIGN),
     (
         "architecture_design",
         "Architecture design",
@@ -86,14 +89,15 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("detailed_design", "Detailed design", DETAILED_DESIGN),
     ("test_planning", "Test planning", TEST_PLANNING),
     ("test_execution", "Test execution", TEST_EXECUTION),
+    ("integration_test", "Integration test", INTEGRATION_TEST),
     ("roadmap", "Roadmap", ROADMAP),
     ("iteration", "Iteration", ITERATION),
     ("release", "Release", RELEASE),
     ("project_review", "Project review", PROJECT_REVIEW),
     (
-        "design_space_merge",
-        "Design-space merge",
-        DESIGN_SPACE_MERGE,
+        "arche_merge",
+        "Arche merge",
+        ARCHE_MERGE,
     ),
     (
         "code_summary_group",
@@ -146,7 +150,11 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "Interaction design iteration",
         INTERACTION_DESIGN_ITERATION,
     ),
-    ("ui_design_iteration", "UI design iteration", UI_DESIGN_ITERATION),
+    (
+        "visual_design_iteration",
+        "Visual design iteration",
+        VISUAL_DESIGN_ITERATION,
+    ),
     (
         "architecture_design_iteration",
         "Architecture design iteration",
@@ -169,7 +177,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("design_change", "Design change", DESIGN_CHANGE),
     ("design_correction", "Design correction", DESIGN_CORRECTION),
     ("design", "Design", DESIGN),
-    ("code_change", "Code change", CODE_CHANGE),
+    ("code_develop", "Code development", CODE_DEVELOP),
     (
         "style_inspection",
         "Code style inspection",
@@ -209,8 +217,6 @@ pub const DISABLED_WORKFLOWS: &[&str] = &[
     "project_review",
     "requirements_discovery",
     "iteration",
-    "architecture_design",
-    "detailed_design",
     "test_planning",
 ];
 

@@ -1229,6 +1229,34 @@ TechnicalClass/usage#e5f60718
 
 PAK2 包含对象、符号和提交记录。读取时优先 loose file，找不到时回退 pack。
 
+版本 1 是旧格式，也是 push bundle 使用的传输格式：
+
+```text
+magic "PAK2"
+version = 1
+count: u32
+records...
+```
+
+版本 2 是本地 pack 文件格式，在记录区后增加排序索引和 footer：
+
+```text
+magic "PAK2"
+version = 2
+count: u32
+records...
+index entries: kind (1) + hash (32) + record offset (8)
+footer: "PIX2" + version + index offset (u64) + entry count (u32)
+```
+
+- 索引按 `(hash, kind)` 升序排列；
+- 读取方从文件尾部读 footer，定位索引区，用二分法查 hash；
+- 不需要读取整个 pack，也不需要把记录 payload 放入内存；
+- 旧版本 1 pack 仍可读取，读取时顺序扫描记录头建立临时 offset 表；
+- 追加新记录时，从旧索引区起始位置开始写新记录，再写新的完整索引和 footer；旧记录 offset 不变；
+- 追加后 pack 文件名中的哈希不再代表文件内容，需要按内容哈希重命名时执行 `repack`；
+- 旧版 Arche 不能读取版本 2 pack，会报 unsupported pack version；新版可以读取版本 1 和版本 2。
+
 ### 12.6 原子写入
 
 所有 canonical 文件先写入 `.arche/tmp/`，校验后 rename 到最终路径。跨文件系统不允许 rename；`.` 内 tmp 与最终目录必须同一文件系统。
@@ -1503,7 +1531,7 @@ concept
 文档字段通过 `arche update <qname> --json <file|->` 写入，字段类型仍使用
 `DocumentText`、`DocumentList`、`DocumentParagraphList` 等。`arche search --text
 <pattern>` 搜索文档内容，`arche check` 校验文档和对象。批量写入使用
-`arche batch --file <path>`。
+`arche batch --json <path>`。
 
 ### 17.4 结构
 
@@ -1597,7 +1625,7 @@ arche repack
 | JSON / Markdown | 对象字段投影的 JSON / Markdown，用 `arche update --json` 写入 |
 | 文档搜索 | `arche search --text` |
 | 文档校验 | `arche check` |
-| `batch` 计划 | `arche batch --file`，格式升级到 v2 |
+| `batch` 计划 | `arche batch --json`，格式升级到 v2 |
 | 评论 | `arche comment` |
 | 暂存/add/reset/diff/status/commit | 保留 |
 | `add --file/--directory` | 保留 |
@@ -1917,7 +1945,7 @@ Arche 内部**不提供源码 AST 解析**：
 
 还需要：
 
-- `design-space` 技能切换到 `arche` 命令；
+- `arche` 技能切换到 `arche` 命令；
 - `design-writing` 技能切换到 Arche 对象和字段；
 - 需求分析、交互设计、UI 设计技能切换到需求对象；
 - 概念维护技能切换到三个概念目录和文字 relations；

@@ -47,6 +47,64 @@ impl FoundryClient {
         .await
     }
 
+    pub async fn get_project_quality(&self, include_changes: bool) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/quality?include_changes={include_changes}",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    pub async fn raise_project_quality(
+        &self,
+        stage: &str,
+        level: u8,
+        source: &str,
+        evidence: &str,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/quality",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            serde_json::json!({
+                "stage": stage,
+                "level": level,
+                "source": source,
+                "evidence": evidence,
+            }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn set_project_quality(
+        &self,
+        stage: &str,
+        level: u8,
+        source: &str,
+        evidence: &str,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/quality",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            serde_json::json!({
+                "stage": stage,
+                "level": level,
+                "source": source,
+                "evidence": evidence,
+                "allow_decrease": true,
+            }),
+            None,
+        )
+        .await
+    }
+
     pub async fn list_task_links(&self, task_id: Uuid) -> Result<Value, FoundryError> {
         self.get_scoped(
             &format!(
@@ -461,10 +519,184 @@ impl FoundryClient {
         .await
     }
 
-    pub async fn delete_design_space_branch(&self, branch: &str) -> Result<Value, FoundryError> {
+    pub async fn create_git_merge_request(&self, body: Value) -> Result<Value, FoundryError> {
         self.post(
             &format!(
-                "{}/api/v1/projects/{}/design-space/branches/delete",
+                "{}/api/v1/projects/{}/git-merge-requests",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_git_merge_request(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests/{id}",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    pub async fn list_git_merge_requests(&self) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    pub async fn update_git_merge_request_head(
+        &self,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/head",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_git_merge_request_check(
+        &self,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/checks",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn set_git_merge_request_diff(
+        &self,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/diff",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn approve_git_merge_request(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/approve",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            Value::Object(Default::default()),
+            None,
+        )
+        .await
+    }
+
+    pub async fn merge_git_merge_request(
+        &self,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/merge",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn list_git_review_threads(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests/{id}/threads",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    pub async fn create_git_review_thread(
+        &self,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/threads",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn reply_git_review_thread(
+        &self,
+        id: Uuid,
+        thread_id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/threads/{thread_id}/comments",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn resolve_git_review_thread(
+        &self,
+        id: Uuid,
+        thread_id: Uuid,
+        body: Value,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}/threads/{thread_id}/resolve",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn delete_arche_branch(&self, branch: &str) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/projects/{}/arche/branches/delete",
                 self.base_url.trim_end_matches('/'),
                 self.project_id
             ),

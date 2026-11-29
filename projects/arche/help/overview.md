@@ -11,6 +11,12 @@ Arche 是版本化的设计仓库。它保存技术、需求和概念设计对�
   arche commit -m "..."     提交 index
   arche push                推送到远程
 
+全局参数 `-C, --repo <DIR>` 可以直接对指定目录的仓库执行任意命令，
+不需要先 `cd`：
+
+  arche -C /path/to/repo status
+  arche --repo /path/to/repo branch list
+
 设计对象不是源码 AST。Arche 不解析源码；TechnicalNamespace、TechnicalClass、
 TechnicalMethod 等由使用者根据源码手工创建。source sync 只维护
 TechnicalDirectory 和 TechnicalFile。

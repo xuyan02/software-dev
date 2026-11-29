@@ -17,8 +17,8 @@
    - `issue_get` 读取标题、正文和全部评论。
 
 2. **项目信息**
-   - 用 `project` 工具读取项目信息（git_repository、git_branch、design_space_url、design_space_branch）。
-   - 准备 Arche 工作区：`arche clone <design_space_url> /home/project --branch <design_space_branch>`（已有则 `cd /home/project && arche pull`）。源码地址由设计空间记录，clone 自动继承。
+   - 用 `project` 工具读取项目信息（git_repository、git_branch、arche_url、arche_branch）。
+   - 准备 Arche 工作区：`arche clone <arche_url> /home/project --branch <arche_branch>`（已有则 `cd /home/project && arche pull`）。源码地址由设计空间记录，clone 自动继承。
 
 3. **项目说明书全文**
    - 在 Arche 工作区用 `arche show project/document --format md` 读取。

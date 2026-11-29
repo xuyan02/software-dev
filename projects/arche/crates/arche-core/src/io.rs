@@ -10,7 +10,10 @@ use crate::store::Store;
 
 /// A concrete design object that knows its own record format.
 pub trait ObjectCodec: Sized {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()>;
+    /// Read one object record. `store` resolves child objects referenced by
+    /// older record versions so every loaded object exposes the current inline
+    /// representation.
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()>;
 
     /// Write the object and return its object hash.
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32>;
@@ -76,71 +79,264 @@ impl ObjectHasher {
         self.u32(value.end);
     }
 
+    fn texts(&mut self, values: &[String]) {
+        self.u32(values.len() as u32);
+        for value in values {
+            self.text(value);
+        }
+    }
+
+    fn paragraphs(&mut self, value: &ParagraphList) {
+        self.texts(value.items());
+    }
+
+    fn topics(&mut self, value: &TopicList) {
+        self.u32(value.items().len() as u32);
+        for topic in value.items() {
+            self.text(topic.title());
+            self.paragraphs(topic.body());
+            self.bool(topic.image().is_some());
+            if let Some(image) = topic.image() {
+                self.hash(image.0);
+            }
+        }
+    }
+
     fn finish(self) -> Hash32 {
         Hash32::from_bytes(self.hasher.finalize().into())
     }
+}
+
+fn write_paragraphs(output: &mut dyn OutputObject, value: &ParagraphList) {
+    write_texts(output, value.items());
+}
+
+fn write_topics(output: &mut dyn OutputObject, value: &TopicList) {
+    output.u32(value.items().len() as u32);
+    for topic in value.items() {
+        output.text(topic.title());
+        write_paragraphs(output, topic.body());
+        output.bool(topic.image().is_some());
+        if let Some(image) = topic.image() {
+            output.object(image);
+        }
+    }
+}
+
+fn read_paragraphs(input: &mut dyn InputObject) -> Result<ParagraphList> {
+    Ok(ParagraphList::new(read_texts(input)?))
+}
+
+fn read_topics(input: &mut dyn InputObject) -> Result<TopicList> {
+    let len = input.u32()? as usize;
+    let mut topics = Vec::with_capacity(len);
+    for _ in 0..len {
+        let title = input.text()?;
+        let body = read_paragraphs(input)?;
+        let image = if input.bool()? {
+            Some(input.object()?)
+        } else {
+            None
+        };
+        topics.push(match image {
+            Some(image) => Topic::with_image(title, body, image),
+            None => Topic::new(title, body),
+        });
+    }
+    Ok(TopicList::new(topics))
+}
+
+/// Resolve a legacy document field into an inline text list.
+fn legacy_texts(store: &dyn Store, hash: ObjectHash) -> Result<Vec<String>> {
+    if hash.is_zero() {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::new();
+    collect_legacy_texts(store, hash, &mut values)?;
+    Ok(values)
+}
+
+fn collect_legacy_texts(
+    store: &dyn Store,
+    hash: ObjectHash,
+    values: &mut Vec<String>,
+) -> Result<()> {
+    match Object::load(store, hash)? {
+        Object::DocumentText(value) => values.push(value.content().to_owned()),
+        Object::DocumentList(value) => {
+            for item in value.items().as_slice() {
+                collect_legacy_texts(store, *item, values)?;
+            }
+        }
+        Object::DocumentParagraphList(value) => {
+            for item in value.items().as_slice() {
+                collect_legacy_texts(store, *item, values)?;
+            }
+        }
+        Object::DocumentTopic(value) => {
+            if !value.title().trim().is_empty() {
+                values.push(value.title().to_owned());
+            }
+            collect_legacy_texts(store, value.body().get(), values)?;
+        }
+        Object::DocumentCode(value) => values.push(value.source().to_owned()),
+        Object::DocumentMermaid(value) => values.push(value.source().to_owned()),
+        Object::DocumentHtml(value) => values.push(value.source().to_owned()),
+        Object::DocumentImage(_) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Resolve a legacy document field into an inline paragraph list.
+fn legacy_paragraphs(store: &dyn Store, hash: ObjectHash) -> Result<ParagraphList> {
+    let mut values = Vec::new();
+    if !hash.is_zero() {
+        collect_legacy_texts(store, hash, &mut values)?;
+    }
+    Ok(ParagraphList::new(values))
+}
+
+/// Resolve a legacy document field into an inline topic list.
+fn legacy_topics(store: &dyn Store, hash: ObjectHash) -> Result<TopicList> {
+    let mut topics = Vec::new();
+    if !hash.is_zero() {
+        collect_legacy_topics(store, hash, &mut topics)?;
+    }
+    Ok(TopicList::new(topics))
+}
+
+fn legacy_topic_body(
+    store: &dyn Store,
+    hash: ObjectHash,
+) -> Result<(ParagraphList, Option<ObjectHash>)> {
+    let mut body = Vec::new();
+    let mut image = None;
+    if !hash.is_zero() {
+        if let Object::DocumentParagraphList(value) = Object::load(store, hash)? {
+            for item in value.items().as_slice() {
+                match Object::load(store, *item)? {
+                    Object::DocumentImage(_) if image.is_none() => image = Some(*item),
+                    Object::DocumentImage(_) => {}
+                    _ => collect_legacy_texts(store, *item, &mut body)?,
+                }
+            }
+        } else {
+            collect_legacy_texts(store, hash, &mut body)?;
+        }
+    }
+    Ok((ParagraphList::new(body), image))
+}
+
+fn collect_legacy_topics(
+    store: &dyn Store,
+    hash: ObjectHash,
+    topics: &mut Vec<Topic>,
+) -> Result<()> {
+    match Object::load(store, hash)? {
+        Object::DocumentParagraphList(value) => {
+            for item in value.items().as_slice() {
+                collect_legacy_topics(store, *item, topics)?;
+            }
+        }
+        Object::DocumentTopic(value) => {
+            let (body, image) = legacy_topic_body(store, value.body().get())?;
+            topics.push(match image {
+                Some(image) => Topic::with_image(value.title().to_owned(), body, image),
+                None => Topic::new(value.title().to_owned(), body),
+            });
+        }
+        Object::DocumentText(value) => topics.push(Topic::new(
+            value.content().to_owned(),
+            ParagraphList::default(),
+        )),
+        Object::DocumentImage(_) => topics.push(Topic::with_image(
+            "图像".to_owned(),
+            ParagraphList::default(),
+            hash,
+        )),
+        Object::DocumentList(value) => {
+            for item in value.items().as_slice() {
+                collect_legacy_topics(store, *item, topics)?;
+            }
+        }
+        Object::DocumentCode(value) => topics.push(Topic::new(
+            value.language().to_owned(),
+            ParagraphList::new(vec![value.source().to_owned()]),
+        )),
+        Object::DocumentMermaid(value) => topics.push(Topic::new(
+            "Mermaid".to_owned(),
+            ParagraphList::new(vec![value.source().to_owned()]),
+        )),
+        Object::DocumentHtml(value) => topics.push(Topic::new(
+            "HTML".to_owned(),
+            ParagraphList::new(vec![value.source().to_owned()]),
+        )),
+        _ => {}
+    }
+    Ok(())
 }
 
 impl Object {
     pub fn load(store: &dyn Store, hash: ObjectHash) -> Result<Self> {
         let mut input = store.open_object(hash)?;
         let mut object = Self::alloc(input.kind());
-        object.load_into(input.as_mut())?;
+        object.load_into(input.as_mut(), store)?;
         input.finish()?;
         Ok(object)
     }
 
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match self {
-            Self::TechnicalRoot(value) => value.load_into(input),
-            Self::RequirementRoot(value) => value.load_into(input),
-            Self::ConceptDirectory(value) => value.load_into(input),
-            Self::TechnicalSystem(value) => value.load_into(input),
-            Self::TechnicalModule(value) => value.load_into(input),
-            Self::Root(value) => value.load_into(input),
-            Self::ObjectList(value) => value.load_into(input),
-            Self::DocumentText(value) => value.load_into(input),
-            Self::DocumentList(value) => value.load_into(input),
-            Self::DocumentParagraphList(value) => value.load_into(input),
-            Self::DocumentTopic(value) => value.load_into(input),
-            Self::DocumentCode(value) => value.load_into(input),
-            Self::DocumentMermaid(value) => value.load_into(input),
-            Self::DocumentHtml(value) => value.load_into(input),
-            Self::DocumentImage(value) => value.load_into(input),
-            Self::Concept(value) => value.load_into(input),
-            Self::RequirementUser(value) => value.load_into(input),
-            Self::RequirementStory(value) => value.load_into(input),
-            Self::RequirementSystem(value) => value.load_into(input),
-            Self::RequirementModule(value) => value.load_into(input),
-            Self::RequirementFunction(value) => value.load_into(input),
-            Self::TechnicalDirectory(value) => value.load_into(input),
-            Self::TechnicalFile(value) => value.load_into(input),
-            Self::TechnicalLayer(value) => value.load_into(input),
-            Self::TechnicalNamespace(value) => value.load_into(input),
-            Self::TechnicalClass(value) => value.load_into(input),
-            Self::TechnicalStruct(value) => value.load_into(input),
-            Self::TechnicalEnum(value) => value.load_into(input),
-            Self::TechnicalInterface(value) => value.load_into(input),
-            Self::TechnicalMethod(value) => value.load_into(input),
-            Self::TechnicalFunction(value) => value.load_into(input),
-            Self::TechnicalMixin(value) => value.load_into(input),
-            Self::TechnicalPart(value) => value.load_into(input),
-            Self::TechnicalVariable(value) => value.load_into(input),
-            Self::TechnicalConstant(value) => value.load_into(input),
-            Self::TechnicalMember(value) => value.load_into(input),
-            Self::TechnicalProperty(value) => value.load_into(input),
-            Self::TechnicalEnumValue(value) => value.load_into(input),
-            Self::TechnicalArgument(value) => value.load_into(input),
-            Self::TechnicalReturnValue(value) => value.load_into(input),
-            Self::ProjectRoot(value) => value.load_into(input),
-            Self::ProjectDocument(value) => value.load_into(input),
-            Self::InteractionRoot(value) => value.load_into(input),
-            Self::InteractionSystemRoot(value) => value.load_into(input),
-            Self::InteractionFlowRoot(value) => value.load_into(input),
-            Self::InteractionSystem(value) => value.load_into(input),
-            Self::InteractionElement(value) => value.load_into(input),
-            Self::InteractionFlow(value) => value.load_into(input),
-            Self::InteractionFlowDirectory(value) => value.load_into(input),
+            Self::TechnicalRoot(value) => value.load_into(input, store),
+            Self::RequirementRoot(value) => value.load_into(input, store),
+            Self::ConceptDirectory(value) => value.load_into(input, store),
+            Self::TechnicalSystem(value) => value.load_into(input, store),
+            Self::TechnicalModule(value) => value.load_into(input, store),
+            Self::Root(value) => value.load_into(input, store),
+            Self::ObjectList(value) => value.load_into(input, store),
+            Self::DocumentText(value) => value.load_into(input, store),
+            Self::DocumentList(value) => value.load_into(input, store),
+            Self::DocumentParagraphList(value) => value.load_into(input, store),
+            Self::DocumentTopic(value) => value.load_into(input, store),
+            Self::DocumentCode(value) => value.load_into(input, store),
+            Self::DocumentMermaid(value) => value.load_into(input, store),
+            Self::DocumentHtml(value) => value.load_into(input, store),
+            Self::DocumentImage(value) => value.load_into(input, store),
+            Self::Concept(value) => value.load_into(input, store),
+            Self::RequirementUser(value) => value.load_into(input, store),
+            Self::RequirementStory(value) => value.load_into(input, store),
+            Self::RequirementSystem(value) => value.load_into(input, store),
+            Self::RequirementModule(value) => value.load_into(input, store),
+            Self::RequirementFunction(value) => value.load_into(input, store),
+            Self::TechnicalDirectory(value) => value.load_into(input, store),
+            Self::TechnicalFile(value) => value.load_into(input, store),
+            Self::TechnicalLayer(value) => value.load_into(input, store),
+            Self::TechnicalNamespace(value) => value.load_into(input, store),
+            Self::TechnicalClass(value) => value.load_into(input, store),
+            Self::TechnicalStruct(value) => value.load_into(input, store),
+            Self::TechnicalEnum(value) => value.load_into(input, store),
+            Self::TechnicalInterface(value) => value.load_into(input, store),
+            Self::TechnicalMethod(value) => value.load_into(input, store),
+            Self::TechnicalFunction(value) => value.load_into(input, store),
+            Self::TechnicalMixin(value) => value.load_into(input, store),
+            Self::TechnicalPart(value) => value.load_into(input, store),
+            Self::TechnicalVariable(value) => value.load_into(input, store),
+            Self::TechnicalConstant(value) => value.load_into(input, store),
+            Self::TechnicalMember(value) => value.load_into(input, store),
+            Self::TechnicalProperty(value) => value.load_into(input, store),
+            Self::TechnicalEnumValue(value) => value.load_into(input, store),
+            Self::TechnicalArgument(value) => value.load_into(input, store),
+            Self::TechnicalReturnValue(value) => value.load_into(input, store),
+            Self::ProjectRoot(value) => value.load_into(input, store),
+            Self::ProjectDocument(value) => value.load_into(input, store),
+            Self::InteractionRoot(value) => value.load_into(input, store),
+            Self::InteractionSystemRoot(value) => value.load_into(input, store),
+            Self::InteractionFlowRoot(value) => value.load_into(input, store),
+            Self::InteractionSystem(value) => value.load_into(input, store),
+            Self::InteractionElement(value) => value.load_into(input, store),
+            Self::InteractionFlow(value) => value.load_into(input, store),
+            Self::InteractionFlowDirectory(value) => value.load_into(input, store),
         }
     }
 
@@ -268,7 +464,7 @@ impl Object {
 }
 
 impl ObjectCodec for TechnicalRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalRoot version {version}"),
@@ -314,7 +510,7 @@ impl TechnicalRoot {
 }
 
 impl ObjectCodec for RequirementRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported RequirementRoot version {version}"),
@@ -357,7 +553,7 @@ impl RequirementRoot {
 }
 
 impl ObjectCodec for ConceptDirectory {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported ConceptDirectory version {version}"),
@@ -397,15 +593,20 @@ impl ConceptDirectory {
 }
 
 impl ObjectCodec for TechnicalSystem {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 => self.load_v1(input, store),
+            2 => self.load_v2(input),
             version => bail!("unsupported TechnicalSystem version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 2 {
+            bail!("TechnicalSystem v{version} is read-only; save it as v2");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
@@ -415,22 +616,22 @@ impl ObjectCodec for TechnicalSystem {
         output.object(self.constants);
         output.object(self.variables);
         output.object(self.position);
-        output.object(self.responsibilities);
-        output.object(self.non_responsibilities);
-        output.object(self.features);
-        output.object(self.non_features);
-        output.object(self.invariants);
-        output.object(self.constraints);
-        output.object(self.design_principles);
-        output.object(self.external_dependencies);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_texts(output, &self.responsibilities);
+        write_texts(output, &self.non_responsibilities);
+        write_texts(output, &self.features);
+        write_texts(output, &self.non_features);
+        write_texts(output, &self.invariants);
+        write_texts(output, &self.constraints);
+        write_texts(output, &self.design_principles);
+        write_texts(output, &self.external_dependencies);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalSystem {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -440,16 +641,39 @@ impl TechnicalSystem {
         self.constants = input.object()?;
         self.variables = input.object()?;
         self.position = input.object()?;
-        self.responsibilities = input.object()?;
-        self.non_responsibilities = input.object()?;
-        self.features = input.object()?;
-        self.non_features = input.object()?;
-        self.invariants = input.object()?;
-        self.constraints = input.object()?;
-        self.design_principles = input.object()?;
-        self.external_dependencies = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        self.responsibilities = legacy_texts(store, input.object()?)?;
+        self.non_responsibilities = legacy_texts(store, input.object()?)?;
+        self.features = legacy_texts(store, input.object()?)?;
+        self.non_features = legacy_texts(store, input.object()?)?;
+        self.invariants = legacy_texts(store, input.object()?)?;
+        self.constraints = legacy_texts(store, input.object()?)?;
+        self.design_principles = legacy_texts(store, input.object()?)?;
+        self.external_dependencies = legacy_texts(store, input.object()?)?;
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
+        Ok(())
+    }
+
+    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.members = input.object()?;
+        self.modules = input.object()?;
+        self.layers = input.object()?;
+        self.constants = input.object()?;
+        self.variables = input.object()?;
+        self.position = input.object()?;
+        self.responsibilities = read_texts(input)?;
+        self.non_responsibilities = read_texts(input)?;
+        self.features = read_texts(input)?;
+        self.non_features = read_texts(input)?;
+        self.invariants = read_texts(input)?;
+        self.constraints = read_texts(input)?;
+        self.design_principles = read_texts(input)?;
+        self.external_dependencies = read_texts(input)?;
+        self.usage = read_topics(input)?;
+        self.design_points = read_topics(input)?;
         Ok(())
     }
 
@@ -464,30 +688,35 @@ impl TechnicalSystem {
         object.hash(self.constants);
         object.hash(self.variables);
         object.hash(self.position);
-        object.hash(self.responsibilities);
-        object.hash(self.non_responsibilities);
-        object.hash(self.features);
-        object.hash(self.non_features);
-        object.hash(self.invariants);
-        object.hash(self.constraints);
-        object.hash(self.design_principles);
-        object.hash(self.external_dependencies);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.texts(&self.responsibilities);
+        object.texts(&self.non_responsibilities);
+        object.texts(&self.features);
+        object.texts(&self.non_features);
+        object.texts(&self.invariants);
+        object.texts(&self.constraints);
+        object.texts(&self.design_principles);
+        object.texts(&self.external_dependencies);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalModule {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 => self.load_v1(input, store),
+            2 => self.load_v2(input),
             version => bail!("unsupported TechnicalModule version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 2 {
+            bail!("TechnicalModule v{version} is read-only; save it as v2");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
@@ -496,21 +725,21 @@ impl ObjectCodec for TechnicalModule {
         output.object(self.constants);
         output.object(self.variables);
         output.object(self.position);
-        output.object(self.responsibilities);
-        output.object(self.non_responsibilities);
-        output.object(self.features);
-        output.object(self.non_features);
-        output.object(self.invariants);
-        output.object(self.constraints);
-        output.object(self.design_principles);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_texts(output, &self.responsibilities);
+        write_texts(output, &self.non_responsibilities);
+        write_texts(output, &self.features);
+        write_texts(output, &self.non_features);
+        write_texts(output, &self.invariants);
+        write_texts(output, &self.constraints);
+        write_texts(output, &self.design_principles);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalModule {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -519,15 +748,36 @@ impl TechnicalModule {
         self.constants = input.object()?;
         self.variables = input.object()?;
         self.position = input.object()?;
-        self.responsibilities = input.object()?;
-        self.non_responsibilities = input.object()?;
-        self.features = input.object()?;
-        self.non_features = input.object()?;
-        self.invariants = input.object()?;
-        self.constraints = input.object()?;
-        self.design_principles = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        self.responsibilities = legacy_texts(store, input.object()?)?;
+        self.non_responsibilities = legacy_texts(store, input.object()?)?;
+        self.features = legacy_texts(store, input.object()?)?;
+        self.non_features = legacy_texts(store, input.object()?)?;
+        self.invariants = legacy_texts(store, input.object()?)?;
+        self.constraints = legacy_texts(store, input.object()?)?;
+        self.design_principles = legacy_texts(store, input.object()?)?;
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
+        Ok(())
+    }
+
+    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.members = input.object()?;
+        self.dependencies = input.symbols()?;
+        self.constants = input.object()?;
+        self.variables = input.object()?;
+        self.position = input.object()?;
+        self.responsibilities = read_texts(input)?;
+        self.non_responsibilities = read_texts(input)?;
+        self.features = read_texts(input)?;
+        self.non_features = read_texts(input)?;
+        self.invariants = read_texts(input)?;
+        self.constraints = read_texts(input)?;
+        self.design_principles = read_texts(input)?;
+        self.usage = read_topics(input)?;
+        self.design_points = read_topics(input)?;
         Ok(())
     }
 
@@ -541,21 +791,21 @@ impl TechnicalModule {
         object.hash(self.constants);
         object.hash(self.variables);
         object.hash(self.position);
-        object.hash(self.responsibilities);
-        object.hash(self.non_responsibilities);
-        object.hash(self.features);
-        object.hash(self.non_features);
-        object.hash(self.invariants);
-        object.hash(self.constraints);
-        object.hash(self.design_principles);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.texts(&self.responsibilities);
+        object.texts(&self.non_responsibilities);
+        object.texts(&self.features);
+        object.texts(&self.non_features);
+        object.texts(&self.invariants);
+        object.texts(&self.constraints);
+        object.texts(&self.design_principles);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for Root {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             2 => self.load_v2(input),
@@ -612,7 +862,7 @@ impl Root {
 }
 
 impl ObjectCodec for ProjectRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported ProjectRoot version {version}"),
@@ -649,7 +899,7 @@ impl ProjectRoot {
 }
 
 impl ObjectCodec for ProjectDocument {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported ProjectDocument version {version}"),
@@ -686,7 +936,7 @@ impl ProjectDocument {
 }
 
 impl ObjectCodec for ObjectList {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported ObjectList version {version}"),
@@ -723,7 +973,7 @@ impl ObjectList {
 }
 
 impl ObjectCodec for DocumentText {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentText version {version}"),
@@ -760,7 +1010,7 @@ impl DocumentText {
 }
 
 impl ObjectCodec for DocumentList {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentList version {version}"),
@@ -797,7 +1047,7 @@ impl DocumentList {
 }
 
 impl ObjectCodec for DocumentParagraphList {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentParagraphList version {version}"),
@@ -834,7 +1084,7 @@ impl DocumentParagraphList {
 }
 
 impl ObjectCodec for DocumentTopic {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentTopic version {version}"),
@@ -874,7 +1124,7 @@ impl DocumentTopic {
 }
 
 impl ObjectCodec for DocumentCode {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentCode version {version}"),
@@ -914,7 +1164,7 @@ impl DocumentCode {
 }
 
 impl ObjectCodec for DocumentMermaid {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentMermaid version {version}"),
@@ -951,7 +1201,7 @@ impl DocumentMermaid {
 }
 
 impl ObjectCodec for DocumentHtml {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentHtml version {version}"),
@@ -988,7 +1238,7 @@ impl DocumentHtml {
 }
 
 impl ObjectCodec for DocumentImage {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported DocumentImage version {version}"),
@@ -1035,31 +1285,45 @@ impl DocumentImage {
 }
 
 impl ObjectCodec for Concept {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 => self.load_v1(input, store),
+            2 => self.load_v2(input),
             version => bail!("unsupported Concept version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 2 {
+            bail!("Concept v{version} is read-only; save it as v2");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
         output.text(&self.display_name);
-        output.object(self.explanation);
+        write_paragraphs(output, &self.explanation);
         Ok(object_hash)
     }
 }
 
 impl Concept {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
         self.display_name = input.text()?;
-        self.explanation = input.object()?;
+        self.explanation = legacy_paragraphs(store, input.object()?)?;
+        Ok(())
+    }
+
+    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.explanation = read_paragraphs(input)?;
         Ok(())
     }
 
@@ -1069,30 +1333,35 @@ impl Concept {
         object.symbol(self.name);
         object.symbol(self.parent);
         object.text(&self.display_name);
-        object.hash(self.explanation);
+        object.paragraphs(&self.explanation);
         object.finish()
     }
 }
 
 impl ObjectCodec for RequirementUser {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 | 2 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
+            3 => self.load_v3(input),
             version => bail!("unsupported RequirementUser version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 3 {
+            bail!("RequirementUser v{version} is read-only; save it as v3");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
         output.text(&self.display_name);
         output.text(&self.age);
         output.text(&self.occupation);
-        output.object(self.situations);
-        output.object(self.hobbies);
-        output.object(self.needs);
+        write_texts(output, &self.situations);
+        write_texts(output, &self.hobbies);
+        write_texts(output, &self.needs);
         output.u8(self.priority);
         output.symbols(&self.stories);
         Ok(object_hash)
@@ -1100,7 +1369,7 @@ impl ObjectCodec for RequirementUser {
 }
 
 impl RequirementUser {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1108,9 +1377,24 @@ impl RequirementUser {
         self.display_name = input.text()?;
         self.age = input.text()?;
         self.occupation = input.text()?;
-        self.situations = input.object()?;
-        self.hobbies = input.object()?;
-        self.needs = input.object()?;
+        self.situations = legacy_texts(store, input.object()?)?;
+        self.hobbies = legacy_texts(store, input.object()?)?;
+        self.needs = legacy_texts(store, input.object()?)?;
+        self.priority = input.u8()?;
+        self.stories = input.symbols()?;
+        Ok(())
+    }
+
+    fn load_v3(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.age = input.text()?;
+        self.occupation = input.text()?;
+        self.situations = read_texts(input)?;
+        self.hobbies = read_texts(input)?;
+        self.needs = read_texts(input)?;
         self.priority = input.u8()?;
         self.stories = input.symbols()?;
         Ok(())
@@ -1124,9 +1408,9 @@ impl RequirementUser {
         object.text(&self.display_name);
         object.text(&self.age);
         object.text(&self.occupation);
-        object.hash(self.situations);
-        object.hash(self.hobbies);
-        object.hash(self.needs);
+        object.texts(&self.situations);
+        object.texts(&self.hobbies);
+        object.texts(&self.needs);
         object.u8(self.priority);
         object.symbols(&self.stories);
         object.finish()
@@ -1134,46 +1418,47 @@ impl RequirementUser {
 }
 
 impl ObjectCodec for RequirementStory {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
-            2 => self.load_v2(input),
-            3 => self.load_v3(input),
+            1 => self.load_v1(input, store),
+            2 => self.load_v2(input, store),
+            3 => self.load_v3(input, store),
+            4 => self.load_v4(input),
             version => bail!("unsupported RequirementStory version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         self.supporters.retain(|user| *user != self.protagonist);
-        let object_hash = self.compute_object_hash(output.version());
+        let version = output.version();
+        if version < 4 {
+            bail!("RequirementStory v{version} is read-only; save it as v4");
+        }
+        let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
-        output.object(self.preconditions);
+        write_texts(output, &self.preconditions);
         output.u8(self.frequency);
         output.object(self.narrative);
-        output.object(self.requirement);
+        write_texts(output, &self.requirement);
         output.symbols(&self.supporters);
         output.symbols(&self.functions);
-        if output.version() >= 2 {
-            output.symbol(self.protagonist);
-        }
-        if output.version() >= 3 {
-            output.text(&self.display_name);
-        }
+        output.symbol(self.protagonist);
+        output.text(&self.display_name);
         Ok(object_hash)
     }
 }
 
 impl RequirementStory {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
-        self.preconditions = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
         self.frequency = input.u8()?;
         self.narrative = input.object()?;
-        self.requirement = input.object()?;
+        self.requirement = legacy_texts(store, input.object()?)?;
         self.supporters = input.symbols()?;
         self.functions = input.symbols()?;
         // v1 had no protagonist or display_name fields.
@@ -1182,8 +1467,8 @@ impl RequirementStory {
         Ok(())
     }
 
-    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        self.load_v1(input)?;
+    fn load_v2(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
+        self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
         self.supporters.retain(|user| *user != self.protagonist);
         // Old v2 stories stored a trailing flow document.
@@ -1199,8 +1484,8 @@ impl RequirementStory {
         Ok(())
     }
 
-    fn load_v3(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        self.load_v1(input)?;
+    fn load_v3(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
+        self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
         self.supporters.retain(|user| *user != self.protagonist);
         self.display_name = input.text()?;
@@ -1213,15 +1498,31 @@ impl RequirementStory {
         Ok(())
     }
 
+    fn load_v4(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.preconditions = read_texts(input)?;
+        self.frequency = input.u8()?;
+        self.narrative = input.object()?;
+        self.requirement = read_texts(input)?;
+        self.supporters = input.symbols()?;
+        self.functions = input.symbols()?;
+        self.protagonist = input.symbol()?;
+        self.supporters.retain(|user| *user != self.protagonist);
+        self.display_name = input.text()?;
+        Ok(())
+    }
+
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::RequirementStory, version);
         object.symbol(self.qname);
         object.symbol(self.name);
         object.symbol(self.parent);
-        object.hash(self.preconditions);
+        object.texts(&self.preconditions);
         object.u8(self.frequency);
         object.hash(self.narrative);
-        object.hash(self.requirement);
+        object.texts(&self.requirement);
         object.symbols(&self.supporters);
         object.symbols(&self.functions);
         if version >= 2 {
@@ -1235,7 +1536,7 @@ impl RequirementStory {
 }
 
 impl ObjectCodec for RequirementSystem {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             2 => self.load_v2(input),
@@ -1318,7 +1619,7 @@ impl RequirementSystem {
 }
 
 impl ObjectCodec for RequirementModule {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             2 => self.load_v2(input),
@@ -1379,22 +1680,23 @@ impl RequirementModule {
 }
 
 impl ObjectCodec for RequirementFunction {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
-            2 => self.load_v2(input),
-            3 => self.load_v3(input),
-            4 => self.load_v4(input),
-            5 => self.load_v5(input),
-            6 => self.load_v6(input),
+            1 => self.load_v1(input, store),
+            2 => self.load_v2(input, store),
+            3 => self.load_v3(input, store),
+            4 => self.load_v4(input, store),
+            5 => self.load_v5(input, store),
+            6 => self.load_v6(input, store),
+            7 => self.load_v7(input),
             version => bail!("unsupported RequirementFunction version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
-        if version < 6 {
-            bail!("RequirementFunction v{version} is read-only; save it as v6");
+        if version < 7 {
+            bail!("RequirementFunction v{version} is read-only; save it as v7");
         }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
@@ -1403,16 +1705,16 @@ impl ObjectCodec for RequirementFunction {
         output.text(&self.display_name);
         output.u8(self.function_type);
         output.object(self.position);
-        output.object(self.preconditions);
-        output.object(self.inputs);
-        output.object(self.outputs);
-        output.object(self.effects);
+        write_texts(output, &self.preconditions);
+        write_texts(output, &self.inputs);
+        write_texts(output, &self.outputs);
+        write_texts(output, &self.effects);
         Ok(object_hash)
     }
 }
 
 impl RequirementFunction {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1420,27 +1722,27 @@ impl RequirementFunction {
         let _ = input.object()?; // removed interactions field
         let _ = input.object()?; // legacy initiator
         let _ = input.object()?; // legacy system_change
-        self.preconditions = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
         let _ = input.object()?; // legacy feedback
         let _ = input.object()?; // legacy description
         Ok(())
     }
 
-    fn load_v2(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v2(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
         self.display_name = input.text()?;
         self.function_type = input.u8()?;
         self.position = input.object()?;
-        self.preconditions = input.object()?;
-        self.inputs = input.object()?;
-        self.outputs = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
+        self.inputs = legacy_texts(store, input.object()?)?;
+        self.outputs = legacy_texts(store, input.object()?)?;
         // v2 was extended in place. Detect the layouts from the remaining
         // record length instead of invalidating objects written earlier.
         self.effects = match input.remaining() {
-            224 | 96 | 64 => input.object()?,
-            192 => ObjectHash::ZERO,
+            224 | 96 | 64 => legacy_texts(store, input.object()?)?,
+            192 => Vec::new(),
             remaining => {
                 bail!("unsupported RequirementFunction v2 payload: {remaining} bytes after outputs")
             }
@@ -1468,7 +1770,7 @@ impl RequirementFunction {
         Ok(())
     }
 
-    fn load_v3(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v3(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1478,13 +1780,13 @@ impl RequirementFunction {
         let _ = input.object()?; // removed interactions field
         let _ = input.object()?; // legacy initiator
         let _ = input.object()?; // legacy system_change
-        self.preconditions = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
         let _ = input.object()?; // legacy feedback
         let _ = input.object()?; // legacy description
         Ok(())
     }
 
-    fn load_v4(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v4(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1495,20 +1797,20 @@ impl RequirementFunction {
         let _ = input.object()?; // removed interactions field
         let _ = input.object()?; // legacy initiator
         let _ = input.object()?; // legacy system_change
-        self.preconditions = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
         let _ = input.object()?; // legacy feedback
         let _ = input.object()?; // legacy description
         Ok(())
     }
 
-    fn load_v5(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v5(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
         self.display_name = input.text()?;
         self.function_type = input.u8()?;
         self.position = input.object()?;
-        self.preconditions = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
         let _ = input.object()?; // legacy flow
         let _ = input.object()?; // removed interactions field
         let _ = input.object()?; // legacy initiator
@@ -1518,17 +1820,31 @@ impl RequirementFunction {
         Ok(())
     }
 
-    fn load_v6(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v6(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
         self.display_name = input.text()?;
         self.function_type = input.u8()?;
         self.position = input.object()?;
-        self.preconditions = input.object()?;
-        self.inputs = input.object()?;
-        self.outputs = input.object()?;
-        self.effects = input.object()?;
+        self.preconditions = legacy_texts(store, input.object()?)?;
+        self.inputs = legacy_texts(store, input.object()?)?;
+        self.outputs = legacy_texts(store, input.object()?)?;
+        self.effects = legacy_texts(store, input.object()?)?;
+        Ok(())
+    }
+
+    fn load_v7(&mut self, input: &mut dyn InputObject) -> Result<()> {
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.display_name = input.text()?;
+        self.function_type = input.u8()?;
+        self.position = input.object()?;
+        self.preconditions = read_texts(input)?;
+        self.inputs = read_texts(input)?;
+        self.outputs = read_texts(input)?;
+        self.effects = read_texts(input)?;
         Ok(())
     }
 
@@ -1540,16 +1856,16 @@ impl RequirementFunction {
         object.text(&self.display_name);
         object.u8(self.function_type);
         object.hash(self.position);
-        object.hash(self.preconditions);
-        object.hash(self.inputs);
-        object.hash(self.outputs);
-        object.hash(self.effects);
+        object.texts(&self.preconditions);
+        object.texts(&self.inputs);
+        object.texts(&self.outputs);
+        object.texts(&self.effects);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalDirectory {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalDirectory version {version}"),
@@ -1592,7 +1908,7 @@ impl TechnicalDirectory {
 }
 
 impl ObjectCodec for TechnicalFile {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalFile version {version}"),
@@ -1635,7 +1951,7 @@ impl TechnicalFile {
 }
 
 impl ObjectCodec for TechnicalLayer {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalLayer version {version}"),
@@ -1678,7 +1994,7 @@ impl TechnicalLayer {
 }
 
 impl ObjectCodec for TechnicalNamespace {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalNamespace version {version}"),
@@ -1727,14 +2043,20 @@ impl TechnicalNamespace {
 }
 
 impl ObjectCodec for TechnicalClass {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalClass version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalClass v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1755,21 +2077,21 @@ impl ObjectCodec for TechnicalClass {
         output.object(self.members);
         output.object(self.properties);
         output.object(self.position);
-        output.object(self.responsibilities);
-        output.object(self.non_responsibilities);
-        output.object(self.features);
-        output.object(self.non_features);
-        output.object(self.invariants);
-        output.object(self.constraints);
-        output.object(self.design_principles);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_texts(output, &self.responsibilities);
+        write_texts(output, &self.non_responsibilities);
+        write_texts(output, &self.features);
+        write_texts(output, &self.non_features);
+        write_texts(output, &self.invariants);
+        write_texts(output, &self.constraints);
+        write_texts(output, &self.design_principles);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalClass {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1789,15 +2111,27 @@ impl TechnicalClass {
         self.members = input.object()?;
         self.properties = input.object()?;
         self.position = input.object()?;
-        self.responsibilities = input.object()?;
-        self.non_responsibilities = input.object()?;
-        self.features = input.object()?;
-        self.non_features = input.object()?;
-        self.invariants = input.object()?;
-        self.constraints = input.object()?;
-        self.design_principles = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        if input.version() >= 2 {
+            self.responsibilities = read_texts(input)?;
+            self.non_responsibilities = read_texts(input)?;
+            self.features = read_texts(input)?;
+            self.non_features = read_texts(input)?;
+            self.invariants = read_texts(input)?;
+            self.constraints = read_texts(input)?;
+            self.design_principles = read_texts(input)?;
+            self.usage = read_topics(input)?;
+            self.design_points = read_topics(input)?;
+            return Ok(());
+        }
+        self.responsibilities = legacy_texts(store, input.object()?)?;
+        self.non_responsibilities = legacy_texts(store, input.object()?)?;
+        self.features = legacy_texts(store, input.object()?)?;
+        self.non_features = legacy_texts(store, input.object()?)?;
+        self.invariants = legacy_texts(store, input.object()?)?;
+        self.constraints = legacy_texts(store, input.object()?)?;
+        self.design_principles = legacy_texts(store, input.object()?)?;
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
         Ok(())
     }
 
@@ -1822,28 +2156,34 @@ impl TechnicalClass {
         object.hash(self.members);
         object.hash(self.properties);
         object.hash(self.position);
-        object.hash(self.responsibilities);
-        object.hash(self.non_responsibilities);
-        object.hash(self.features);
-        object.hash(self.non_features);
-        object.hash(self.invariants);
-        object.hash(self.constraints);
-        object.hash(self.design_principles);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.texts(&self.responsibilities);
+        object.texts(&self.non_responsibilities);
+        object.texts(&self.features);
+        object.texts(&self.non_features);
+        object.texts(&self.invariants);
+        object.texts(&self.constraints);
+        object.texts(&self.design_principles);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalStruct {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalStruct version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalStruct v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1858,13 +2198,13 @@ impl ObjectCodec for TechnicalStruct {
         output.object(self.constants);
         output.object(self.members);
         output.object(self.position);
-        output.object(self.invariants);
+        write_texts(output, &self.invariants);
         Ok(object_hash)
     }
 }
 
 impl TechnicalStruct {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -1878,7 +2218,11 @@ impl TechnicalStruct {
         self.constants = input.object()?;
         self.members = input.object()?;
         self.position = input.object()?;
-        self.invariants = input.object()?;
+        if input.version() >= 2 {
+            self.invariants = read_texts(input)?;
+            return Ok(());
+        }
+        self.invariants = legacy_texts(store, input.object()?)?;
         Ok(())
     }
 
@@ -1897,13 +2241,13 @@ impl TechnicalStruct {
         object.hash(self.constants);
         object.hash(self.members);
         object.hash(self.position);
-        object.hash(self.invariants);
+        object.texts(&self.invariants);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalEnum {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalEnum version {version}"),
@@ -1958,14 +2302,20 @@ impl TechnicalEnum {
 }
 
 impl ObjectCodec for TechnicalInterface {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalInterface version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalInterface v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1978,19 +2328,19 @@ impl ObjectCodec for TechnicalInterface {
         output.symbols(&self.dependencies);
         output.object(self.methods);
         output.object(self.position);
-        output.object(self.responsibilities);
-        output.object(self.non_responsibilities);
-        output.object(self.features);
-        output.object(self.non_features);
-        output.object(self.invariants);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_texts(output, &self.responsibilities);
+        write_texts(output, &self.non_responsibilities);
+        write_texts(output, &self.features);
+        write_texts(output, &self.non_features);
+        write_texts(output, &self.invariants);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalInterface {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -2002,13 +2352,23 @@ impl TechnicalInterface {
         self.dependencies = input.symbols()?;
         self.methods = input.object()?;
         self.position = input.object()?;
-        self.responsibilities = input.object()?;
-        self.non_responsibilities = input.object()?;
-        self.features = input.object()?;
-        self.non_features = input.object()?;
-        self.invariants = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        if input.version() >= 2 {
+            self.responsibilities = read_texts(input)?;
+            self.non_responsibilities = read_texts(input)?;
+            self.features = read_texts(input)?;
+            self.non_features = read_texts(input)?;
+            self.invariants = read_texts(input)?;
+            self.usage = read_topics(input)?;
+            self.design_points = read_topics(input)?;
+            return Ok(());
+        }
+        self.responsibilities = legacy_texts(store, input.object()?)?;
+        self.non_responsibilities = legacy_texts(store, input.object()?)?;
+        self.features = legacy_texts(store, input.object()?)?;
+        self.non_features = legacy_texts(store, input.object()?)?;
+        self.invariants = legacy_texts(store, input.object()?)?;
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
         Ok(())
     }
 
@@ -2025,26 +2385,32 @@ impl TechnicalInterface {
         object.symbols(&self.dependencies);
         object.hash(self.methods);
         object.hash(self.position);
-        object.hash(self.responsibilities);
-        object.hash(self.non_responsibilities);
-        object.hash(self.features);
-        object.hash(self.non_features);
-        object.hash(self.invariants);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.texts(&self.responsibilities);
+        object.texts(&self.non_responsibilities);
+        object.texts(&self.features);
+        object.texts(&self.non_features);
+        object.texts(&self.invariants);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalMethod {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalMethod version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalMethod v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2060,14 +2426,14 @@ impl ObjectCodec for TechnicalMethod {
         output.object(self.position);
         output.object(self.arguments);
         output.object(self.return_value);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalMethod {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -2082,8 +2448,13 @@ impl TechnicalMethod {
         self.position = input.object()?;
         self.arguments = input.object()?;
         self.return_value = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        if input.version() >= 2 {
+            self.usage = read_topics(input)?;
+            self.design_points = read_topics(input)?;
+            return Ok(());
+        }
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
         Ok(())
     }
 
@@ -2103,21 +2474,27 @@ impl TechnicalMethod {
         object.hash(self.position);
         object.hash(self.arguments);
         object.hash(self.return_value);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalFunction {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalFunction version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalFunction v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2132,14 +2509,14 @@ impl ObjectCodec for TechnicalFunction {
         output.object(self.position);
         output.object(self.arguments);
         output.object(self.return_value);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalFunction {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -2153,8 +2530,13 @@ impl TechnicalFunction {
         self.position = input.object()?;
         self.arguments = input.object()?;
         self.return_value = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        if input.version() >= 2 {
+            self.usage = read_topics(input)?;
+            self.design_points = read_topics(input)?;
+            return Ok(());
+        }
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
         Ok(())
     }
 
@@ -2173,21 +2555,27 @@ impl TechnicalFunction {
         object.hash(self.position);
         object.hash(self.arguments);
         object.hash(self.return_value);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalMixin {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 => self.load_v1(input),
+            1 | 2 => self.load_v1(input, store),
             version => bail!("unsupported TechnicalMixin version {version}"),
         }
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 2 {
+            bail!(
+                "TechnicalMixin v{} is read-only; save it as v2",
+                output.version()
+            );
+        }
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2205,19 +2593,19 @@ impl ObjectCodec for TechnicalMixin {
         output.object(self.methods);
         output.object(self.types);
         output.object(self.position);
-        output.object(self.responsibilities);
-        output.object(self.non_responsibilities);
-        output.object(self.features);
-        output.object(self.non_features);
-        output.object(self.invariants);
-        output.object(self.usage);
-        output.object(self.design_points);
+        write_texts(output, &self.responsibilities);
+        write_texts(output, &self.non_responsibilities);
+        write_texts(output, &self.features);
+        write_texts(output, &self.non_features);
+        write_texts(output, &self.invariants);
+        write_topics(output, &self.usage);
+        write_topics(output, &self.design_points);
         Ok(object_hash)
     }
 }
 
 impl TechnicalMixin {
-    fn load_v1(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_v1(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -2234,13 +2622,23 @@ impl TechnicalMixin {
         self.methods = input.object()?;
         self.types = input.object()?;
         self.position = input.object()?;
-        self.responsibilities = input.object()?;
-        self.non_responsibilities = input.object()?;
-        self.features = input.object()?;
-        self.non_features = input.object()?;
-        self.invariants = input.object()?;
-        self.usage = input.object()?;
-        self.design_points = input.object()?;
+        if input.version() >= 2 {
+            self.responsibilities = read_texts(input)?;
+            self.non_responsibilities = read_texts(input)?;
+            self.features = read_texts(input)?;
+            self.non_features = read_texts(input)?;
+            self.invariants = read_texts(input)?;
+            self.usage = read_topics(input)?;
+            self.design_points = read_topics(input)?;
+            return Ok(());
+        }
+        self.responsibilities = legacy_texts(store, input.object()?)?;
+        self.non_responsibilities = legacy_texts(store, input.object()?)?;
+        self.features = legacy_texts(store, input.object()?)?;
+        self.non_features = legacy_texts(store, input.object()?)?;
+        self.invariants = legacy_texts(store, input.object()?)?;
+        self.usage = legacy_topics(store, input.object()?)?;
+        self.design_points = legacy_topics(store, input.object()?)?;
         Ok(())
     }
 
@@ -2262,19 +2660,19 @@ impl TechnicalMixin {
         object.hash(self.methods);
         object.hash(self.types);
         object.hash(self.position);
-        object.hash(self.responsibilities);
-        object.hash(self.non_responsibilities);
-        object.hash(self.features);
-        object.hash(self.non_features);
-        object.hash(self.invariants);
-        object.hash(self.usage);
-        object.hash(self.design_points);
+        object.texts(&self.responsibilities);
+        object.texts(&self.non_responsibilities);
+        object.texts(&self.features);
+        object.texts(&self.non_features);
+        object.texts(&self.invariants);
+        object.topics(&self.usage);
+        object.topics(&self.design_points);
         object.finish()
     }
 }
 
 impl ObjectCodec for TechnicalPart {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalPart version {version}"),
@@ -2326,7 +2724,7 @@ impl TechnicalPart {
 }
 
 impl ObjectCodec for TechnicalVariable {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalVariable version {version}"),
@@ -2369,7 +2767,7 @@ impl TechnicalVariable {
 }
 
 impl ObjectCodec for TechnicalConstant {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalConstant version {version}"),
@@ -2412,7 +2810,7 @@ impl TechnicalConstant {
 }
 
 impl ObjectCodec for TechnicalMember {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalMember version {version}"),
@@ -2461,7 +2859,7 @@ impl TechnicalMember {
 }
 
 impl ObjectCodec for TechnicalProperty {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalProperty version {version}"),
@@ -2507,7 +2905,7 @@ impl TechnicalProperty {
 }
 
 impl ObjectCodec for TechnicalEnumValue {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalEnumValue version {version}"),
@@ -2547,7 +2945,7 @@ impl TechnicalEnumValue {
 }
 
 impl ObjectCodec for TechnicalArgument {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalArgument version {version}"),
@@ -2590,7 +2988,7 @@ impl TechnicalArgument {
 }
 
 impl ObjectCodec for TechnicalReturnValue {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         match input.version() {
             1 => self.load_v1(input),
             version => bail!("unsupported TechnicalReturnValue version {version}"),
@@ -2719,16 +3117,16 @@ mod tests {
                 constants: d,
                 variables: e,
                 position: d,
-                responsibilities: e,
-                non_responsibilities: f,
-                features: g,
-                non_features: h,
-                invariants: i,
-                constraints: j,
-                design_principles: k,
-                external_dependencies: l,
-                usage: m,
-                design_points: n,
+                responsibilities: Vec::new(),
+                non_responsibilities: Vec::new(),
+                features: Vec::new(),
+                non_features: Vec::new(),
+                invariants: Vec::new(),
+                constraints: Vec::new(),
+                design_principles: Vec::new(),
+                external_dependencies: Vec::new(),
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalModule(TechnicalModule {
                 qname: sym("technical/app/module"),
@@ -2739,22 +3137,22 @@ mod tests {
                 constants: d,
                 variables: e,
                 position: d,
-                responsibilities: e,
-                non_responsibilities: f,
-                features: g,
-                non_features: h,
-                invariants: i,
-                constraints: j,
-                design_principles: k,
-                usage: m,
-                design_points: n,
+                responsibilities: Vec::new(),
+                non_responsibilities: Vec::new(),
+                features: Vec::new(),
+                non_features: Vec::new(),
+                invariants: Vec::new(),
+                constraints: Vec::new(),
+                design_principles: Vec::new(),
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::Root(Root {
                 qname: sym("root"),
                 name: sym("root"),
                 source_commit: GitCommit::ZERO,
                 technical: a,
-                requirement: b,
+                requirement: ObjectHash::ZERO,
                 concept: c,
                 interaction: ObjectHash::ZERO,
             }),
@@ -2813,7 +3211,7 @@ mod tests {
                 name: sym("agent"),
                 parent: sym("concept/domain"),
                 display_name: "智能体".to_owned(),
-                explanation: b,
+                explanation: ParagraphList::default(),
             }),
             Object::RequirementUser(RequirementUser {
                 qname: sym("requirement/user/u"),
@@ -2822,9 +3220,9 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 age: "30".to_owned(),
                 occupation: "engineer".to_owned(),
-                situations: b,
-                hobbies: c,
-                needs: f,
+                situations: Vec::new(),
+                hobbies: Vec::new(),
+                needs: Vec::new(),
                 priority: 3,
                 stories: Vec::new(),
             }),
@@ -2833,10 +3231,10 @@ mod tests {
                 name: sym("s"),
                 parent: sym("requirement"),
                 display_name: "Story".to_owned(),
-                preconditions: a,
+                preconditions: Vec::new(),
                 frequency: 2,
                 narrative: c,
-                requirement: d,
+                requirement: Vec::new(),
                 supporters: Vec::new(),
                 functions: Vec::new(),
                 protagonist: sym("requirement/user/u"),
@@ -2866,10 +3264,10 @@ mod tests {
                 display_name: "创建订单".to_owned(),
                 function_type: 1,
                 position: h,
-                preconditions: e,
-                inputs: i,
-                outputs: j,
-                effects: k,
+                preconditions: Vec::new(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                effects: Vec::new(),
             }),
             Object::TechnicalDirectory(TechnicalDirectory {
                 qname: sym("technical/directory"),
@@ -2933,15 +3331,15 @@ mod tests {
                 members: e,
                 properties: f,
                 position: d,
-                responsibilities: e,
-                non_responsibilities: f,
-                features: g,
-                non_features: h,
-                invariants: i,
-                constraints: j,
-                design_principles: k,
-                usage: l,
-                design_points: m,
+                responsibilities: Vec::new(),
+                non_responsibilities: Vec::new(),
+                features: Vec::new(),
+                non_features: Vec::new(),
+                invariants: Vec::new(),
+                constraints: Vec::new(),
+                design_principles: Vec::new(),
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalStruct(TechnicalStruct {
                 qname: sym("technical/struct"),
@@ -2961,7 +3359,7 @@ mod tests {
                 constants: d,
                 members: e,
                 position: d,
-                invariants: e,
+                invariants: Vec::new(),
             }),
             Object::TechnicalEnum(TechnicalEnum {
                 qname: sym("technical/enum"),
@@ -3030,13 +3428,13 @@ mod tests {
                 dependencies: Vec::new(),
                 methods: a,
                 position: d,
-                responsibilities: e,
-                non_responsibilities: f,
-                features: g,
-                non_features: h,
-                invariants: i,
-                usage: j,
-                design_points: k,
+                responsibilities: Vec::new(),
+                non_responsibilities: Vec::new(),
+                features: Vec::new(),
+                non_features: Vec::new(),
+                invariants: Vec::new(),
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalMethod(TechnicalMethod {
                 qname: sym("technical/method"),
@@ -3057,8 +3455,8 @@ mod tests {
                 position: a,
                 arguments: c,
                 return_value: d,
-                usage: e,
-                design_points: f,
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalFunction(TechnicalFunction {
                 qname: sym("technical/function"),
@@ -3078,8 +3476,8 @@ mod tests {
                 position: a,
                 arguments: c,
                 return_value: d,
-                usage: e,
-                design_points: f,
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalMixin(TechnicalMixin {
                 qname: sym("technical/mixin"),
@@ -3102,13 +3500,13 @@ mod tests {
                 methods: a,
                 types: b,
                 position: d,
-                responsibilities: e,
-                non_responsibilities: f,
-                features: g,
-                non_features: h,
-                invariants: i,
-                usage: j,
-                design_points: k,
+                responsibilities: Vec::new(),
+                non_responsibilities: Vec::new(),
+                features: Vec::new(),
+                non_features: Vec::new(),
+                invariants: Vec::new(),
+                usage: TopicList::default(),
+                design_points: TopicList::default(),
             }),
             Object::TechnicalPart(TechnicalPart {
                 qname: sym("technical/part"),
@@ -3193,11 +3591,151 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn legacy_child_documents_are_normalized_to_inline_lists() {
+        use crate::object::repo::Repository;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let parent = SymbolHash::of("concept/domain/agent");
+        let mut text = Object::new_document_text(
+            &repo,
+            "concept/domain/agent",
+            None,
+            "能够感知环境并采取行动的系统。".to_owned(),
+        )
+        .unwrap();
+        let text_hash = text.save(&repo).unwrap();
+        let list_qname = repo.intern("concept/domain/agent/explanation").unwrap();
+        let mut list = Object::new_document_paragraph_list(
+            list_qname,
+            SymbolHash::of("explanation"),
+            parent,
+            vec![text_hash],
+        );
+        let list_hash = list.save(&repo).unwrap();
+
+        let qname = parent;
+        let name = SymbolHash::of("agent");
+        let display_name = "智能体";
+        let mut output = repo.create_object(1, ObjectKind::Concept).unwrap();
+        output.symbol(qname);
+        output.symbol(name);
+        output.symbol(SymbolHash::of("concept/domain"));
+        output.text(display_name);
+        output.object(list_hash);
+        let mut hasher = ObjectHasher::new(ObjectKind::Concept, 1);
+        hasher.symbol(qname);
+        hasher.symbol(name);
+        hasher.symbol(SymbolHash::of("concept/domain"));
+        hasher.text(display_name);
+        hasher.hash(list_hash);
+        let hash = ObjectHash(hasher.finish());
+        output.commit(hash).unwrap();
+
+        let loaded = Object::load(&repo, hash).unwrap();
+        let Object::Concept(concept) = loaded else {
+            panic!("not a concept");
+        };
+        assert_eq!(
+            concept.explanation().items(),
+            ["能够感知环境并采取行动的系统。"]
+        );
+    }
+
+    #[test]
+    fn legacy_technical_system_documents_are_normalized() {
+        use crate::object::repo::Repository;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let qname = SymbolHash::of("technical/app");
+
+        let mut text =
+            Object::new_document_text(&repo, "technical/app", None, "承担交付职责。".to_owned())
+                .unwrap();
+        let text_hash = text.save(&repo).unwrap();
+        let mut responsibilities = Object::DocumentList(DocumentList {
+            qname: repo.intern("technical/app/responsibilities").unwrap(),
+            name: SymbolHash::of("responsibilities"),
+            parent: qname,
+            items: vec![text_hash],
+        });
+        let responsibilities_hash = responsibilities.save(&repo).unwrap();
+
+        let mut paragraph = Object::new_document_text(
+            &repo,
+            "technical/app/usage/topic",
+            None,
+            "用法段落。".to_owned(),
+        )
+        .unwrap();
+        let paragraph_hash = paragraph.save(&repo).unwrap();
+        let topic_qname = repo.intern("technical/app/usage/topic").unwrap();
+        let mut body = Object::DocumentParagraphList(DocumentParagraphList {
+            qname: repo.intern("technical/app/usage/topic/body").unwrap(),
+            name: SymbolHash::of("body"),
+            parent: topic_qname,
+            items: vec![paragraph_hash],
+        });
+        let body_hash = body.save(&repo).unwrap();
+        let mut topic = Object::DocumentTopic(DocumentTopic {
+            qname: topic_qname,
+            name: SymbolHash::of("topic"),
+            parent: repo.intern("technical/app/usage").unwrap(),
+            title: "用法".to_owned(),
+            body: body_hash,
+        });
+        let topic_hash = topic.save(&repo).unwrap();
+        let mut usage = Object::DocumentParagraphList(DocumentParagraphList {
+            qname: repo.intern("technical/app/usage").unwrap(),
+            name: SymbolHash::of("usage"),
+            parent: qname,
+            items: vec![topic_hash],
+        });
+        let usage_hash = usage.save(&repo).unwrap();
+
+        let mut output = repo.create_object(1, ObjectKind::TechnicalSystem).unwrap();
+        let zero = ObjectHash::ZERO;
+        let mut hasher = ObjectHasher::new(ObjectKind::TechnicalSystem, 1);
+        for value in [qname, SymbolHash::of("app"), SymbolHash::of("technical")] {
+            output.symbol(value);
+            hasher.symbol(value);
+        }
+        for value in [zero; 6] {
+            output.object(value);
+            hasher.hash(value);
+        }
+        output.object(responsibilities_hash);
+        hasher.hash(responsibilities_hash);
+        for value in [zero; 7] {
+            output.object(value);
+            hasher.hash(value);
+        }
+        output.object(usage_hash);
+        hasher.hash(usage_hash);
+        output.object(zero);
+        hasher.hash(zero);
+        let hash = ObjectHash(hasher.finish());
+        output.commit(hash).unwrap();
+
+        let loaded = Object::load(&repo, hash).unwrap();
+        let Object::TechnicalSystem(system) = loaded else {
+            panic!("not a technical system");
+        };
+        assert_eq!(system.responsibilities(), ["承担交付职责。"]);
+        assert_eq!(system.usage().items().len(), 1);
+        assert_eq!(system.usage().items()[0].title(), "用法");
+        assert_eq!(system.usage().items()[0].body().items(), ["用法段落。"]);
+    }
 }
 
 impl ObjectCodec for InteractionRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        if input.version() != 1 { bail!("unsupported InteractionRoot version {}", input.version()); }
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionRoot version {}", input.version());
+        }
         self.qname = input.symbol()?;
         self.name = input.symbol()?;
         self.parent = input.symbol()?;
@@ -3218,91 +3756,160 @@ impl ObjectCodec for InteractionRoot {
 impl InteractionRoot {
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::InteractionRoot, version);
-        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
-        object.hash(self.system); object.hash(self.flow); object.finish()
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.hash(self.system);
+        object.hash(self.flow);
+        object.finish()
     }
 }
 
 impl ObjectCodec for InteractionSystemRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        if input.version() != 1 { bail!("unsupported InteractionSystemRoot version {}", input.version()); }
-        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
-        self.systems = input.objects()?; Ok(())
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionSystemRoot version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.systems = input.objects()?;
+        Ok(())
     }
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
-        output.objects(&self.systems); Ok(hash)
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.systems);
+        Ok(hash)
     }
 }
 impl InteractionSystemRoot {
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::InteractionSystemRoot, version);
-        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
-        object.objects(&self.systems); object.finish()
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.systems);
+        object.finish()
     }
 }
 
 impl ObjectCodec for InteractionFlowRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        if input.version() != 1 { bail!("unsupported InteractionFlowRoot version {}", input.version()); }
-        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
-        self.directories = input.objects()?; self.flows = input.objects()?; Ok(())
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionFlowRoot version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.directories = input.objects()?;
+        self.flows = input.objects()?;
+        Ok(())
     }
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
-        output.objects(&self.directories); output.objects(&self.flows); Ok(hash)
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.directories);
+        output.objects(&self.flows);
+        Ok(hash)
     }
 }
 impl InteractionFlowRoot {
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::InteractionFlowRoot, version);
-        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
-        object.objects(&self.directories); object.objects(&self.flows); object.finish()
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.directories);
+        object.objects(&self.flows);
+        object.finish()
     }
 }
 
 impl ObjectCodec for InteractionFlowDirectory {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        if input.version() != 1 { bail!("unsupported InteractionFlowDirectory version {}", input.version()); }
-        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
-        self.directories = input.objects()?; self.flows = input.objects()?; Ok(())
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionFlowDirectory version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.directories = input.objects()?;
+        self.flows = input.objects()?;
+        Ok(())
     }
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
-        output.objects(&self.directories); output.objects(&self.flows); Ok(hash)
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.directories);
+        output.objects(&self.flows);
+        Ok(hash)
     }
 }
 impl InteractionFlowDirectory {
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::InteractionFlowDirectory, version);
-        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
-        object.objects(&self.directories); object.objects(&self.flows); object.finish()
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.directories);
+        object.objects(&self.flows);
+        object.finish()
     }
 }
 
 impl ObjectCodec for InteractionSystem {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
-        if input.version() != 1 { bail!("unsupported InteractionSystem version {}", input.version()); }
-        self.qname = input.symbol()?; self.name = input.symbol()?; self.parent = input.symbol()?;
-        self.requirement_system = input.symbol()?; self.medium = input.u8()?;
-        self.top_level = input.objects()?; self.entry = input.symbol()?; Ok(())
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionSystem version {}", input.version());
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.requirement_system = input.symbol()?;
+        self.medium = input.u8()?;
+        self.top_level = input.objects()?;
+        self.entry = input.symbol()?;
+        Ok(())
     }
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname); output.symbol(self.name); output.symbol(self.parent);
-        output.symbol(self.requirement_system); output.u8(self.medium);
-        output.objects(&self.top_level); output.symbol(self.entry); Ok(hash)
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.symbol(self.requirement_system);
+        output.u8(self.medium);
+        output.objects(&self.top_level);
+        output.symbol(self.entry);
+        Ok(hash)
     }
 }
 impl InteractionSystem {
     fn compute_object_hash(&self, version: u8) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::InteractionSystem, version);
-        object.symbol(self.qname); object.symbol(self.name); object.symbol(self.parent);
-        object.symbol(self.requirement_system); object.u8(self.medium);
-        object.objects(&self.top_level); object.symbol(self.entry); object.finish()
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.symbol(self.requirement_system);
+        object.u8(self.medium);
+        object.objects(&self.top_level);
+        object.symbol(self.entry);
+        object.finish()
     }
 }
 
@@ -3329,11 +3936,10 @@ fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
     }
 }
 
-
 impl ObjectCodec for InteractionElement {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
-            1 | 2 => {}
+            1 | 2 | 3 => {}
             version => bail!("unsupported InteractionElement version {version}"),
         }
         let version = input.version();
@@ -3344,8 +3950,10 @@ impl ObjectCodec for InteractionElement {
         self.common.position = input.text()?;
         self.common.notes = read_texts(input)?;
         self.common.children = input.objects()?;
-        if version >= 2 {
-            self.common.ui_mockups = input.object()?;
+        if version == 3 {
+            self.common.ui_mockups = read_topics(input)?;
+        } else if version == 2 {
+            self.common.ui_mockups = legacy_topics(store, input.object()?)?;
         }
         let kind = InteractionElementKind::from_tag(input.u8()?)
             .ok_or_else(|| anyhow::anyhow!("invalid InteractionElement kind tag"))?;
@@ -3353,6 +3961,12 @@ impl ObjectCodec for InteractionElement {
         Ok(())
     }
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 3 {
+            bail!(
+                "InteractionElement v{} is read-only; save it as v3",
+                output.version()
+            );
+        }
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.common.qname);
         output.symbol(self.common.name);
@@ -3361,7 +3975,7 @@ impl ObjectCodec for InteractionElement {
         output.text(&self.common.position);
         write_texts(output, &self.common.notes);
         output.objects(&self.common.children);
-        output.object(self.common.ui_mockups);
+        write_topics(output, &self.common.ui_mockups);
         output.u8(self.data.kind().tag());
         output.text(&self.data.to_json());
         Ok(hash)
@@ -3377,8 +3991,8 @@ impl InteractionElement {
         object.text(&self.common.position);
         hash_texts(&mut object, &self.common.notes);
         object.objects(&self.common.children);
-        if version >= 2 {
-            object.hash(self.common.ui_mockups.0);
+        if version >= 3 {
+            object.topics(&self.common.ui_mockups);
         }
         object.u8(self.data.kind().tag());
         object.text(&self.data.to_json());
@@ -3387,7 +4001,7 @@ impl InteractionElement {
 }
 
 impl ObjectCodec for InteractionFlow {
-    fn load_into(&mut self, input: &mut dyn InputObject) -> Result<()> {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
         if input.version() != 1 {
             bail!("unsupported InteractionFlow version {}", input.version());
         }

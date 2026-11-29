@@ -11,14 +11,24 @@
   SourceSpan        文件路径 + start + end
   GitCommit         源码 Git commit
 
-文档字段目标类型：
+文档字段存储类型：
 
   position, prototype, returns, app_form      DocumentText
-  responsibilities, features, needs, ...      DocumentList
-  usage, design_points, scenarios, ...        DocumentParagraphList
+  responsibilities, features, needs, ...      内联字符串列表（JSON 字符串数组）
+  usage, design_points, ui_mockups, ...       内联 topic 列表
+  explanation                                 内联段落列表（JSON 字符串数组）
+  narrative, document                         DocumentParagraphList
   flow                                        DocumentMermaid
 
-DocumentParagraphList 的元素可以是：
+内联 topic 列表的 JSON 形状：
+
+  [{"title": "标题", "body": ["第一段", "第二段"]}]
+
+视觉稿 topic 也可以带一张图片：
+
+  [{"title": "默认", "body": [], "image": "interaction/.../image/..."}]
+
+DocumentParagraphList 仍用于文档正文，其元素可以是：
 
   DocumentText
   DocumentList

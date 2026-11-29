@@ -4,10 +4,12 @@
 //! the model protocol, provider calls, tool loop and message history.
 
 use crate::{
-    ContextBundle, DeterministicMode, RunError, Shell, ToolRegistry, codesummary, design_baseline,
-    deterministic, interaction_design, interaction_merge_request, requirement_content_review,
-    requirement_definition_review, requirement_merge_request, requirement_style_review,
-    requirements_analysis, ui_design, ui_design_merge_request,
+    ContextBundle, DeterministicMode, RunError, Shell, ToolRegistry, architecture_merge_request,
+    architecture_quality, code_develop, code_quality, codesummary, design_baseline,
+    detail_merge_request, detail_quality, deterministic, integration_test, interaction_design,
+    interaction_merge_request, interaction_quality, requirement_content_review,
+    requirement_definition_review, requirement_merge_request, requirement_quality,
+    requirement_style_review, requirements_analysis, visual_design_merge_request, visual_quality,
 };
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
@@ -77,20 +79,39 @@ pub struct AgentRuntime {
 
 enum RuntimeMode {
     Generic,
+    CodeDevelop,
+    CodeQualityReview(u8),
+    CodeQualityFinalize,
+    IntegrationTestFinalize,
     CodeSummary,
     RequirementAnalysis,
     RequirementDefinitionReview,
     RequirementContentReview,
     RequirementStyleReview,
+    RequirementQualityDesign,
+    RequirementQualityReview(u8),
+    RequirementQualityFinalize,
     RequirementsMergeRequest,
     InteractionDesign,
+    InteractionQualityDesign,
+    InteractionQualityReview(u8),
+    InteractionQualityFinalize,
     InteractionDefinitionReview,
     InteractionContentReview,
     InteractionStyleReview,
     InteractionMergeRequest,
-    UiDesign,
-    UiReview,
-    UiMergeRequest,
+    VisualQualityDesign,
+    VisualQualityReview(u8),
+    VisualQualityFinalize,
+    VisualDesignMergeRequest,
+    ArchitectureQualityDesign,
+    ArchitectureQualityReview(u8),
+    ArchitectureQualityFinalize,
+    ArchitectureMergeRequest,
+    DetailQualityDesign,
+    DetailQualityReview(u8),
+    DetailQualityFinalize,
+    DetailMergeRequest,
     Deterministic(DeterministicMode),
     Hybrid(DeterministicMode),
     DesignBaseline { state_dir: PathBuf },
@@ -103,6 +124,52 @@ impl AgentRuntime {
             tools,
             shell: None,
             mode: RuntimeMode::Generic,
+        }
+    }
+
+    pub fn new_code_develop(model: Arc<dyn ModelGateway>, tools: Arc<ToolRegistry>) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::CodeDevelop,
+        }
+    }
+
+    pub fn new_code_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::CodeQualityReview(level),
+        }
+    }
+
+    pub fn new_code_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::CodeQualityFinalize,
+        }
+    }
+
+    pub fn new_integration_test_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::IntegrationTestFinalize,
         }
     }
 
@@ -196,6 +263,43 @@ impl AgentRuntime {
         }
     }
 
+    pub fn new_interaction_quality_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::InteractionQualityDesign,
+        }
+    }
+
+    pub fn new_interaction_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::InteractionQualityReview(level),
+        }
+    }
+
+    pub fn new_interaction_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::InteractionQualityFinalize,
+        }
+    }
+
     pub fn new_interaction_definition_review(
         model: Arc<dyn ModelGateway>,
         tools: Arc<ToolRegistry>,
@@ -247,33 +351,7 @@ impl AgentRuntime {
         }
     }
 
-    pub fn new_ui_design(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::UiDesign,
-        }
-    }
-
-    pub fn new_ui_review(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::UiReview,
-        }
-    }
-
-    pub fn new_ui_merge_request(
+    pub fn new_requirement_quality_design(
         model: Arc<dyn ModelGateway>,
         tools: Arc<ToolRegistry>,
     ) -> Self {
@@ -281,7 +359,179 @@ impl AgentRuntime {
             model,
             tools,
             shell: None,
-            mode: RuntimeMode::UiMergeRequest,
+            mode: RuntimeMode::RequirementQualityDesign,
+        }
+    }
+
+    pub fn new_requirement_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::RequirementQualityReview(level),
+        }
+    }
+
+    pub fn new_requirement_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::RequirementQualityFinalize,
+        }
+    }
+
+    pub fn new_visual_quality_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::VisualQualityDesign,
+        }
+    }
+
+    pub fn new_visual_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::VisualQualityReview(level),
+        }
+    }
+
+    pub fn new_visual_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::VisualQualityFinalize,
+        }
+    }
+
+    pub fn new_architecture_quality_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::ArchitectureQualityDesign,
+        }
+    }
+
+    pub fn new_architecture_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::ArchitectureQualityReview(level),
+        }
+    }
+
+    pub fn new_architecture_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::ArchitectureQualityFinalize,
+        }
+    }
+
+    pub fn new_architecture_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::ArchitectureMergeRequest,
+        }
+    }
+
+    pub fn new_detail_quality_design(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::DetailQualityDesign,
+        }
+    }
+
+    pub fn new_detail_quality_review(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+        level: u8,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::DetailQualityReview(level),
+        }
+    }
+
+    pub fn new_detail_quality_finalize(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::DetailQualityFinalize,
+        }
+    }
+
+    pub fn new_detail_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::DetailMergeRequest,
+        }
+    }
+
+    pub fn new_visual_design_merge_request(
+        model: Arc<dyn ModelGateway>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            model,
+            tools,
+            shell: None,
+            mode: RuntimeMode::VisualDesignMergeRequest,
         }
     }
 
@@ -329,6 +579,27 @@ impl AgentRuntime {
 
     pub async fn run(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
         match &self.mode {
+            RuntimeMode::CodeDevelop => {
+                code_develop::run(Arc::clone(&self.model), Arc::clone(&self.tools), request).await
+            }
+            RuntimeMode::CodeQualityReview(level) => {
+                let system = request.system_prompt.clone();
+                code_quality::run_review(
+                    *level,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                    &system,
+                    include_str!("../prompts/code-quality/review.user.md"),
+                )
+                .await
+            }
+            RuntimeMode::CodeQualityFinalize => {
+                code_quality::run_finalize(Arc::clone(&self.tools), request).await
+            }
+            RuntimeMode::IntegrationTestFinalize => {
+                integration_test::run_finalize(&self.tools, request).await
+            }
             RuntimeMode::Generic => self.run_generic(request).await,
             RuntimeMode::CodeSummary => self.run_codesummary(request).await,
             RuntimeMode::RequirementAnalysis => {
@@ -367,6 +638,26 @@ impl AgentRuntime {
                 )
                 .await
             }
+            RuntimeMode::RequirementQualityDesign => {
+                requirement_quality::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementQualityReview(level) => {
+                requirement_quality::run_review(
+                    *level,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::RequirementQualityFinalize => {
+                requirement_quality::run_finalize(Arc::clone(&self.tools), request).await
+            }
             RuntimeMode::RequirementsMergeRequest => {
                 requirement_merge_request::run(&self.tools, request).await
             }
@@ -378,6 +669,26 @@ impl AgentRuntime {
                     request,
                 )
                 .await
+            }
+            RuntimeMode::InteractionQualityDesign => {
+                interaction_quality::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionQualityReview(level) => {
+                interaction_quality::run_review(
+                    *level,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::InteractionQualityFinalize => {
+                interaction_quality::run_finalize(Arc::clone(&self.tools), request).await
             }
             RuntimeMode::InteractionDefinitionReview => {
                 interaction_design::run_review(
@@ -412,26 +723,74 @@ impl AgentRuntime {
             RuntimeMode::InteractionMergeRequest => {
                 interaction_merge_request::run(&self.tools, request).await
             }
-            RuntimeMode::UiDesign => {
-                ui_design::run_design(
+            RuntimeMode::VisualQualityDesign => {
+                visual_quality::run_design(
                     Arc::clone(&self.model),
                     Arc::clone(&self.tools),
-                    self.shell.clone(),
                     request,
                 )
                 .await
             }
-            RuntimeMode::UiReview => {
-                ui_design::run_review(
+            RuntimeMode::VisualQualityReview(level) => {
+                visual_quality::run_review(
+                    *level,
                     Arc::clone(&self.model),
                     Arc::clone(&self.tools),
-                    self.shell.clone(),
                     request,
                 )
                 .await
             }
-            RuntimeMode::UiMergeRequest => {
-                ui_design_merge_request::run(&self.tools, request).await
+            RuntimeMode::VisualQualityFinalize => {
+                visual_quality::run_finalize(Arc::clone(&self.tools), request).await
+            }
+            RuntimeMode::ArchitectureQualityDesign => {
+                architecture_quality::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::ArchitectureQualityReview(level) => {
+                architecture_quality::run_review(
+                    *level,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::ArchitectureQualityFinalize => {
+                architecture_quality::run_finalize(Arc::clone(&self.tools), request).await
+            }
+            RuntimeMode::ArchitectureMergeRequest => {
+                architecture_merge_request::run(&self.tools, request).await
+            }
+            RuntimeMode::DetailQualityDesign => {
+                detail_quality::run_design(
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::DetailQualityReview(level) => {
+                detail_quality::run_review(
+                    *level,
+                    Arc::clone(&self.model),
+                    Arc::clone(&self.tools),
+                    request,
+                )
+                .await
+            }
+            RuntimeMode::DetailQualityFinalize => {
+                detail_quality::run_finalize(Arc::clone(&self.tools), request).await
+            }
+            RuntimeMode::DetailMergeRequest => {
+                detail_merge_request::run(&self.tools, request).await
+            }
+            RuntimeMode::VisualDesignMergeRequest => {
+                visual_design_merge_request::run(&self.tools, request).await
             }
             RuntimeMode::Deterministic(mode) => {
                 deterministic::run(*mode, &self.tools, self.shell.as_ref(), request).await

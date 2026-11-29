@@ -3,11 +3,15 @@
 //! The public node wraps a child graph:
 //!
 //! ```text
-//! add --(object changes)--> commit (LLM) -> commit check -> push -> done
-//!  |                                                        ^
-//!  +----------------(comments only)-------------------------+
-//!  |
-//!  +-------------------------------------------------------> failed
+//! add --(object changes)--> commit (LLM) -> commit check --> pull --rebase
+//!  |                                                             |
+//!  +----------------(comments only)------------------------------+
+//!                                                                |
+//!                        +----------------(no conflict)----------+
+//!                        v
+//!                      push -> done
+//!  conflict -----------^
+//!  pull --rebase --manual -> conflict resolver (LLM) -> push
 //! ```
 //!
 //! The LLM node writes and executes the commit message only when there are
@@ -16,20 +20,25 @@
 //! reports a malformed or pessimistic result. Comment-only runs skip the commit
 //! and still push so comments reach the remote. The push node verifies that no
 //! staged or unstaged object changes remain.
+//!
+//! Every push is preceded by `arche pull --rebase`. When the rebase conflicts,
+//! the local work is preserved with `arche pull --rebase --manual` and a second
+//! LLM node reapplies the local changes on top of the remote tip before push.
 
-use crate::{Shell, ShellOutput};
+use crate::tool_shell::{ShellResult, call_shell, command_error, quote};
 use async_trait::async_trait;
 use graph_agent::{
     Context, Graph, GraphError, GraphNode, LlmConfig, LlmNode, LlmParams, ModelProfileRef, Node,
     NodeError, PromptTemplate, TransitionIndex,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::time::Duration;
 
 const ADD_NODE: &str = "arche_upload_add";
 const COMMIT_NODE: &str = "arche_upload_commit";
 const COMMIT_CHECK_NODE: &str = "arche_upload_commit_check";
+const PULL_NODE: &str = "arche_upload_pull";
+const CONFLICT_NODE: &str = "arche_upload_conflict";
 const PUSH_NODE: &str = "arche_upload_push";
 const DONE_EXIT: &str = "done";
 const FAILED_EXIT: &str = "failed";
@@ -43,35 +52,34 @@ pub struct ArcheUploadNode {
 }
 
 impl ArcheUploadNode {
-    pub fn new(shell: Arc<dyn Shell>) -> Result<Self, GraphError> {
+    pub fn new() -> Result<Self, GraphError> {
         let graph = Graph::builder("arche-upload")
             .entry(ADD_NODE)
             .exit(DONE_EXIT)
             .exit(FAILED_EXIT)
-            .node(
-                ADD_NODE,
-                ArcheAddNode {
-                    shell: Arc::clone(&shell),
-                },
-            )
+            .node(ADD_NODE, ArcheAddNode)
             .llm_node(COMMIT_NODE, ArcheCommitNode)
-            .node(
-                COMMIT_CHECK_NODE,
-                ArcheCommitCheckNode {
-                    shell: Arc::clone(&shell),
-                },
-            )
-            .node(PUSH_NODE, ArchePushNode { shell })
+            .node(COMMIT_CHECK_NODE, ArcheCommitCheckNode)
+            .node(PULL_NODE, ArchePullNode)
+            .llm_node(CONFLICT_NODE, ArcheConflictNode)
+            .node(PUSH_NODE, ArchePushNode)
             .edge(ADD_NODE, 0, COMMIT_NODE)
             .edge(ADD_NODE, 1, FAILED_EXIT)
-            .edge(ADD_NODE, 2, PUSH_NODE)
+            .edge(ADD_NODE, 2, PULL_NODE)
             // The commit node is an LLM: it can create the commit and still
             // return malformed or pessimistic JSON. Verify the repository
             // state instead of trusting the model's `ok` field.
             .edge(COMMIT_NODE, 0, COMMIT_CHECK_NODE)
             .edge(COMMIT_NODE, 1, COMMIT_CHECK_NODE)
-            .edge(COMMIT_CHECK_NODE, 0, PUSH_NODE)
+            .edge(COMMIT_CHECK_NODE, 0, PULL_NODE)
             .edge(COMMIT_CHECK_NODE, 1, FAILED_EXIT)
+            // Pull before every push. A clean rebase goes straight to push; a
+            // conflict is handed to the LLM resolver.
+            .edge(PULL_NODE, 0, CONFLICT_NODE)
+            .edge(PULL_NODE, 1, PUSH_NODE)
+            .edge(PULL_NODE, 2, FAILED_EXIT)
+            .edge(CONFLICT_NODE, 0, PUSH_NODE)
+            .edge(CONFLICT_NODE, 1, FAILED_EXIT)
             .edge(PUSH_NODE, 0, DONE_EXIT)
             .edge(PUSH_NODE, 1, FAILED_EXIT)
             .build()?;
@@ -85,15 +93,17 @@ impl ArcheUploadNode {
 #[async_trait]
 impl Node for ArcheUploadNode {
     async fn run(&self, input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
-        ctx.set_llm_config(
-            COMMIT_NODE,
-            LlmConfig {
-                model: ModelProfileRef::new(""),
-                shared_system: PromptTemplate::literal(""),
-                tools: vec!["shell".to_owned()],
-                params: LlmParams::default(),
-            },
-        );
+        for node in [COMMIT_NODE, CONFLICT_NODE] {
+            ctx.set_llm_config(
+                node,
+                LlmConfig {
+                    model: ModelProfileRef::new(""),
+                    shared_system: PromptTemplate::literal(""),
+                    tools: vec!["shell".to_owned()],
+                    params: LlmParams::default(),
+                },
+            );
+        }
         // The commit node must not inherit the writing/review conversation:
         // models tend to keep the previous node's output shape, which caused
         // commits to be reported as `{"message": ...}` instead of `{"ok": ...}`.
@@ -115,17 +125,15 @@ impl Node for ArcheUploadNode {
     }
 }
 
-struct ArcheAddNode {
-    shell: Arc<dyn Shell>,
-}
+struct ArcheAddNode;
 
 #[async_trait]
 impl Node for ArcheAddNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let workspace = workspace(ctx)?;
-        match run_arche(&self.shell, &workspace, "add -A").await {
+        match run_arche(ctx, &workspace, "add -A").await {
             Ok(output) if output.exit_code == Some(0) => {
-                let status = match run_arche(&self.shell, &workspace, "status").await {
+                let status = match run_arche(ctx, &workspace, "status").await {
                     Ok(output) if output.exit_code == Some(0) => parse_status(&output.stdout),
                     Ok(output) => {
                         return Ok(json!({
@@ -144,7 +152,7 @@ impl Node for ArcheAddNode {
                 };
                 let changed = !status.staged.is_empty() || !status.unstaged.is_empty();
                 if changed {
-                    match local_head(&self.shell, &workspace).await {
+                    match local_head(ctx, &workspace).await {
                         Ok(head) => ctx.set_var(HEAD_BEFORE_VAR, head)?,
                         Err(error) => {
                             return Ok(json!({
@@ -226,15 +234,13 @@ impl LlmNode for ArcheCommitNode {
 }
 
 /// Verify that the LLM commit actually happened and left a clean repository.
-struct ArcheCommitCheckNode {
-    shell: Arc<dyn Shell>,
-}
+struct ArcheCommitCheckNode;
 
 #[async_trait]
 impl Node for ArcheCommitCheckNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let workspace = workspace(ctx)?;
-        let status = match run_arche(&self.shell, &workspace, "status").await {
+        let status = match run_arche(ctx, &workspace, "status").await {
             Ok(output) if output.exit_code == Some(0) => parse_status(&output.stdout),
             Ok(output) => {
                 return Ok(json!({
@@ -253,7 +259,7 @@ impl Node for ArcheCommitCheckNode {
                 "unstaged": status.unstaged,
             }));
         }
-        let head = match local_head(&self.shell, &workspace).await {
+        let head = match local_head(ctx, &workspace).await {
             Ok(head) => head,
             Err(error) => return Ok(json!({"ok": false, "error": error})),
         };
@@ -292,15 +298,170 @@ const COMMIT_SYSTEM_PROMPT: &str = include_str!("../prompts/arche-upload/commit.
 
 const COMMIT_USER_PROMPT: &str = include_str!("../prompts/arche-upload/commit.user.md");
 
-struct ArchePushNode {
-    shell: Arc<dyn Shell>,
+/// Pull the current branch with rebase before push.
+///
+/// A non-conflicting rebase (or a no-op pull) reports `conflicted: false` and
+/// goes straight to push. When the rebase reports object conflicts, the node
+/// switches to `--manual`: the local work is saved on a backup branch and the
+/// worktree is reset to the remote tip, ready for the LLM resolver.
+struct ArchePullNode;
+
+#[async_trait]
+impl Node for ArchePullNode {
+    async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
+        let workspace = workspace(ctx)?;
+        let pull = match run_arche(ctx, &workspace, "pull --rebase").await {
+            Ok(output) => output,
+            Err(error) => {
+                return Ok(json!({
+                    "ok": false,
+                    "workspace": workspace,
+                    "error": error,
+                }));
+            }
+        };
+        if pull.exit_code == Some(0) {
+            return Ok(json!({
+                "ok": true,
+                "workspace": workspace,
+                "conflicted": false,
+            }));
+        }
+        let pull_error = command_error("arche pull --rebase", &pull);
+        if !pull_error.contains("rebase conflicts") {
+            return Ok(json!({
+                "ok": false,
+                "workspace": workspace,
+                "error": pull_error,
+            }));
+        }
+
+        // Preserve the local snapshot on a backup branch and reset the
+        // worktree to the remote tip. The LLM node reapplies the local
+        // changes manually: object conflicts need a semantic merge.
+        let manual = match run_arche(ctx, &workspace, "pull --rebase --manual").await {
+            Ok(output) => output,
+            Err(error) => {
+                return Ok(json!({
+                    "ok": false,
+                    "workspace": workspace,
+                    "error": error,
+                }));
+            }
+        };
+        if manual.exit_code != Some(0) {
+            return Ok(json!({
+                "ok": false,
+                "workspace": workspace,
+                "error": command_error("arche pull --rebase --manual", &manual),
+            }));
+        }
+        let backup = manual
+            .stdout
+            .lines()
+            .chain(manual.stderr.lines())
+            .find_map(|line| line.trim().strip_prefix("local work preserved on branch "))
+            .map(str::trim)
+            .filter(|backup| !backup.is_empty());
+        let Some(backup) = backup else {
+            return Ok(json!({
+                "ok": false,
+                "workspace": workspace,
+                "error": "arche pull --rebase --manual did not report a backup branch",
+            }));
+        };
+        let local_changes: Vec<&str> = manual
+            .stdout
+            .lines()
+            .chain(manual.stderr.lines())
+            .find_map(|line| line.trim().strip_prefix("local changes: "))
+            .map(|changes| {
+                changes
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|change| !change.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ctx.set_var("arche_upload_rebase_backup", backup.to_owned())?;
+        Ok(json!({
+            "ok": true,
+            "workspace": workspace,
+            "conflicted": true,
+            "backup": backup,
+            "conflicts": rebase_conflicts(&pull_error),
+            "local_changes": local_changes,
+        }))
+    }
+
+    fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        if output.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(TransitionIndex(2));
+        }
+        Ok(TransitionIndex(
+            if output.get("conflicted").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            },
+        ))
+    }
+
+    fn transition_count(&self) -> usize {
+        3
+    }
 }
+
+fn rebase_conflicts(error: &str) -> String {
+    error
+        .lines()
+        .find_map(|line| line.split_once("rebase conflicts: "))
+        .map(|(_, conflicts)| conflicts.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Reapply the local changes from the rebase backup branch.
+struct ArcheConflictNode;
+
+impl LlmNode for ArcheConflictNode {
+    fn system(&self) -> &PromptTemplate {
+        static TEMPLATE: std::sync::OnceLock<PromptTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| PromptTemplate::literal(CONFLICT_SYSTEM_PROMPT))
+    }
+
+    fn user(&self) -> &PromptTemplate {
+        static TEMPLATE: std::sync::OnceLock<PromptTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            PromptTemplate::parse(CONFLICT_USER_PROMPT).expect("valid conflict prompt")
+        })
+    }
+
+    fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        Ok(TransitionIndex(
+            if output.get("ok").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            },
+        ))
+    }
+
+    fn transition_count(&self) -> usize {
+        2
+    }
+}
+
+const CONFLICT_SYSTEM_PROMPT: &str = include_str!("../prompts/arche-upload/conflict.system.md");
+
+const CONFLICT_USER_PROMPT: &str = include_str!("../prompts/arche-upload/conflict.user.md");
+
+struct ArchePushNode;
 
 #[async_trait]
 impl Node for ArchePushNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let workspace = workspace(ctx)?;
-        let status = match run_arche(&self.shell, &workspace, "status").await {
+        let status = match run_arche(ctx, &workspace, "status").await {
             Ok(output) if output.exit_code == Some(0) => output,
             Ok(output) => {
                 return Ok(json!({
@@ -332,18 +493,18 @@ impl Node for ArchePushNode {
             .var::<bool>("arche_upload_comments_only")
             .unwrap_or(false);
 
-        let local = match local_head(&self.shell, &workspace).await {
+        let local = match local_head(ctx, &workspace).await {
             Ok(hash) => hash,
             Err(error) => return Ok(json!({"ok": false, "error": error})),
         };
-        let remote = match remote_head(&self.shell, &workspace, &status.branch).await {
+        let remote = match remote_head(ctx, &workspace, &status.branch).await {
             Ok(hash) => hash,
             Err(error) => return Ok(json!({"ok": false, "error": error})),
         };
         let ahead = match &remote {
             None => true,
             Some(remote) if remote == &local => false,
-            Some(remote) => match local_history(&self.shell, &workspace).await {
+            Some(remote) => match local_history(ctx, &workspace).await {
                 Ok(history) => history.iter().any(|hash| hash == remote),
                 Err(error) => return Ok(json!({"ok": false, "error": error})),
             },
@@ -359,7 +520,7 @@ impl Node for ArchePushNode {
             }));
         }
 
-        match run_arche(&self.shell, &workspace, "push").await {
+        match run_arche(ctx, &workspace, "push").await {
             Ok(output) if output.exit_code == Some(0) => Ok(json!({
                 "ok": true,
                 "pushed": true,
@@ -429,8 +590,8 @@ fn parse_status(stdout: &str) -> StatusReport {
     report
 }
 
-async fn local_head(shell: &Arc<dyn Shell>, workspace: &str) -> Result<String, String> {
-    let output = run_arche(shell, workspace, "log --limit 1").await?;
+async fn local_head(ctx: &mut Context, workspace: &str) -> Result<String, String> {
+    let output = run_arche(ctx, workspace, "log --limit 1").await?;
     if output.exit_code != Some(0) {
         return Err(command_error("arche log --limit 1", &output));
     }
@@ -438,12 +599,12 @@ async fn local_head(shell: &Arc<dyn Shell>, workspace: &str) -> Result<String, S
 }
 
 async fn remote_head(
-    shell: &Arc<dyn Shell>,
+    ctx: &mut Context,
     workspace: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
     let path = format!("{workspace}/.arche/refs/remotes/origin/{branch}");
-    let output = run_shell(shell, format!("cat {}", q(&path))).await?;
+    let output = run_shell(ctx, format!("cat {}", quote(&path))).await?;
     if output.exit_code != Some(0) {
         return Ok(None);
     }
@@ -455,8 +616,8 @@ async fn remote_head(
     }
 }
 
-async fn local_history(shell: &Arc<dyn Shell>, workspace: &str) -> Result<Vec<String>, String> {
-    let output = run_arche(shell, workspace, "log --limit 10000").await?;
+async fn local_history(ctx: &mut Context, workspace: &str) -> Result<Vec<String>, String> {
+    let output = run_arche(ctx, workspace, "log --limit 10000").await?;
     if output.exit_code != Some(0) {
         return Err(command_error("arche log --limit 10000", &output));
     }
@@ -486,50 +647,30 @@ fn workspace(ctx: &Context) -> Result<String, NodeError> {
 }
 
 async fn run_arche(
-    shell: &Arc<dyn Shell>,
+    ctx: &mut Context,
     workspace: &str,
     args: impl AsRef<str>,
-) -> Result<ShellOutput, String> {
+) -> Result<ShellResult, String> {
     run_shell(
-        shell,
-        format!("cd {} && arche {}", q(workspace), args.as_ref()),
+        ctx,
+        format!("cd {} && arche {}", quote(workspace), args.as_ref()),
     )
     .await
 }
 
-async fn run_shell(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, String> {
-    match tokio::time::timeout(TIMEOUT, shell.exec(&command)).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(error.to_string()),
+async fn run_shell(ctx: &mut Context, command: String) -> Result<ShellResult, String> {
+    match tokio::time::timeout(TIMEOUT, call_shell(ctx, &command)).await {
+        Ok(result) => result,
         Err(_) => Err(format!("shell command timed out: {command}")),
     }
-}
-
-fn command_error(command: &str, output: &ShellOutput) -> String {
-    let mut text = format!("{command} failed");
-    if let Some(code) = output.exit_code {
-        text.push_str(&format!(" (exit {code})"));
-    }
-    if !output.stdout.trim().is_empty() {
-        text.push('\n');
-        text.push_str(output.stdout.trim());
-    }
-    if !output.stderr.trim().is_empty() {
-        text.push('\n');
-        text.push_str(output.stderr.trim());
-    }
-    text
-}
-
-fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ToolError;
-    use std::sync::Mutex;
+    use crate::{Shell, ShellOutput, ShellTool, ToolError};
+    use graph_agent::ToolRegistry;
+    use std::sync::{Arc, Mutex};
 
     struct FakeShell {
         commands: Mutex<Vec<String>>,
@@ -587,6 +728,14 @@ mod tests {
         ctx
     }
 
+    fn context_with(shell: Arc<FakeShell>) -> Context {
+        let mut ctx = context();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ShellTool::new(shell))).unwrap();
+        ctx.set_tool_registry(Arc::new(registry));
+        ctx
+    }
+
     #[tokio::test]
     async fn add_stages_everything() {
         let shell = FakeShell::new(|command| {
@@ -603,20 +752,15 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheAddNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArcheAddNode;
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
         assert_eq!(result["ok"], true);
         assert_eq!(result["workspace"], "/home/project");
         assert_eq!(result["changed"], true);
-        assert_eq!(
-            ctx.var::<String>(HEAD_BEFORE_VAR).unwrap(),
-            "aaaa"
-        );
+        assert_eq!(ctx.var::<String>(HEAD_BEFORE_VAR).unwrap(), "aaaa");
         assert_eq!(node.to(&result, &ctx).unwrap(), TransitionIndex(0));
         assert_eq!(
             shell.commands(),
@@ -637,10 +781,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheAddNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArcheAddNode;
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -653,15 +795,124 @@ mod tests {
     #[tokio::test]
     async fn add_failure_goes_to_failed() {
         let shell = FakeShell::new(|_| output(1, "no such repository"));
-        let node = ArcheAddNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArcheAddNode;
+        let mut ctx = context_with(shell);
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
         assert_eq!(result["ok"], false);
         assert_eq!(node.to(&result, &ctx).unwrap(), TransitionIndex(1));
+    }
+
+    fn output_err(code: i32, stdout: &str, stderr: &str) -> ShellOutput {
+        ShellOutput {
+            exit_code: Some(code),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_without_conflict_goes_to_push() {
+        let shell = FakeShell::new(|_| output(0, ""));
+        let node = ArchePullNode;
+        let mut ctx = context_with(shell.clone());
+
+        let result = node.run(Value::Null, &mut ctx).await.unwrap();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["conflicted"], false);
+        assert_eq!(node.to(&result, &ctx).unwrap(), TransitionIndex(1));
+        assert_eq!(
+            shell.commands(),
+            vec!["cd '/home/project' && arche pull --rebase"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_conflict_preserves_local_work_for_the_resolver() {
+        let shell = FakeShell::new(|command| {
+            if command == "cd '/home/project' && arche pull --rebase --manual" {
+                output_err(
+                    0,
+                    "local work preserved on branch rebase-backup/main-123\n\
+                     local changes: requirement/user/alice, requirement/story/main\n\
+                     worktree reset to origin\n",
+                    "",
+                )
+            } else if command == "cd '/home/project' && arche pull --rebase" {
+                output_err(
+                    1,
+                    "",
+                    "Error: rebase conflicts: requirement/user/alice, requirement/story/main\n",
+                )
+            } else {
+                output(1, "unexpected command")
+            }
+        });
+        let node = ArchePullNode;
+        let mut ctx = context_with(shell.clone());
+
+        let result = node.run(Value::Null, &mut ctx).await.unwrap();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["conflicted"], true);
+        assert_eq!(result["backup"], "rebase-backup/main-123");
+        assert_eq!(
+            result["conflicts"],
+            "requirement/user/alice, requirement/story/main"
+        );
+        assert_eq!(result["local_changes"][0], "requirement/user/alice");
+        assert_eq!(result["local_changes"][1], "requirement/story/main");
+        assert_eq!(
+            ctx.var::<String>("arche_upload_rebase_backup").unwrap(),
+            "rebase-backup/main-123"
+        );
+        assert_eq!(node.to(&result, &ctx).unwrap(), TransitionIndex(0));
+        assert_eq!(
+            shell.commands(),
+            vec![
+                "cd '/home/project' && arche pull --rebase",
+                "cd '/home/project' && arche pull --rebase --manual",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_failure_other_than_conflict_goes_to_failed() {
+        let shell = FakeShell::new(|_| {
+            output_err(
+                1,
+                "",
+                "index or worktree has local changes; commit or reset first\n",
+            )
+        });
+        let node = ArchePullNode;
+        let mut ctx = context_with(shell.clone());
+
+        let result = node.run(Value::Null, &mut ctx).await.unwrap();
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(node.to(&result, &ctx).unwrap(), TransitionIndex(2));
+        assert_eq!(
+            shell.commands(),
+            vec!["cd '/home/project' && arche pull --rebase"]
+        );
+    }
+
+    #[test]
+    fn conflict_output_selects_the_resolver_or_failed() {
+        let node = ArcheConflictNode;
+        let ctx = context();
+        assert_eq!(
+            node.to(&json!({"ok": true}), &ctx).unwrap(),
+            TransitionIndex(0)
+        );
+        assert_eq!(
+            node.to(&json!({"ok": false}), &ctx).unwrap(),
+            TransitionIndex(1)
+        );
+        assert_eq!(node.transition_count(), 2);
     }
 
     #[tokio::test]
@@ -677,10 +928,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArchePushNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArchePushNode;
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -708,10 +957,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArchePushNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArchePushNode;
+        let mut ctx = context_with(shell.clone());
         ctx.set_var("arche_upload_comments_only", true).unwrap();
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
@@ -740,10 +987,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArchePushNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArchePushNode;
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -777,10 +1022,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArchePushNode {
-            shell: shell.clone(),
-        };
-        let mut ctx = context();
+        let node = ArchePushNode;
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -805,8 +1048,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheCommitCheckNode { shell };
-        let mut ctx = context();
+        let node = ArcheCommitCheckNode;
+        let mut ctx = context_with(shell);
         ctx.set_var(HEAD_BEFORE_VAR, "aaaa".to_owned()).unwrap();
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
@@ -830,8 +1073,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheCommitCheckNode { shell };
-        let mut ctx = context();
+        let node = ArcheCommitCheckNode;
+        let mut ctx = context_with(shell);
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -850,8 +1093,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheCommitCheckNode { shell };
-        let mut ctx = context();
+        let node = ArcheCommitCheckNode;
+        let mut ctx = context_with(shell);
         ctx.set_var(HEAD_BEFORE_VAR, "aaaa".to_owned()).unwrap();
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
@@ -879,8 +1122,7 @@ mod tests {
 
     #[test]
     fn upload_graph_builds() {
-        let shell = FakeShell::new(|_| output(0, ""));
-        let node = ArcheUploadNode::new(shell).unwrap();
+        let node = ArcheUploadNode::new().unwrap();
         assert_eq!(node.transition_count(), 2);
     }
 
@@ -900,8 +1142,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheUploadNode::new(shell).unwrap();
-        let mut ctx = context();
+        let node = ArcheUploadNode::new().unwrap();
+        let mut ctx = context_with(shell);
         let mut history = graph_agent::History::default();
         history.push(graph_agent::LlmMessage::user("parent conversation"));
         ctx.replace_history(history);
@@ -931,8 +1173,8 @@ mod tests {
                 output(0, "")
             }
         });
-        let node = ArcheUploadNode::new(shell).unwrap();
-        let mut ctx = context();
+        let node = ArcheUploadNode::new().unwrap();
+        let mut ctx = context_with(shell);
 
         // The commit LLM node has no runtime in this context, so the child
         // graph errors and GraphNode must turn it into the failed result.

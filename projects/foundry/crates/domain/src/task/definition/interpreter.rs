@@ -31,6 +31,7 @@ impl DefinitionWorkflow {
     }
 }
 
+#[async_trait::async_trait]
 impl TaskWorkflow for DefinitionWorkflow {
     fn id(&self) -> &str {
         &self.id
@@ -40,14 +41,19 @@ impl TaskWorkflow for DefinitionWorkflow {
         Some(&self.body)
     }
 
-    fn on_event(&self, ctx: &mut WorkflowContext<'_>, event: TaskEvent) -> Result<(), TaskError> {
+    async fn on_event(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        event: TaskEvent,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
         match event {
             TaskEvent::Created => {
                 ctx.init_task_variables(&self.body.vars);
                 let Some(initial) = self.body.initial_stage.as_deref() else {
                     return Ok(());
                 };
-                ctx.enter_stage(initial)?;
+                ctx.enter_stage(initial, reborrow(&mut conn)).await?;
                 let Some(stage) = self.stage(initial) else {
                     return Err(TaskError::UnknownStage(initial.to_string()));
                 };
@@ -59,9 +65,11 @@ impl TaskWorkflow for DefinitionWorkflow {
                         action,
                         EventAccess::Event(EventKind::TaskCreated.field_set()),
                         None,
-                    )?;
+                        reborrow(&mut conn),
+                    )
+                    .await?;
                 }
-                evaluate_transitions(ctx, &self.body, stage)?;
+                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
             }
             TaskEvent::Operation {
                 operation,
@@ -88,8 +96,10 @@ impl TaskWorkflow for DefinitionWorkflow {
                     &spec.action,
                     EventAccess::Operation,
                     Some(EventData::Operation { actor: actor_id }),
-                )?;
-                evaluate_transitions(ctx, &self.body, stage)?;
+                    reborrow(&mut conn),
+                )
+                .await?;
+                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
             }
             TaskEvent::ActorBound { .. } => {
                 ctx.refresh_active_actors()?;
@@ -104,7 +114,9 @@ impl TaskWorkflow for DefinitionWorkflow {
                     Some(EventData::TaskStateChanged {
                         state: state.as_str(),
                     }),
-                )?;
+                    reborrow(&mut conn),
+                )
+                .await?;
             }
             TaskEvent::ChildCreated {
                 child_id,
@@ -120,7 +132,9 @@ impl TaskWorkflow for DefinitionWorkflow {
                         workflow: child_workflow.as_str(),
                         title: &child_title,
                     }),
-                )?;
+                    reborrow(&mut conn),
+                )
+                .await?;
             }
             TaskEvent::ChildStateChanged {
                 child_id,
@@ -139,7 +153,9 @@ impl TaskWorkflow for DefinitionWorkflow {
                         state: child_state.as_str(),
                         result,
                     }),
-                )?;
+                    reborrow(&mut conn),
+                )
+                .await?;
             }
             TaskEvent::DispatchRequested => {}
             TaskEvent::Reevaluate => {
@@ -152,7 +168,7 @@ impl TaskWorkflow for DefinitionWorkflow {
                 let Some(stage) = self.stage(name.as_str()) else {
                     return Ok(());
                 };
-                evaluate_transitions(ctx, &self.body, stage)?;
+                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
             }
         }
         Ok(())
@@ -160,11 +176,12 @@ impl TaskWorkflow for DefinitionWorkflow {
 }
 
 impl DefinitionWorkflow {
-    fn handle_event(
+    async fn handle_event(
         &self,
         ctx: &mut WorkflowContext<'_>,
         kind: EventKind,
         event: Option<EventData<'_>>,
+        mut conn: Option<&mut sqlx::PgConnection>,
     ) -> Result<(), TaskError> {
         let Some(name) = ctx.task().stage.clone() else {
             return Ok(());
@@ -182,9 +199,18 @@ impl DefinitionWorkflow {
             action,
             EventAccess::Event(kind.field_set()),
             event,
-        )?;
-        evaluate_transitions(ctx, &self.body, stage)
+            reborrow(&mut conn),
+        )
+        .await?;
+        evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await
     }
+}
+
+/// Lend the caller's connection to one workflow call without consuming it.
+fn reborrow<'a>(
+    conn: &'a mut Option<&mut sqlx::PgConnection>,
+) -> Option<&'a mut sqlx::PgConnection> {
+    conn.as_mut().map(|conn| &mut **conn)
 }
 
 fn event_action(stage: &WorkflowStage, kind: EventKind) -> Option<&str> {
@@ -241,13 +267,14 @@ fn store_values(
     *ctx.stage_variables_mut() = stage_values;
 }
 
-fn run_script(
+async fn run_script(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
     stage: &WorkflowStage,
     source: &str,
     access: EventAccess,
     event: Option<EventData<'_>>,
+    mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
     let variables = script_variables(body, stage);
     let roles = role_names(ctx.workflow());
@@ -266,14 +293,16 @@ fn run_script(
     let mut values = merged_values(ctx);
     let result = {
         let active = |role: &str| ctx.active_actors(role);
-        let context = RuntimeContext {
+        let mut context = RuntimeContext {
+            task_id: ctx.task().id,
             task_state: ctx.task().state.as_str(),
             task_title: &ctx.task().title,
             active_actors: &active,
             children: ctx.children(),
+            conn: reborrow(&mut conn),
             event,
         };
-        run_action(&compiled, &mut values, &context)
+        run_action(&compiled, &mut values, &mut context).await
     };
     store_values(ctx, body, stage, &values);
     let issues = result.map_err(|error| TaskError::Workflow(error.to_string()))?;
@@ -283,10 +312,11 @@ fn run_script(
     Ok(())
 }
 
-fn evaluate_transitions(
+async fn evaluate_transitions(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
     stage: &WorkflowStage,
+    mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
     let variables = script_variables(body, stage);
     let roles = role_names(ctx.workflow());
@@ -305,14 +335,17 @@ fn evaluate_transitions(
             compile_condition(&transition.on, &scope).map_err(compile_error)?
         };
         let active = |role: &str| ctx.active_actors(role);
-        let context = RuntimeContext {
+        let mut context = RuntimeContext {
+            task_id: ctx.task().id,
             task_state: ctx.task().state.as_str(),
             task_title: &ctx.task().title,
             active_actors: &active,
             children: ctx.children(),
+            conn: reborrow(&mut conn),
             event: None,
         };
-        let is_match = eval_condition(&compiled, &values, &context)
+        let is_match = eval_condition(&compiled, &values, &mut context)
+            .await
             .map_err(|error| TaskError::Workflow(error.to_string()))?;
         if is_match {
             matched = Some(index);
@@ -332,7 +365,9 @@ fn evaluate_transitions(
             &transition.action,
             EventAccess::Condition,
             None,
-        )?;
+            reborrow(&mut conn),
+        )
+        .await?;
     }
     if transition.to == ENDED_STAGE {
         let result = match ctx.task_variables().get(RESULT_VARIABLE) {
@@ -343,7 +378,7 @@ fn evaluate_transitions(
         };
         return ctx.complete_task(result);
     }
-    ctx.enter_stage(&transition.to)
+    ctx.enter_stage(&transition.to, reborrow(&mut conn)).await
 }
 
 fn role_names(workflow: &dyn TaskWorkflow) -> Vec<String> {

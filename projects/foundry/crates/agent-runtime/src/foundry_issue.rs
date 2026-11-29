@@ -184,7 +184,7 @@ impl Tool for IssueCreateTool {
                     "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"] },
                     "area": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
-                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "ui_design"] },
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "visual"] },
                     "environment": { "type": "string" },
                     "affected_versions": { "type": "array", "items": { "type": "string" } },
                     "reproduction": { "type": "string" },
@@ -238,7 +238,7 @@ impl Tool for IssueTransitionTool {
                     "to": { "type": "string", "enum": ["pooled", "in_progress", "resolved", "rejected", "duplicate", "closed", "open"] },
                     "resolution": { "type": "string" },
                     "duplicate_of": { "type": "string", "format": "uuid" },
-                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "ui_design"] }
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "visual"] }
                 }
             }),
         }
@@ -466,23 +466,23 @@ impl Tool for InteractionPoolBatchTool {
     }
 }
 
-pub struct UiDesignPoolBatchTool {
+pub struct VisualPoolBatchTool {
     client: Arc<FoundryClient>,
 }
 
-impl UiDesignPoolBatchTool {
+impl VisualPoolBatchTool {
     pub fn new(client: Arc<FoundryClient>) -> Self {
         Self { client }
     }
 }
 
 #[async_trait]
-impl Tool for UiDesignPoolBatchTool {
+impl Tool for VisualPoolBatchTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
-            name: "ui_design_pool_batch".to_string(),
-            description: "Return every Issue waiting in the UI design pool. \
-                          Call this once when planning a UI design iteration."
+            name: "visual_pool_batch".to_string(),
+            description: "Return every Issue waiting in the visual design pool. \
+                          Call this once when planning a visual design iteration."
                 .to_string(),
             input_schema: json!({ "type": "object", "properties": {} }),
         }
@@ -493,7 +493,7 @@ impl Tool for UiDesignPoolBatchTool {
         _arguments: Value,
         _context: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "ui_design").await
+        pooled_issues(&self.client, "visual").await
     }
 }
 

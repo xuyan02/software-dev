@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "roles": [
+    {"name": "test_l2", "kind": "agent", "assignment": "integration_test"},
+    {"name": "test_l3", "kind": "agent", "assignment": "integration_test"},
+    {"name": "test_l4", "kind": "agent", "assignment": "integration_test"},
+    {"name": "test_l5", "kind": "agent", "assignment": "integration_test"},
+    {"name": "finalizer", "kind": "agent", "assignment": "integration_test"}
+  ],
+  "initial_stage": "test_l2",
+  "stages": [
+    {
+      "name": "test_l2",
+      "active_roles": ["test_l2"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "passed", "display_name": "Passed", "description": "Install/start and one main task passed.", "roles": ["test_l2"], "action": "decision = 'passed'"},
+        {"name": "failed", "display_name": "Failed", "description": "The product cannot install, start or complete one main task.", "roles": ["test_l2"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'passed'", "to": "test_l3"},
+        {"on": "decision == 'failed'", "to": "test_l3"}
+      ]
+    },
+    {
+      "name": "test_l3",
+      "active_roles": ["test_l3"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "passed", "display_name": "Passed", "description": "Basic end-to-end functions passed.", "roles": ["test_l3"], "action": "decision = 'passed'"},
+        {"name": "failed", "display_name": "Failed", "description": "A basic end-to-end function failed.", "roles": ["test_l3"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'passed'", "to": "test_l4"},
+        {"on": "decision == 'failed'", "to": "test_l4"}
+      ]
+    },
+    {
+      "name": "test_l4",
+      "active_roles": ["test_l4"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "passed", "display_name": "Passed", "description": "All promised functions and error paths passed.", "roles": ["test_l4"], "action": "decision = 'passed'"},
+        {"name": "failed", "display_name": "Failed", "description": "A promised function or error path failed.", "roles": ["test_l4"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'passed'", "to": "test_l5"},
+        {"on": "decision == 'failed'", "to": "test_l5"}
+      ]
+    },
+    {
+      "name": "test_l5",
+      "active_roles": ["test_l5"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "passed", "display_name": "Passed", "description": "Performance, experience, accessibility and stability passed.", "roles": ["test_l5"], "action": "decision = 'passed'"},
+        {"name": "failed", "display_name": "Failed", "description": "A performance, experience, accessibility or stability requirement failed.", "roles": ["test_l5"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'passed'", "to": "finalize"},
+        {"on": "decision == 'failed'", "to": "finalize"}
+      ]
+    },
+    {
+      "name": "finalize",
+      "active_roles": ["finalizer"],
+      "vars": {
+        "done": {"type": "bool", "display_name": "Done"}
+      },
+      "operations": [
+        {"name": "done", "display_name": "Finalize product quality", "description": "Evaluate the four tests and write the product level.", "roles": ["finalizer"], "action": "done = true"}
+      ],
+      "transitions": [
+        {"on": "done", "action": "result = 'completed'", "to": "ended"}
+      ]
+    }
+  ]
+}

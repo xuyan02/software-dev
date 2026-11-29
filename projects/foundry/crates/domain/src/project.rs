@@ -113,12 +113,12 @@ pub struct Project {
     /// Branch of the git repository this project reads and writes.
     #[serde(default = "default_branch")]
     pub git_branch: String,
-    /// Concrete remote URL of this project's design-space repository.
+    /// Concrete remote URL of this project's arche repository.
     #[serde(default)]
-    pub design_space_url: String,
-    /// Branch of the project's design space.
+    pub arche_url: String,
+    /// Branch of the project's Arche repository.
     #[serde(default = "default_branch")]
-    pub design_space_branch: String,
+    pub arche_branch: String,
     /// Test/development switch: auto-approve human review stages for this
     /// project's tasks. Normal workflow transitions still run.
     #[serde(default)]
@@ -140,9 +140,9 @@ pub struct Project {
 
 pub const DEFAULT_BRANCH: &str = "main";
 
-/// The design-space branch is a fixed platform contract, not a project
+/// The arche branch is a fixed platform contract, not a project
 /// setting. Foundry always reads and writes this branch.
-pub const DESIGN_SPACE_BRANCH: &str = "source";
+pub const ARCHE_BRANCH: &str = "main";
 
 fn default_branch() -> String {
     DEFAULT_BRANCH.to_owned()
@@ -184,8 +184,8 @@ impl Project {
             description,
             git_repository,
             git_branch: DEFAULT_BRANCH.to_owned(),
-            design_space_url: String::new(),
-            design_space_branch: DESIGN_SPACE_BRANCH.to_owned(),
+            arche_url: String::new(),
+            arche_branch: ARCHE_BRANCH.to_owned(),
             skip_human_review: false,
             test_capsule: CapsuleProfile::default(),
             status: ProjectStatus::Active,
@@ -212,8 +212,8 @@ impl Project {
         if self.git_branch.trim().is_empty() {
             errors.push("git branch is required".to_string());
         }
-        if self.design_space_branch.trim().is_empty() {
-            errors.push("design-space branch is required".to_string());
+        if self.arche_branch.trim().is_empty() {
+            errors.push("arche branch is required".to_string());
         }
         if self.members.is_empty() {
             errors.push("project must have at least one member".to_string());
@@ -288,10 +288,9 @@ impl Project {
         self.status == ProjectStatus::Archived
     }
 
-    /// The design-space branch that may only move through an approved merge.
+    /// The arche branch that may only move through an approved merge.
     pub fn is_protected_design_branch(&self, branch: &str) -> bool {
-        branch == self.design_space_branch.as_str()
-            || matches!(branch, "source" | "main" | "master")
+        branch == self.arche_branch.as_str() || matches!(branch, "main" | "master")
     }
 
     pub fn set_skip_human_review(
@@ -464,7 +463,7 @@ mod tests {
         assert_eq!(project.role_of(owner), Some(ProjectRole::Owner));
         assert_eq!(project.status, ProjectStatus::Active);
         assert_eq!(project.git_branch, "main");
-        assert_eq!(project.design_space_branch, DESIGN_SPACE_BRANCH);
+        assert_eq!(project.arche_branch, ARCHE_BRANCH);
         assert_eq!(project.test_capsule, CapsuleProfile::Cli);
     }
 
@@ -486,14 +485,14 @@ mod tests {
         let mut project = project();
         let creator = project.creator_id().expect("creator");
         project
-            .set_member_identity(creator, "design_space_reviewer", false)
+            .set_member_identity(creator, "arche_reviewer", false)
             .unwrap();
         assert_eq!(
             project.member(creator).unwrap().revoked_identities,
-            vec!["design_space_reviewer".to_string()]
+            vec!["arche_reviewer".to_string()]
         );
         project
-            .set_member_identity(creator, "design_space_reviewer", true)
+            .set_member_identity(creator, "arche_reviewer", true)
             .unwrap();
         assert!(
             project
@@ -511,7 +510,7 @@ mod tests {
             .update(None, None, Some("release".to_string()))
             .unwrap();
         assert_eq!(project.git_branch, "release");
-        assert_eq!(project.design_space_branch, DESIGN_SPACE_BRANCH);
+        assert_eq!(project.arche_branch, ARCHE_BRANCH);
         assert!(project.update(None, None, Some("  ".to_string())).is_err());
     }
 

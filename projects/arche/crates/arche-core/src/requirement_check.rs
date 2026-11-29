@@ -10,9 +10,8 @@ use crate::frequency::frequency_slug;
 use crate::function_type::function_type_slug;
 use crate::hash::ObjectHash;
 use crate::object::{
-    DocumentList, DocumentParagraphList, DocumentText, Object, ObjectKind, ObjectList,
-    RequirementFunction, RequirementModule, RequirementRoot, RequirementStory, RequirementSystem,
-    RequirementUser,
+    DocumentParagraphList, DocumentText, Object, ObjectKind, ObjectList, RequirementFunction,
+    RequirementModule, RequirementRoot, RequirementStory, RequirementSystem, RequirementUser,
 };
 use crate::priority::priority_slug;
 use crate::repo::Repository;
@@ -152,29 +151,29 @@ impl Checker<'_> {
             true,
             USER_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementUser,
             "situations",
-            object.situations().get(),
+            object.situations(),
             true,
             true,
             USER_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementUser,
             "hobbies",
-            object.hobbies().get(),
+            object.hobbies(),
             false,
             false,
             USER_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementUser,
             "needs",
-            object.needs().get(),
+            object.needs(),
             true,
             true,
             USER_TOPIC,
@@ -248,11 +247,11 @@ impl Checker<'_> {
                 STORY_TOPIC,
             );
         }
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementStory,
             "preconditions",
-            object.preconditions().get(),
+            object.preconditions(),
             false,
             false,
             STORY_TOPIC,
@@ -286,11 +285,11 @@ impl Checker<'_> {
             ObjectKind::RequirementFunction,
             STORY_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementStory,
             "requirement",
-            object.requirement().get(),
+            object.requirement(),
             true,
             true,
             STORY_TOPIC,
@@ -421,127 +420,127 @@ impl Checker<'_> {
             true,
             FUNCTION_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementFunction,
             "preconditions",
-            object.preconditions().get(),
+            object.preconditions(),
             false,
             false,
             FUNCTION_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementFunction,
             "inputs",
-            object.inputs().get(),
+            object.inputs(),
             false,
             false,
             FUNCTION_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementFunction,
             "outputs",
-            object.outputs().get(),
+            object.outputs(),
             false,
             false,
             FUNCTION_TOPIC,
         );
-        self.document_list(
+        self.text_list(
             qname,
             ObjectKind::RequirementFunction,
             "effects",
-            object.effects().get(),
+            object.effects(),
             false,
             false,
             FUNCTION_TOPIC,
         );
         match function_type {
             1 => {
-                self.require_document_list(
+                self.require_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "outputs",
-                    object.outputs().get(),
+                    object.outputs(),
                     "操作功能必须说明完成后向用户展示的输出",
                     FUNCTION_TOPIC,
                 );
-                self.require_document_list(
+                self.require_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "effects",
-                    object.effects().get(),
+                    object.effects(),
                     "操作功能必须说明导致的系统状态改变",
                     FUNCTION_TOPIC,
                 );
             }
             2 => {
-                self.forbid_document_list(
+                self.forbid_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "inputs",
-                    object.inputs().get(),
+                    object.inputs(),
                     "动作由系统发起，不能有用户输入",
                     FUNCTION_TOPIC,
                 );
-                self.forbid_document_list(
+                self.forbid_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "outputs",
-                    object.outputs().get(),
+                    object.outputs(),
                     "动作不直接向用户展示信息，不能有输出",
                     FUNCTION_TOPIC,
                 );
-                self.require_document_list(
+                self.require_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "effects",
-                    object.effects().get(),
+                    object.effects(),
                     "动作必须说明导致的系统状态改变",
                     FUNCTION_TOPIC,
                 );
             }
             3 => {
-                self.require_document_list(
+                self.require_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "outputs",
-                    object.outputs().get(),
+                    object.outputs(),
                     "展示功能必须说明向用户显示的信息",
                     FUNCTION_TOPIC,
                 );
-                self.forbid_document_list(
+                self.forbid_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "effects",
-                    object.effects().get(),
+                    object.effects(),
                     "展示不会导致系统状态改变，不能有 effects",
                     FUNCTION_TOPIC,
                 );
             }
             4 => {
-                self.forbid_document_list(
+                self.forbid_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "inputs",
-                    object.inputs().get(),
+                    object.inputs(),
                     "通知由系统发起，不能有用户输入",
                     FUNCTION_TOPIC,
                 );
-                self.require_document_list(
+                self.require_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "outputs",
-                    object.outputs().get(),
+                    object.outputs(),
                     "通知功能必须说明向用户显示的信息",
                     FUNCTION_TOPIC,
                 );
-                self.forbid_document_list(
+                self.forbid_text_list(
                     qname,
                     ObjectKind::RequirementFunction,
                     "effects",
-                    object.effects().get(),
+                    object.effects(),
                     "通知不会导致系统状态改变，不能有 effects",
                     FUNCTION_TOPIC,
                 );
@@ -797,93 +796,25 @@ impl Checker<'_> {
         }
     }
 
-    fn document_list(
+    fn text_list(
         &mut self,
         qname: &str,
         kind: ObjectKind,
         field: &'static str,
-        hash: ObjectHash,
+        values: &[String],
         field_required: bool,
         items_required: bool,
         topic: &str,
     ) {
-        if hash.is_zero() {
+        if values.is_empty() {
             if field_required {
-                self.missing(
-                    qname,
-                    kind,
-                    field,
-                    "DocumentList，元素为 DocumentText",
-                    topic,
-                );
-            }
-            return;
-        }
-        let object = match self.repo.read(hash) {
-            Ok(object) => object,
-            Err(error) => {
-                self.error(
-                    qname,
-                    kind,
-                    field,
-                    "missing-reference",
-                    format!("字段 `{field}` 引用的文档不存在：{error}"),
-                    "DocumentList",
-                    hash.to_hex(),
-                    topic,
-                );
-                return;
-            }
-        };
-        let actual = object.kind();
-        let Object::DocumentList(list) = object else {
-            self.wrong_kind(qname, kind, field, "DocumentList", actual, topic);
-            return;
-        };
-        self.check_document_list(qname, kind, field, &list, items_required, topic);
-    }
-
-    fn check_document_list(
-        &mut self,
-        qname: &str,
-        kind: ObjectKind,
-        field: &'static str,
-        list: &DocumentList,
-        items_required: bool,
-        topic: &str,
-    ) {
-        let items = list.items();
-        if items.is_empty() {
-            if items_required {
-                self.empty(qname, kind, field, "DocumentList，至少 1 项", topic);
+                self.missing(qname, kind, field, "文本列表，元素为单段文本", topic);
             }
             return;
         }
         let mut valid = 0;
-        for (index, item) in items.iter().enumerate() {
-            let object = match self.repo.read(*item) {
-                Ok(object) => object,
-                Err(error) => {
-                    self.item_error(
-                        qname,
-                        kind,
-                        field,
-                        index,
-                        "missing-reference",
-                        format!("第 {} 项不存在：{error}", index + 1),
-                        "DocumentText",
-                        item.to_hex(),
-                        topic,
-                    );
-                    continue;
-                }
-            };
-            let actual = object.kind();
-            let Object::DocumentText(text) = object else {
-                self.item_wrong_kind(qname, kind, field, index, "DocumentText", actual, topic);
-                continue;
-            };
-            if text.content().trim().is_empty() {
+        for (index, value) in values.iter().enumerate() {
+            if value.trim().is_empty() {
                 self.item_error(
                     qname,
                     kind,
@@ -891,13 +822,13 @@ impl Checker<'_> {
                     index,
                     "empty-item",
                     format!("第 {} 项为空", index + 1),
-                    "非空 DocumentText",
+                    "非空单段文本",
                     "empty",
                     topic,
                 );
                 continue;
             }
-            if text.content().contains(['\n', '\r']) {
+            if value.contains(['\n', '\r']) {
                 self.item_error(
                     qname,
                     kind,
@@ -914,7 +845,7 @@ impl Checker<'_> {
             valid += 1;
         }
         if items_required && valid == 0 {
-            self.empty(qname, kind, field, "DocumentList，至少 1 项非空", topic);
+            self.empty(qname, kind, field, "文本列表，至少 1 项非空", topic);
         }
     }
 
@@ -1209,41 +1140,41 @@ impl Checker<'_> {
         }
     }
 
-    fn require_document_list(
+    fn require_text_list(
         &mut self,
         qname: &str,
         kind: ObjectKind,
         field: &'static str,
-        hash: ObjectHash,
+        values: &[String],
         message: &str,
         topic: &str,
     ) {
-        if hash.is_zero() {
+        if values.is_empty() {
             self.error(
                 qname,
                 kind,
                 field,
                 "missing-field",
                 message,
-                "DocumentList，至少 1 项",
+                "文本列表，至少 1 项",
                 "未设置",
                 topic,
             );
             return;
         }
-        self.document_list(qname, kind, field, hash, false, true, topic);
+        self.text_list(qname, kind, field, values, false, true, topic);
     }
 
-    fn forbid_document_list(
+    fn forbid_text_list(
         &mut self,
         qname: &str,
         kind: ObjectKind,
         field: &'static str,
-        hash: ObjectHash,
+        values: &[String],
         message: &str,
         topic: &str,
     ) {
-        if !hash.is_zero() {
+        if !values.is_empty() {
             self.error(
                 qname,
                 kind,

@@ -11,7 +11,8 @@
 //! is no default account, no auto-created administrator and no default
 //! project. Once accounts exist setup is unreachable, and login sessions are
 //! the only source of actor identity. Projects are created explicitly by an
-//! account; startup never seeds or repairs domain data.
+//! account; startup never seeds or repairs domain data. One-time storage
+//! migrations may move repository refs before the service starts.
 
 use foundry_adapter_policy::DemoPolicy;
 use foundry_adapter_postgres::{
@@ -20,12 +21,13 @@ use foundry_adapter_postgres::{
 };
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
-    AccountService, AgentAdminUseCases, AuthService, CreateDesignSpaceMergeRequest,
-    DesignSpaceGateway, IssueFilter, IssueService, IssueUseCases, MergeRequestRepository,
-    MergeRequestService, NewTask, ProjectFilter, ProjectRepository, ProjectService,
-    ProjectUseCases, TaskCommand, TaskDispatcher, TaskFilter, TaskLinkService, TaskLinkUseCases,
-    TaskRepository, TaskService, TaskUseCases, TaskViewer, TriggerService, TriggerUseCases,
-    WorkflowCatalog, WorkflowService, WorkflowUseCases,
+    AccountService, AgentAdminUseCases, AuthService, CreateArcheMergeRequest,
+    ArcheGateway, GitMergeRequestRepository, GitMergeRequestService, IssueFilter,
+    IssueService, IssueUseCases, MergeRequestRepository, MergeRequestService, NewTask,
+    ProjectFilter, ProjectRepository, ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher,
+    TaskFilter, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
+    TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
+    WorkflowUseCases,
 };
 use foundry_domain::{OperationName, StageKey, TaskState, WorkflowId};
 use foundry_shared::{AgentLogFiles, Config};
@@ -36,7 +38,9 @@ use std::time::Duration;
 mod agent_admin;
 mod agent_credentials;
 mod arche_ssh;
-mod design_space;
+mod arche;
+mod git_delivery;
+mod git_gateway;
 mod github_app;
 mod platform_agents;
 mod project_purge;
@@ -57,8 +61,11 @@ async fn main() -> anyhow::Result<()> {
             None => tracing::info!("no config file found; using environment and defaults"),
         },
     }
-    let store = Arc::new(PostgresStore::connect(&config.database_url).await?);
+    let store = Arc::new(
+        PostgresStore::connect_with_max_connections(&config.database_url, 5).await?,
+    );
     store.migrate().await?;
+    migrate_arche_repositories(store.as_ref(), &config.arche_root).await?;
     store.seed_builtin_workflows().await?;
     let events = Arc::new(PostgresEventSink::new(store.pool().clone()));
     let policy = Arc::new(DemoPolicy);
@@ -79,17 +86,17 @@ async fn main() -> anyhow::Result<()> {
     let arche_ssh_base = config
         .arche_ssh_url
         .clone()
-        .unwrap_or_else(|| format!("ssh://foundry-arche@{}", design_space::host_ip()));
+        .unwrap_or_else(|| format!("ssh://foundry-arche@{}", arche::host_ip()));
     tracing::info!(
         ssh = %arche_ssh_base,
-        root = %config.design_space_root.display(),
-        "using Arche design spaces"
+        root = %config.arche_root.display(),
+        "using Arche repositories"
     );
     let arche_ssh = Arc::new(
         arche_ssh::ArcheSsh::new(
             &foundry_shared::default_foundry_dir(),
             arche_ssh_base.clone(),
-            config.design_space_root.clone(),
+            config.arche_root.clone(),
             store.pool().clone(),
         )
         .map_err(|error| anyhow::anyhow!(error))?,
@@ -98,9 +105,9 @@ async fn main() -> anyhow::Result<()> {
         .refresh_authorized_keys()
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
-    let design_spaces: Arc<dyn foundry_app::ports::DesignSpaceProvisioner> =
-        Arc::new(design_space::ArcheDesignSpaceProvisioner::new(
-            config.design_space_root.clone(),
+    let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> =
+        Arc::new(arche::ArcheRepositoryProvisioner::new(
+            config.arche_root.clone(),
             &arche_ssh_base,
         ));
     let projects = Arc::new(ProjectService::new(
@@ -109,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&events),
         Arc::clone(&workflows),
         Arc::clone(&task_dispatcher),
-        design_spaces,
+        arche_repos,
     ));
     let task_repository: Arc<dyn TaskRepository> = store.clone();
     let tasks = Arc::new(TaskService::new(
@@ -209,10 +216,10 @@ async fn main() -> anyhow::Result<()> {
             .clone()
             .unwrap_or_else(|| "qwen2.5-coder".to_string()),
     ));
-    let design_space_access = Arc::new(foundry_api_http::DesignSpaceAccess::new(
-        config.design_space_root.clone(),
+    let arche_access = Arc::new(foundry_api_http::ArcheAccess::new(
+        config.arche_root.clone(),
     ));
-    let design_space_gateway: Arc<dyn DesignSpaceGateway> = design_space_access.clone();
+    let arche_gateway: Arc<dyn ArcheGateway> = arche_access.clone();
     let task_use_cases: Arc<dyn TaskUseCases> = tasks.clone();
     let merge_requests = Arc::new(MergeRequestService::new(
         Arc::clone(&store) as Arc<dyn MergeRequestRepository>,
@@ -220,7 +227,19 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&task_dispatcher),
         Arc::clone(&workflows),
         Arc::clone(&store) as Arc<dyn foundry_app::AccountRepository>,
-        design_space_gateway,
+        arche_gateway,
+    ));
+    let git_gateway_root = std::env::var("FOUNDRY_GIT_GATEWAY_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| config.arche_root.join("git"));
+    let git_delivery = Arc::new(git_delivery::GitDeliveryService::new(
+        git_gateway_root.clone(),
+        github.clone(),
+        std::env::var("FOUNDRY_GITLAB_TOKEN").ok(),
+    ));
+    let git_merge_requests = Arc::new(GitMergeRequestService::with_delivery(
+        Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>,
+        git_delivery,
     ));
     let trigger_service = Arc::new(TriggerService::new(
         Arc::clone(&store),
@@ -347,10 +366,20 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&projects) as Arc<dyn ProjectUseCases>,
             Arc::clone(&store),
             Arc::clone(&supervisor),
-            config.design_space_root.clone(),
+            config.arche_root.clone(),
             Arc::clone(&agent_logs),
             Arc::clone(&arche_ssh),
         ));
+    let quality: Arc<dyn foundry_app::QualityUseCases> =
+        Arc::new(foundry_app::QualityService::new(Arc::clone(&store)));
+    let gateway_auth: Arc<dyn foundry_app::AuthUseCases> = auth.clone();
+    let gateway_projects: Arc<dyn git_gateway::GitProjectAccess> = projects.clone();
+    let git_gateway_state = git_gateway::GitGatewayState::new(
+        git_gateway_root.clone(),
+        gateway_auth,
+        gateway_projects,
+        Arc::clone(&git_merge_requests),
+    );
     let state = AppState {
         issues,
         accounts,
@@ -358,6 +387,7 @@ async fn main() -> anyhow::Result<()> {
         tasks,
         triggers,
         agents,
+        quality,
         agent_logs,
         workflows: workflows_admin,
         task_links,
@@ -366,8 +396,9 @@ async fn main() -> anyhow::Result<()> {
         editor: Arc::new(foundry_api_http::EditorAssets::new(resolve_editor_dir(
             &config.editor_dir,
         ))),
-        design_space: design_space_access,
+        arche: arche_access,
         merge_requests: Arc::clone(&merge_requests),
+        git_merge_requests: Arc::clone(&git_merge_requests),
         project_purger: Some(project_purger),
     };
     let credentials = agent_credentials::CredentialState {
@@ -376,7 +407,9 @@ async fn main() -> anyhow::Result<()> {
         github,
         ssh: arche_ssh,
     };
-    let app = foundry_api_http::router(state).merge(agent_credentials::router(credentials));
+    let app = foundry_api_http::router(state)
+        .merge(agent_credentials::router(credentials))
+        .merge(git_gateway::router(git_gateway_state));
     tokio::spawn(run_task_dispatcher(
         task_dispatcher,
         Arc::clone(&store),
@@ -478,10 +511,10 @@ const ITERATIONS: &[IterationSpec] = &[
         description: "处理交互池中的 Issue。",
     },
     IterationSpec {
-        workflow: "ui_design_iteration",
-        pool: "ui_design",
-        title: "UI 设计迭代",
-        description: "处理 UI 设计池中的 Issue。",
+        workflow: "visual_design_iteration",
+        pool: "visual",
+        title: "视觉设计迭代",
+        description: "处理视觉设计池中的 Issue。",
     },
     IterationSpec {
         workflow: "architecture_design_iteration",
@@ -663,12 +696,49 @@ async fn reevaluate_transitions(store: &PostgresStore, dispatcher: &dyn TaskDisp
     tracing::info!(tasks = checked, "startup transition recheck finished");
 }
 
-fn design_space_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
+/// Bring existing Arche repositories up to the current structure before any
+/// agent starts: rename the legacy `source` ref and commit the interaction
+/// skeleton that older repositories only have in their worktree.
+async fn migrate_arche_repositories(store: &PostgresStore, root: &Path) -> anyhow::Result<()> {
+    let projects = ProjectRepository::list(store, ProjectFilter::default())
+        .await
+        .map_err(|error| anyhow::anyhow!("list projects for arche migration: {error}"))?;
+    for project in projects {
+        let path = root.join(project.id.to_string());
+        if !path.join(".arche").is_dir() {
+            continue;
+        }
+        match arche::migrate_source_branch_to_main(&path) {
+            Ok(true) => tracing::info!(
+                project_id = %project.id,
+                path = %path.display(),
+                "renamed arche branch source -> main"
+            ),
+            Ok(false) => {}
+            Err(error) => return Err(anyhow::anyhow!(error)),
+        }
+        match arche::migrate_interaction_skeleton(&path) {
+            Ok(true) => tracing::info!(
+                project_id = %project.id,
+                path = %path.display(),
+                "committed the interaction space skeleton to main"
+            ),
+            Ok(false) => {}
+            Err(error) => return Err(anyhow::anyhow!(error)),
+        }
+    }
+    Ok(())
+}
+
+fn arche_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
     match workflow {
         "goal_clarification" => Some(format!("project-document-{task_id}")),
         "requirements_analysis" => Some(format!("requirements/{task_id}")),
+        "requirement_design" => Some(format!("requirements/{task_id}")),
         "interaction_design" => Some(format!("interaction/{task_id}")),
-        "ui_design" => Some(format!("ui/{task_id}")),
+        "visual_design" => Some(format!("visual/{task_id}")),
+        "architecture_design" => Some(format!("architecture/{task_id}")),
+        "detailed_design" => Some(format!("detail/{task_id}")),
         "design" => Some(format!("design/{task_id}")),
         "design_change" => Some(format!("design-change/{task_id}")),
         "design_correction" => Some(format!("design-correction/{task_id}")),
@@ -677,17 +747,17 @@ fn design_space_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
     }
 }
 
-/// Every task that changes the design space must have a merge request before
+/// Every task that changes the Arche repository must have a merge request before
 /// a human can approve it. Reviewers normally create it; this reconciliation
 /// closes the gap when an LLM reviewer forgets.
-async fn ensure_design_space_merge_requests(
+async fn ensure_arche_merge_requests(
     store: &PostgresStore,
     merge_requests: &MergeRequestService,
 ) {
-    let rows = match store.design_space_human_review_tasks().await {
+    let rows = match store.arche_human_review_tasks().await {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(%error, "cannot list design-space human review tasks");
+            tracing::warn!(%error, "cannot list arche human review tasks");
             return;
         }
     };
@@ -706,21 +776,21 @@ async fn ensure_design_space_merge_requests(
                 continue;
             }
         }
-        let Some(source_branch) = design_space_branch(&workflow, task_id) else {
+        let Some(source_branch) = arche_branch(&workflow, task_id) else {
             continue;
         };
-        let title = format!("Design space change: {}", project.name);
+        let title = format!("Arche repository change: {}", project.name);
         let description = format!("{workflow} 任务的设计空间修改，等待人类审批合入。");
         if let Err(error) = merge_requests
             .create_for_task(
                 &project,
                 task_id,
                 acceptor_id,
-                CreateDesignSpaceMergeRequest {
+                CreateArcheMergeRequest {
                     title,
                     description,
                     source_branch,
-                    target_branch: project.design_space_branch.clone(),
+                    target_branch: project.arche_branch.clone(),
                 },
             )
             .await
@@ -729,7 +799,7 @@ async fn ensure_design_space_merge_requests(
                 %error,
                 %task_id,
                 workflow,
-                "cannot create missing design-space merge request"
+                "cannot create missing arche merge request"
             );
         }
     }
@@ -746,7 +816,7 @@ async fn run_task_dispatcher(
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         interval.tick().await;
-        ensure_design_space_merge_requests(store.as_ref(), merge_requests.as_ref()).await;
+        ensure_arche_merge_requests(store.as_ref(), merge_requests.as_ref()).await;
         match store.pending_auto_design_merges().await {
             Ok(rows) => {
                 for (project_id, merge_request_id, owner_id) in rows {

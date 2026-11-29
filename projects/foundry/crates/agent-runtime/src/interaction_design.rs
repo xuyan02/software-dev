@@ -53,7 +53,7 @@ impl InteractionDesignAgent {
                 VERIFY_NODE,
                 InteractionDesignVerifyNode::new(Arc::clone(&shell)),
             )
-            .node(UPLOAD_NODE, ArcheUploadNode::new(shell)?)
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(COMPLETE_NODE, TaskCompleteNode)
             .edge(PREPARE_NODE, 0, DESIGN_NODE)
             .edge(PREPARE_NODE, 1, FAILED_EXIT)
@@ -93,7 +93,7 @@ impl InteractionReviewAgent {
                 ArchePrepareNode::new(Arc::clone(&shell), "interaction/", false),
             )
             .llm_node(REVIEW_NODE, InteractionReviewNode { system, user })
-            .node(UPLOAD_NODE, ArcheUploadNode::new(Arc::clone(&shell))?)
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(
                 DECIDE_NODE,
                 InteractionReviewDecisionNode::new(Arc::clone(&shell)),
@@ -153,9 +153,8 @@ pub async fn run_design(
     shell: Option<Arc<dyn Shell>>,
     request: AgentRunRequest,
 ) -> Result<RunResult, RunError> {
-    let shell = shell.ok_or_else(|| {
-        RunError::Graph("interaction design requires an agent shell".to_owned())
-    })?;
+    let shell = shell
+        .ok_or_else(|| RunError::Graph("interaction design requires an agent shell".to_owned()))?;
     let system = PromptTemplate::parse(&request.system_prompt)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let user = PromptTemplate::parse(DESIGN_USER_PROMPT)
@@ -389,11 +388,13 @@ impl Node for InteractionDesignVerifyNode {
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
-        Ok(TransitionIndex(if output.get("passed").and_then(Value::as_bool) == Some(true) {
-            0
-        } else {
-            1
-        }))
+        Ok(TransitionIndex(
+            if output.get("passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            },
+        ))
     }
 
     fn transition_count(&self) -> usize {

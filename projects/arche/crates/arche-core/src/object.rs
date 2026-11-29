@@ -17,16 +17,130 @@ pub mod repo;
 
 pub(crate) const OBJECT_VERSION: u8 = 1;
 
-/// Per-kind object format version. RequirementUser and RequirementModule have
-/// a v2; RequirementStory and RequirementSystem have a v3;
-/// RequirementFunction has a v6; every other kind keeps the original version.
+/// Inline paragraph list: plain paragraphs, no topics or rich blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParagraphList {
+    items: Vec<String>,
+}
+
+impl ParagraphList {
+    pub fn new(items: Vec<String>) -> Self {
+        Self { items }
+    }
+
+    pub fn items(&self) -> &[String] {
+        &self.items
+    }
+
+    pub fn into_items(self) -> Vec<String> {
+        self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+impl From<Vec<String>> for ParagraphList {
+    fn from(items: Vec<String>) -> Self {
+        Self { items }
+    }
+}
+
+/// One titled section of an inline topic list. `image` keeps the optional
+/// embedded visual mockup that older documents stored as a DocumentImage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topic {
+    title: String,
+    body: ParagraphList,
+    image: Option<ObjectHash>,
+}
+
+impl Topic {
+    pub fn new(title: String, body: ParagraphList) -> Self {
+        Self {
+            title,
+            body,
+            image: None,
+        }
+    }
+
+    pub fn with_image(title: String, body: ParagraphList, image: ObjectHash) -> Self {
+        Self {
+            title,
+            body,
+            image: Some(image),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn body(&self) -> &ParagraphList {
+        &self.body
+    }
+
+    pub fn image(&self) -> Option<ObjectHash> {
+        self.image
+    }
+
+    pub fn into_parts(self) -> (String, ParagraphList) {
+        (self.title, self.body)
+    }
+}
+
+/// Inline topic list: each topic has a title and plain paragraphs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopicList {
+    items: Vec<Topic>,
+}
+
+impl TopicList {
+    pub fn new(items: Vec<Topic>) -> Self {
+        Self { items }
+    }
+
+    pub fn items(&self) -> &[Topic] {
+        &self.items
+    }
+
+    pub fn into_items(self) -> Vec<Topic> {
+        self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+impl From<Vec<Topic>> for TopicList {
+    fn from(items: Vec<Topic>) -> Self {
+        Self { items }
+    }
+}
+
+/// Per-kind object format version. A new version is introduced whenever a
+/// field changes representation; readers normalize every older version into
+/// the current inline form.
 pub(crate) fn object_version(kind: ObjectKind) -> u8 {
     match kind {
-        ObjectKind::RequirementUser | ObjectKind::RequirementModule => 2,
-        ObjectKind::RequirementStory | ObjectKind::RequirementSystem => 3,
-        ObjectKind::RequirementFunction => 6,
+        ObjectKind::RequirementUser => 3,
+        ObjectKind::RequirementModule => 2,
+        ObjectKind::RequirementSystem => 3,
+        ObjectKind::RequirementStory => 4,
+        ObjectKind::RequirementFunction => 7,
         ObjectKind::Root => 2,
-        ObjectKind::InteractionElement => 2,
+        ObjectKind::InteractionElement => 3,
+        ObjectKind::Concept => 2,
+        ObjectKind::TechnicalSystem
+        | ObjectKind::TechnicalModule
+        | ObjectKind::TechnicalClass
+        | ObjectKind::TechnicalStruct
+        | ObjectKind::TechnicalInterface
+        | ObjectKind::TechnicalMethod
+        | ObjectKind::TechnicalFunction
+        | ObjectKind::TechnicalMixin => 2,
         _ => OBJECT_VERSION,
     }
 }
@@ -495,10 +609,6 @@ impl InteractionElementKind {
         )
     }
 
-    pub const fn requires_display_name(self) -> bool {
-        matches!(self, Self::Page | Self::Panel | Self::Dialog)
-    }
-
     /// Whether this element is rendered by a UI rather than by a CLI.
     pub const fn is_ui(self) -> bool {
         !matches!(self, Self::Command | Self::Mode)
@@ -534,7 +644,7 @@ pub struct InteractionElementCommon {
     position: String,
     notes: Vec<String>,
     children: Vec<ObjectHash>,
-    ui_mockups: ObjectHash, // DocumentParagraphList
+    ui_mockups: TopicList,
 }
 
 macro_rules! define_element_data {
@@ -828,23 +938,23 @@ pub struct InteractionFlow {
 pub struct TechnicalSystem {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,                // TechnicalRoot qname
-    members: ObjectHash,               // ObjectList<code type | TechnicalFunction>
-    modules: ObjectHash,               // ObjectList<TechnicalModule>
-    layers: ObjectHash,                // ObjectList<TechnicalLayer>
-    constants: ObjectHash,             // ObjectList<TechnicalConstant>
-    variables: ObjectHash,             // ObjectList<TechnicalVariable>
-    position: ObjectHash,              // DocumentText
-    responsibilities: ObjectHash,      // DocumentList
-    non_responsibilities: ObjectHash,  // DocumentList
-    features: ObjectHash,              // DocumentList
-    non_features: ObjectHash,          // DocumentList
-    invariants: ObjectHash,            // DocumentList
-    constraints: ObjectHash,           // DocumentList
-    design_principles: ObjectHash,     // DocumentList
-    external_dependencies: ObjectHash, // DocumentList
-    usage: ObjectHash,                 // DocumentParagraphList
-    design_points: ObjectHash,         // DocumentParagraphList
+    parent: SymbolHash,    // TechnicalRoot qname
+    members: ObjectHash,   // ObjectList<code type | TechnicalFunction>
+    modules: ObjectHash,   // ObjectList<TechnicalModule>
+    layers: ObjectHash,    // ObjectList<TechnicalLayer>
+    constants: ObjectHash, // ObjectList<TechnicalConstant>
+    variables: ObjectHash, // ObjectList<TechnicalVariable>
+    position: ObjectHash,  // DocumentText
+    responsibilities: Vec<String>,
+    non_responsibilities: Vec<String>,
+    features: Vec<String>,
+    non_features: Vec<String>,
+    invariants: Vec<String>,
+    constraints: Vec<String>,
+    design_principles: Vec<String>,
+    external_dependencies: Vec<String>,
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -857,15 +967,15 @@ pub struct TechnicalModule {
     constants: ObjectHash, // ObjectList<TechnicalConstant>
     variables: ObjectHash, // ObjectList<TechnicalVariable>
     position: ObjectHash, // DocumentText
-    responsibilities: ObjectHash, // DocumentList
-    non_responsibilities: ObjectHash, // DocumentList
-    features: ObjectHash, // DocumentList
-    non_features: ObjectHash, // DocumentList
-    invariants: ObjectHash, // DocumentList
-    constraints: ObjectHash, // DocumentList
-    design_principles: ObjectHash, // DocumentList
-    usage: ObjectHash,  // DocumentParagraphList
-    design_points: ObjectHash, // DocumentParagraphList
+    responsibilities: Vec<String>,
+    non_responsibilities: Vec<String>,
+    features: Vec<String>,
+    non_features: Vec<String>,
+    invariants: Vec<String>,
+    constraints: Vec<String>,
+    design_principles: Vec<String>,
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -960,7 +1070,7 @@ pub struct Concept {
     name: SymbolHash,
     parent: SymbolHash, // ConceptDirectory qname
     display_name: String,
-    explanation: ObjectHash, // DocumentParagraphList
+    explanation: ParagraphList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -971,9 +1081,9 @@ pub struct RequirementUser {
     display_name: String,
     age: String,
     occupation: String,
-    situations: ObjectHash, // DocumentList
-    hobbies: ObjectHash,    // DocumentList
-    needs: ObjectHash,      // DocumentList
+    situations: Vec<String>,
+    hobbies: Vec<String>,
+    needs: Vec<String>,
     priority: u8,
     stories: Vec<SymbolHash>, // Vec<RequirementStory qname>
 }
@@ -984,10 +1094,10 @@ pub struct RequirementStory {
     name: SymbolHash,
     parent: SymbolHash, // RequirementRoot qname
     display_name: String,
-    preconditions: ObjectHash, // DocumentList
+    preconditions: Vec<String>,
     frequency: u8,
     narrative: ObjectHash, // DocumentParagraphList: the detailed story narrative
-    requirement: ObjectHash, // DocumentList: each item names the user need it satisfies
+    requirement: Vec<String>, // each item names the user need it satisfies
     supporters: Vec<SymbolHash>, // Vec<RequirementUser qname>: users other than the protagonist
     functions: Vec<SymbolHash>, // Vec<RequirementFunction qname>: every function used
     protagonist: SymbolHash, // RequirementUser qname: whose need the story serves
@@ -1021,12 +1131,12 @@ pub struct RequirementFunction {
     name: SymbolHash,
     parent: SymbolHash, // RequirementModule qname
     display_name: String,
-    function_type: u8,         // 1 operation, 2 action, 3 display, 4 notification
-    position: ObjectHash,      // DocumentText
-    preconditions: ObjectHash, // DocumentList
-    inputs: ObjectHash,        // DocumentList
-    outputs: ObjectHash,       // DocumentList
-    effects: ObjectHash,       // DocumentList
+    function_type: u8,    // 1 operation, 2 action, 3 display, 4 notification
+    position: ObjectHash, // DocumentText
+    preconditions: Vec<String>,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    effects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1092,15 +1202,15 @@ pub struct TechnicalClass {
     members: ObjectHash,                    // ObjectList<TechnicalMember>
     properties: ObjectHash,                 // ObjectList<TechnicalProperty>
     position: ObjectHash,                   // DocumentText
-    responsibilities: ObjectHash,           // DocumentList
-    non_responsibilities: ObjectHash,       // DocumentList
-    features: ObjectHash,                   // DocumentList
-    non_features: ObjectHash,               // DocumentList
-    invariants: ObjectHash,                 // DocumentList
-    constraints: ObjectHash,                // DocumentList
-    design_principles: ObjectHash,          // DocumentList
-    usage: ObjectHash,                      // DocumentParagraphList
-    design_points: ObjectHash,              // DocumentParagraphList
+    responsibilities: Vec<String>,
+    non_responsibilities: Vec<String>,
+    features: Vec<String>,
+    non_features: Vec<String>,
+    invariants: Vec<String>,
+    constraints: Vec<String>,
+    design_principles: Vec<String>,
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1118,7 +1228,7 @@ pub struct TechnicalStruct {
     constants: ObjectHash,         // ObjectList<TechnicalConstant>
     members: ObjectHash,           // ObjectList<TechnicalMember>
     position: ObjectHash,          // DocumentText
-    invariants: ObjectHash,        // DocumentList
+    invariants: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1144,17 +1254,17 @@ pub struct TechnicalInterface {
     file: SymbolHash,      // TechnicalFile qname
     module: SymbolHash,    // TechnicalModule qname
     source: SourceSpan,
-    extends: SymbolHash,              // TechnicalInterface qname
-    dependencies: Vec<SymbolHash>,    // Vec<technical type qname>
-    methods: ObjectHash,              // ObjectList<TechnicalMethod>
-    position: ObjectHash,             // DocumentText
-    responsibilities: ObjectHash,     // DocumentList
-    non_responsibilities: ObjectHash, // DocumentList
-    features: ObjectHash,             // DocumentList
-    non_features: ObjectHash,         // DocumentList
-    invariants: ObjectHash,           // DocumentList
-    usage: ObjectHash,                // DocumentParagraphList
-    design_points: ObjectHash,        // DocumentParagraphList
+    extends: SymbolHash,           // TechnicalInterface qname
+    dependencies: Vec<SymbolHash>, // Vec<technical type qname>
+    methods: ObjectHash,           // ObjectList<TechnicalMethod>
+    position: ObjectHash,          // DocumentText
+    responsibilities: Vec<String>,
+    non_responsibilities: Vec<String>,
+    features: Vec<String>,
+    non_features: Vec<String>,
+    invariants: Vec<String>,
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1173,8 +1283,8 @@ pub struct TechnicalMethod {
     position: ObjectHash,                   // DocumentText
     arguments: ObjectHash,                  // ObjectList<TechnicalArgument>
     return_value: ObjectHash,               // TechnicalReturnValue
-    usage: ObjectHash,                      // DocumentParagraphList
-    design_points: ObjectHash,              // DocumentParagraphList
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1192,8 +1302,8 @@ pub struct TechnicalFunction {
     position: ObjectHash,                   // DocumentText
     arguments: ObjectHash,                  // ObjectList<TechnicalArgument>
     return_value: ObjectHash,               // TechnicalReturnValue
-    usage: ObjectHash,                      // DocumentParagraphList
-    design_points: ObjectHash,              // DocumentParagraphList
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1214,13 +1324,13 @@ pub struct TechnicalMixin {
     methods: ObjectHash,                    // ObjectList<TechnicalMethod>
     types: ObjectHash,                      // ObjectList<code type>
     position: ObjectHash,                   // DocumentText
-    responsibilities: ObjectHash,           // DocumentList
-    non_responsibilities: ObjectHash,       // DocumentList
-    features: ObjectHash,                   // DocumentList
-    non_features: ObjectHash,               // DocumentList
-    invariants: ObjectHash,                 // DocumentList
-    usage: ObjectHash,                      // DocumentParagraphList
-    design_points: ObjectHash,              // DocumentParagraphList
+    responsibilities: Vec<String>,
+    non_responsibilities: Vec<String>,
+    features: Vec<String>,
+    non_features: Vec<String>,
+    invariants: Vec<String>,
+    usage: TopicList,
+    design_points: TopicList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1495,31 +1605,16 @@ impl Object {
                 opt_ref(f, &mut value.constants);
                 opt_ref(f, &mut value.variables);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.responsibilities);
-                opt_ref(f, &mut value.non_responsibilities);
-                opt_ref(f, &mut value.features);
-                opt_ref(f, &mut value.non_features);
-                opt_ref(f, &mut value.invariants);
-                opt_ref(f, &mut value.constraints);
-                opt_ref(f, &mut value.design_principles);
-                opt_ref(f, &mut value.external_dependencies);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalModule(value) => {
                 opt_ref(f, &mut value.members);
                 opt_ref(f, &mut value.constants);
                 opt_ref(f, &mut value.variables);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.responsibilities);
-                opt_ref(f, &mut value.non_responsibilities);
-                opt_ref(f, &mut value.features);
-                opt_ref(f, &mut value.non_features);
-                opt_ref(f, &mut value.invariants);
-                opt_ref(f, &mut value.constraints);
-                opt_ref(f, &mut value.design_principles);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::Root(value) => {
                 f(&mut value.technical);
@@ -1530,16 +1625,10 @@ impl Object {
             Self::DocumentList(value) => list_ref(f, &mut value.items),
             Self::DocumentParagraphList(value) => list_ref(f, &mut value.items),
             Self::DocumentTopic(value) => f(&mut value.body),
-            Self::Concept(value) => opt_ref(f, &mut value.explanation),
-            Self::RequirementUser(value) => {
-                opt_ref(f, &mut value.situations);
-                opt_ref(f, &mut value.hobbies);
-                opt_ref(f, &mut value.needs);
-            }
+            Self::Concept(_) => {}
+            Self::RequirementUser(_) => {}
             Self::RequirementStory(value) => {
-                opt_ref(f, &mut value.preconditions);
                 opt_ref(f, &mut value.narrative);
-                opt_ref(f, &mut value.requirement);
             }
             Self::RequirementSystem(value) => {
                 opt_ref(f, &mut value.modules);
@@ -1552,10 +1641,6 @@ impl Object {
             }
             Self::RequirementFunction(value) => {
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.preconditions);
-                opt_ref(f, &mut value.inputs);
-                opt_ref(f, &mut value.outputs);
-                opt_ref(f, &mut value.effects);
             }
             Self::TechnicalDirectory(value) => {
                 opt_ref(f, &mut value.children);
@@ -1584,15 +1669,8 @@ impl Object {
                 opt_ref(f, &mut value.members);
                 opt_ref(f, &mut value.properties);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.responsibilities);
-                opt_ref(f, &mut value.non_responsibilities);
-                opt_ref(f, &mut value.features);
-                opt_ref(f, &mut value.non_features);
-                opt_ref(f, &mut value.invariants);
-                opt_ref(f, &mut value.constraints);
-                opt_ref(f, &mut value.design_principles);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalStruct(value) => {
                 opt_ref(f, &mut value.method);
@@ -1600,7 +1678,6 @@ impl Object {
                 opt_ref(f, &mut value.constants);
                 opt_ref(f, &mut value.members);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.invariants);
             }
             Self::TechnicalEnum(value) => {
                 opt_ref(f, &mut value.values);
@@ -1609,39 +1686,29 @@ impl Object {
             Self::TechnicalInterface(value) => {
                 opt_ref(f, &mut value.methods);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.responsibilities);
-                opt_ref(f, &mut value.non_responsibilities);
-                opt_ref(f, &mut value.features);
-                opt_ref(f, &mut value.non_features);
-                opt_ref(f, &mut value.invariants);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalMethod(value) => {
                 opt_ref(f, &mut value.position);
                 opt_ref(f, &mut value.arguments);
                 opt_ref(f, &mut value.return_value);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalFunction(value) => {
                 opt_ref(f, &mut value.position);
                 opt_ref(f, &mut value.arguments);
                 opt_ref(f, &mut value.return_value);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalMixin(value) => {
                 opt_ref(f, &mut value.methods);
                 opt_ref(f, &mut value.types);
                 opt_ref(f, &mut value.position);
-                opt_ref(f, &mut value.responsibilities);
-                opt_ref(f, &mut value.non_responsibilities);
-                opt_ref(f, &mut value.features);
-                opt_ref(f, &mut value.non_features);
-                opt_ref(f, &mut value.invariants);
-                opt_ref(f, &mut value.usage);
-                opt_ref(f, &mut value.design_points);
+                topic_refs(f, &mut value.usage);
+                topic_refs(f, &mut value.design_points);
             }
             Self::TechnicalPart(value) => {
                 opt_ref(f, &mut value.members);
@@ -1673,7 +1740,7 @@ impl Object {
             Self::InteractionSystem(value) => list_ref(f, &mut value.top_level),
             Self::InteractionElement(value) => {
                 list_ref(f, &mut value.common.children);
-                opt_ref(f, &mut value.common.ui_mockups);
+                topic_refs(f, &mut value.common.ui_mockups);
             }
             Self::InteractionFlow(value) => list_ref(f, &mut value.elements),
             Self::DocumentText(_)
@@ -1820,5 +1887,13 @@ fn opt_ref(f: &mut impl FnMut(&mut ObjectHash), field: &mut ObjectHash) {
 fn list_ref(f: &mut impl FnMut(&mut ObjectHash), items: &mut Vec<ObjectHash>) {
     for value in items {
         f(value);
+    }
+}
+
+fn topic_refs(f: &mut impl FnMut(&mut ObjectHash), topics: &mut TopicList) {
+    for topic in &mut topics.items {
+        if let Some(image) = &mut topic.image {
+            f(image);
+        }
     }
 }

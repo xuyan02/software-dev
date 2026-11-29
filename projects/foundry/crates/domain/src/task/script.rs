@@ -6,7 +6,7 @@
 //! pure function of the task snapshot and the current stage variables.
 
 use crate::ChildState;
-use crate::{TaskIssueCreate, TaskIssueTask};
+use crate::{TaskIssueCreate, TaskIssueTask, TaskState};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -177,6 +177,7 @@ pub const RESERVED: &[&str] = &[
     "event",
     "active_actors",
     "count_children",
+    "count_active_children",
     "create_issue",
     "result",
 ];
@@ -214,6 +215,7 @@ enum TokenKind {
     Event,
     ActiveActors,
     CountChildren,
+    CountActiveChildren,
     CreateIssue,
     LParen,
     RParen,
@@ -308,6 +310,7 @@ fn lex(source: &str) -> Result<Vec<Token>, ScriptIssue> {
                 "event" => TokenKind::Event,
                 "active_actors" => TokenKind::ActiveActors,
                 "count_children" => TokenKind::CountChildren,
+                "count_active_children" => TokenKind::CountActiveChildren,
                 "create_issue" => TokenKind::CreateIssue,
                 _ => TokenKind::Ident(text),
             };
@@ -470,6 +473,7 @@ enum ExpressionKind {
     },
     ActiveActors(String),
     CountChildren(String),
+    CountActiveChildren(String),
     Not(Box<Expression>),
     And(Box<Expression>, Box<Expression>),
     Or(Box<Expression>, Box<Expression>),
@@ -1068,8 +1072,13 @@ impl Parser {
                     column: token.column,
                 })
             }
-            TokenKind::ActiveActors | TokenKind::CountChildren => {
-                let is_active = matches!(token.kind, TokenKind::ActiveActors);
+            TokenKind::ActiveActors | TokenKind::CountChildren | TokenKind::CountActiveChildren => {
+                let kind = match token.kind {
+                    TokenKind::ActiveActors => 0,
+                    TokenKind::CountChildren => 1,
+                    TokenKind::CountActiveChildren => 2,
+                    _ => unreachable!(),
+                };
                 self.next();
                 self.expect(&TokenKind::LParen, "(")?;
                 let argument = self.peek().clone();
@@ -1084,10 +1093,10 @@ impl Parser {
                 self.next();
                 self.expect(&TokenKind::RParen, ")")?;
                 Ok(Expression {
-                    kind: if is_active {
-                        ExpressionKind::ActiveActors(argument_value)
-                    } else {
-                        ExpressionKind::CountChildren(argument_value)
+                    kind: match kind {
+                        0 => ExpressionKind::ActiveActors(argument_value),
+                        1 => ExpressionKind::CountChildren(argument_value),
+                        _ => ExpressionKind::CountActiveChildren(argument_value),
                     },
                     line: token.line,
                     column: token.column,
@@ -1409,7 +1418,8 @@ impl<'a> Checker<'a> {
                 }
                 Some(Type::ActorSet)
             }
-            ExpressionKind::CountChildren(workflow) => {
+            ExpressionKind::CountChildren(workflow)
+            | ExpressionKind::CountActiveChildren(workflow) => {
                 if !(self.scope.known_workflow)(workflow) {
                     self.issues.push(ScriptIssue::new(
                         "script_unknown_workflow",
@@ -1661,10 +1671,12 @@ pub enum EventData<'a> {
 }
 
 pub struct RuntimeContext<'a> {
+    pub task_id: Uuid,
     pub task_state: &'a str,
     pub task_title: &'a str,
-    pub active_actors: &'a dyn Fn(&str) -> BTreeSet<Uuid>,
+    pub active_actors: &'a (dyn Fn(&str) -> BTreeSet<Uuid> + Sync),
     pub children: &'a [ChildState],
+    pub conn: Option<&'a mut sqlx::PgConnection>,
     pub event: Option<EventData<'a>>,
 }
 
@@ -1687,24 +1699,24 @@ pub enum RuntimeError {
     Internal(String),
 }
 
-pub fn run_action(
+pub async fn run_action(
     compiled: &CompiledAction,
     variables: &mut BTreeMap<String, VariableValue>,
-    context: &RuntimeContext<'_>,
+    context: &mut RuntimeContext<'_>,
 ) -> Result<Vec<TaskIssueCreate>, RuntimeError> {
     let mut issues = Vec::new();
     for statement in &compiled.statements {
-        run_statement(statement, variables, context, &mut issues)?;
+        run_statement(statement, variables, context, &mut issues).await?;
     }
     Ok(issues)
 }
 
-pub fn eval_condition(
+pub async fn eval_condition(
     compiled: &CompiledExpression,
     variables: &BTreeMap<String, VariableValue>,
-    context: &RuntimeContext<'_>,
+    context: &mut RuntimeContext<'_>,
 ) -> Result<bool, RuntimeError> {
-    match evaluate(&compiled.expression, variables, context)? {
+    match evaluate(&compiled.expression, variables, context).await? {
         Value::Bool(value) => Ok(value),
         _ => Err(RuntimeError::Internal(
             "condition did not evaluate to bool".to_string(),
@@ -1719,24 +1731,24 @@ pub fn default_variables(declared: &BTreeMap<String, VarType>) -> BTreeMap<Strin
         .collect()
 }
 
-fn run_statement(
+async fn run_statement(
     statement: &Statement,
     variables: &mut BTreeMap<String, VariableValue>,
-    context: &RuntimeContext<'_>,
+    context: &mut RuntimeContext<'_>,
     issues: &mut Vec<TaskIssueCreate>,
 ) -> Result<(), RuntimeError> {
     match statement {
         Statement::Assign {
             name, expression, ..
         } => {
-            let value = evaluate(expression, variables, context)?;
+            let value = Box::pin(evaluate(expression, variables, context)).await?;
             let stored = to_variable(value)?;
             variables.insert(name.clone(), stored);
         }
         Statement::Add {
             expression, name, ..
         } => {
-            let value = evaluate(expression, variables, context)?;
+            let value = Box::pin(evaluate(expression, variables, context)).await?;
             let Value::Actor(actor) = value else {
                 return Err(RuntimeError::Internal(
                     "add operand is not an actor".to_string(),
@@ -1764,17 +1776,20 @@ fn run_statement(
             ..
         } => {
             let title_context = TitleContext {
+                task_id: context.task_id,
                 task_title: context.task_title,
                 children: context.children,
             };
             let title = title
-                .render(&title_context)
+                .render_async(&title_context, context.conn.as_deref_mut())
+                .await
                 .map_err(|error| RuntimeError::Internal(error.to_string()))?;
             let task = match (task_workflow, task_title) {
                 (Some(workflow), Some(template)) => Some(TaskIssueTask {
                     workflow: workflow.clone(),
                     title: template
-                        .render(&title_context)
+                        .render_async(&title_context, context.conn.as_deref_mut())
+                        .await
                         .map_err(|error| RuntimeError::Internal(error.to_string()))?,
                 }),
                 _ => None,
@@ -1795,19 +1810,22 @@ fn run_statement(
             else_branch,
             ..
         } => {
-            if matches!(evaluate(condition, variables, context)?, Value::Bool(true)) {
+            if matches!(
+                Box::pin(evaluate(condition, variables, context)).await?,
+                Value::Bool(true)
+            ) {
                 for statement in then_branch {
-                    run_statement(statement, variables, context, issues)?;
+                    Box::pin(run_statement(statement, variables, context, issues)).await?;
                 }
             } else if let Some(else_branch) = else_branch {
                 for statement in else_branch {
-                    run_statement(statement, variables, context, issues)?;
+                    Box::pin(run_statement(statement, variables, context, issues)).await?;
                 }
             }
         }
         Statement::Block(statements) => {
             for statement in statements {
-                run_statement(statement, variables, context, issues)?;
+                Box::pin(run_statement(statement, variables, context, issues)).await?;
             }
         }
     }
@@ -1828,10 +1846,10 @@ fn to_variable(value: Value) -> Result<VariableValue, RuntimeError> {
     })
 }
 
-fn evaluate(
+async fn evaluate(
     expression: &Expression,
     variables: &BTreeMap<String, VariableValue>,
-    context: &RuntimeContext<'_>,
+    context: &mut RuntimeContext<'_>,
 ) -> Result<Value, RuntimeError> {
     Ok(match &expression.kind {
         ExpressionKind::Bool(value) => Value::Bool(*value),
@@ -1862,23 +1880,24 @@ fn evaluate(
             PathRoot::Event => event_value(segments.join(".").as_str(), context)?,
         },
         ExpressionKind::ActiveActors(role) => Value::ActorSet((context.active_actors)(role)),
-        ExpressionKind::CountChildren(workflow) => Value::Int(
-            context
-                .children
-                .iter()
-                .filter(|child| child.workflow.as_str() == workflow)
-                .count() as i64,
-        ),
-        ExpressionKind::Not(operand) => match evaluate(operand, variables, context)? {
-            Value::Bool(value) => Value::Bool(!value),
-            _ => {
-                return Err(RuntimeError::Internal(
-                    "not operand is not bool".to_string(),
-                ));
+        ExpressionKind::CountChildren(workflow) => {
+            Value::Int(child_count(context, workflow, false).await?)
+        }
+        ExpressionKind::CountActiveChildren(workflow) => {
+            Value::Int(child_count(context, workflow, true).await?)
+        }
+        ExpressionKind::Not(operand) => {
+            match Box::pin(evaluate(operand, variables, context)).await? {
+                Value::Bool(value) => Value::Bool(!value),
+                _ => {
+                    return Err(RuntimeError::Internal(
+                        "not operand is not bool".to_string(),
+                    ));
+                }
             }
-        },
+        }
         ExpressionKind::And(left, right) => {
-            let left = match evaluate(left, variables, context)? {
+            let left = match Box::pin(evaluate(left, variables, context)).await? {
                 Value::Bool(value) => value,
                 _ => {
                     return Err(RuntimeError::Internal(
@@ -1889,7 +1908,7 @@ fn evaluate(
             if !left {
                 Value::Bool(false)
             } else {
-                match evaluate(right, variables, context)? {
+                match Box::pin(evaluate(right, variables, context)).await? {
                     Value::Bool(value) => Value::Bool(value),
                     _ => {
                         return Err(RuntimeError::Internal(
@@ -1900,14 +1919,14 @@ fn evaluate(
             }
         }
         ExpressionKind::Or(left, right) => {
-            let left = match evaluate(left, variables, context)? {
+            let left = match Box::pin(evaluate(left, variables, context)).await? {
                 Value::Bool(value) => value,
                 _ => return Err(RuntimeError::Internal("or operand is not bool".to_string())),
             };
             if left {
                 Value::Bool(true)
             } else {
-                match evaluate(right, variables, context)? {
+                match Box::pin(evaluate(right, variables, context)).await? {
                     Value::Bool(value) => Value::Bool(value),
                     _ => {
                         return Err(RuntimeError::Internal("or operand is not bool".to_string()));
@@ -1916,31 +1935,67 @@ fn evaluate(
             }
         }
         ExpressionKind::Compare(operator, left, right) => {
-            let left = evaluate(left, variables, context)?;
-            let right = evaluate(right, variables, context)?;
+            let left = Box::pin(evaluate(left, variables, context)).await?;
+            let right = Box::pin(evaluate(right, variables, context)).await?;
             Value::Bool(compare(*operator, left, right)?)
         }
         ExpressionKind::Add(left, right) => {
-            let left = int_value(evaluate(left, variables, context)?)?;
-            let right = int_value(evaluate(right, variables, context)?)?;
+            let left = int_value(Box::pin(evaluate(left, variables, context)).await?)?;
+            let right = int_value(Box::pin(evaluate(right, variables, context)).await?)?;
             Value::Int(
                 left.checked_add(right)
                     .ok_or(RuntimeError::IntegerOverflow)?,
             )
         }
         ExpressionKind::Subtract(left, right) => {
-            let left = int_value(evaluate(left, variables, context)?)?;
-            let right = int_value(evaluate(right, variables, context)?)?;
+            let left = int_value(Box::pin(evaluate(left, variables, context)).await?)?;
+            let right = int_value(Box::pin(evaluate(right, variables, context)).await?)?;
             Value::Int(
                 left.checked_sub(right)
                     .ok_or(RuntimeError::IntegerOverflow)?,
             )
         }
         ExpressionKind::Negate(operand) => {
-            let value = int_value(evaluate(operand, variables, context)?)?;
+            let value = int_value(Box::pin(evaluate(operand, variables, context)).await?)?;
             Value::Int(value.checked_neg().ok_or(RuntimeError::IntegerOverflow)?)
         }
     })
+}
+
+/// Count the task's direct children of `workflow`.
+///
+/// A database connection is authoritative: the count comes from the `tasks`
+/// table inside the caller's transaction and never from the aggregate snapshot.
+/// Only adapters without a database (the in-memory adapter and unit tests) fall
+/// back to the snapshot they pass in.
+async fn child_count(
+    context: &mut RuntimeContext<'_>,
+    workflow: &str,
+    active_only: bool,
+) -> Result<i64, RuntimeError> {
+    if let Some(conn) = context.conn.as_deref_mut() {
+        let query = if active_only {
+            "select count(*) from tasks \
+             where parent_id = $1 and workflow = $2 and state in ('pending', 'in_progress')"
+        } else {
+            "select count(*) from tasks where parent_id = $1 and workflow = $2"
+        };
+        return sqlx::query_scalar(query)
+            .bind(context.task_id)
+            .bind(workflow)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|error| RuntimeError::Internal(error.to_string()));
+    }
+    Ok(context
+        .children
+        .iter()
+        .filter(|child| {
+            child.workflow.as_str() == workflow
+                && (!active_only
+                    || matches!(child.state, TaskState::Pending | TaskState::InProgress))
+        })
+        .count() as i64)
 }
 
 fn event_value(path: &str, context: &RuntimeContext<'_>) -> Result<Value, RuntimeError> {

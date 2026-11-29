@@ -113,4 +113,4 @@ arche comment list requirement --open --subtree > /tmp/requirements-comments.md
 
 - 写评论后发送 `rejected`。
 - 没有评论才发送 `approved`。
-- 可行性审查通过时，用 `merge_request` 工具创建/刷新到 `design_space_branch` 的 MR，再发送 `approved`；MR 失败不要发送 `approved`。
+- 可行性审查通过时，用 `merge_request` 工具创建/刷新到 `arche_branch` 的 MR，再发送 `approved`；MR 失败不要发送 `approved`。

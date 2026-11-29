@@ -2,15 +2,18 @@
   "schema_version": 1,
   "roles": [
     {"name": "designer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "definition_reviewer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "content_reviewer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "style_reviewer", "kind": "agent", "assignment": "interaction_design"},
-    {"name": "merge_request_creator", "kind": "agent", "assignment": "interaction_design"}
+    {"name": "l2_reviewer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "l3_reviewer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "l4_reviewer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "l5_reviewer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "finalizer", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "interaction_design"},
+    {"name": "acceptor", "kind": "human", "assignment": "arche_reviewer"}
   ],
-  "initial_stage": "work",
+  "initial_stage": "design",
   "stages": [
     {
-      "name": "work",
+      "name": "design",
       "active_roles": ["designer"],
       "vars": {
         "completed": {"type": "bool", "display_name": "Completed"}
@@ -19,25 +22,25 @@
         {
           "name": "started",
           "display_name": "Start",
-          "description": "Claim and start designing the interaction space.",
+          "description": "Claim and start interaction design.",
           "roles": ["designer"],
           "action": "completed = false"
         },
         {
           "name": "completed",
           "display_name": "Submit for review",
-          "description": "Submit the interaction design for definition review.",
+          "description": "Submit the interaction space for quality review.",
           "roles": ["designer"],
           "action": "completed = true"
         }
       ],
       "transitions": [
-        {"on": "completed", "to": "definition_review"}
+        {"on": "completed", "to": "review_l2"}
       ]
     },
     {
-      "name": "definition_review",
-      "active_roles": ["definition_reviewer"],
+      "name": "review_l2",
+      "active_roles": ["l2_reviewer"],
       "vars": {
         "decision": {"type": "string", "display_name": "Decision"}
       },
@@ -45,26 +48,34 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The interaction objects match the Arche definitions; move to content review.",
-          "roles": ["definition_reviewer"],
+          "description": "L2 basic usability is satisfied.",
+          "roles": ["l2_reviewer"],
           "action": "decision = 'approved'"
+        },
+        {
+          "name": "approved_with_comments",
+          "display_name": "Approve with comments",
+          "description": "L2 is outside the blocking budget; comments were recorded.",
+          "roles": ["l2_reviewer"],
+          "action": "decision = 'approved_with_comments'"
         },
         {
           "name": "rejected",
           "display_name": "Reject",
-          "description": "The interaction objects do not match the Arche definitions; return to the designer.",
-          "roles": ["definition_reviewer"],
+          "description": "L2 basic usability is not satisfied.",
+          "roles": ["l2_reviewer"],
           "action": "decision = 'rejected'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "content_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "decision == 'approved'", "to": "review_l3"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l3"},
+        {"on": "decision == 'rejected'", "to": "design"}
       ]
     },
     {
-      "name": "content_review",
-      "active_roles": ["content_reviewer"],
+      "name": "review_l3",
+      "active_roles": ["l3_reviewer"],
       "vars": {
         "decision": {"type": "string", "display_name": "Decision"}
       },
@@ -72,26 +83,34 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The interaction design is complete and consistent with the requirements; move to style review.",
-          "roles": ["content_reviewer"],
+          "description": "L3 main-path coverage is satisfied.",
+          "roles": ["l3_reviewer"],
           "action": "decision = 'approved'"
+        },
+        {
+          "name": "approved_with_comments",
+          "display_name": "Approve with comments",
+          "description": "L3 is outside the blocking budget; comments were recorded.",
+          "roles": ["l3_reviewer"],
+          "action": "decision = 'approved_with_comments'"
         },
         {
           "name": "rejected",
           "display_name": "Reject",
-          "description": "The interaction design needs content fixes; return to the designer.",
-          "roles": ["content_reviewer"],
+          "description": "L3 main-path coverage is not satisfied.",
+          "roles": ["l3_reviewer"],
           "action": "decision = 'rejected'"
         }
       ],
       "transitions": [
-        {"on": "decision == 'approved'", "to": "style_review"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "decision == 'approved'", "to": "review_l4"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l4"},
+        {"on": "decision == 'rejected'", "to": "design"}
       ]
     },
     {
-      "name": "style_review",
-      "active_roles": ["style_reviewer"],
+      "name": "review_l4",
+      "active_roles": ["l4_reviewer"],
       "vars": {
         "decision": {"type": "string", "display_name": "Decision"}
       },
@@ -99,37 +118,158 @@
         {
           "name": "approved",
           "display_name": "Approve",
-          "description": "The interaction wording is clear and readable; create the merge request.",
-          "roles": ["style_reviewer"],
+          "description": "L4 completeness is satisfied.",
+          "roles": ["l4_reviewer"],
           "action": "decision = 'approved'"
+        },
+        {
+          "name": "approved_with_comments",
+          "display_name": "Approve with comments",
+          "description": "L4 is outside the blocking budget; comments were recorded.",
+          "roles": ["l4_reviewer"],
+          "action": "decision = 'approved_with_comments'"
         },
         {
           "name": "rejected",
           "display_name": "Reject",
-          "description": "The interaction wording is unclear or ambiguous; return to the designer.",
-          "roles": ["style_reviewer"],
+          "description": "L4 completeness is not satisfied.",
+          "roles": ["l4_reviewer"],
+          "action": "decision = 'rejected'"
+        }
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "review_l5"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l5"},
+        {"on": "decision == 'rejected'", "to": "design"}
+      ]
+    },
+    {
+      "name": "review_l5",
+      "active_roles": ["l5_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {
+          "name": "approved",
+          "display_name": "Approve",
+          "description": "L5 style is satisfied.",
+          "roles": ["l5_reviewer"],
+          "action": "decision = 'approved'"
+        },
+        {
+          "name": "approved_with_comments",
+          "display_name": "Approve with comments",
+          "description": "L5 is outside the blocking budget; comments were recorded.",
+          "roles": ["l5_reviewer"],
+          "action": "decision = 'approved_with_comments'"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "L5 style is not satisfied.",
+          "roles": ["l5_reviewer"],
           "action": "decision = 'rejected'"
         }
       ],
       "transitions": [
         {"on": "decision == 'approved'", "to": "merge_request"},
-        {"on": "decision == 'rejected'", "to": "work"}
+        {"on": "decision == 'approved_with_comments'", "to": "merge_request"},
+        {"on": "decision == 'rejected'", "to": "design"}
+      ]
+    },
+    {
+      "name": "finalize",
+      "active_roles": ["finalizer"],
+      "vars": {
+        "done": {"type": "bool", "display_name": "Done"}
+      },
+      "operations": [
+        {
+          "name": "done",
+          "display_name": "Finalize quality",
+          "description": "Record the candidate level and hand off to the next stage.",
+          "roles": ["finalizer"],
+          "action": "done = true"
+        }
+      ],
+      "transitions": [
+        {"on": "done", "action": "result = 'completed'", "to": "ended"}
       ]
     },
     {
       "name": "merge_request",
       "active_roles": ["merge_request_creator"],
+      "vars": {
+        "created": {"type": "bool", "display_name": "Created"}
+      },
       "operations": [
         {
           "name": "created",
           "display_name": "Create merge request",
-          "description": "Create the interaction merge request and finish the design task.",
+          "description": "Create the interaction merge request and request human approval.",
           "roles": ["merge_request_creator"],
-          "action": "result = 'completed'"
+          "action": "created = true"
         }
       ],
       "transitions": [
-        {"on": "result == 'completed'", "to": "ended"}
+        {"on": "created", "to": "human_review"}
+      ]
+    },
+    {
+      "name": "human_review",
+      "active_roles": ["acceptor"],
+      "vars": {
+        "merged": {"type": "bool", "display_name": "Merged"},
+        "conflict": {"type": "bool", "display_name": "Conflict"},
+        "rejected": {"type": "bool", "display_name": "Rejected"}
+      },
+      "operations": [
+        {
+          "name": "merge",
+          "display_name": "Approve and merge",
+          "description": "Approve the merge request and merge it into the target branch.",
+          "roles": ["acceptor"],
+          "action": "merged = true"
+        },
+        {
+          "name": "conflict",
+          "display_name": "Merge conflict",
+          "description": "The merge failed; resolve conflicts before requesting approval again.",
+          "roles": ["acceptor"],
+          "action": "conflict = true"
+        },
+        {
+          "name": "rejected",
+          "display_name": "Reject",
+          "description": "Reject the merge request and return to design.",
+          "roles": ["acceptor"],
+          "action": "rejected = true"
+        }
+      ],
+      "transitions": [
+        {"on": "merged", "to": "finalize"},
+        {"on": "conflict", "to": "conflict_resolution"},
+        {"on": "rejected", "to": "design"}
+      ]
+    },
+    {
+      "name": "conflict_resolution",
+      "active_roles": ["designer"],
+      "vars": {
+        "resolved": {"type": "bool", "display_name": "Resolved"}
+      },
+      "operations": [
+        {
+          "name": "completed",
+          "display_name": "Resolve conflicts",
+          "description": "Resolve merge conflicts, refresh the merge request and resubmit for human review.",
+          "roles": ["designer"],
+          "action": "resolved = true"
+        }
+      ],
+      "transitions": [
+        {"on": "resolved", "to": "human_review"}
       ]
     }
   ]

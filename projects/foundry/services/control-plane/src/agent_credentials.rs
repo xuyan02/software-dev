@@ -132,7 +132,7 @@ async fn handle_arche_credential(
         Err(error) => return server_error(error.to_string()),
     };
     if account.kind != AccountKind::Agent {
-        return unauthorized("only agent accounts may request a Arche SSH key");
+        return unauthorized("only agent accounts may request an Arche SSH key");
     }
     let definition = match state.store.agent_definition(request.definition_id).await {
         Ok(Some(definition)) => definition,

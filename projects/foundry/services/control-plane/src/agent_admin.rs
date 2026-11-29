@@ -326,7 +326,14 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
             .await?;
         self.store
             .assign_task(command.task_id, &command.role, definition.id)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // "agent is already assigned to another active task" is a
+                // normal busy condition, not an internal failure. The
+                // dispatcher should pick another agent instead of seeing 500.
+                foundry_app::RepoError::Invalid(message) => ServiceError::Validation(message),
+                other => ServiceError::Repository(other),
+            })?;
         if let Err(error) = self.supervisor.start(definition.id).await {
             tracing::warn!(
                 agent = %definition.name,

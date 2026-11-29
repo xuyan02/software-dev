@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "roles": [
+    {"name": "developer", "kind": "agent", "assignment": "code_develop"},
+    {"name": "tester", "kind": "agent", "assignment": "code_develop"},
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "code_develop"},
+    {"name": "l2_reviewer", "kind": "agent", "assignment": "code_develop"},
+    {"name": "l3_reviewer", "kind": "agent", "assignment": "code_develop"},
+    {"name": "l4_reviewer", "kind": "agent", "assignment": "code_develop"},
+    {"name": "l5_reviewer", "kind": "agent", "assignment": "code_develop"},
+    {"name": "acceptor", "kind": "human", "assignment": "code_reviewer"},
+    {"name": "merger", "kind": "agent", "assignment": "code_develop"},
+    {"name": "finalizer", "kind": "agent", "assignment": "code_develop"}
+  ],
+  "initial_stage": "develop",
+  "stages": [
+    {
+      "name": "develop",
+      "active_roles": ["developer"],
+      "vars": {
+        "completed": {"type": "bool", "display_name": "Completed"}
+      },
+      "operations": [
+        {"name": "started", "display_name": "Start", "description": "Claim and start development.", "roles": ["developer"], "action": "completed = false"},
+        {"name": "completed", "display_name": "Submit code", "description": "Push the implementation branch.", "roles": ["developer"], "action": "completed = true"}
+      ],
+      "transitions": [
+        {"on": "completed", "to": "test"}
+      ]
+    },
+    {
+      "name": "test",
+      "active_roles": ["tester"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "passed", "display_name": "Tests passed", "description": "Build and tests passed.", "roles": ["tester"], "action": "decision = 'passed'"},
+        {"name": "failed", "display_name": "Tests failed", "description": "Build or tests failed.", "roles": ["tester"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'passed'", "to": "merge_request"},
+        {"on": "decision == 'failed'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "merge_request",
+      "active_roles": ["merge_request_creator"],
+      "vars": {
+        "created": {"type": "bool", "display_name": "Created"}
+      },
+      "operations": [
+        {"name": "created", "display_name": "Create merge request", "description": "Create or refresh the Git merge request.", "roles": ["merge_request_creator"], "action": "created = true"},
+        {"name": "failed", "display_name": "Merge request failed", "description": "The merge request could not be created; return to development.", "roles": ["merge_request_creator"], "action": "created = false"}
+      ],
+      "transitions": [
+        {"on": "created", "to": "review_l2"},
+        {"on": "not created", "to": "develop"}
+      ]
+    },
+    {
+      "name": "review_l2",
+      "active_roles": ["l2_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "Approve", "description": "L2 basic usability is satisfied.", "roles": ["l2_reviewer"], "action": "decision = 'approved'"},
+        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L2 is outside the blocking budget.", "roles": ["l2_reviewer"], "action": "decision = 'approved_with_comments'"},
+        {"name": "rejected", "display_name": "Reject", "description": "L2 basic usability is not satisfied.", "roles": ["l2_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "review_l3"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l3"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "review_l3",
+      "active_roles": ["l3_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "Approve", "description": "L3 main-path coverage is satisfied.", "roles": ["l3_reviewer"], "action": "decision = 'approved'"},
+        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L3 is outside the blocking budget.", "roles": ["l3_reviewer"], "action": "decision = 'approved_with_comments'"},
+        {"name": "rejected", "display_name": "Reject", "description": "L3 main-path coverage is not satisfied.", "roles": ["l3_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "review_l4"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l4"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "review_l4",
+      "active_roles": ["l4_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "Approve", "description": "L4 completeness and implementation quality are satisfied.", "roles": ["l4_reviewer"], "action": "decision = 'approved'"},
+        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L4 is outside the blocking budget.", "roles": ["l4_reviewer"], "action": "decision = 'approved_with_comments'"},
+        {"name": "rejected", "display_name": "Reject", "description": "L4 completeness or implementation quality is not satisfied.", "roles": ["l4_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "review_l5"},
+        {"on": "decision == 'approved_with_comments'", "to": "review_l5"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "review_l5",
+      "active_roles": ["l5_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "Approve", "description": "L5 style is satisfied.", "roles": ["l5_reviewer"], "action": "decision = 'approved'"},
+        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L5 is outside the blocking budget.", "roles": ["l5_reviewer"], "action": "decision = 'approved_with_comments'"},
+        {"name": "rejected", "display_name": "Reject", "description": "L5 style is not satisfied.", "roles": ["l5_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "human_review"},
+        {"on": "decision == 'approved_with_comments'", "to": "human_review"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "human_review",
+      "active_roles": ["acceptor"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "Approve", "description": "Approve the Git merge request and merge it.", "roles": ["acceptor"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "Reject", "description": "Reject the merge request and return to development.", "roles": ["acceptor"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "merge"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "merge",
+      "active_roles": ["merger"],
+      "vars": {
+        "merged": {"type": "bool", "display_name": "Merged"}
+      },
+      "operations": [
+        {"name": "merged", "display_name": "Merged", "description": "The code was merged into the target branch.", "roles": ["merger"], "action": "merged = true"},
+        {"name": "failed", "display_name": "Merge failed", "description": "The merge failed and needs conflict resolution.", "roles": ["merger"], "action": "merged = false"}
+      ],
+      "transitions": [
+        {"on": "merged", "to": "finalize"},
+        {"on": "not merged", "to": "conflict_resolution"}
+      ]
+    },
+    {
+      "name": "conflict_resolution",
+      "active_roles": ["developer"],
+      "vars": {
+        "resolved": {"type": "bool", "display_name": "Resolved"}
+      },
+      "operations": [
+        {"name": "completed", "display_name": "Resolve conflicts", "description": "Resolve the merge conflict and refresh the merge request.", "roles": ["developer"], "action": "resolved = true"}
+      ],
+      "transitions": [
+        {"on": "resolved", "to": "human_review"}
+      ]
+    },
+    {
+      "name": "finalize",
+      "active_roles": ["finalizer"],
+      "vars": {
+        "done": {"type": "bool", "display_name": "Done"}
+      },
+      "operations": [
+        {"name": "done", "display_name": "Finalize quality", "description": "Record the code quality level and hand off to integration tests.", "roles": ["finalizer"], "action": "done = true"}
+      ],
+      "transitions": [
+        {"on": "done", "to": "cleanup"}
+      ]
+    },
+    {
+      "name": "cleanup",
+      "active_roles": ["merger"],
+      "vars": {
+        "cleaned": {"type": "bool", "display_name": "Cleaned"}
+      },
+      "operations": [
+        {"name": "cleaned", "display_name": "Cleanup", "description": "Delete the temporary code branch.", "roles": ["merger"], "action": "cleaned = true"}
+      ],
+      "transitions": [
+        {"on": "cleaned", "action": "result = 'completed'", "to": "ended"}
+      ]
+    }
+  ]
+}

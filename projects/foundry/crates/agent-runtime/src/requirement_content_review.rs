@@ -45,7 +45,7 @@ impl RequirementContentReviewAgent {
                 ArchePrepareNode::new(Arc::clone(&shell), "requirements/", false),
             )
             .llm_node(REVIEW_NODE, RequirementContentReviewNode { system, user })
-            .node(UPLOAD_NODE, ArcheUploadNode::new(Arc::clone(&shell))?)
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(
                 DECIDE_NODE,
                 RequirementReviewDecisionNode::new(Arc::clone(&shell)),

@@ -2,7 +2,8 @@
 //!
 //! `model` holds persistence and view types. `definition` holds the AST,
 //! validator, interpreter and embedded built-in definitions. `runtime` applies
-//! one event to one aggregate and returns a mutation; it performs no I/O.
+//! one event to one aggregate and returns a mutation; it may perform I/O when
+//! the rule requires it.
 
 mod definition;
 mod model;

@@ -15,16 +15,16 @@
    - `issue_get` 读取标题、正文和全部评论。
 
 2. **项目信息**
-   - 用 `project` 工具读取项目信息（git_repository、git_branch、design_space_url、design_space_branch）。
+   - 用 `project` 工具读取项目信息（git_repository、git_branch、arche_url、arche_branch）。
 
 3. **Arche 工作区**
-   - 写作分支固定为 `project-document-<task-id>`，不要直接写 `<design_space_branch>`。
+   - 写作分支固定为 `project-document-<task-id>`，不要直接写 `<arche_branch>`。
    - 不存在时：
 
      ```bash
      mkdir -p /home/project
-     arche clone <design_space_url> /home/project \
-       --branch <design_space_branch>
+     arche clone <arche_url> /home/project \
+       --branch <arche_branch>
      cd /home/project
      arche fetch
      arche checkout project-document-<task-id> \
@@ -41,9 +41,9 @@
      arche status
      ```
 
-     当前分支不是 `design_space_branch` 时先切回：
+     当前分支不是 `arche_branch` 时先切回：
      ```bash
-     arche checkout <design_space_branch>
+     arche checkout <arche_branch>
      arche pull
      ```
 
@@ -173,7 +173,7 @@ arche commit -m "Write the project specification"
 arche push
 ```
 
-`arche push` 只推送当前写作分支，不要推送或强制推送 `source`/`main`。
+`arche push` 只推送当前写作分支，不要推送或强制推送 `main`。
 
 然后调用 `task_allowed_operations`，再调用 `task_operation`，operation 使用 `task_allowed_operations` 返回的 `completed` 操作名，把项目说明书提交给文风审查。
 

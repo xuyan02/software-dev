@@ -9,15 +9,15 @@ use foundry_adapter_memory::{
 use foundry_adapter_policy::DemoPolicy;
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
-    AccountFilter, AccountRepository, AccountService, AuthService, CreateProject,
-    DesignSpaceGateway, DesignSpaceGatewayError, IssueRepository, IssueService,
-    MergeRequestRepository, MergeRequestService, ProjectRepository, ProjectService,
-    ProjectUseCases, TaskCommand, TaskDispatcher, TaskLinkService, TaskLinkUseCases,
-    TaskRepository, TaskService, TaskUseCases, TriggerService, TriggerUseCases, WorkflowCatalog,
-    WorkflowService, WorkflowUseCases,
+    AccountFilter, AccountRepository, AccountService, ArcheGateway, ArcheGatewayError, AuthService,
+    CreateProject, GitMergeRequestRepository, GitMergeRequestService, IssueRepository,
+    IssueService, MergeRequestRepository, MergeRequestService, ProjectRepository, ProjectService,
+    ProjectUseCases, QualityRepository, QualityService, QualityUseCases, TaskCommand,
+    TaskDispatcher, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
+    TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService, WorkflowUseCases,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, ProjectRole, RoleKey, TaskState, WorkflowId,
+    Account, AccountKind, AccountRole, ProjectRole, QualityStage, RoleKey, TaskState, WorkflowId,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-struct TestDesignSpaces;
+struct TestArcheRepos;
 
 struct TestPurger(Arc<dyn ProjectUseCases>);
 
@@ -48,11 +48,11 @@ const MR_SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const MR_TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[async_trait::async_trait]
-impl DesignSpaceGateway for TestMergeGateway {
+impl ArcheGateway for TestMergeGateway {
     async fn branches(
         &self,
         _project: &foundry_domain::Project,
-    ) -> Result<Vec<String>, DesignSpaceGatewayError> {
+    ) -> Result<Vec<String>, ArcheGatewayError> {
         Ok(vec!["main".to_string(), "feature".to_string()])
     }
 
@@ -60,7 +60,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         &self,
         _project: &foundry_domain::Project,
         branch: &str,
-    ) -> Result<Option<String>, DesignSpaceGatewayError> {
+    ) -> Result<Option<String>, ArcheGatewayError> {
         Ok(Some(match branch {
             "main" => MR_TARGET.to_string(),
             "feature" => MR_SOURCE.to_string(),
@@ -72,7 +72,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         &self,
         _project: &foundry_domain::Project,
         _commit: &str,
-    ) -> Result<String, DesignSpaceGatewayError> {
+    ) -> Result<String, ArcheGatewayError> {
         Ok("test-content-digest".to_string())
     }
 
@@ -81,7 +81,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         _project: &foundry_domain::Project,
         ancestor: &str,
         descendant: &str,
-    ) -> Result<bool, DesignSpaceGatewayError> {
+    ) -> Result<bool, ArcheGatewayError> {
         Ok(ancestor == MR_TARGET && descendant == MR_SOURCE)
     }
 
@@ -90,7 +90,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         _project: &foundry_domain::Project,
         _from_commit: &str,
         _to_commit: &str,
-    ) -> Result<foundry_domain::MergeRequestDiff, DesignSpaceGatewayError> {
+    ) -> Result<foundry_domain::MergeRequestDiff, ArcheGatewayError> {
         Ok(foundry_domain::MergeRequestDiff::default())
     }
 
@@ -99,7 +99,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         _project: &foundry_domain::Project,
         _branch: &str,
         _commit: &str,
-    ) -> Result<usize, DesignSpaceGatewayError> {
+    ) -> Result<usize, ArcheGatewayError> {
         Ok(0)
     }
 
@@ -109,7 +109,7 @@ impl DesignSpaceGateway for TestMergeGateway {
         _target_branch: &str,
         _expected_target: &str,
         _source_commit: &str,
-    ) -> Result<(), DesignSpaceGatewayError> {
+    ) -> Result<(), ArcheGatewayError> {
         Ok(())
     }
 
@@ -117,14 +117,14 @@ impl DesignSpaceGateway for TestMergeGateway {
         &self,
         _project: &foundry_domain::Project,
         _branch: &str,
-    ) -> Result<(), DesignSpaceGatewayError> {
+    ) -> Result<(), ArcheGatewayError> {
         Ok(())
     }
 }
 
 #[async_trait::async_trait]
-impl foundry_app::ports::DesignSpaceProvisioner for TestDesignSpaces {
-    async fn create_design_space(
+impl foundry_app::ports::ArcheProvisioner for TestArcheRepos {
+    async fn create_arche(
         &self,
         repo: &str,
         _branch: &str,
@@ -176,7 +176,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         Arc::clone(&events),
         catalog.clone(),
         dispatcher.clone(),
-        Arc::new(TestDesignSpaces),
+        Arc::new(TestArcheRepos),
     ));
     let auth = Arc::new(AuthService::new(Arc::clone(&store), Arc::clone(&store), 24));
     let task_repository: Arc<dyn TaskRepository> = store.clone();
@@ -229,6 +229,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         Arc::clone(&tasks),
     ));
     let project_purger = Arc::new(TestPurger(Arc::clone(&projects) as Arc<dyn ProjectUseCases>));
+    let quality: Arc<dyn QualityUseCases> = Arc::new(QualityService::new(Arc::clone(&store)));
     let router = foundry_api_http::router(AppState {
         issues: Arc::new(issues),
         accounts,
@@ -240,6 +241,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
             std::env::temp_dir().join(format!("foundry-agent-logs-{}", Uuid::now_v7())),
         )),
         workflows: workflows_admin,
+        quality,
         task_links,
         auth,
         setup: Arc::new(SetupState::new(
@@ -249,10 +251,11 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
             None,
         )),
         editor: Arc::new(foundry_api_http::EditorAssets::new(editor_dir)),
-        design_space: Arc::new(foundry_api_http::DesignSpaceAccess::new(
-            std::env::temp_dir(),
-        )),
+        arche: Arc::new(foundry_api_http::ArcheAccess::new(std::env::temp_dir())),
         merge_requests: merge_requests.clone(),
+        git_merge_requests: Arc::new(GitMergeRequestService::new(
+            Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
+        )),
         project_purger: Some(project_purger),
     });
 
@@ -569,14 +572,14 @@ async fn only_owners_manage_projects_and_archived_projects_can_be_restored() {
     )
     .await;
     assert!(
-        project["design_space_url"]
+        project["arche_url"]
             .as_str()
             .unwrap()
             .starts_with("http://test/")
     );
     assert_eq!(project["git_repository"], "git@example.com:test/repo.git");
     assert_eq!(project["git_branch"], "main");
-    assert_eq!(project["design_space_branch"], "source");
+    assert_eq!(project["arche_branch"], "main");
     let project_id = project["id"].as_str().unwrap().to_string();
 
     body_json(
@@ -1710,7 +1713,7 @@ async fn mcp_requires_auth_and_uses_the_authenticated_project() {
             .as_array()
             .unwrap()
             .len(),
-        36
+        40
     );
 
     let created = body_json(
@@ -1753,7 +1756,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         Arc::clone(&events),
         catalog.clone(),
         dispatcher.clone(),
-        Arc::new(TestDesignSpaces),
+        Arc::new(TestArcheRepos),
     ));
     let auth = Arc::new(AuthService::new(Arc::clone(&store), Arc::clone(&store), 24));
     let task_repository: Arc<dyn TaskRepository> = store.clone();
@@ -1801,6 +1804,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         Arc::clone(&store),
         Arc::clone(&tasks),
     ));
+    let quality: Arc<dyn QualityUseCases> = Arc::new(QualityService::new(Arc::clone(&store)));
     let router = foundry_api_http::router(AppState {
         issues: Arc::new(issues),
         accounts: accounts.clone(),
@@ -1812,14 +1816,16 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
             std::env::temp_dir().join(format!("foundry-agent-logs-{}", Uuid::now_v7())),
         )),
         workflows: workflows_admin,
+        quality,
         task_links,
         auth: auth.clone(),
         setup: Arc::clone(&setup),
         editor: Arc::new(foundry_api_http::EditorAssets::new(missing_editor_dir())),
-        design_space: Arc::new(foundry_api_http::DesignSpaceAccess::new(
-            std::env::temp_dir(),
-        )),
+        arche: Arc::new(foundry_api_http::ArcheAccess::new(std::env::temp_dir())),
         merge_requests,
+        git_merge_requests: Arc::new(GitMergeRequestService::new(
+            Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
+        )),
         project_purger: None,
     });
 
@@ -2383,7 +2389,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
         assert_eq!(status, StatusCode::NO_CONTENT, "{operation}: {body}");
     }
 
-    // A design-space submission cannot be approved without a merge request.
+    // A arche submission cannot be approved without a merge request.
     let (status, _, _) = send(
         &harness.router,
         json_request(
@@ -2470,7 +2476,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
         .find(|issue| {
             issue["title"]
                 .as_str()
-                .is_some_and(|title| title.starts_with("Requirements analysis:"))
+                .is_some_and(|title| title.starts_with("需求设计"))
         })
         .expect("requirements analysis issue");
     assert_eq!(issue["status"], "pooled");
@@ -2585,7 +2591,7 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
     )
     .await;
     let platform = platform.as_array().unwrap();
-    assert_eq!(platform.len(), 36);
+    assert_eq!(platform.len(), 40);
     assert!(
         platform
             .iter()
@@ -2753,7 +2759,7 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
         json_request("GET", "/api/v1/workflows", Some(&author), None, json!({})),
     )
     .await;
-    assert_eq!(own.as_array().unwrap().len(), 37);
+    assert_eq!(own.as_array().unwrap().len(), 41);
 }
 
 #[tokio::test]
@@ -3429,7 +3435,7 @@ async fn merge_request_approval_and_merge_use_the_review_task() {
             None,
             json!({
                 "title": "Land feature",
-                "description": "Design-space merge",
+                "description": "Arche merge",
                 "source_branch": "feature",
                 "target_branch": "main"
             }),
@@ -3860,4 +3866,373 @@ async fn human_task_roles_reject_agent_accounts() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("active human project member"), "{body}");
+}
+
+#[tokio::test]
+async fn project_quality_starts_at_l1_and_reports_changes() {
+    let harness = harness().await;
+    let uri = format!("/api/v1/projects/{}/quality", harness.project_id);
+    let quality = body_json(
+        &harness.router,
+        json_request("GET", &uri, Some(&harness.admin_token), None, json!({})),
+    )
+    .await;
+    assert_eq!(quality["quality"]["requirement"], 0, "{quality}");
+    assert_eq!(quality["quality"]["interaction"], 0, "{quality}");
+    assert_eq!(quality["quality"]["visual"], 0, "{quality}");
+    assert_eq!(quality["quality"]["architecture"], 0, "{quality}");
+    assert_eq!(quality["quality"]["detail"], 0, "{quality}");
+    assert_eq!(quality["quality"]["code"], 0, "{quality}");
+    assert_eq!(quality["quality"]["product"], 0, "{quality}");
+
+    let project_id = harness.project_id.parse().unwrap();
+    harness
+        .store
+        .raise_project_quality(
+            project_id,
+            QualityStage::Requirement,
+            2,
+            "review_l3",
+            None,
+            "reviewer 1..3 passed",
+        )
+        .await
+        .unwrap();
+
+    let uri = format!(
+        "/api/v1/projects/{}/quality?include_changes=true",
+        harness.project_id
+    );
+    let quality = body_json(
+        &harness.router,
+        json_request("GET", &uri, Some(&harness.admin_token), None, json!({})),
+    )
+    .await;
+    assert_eq!(quality["quality"]["requirement"], 2, "{quality}");
+    assert_eq!(quality["changes"][0]["stage"], "requirement", "{quality}");
+    assert_eq!(quality["changes"][0]["old_level"], 0, "{quality}");
+    assert_eq!(quality["changes"][0]["new_level"], 2, "{quality}");
+}
+
+#[tokio::test]
+async fn project_page_allows_managers_to_adjust_quality() {
+    let harness = harness().await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/login")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("handle=admin&password=admin-password&next=%2F"))
+        .unwrap();
+    let (status, headers, _) = send(&harness.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/projects/{}/quality", harness.project_id))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("stage=code&level=3&evidence=manual"))
+        .unwrap();
+    let (status, headers, _) = send(&harness.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        format!("/projects/{}", harness.project_id).as_str()
+    );
+
+    let uri = format!(
+        "/api/v1/projects/{}/quality?include_changes=true",
+        harness.project_id
+    );
+    let quality = body_json(
+        &harness.router,
+        json_request("GET", &uri, Some(&harness.admin_token), None, json!({})),
+    )
+    .await;
+    assert_eq!(quality["quality"]["code"], 3, "{quality}");
+    assert_eq!(quality["changes"][0]["stage"], "code", "{quality}");
+    assert_eq!(quality["changes"][0]["source"], "manual", "{quality}");
+    assert!(
+        quality["changes"][0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("manual"),
+        "{quality}"
+    );
+}
+
+#[tokio::test]
+async fn git_merge_request_supports_anchored_review_threads() {
+    let harness = harness().await;
+    let base = format!("/api/v1/projects/{}/git-merge-requests", harness.project_id);
+    let created = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &base,
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "title": "Code: fix login",
+                "description": "Review the login fix",
+                "source_branch": "code/task-1",
+                "target_branch": "main",
+                "base_commit": "aaaaaaaa",
+                "head_commit": "bbbbbbbb"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(created["status"], "open", "{created}");
+    let merge_request_id = created["id"].as_str().unwrap();
+    let threads_uri = format!("{base}/{merge_request_id}/threads");
+
+    let thread = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &threads_uri,
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "anchor": {
+                    "kind": "file_line",
+                    "path": "src/login.rs",
+                    "line": 12,
+                    "side": "head",
+                    "blob_sha": "cccccccc"
+                },
+                "body": "This branch drops the error path.",
+                "blocking": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(thread["status"], "open", "{thread}");
+    assert_eq!(thread["anchor"]["kind"], "file_line", "{thread}");
+    assert_eq!(thread["comments"].as_array().unwrap().len(), 1, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap();
+
+    let reply = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{threads_uri}/{thread_id}/comments"),
+            Some(&harness.admin_token),
+            None,
+            json!({ "body": "Fixed and added a regression test." }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply["body"], "Fixed and added a regression test.",
+        "{reply}"
+    );
+
+    let resolved = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{threads_uri}/{thread_id}/resolve"),
+            Some(&harness.admin_token),
+            None,
+            json!({ "resolution": "Regression test passes." }),
+        ),
+    )
+    .await;
+    assert_eq!(resolved["status"], "resolved", "{resolved}");
+
+    let check = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{base}/{merge_request_id}/checks"),
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "kind": "test",
+                "command": "cargo test",
+                "exit_code": 0,
+                "summary": "all tests passed",
+                "log": "test result: ok",
+                "commit": "bbbbbbbb"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(check["kind"], "test", "{check}");
+    assert_eq!(check["exit_code"], 0, "{check}");
+
+    let diff = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{base}/{merge_request_id}/diff"),
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "base_commit": "aaaaaaaa",
+                "head_commit": "bbbbbbbb",
+                "patch": "diff --git a/src/login.rs b/src/login.rs\n+fixed\n"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(diff["head_commit"], "bbbbbbbb", "{diff}");
+
+    let detail = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("{base}/{merge_request_id}"),
+            Some(&harness.admin_token),
+            None,
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(detail["threads"][0]["status"], "resolved", "{detail}");
+    assert_eq!(
+        detail["threads"][0]["comments"].as_array().unwrap().len(),
+        2,
+        "{detail}"
+    );
+    assert_eq!(detail["checks"][0]["kind"], "test", "{detail}");
+    assert!(
+        detail["diff"]["patch"].as_str().unwrap().contains("+fixed"),
+        "{detail}"
+    );
+
+    let approved = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{base}/{merge_request_id}/approve"),
+            Some(&harness.admin_token),
+            None,
+            json!({}),
+        ),
+    )
+    .await;
+    assert!(approved["approved_by"].is_string(), "{approved}");
+    let merged = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{base}/{merge_request_id}/merge"),
+            Some(&harness.admin_token),
+            None,
+            json!({ "merge_commit": "eeeeeeee" }),
+        ),
+    )
+    .await;
+    assert_eq!(merged["status"], "merged", "{merged}");
+    assert_eq!(merged["merge_commit"], "eeeeeeee", "{merged}");
+}
+
+#[tokio::test]
+async fn git_merge_request_marks_old_line_anchors_outdated() {
+    let harness = harness().await;
+    let base = format!("/api/v1/projects/{}/git-merge-requests", harness.project_id);
+    let created = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &base,
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "title": "Code: refresh head",
+                "source_branch": "code/task-2",
+                "target_branch": "main",
+                "base_commit": "aaaaaaaa",
+                "head_commit": "bbbbbbbb"
+            }),
+        ),
+    )
+    .await;
+    let merge_request_id = created["id"].as_str().unwrap();
+    let threads_uri = format!("{base}/{merge_request_id}/threads");
+
+    body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &threads_uri,
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "anchor": {
+                    "kind": "file_line",
+                    "path": "src/login.rs",
+                    "line": 12,
+                    "side": "head",
+                    "blob_sha": "cccccccc"
+                },
+                "body": "Line comment"
+            }),
+        ),
+    )
+    .await;
+    body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &threads_uri,
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "anchor": { "kind": "general" },
+                "body": "General comment"
+            }),
+        ),
+    )
+    .await;
+
+    let updated = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("{base}/{merge_request_id}/head"),
+            Some(&harness.admin_token),
+            None,
+            json!({ "base_commit": "aaaaaaaa", "head_commit": "dddddddd" }),
+        ),
+    )
+    .await;
+    assert_eq!(updated["head_commit"], "dddddddd", "{updated}");
+
+    let threads = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &threads_uri,
+            Some(&harness.admin_token),
+            None,
+            json!({}),
+        ),
+    )
+    .await;
+    let threads = threads.as_array().unwrap();
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    let line = threads
+        .iter()
+        .find(|thread| thread["anchor"]["kind"] == "file_line")
+        .unwrap();
+    let general = threads
+        .iter()
+        .find(|thread| thread["anchor"]["kind"] == "general")
+        .unwrap();
+    assert_eq!(line["status"], "outdated", "{line}");
+    assert_eq!(general["status"], "open", "{general}");
 }

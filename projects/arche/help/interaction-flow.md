@@ -164,18 +164,20 @@ qname 示例：
     --requirement-system requirement/system/task --medium ui
 
   arche create interaction-page --parent interaction/system/task \
-    --name task-list --display-name "任务列表" \
+    --name task-list --display-name "任务列表页面" \
     --position "查看并启动任务"
 
   arche create interaction-table \
     --parent interaction/system/task/page/task-list \
-    --name task-table --position "显示任务列表" \
+    --name task-table --display-name "任务表格" \
+    --position "显示任务列表" \
     --column 任务 --column 状态 \
     --data-description "当前项目的任务。" --selection single
 
   arche create interaction-button \
     --parent interaction/system/task/page/task-list \
-    --name start --position "启动选中的任务" --text "启动"
+    --name start --display-name "启动按钮" \
+    --position "启动选中的任务" --text "启动"
 
   arche create interaction-flow --parent interaction/flow \
     --function requirement/system/task/task/start \

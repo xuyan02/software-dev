@@ -9,6 +9,56 @@ use uuid::Uuid;
 
 use crate::{PostgresStore, RepoError, backend, map_write_error};
 
+/// One channel carried by the shared agent listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundryChange {
+    Task,
+    Issue,
+}
+
+/// Listen for task and Issue changes over one connection.
+///
+/// Agent processes hold one pool connection and one notification connection.
+/// Keeping both channels on the same `PgListener` keeps the fleet within a
+/// default Postgres connection budget.
+pub async fn listen_foundry_changes(
+    database_url: &str,
+) -> Result<tokio::sync::mpsc::Receiver<FoundryChange>, RepoError> {
+    let mut listener = sqlx::postgres::PgListener::connect(database_url)
+        .await
+        .map_err(backend)?;
+    listener
+        .listen("foundry_task_changes")
+        .await
+        .map_err(backend)?;
+    listener
+        .listen("foundry_issue_changes")
+        .await
+        .map_err(backend)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                received = listener.recv() => {
+                    let Ok(notification) = received else {
+                        break;
+                    };
+                    let change = match notification.channel() {
+                        "foundry_task_changes" => FoundryChange::Task,
+                        "foundry_issue_changes" => FoundryChange::Issue,
+                        _ => continue,
+                    };
+                    if tx.send(change).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Ok(rx)
+}
+
 /// Listen for task-change notifications. The returned receiver yields once per
 /// notification; the listener task stops when the receiver is dropped.
 pub async fn listen_task_changes(

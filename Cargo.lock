@@ -100,6 +100,7 @@ dependencies = [
  "anyhow",
  "arche-core",
  "reqwest",
+ "tempfile",
 ]
 
 [[package]]
@@ -780,6 +781,8 @@ dependencies = [
  "arche-core",
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "foundry-adapter-memory",
  "foundry-adapter-policy",
  "foundry-adapter-postgres",
  "foundry-agent-runtime",
@@ -804,11 +807,14 @@ dependencies = [
 name = "foundry-domain"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "thiserror",
  "time",
+ "tokio",
  "uuid",
 ]
 

@@ -29,11 +29,11 @@ pub async fn run(tools: &ToolRegistry, request: AgentRunRequest) -> Result<RunRe
         .unwrap_or("Requirements");
     let project = tool_json(tools, &context, "project", json!({ "action": "get" })).await?;
     let target_branch = project
-        .get("design_space_branch")
+        .get("arche_branch")
         .and_then(Value::as_str)
         .filter(|branch| !branch.is_empty())
         .ok_or_else(|| {
-            RunError::Graph("project has no design-space branch for requirements MR".to_owned())
+            RunError::Graph("project has no arche branch for requirements MR".to_owned())
         })?;
     let source_branch = format!("requirements/{}", request.task_id);
     let merge_request = tool_json(

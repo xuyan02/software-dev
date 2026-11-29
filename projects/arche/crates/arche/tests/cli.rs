@@ -8,6 +8,33 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[test]
+fn repo_flag_selects_the_repository_without_changing_directory() {
+    let repo = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(repo.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let repo_path = repo.path().to_str().unwrap();
+    let created = arche()
+        .current_dir(elsewhere.path())
+        .args(["--repo", repo_path, "branch", "create", "feature"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+
+    let listed = arche()
+        .current_dir(elsewhere.path())
+        .args(["-C", repo_path, "branch", "list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("feature"),
+        "{listed:?}"
+    );
+}
+
+#[test]
 fn creates_technical_code_objects() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
@@ -127,7 +154,7 @@ fn imports_documents_and_applies_batch() {
         }"#,
     )
     .unwrap();
-    run(&["batch", plan.to_str().unwrap()]);
+    run(&["batch", "--json", plan.to_str().unwrap()]);
     let module = run(&["show", "technical/app/core"]);
     assert!(module.contains("核心模块"), "{module}");
 
@@ -184,7 +211,7 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(technical.status.success(), "{technical:?}");
     let text = String::from_utf8(technical.stdout).unwrap();
     assert!(text.contains("arche create technical-class"));
-    assert!(text.contains("DocumentList"));
+    assert!(text.contains("内联 topic 列表"));
 
     let document = arche().args(["help", "document"]).output().unwrap();
     assert!(!document.status.success(), "{document:?}");
@@ -262,9 +289,9 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(user.contains("假想使用者"));
     assert!(user.contains("不是真实人物"));
     assert!(user.contains("禁止使用真实人物"));
-    assert!(user.contains("situations  DocumentList"));
+    assert!(user.contains("situations  字符串列表"));
     assert!(user.contains("罗大虎"));
-    assert!(user.contains("needs  DocumentList"));
+    assert!(user.contains("needs  字符串列表"));
     assert!(user.contains("自己专心负责设计环节"));
 
     for (topic, expected) in [
@@ -272,9 +299,15 @@ fn built_in_help_covers_objects_and_fields() {
         ("requirement-module", "完成与该概念相关的功能闭环"),
         ("requirement-function", "独立产生信息流动"),
         ("interaction", "把需求功能落成用户可感知的界面或命令行描述"),
-        ("interaction-system", "InteractionSystem 是一个 RequirementSystem 在交互空间中的对应物"),
+        (
+            "interaction-system",
+            "InteractionSystem 是一个 RequirementSystem 在交互空间中的对应物",
+        ),
         ("interaction-page", "用户在同一个任务上下文里持续停留的界面"),
-        ("interaction-flow", "一个有用户可见交互的 RequirementFunction"),
+        (
+            "interaction-flow",
+            "一个有用户可见交互的 RequirementFunction",
+        ),
     ] {
         let output = arche().args(["help", topic]).output().unwrap();
         assert!(output.status.success(), "{topic}: {output:?}");
@@ -299,9 +332,9 @@ fn built_in_help_covers_objects_and_fields() {
     let function = String::from_utf8(function.stdout).unwrap();
     assert!(function.contains("type  功能类型"), "{function}");
     assert!(function.contains("position  DocumentText"), "{function}");
-    assert!(function.contains("inputs  DocumentList"), "{function}");
-    assert!(function.contains("outputs  DocumentList"), "{function}");
-    assert!(function.contains("effects  DocumentList"), "{function}");
+    assert!(function.contains("inputs  字符串列表"), "{function}");
+    assert!(function.contains("outputs  字符串列表"), "{function}");
+    assert!(function.contains("effects  字符串列表"), "{function}");
     assert!(function.contains("--precondition"), "{function}");
     assert!(function.contains("--input"), "{function}");
     assert!(function.contains("--output"), "{function}");
@@ -426,7 +459,7 @@ fn requirement_function_create_update_and_batch_accept_all_fields() {
         }"#,
     )
     .unwrap();
-    run(&["batch", plan.to_str().unwrap()]);
+    run(&["batch", "--json", plan.to_str().unwrap()]);
     let shown = run(&[
         "show",
         "requirement/system/shop/order/cancel-order",
@@ -859,7 +892,7 @@ fn init_create_show() {
     .unwrap();
     let batch = arche()
         .current_dir(temp.path())
-        .args(["batch", plan.to_str().unwrap()])
+        .args(["batch", "--json", plan.to_str().unwrap()])
         .output()
         .expect("run arche batch users");
     assert!(batch.status.success(), "{batch:?}");
@@ -1081,10 +1114,8 @@ fn init_create_show() {
     assert!(tree.contains(&format!("- qname: `{user_qname}`")), "{tree}");
     assert!(tree.contains(&function_qname), "{tree}");
     assert!(tree.contains("type: 展示"), "{tree}");
-    assert!(
-        tree.contains(&format!("（qname: `{user_qname}/needs`）")),
-        "{tree}"
-    );
+    assert!(tree.contains("## needs"), "{tree}");
+    assert!(tree.contains("- 希望快速完成收货登记"), "{tree}");
 
     let list = arche()
         .current_dir(temp.path())
@@ -1341,6 +1372,388 @@ fn ssh_pushes_and_fetches_comments() {
         &["clone", remote, fourth_repo.to_str().unwrap()],
     );
     assert!(run(&fourth_repo, &["comment", "list"]).trim().is_empty());
+}
+
+#[test]
+fn pull_fast_forwards_keeps_local_commits_and_rejects_divergence() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+    let head = |dir: &std::path::Path| {
+        run_in(dir, &["log", "--limit", "1"])
+            .lines()
+            .find_map(|line| line.strip_prefix("commit ").map(str::to_owned))
+            .unwrap()
+    };
+
+    // Remote advanced: a clean local branch fast-forwards.
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "web"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote advance"]);
+    let remote_head = head(&server_repo);
+    run_in(&client_repo, &["pull"]);
+    assert_eq!(head(&client_repo), remote_head);
+
+    // Local advanced: pull must not discard the local commit.
+    run_in(
+        &client_repo,
+        &["create", "technical-system", "--name", "local"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local work"]);
+    let local_head = head(&client_repo);
+    run_in(&client_repo, &["pull"]);
+    assert_eq!(head(&client_repo), local_head);
+
+    // Both sides advanced: refuse instead of silently resetting.
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "remote2"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote divergent"]);
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("diverged"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn pull_rebase_replays_local_changes_on_top_of_remote() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(
+        &server_repo,
+        &[
+            "create",
+            "requirement-system",
+            "--name",
+            "req",
+            "--display-name",
+            "需求",
+        ],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote requirement"]);
+
+    run_in(
+        &client_repo,
+        &["create", "technical-system", "--name", "local"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local technical"]);
+    run_in(&client_repo, &["pull", "--rebase"]);
+    assert!(run_in(&client_repo, &["show", "requirement/system/req"]).contains("req"));
+    assert!(run_in(&client_repo, &["show", "technical/local"]).contains("local"));
+    run_in(&client_repo, &["push"]);
+}
+
+#[test]
+fn pull_rebase_reports_conflicting_objects() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(
+        &server_repo,
+        &["update", "technical/app", "--position", "服务端定位"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote position"]);
+    run_in(
+        &client_repo,
+        &["update", "technical/app", "--position", "客户端定位"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local position"]);
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--rebase"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rebase conflicts"), "{output:?}");
+    assert!(stderr.contains("technical/app"), "{output:?}");
+
+    let local = run_in(&client_repo, &["show", "technical/app", "--format", "json"]);
+    assert!(local.contains("客户端定位"), "{local}");
+    let remote = run_in(
+        &client_repo,
+        &[
+            "show",
+            "technical/app",
+            "--ref",
+            "origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(remote.contains("服务端定位"), "{remote}");
+}
+
+#[test]
+fn pull_rebase_manual_keeps_a_backup_and_resets_to_remote() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(
+        &server_repo,
+        &["update", "technical/app", "--position", "服务端定位"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote position"]);
+    run_in(
+        &client_repo,
+        &["update", "technical/app", "--position", "客户端定位"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local position"]);
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--rebase", "--manual"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let backup = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("local work preserved on branch "))
+        .expect("backup branch");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("local changes: ") && line.contains("technical/app")),
+        "{stdout}"
+    );
+    assert!(
+        run_in(&client_repo, &["show", "technical/app", "--format", "json"]).contains("服务端定位")
+    );
+    assert!(
+        run_in(
+            &client_repo,
+            &["show", "technical/app", "--ref", backup, "--format", "json",],
+        )
+        .contains("客户端定位")
+    );
+    assert!(run_in(&client_repo, &["diff", "--ref", backup]).contains("technical/app"));
+}
+
+#[test]
+fn pull_discard_resets_the_branch_and_worktree_to_remote() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(
+        &server_repo,
+        &["update", "technical/app", "--position", "服务端定位"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "remote position"]);
+    run_in(
+        &client_repo,
+        &["update", "technical/app", "--position", "客户端定位"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local position"]);
+    run_in(
+        &client_repo,
+        &["update", "technical/app", "--position", "未提交定位"],
+    );
+    run_in(
+        &client_repo,
+        &["create", "technical-system", "--name", "leftover"],
+    );
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--discard"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        run_in(&client_repo, &["show", "technical/app", "--format", "json"]).contains("服务端定位")
+    );
+    assert!(
+        !run_in(&client_repo, &["show", "technical/app", "--format", "json"]).contains("未提交定位")
+    );
+    let leftover = arche()
+        .current_dir(&client_repo)
+        .args(["show", "technical/leftover"])
+        .output()
+        .unwrap();
+    assert!(!leftover.status.success(), "{leftover:?}");
+    let local = fs::read_to_string(client_repo.join(".arche/refs/heads/main")).unwrap();
+    let remote = fs::read_to_string(client_repo.join(".arche/refs/remotes/origin/main")).unwrap();
+    assert_eq!(local.trim(), remote.trim());
+}
+
+#[test]
+fn push_only_sends_the_current_branch() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    run_in(&server_repo, &["branch", "create", "stale"]);
+
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+    // The server advances an unrelated branch while the client works on main.
+    run_in(&server_repo, &["checkout", "stale"]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "other"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "advance stale"]);
+
+    run_in(
+        &client_repo,
+        &["create", "technical-system", "--name", "local"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "advance main"]);
+    run_in(&client_repo, &["push"]);
 }
 
 #[test]
@@ -1623,10 +2036,7 @@ fn requirement_story_display_name_is_required_and_updated() {
         "重新结账",
     ]);
     let shown = run(&["show", "requirement/story/checkout", "--format", "json"]);
-    assert!(
-        shown.contains("\"display_name\":\"重新结账\""),
-        "{shown}"
-    );
+    assert!(shown.contains("\"display_name\":\"重新结账\""), "{shown}");
 }
 
 #[test]
@@ -1704,6 +2114,8 @@ fn interaction_space_create_show_check() {
         "interaction/system/platform/page/home",
         "--name",
         "start",
+        "--display-name",
+        "启动",
         "--position",
         "启动任务",
     ]);
@@ -1746,6 +2158,12 @@ fn interaction_space_create_show_check() {
     let shown = run(&["show", "interaction", "--format", "md", "--recursive"]);
     assert!(shown.contains("# interaction"), "{shown}");
     assert!(shown.contains("interaction/flow/start"), "{shown}");
+    assert!(shown.contains("# 启动任务"), "{shown}");
+    let flow_json = run(&["show", "interaction/flow/start", "--format", "json"]);
+    assert!(
+        flow_json.contains("\"display_name\":\"启动任务\""),
+        "{flow_json}"
+    );
     let help = run(&["help", "interaction"]);
     assert!(help.contains("交互空间"), "{help}");
 }
@@ -1766,46 +2184,127 @@ fn interaction_surfaces_and_flow_directory_round_trip() {
         String::from_utf8(output.stdout).unwrap()
     };
 
-    run(&["create", "requirement-system", "--name", "platform", "--display-name", "平台"]);
     run(&[
-        "create", "interaction-system", "--name", "platform",
-        "--requirement-system", "requirement/system/platform", "--medium", "ui",
+        "create",
+        "requirement-system",
+        "--name",
+        "platform",
+        "--display-name",
+        "平台",
     ]);
     run(&[
-        "create", "interaction-page", "--parent", "interaction/system/platform",
-        "--name", "home", "--display-name", "首页", "--position", "显示首页",
+        "create",
+        "interaction-system",
+        "--name",
+        "platform",
+        "--requirement-system",
+        "requirement/system/platform",
+        "--medium",
+        "ui",
     ]);
     run(&[
-        "create", "interaction-button", "--parent", "interaction/system/platform/page/home",
-        "--name", "save", "--position", "保存", "--text", "保存",
+        "create",
+        "interaction-page",
+        "--parent",
+        "interaction/system/platform",
+        "--name",
+        "home",
+        "--display-name",
+        "首页",
+        "--position",
+        "显示首页",
     ]);
     run(&[
-        "create", "interaction-panel", "--parent", "interaction/system/platform/page/home",
-        "--name", "filters", "--display-name", "筛选", "--position", "筛选任务",
+        "create",
+        "interaction-button",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "save",
+        "--display-name",
+        "保存",
+        "--position",
+        "保存",
+        "--text",
+        "保存",
     ]);
     run(&[
-        "create", "interaction-dialog", "--parent", "interaction/system/platform",
-        "--name", "confirm", "--display-name", "确认", "--position", "确认操作", "--modal", "false",
+        "create",
+        "interaction-panel",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "filters",
+        "--display-name",
+        "筛选",
+        "--position",
+        "筛选任务",
     ]);
     run(&[
-        "create", "interaction-menu", "--parent", "interaction/system/platform/page/home",
-        "--name", "actions", "--position", "更多操作",
+        "create",
+        "interaction-dialog",
+        "--parent",
+        "interaction/system/platform",
+        "--name",
+        "confirm",
+        "--display-name",
+        "确认",
+        "--position",
+        "确认操作",
+        "--modal",
+        "false",
     ]);
     run(&[
-        "create", "interaction-notification", "--parent", "interaction/system/platform/page/home",
-        "--name", "saved", "--position", "保存成功",
+        "create",
+        "interaction-menu",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "actions",
+        "--display-name",
+        "更多操作",
+        "--position",
+        "更多操作",
     ]);
     run(&[
-        "create", "interaction-tooltip", "--parent", "interaction/system/platform/page/home",
-        "--name", "save-hint", "--position", "保存提示",
-        "--anchor", "interaction/system/platform/page/home/element/save",
+        "create",
+        "interaction-notification",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "saved",
+        "--display-name",
+        "保存成功",
+        "--position",
+        "保存成功",
     ]);
     run(&[
-        "create", "interaction-flow-directory", "--parent", "interaction/flow", "--name", "task",
+        "create",
+        "interaction-tooltip",
+        "--parent",
+        "interaction/system/platform/page/home",
+        "--name",
+        "save-hint",
+        "--display-name",
+        "保存提示",
+        "--position",
+        "保存提示",
+        "--anchor",
+        "interaction/system/platform/page/home/element/save",
     ]);
     run(&[
-        "update", "interaction/system/platform",
-        "--entry", "interaction/system/platform/page/home",
+        "create",
+        "interaction-flow-directory",
+        "--parent",
+        "interaction/flow",
+        "--name",
+        "task",
+    ]);
+    run(&[
+        "update",
+        "interaction/system/platform",
+        "--entry",
+        "interaction/system/platform/page/home",
     ]);
 
     let check = run(&["check", "interaction"]);
@@ -1817,10 +2316,16 @@ fn interaction_surfaces_and_flow_directory_round_trip() {
     assert!(menu.contains("更多操作"), "{menu}");
     let dialog = run(&["show", "interaction/system/platform/dialog/confirm"]);
     assert!(dialog.contains("\"modal\":false"), "{dialog}");
-    let tooltip = run(&["show", "interaction/system/platform/page/home/tooltip/save-hint"]);
+    let tooltip = run(&[
+        "show",
+        "interaction/system/platform/page/home/tooltip/save-hint",
+    ]);
     assert!(tooltip.contains("\"anchor\":"), "{tooltip}");
     let directory = run(&["show", "interaction/flow/task"]);
-    assert!(directory.contains("InteractionFlowDirectory"), "{directory}");
+    assert!(
+        directory.contains("InteractionFlowDirectory"),
+        "{directory}"
+    );
 }
 
 #[test]
@@ -1839,32 +2344,81 @@ fn interaction_cli_elements_use_hierarchical_qnames() {
         String::from_utf8(output.stdout).unwrap()
     };
 
-    run(&["create", "requirement-system", "--name", "cli", "--display-name", "CLI"]);
     run(&[
-        "create", "interaction-system", "--name", "cli",
-        "--requirement-system", "requirement/system/cli", "--medium", "cli",
+        "create",
+        "requirement-system",
+        "--name",
+        "cli",
+        "--display-name",
+        "CLI",
     ]);
     run(&[
-        "create", "interaction-command", "--parent", "interaction/system/cli",
-        "--name", "issue", "--position", "管理 Issue",
+        "create",
+        "interaction-system",
+        "--name",
+        "cli",
+        "--requirement-system",
+        "requirement/system/cli",
+        "--medium",
+        "cli",
     ]);
     run(&[
-        "create", "interaction-command", "--parent", "interaction/system/cli/command/issue",
-        "--name", "list", "--position", "列出 Issue",
+        "create",
+        "interaction-command",
+        "--parent",
+        "interaction/system/cli",
+        "--name",
+        "issue",
+        "--display-name",
+        "Issue",
+        "--position",
+        "管理 Issue",
     ]);
     run(&[
-        "create", "interaction-mode", "--parent", "interaction/system/cli",
-        "--name", "shell", "--position", "交互式命令行",
-        "--prompt-text", "foundry> ",
+        "create",
+        "interaction-command",
+        "--parent",
+        "interaction/system/cli/command/issue",
+        "--name",
+        "list",
+        "--display-name",
+        "列出 Issue",
+        "--position",
+        "列出 Issue",
     ]);
-    run(&["update", "interaction/system/cli", "--entry", "interaction/system/cli/command/issue"]);
+    run(&[
+        "create",
+        "interaction-mode",
+        "--parent",
+        "interaction/system/cli",
+        "--name",
+        "shell",
+        "--display-name",
+        "Shell",
+        "--position",
+        "交互式命令行",
+        "--prompt-text",
+        "foundry> ",
+    ]);
+    run(&[
+        "update",
+        "interaction/system/cli",
+        "--entry",
+        "interaction/system/cli/command/issue",
+    ]);
 
     let check = run(&["check", "interaction"]);
     assert!(check.trim().is_empty(), "{check}");
     let parent = run(&["show", "interaction/system/cli/command/issue"]);
-    assert!(parent.contains("interaction/system/cli/command/issue/list"), "{parent}");
+    assert!(
+        parent.contains("interaction/system/cli/command/issue/list"),
+        "{parent}"
+    );
     let child = run(&["show", "interaction/system/cli/command/issue/list"]);
-    assert!(child.contains("parent: interaction/system/cli/command/issue"), "{child}");
+    assert!(
+        child.contains("parent: interaction/system/cli/command/issue"),
+        "{child}"
+    );
     let mode = run(&["show", "interaction/system/cli/mode/shell"]);
     assert!(mode.contains("prompt_text"), "{mode}");
 }
@@ -1889,44 +2443,161 @@ fn uploads_and_downloads_ui_mockup_images() {
     let source = temp.path().join("mockup.png");
     fs::write(&source, &png).unwrap();
 
-    run(&["create", "requirement-system", "--name", "app", "--display-name", "App"]);
     run(&[
-        "create", "interaction-system", "--name", "app",
-        "--requirement-system", "requirement/system/app", "--medium", "ui",
+        "create",
+        "requirement-system",
+        "--name",
+        "app",
+        "--display-name",
+        "App",
     ]);
     run(&[
-        "create", "interaction-page", "--parent", "interaction/system/app",
-        "--name", "home", "--display-name", "首页", "--position", "首页",
+        "create",
+        "interaction-system",
+        "--name",
+        "app",
+        "--requirement-system",
+        "requirement/system/app",
+        "--medium",
+        "ui",
     ]);
     run(&[
-        "create", "interaction-button", "--parent", "interaction/system/app/page/home",
-        "--name", "start", "--position", "启动", "--text", "启动",
+        "create",
+        "interaction-page",
+        "--parent",
+        "interaction/system/app",
+        "--name",
+        "home",
+        "--display-name",
+        "首页",
+        "--position",
+        "首页",
+    ]);
+    run(&[
+        "create",
+        "interaction-button",
+        "--parent",
+        "interaction/system/app/page/home",
+        "--name",
+        "start",
+        "--display-name",
+        "启动",
+        "--position",
+        "启动",
+        "--text",
+        "启动",
     ]);
 
     let before = run(&["check", "interaction", "--require-ui-mockups"]);
     assert!(before.contains("ui_mockups: missing"), "{before}");
 
     let page = run(&[
-        "upload", "interaction/system/app/page/home", "--field", "ui-mockups",
-        "--title", "默认", "--file", source.to_str().unwrap(),
+        "upload",
+        "interaction/system/app/page/home",
+        "--field",
+        "ui-mockups",
+        "--title",
+        "默认",
+        "--file",
+        source.to_str().unwrap(),
     ]);
     let lines = page.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 2, "{page}");
     let page_image = lines[1].to_owned();
     let button = run(&[
-        "upload", "interaction/system/app/page/home/element/start", "--field", "ui-mockups",
-        "--title", "默认", "--file", source.to_str().unwrap(),
+        "upload",
+        "interaction/system/app/page/home/element/start",
+        "--field",
+        "ui-mockups",
+        "--title",
+        "默认",
+        "--file",
+        source.to_str().unwrap(),
     ]);
     let button_image = button.lines().nth(1).unwrap().to_owned();
 
     let after = run(&["check", "interaction", "--require-ui-mockups"]);
     assert!(!after.contains("ui_mockups: missing"), "{after}");
 
-    let md = run(&["show", "interaction/system/app/page/home", "--format", "md", "--recursive", "--with-qname"]);
+    let md = run(&[
+        "show",
+        "interaction/system/app/page/home",
+        "--format",
+        "md",
+        "--recursive",
+        "--with-qname",
+    ]);
     assert!(md.contains(&page_image), "{md}");
     assert!(md.contains("image:"), "{md}");
 
     let downloaded = temp.path().join("downloaded.png");
-    run(&["download", &button_image, "--file", downloaded.to_str().unwrap()]);
+    run(&[
+        "download",
+        &button_image,
+        "--file",
+        downloaded.to_str().unwrap(),
+    ]);
     assert_eq!(fs::read(&downloaded).unwrap(), png);
+}
+
+#[test]
+fn batch_array_creates_updates_and_deletes() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let plan = temp.path().join("plan.json");
+    fs::write(
+        &plan,
+        r#"[
+  {"op":"create","kind":"requirement-system","name":"platform","display_name":"平台","children":[
+    {"kind":"requirement-module","name":"a","display_name":"A"},
+    {"kind":"requirement-module","name":"b","display_name":"B"},
+    {"kind":"requirement-module","name":"c","display_name":"C","at":"requirement/system/platform/a"}
+  ]},
+  {"op":"update","qname":"requirement/system/platform","display_name":"平台2"},
+  {"op":"delete","qname":"requirement/system/platform/b"}
+]"#,
+    )
+    .unwrap();
+
+    let applied = arche()
+        .current_dir(temp.path())
+        .args(["batch", "--json", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(
+        String::from_utf8_lossy(&applied.stdout).contains("applied 3 batch entries"),
+        "{applied:?}"
+    );
+
+    let system = arche()
+        .current_dir(temp.path())
+        .args(["show", "requirement/system/platform", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(system.status.success(), "{system:?}");
+    assert!(
+        String::from_utf8_lossy(&system.stdout).contains("平台2"),
+        "{system:?}"
+    );
+
+    for qname in [
+        "requirement/system/platform/a",
+        "requirement/system/platform/c",
+    ] {
+        let object = arche()
+            .current_dir(temp.path())
+            .args(["show", qname, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(object.status.success(), "{qname}: {object:?}");
+    }
+    let deleted = arche()
+        .current_dir(temp.path())
+        .args(["show", "requirement/system/platform/b", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!deleted.status.success(), "{deleted:?}");
 }

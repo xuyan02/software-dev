@@ -6,9 +6,11 @@
 
 use foundry_domain::{
     Account, AccountKind, AccountRole, AccountStatus, AgentDefinition, AgentOverview,
-    CapsuleProfile, Issue, IssueClassification, IssueConfidence, IssueKind, IssueSeverity,
-    IssueSourceKind, IssueStatus, MergeRequestChangeStatus, MergeRequestDetail, MergeRequestReview,
-    MergeRequestStatus, Project, ProjectRole, ProjectStatus, RoleKind, Task, TaskDispatchState,
+    CapsuleProfile, GitMergeRequest, GitMergeRequestDetail, GitMergeRequestDiffDAO,
+    GitMergeRequestStatus, GitReviewAnchor, GitReviewThread, GitReviewThreadStatus, Issue,
+    IssueClassification, IssueConfidence, IssueKind, IssueSeverity, IssueSourceKind, IssueStatus,
+    MergeRequestChangeStatus, MergeRequestDetail, MergeRequestReview, MergeRequestStatus, Project,
+    ProjectQuality, ProjectRole, ProjectStatus, QualityStage, RoleKind, Task, TaskDispatchState,
     TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, Trigger, WorkflowDefinition,
     WorkflowOption, WorkflowOwner,
 };
@@ -18,11 +20,11 @@ use std::collections::BTreeSet;
 /// Vendored Mermaid bundle served at `/assets/mermaid.min.js`.
 pub const MERMAID_SCRIPT: &str = include_str!("../../../web/vendor/mermaid.min.js");
 
-/// One design-space element as sent to the tree endpoint and rendered in the
+/// One arche element as sent to the tree endpoint and rendered in the
 /// console. `hash` addresses the immutable element object.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DesignSpaceElement {
+pub struct ArcheElement {
     pub hash: String,
     pub qname: String,
     pub name: String,
@@ -44,7 +46,7 @@ pub struct DesignSpaceElement {
 /// Everything the tree view needs in one payload.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DesignSpaceOverview {
+pub struct ArcheOverview {
     pub branch: String,
     /// Version hex, absent when the branch has no version yet.
     pub version: Option<String>,
@@ -53,12 +55,12 @@ pub struct DesignSpaceOverview {
     pub element_count: usize,
     pub document_count: usize,
     pub designed_count: usize,
-    pub elements: Vec<DesignSpaceElement>,
+    pub elements: Vec<ArcheElement>,
 }
 
 /// Element metadata plus its design text.
 #[derive(Debug, Clone)]
-pub struct DesignSpaceDetail {
+pub struct ArcheDetail {
     pub hash: String,
     pub name: String,
     pub lang: String,
@@ -67,22 +69,22 @@ pub struct DesignSpaceDetail {
     pub start_line: u32,
     pub end_line: u32,
     pub design: Option<String>,
-    pub comments: Vec<DesignSpaceComment>,
+    pub comments: Vec<ArcheComment>,
     /// Direct modules or code members of a system/module.
-    pub members: Vec<DesignSpaceMember>,
+    pub members: Vec<ArcheMember>,
     /// Section outline for a document whose body is loaded on demand.
-    pub sections: Vec<DesignSpaceSection>,
+    pub sections: Vec<ArcheSection>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DesignSpaceSection {
+pub struct ArcheSection {
     pub qname: String,
     pub title: String,
-    pub children: Vec<DesignSpaceSection>,
+    pub children: Vec<ArcheSection>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DesignSpaceMember {
+pub struct ArcheMember {
     pub hash: String,
     pub qname: String,
     pub name: String,
@@ -90,7 +92,7 @@ pub struct DesignSpaceMember {
 }
 
 #[derive(Debug, Clone)]
-pub struct DesignSpaceComment {
+pub struct ArcheComment {
     pub id: u32,
     pub resolved: bool,
     pub target: String,
@@ -98,14 +100,14 @@ pub struct DesignSpaceComment {
 }
 
 #[derive(Debug, Clone)]
-pub struct DesignSpaceLine {
+pub struct ArcheLine {
     pub number: u32,
     pub text: String,
     pub in_element: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct DesignSpaceSource {
+pub struct ArcheSource {
     pub commit: String,
     pub path: String,
     pub start_line: u32,
@@ -113,7 +115,7 @@ pub struct DesignSpaceSource {
     pub first_line: u32,
     pub last_line: u32,
     pub total_lines: u32,
-    pub lines: Vec<DesignSpaceLine>,
+    pub lines: Vec<ArcheLine>,
 }
 
 const STYLE: &str = r#"
@@ -645,7 +647,7 @@ fn document_view(input: &str) -> String {
     )
 }
 
-fn lazy_document_view(sections: &[DesignSpaceSection]) -> String {
+fn lazy_document_view(sections: &[ArcheSection]) -> String {
     let mut toc_index = 0usize;
     let items = lazy_document_toc(sections, 0, &mut toc_index);
     let mut body_index = 0usize;
@@ -662,7 +664,7 @@ fn lazy_document_view(sections: &[DesignSpaceSection]) -> String {
     )
 }
 
-fn lazy_document_toc(sections: &[DesignSpaceSection], depth: usize, index: &mut usize) -> String {
+fn lazy_document_toc(sections: &[ArcheSection], depth: usize, index: &mut usize) -> String {
     let mut out = String::new();
     for section in sections {
         let id = *index;
@@ -677,7 +679,7 @@ fn lazy_document_toc(sections: &[DesignSpaceSection], depth: usize, index: &mut 
     out
 }
 
-fn lazy_document_section(section: &DesignSpaceSection, index: &mut usize) -> String {
+fn lazy_document_section(section: &ArcheSection, index: &mut usize) -> String {
     let id = *index;
     *index += 1;
     let children = if section.children.is_empty() {
@@ -708,11 +710,11 @@ fn lazy_document_section(section: &DesignSpaceSection, index: &mut usize) -> Str
 }
 
 /// HTML fragment for one lazily loaded document section.
-pub fn design_space_section(markdown: &str) -> String {
+pub fn arche_section(markdown: &str) -> String {
     markdown_to_html(markdown)
 }
 
-pub fn design_space_section_error(message: &str) -> String {
+pub fn arche_section_error(message: &str) -> String {
     format!(r#"<div class="ds-source-error">{}</div>"#, escape(message))
 }
 
@@ -1419,7 +1421,7 @@ enum Section {
     Issues,
     Tasks,
     Projects,
-    DesignSpace,
+    Arche,
     MergeRequests,
     Workflows,
     Accounts,
@@ -1487,23 +1489,34 @@ fn layout_page(
                 )
             })
             .collect::<String>();
+        let detail_link = ctx
+            .current
+            .as_ref()
+            .map(|project| {
+                format!(
+                    r#"<a class="nav-item" href="/projects/{id}">项目详情</a>"#,
+                    id = escape(&project.id),
+                )
+            })
+            .unwrap_or_default();
         format!(
             r#"<form class="project-switch" method="post" action="/projects/select">
 <label class="nav-heading" for="project-switch">当前项目</label>
 <select id="project-switch" name="project">{options}</select>
 <button class="secondary" type="submit">切换项目</button>
-</form>"#
+</form>
+{detail_link}"#
         )
     };
 
-    let design_space_nav = ctx
+    let arche_nav = ctx
         .current
         .as_ref()
         .map(|project| {
             nav_item(
                 active,
-                Section::DesignSpace,
-                &format!("/projects/{}/design-space", project.id),
+                Section::Arche,
+                &format!("/projects/{}/arche", project.id),
                 "设计空间",
             )
         })
@@ -1522,6 +1535,19 @@ fn layout_page(
         })
         .unwrap_or_default();
 
+    let git_merge_requests_nav = ctx
+        .current
+        .as_ref()
+        .map(|project| {
+            nav_item(
+                active,
+                Section::MergeRequests,
+                &format!("/projects/{}/git-merge-requests", project.id),
+                "Git 合并请求",
+            )
+        })
+        .unwrap_or_default();
+
     let nav = format!(
         r#"<a class="brand" href="/">Foundry</a>
 <p class="brand-sub">AI 原生软件工程控制平面</p>
@@ -1536,8 +1562,9 @@ fn layout_page(
   </div>
   <div class="nav-group">
     <p class="nav-heading">承诺空间</p>
-    {design_space_nav}
+    {arche_nav}
     {merge_requests_nav}
+    {git_merge_requests_nav}
   </div>
   <div class="nav-group">
     <p class="nav-heading">执行</p>
@@ -1588,7 +1615,7 @@ fn layout_page(
         } else {
             String::new()
         },
-        design_space_nav = design_space_nav,
+        arche_nav = arche_nav,
         merge_requests_nav = merge_requests_nav,
         display_name = escape(&ctx.viewer.display_name),
         handle = escape(&ctx.viewer.handle),
@@ -1752,8 +1779,9 @@ pub fn workbench(ctx: &ConsoleContext, issues: &[Issue], tasks: &[Task]) -> Stri
         .as_ref()
         .map(|project| {
             format!(
-                r#"<p class="sub">当前项目：<strong>{}</strong></p>"#,
-                escape(&project.name)
+                r#"<p class="sub">当前项目：<a href="/projects/{id}"><strong>{name}</strong></a></p>"#,
+                id = escape(&project.id),
+                name = escape(&project.name),
             )
         })
         .unwrap_or_else(|| {
@@ -2193,6 +2221,24 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
     } else {
         String::new()
     };
+    // Failed tasks already get retry/abandon above. Active tasks also need a
+    // way out when they are stuck (for example a duplicate created without
+    // agent actors), so project maintainers can abandon them here.
+    let can_dispose = ctx
+        .current
+        .as_ref()
+        .is_some_and(|project| project.role.is_some_and(ProjectRole::can_dispose));
+    let management = if can_dispose && !task.state.is_terminal() && recovery.is_empty() {
+        format!(
+            r#"<h2>管理</h2>
+<div class="approval-actions">
+<form class="inline-form" method="post" action="/tasks/{id}/abandon"><button class="secondary" type="submit">放弃任务</button></form>
+</div>"#,
+            id = task.id
+        )
+    } else {
+        String::new()
+    };
     let refresh = task_refresh_script(
         &format!("/tasks/{}/state", task.id),
         &task_fingerprint(task),
@@ -2255,7 +2301,7 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
 <thead><tr><th>事件</th><th>Actor</th><th>时间</th></tr></thead>
 <tbody>{operation_rows}</tbody>
 </table>
-{recovery}{refresh}"#,
+{recovery}{management}{refresh}"#,
         title = escape(&task.title),
         state = task_state_label(task.state),
         dispatch = task_dispatch_label(task.dispatch_state),
@@ -2272,6 +2318,7 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
             .unwrap_or_default(),
         refresh = refresh,
         recovery = recovery,
+        management = management,
         description = description,
         input_block = input_block,
     );
@@ -2961,6 +3008,7 @@ pub fn project_page(
     project: &Project,
     members: &[MemberInfo],
     triggers: &[Trigger],
+    quality: &ProjectQuality,
     can_manage: bool,
     error: Option<&str>,
 ) -> String {
@@ -3210,8 +3258,62 @@ pub fn project_page(
         rows = trigger_rows,
         form = trigger_form,
     );
+    let quality_rows = QualityStage::ALL
+        .iter()
+        .map(|stage| {
+            let label = match stage {
+                QualityStage::Requirement => "需求设计",
+                QualityStage::Interaction => "交互设计",
+                QualityStage::Visual => "视觉设计",
+                QualityStage::Architecture => "架构设计",
+                QualityStage::Detail => "详细设计",
+                QualityStage::Code => "代码开发",
+                QualityStage::Product => "集成测试",
+            };
+            let current = quality.level(*stage);
+            let level = current + 1;
+            let action_cell = if can_manage {
+                let options = (0..=foundry_domain::MAX_STORED_LEVEL)
+                    .map(|value| {
+                        let selected = if value == current { " selected" } else { "" };
+                        format!(r#"<option value="{value}"{selected}>L{}</option>"#, value + 1)
+                    })
+                    .collect::<String>();
+                format!(
+                    r#"<td><form class="inline-form" method="post" action="/projects/{id}/quality">
+<input type="hidden" name="stage" value="{stage}">
+<select name="level">{options}</select>
+<input name="evidence" placeholder="说明（可选）" size="14">
+<button type="submit">调整</button>
+</form></td>"#,
+                    id = project.id,
+                    stage = stage.as_str(),
+                    options = options,
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<tr><td>{label}</td><td><span class="badge">L{level}</span></td>{action_cell}</tr>"#
+            )
+        })
+        .collect::<String>();
+    let quality_header = if can_manage {
+        r#"<tr><th>阶段</th><th>等级</th><th>操作</th></tr>"#
+    } else {
+        r#"<tr><th>阶段</th><th>等级</th></tr>"#
+    };
+    let quality_hint = if can_manage {
+        "L1 为初始等级，L5 最高。Owner 或管理员可以手动调整，调整会写入质量历史。"
+    } else {
+        "L1 为初始等级，L5 最高。"
+    };
+    let quality_section = format!(
+        r#"<h2>质量等级</h2><p class="hint">{quality_hint}</p>
+<table><thead>{quality_header}</thead><tbody>{quality_rows}</tbody></table>"#
+    );
     let short_id = project.id.to_string()[..8].to_string();
-    let design_space_display = escape(&display_percent_encoded(&project.design_space_url));
+    let arche_display = escape(&display_percent_encoded(&project.arche_url));
     let body = format!(
         r#"<p><a href="/projects">← 返回项目列表</a></p>
 <h1>{name}</h1>
@@ -3221,15 +3323,16 @@ pub fn project_page(
   <dt>项目 ID</dt><dd><code title="{id}">{short_id}</code></dd>
   <dt>Git 仓库</dt><dd>{git_repository}</dd>
   <dt>Git 分支</dt><dd><code>{git_branch}</code></dd>
-  <dt>设计空间</dt><dd>{design_space_display}</dd>
-  <dt>设计空间分支</dt><dd><code>{design_space_branch}</code></dd>
+  <dt>设计空间</dt><dd>{arche_display}</dd>
+  <dt>设计空间分支</dt><dd><code>{arche_branch}</code></dd>
   <dt>跳过所有人工审批</dt><dd>{skip_human_review}</dd>
   <dt>最终产物测试胶囊</dt><dd><code>{test_capsule}</code></dd>
   <dt>成员</dt><dd class="plain">{member_count}</dd>
   <dt>版本</dt><dd class="plain">{version}</dd>
 </dl>
 <h2>描述</h2><div class="card">{description}</div>
-<p><a class="button secondary" href="/projects/{id}/design-space">设计空间</a> <a class="button secondary" href="/projects/{id}/merge-requests">合并请求</a></p>
+<p><a class="button secondary" href="/projects/{id}/arche">设计空间</a> <a class="button secondary" href="/projects/{id}/merge-requests">合并请求</a></p>
+{quality_section}
 {triggers_section}
 <h2>成员</h2>
 <table>
@@ -3243,8 +3346,8 @@ pub fn project_page(
         id = project.id,
         git_repository = escape(&project.git_repository),
         git_branch = escape(&project.git_branch),
-        design_space_display = design_space_display,
-        design_space_branch = escape(&project.design_space_branch),
+        arche_display = arche_display,
+        arche_branch = escape(&project.arche_branch),
         skip_human_review = if project.skip_human_review {
             "开启"
         } else {
@@ -3259,6 +3362,7 @@ pub fn project_page(
             .as_deref()
             .map(escape)
             .unwrap_or_else(|| "未填写".to_string()),
+        quality_section = quality_section,
         triggers_section = triggers_section,
         member_rows = member_rows,
         manage = manage,
@@ -3357,20 +3461,61 @@ fn element_kind_label(kind: &str) -> &str {
         "requirement-system" => "需求系统",
         "requirement-module" => "需求模块",
         "requirement-function" => "需求功能",
+        "interaction-structure" => "交互结构",
+        "interaction-system" => "交互系统",
+        "interaction-flow" => "流程",
+        "interaction-flow-directory" => "流程目录",
+        "interaction-page" => "页面",
+        "interaction-panel" => "面板",
+        "interaction-dialog" => "对话框",
+        "interaction-menu" => "菜单",
+        "interaction-notification" => "通知",
+        "interaction-tooltip" => "提示",
+        "interaction-button" => "按钮",
+        "interaction-link" => "链接",
+        "interaction-text" => "文本",
+        "interaction-image" => "图片",
+        "interaction-badge" => "徽标",
+        "interaction-avatar" => "头像",
+        "interaction-progress" => "进度条",
+        "interaction-chart" => "图表",
+        "interaction-divider" => "分隔线",
+        "interaction-text-input" => "输入框",
+        "interaction-number-input" => "数字输入",
+        "interaction-password-input" => "密码输入",
+        "interaction-textarea" => "多行输入",
+        "interaction-select" => "下拉框",
+        "interaction-combobox" => "组合框",
+        "interaction-checkbox" => "复选框",
+        "interaction-radio-group" => "单选组",
+        "interaction-switch" => "开关",
+        "interaction-date-picker" => "日期选择",
+        "interaction-date-range-picker" => "日期范围",
+        "interaction-time-picker" => "时间选择",
+        "interaction-slider" => "滑块",
+        "interaction-file-upload" => "文件上传",
+        "interaction-rich-text-editor" => "富文本",
+        "interaction-code-editor" => "代码编辑",
+        "interaction-table" => "表格",
+        "interaction-list" => "列表",
+        "interaction-tree" => "树",
+        "interaction-pagination" => "分页",
+        "interaction-command" => "命令",
+        "interaction-mode" => "模式",
         other => other,
     }
 }
 
-/// Full design-space page: header, tree shell and the client-side tree.
-pub fn design_space_page(
+/// Full arche page: header, tree shell and the client-side tree.
+pub fn arche_page(
     ctx: &ConsoleContext,
     project: &Project,
-    overview: &DesignSpaceOverview,
+    overview: &ArcheOverview,
     branches: &[String],
     selected_branch: &str,
 ) -> String {
-    let tree_url = format!("/projects/{}/design-space/tree", project.id);
-    let element_url = format!("/projects/{}/design-space/elements/", project.id);
+    let tree_url = format!("/projects/{}/arche/tree", project.id);
+    let element_url = format!("/projects/{}/arche/elements/", project.id);
     let branch_options = branches
         .iter()
         .map(|branch| {
@@ -3389,7 +3534,7 @@ pub fn design_space_page(
         String::new()
     } else {
         format!(
-            r#"<form class="ds-branch" method="get" action="/projects/{id}/design-space">
+            r#"<form class="ds-branch" method="get" action="/projects/{id}/arche">
 <label for="ds-branch">分支</label>
 <select id="ds-branch" name="branch" onchange="if(this.form.requestSubmit) this.form.requestSubmit(); else this.form.submit();">{options}</select>
 <noscript><button class="secondary" type="submit">切换</button></noscript>
@@ -3468,17 +3613,13 @@ pub fn design_space_page(
         selected_branch = escape(selected_branch),
         branch_switch = branch_switch,
     );
-    let mut html = layout_wide(ctx, Section::DesignSpace, &project.name, &body);
-    html = html.replace("</body>", &format!("{DESIGN_SPACE_SCRIPT}</body>"));
+    let mut html = layout_wide(ctx, Section::Arche, &project.name, &body);
+    html = html.replace("</body>", &format!("{ARCHE_SCRIPT}</body>"));
     html
 }
 
-/// Page shown when the console cannot read this project's design space.
-pub fn design_space_unavailable_page(
-    ctx: &ConsoleContext,
-    project: &Project,
-    message: &str,
-) -> String {
+/// Page shown when the console cannot read this project's Arche repository.
+pub fn arche_unavailable_page(ctx: &ConsoleContext, project: &Project, message: &str) -> String {
     let body = format!(
         r#"<p class="ds-crumbs"><a href="/projects/{id}">← {name}</a></p>
 <h1>设计空间</h1>
@@ -3494,11 +3635,11 @@ pub fn design_space_unavailable_page(
         name = escape(&project.name),
         message = escape(message),
     );
-    layout_wide(ctx, Section::DesignSpace, &project.name, &body)
+    layout_wide(ctx, Section::Arche, &project.name, &body)
 }
 
 /// One element's detail fragment: design tab plus a lazily loaded source tab.
-pub fn design_space_element(detail: &DesignSpaceDetail, source_url: &str) -> String {
+pub fn arche_element(detail: &ArcheDetail, source_url: &str) -> String {
     let is_document = is_document_kind(&detail.kind);
     let chip = if detail.kind == "file" {
         r#"<span class="ds-chip file">FILE</span>"#.to_string()
@@ -3679,7 +3820,7 @@ pub fn design_space_element(detail: &DesignSpaceDetail, source_url: &str) -> Str
     )
 }
 
-pub fn design_space_element_error(message: &str) -> String {
+pub fn arche_element_error(message: &str) -> String {
     format!(
         r#"<div class="ds-detail"><div class="ds-source-error">{}</div></div>"#,
         escape(message)
@@ -3687,7 +3828,7 @@ pub fn design_space_element_error(message: &str) -> String {
 }
 
 /// Source lines around the element, with the element's own lines highlighted.
-pub fn design_space_source(source: &DesignSpaceSource) -> String {
+pub fn arche_source(source: &ArcheSource) -> String {
     let lines = source
         .lines
         .iter()
@@ -3729,12 +3870,12 @@ pub fn design_space_source(source: &DesignSpaceSource) -> String {
     )
 }
 
-pub fn design_space_source_error(message: &str) -> String {
+pub fn arche_source_error(message: &str) -> String {
     format!(r#"<div class="ds-source-error">{}</div>"#, escape(message))
 }
 
 // ---------------------------------------------------------------------------
-// Design-space merge requests
+// Arche merge requests
 // ---------------------------------------------------------------------------
 
 pub fn merge_requests_page(
@@ -3806,7 +3947,7 @@ pub fn merge_requests_page(
 </form>
 </details>"#,
             id = project.id,
-            target = escape(&project.design_space_branch),
+            target = escape(&project.arche_branch),
             branch_list = branch_list,
         )
     } else {
@@ -4032,7 +4173,7 @@ pub fn merge_request_page(
                     format!(
                         r#"<form class="inline-form" method="post" action="/projects/{project}/merge-requests/{id}/operations">
 <input type="hidden" name="operation" value="{operation}">
-<input type="hidden" name="idempotency_key" value="design-space-mr:{id}:{operation}">
+<input type="hidden" name="idempotency_key" value="arche-mr:{id}:{operation}">
 <button type="submit">{label}</button>
 </form>"#,
                         project = project.id,
@@ -4238,7 +4379,7 @@ fn merge_request_diff_html(before: Option<&str>, after: Option<&str>) -> String 
         .join("")
 }
 
-const DESIGN_SPACE_SCRIPT: &str = r##"<script>
+const ARCHE_SCRIPT: &str = r##"<script>
 (() => {
   const shell = document.getElementById('ds-shell');
   if (!shell) return;
@@ -4278,21 +4419,70 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
     'requirement-module': '模块',
     'requirement-function': '功能'
   };
+  const interactionKindLabels = {
+    'interaction-structure': '结构',
+    'interaction-system': '系统',
+    'interaction-flow': '流程',
+    'interaction-flow-directory': '流程目录',
+    'interaction-page': '页面',
+    'interaction-panel': '面板',
+    'interaction-dialog': '对话框',
+    'interaction-menu': '菜单',
+    'interaction-notification': '通知',
+    'interaction-tooltip': '提示',
+    'interaction-button': '按钮',
+    'interaction-link': '链接',
+    'interaction-text': '文本',
+    'interaction-image': '图片',
+    'interaction-badge': '徽标',
+    'interaction-avatar': '头像',
+    'interaction-progress': '进度条',
+    'interaction-chart': '图表',
+    'interaction-divider': '分隔线',
+    'interaction-text-input': '输入框',
+    'interaction-number-input': '数字输入',
+    'interaction-password-input': '密码输入',
+    'interaction-textarea': '多行输入',
+    'interaction-select': '下拉框',
+    'interaction-combobox': '组合框',
+    'interaction-checkbox': '复选框',
+    'interaction-radio-group': '单选组',
+    'interaction-switch': '开关',
+    'interaction-date-picker': '日期选择',
+    'interaction-date-range-picker': '日期范围',
+    'interaction-time-picker': '时间选择',
+    'interaction-slider': '滑块',
+    'interaction-file-upload': '文件上传',
+    'interaction-rich-text-editor': '富文本',
+    'interaction-code-editor': '代码编辑',
+    'interaction-table': '表格',
+    'interaction-list': '列表',
+    'interaction-tree': '树',
+    'interaction-pagination': '分页',
+    'interaction-command': '命令',
+    'interaction-mode': '模式'
+  };
   const shortName = (name) => { const parts = String(name).split(/::|\//); return parts[parts.length - 1] || String(name); };
-  const skeletonQnames = new Set([
-    'project',
-    'technical', 'technical/directory', 'technical/file', 'technical/namespace', 'technical/system',
-    'requirement', 'requirement/user', 'requirement/story', 'requirement/system',
-    'concept', 'concept/concepts', 'concept/directories',
-    'concept/domain', 'concept/domain/concepts', 'concept/domain/directories',
-    'concept/requirement', 'concept/requirement/concepts', 'concept/requirement/directories',
-    'concept/technical', 'concept/technical/concepts', 'concept/technical/directories',
-  ]);
-  const isSkeleton = (item) => skeletonQnames.has(String(item.qname));
+  const skeletonLabels = {
+    'project': '项目',
+    'technical': '技术', 'technical/directory': '目录', 'technical/file': '文件',
+    'technical/namespace': '命名空间', 'technical/system': '系统',
+    'requirement': '需求', 'requirement/user': '用户', 'requirement/story': '故事',
+    'requirement/system': '系统',
+    'interaction': '交互', 'interaction/system': '系统', 'interaction/flow': '流程',
+    'concept': '概念', 'concept/concepts': '概念', 'concept/directories': '概念目录',
+    'concept/domain': '领域', 'concept/domain/concepts': '概念', 'concept/domain/directories': '目录',
+    'concept/requirement': '需求', 'concept/requirement/concepts': '概念',
+    'concept/requirement/directories': '目录',
+    'concept/technical': '技术', 'concept/technical/concepts': '概念',
+    'concept/technical/directories': '目录',
+  };
+  const skeletonLabel = (item) => skeletonLabels[String(item.qname)];
+  const isSkeleton = (item) => skeletonLabel(item) !== undefined;
   let expanded = new Set([
     'root', 'view:namespaces', 'view:concepts', 'view:structure', 'view:documents',
-    'arche:project', 'arche:technical', 'arche:requirement', 'arche:concept',
-    'ar:project', 'ar:technical', 'ar:requirement', 'ar:concept',
+    'arche:project', 'arche:technical', 'arche:requirement', 'arche:interaction', 'arche:concept',
+    'ar:project', 'ar:technical', 'ar:requirement', 'ar:interaction', 'ar:concept',
     'ar:concept/domain', 'ar:concept/requirement', 'ar:concept/technical',
   ]);
   try {
@@ -4314,15 +4504,19 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
   function chip(item) {
     let label;
     if (isSkeleton(item)) {
-      label = item.kind === 'list' ? '列表' : item.kind === 'concept-directory' ? '概念目录' : '空间';
+      label = item.kind === 'list' ? '列表'
+        : item.kind === 'concept-directory' ? '概念目录'
+        : item.kind === 'interaction-structure' ? '交互'
+        : '空间';
     }
-    else if (item.isFile) label = 'FILE';
-    else if (item.isStructure) label = item.kind === 'system' ? 'SYS' : item.kind === 'module' ? 'MOD' : item.kind === 'layer' ? 'LAY' : '结构';
+    else if (item.isFile) label = '文件';
+    else if (item.isStructure) label = item.kind === 'system' ? '系统' : item.kind === 'module' ? '模块' : item.kind === 'layer' ? '层' : '结构';
     else if (item.kind === 'project-document') label = '说明书';
     else if (item.kind === 'concept') label = '概念';
     else if (item.kind === 'concept-directory') label = '概念目录';
     else if (requirementKindLabels[item.kind]) label = requirementKindLabels[item.kind];
-    else if (item.kind === 'namespace') label = 'NS';
+    else if (interactionKindLabels[item.kind]) label = interactionKindLabels[item.kind];
+    else if (item.kind === 'namespace') label = '命名空间';
     else label = langLabel(item.lang) || '—';
     const node = el('span', 'ds-chip' + (item.isFile ? ' file' : ''), label);
     node.title = (item.lang ? item.lang + ' · ' : '') + item.kind;
@@ -4386,7 +4580,7 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
     row.dataset.hash = item.hash;
     row.appendChild(el('span', 'ds-caret empty'));
     row.appendChild(chip(item));
-    const name = el('span', 'ds-name', item.name || shortName(item.qname));
+    const name = el('span', 'ds-name', skeletonLabel(item) || item.name || shortName(item.qname));
     name.title = item.isFile ? item.path : item.name;
     row.appendChild(name);
     const kind = kindBadge(item);
@@ -4416,7 +4610,7 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
   }
 
   function isArcheData(elements) {
-    return elements.some((item) => /^(technical|requirement|concept)(\/|$)/.test(String(item.qname || '')));
+    return elements.some((item) => /^(technical|requirement|interaction|concept)(\/|$)/.test(String(item.qname || '')));
   }
 
   function archeTree(elements) {
@@ -4448,7 +4642,7 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
     row.dataset.hash = item.hash;
     row.appendChild(caret(kids.length > 0, key));
     row.appendChild(chip(item));
-    const name = el('span', 'ds-name', item.name || shortName(qname));
+    const name = el('span', 'ds-name', skeletonLabel(item) || item.name || shortName(qname));
     name.title = qname;
     row.appendChild(name);
     const badge = kindBadge(item);
@@ -4481,6 +4675,7 @@ const DESIGN_SPACE_SCRIPT: &str = r##"<script>
       { key: 'arche:project', label: '项目空间', prefix: 'project' },
       { key: 'arche:technical', label: '技术空间', prefix: 'technical' },
       { key: 'arche:requirement', label: '需求空间', prefix: 'requirement' },
+      { key: 'arche:interaction', label: '交互空间', prefix: 'interaction' },
       { key: 'arche:concept', label: '概念空间', prefix: 'concept' },
     ];
     const list = el('div', 'ds-list');
@@ -5693,7 +5888,7 @@ mod tests {
     }
 
     #[test]
-    fn project_page_shows_repository_and_design_space() {
+    fn project_page_shows_repository_and_arche() {
         let owner = Account::new(
             "owner".to_string(),
             "Owner".to_string(),
@@ -5705,12 +5900,23 @@ mod tests {
         .unwrap();
         let mut project =
             Project::new("Project", None, "git@example.com:test/repo.git", owner.id).unwrap();
-        project.design_space_url = "ds://u@h/0b16bc99e483d732".to_string();
+        project.arche_url = "ds://u@h/0b16bc99e483d732".to_string();
         let ctx = ConsoleContext::new(&owner, std::slice::from_ref(&project), Some(&project));
-        let html = project_page(&ctx, &project, &[], &[], false, None);
+        let html = project_page(
+            &ctx,
+            &project,
+            &[],
+            &[],
+            &ProjectQuality::default(),
+            false,
+            None,
+        );
         assert!(html.contains("git@example.com:test/repo.git"));
         assert!(html.contains("ds://u@h/0b16bc99e483d732"));
         assert!(html.contains(&project.id.to_string()[..8]));
+        assert!(html.contains("质量等级"));
+        assert!(html.contains("需求设计"));
+        assert!(html.contains("L1"));
         // Older stored addresses may still be percent-encoded.
         assert_eq!(
             display_percent_encoded("ds://u@h/%E8%BD%AF%E4%BB%B6"),
@@ -5719,7 +5925,7 @@ mod tests {
     }
 
     #[test]
-    fn design_space_page_renders_tree_shell_and_escapes_content() {
+    fn arche_page_renders_tree_shell_and_escapes_content() {
         let owner = Account::new(
             "owner".to_string(),
             "Owner".to_string(),
@@ -5731,9 +5937,9 @@ mod tests {
         .unwrap();
         let mut project =
             Project::new("Project", None, "git@example.com:test/repo.git", owner.id).unwrap();
-        project.design_space_url = "ds://u@h/0b16bc99e483d732".to_string();
+        project.arche_url = "ds://u@h/0b16bc99e483d732".to_string();
         let ctx = ConsoleContext::new(&owner, std::slice::from_ref(&project), Some(&project));
-        let overview = DesignSpaceOverview {
+        let overview = ArcheOverview {
             branch: "main".to_string(),
             version: Some("ab".repeat(32)),
             source_commit: "cd".repeat(20),
@@ -5741,7 +5947,7 @@ mod tests {
             element_count: 12,
             document_count: 5,
             designed_count: 3,
-            elements: vec![DesignSpaceElement {
+            elements: vec![ArcheElement {
                 hash: "ef".repeat(32),
                 qname: "files/src/main.rs/fn".to_string(),
                 name: "Fn <script>".to_string(),
@@ -5756,16 +5962,20 @@ mod tests {
                 members: Vec::new(),
             }],
         };
-        let html = design_space_page(&ctx, &project, &overview, &["source".to_string()], "source");
+        let html = arche_page(&ctx, &project, &overview, &["main".to_string()], "main");
         assert!(html.contains("id=\"ds-shell\""));
         assert!(html.contains(&format!(
-            "data-tree-url=\"/projects/{}/design-space/tree\"",
+            "data-tree-url=\"/projects/{}/arche/tree\"",
             project.id
         )));
         assert!(html.contains("25%"));
+        assert!(html.contains("交互空间"));
+        assert!(html.contains("'interaction/system'"));
+        assert!(html.contains("'interaction/system': '系统'"));
+        assert!(html.contains("'interaction/flow': '流程'"));
 
-        let detail = design_space_element(
-            &DesignSpaceDetail {
+        let detail = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "Fn <script>".to_string(),
                 lang: "rust".to_string(),
@@ -5778,12 +5988,12 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(detail.contains("&lt;script&gt;alert(1)"));
         assert!(!detail.contains("<script>alert(1)"));
 
-        let source = design_space_source(&DesignSpaceSource {
+        let source = arche_source(&ArcheSource {
             commit: "cd".repeat(20),
             path: "src/<main>.rs".to_string(),
             start_line: 3,
@@ -5792,12 +6002,12 @@ mod tests {
             last_line: 4,
             total_lines: 4,
             lines: vec![
-                DesignSpaceLine {
+                ArcheLine {
                     number: 3,
                     text: "    let x = 1 < 2;".to_string(),
                     in_element: true,
                 },
-                DesignSpaceLine {
+                ArcheLine {
                     number: 4,
                     text: "</script>".to_string(),
                     in_element: false,
@@ -5811,8 +6021,8 @@ mod tests {
 
     #[test]
     fn concept_detail_has_no_source_tab() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "Auth::Login".to_string(),
                 lang: String::new(),
@@ -5825,7 +6035,7 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains(">概念<"));
         assert!(html.contains("无源码锚点"));
@@ -5835,8 +6045,8 @@ mod tests {
 
     #[test]
     fn document_detail_renders_content_without_a_source_tab() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "登录".to_string(),
                 lang: String::new(),
@@ -5849,7 +6059,7 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains("SEC"));
         assert!(html.contains("章节"));
@@ -5874,8 +6084,8 @@ mod tests {
 
     #[test]
     fn document_detail_loads_sections_on_demand() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "技术设计".to_string(),
                 lang: String::new(),
@@ -5886,17 +6096,17 @@ mod tests {
                 design: None,
                 comments: Vec::new(),
                 members: Vec::new(),
-                sections: vec![DesignSpaceSection {
+                sections: vec![ArcheSection {
                     qname: "documents/design/technical/section1".to_string(),
                     title: "登录".to_string(),
-                    children: vec![DesignSpaceSection {
+                    children: vec![ArcheSection {
                         qname: "documents/design/technical/section1/section1".to_string(),
                         title: "失败".to_string(),
                         children: Vec::new(),
                     }],
                 }],
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains(r#"data-section-qname="documents/design/technical/section1""#));
         assert!(html.contains("展开后加载…"));
@@ -5908,8 +6118,8 @@ mod tests {
 
     #[test]
     fn document_detail_has_toc_and_renders_topic_as_bold_text() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "技术设计".to_string(),
                 lang: String::new(),
@@ -5918,7 +6128,7 @@ mod tests {
                 start_line: 0,
                 end_line: 0,
                 design: Some("# 概览\n\n正文。\n\n## 类\n\n**职责**\n\n负责示例。".to_string()),
-                comments: vec![DesignSpaceComment {
+                comments: vec![ArcheComment {
                     id: 1,
                     resolved: false,
                     target: "documents/design/technical/section1".to_string(),
@@ -5927,7 +6137,7 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains(r#"class="doc-view""#));
         assert!(html.contains(r#"id="doc-toc""#));
@@ -5946,8 +6156,8 @@ mod tests {
 
     #[test]
     fn module_detail_lists_members() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "核心".to_string(),
                 lang: String::new(),
@@ -5958,13 +6168,13 @@ mod tests {
                 design: None,
                 comments: Vec::new(),
                 members: vec![
-                    DesignSpaceMember {
+                    ArcheMember {
                         hash: "aa".repeat(32),
                         qname: "namespaces/app/Auth".to_string(),
                         name: "Auth".to_string(),
                         kind: "class".to_string(),
                     },
-                    DesignSpaceMember {
+                    ArcheMember {
                         hash: "bb".repeat(32),
                         qname: "design/app/core/parser".to_string(),
                         name: "解析".to_string(),
@@ -5973,7 +6183,7 @@ mod tests {
                 ],
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains("成员"));
         assert!(html.contains("namespaces/app/Auth"));
@@ -5983,8 +6193,8 @@ mod tests {
 
     #[test]
     fn document_comments_render_as_collapsed_chips() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "技术设计".to_string(),
                 lang: String::new(),
@@ -5997,25 +6207,25 @@ mod tests {
                         .to_string(),
                 ),
                 comments: vec![
-                    DesignSpaceComment {
+                    ArcheComment {
                         id: 1,
                         resolved: false,
                         target: "documents/design/technical/section1".to_string(),
                         text: "需要补充失败语义".to_string(),
                     },
-                    DesignSpaceComment {
+                    ArcheComment {
                         id: 2,
                         resolved: true,
                         target: "documents/design/technical/section2/body1".to_string(),
                         text: "已处理的评论".to_string(),
                     },
-                    DesignSpaceComment {
+                    ArcheComment {
                         id: 3,
                         resolved: false,
                         target: "documents/design/technical/section2/body1".to_string(),
                         text: "第二条未解决评论".to_string(),
                     },
-                    DesignSpaceComment {
+                    ArcheComment {
                         id: 4,
                         resolved: false,
                         target: "documents/design/technical/section3".to_string(),
@@ -6025,7 +6235,7 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains(
             r#"class="doc-comment-chip" data-comments="documents/design/technical/section1#1""#
@@ -6048,8 +6258,8 @@ mod tests {
     }
     #[test]
     fn element_titles_use_short_names() {
-        let html = design_space_element(
-            &DesignSpaceDetail {
+        let html = arche_element(
+            &ArcheDetail {
                 hash: "ef".repeat(32),
                 name: "crate::util::Helper".to_string(),
                 lang: "rust".to_string(),
@@ -6062,11 +6272,29 @@ mod tests {
                 members: Vec::new(),
                 sections: Vec::new(),
             },
-            "/projects/x/design-space/elements/y/source",
+            "/projects/x/arche/elements/y/source",
         );
         assert!(html.contains(r#"<h2 title="crate::util::Helper">Helper</h2>"#));
         assert!(html.contains("全名 <code>crate::util::Helper</code>"));
         assert!(!html.contains(">crate::util::Helper</h2>"));
+    }
+
+    #[test]
+    fn workbench_links_the_current_project_detail() {
+        let owner = Account::new(
+            "owner".to_string(),
+            "Owner".to_string(),
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let project =
+            Project::new("Project", None, "git@example.com:test/repo.git", owner.id).unwrap();
+        let ctx = ConsoleContext::new(&owner, std::slice::from_ref(&project), Some(&project));
+        let html = workbench(&ctx, &[], &[]);
+        assert!(html.contains(&format!(r#"href="/projects/{}""#, project.id)));
     }
 
     #[test]
@@ -6084,15 +6312,34 @@ mod tests {
             Project::new("Project", None, "git@example.com:test/repo.git", owner.id).unwrap();
         let ctx = ConsoleContext::new(&owner, std::slice::from_ref(&project), Some(&project));
 
-        let manager_html = project_page(&ctx, &project, &[], &[], true, None);
+        let mut quality = ProjectQuality::default();
+        quality
+            .set_level(QualityStage::Interaction, 2)
+            .expect("valid level");
+        let manager_html = project_page(&ctx, &project, &[], &[], &quality, true, None);
         assert!(manager_html.contains(&format!("/projects/{}/delete", project.id)));
         assert!(manager_html.contains("删除项目"));
         assert!(manager_html.contains(r#"class="danger solid""#));
         assert!(manager_html.contains(r#"name="skip_human_review""#));
         assert!(manager_html.contains(&format!("/projects/{}/edit", project.id)));
+        assert!(manager_html.contains(&format!("/projects/{}/quality", project.id)));
+        assert!(manager_html.contains("项目详情"));
+        assert!(manager_html.contains(&format!(r#"href="/projects/{id}""#, id = project.id)));
+        assert!(manager_html.contains(r#"name="level""#));
+        assert!(manager_html.contains(">L5</option>"));
+        assert!(manager_html.contains(r#">L3</option>"#));
 
-        let member_html = project_page(&ctx, &project, &[], &[], false, None);
+        let member_html = project_page(
+            &ctx,
+            &project,
+            &[],
+            &[],
+            &ProjectQuality::default(),
+            false,
+            None,
+        );
         assert!(!member_html.contains("/delete"));
+        assert!(!member_html.contains(&format!("/projects/{}/quality", project.id)));
     }
 
     #[test]
@@ -6156,8 +6403,8 @@ mod tests {
     #[test]
     fn merge_request_page_uses_task_operations_and_escapes_content() {
         use foundry_domain::{
-            AllowedOperation, DesignSpaceMergeRequest, MergeRequestDetail, OperationName, StageKey,
-            Task, TaskDispatchState, WorkflowId,
+            AllowedOperation, ArcheMergeRequest, MergeRequestDetail, OperationName, StageKey, Task,
+            TaskDispatchState, WorkflowId,
         };
 
         let account = Account::new(
@@ -6177,7 +6424,7 @@ mod tests {
             id: Uuid::now_v7(),
             project_id: project.id,
             parent_id: None,
-            workflow: WorkflowId::new("design_space_merge"),
+            workflow: WorkflowId::new("arche_merge"),
             workflow_version: 1,
             title: "Review <script>".to_string(),
             description: "Review task content".to_string(),
@@ -6200,7 +6447,7 @@ mod tests {
             comments: Vec::new(),
             operations: Vec::new(),
         };
-        let request = DesignSpaceMergeRequest {
+        let request = ArcheMergeRequest {
             id: Uuid::now_v7(),
             project_id: project.id,
             title: "Land <script>".to_string(),
@@ -6268,5 +6515,540 @@ mod tests {
         assert!(changes.contains("diff-add"));
         assert!(changes.contains("diff-del"));
         assert!(changes.contains("+ 新正文"));
+    }
+}
+
+pub fn git_merge_requests_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    requests: &[GitMergeRequest],
+    error: Option<&str>,
+) -> String {
+    let rows = if requests.is_empty() {
+        r#"<tr><td colspan="5" class="empty">还没有 Git 合并请求。</td></tr>"#.to_string()
+    } else {
+        requests
+            .iter()
+            .map(|request| {
+                format!(
+                    r#"<tr>
+<td><a href="/projects/{project}/git-merge-requests/{id}">{title}</a></td>
+<td><code>{source}</code> → <code>{target}</code></td>
+<td><span class="badge">{status}</span></td>
+<td><code>{head}</code></td>
+<td>{created}</td>
+</tr>"#,
+                    project = project.id,
+                    id = request.id,
+                    title = escape(&request.title),
+                    source = escape(&request.source_branch),
+                    target = escape(&request.target_branch),
+                    status = git_merge_request_status_label(request.status),
+                    head = escape(&request.head_commit),
+                    created = request
+                        .created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let error = error
+        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
+        .unwrap_or_default();
+    let create_form = if ctx.can_contribute() {
+        format!(
+            r#"<details class="card">
+<summary>新建 Git 合并请求</summary>
+<form method="post" action="/projects/{id}/git-merge-requests">
+  <div class="field"><label for="git-mr-title">标题</label><input id="git-mr-title" name="title" required></div>
+  <div class="field"><label for="git-mr-description">说明</label><textarea id="git-mr-description" name="description"></textarea></div>
+  <div class="field"><label for="git-mr-source">源分支</label><input id="git-mr-source" name="source_branch" required></div>
+  <div class="field"><label for="git-mr-target">目标分支</label><input id="git-mr-target" name="target_branch" value="{target}" required></div>
+  <div class="field"><label for="git-mr-base">base commit</label><input id="git-mr-base" name="base_commit" required></div>
+  <div class="field"><label for="git-mr-head">head commit</label><input id="git-mr-head" name="head_commit" required></div>
+  <button type="submit">创建 Git 合并请求</button>
+</form>
+</details>"#,
+            id = project.id,
+            target = escape(&project.git_branch),
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<p><a href="/projects/{id}">← {name}</a></p>
+<h1>Git 合并请求</h1>
+<p class="sub">源码仓库的评审线程和评论。与 Arche 设计空间合并请求相互独立。</p>
+{error}
+{create_form}
+<table>
+<thead><tr><th>标题</th><th>分支</th><th>状态</th><th>head</th><th>创建时间</th></tr></thead>
+<tbody>{rows}</tbody>
+</table>"#,
+        id = project.id,
+        name = escape(&project.name),
+        error = error,
+        create_form = create_form,
+        rows = rows,
+    );
+    layout(ctx, Section::MergeRequests, &project.name, &body)
+}
+
+pub fn git_merge_request_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    detail: &GitMergeRequestDetail,
+    error: Option<&str>,
+) -> String {
+    let request = &detail.merge_request;
+    let error = error
+        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
+        .unwrap_or_default();
+    let description = if request.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="card markdown">{}</div>"#,
+            markdown_to_html(&request.description)
+        )
+    };
+    let threads = if detail.threads.is_empty() {
+        r#"<p class="hint">还没有评论。</p>"#.to_string()
+    } else {
+        detail
+            .threads
+            .iter()
+            .map(|thread| render_git_review_thread(project, request, thread))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let checks = if detail.checks.is_empty() {
+        r#"<p class="hint">还没有检查结果。</p>"#.to_string()
+    } else {
+        detail
+            .checks
+            .iter()
+            .map(|check| {
+                format!(
+                    r#"<div class="card"><div class="meta"><strong>{kind}</strong><span>{commit}</span></div><pre>{log}</pre><p><code>{command}</code> → {code}</p></div>"#,
+                    kind = escape(&check.kind),
+                    commit = escape(&check.commit),
+                    log = escape(&check.log),
+                    command = escape(&check.command),
+                    code = check
+                        .exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let diff = detail
+        .diff
+        .as_ref()
+        .map(|diff| {
+            format!(
+                r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
+                base = escape(&diff.base_commit),
+                head = escape(&diff.head_commit),
+                lines = render_git_diff(project, request, diff, ctx.can_contribute()),
+            )
+        })
+        .unwrap_or_else(|| r#"<p class="hint">还没有 diff。</p>"#.to_string());
+    let actions = if ctx.can_contribute() && request.status == GitMergeRequestStatus::Open {
+        if request.approved_by.is_some() {
+            format!(
+                r#"<div class="approval-actions">
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/merge">
+<button type="submit">合入上游</button>
+</form>
+</div>"#,
+                project = project.id,
+                id = request.id,
+            )
+        } else {
+            format!(
+                r#"<div class="approval-actions">
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/approve">
+<button type="submit">批准</button>
+</form>
+</div>"#,
+                project = project.id,
+                id = request.id,
+            )
+        }
+    } else {
+        String::new()
+    };
+    let comment_form = if ctx.can_contribute() {
+        format!(
+            r#"<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/comments">
+  <h2>发表评论</h2>
+  <div class="field"><label for="git-mr-comment">整体评论</label><textarea id="git-mr-comment" name="body" required></textarea></div>
+  <button type="submit">发表评论</button>
+</form>
+<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/threads">
+  <h2>行级评论</h2>
+  <div class="field"><label for="git-mr-path">文件</label><input id="git-mr-path" name="path" required></div>
+  <div class="field"><label for="git-mr-line">行号</label><input id="git-mr-line" name="line" type="number" min="1" required></div>
+  <div class="field"><label for="git-mr-side">side</label><select id="git-mr-side" name="side"><option value="head">head</option><option value="base">base</option></select></div>
+  <div class="field"><label for="git-mr-blob">blob sha</label><input id="git-mr-blob" name="blob_sha" required></div>
+  <div class="field"><label for="git-mr-line-body">评论</label><textarea id="git-mr-line-body" name="body" required></textarea></div>
+  <label><input type="checkbox" name="blocking" value="true"> 阻塞批准</label>
+  <button type="submit">添加行级评论</button>
+</form>"#,
+            project = project.id,
+            id = request.id,
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<p><a href="/projects/{project}/git-merge-requests">← 返回 Git 合并请求</a></p>
+<h1>{title}</h1>
+<p class="sub"><span class="badge">{status}</span> <code>{source}</code> → <code>{target}</code></p>
+<div class="details">
+  <dt>base</dt><dd><code>{base}</code></dd>
+  <dt>head</dt><dd><code>{head}</code></dd>
+  <dt>合并提交</dt><dd>{merge_commit}</dd>
+</div>
+{error}
+{description}
+{actions}
+<h2>变更</h2>
+{diff}
+<h2>检查</h2>
+{checks}
+<h2>评审线程</h2>
+{threads}
+{comment_form}"#,
+        project = project.id,
+        title = escape(&request.title),
+        status = git_merge_request_status_label(request.status),
+        source = escape(&request.source_branch),
+        target = escape(&request.target_branch),
+        base = escape(&request.base_commit),
+        head = escape(&request.head_commit),
+        merge_commit = request
+            .merge_commit
+            .as_deref()
+            .map(escape)
+            .unwrap_or_else(|| "—".to_string()),
+        error = error,
+        description = description,
+        actions = actions,
+        diff = diff,
+        checks = checks,
+        threads = threads,
+        comment_form = comment_form,
+    );
+    layout(ctx, Section::MergeRequests, &request.title, &body)
+}
+
+fn render_git_review_thread(
+    project: &Project,
+    request: &GitMergeRequest,
+    thread: &GitReviewThread,
+) -> String {
+    let comments = thread
+        .comments
+        .iter()
+        .map(|comment| {
+            format!(
+                r#"<div class="card"><div class="meta"><strong>{author}</strong><span>{at}</span></div><div class="markdown">{body}</div></div>"#,
+                author = escape(&comment.author_kind),
+                at = comment
+                    .created_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default(),
+                body = markdown_to_html(&comment.body),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reply = if thread.thread.status == GitReviewThreadStatus::Open {
+        format!(
+            r#"<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/comments">
+  <input name="body" placeholder="回复" required>
+  <button type="submit">回复</button>
+</form>
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/resolve">
+  <input name="resolution" placeholder="解决说明" required>
+  <button type="submit">解决</button>
+</form>"#,
+            project = project.id,
+            request = request.id,
+            thread = thread.thread.id,
+        )
+    } else {
+        thread
+            .thread
+            .resolution
+            .as_deref()
+            .map(|resolution| format!(r#"<p class="hint">已解决：{}</p>"#, escape(resolution)))
+            .unwrap_or_default()
+    };
+    format!(
+        r#"<section class="card">
+<div class="meta"><strong>{anchor}</strong><span class="badge">{status}</span></div>
+{comments}
+{reply}
+</section>"#,
+        anchor = escape(&git_review_anchor_label(&thread.thread.anchor)),
+        status = git_review_thread_status_label(thread.thread.status),
+        comments = comments,
+        reply = reply,
+    )
+}
+
+fn render_git_diff(
+    project: &Project,
+    request: &GitMergeRequest,
+    diff: &GitMergeRequestDiffDAO,
+    can_comment: bool,
+) -> String {
+    let mut path: Option<String> = None;
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut in_hunk = false;
+    let mut rows = Vec::new();
+    for line in diff.patch.lines() {
+        if let Some(value) = line.strip_prefix("+++ b/") {
+            path = Some(value.to_string());
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix("@@ ") {
+            let mut parts = header.split_whitespace();
+            let old = parts.next().and_then(|value| value.strip_prefix('-'));
+            let new = parts.next().and_then(|value| value.strip_prefix('+'));
+            old_line = old
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(old_line);
+            new_line = new
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(new_line);
+            in_hunk = true;
+            rows.push(format!(
+                r#"<tr class="diff-hunk"><td colspan="3"><code>{}</code></td></tr>"#,
+                escape(line)
+            ));
+            continue;
+        }
+        if !in_hunk || line.starts_with("diff --git") || line.starts_with("index ") {
+            continue;
+        }
+        let (side, number, class, text) = if let Some(text) = line.strip_prefix('+') {
+            let number = new_line;
+            new_line += 1;
+            ("head", number, "added", text)
+        } else if let Some(text) = line.strip_prefix('-') {
+            let number = old_line;
+            old_line += 1;
+            ("base", number, "removed", text)
+        } else if let Some(text) = line.strip_prefix(' ') {
+            let number = new_line;
+            old_line += 1;
+            new_line += 1;
+            ("head", number, "context", text)
+        } else {
+            continue;
+        };
+        let Some(path) = path.as_deref() else {
+            continue;
+        };
+        let comment = if can_comment {
+            let blob = if side == "base" {
+                &diff.base_commit
+            } else {
+                &diff.head_commit
+            };
+            format!(
+                r#"<details class="diff-comment"><summary>评论</summary>
+<form method="post" action="/projects/{project}/git-merge-requests/{request}/threads">
+<input type="hidden" name="path" value="{path}">
+<input type="hidden" name="line" value="{number}">
+<input type="hidden" name="side" value="{side}">
+<input type="hidden" name="blob_sha" value="{blob}">
+<textarea name="body" required></textarea>
+<label><input type="checkbox" name="blocking" value="true"> 阻塞</label>
+<button type="submit">添加评论</button>
+</form></details>"#,
+                project = project.id,
+                request = request.id,
+                path = escape(path),
+                number = number,
+                side = side,
+                blob = escape(blob),
+            )
+        } else {
+            String::new()
+        };
+        rows.push(format!(
+            r#"<tr class="diff-{class}"><td class="diff-line-no">{number}</td><td class="diff-code"><pre>{text}</pre></td><td>{comment}</td></tr>"#,
+            class = class,
+            number = number,
+            text = escape(text),
+            comment = comment,
+        ));
+    }
+    if rows.is_empty() {
+        return format!(r#"<pre class="diff">{}</pre>"#, escape(&diff.patch));
+    }
+    format!(
+        r#"<table class="diff-table"><tbody>{}</tbody></table>"#,
+        rows.join("\n")
+    )
+}
+
+fn git_review_anchor_label(anchor: &GitReviewAnchor) -> String {
+    match anchor {
+        GitReviewAnchor::General => "整体评论".to_string(),
+        GitReviewAnchor::FileLine {
+            path, line, side, ..
+        } => format!(
+            "{path}:{line} ({})",
+            match side {
+                foundry_domain::GitReviewSide::Base => "base",
+                foundry_domain::GitReviewSide::Head => "head",
+            }
+        ),
+    }
+}
+
+fn git_merge_request_status_label(status: GitMergeRequestStatus) -> &'static str {
+    match status {
+        GitMergeRequestStatus::Open => "开放",
+        GitMergeRequestStatus::Merged => "已合并",
+        GitMergeRequestStatus::Closed => "已关闭",
+    }
+}
+
+fn git_review_thread_status_label(status: GitReviewThreadStatus) -> &'static str {
+    match status {
+        GitReviewThreadStatus::Open => "未解决",
+        GitReviewThreadStatus::Resolved => "已解决",
+        GitReviewThreadStatus::Outdated => "已过时",
+    }
+}
+
+#[cfg(test)]
+mod git_merge_request_web_tests {
+    use super::*;
+    use foundry_domain::{
+        GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitReviewCommentDAO,
+        GitReviewSide,
+    };
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    #[test]
+    fn renders_anchored_threads_and_checks() {
+        let account = Account::new(
+            "reviewer".to_string(),
+            "Reviewer".to_string(),
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let project =
+            Project::new("Project", None, "git@example.com:test/repo.git", account.id).unwrap();
+        let ctx = ConsoleContext::new(&account, std::slice::from_ref(&project), Some(&project));
+        let now = OffsetDateTime::now_utc();
+        let request = GitMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id: project.id,
+            task_id: None,
+            title: "Fix <login>".to_string(),
+            description: String::new(),
+            source_branch: "code/task".to_string(),
+            target_branch: "main".to_string(),
+            base_commit: "aaaaaaaa".to_string(),
+            head_commit: "bbbbbbbb".to_string(),
+            status: GitMergeRequestStatus::Open,
+            created_by: account.id,
+            created_at: now,
+            updated_at: now,
+            approved_by: None,
+            approved_at: None,
+            merge_commit: None,
+        };
+        let thread = GitReviewThread {
+            thread: foundry_domain::GitReviewThreadDAO {
+                id: Uuid::now_v7(),
+                project_id: project.id,
+                merge_request_id: request.id,
+                anchor_commit: request.head_commit.clone(),
+                anchor: GitReviewAnchor::FileLine {
+                    path: "src/login.rs".to_string(),
+                    line: 12,
+                    side: GitReviewSide::Head,
+                    blob_sha: "cccccccc".to_string(),
+                },
+                status: GitReviewThreadStatus::Open,
+                author_kind: "human".to_string(),
+                author_id: account.id,
+                blocking: true,
+                created_at: now,
+                resolved_by: None,
+                resolved_at: None,
+                resolution: None,
+            },
+            comments: vec![GitReviewCommentDAO {
+                id: Uuid::now_v7(),
+                project_id: project.id,
+                merge_request_id: request.id,
+                thread_id: Uuid::now_v7(),
+                author_kind: "human".to_string(),
+                author_id: account.id,
+                body: "Please keep the error path.".to_string(),
+                created_at: now,
+            }],
+        };
+        let detail = GitMergeRequestDetail {
+            merge_request: request.view(),
+            threads: vec![thread],
+            checks: vec![GitMergeRequestCheckDAO {
+                id: Uuid::now_v7(),
+                project_id: project.id,
+                merge_request_id: request.id,
+                kind: "test".to_string(),
+                command: "cargo test".to_string(),
+                exit_code: Some(0),
+                summary: "passed".to_string(),
+                log: "ok".to_string(),
+                commit: request.head_commit.clone(),
+                created_at: now,
+            }],
+            diff: Some(GitMergeRequestDiffDAO {
+                id: Uuid::now_v7(),
+                project_id: project.id,
+                merge_request_id: request.id,
+                base_commit: request.base_commit.clone(),
+                head_commit: request.head_commit.clone(),
+                patch: "diff --git a/src/login.rs b/src/login.rs\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1 @@\n-old\n+fixed\n".to_string(),
+                created_at: now,
+            }),
+        };
+
+        let html = git_merge_request_page(&ctx, &project, &detail, None);
+        assert!(html.contains("src/login.rs:12 (head)"));
+        assert!(html.contains("Please keep the error path."));
+        assert!(html.contains("Fix &lt;login&gt;"));
+        assert!(html.contains("cargo test"));
+        assert!(html.contains("fixed"));
+        assert!(html.contains(r#"name="path" value="src/login.rs""#));
+        assert!(html.contains(r#"name="line" value="1""#));
+        assert!(html.contains("未解决"));
     }
 }

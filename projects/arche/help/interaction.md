@@ -130,7 +130,7 @@
   --parent        宿主对象 qname；除系统级对象外必填
   --position      一句话说明对象在界面上的作用
   --note          特殊状态、替代文本、回退、边界说明；可重复，整体替换
-  --display-name  页面、面板、对话框的标题；其他类型不使用
+  --display-name  控件名称；所有交互元素（InteractionElement）必填；Flow、System 没有此字段
 
 公共写法：
 
@@ -237,7 +237,7 @@
   9. 每个 menu、notification 都有 page、panel 或 dialog 宿主；没有系统级独立
      通知。
   10. Tooltip 有 anchor，anchor 是同一系统中的交互对象。
-  11. Dialog 有 modal；Page、Panel、Dialog 有 display_name 和 position。
+  11. Dialog 有 modal；所有交互元素都有非空 display_name 和 position；Flow 和 System 没有 display_name。
   12. 非容器元素没有 children；元素不写 action、target、condition、style、source。
   13. 所有引用存在，所有对象属于当前系统，没有孤立元素或重复 Flow。
   14. 运行 `arche check interaction`，直到没有输出。
@@ -284,23 +284,49 @@
 
   - `name` 是 qname 的本地 key，使用小写 kebab-case，例如 `task-list`、
     `create-task`、`start`。
-  - `display_name` 是用户可见名称，只在 page、panel、dialog 上使用；用用户能
-    理解的业务名称，不用技术名或占位名。
+  - `display_name` 是交互控件的名称，不是控件文案，也不是业务功能名；所有交互
+    元素（InteractionElement）都必须填。
   - 子命令的 `name` 只写本级命令词，例如 `issue`、`list`；完整调用由父链推导，
     描述文字写完整调用，例如 `issue list`。
   - 同一父对象下 name 不能重复；不同父对象下可以同名。
 
+display_name 怎么写：
+
+  - 必须写成控件名称，格式是“业务限定 + 控件类型”，例如“任务列表页面”
+    “启动按钮”“任务名称输入框”“保存成功通知”。
+  - 控件类型必须作为名称的后缀出现。常用类型名：
+      页面、面板、对话框、按钮、链接、文本、图片、头像、徽标、进度条、图表、
+      分隔线、输入框、多行输入框、下拉框、组合框、复选框、单选组、开关、
+      选择器、滑块、上传框、编辑器、表格、列表、树、分页器、菜单、通知、
+      提示气泡、命令、模式
+  - 不能只写业务功能名。按钮写“保存草稿按钮”，不能写“保存草稿”；输入框写
+    “任务名称输入框”，不能写“任务名称”；页面写“任务列表页面”，不能写“任务列表”。
+  - `display_name` 和 `--text` / `--label` 是两回事：`--text` 是按钮上显示的文字，
+    `--label` 是输入框旁的标签，`display_name` 是控件对象本身的名字。控件名称
+    说明“这是什么控件”，文案说明“控件上写什么”。
+  - 同一页面有多个同类控件时，用业务限定区分：“保存草稿按钮”“保存并发布按钮”，
+    而不是都叫“保存按钮”。
+  - 没有可见文字的控件也要带控件类型，例如“表单与操作区分隔线”“任务分页器”
+    “发布次数折线图”。
+  - 命令和模式用“业务名 + 命令/模式”，例如“问题命令”“问题列表命令”“Shell 模式”。
+  - 名称要简短、可直接辨认；不写句号或引号，不把状态写进名称
+    （如“保存（加载中）”）；状态写 `--note`。
+
 UI 效果图：
 
-  每个 UI 交互对象都有 `ui-mockups` 字段。字段是 DocumentParagraphList，每一项是
-  一个 DocumentTopic；topic 的标题写元素和状态，topic.body 中放一张 DocumentImage。
+  每个 UI 交互对象都有 `ui-mockups` 字段。字段是内联 topic 列表，每一项的标题
+  写元素和状态，图片以对象引用的形式挂在 topic 上。
+
+  JSON 形状：
+
+    [{"title": "默认", "body": [], "image": "interaction/.../image/..."}]
 
   上传 PNG：
 
     arche upload <element-qname> --field ui-mockups --title "<状态标题>" --file <png>
 
-  上传会创建一个 topic 和一张 DocumentImage，并打印 topic qname 和 image qname。
-  不带 `--title` 时直接向当前 paragraph list 追加一张图片。
+  上传会新增一个 topic 和一张 DocumentImage，并打印字段 qname 和 image qname。
+  不带 `--title` 时 topic 标题写作“图像”。
 
   下载图片：
 
@@ -323,11 +349,12 @@ UI 效果图：
   每种交互对象使用自己的创建命令；字段就是该命令的参数：
 
   arche create interaction-page --parent interaction/system/<name> \
-    --name <name> --display-name <标题> --position <一句话作用>
+    --name <name> --display-name <页面控件名称> --position <一句话作用>
   arche create interaction-button --parent <宿主> --name <name> \
-    --position <一句话作用> --text <按钮文字>
+    --display-name <控件名称> --position <一句话作用> --text <按钮文字>
   arche create interaction-text-input --parent <宿主> --name <name> \
-    --position <一句话作用> --label <标签> --required true
+    --display-name <控件名称> --position <一句话作用> \
+    --label <标签> --required true
 
   完整列表和每种类型的字段见：
 
@@ -345,6 +372,23 @@ UI 效果图：
   arche check interaction
 
   更新参数与创建参数相同；不属于该类型的字段会报错。
+
+批量修改多个对象用 `arche batch --json <file>`：plan 顶层是数组，每个元素一个操作。
+未写出的字段保持不变。例如批量补 `display_name`：
+
+  [
+    {"op":"update","qname":"interaction/system/platform/page/sign-in",
+     "display_name":"登录页面"},
+    {"op":"update","qname":"interaction/system/platform/page/task-detail/panel/task-summary/element/claim",
+     "display_name":"领取任务按钮"},
+    {"op":"create","kind":"interaction-button",
+     "parent":"interaction/system/platform/page/task-detail/panel/task-summary",
+     "name":"save","display_name":"保存按钮","position":"保存任务","text":"保存"},
+    {"op":"delete","qname":"interaction/system/platform/page/old"}
+  ]
+
+  交互元素的数据字段（text、label、required 等）可以直接写，也可以放在
+  `properties` 对象里；create 还可以带 `children` 和 `at`。
 
 常见错误：
 
@@ -370,10 +414,11 @@ UI 效果图：
     arche create interaction-system --name task \
       --requirement-system requirement/system/task --medium ui
     arche create interaction-page --parent interaction/system/task \
-      --name task-list --display-name "任务列表" \
+      --name task-list --display-name "任务列表页面" \
       --position "查看并启动任务"
     arche create interaction-button --parent interaction/system/task/page/task-list \
-      --name start --position "启动选中的任务" --text "启动"
+      --name start --display-name "启动按钮" \
+      --position "启动选中的任务" --text "启动"
     arche update interaction/system/task \
       --entry interaction/system/task/page/task-list
     arche create interaction-flow --parent interaction/flow \

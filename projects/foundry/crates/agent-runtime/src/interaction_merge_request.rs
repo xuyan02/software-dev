@@ -29,11 +29,11 @@ pub async fn run(tools: &ToolRegistry, request: AgentRunRequest) -> Result<RunRe
         .unwrap_or("Interaction");
     let project = tool_json(tools, &context, "project", json!({ "action": "get" })).await?;
     let target_branch = project
-        .get("design_space_branch")
+        .get("arche_branch")
         .and_then(Value::as_str)
         .filter(|branch| !branch.is_empty())
         .ok_or_else(|| {
-            RunError::Graph("project has no design-space branch for interaction MR".to_owned())
+            RunError::Graph("project has no arche branch for interaction MR".to_owned())
         })?;
     let source_branch = format!("interaction/{}", request.task_id);
     let merge_request = tool_json(
@@ -46,7 +46,7 @@ pub async fn run(tools: &ToolRegistry, request: AgentRunRequest) -> Result<RunRe
             "source_branch": source_branch,
             "target_branch": target_branch,
             "title": format!("交互：{title}"),
-            "description": "交互设计已通过定义审查、内容审查和文风审查，等待审批合入。",
+            "description": "交互设计已完成本轮质量审查，等待审批合入。",
         }),
     )
     .await?;

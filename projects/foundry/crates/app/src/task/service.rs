@@ -175,6 +175,13 @@ impl TaskService {
                 }),
             )
             .await
+            .map_err(dispatch_error)?;
+        // Apply the resulting transition before the operation returns. Agent
+        // watchers poll task actors; leaving the previous stage active would
+        // let them start a duplicate run on the shared design branch.
+        self.dispatcher
+            .process(id, None)
+            .await
             .map_err(dispatch_error)
     }
 
@@ -196,6 +203,10 @@ impl TaskService {
                     bound_by,
                 }),
             )
+            .await
+            .map_err(dispatch_error)?;
+        self.dispatcher
+            .process(id, None)
             .await
             .map_err(dispatch_error)
     }

@@ -57,8 +57,8 @@ impl Node for ArchePrepareNode {
             ctx.set_var("arche_workspace", arche_workspace.to_owned())?;
         }
         ctx.set_var("project_id", project.id.clone())?;
-        ctx.set_var("design_space_url", project.design_space_url.clone())?;
-        ctx.set_var("design_space_branch", project.design_space_branch.clone())?;
+        ctx.set_var("arche_url", project.arche_url.clone())?;
+        ctx.set_var("arche_branch", project.arche_branch.clone())?;
         if let Some(branch) = result.get("branch").and_then(Value::as_str) {
             ctx.set_var("task_branch", branch.to_owned())?;
         }
@@ -94,8 +94,7 @@ async fn prepare_arche(
     };
 
     let project_exists = command_ok(shell, format!("test -d {}", q(&workspace))).await?;
-    let healthy =
-        project_exists && is_healthy(shell, &arche_workspace, &project.design_space_url).await?;
+    let healthy = project_exists && is_healthy(shell, &arche_workspace, &project.arche_url).await?;
 
     if project_exists && !healthy {
         run_ok(shell, format!("rm -rf {}", q(&workspace))).await?;
@@ -103,18 +102,18 @@ async fn prepare_arche(
 
     if !project_exists || !healthy {
         run_ok(shell, format!("mkdir -p {}", q(&workspace))).await?;
-        let clone = if project.design_space_branch.is_empty() {
+        let clone = if project.arche_branch.is_empty() {
             format!(
                 "arche clone {} {}",
-                q(&project.design_space_url),
+                q(&project.arche_url),
                 q(&arche_workspace)
             )
         } else {
             format!(
                 "arche clone {} {} --branch {}",
-                q(&project.design_space_url),
+                q(&project.arche_url),
                 q(&arche_workspace),
-                q(&project.design_space_branch)
+                q(&project.arche_branch)
             )
         };
         run_ok(shell, clone).await?;
@@ -122,38 +121,41 @@ async fn prepare_arche(
         run_ok(shell, format!("cd {} && arche fetch", q(&arche_workspace))).await?;
     }
 
+    let head_path = format!("{}/.arche/HEAD", arche_workspace);
+    let on_branch = command_ok(
+        shell,
+        format!(
+            "test \"$(cat {})\" = {}",
+            q(&head_path),
+            q(&format!("ref: refs/heads/{branch}"))
+        ),
+    )
+    .await?;
+
     let remote_branch = format!("{}/.arche/refs/remotes/origin/{}", arche_workspace, branch);
     let remote_exists = command_ok(shell, format!("test -f {}", q(&remote_branch))).await?;
 
     let mut created = false;
     if remote_exists {
-        run_ok(
-            shell,
-            format!(
-                "cd {} && arche checkout {}",
-                q(&arche_workspace),
-                q(&branch)
-            ),
-        )
-        .await?;
-        run_ok(shell, format!("cd {} && arche pull", q(&arche_workspace))).await?;
-    } else {
-        let local_checkout =
-            arche(shell, &arche_workspace, format!("checkout {}", q(&branch))).await?;
-        if local_checkout.exit_code == Some(0) {
-            // A local-only branch has no remote to pull from.
-        } else if create_branch {
+        // Reusing an existing branch: never discard the agent's workspace.
+        if !on_branch {
             run_ok(
                 shell,
                 format!(
-                    "cd {} && arche checkout -b {}",
+                    "cd {} && arche checkout {}",
                     q(&arche_workspace),
                     q(&branch)
                 ),
             )
             .await?;
-            created = true;
-        } else {
+            pull_before_work(shell, &arche_workspace).await?;
+        } else if worktree_clean(shell, &arche_workspace).await? {
+            // Another run may have advanced the remote while this workspace
+            // stayed on the branch. Fast-forward stale clean workspaces.
+            pull_before_work(shell, &arche_workspace).await?;
+        }
+    } else {
+        if !create_branch {
             return Ok(json!({
                 "failed": true,
                 "error": format!(
@@ -164,6 +166,51 @@ async fn prepare_arche(
                 "branch": branch,
             }));
         }
+        if !on_branch {
+            // Creating a fresh work branch is the only case that discards
+            // leftovers: start from the current base branch, never from
+            // whatever the workspace happened to check out last.
+            run_ok(
+                shell,
+                format!("cd {} && arche reset --hard", q(&arche_workspace)),
+            )
+            .await?;
+            if !project.arche_branch.trim().is_empty() {
+                run_ok(
+                    shell,
+                    format!(
+                        "cd {} && arche checkout {}",
+                        q(&arche_workspace),
+                        q(&project.arche_branch)
+                    ),
+                )
+                .await?;
+                pull_before_work(shell, &arche_workspace).await?;
+            }
+            let local_branch = format!("{}/.arche/refs/heads/{}", arche_workspace, branch);
+            if command_ok(shell, format!("test -f {}", q(&local_branch))).await? {
+                run_ok(
+                    shell,
+                    format!(
+                        "cd {} && arche branch delete {}",
+                        q(&arche_workspace),
+                        q(&branch)
+                    ),
+                )
+                .await?;
+            }
+            run_ok(
+                shell,
+                format!(
+                    "cd {} && arche checkout -b {}",
+                    q(&arche_workspace),
+                    q(&branch)
+                ),
+            )
+            .await?;
+            created = true;
+        }
+        // Already on a local-only task branch: keep the workspace as-is.
     }
 
     Ok(json!({
@@ -173,6 +220,22 @@ async fn prepare_arche(
         "branch": branch,
         "created": created,
         "remote_branch": remote_exists,
+    }))
+}
+
+async fn worktree_clean(shell: &Arc<dyn Shell>, arche_workspace: &str) -> Result<bool, NodeError> {
+    let output = arche(shell, arche_workspace, "status".to_owned()).await?;
+    if output.exit_code != Some(0) {
+        return Ok(false);
+    }
+    Ok(output.stdout.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("repository:")
+            || line.starts_with("branch:")
+            || line.starts_with("HEAD:")
+            || line == "Changes to be committed:"
+            || line == "Changes not staged for commit:"
     }))
 }
 
@@ -239,13 +302,13 @@ async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
     };
     let project = ProjectInfo {
         id: field("id"),
-        design_space_url: field("design_space_url"),
-        design_space_branch: field("design_space_branch"),
+        arche_url: field("arche_url"),
+        arche_branch: field("arche_branch"),
     };
     if project.id.is_empty() {
         return Err(NodeError::failed("project has no id".to_owned()));
     }
-    if project.design_space_url.is_empty() {
+    if project.arche_url.is_empty() {
         return Err(NodeError::failed(
             "project has no Arche design remote".to_owned(),
         ));
@@ -255,8 +318,8 @@ async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
 
 struct ProjectInfo {
     id: String,
-    design_space_url: String,
-    design_space_branch: String,
+    arche_url: String,
+    arche_branch: String,
 }
 
 async fn command_ok(shell: &Arc<dyn Shell>, command: String) -> Result<bool, NodeError> {
@@ -272,6 +335,32 @@ async fn run_ok(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, 
         )));
     }
     Ok(output)
+}
+
+/// Sync an existing branch before the agent starts.
+///
+/// Prepared workspaces are disposable. If pulling fails, take the remote
+/// branch as-is and discard the local branch commit, index and worktree
+/// changes.
+async fn pull_before_work(
+    shell: &Arc<dyn Shell>,
+    arche_workspace: &str,
+) -> Result<(), NodeError> {
+    let output = arche(shell, arche_workspace, "pull --rebase".to_owned()).await?;
+    if output.exit_code == Some(0) {
+        return Ok(());
+    }
+    let pull_error = format!("{}\n{}", output.stdout, output.stderr);
+    let discard = arche(shell, arche_workspace, "pull --discard".to_owned()).await?;
+    if discard.exit_code == Some(0) {
+        return Ok(());
+    }
+    Err(NodeError::failed(format!(
+        "arche pull --rebase failed\n{}\narche pull --discard failed\n{}\n{}",
+        pull_error.trim(),
+        discard.stdout.trim(),
+        discard.stderr.trim()
+    )))
 }
 
 async fn arche(
@@ -348,15 +437,15 @@ mod tests {
     fn project() -> ProjectInfo {
         ProjectInfo {
             id: "project".to_owned(),
-            design_space_url: "ssh://foundry@example/project".to_owned(),
-            design_space_branch: "source".to_owned(),
+            arche_url: "ssh://foundry@example/project".to_owned(),
+            arche_branch: "main".to_owned(),
         }
     }
 
     #[tokio::test]
     async fn clones_when_project_directory_is_missing() {
         let shell = FakeShell::new(|command| {
-            if command.contains("test -d '/home/project'") {
+            if command.contains("test -d '/home/project'") || command.contains(".arche/HEAD") {
                 output(1)
             } else {
                 output(0)
@@ -445,11 +534,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_remote_branch_can_be_created() {
+    async fn missing_remote_branch_can_be_created_from_the_base_branch() {
         let shell = FakeShell::new(|command| {
             if command.contains("test -d '/home/project'")
                 || command.contains("test -f")
-                || (command.contains("arche checkout ") && !command.contains("arche checkout -b"))
+                || command.contains(".arche/HEAD")
             {
                 output(1)
             } else {
@@ -467,17 +556,54 @@ mod tests {
         .unwrap();
         assert_eq!(result["failed"], false);
         assert_eq!(result["created"], true);
+        let commands = shell.commands();
         assert!(
-            shell
-                .commands()
+            commands
+                .iter()
+                .any(|command| command.contains("arche checkout 'main'"))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains("arche pull"))
+        );
+        assert!(
+            commands
                 .iter()
                 .any(|command| command.contains("arche checkout -b"))
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_workspace_when_already_on_the_task_branch() {
+        let shell = FakeShell::new(|command| {
+            if command.contains("test -f") {
+                output(1)
+            } else {
+                output(0)
+            }
+        });
+        let result = prepare_arche(
+            &(shell.clone() as Arc<dyn Shell>),
+            &project(),
+            "task-1",
+            "requirement-",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["failed"], false);
+        assert_eq!(result["created"], false);
+        let commands = shell.commands();
         assert!(
-            !shell
-                .commands()
+            !commands
                 .iter()
-                .any(|command| command.contains("arche pull"))
+                .any(|command| command.contains("arche reset"))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| command.contains("arche checkout"))
         );
     }
 

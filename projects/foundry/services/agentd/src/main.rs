@@ -9,23 +9,22 @@
 use async_trait::async_trait;
 use clap::Parser;
 use foundry_adapter_postgres::{
-    AssignedTask, PostgresStore, listen_issue_changes, listen_task_changes,
+    AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes, listen_task_changes,
 };
 use foundry_agent_runtime::{
     AgentCreateForRoleTool, AgentRunRequest, AgentRuntime, AgentTemplatesListTool, AgentsListTool,
     ArchitectureDesignPoolBatchTool, ArtifactLogsTool, ArtifactStartTool, ArtifactStatusTool,
     ArtifactStopTool, BrowserTool, DesignPoolBatchTool, DesktopInputTool, DesktopScreenshotTool,
-    DetailedDesignPoolBatchTool, DeterministicMode,
-    DevelopmentPoolBatchTool, EditFileTool, FoundryClient, InteractionPoolBatchTool,
-    IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool, IssueTransitionTool,
-    IssueTriageBatchTool, IssueTriageResultTool,
-    MergeRequestTool, ProjectTool, ReadFileTool, ReadImageTool, RequirementsPoolBatchTool, Shell,
-    ShellOutput,
-    ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool,
-    TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool,
-    TaskLinksListTool, TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
-    TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool, UiDesignPoolBatchTool,
-    TriggerListTool, WriteFileTool, compose_system_prompt,
+    DetailedDesignPoolBatchTool, DeterministicMode, DevelopmentPoolBatchTool, EditFileTool,
+    FoundryClient, GitMergeRequestTool, InteractionPoolBatchTool, IssueCommentTool,
+    IssueCreateTool, IssueGetTool, IssueListTool, IssueTransitionTool, IssueTriageBatchTool,
+    IssueTriageResultTool, MergeRequestTool, ProjectTool, ReadFileTool, ReadImageTool,
+    RequirementsPoolBatchTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
+    TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool, TaskChildrenTool,
+    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskLinksListTool,
+    TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
+    TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool,
+    TriggerListTool, VisualPoolBatchTool, WriteFileTool, compose_system_prompt,
 };
 use foundry_domain::{AgentDefinition, CapsuleProfile};
 use graph_agent::{
@@ -107,7 +106,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let config = Config::from_args();
-    let store = Arc::new(PostgresStore::connect(&config.database_url).await?);
+    // One process per platform agent; keep each pool small so the whole
+    // fleet stays below Postgres max_connections.
+    let store = Arc::new(
+        PostgresStore::connect_with_max_connections(&config.database_url, 1).await?,
+    );
 
     let definition = store
         .agent_definition(config.agent_id)
@@ -447,18 +450,10 @@ async fn run_agent_watcher(
 ) -> anyhow::Result<()> {
     let mut handled: HashMap<Uuid, TaskFingerprint> = HashMap::new();
     loop {
-        let mut notifications = match listen_task_changes(&config.database_url).await {
+        let mut notifications = match listen_foundry_changes(&config.database_url).await {
             Ok(receiver) => receiver,
             Err(error) => {
-                tracing::warn!(error = %error, "cannot listen for task changes; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        let mut issue_notifications = match listen_issue_changes(&config.database_url).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot listen for issue changes; retrying");
+                tracing::warn!(error = %error, "cannot listen for changes; retrying");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -476,26 +471,25 @@ async fn run_agent_watcher(
             .await;
             tokio::select! {
                 received = notifications.recv() => {
-                    if received.is_none() {
-                        tracing::warn!("task change listener closed; reconnecting");
-                        break;
+                    match received {
+                        None => {
+                            tracing::warn!("change listener closed; reconnecting");
+                            break;
+                        }
+                        Some(FoundryChange::Issue) => {
+                            scan_assigned_tasks(
+                                Arc::clone(&store),
+                                config,
+                                definition,
+                                Arc::clone(&model),
+                                shell.clone(),
+                                &mut handled,
+                                true,
+                            )
+                            .await;
+                        }
+                        Some(FoundryChange::Task) => {}
                     }
-                }
-                received = issue_notifications.recv() => {
-                    if received.is_none() {
-                        tracing::warn!("issue change listener closed; reconnecting");
-                        break;
-                    }
-                    scan_assigned_tasks(
-                        Arc::clone(&store),
-                        config,
-                        definition,
-                        Arc::clone(&model),
-                        shell.clone(),
-                        &mut handled,
-                        true,
-                    )
-                    .await;
                 }
                 _ = shutdown_requested() => return Ok(()),
             }
@@ -503,7 +497,6 @@ async fn run_agent_watcher(
             // One scan sees every current assignment, so merge a burst of
             // notifications instead of scanning once per event.
             while notifications.try_recv().is_ok() {}
-            while issue_notifications.try_recv().is_ok() {}
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -1483,6 +1476,131 @@ fn build_runtime(
             model,
             Arc::new(tools),
         ))
+    } else if definition.role == "requirement_design:designer" {
+        Ok(AgentRuntime::new_requirement_quality_design(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("requirement_design:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_requirement_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "requirement_design:finalizer" {
+        Ok(AgentRuntime::new_requirement_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "requirement_design:merge_request_creator" {
+        Ok(AgentRuntime::new_requirements_merge_request(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "code_develop:developer" {
+        Ok(AgentRuntime::new_code_develop(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("code_develop:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_code_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "code_develop:finalizer" {
+        Ok(AgentRuntime::new_code_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "integration_test:finalizer" {
+        Ok(AgentRuntime::new_integration_test_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "architecture_design:designer" {
+        Ok(AgentRuntime::new_architecture_quality_design(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("architecture_design:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_architecture_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "architecture_design:finalizer" {
+        Ok(AgentRuntime::new_architecture_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "architecture_design:merge_request_creator" {
+        Ok(AgentRuntime::new_architecture_merge_request(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "detailed_design:designer" {
+        Ok(AgentRuntime::new_detail_quality_design(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("detailed_design:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_detail_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "detailed_design:finalizer" {
+        Ok(AgentRuntime::new_detail_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "detailed_design:merge_request_creator" {
+        Ok(AgentRuntime::new_detail_merge_request(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "interaction_design:designer" {
+        Ok(AgentRuntime::new_interaction_quality_design(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("interaction_design:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_interaction_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "interaction_design:finalizer" {
+        Ok(AgentRuntime::new_interaction_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
     } else if definition.role == "interaction_design:designer" {
         let shell = shell.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1536,24 +1654,32 @@ fn build_runtime(
             model,
             Arc::new(tools),
         ))
-    } else if definition.role == "ui_design:designer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a UI designer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_ui_design(model, Arc::new(tools), shell))
-    } else if definition.role == "ui_design:ui_reviewer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a UI reviewer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_ui_review(model, Arc::new(tools), shell))
-    } else if definition.role == "ui_design:merge_request_creator" {
-        Ok(AgentRuntime::new_ui_merge_request(model, Arc::new(tools)))
+    } else if definition.role == "visual_design:designer" {
+        Ok(AgentRuntime::new_visual_quality_design(
+            model,
+            Arc::new(tools),
+        ))
+    } else if let Some(level) = definition
+        .role
+        .strip_prefix("visual_design:l")
+        .and_then(|rest| rest.strip_suffix("_reviewer"))
+        .and_then(|level| level.parse::<u8>().ok())
+    {
+        Ok(AgentRuntime::new_visual_quality_review(
+            model,
+            Arc::new(tools),
+            level - 1,
+        ))
+    } else if definition.role == "visual_design:finalizer" {
+        Ok(AgentRuntime::new_visual_quality_finalize(
+            model,
+            Arc::new(tools),
+        ))
+    } else if definition.role == "visual_design:merge_request_creator" {
+        Ok(AgentRuntime::new_visual_design_merge_request(
+            model,
+            Arc::new(tools),
+        ))
     } else if definition.role.ends_with(":summarizer") {
         let shell = shell.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1584,8 +1710,9 @@ fn build_runtime(
 fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
     match role {
         "software_development:assessor" => Some(DeterministicMode::Assessor),
-        "code_change:tester" => Some(DeterministicMode::CodeTester),
-        "code_change:merger" => Some(DeterministicMode::CodeMerger),
+        "code_develop:merge_request_creator" => Some(DeterministicMode::CodeMergeRequestCreator),
+        "code_develop:tester" => Some(DeterministicMode::CodeTester),
+        "code_develop:merger" => Some(DeterministicMode::CodeMerger),
         "code_summary_group:merger" => Some(DeterministicMode::CodeSummaryMerger),
         "design_consistency_maintenance:scanner" => {
             Some(DeterministicMode::DesignConsistencyScanner)
@@ -1598,12 +1725,8 @@ fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
         "architecture_design_iteration:verifier" => {
             Some(DeterministicMode::ArchitectureDesignVerifier)
         }
-        "detailed_design_iteration:dispatcher" => {
-            Some(DeterministicMode::DetailedDesignDispatcher)
-        }
-        "detailed_design_iteration:verifier" => {
-            Some(DeterministicMode::DetailedDesignVerifier)
-        }
+        "detailed_design_iteration:dispatcher" => Some(DeterministicMode::DetailedDesignDispatcher),
+        "detailed_design_iteration:verifier" => Some(DeterministicMode::DetailedDesignVerifier),
         "development_iteration:dispatcher" => Some(DeterministicMode::DevelopmentDispatcher),
         "development_iteration:verifier" => Some(DeterministicMode::DevelopmentVerifier),
         "interaction_design_iteration:dispatcher" => {
@@ -1612,8 +1735,8 @@ fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
         "interaction_design_iteration:verifier" => {
             Some(DeterministicMode::InteractionDesignVerifier)
         }
-        "ui_design_iteration:dispatcher" => Some(DeterministicMode::UiDesignDispatcher),
-        "ui_design_iteration:verifier" => Some(DeterministicMode::UiDesignVerifier),
+        "visual_design_iteration:dispatcher" => Some(DeterministicMode::VisualDesignDispatcher),
+        "visual_design_iteration:verifier" => Some(DeterministicMode::VisualDesignVerifier),
         "requirements_iteration:dispatcher" => Some(DeterministicMode::RequirementsDispatcher),
         "requirements_iteration:verifier" => Some(DeterministicMode::RequirementsVerifier),
         "test_iteration:dispatcher" => Some(DeterministicMode::TestDispatcher),
@@ -1729,8 +1852,8 @@ fn build_tools(
             "interaction_pool_batch" => {
                 let _ = tools.register(Arc::new(InteractionPoolBatchTool::new(Arc::clone(client))));
             }
-            "ui_design_pool_batch" => {
-                let _ = tools.register(Arc::new(UiDesignPoolBatchTool::new(Arc::clone(client))));
+            "visual_pool_batch" => {
+                let _ = tools.register(Arc::new(VisualPoolBatchTool::new(Arc::clone(client))));
             }
             "requirements_pool_batch" => {
                 let _ =
@@ -1753,6 +1876,9 @@ fn build_tools(
             }
             "merge_request" => {
                 let _ = tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
+            }
+            "git_merge_request" => {
+                let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
             }
             "artifact_start" => {
                 let shell = shell
@@ -1835,8 +1961,9 @@ mod tests {
     fn mechanical_roles_do_not_use_the_llm_runtime() {
         for role in [
             "software_development:assessor",
-            "code_change:tester",
-            "code_change:merger",
+            "code_develop:merge_request_creator",
+            "code_develop:tester",
+            "code_develop:merger",
             "code_summary_group:merger",
             "design_consistency_maintenance:scanner",
             "design_iteration:dispatcher",
@@ -1849,8 +1976,8 @@ mod tests {
             "development_iteration:verifier",
             "interaction_design_iteration:dispatcher",
             "interaction_design_iteration:verifier",
-            "ui_design_iteration:dispatcher",
-            "ui_design_iteration:verifier",
+            "visual_design_iteration:dispatcher",
+            "visual_design_iteration:verifier",
             "requirements_iteration:dispatcher",
             "requirements_iteration:verifier",
             "test_iteration:dispatcher",
@@ -1878,8 +2005,8 @@ mod tests {
             );
         }
         for role in [
-            "code_change:developer",
-            "code_change:code_reviewer",
+            "code_develop:developer",
+            "code_develop:code_reviewer",
             "release:approver",
             "triage:triage",
         ] {

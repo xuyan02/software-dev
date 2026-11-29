@@ -1,6 +1,6 @@
 # 内置流程
 
-当前实现 48 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
+当前实现 49 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
 
 RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响应和项目退役；下表后半部分是尚未实现的计划项，落地时必须按“新增流程”更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和本文档。
 
@@ -10,14 +10,15 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 |---|---|---|---|
 | `empty` | Empty (no-op) | 不声明阶段和角色；用于测试和空 Task | 已实现 |
 | `project` | Project lifecycle | 旧项目生命周期模板（不再是根流程） | 已实现 |
-| `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/UI 设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
+| `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
 | `feedback_cycle` | Continuous feedback cycle | 并行审计需求、技术设计、代码、测试和产品试用，去重后转成后续 Issue | 已实现 |
-| `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirements_analysis` 任务，验收后把后续工作交给交互池 | 已实现 |
-| `interaction_design_iteration` | Interaction design iteration | 从交互池选批，创建 `interaction_design` 任务，验收后把后续工作交给 UI 设计池 | 已实现 |
-| `ui_design_iteration` | UI design iteration | 从 UI 设计池选批，创建 `ui_design` 任务，验收后把后续工作交给架构设计池 | 已实现 |
-| `architecture_design_iteration` | Architecture design iteration | 从架构设计池选批，创建 `design` 任务并限定 `design_scope=architecture`，验收后把后续工作交给详细设计池 | 已实现 |
-| `detailed_design_iteration` | Detailed design iteration | 从详细设计池选批，创建 `design` 任务并限定 `design_scope=detailed`，验收后把后续工作交给开发池 | 已实现 |
-| `test_iteration` | Test iteration | 从测试池选批，创建 `test_execution` 任务，验收后关闭 Issue | 已实现 |
+| `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirement_design` 任务；任务 finalizer 向下游交互池交 Issue | 已实现 |
+| `requirement_design` | Requirement design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；每个 reviewer 只守自己的等级 | 已实现 |
+| `interaction_design_iteration` | Interaction design iteration | 从交互池选批，创建 `interaction_design` 任务；任务 finalizer 向下游视觉设计池交 Issue | 已实现 |
+| `visual_design_iteration` | Visual design iteration | 从视觉设计池选批，创建 `visual_design` 任务；任务 finalizer 向下游架构设计池交 Issue | 已实现 |
+| `architecture_design_iteration` | Architecture design iteration | 从架构设计池选批，创建 `architecture_design` 任务；任务 finalizer 向下游详细设计池交 Issue | 已实现 |
+| `detailed_design_iteration` | Detailed design iteration | 从详细设计池选批，创建 `detailed_design` 任务；任务 finalizer 向下游开发池交 Issue | 已实现 |
+| `test_iteration` | Test iteration | 从测试池选批，创建 `integration_test` 任务，验收后关闭 Issue | 已实现 |
 | `requirements_audit` | Requirements audit | 需求反馈审计叶子流程 | 已实现 |
 | `design_audit` | Design audit | 技术设计反馈审计叶子流程 | 已实现 |
 | `code_audit` | Code audit | 代码反馈审计叶子流程 | 已实现 |
@@ -29,22 +30,23 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `goal_clarification` | 项目文档撰写 | 澄清并撰写项目文档；Clarifier → Writer → 文风 Reviewer → 内容 Reviewer → 人类合并请求审批 | 已实现 |
 | `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已实现 |
 | `requirements_analysis` | Requirements analysis | 在设计空间 requirement 空间中工作；Analyst → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
-| `interaction_design` | Interaction design | 在设计空间 interaction 空间中工作；Designer → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
-| `ui_design` | UI design | 为每个 UI 交互元素绘制并上传效果图；Designer → UI Reviewer → 合并请求审批 | 已实现 |
-| `architecture_design` | Architecture design | 旧锚点文档流程 | 已停用 |
-| `detailed_design` | Detailed design | 旧锚点文档流程 | 已停用 |
+| `interaction_design` | Interaction design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；交互空间质量分级 | 已实现 |
+| `visual_design` | Visual design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；每个交互元素的效果图质量分级 | 已实现 |
+| `architecture_design` | Architecture design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；技术设计空间架构质量分级 | 已实现 |
+| `detailed_design` | Detailed design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；技术设计空间详细设计质量分级 | 已实现 |
 | `test_planning` | Test planning | 旧锚点文档流程 | 已停用 |
 | `test_execution` | Test execution | 测试证据写入任务评论；Executor → Reviewer → 人类评审 | 已实现 |
+| `integration_test` | Integration test | L2 → L3 → L4 → L5 顺序测试真实产物，finalizer 评价产品等级；产品等级允许下降 | 已实现 |
 | `roadmap` | Roadmap | 制定路线图 | 已实现 |
 | `iteration` | Iteration | 规划、实现、评审和验收一个迭代；开发证据写入任务评论 | 已实现 |
 | `release` | Release | 候选、验证、批准、部署和观察 | 已实现 |
 | `project_review` | Project review | 项目复盘 | 已实现 |
-| `design_space_merge` | Design-space merge | 设计空间合并请求的人类审核与快进合并 | 已实现 |
+| `arche_merge` | Arche merge | 设计空间合并请求的人类审核与快进合并 | 已实现 |
 | `code_summary_group` | Code summary group | 按文件组总结设计，经过文风和内容审查后自动合入集成分支 | 已实现 |
 | `design_consistency_maintenance` | Technical design consistency | 扫描代码变化、分组、驱动组任务、集成审查、人类审批和最终合入 | 已实现 |
 | `issue_triage` | Issue triage | 分诊 Issue、判断根因、创建设计/开发任务 | 已实现 |
 | `design_change` | Design change | 分析设计影响、修改设计空间、设计审查 | 已实现 |
-| `code_change` | Code change | 修复计划、实现、代码评审、测试、合入 | 已实现 |
+| `code_develop` | Code development | Develop → test → Git MR → L2/L3/L4/L5 reviewers → human review → merge → finalize → cleanup | 已实现 |
 | `style_inspection` | Code style inspection | 检查现有代码风格并上报 Issue | 已实现 |
 | `logic_inspection` | Code logic inspection | 检查现有代码逻辑并上报 Issue | 已实现 |
 | `cohesion_inspection` | Code cohesion inspection | 检查内聚/耦合并上报 Issue | 已实现 |
@@ -59,11 +61,12 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 ## 自主生产线与人工角色
 
 - 项目只能由人类账户创建；智能体不能创建项目。
-- `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求设计/交互设计/UI 设计/架构设计/详细设计/开发/测试七个长期迭代和分诊。澄清、需求设计、交互设计、UI 设计、架构设计、详细设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
+- `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊。澄清、需求设计、交互设计、视觉设计、架构设计、详细设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
 - `autonomous_software_development` 保留为早期完整生命周期实现；`maintenance_development` 用于只需长期维护的项目。
 - 人类只承担三类工作：创建项目、回答澄清、审批。其他撰写、实现、评审、测试、合入、发布均由平台 Agent 执行。
 - 项目设置中的“跳过所有人工审批”开启后，所有人类审批阶段自动通过，包括设计空间合并请求：
   - 设计空间合并请求由平台自动审批并执行快进合入；缺少 MR 时先自动创建；
+  - 任何 `merge` 审批都只在合并请求服务完成审批并按 source commit 快进目标分支后发出；任务引擎不会把 `merge` 直接送给工作流；
   - 目标澄清、项目文档、需求分析、设计、代码变更、路线图、需求发现、项目复盘等人工审批都由平台自动完成。
 - 发布约定：Agent 在项目工作区执行 `scripts/release.sh`、`scripts/verify.sh`、`scripts/deploy.sh`、`scripts/observe.sh`（存在时）；缺失时使用项目构建/测试，部署和观察必须由项目提供脚本，避免伪造成功。
 
@@ -91,9 +94,9 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 组 MR 合入集成分支不需要人类审批。
 
-## Design-space merge
+## Arche merge
 
-`design_space_merge` 是合并请求专用的审核流程。合并请求本身只保存源/目标分支、创建时的两个 commit 和合并结果；审核人、审批、评论和操作历史全部来自该 Task。
+`arche_merge` 是合并请求专用的审核流程。合并请求本身只保存源/目标分支、创建时的两个 commit 和合并结果；审核人、审批、评论和操作历史全部来自该 Task。
 
 | Stage | active roles | operation |
 |---|---|---|
@@ -135,9 +138,9 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `writing` | `writer` | `started`；`completed` 写 `completed = true` → `style_review` |
 | `style_review` | `style_reviewer` | `approved` 写 `decision = 'approved'` → `content_review`；`rejected` 写 `decision = 'rejected'` → `writing` |
 | `content_review` | `content_reviewer` | `approved` 写 `decision = 'approved'` → `human_review`；`rejected` 写 `decision = 'rejected'` → `writing` |
-| `human_review` | `acceptor` | `merge` 写 `decision = 'approved'`，合并 MR 后完成并设置 `result = 'approved'`，同时创建需求池 Issue `Requirements analysis: <项目名>`；`rejected` 写 `decision = 'rejected'` → `writing` |
+| `human_review` | `acceptor` | `merge` 写 `decision = 'approved'`，合并 MR 后完成并设置 `result = 'approved'`，同时创建需求池 Issue `需求设计`；`rejected` 写 `decision = 'rejected'` → `writing` |
 
-`clarifier`、`writer`、`style_reviewer` 和 `content_reviewer` 都是 agent 角色。Writer 在 `project-document-<task-id>` 分支撰写并推送 `project/document`，两个 Reviewer 检出同一分支审查；Reviewer 打回时任务回到 `writing`。内容审查通过后由内容审查智能体创建到 `source` 的合并请求；人类在 MR 页面审批，平台快进合并 `source` 后发送 `human_review:merge` 完成任务。任务完成时创建 `kind = task_request` 的 Issue 到需求池，描述要求按 `project/document` 进行需求分析；`requirements_iteration` 的 Dispatcher 会把它分派为 `requirements_analysis` 子任务。
+`clarifier`、`writer`、`style_reviewer` 和 `content_reviewer` 都是 agent 角色。Writer 在 `project-document-<task-id>` 分支撰写并推送 `project/document`，两个 Reviewer 检出同一分支审查；Reviewer 打回时任务回到 `writing`。内容审查通过后由内容审查智能体创建到 `main` 的合并请求；人类在 MR 页面审批，平台快进合并 `main` 后发送 `human_review:merge` 完成任务。任务完成时创建 `kind = task_request` 的 Issue 到需求池，描述要求按 `project/document` 进行需求分析；`requirements_iteration` 的 Dispatcher 会把它分派为 `requirement_design` 子任务。
 
 ## 阶段交接
 
@@ -145,10 +148,10 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 | 当前阶段完成 | 下一跳 |
 |---|---|
-| 项目说明书 MR 合入 | `pool = requirements` 的 `Requirements analysis: <项目名>` Issue |
+| 项目说明书 MR 合入 | `pool = requirements` 的 `需求设计` Issue |
 | `requirements_analysis` 完成 | 为每个需求 Issue 创建 `pool = design` 的 `Design: <需求标题>` Issue |
 | `design` / `design_baseline` 完成 | 为每个设计 Issue 创建 `pool = development` 的 `Development: <设计标题>` Issue |
-| `code_change` 完成 | 为每个开发 Issue 创建 `pool = tests` 的 `Test: <开发标题>` Issue |
+| `code_develop` 完成 | 为每个开发 Issue 创建 `pool = tests` 的 `Test: <开发标题>` Issue |
 | `test_execution` 完成 | 在测试迭代下创建 `release` 子任务 |
 
 交接 Issue 使用 `handoff:<next_pool>:<source_issue_id>` 标签去重；同一来源 Issue 已有未关闭的交接时不会重复创建。`issue_create` 的 `pool` 参数让 Issue 直接以 `Pooled` 状态创建，不再经过分诊。
@@ -192,7 +195,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `work` | 第一位角色（`discoverer` / `planner` / `reviewer`） | `started`；`completed` 写 `completed = true` → `human_review` |
 | `human_review` | `acceptor` | `approved` 写 `decision = 'approved'`，完成并设置 `result = 'approved'`；`rejected` 写 `decision = 'rejected'` → `work` |
 
-`requirements_analysis` 的 `analyst` 是 agent 角色，由 Requirements Analyst 模板承接；需求写入设计空间 Arche requirement 空间，位于 `requirements/<task-id>` 分支。评审通过后由 Merge Request Creator 创建到 `design_space_branch` 的合并请求，人类审批合并后任务完成。它的完整链路是：
+`requirements_analysis` 的 `analyst` 是 agent 角色，由 Requirements Analyst 模板承接；需求写入设计空间 Arche requirement 空间，位于 `requirements/<task-id>` 分支。评审通过后由 Merge Request Creator 创建到 `arche_branch` 的合并请求，人类审批合并后任务完成。它的完整链路是：
 
 ```text
 work (analyst)
@@ -205,7 +208,7 @@ work (analyst)
 
 每个 review stage 的 `rejected` 回到 `work`；Reviewer 用 `arche comment add` 写评审意见，Analyst 读取并解决后再提交。
 
-`interaction_design` 与需求分析同构：Designer 在 `interaction/<task-id>` 分支写交互空间，Definition Reviewer 检查对象和字段定义，Content Reviewer 检查交互完整性和与需求的一致性，Style Reviewer 检查语言和术语，Merge Request Creator 创建到 `design_space_branch` 的合并请求。它的完整链路是：
+`interaction_design` 与需求分析同构：Designer 在 `interaction/<task-id>` 分支写交互空间，Definition Reviewer 检查对象和字段定义，Content Reviewer 检查交互完整性和与需求的一致性，Style Reviewer 检查语言和术语，Merge Request Creator 创建到 `arche_branch` 的合并请求。它的完整链路是：
 
 ```text
 work (designer)
@@ -218,7 +221,7 @@ work (designer)
 
 交互设计只覆盖有用户可见交互的功能；纯后台功能不建 Flow。每个 Review 的 `rejected` 回到 `work`，Designer 读取评论、修复根因并重新提交。
 
-需求设计迭代验收通过后，`requirements_iteration` 的 Verifier 不把 Issue 直接交给设计池，而是置为 `pooled(pool=interaction)`，要求先更新交互设计。`interaction_design_iteration` 验收后再交给 UI 设计池；`ui_design_iteration` 为每个交互元素补齐效果图后交给架构设计池；`architecture_design_iteration` 验收后交给详细设计池；`detailed_design_iteration` 验收后才交给开发池。这样变更总是经过需求设计 → 交互设计 → UI 设计 → 架构设计 → 详细设计 → 开发的链路。
+需求设计迭代验收通过后，`requirements_iteration` 的 Verifier 不把 Issue 直接交给设计池，而是置为 `pooled(pool=interaction)`，要求先更新交互设计。`interaction_design_iteration` 验收后再交给 视觉设计池；`visual_design_iteration` 为每个交互元素补齐效果图后交给架构设计池；`architecture_design_iteration` 验收后交给详细设计池；`detailed_design_iteration` 验收后才交给开发池。这样变更总是经过需求设计 → 交互设计 → 视觉设计 → 架构设计 → 详细设计 → 开发的链路。
 
 两个设计迭代都创建 `design` 子任务，通过 `input.design_scope` 区分：`architecture` 只处理系统边界、模块划分、层级和关键接口；`detailed` 在已合入架构下细化类、结构、函数、字段、状态机和局部实现约束。`design_baseline` 仍用于技术设计为空时建立基线。
 
@@ -227,7 +230,7 @@ work (designer)
 平台按“能用代码完成就不用 LLM”执行任务：
 
 - **平台代码直接完成**：Task 状态机、阶段转移、子任务创建/等待、触发器防重叠、跳过人工审批、设计空间 MR 自动快进合入、Task Dispatcher 分配、Agent 生命周期管理。
-- **确定性运行时（不调用 LLM）**：`software_development:assessor`、`code_change:tester`、`code_change:merger`、`requirements_iteration:dispatcher`、`requirements_iteration:verifier`、`interaction_design_iteration:dispatcher`、`interaction_design_iteration:verifier`、`ui_design_iteration:dispatcher`、`ui_design_iteration:verifier`、`architecture_design_iteration:dispatcher`、`architecture_design_iteration:verifier`、`detailed_design_iteration:dispatcher`、`detailed_design_iteration:verifier`、`design_iteration:dispatcher`、`design_iteration:verifier`、`development_iteration:dispatcher`、`development_iteration:verifier`、`test_iteration:dispatcher`、`test_iteration:verifier`、`code_summary_group:merger`、`design_consistency_maintenance:scanner`、`release:release_manager`、`release:verifier`、`release:deployer`、`release:observer`。这些运行时代码直接读取项目、执行 git/shell/scripts、操作 Issue/任务/MR、写任务评论并发送阶段操作。
+- **确定性运行时（不调用 LLM）**：`software_development:assessor`、`code_develop:tester`、`code_develop:merger`、`code_develop:merge_request_creator`、`code_develop:finalizer`、`integration_test:finalizer`、`requirement_design:finalizer`、`requirement_design:merge_request_creator`、`interaction_design:finalizer`、`interaction_design:merge_request_creator`、`visual_design:finalizer`、`visual_design:merge_request_creator`、`architecture_design:finalizer`、`architecture_design:merge_request_creator`、`detailed_design:finalizer`、`detailed_design:merge_request_creator`、`requirements_iteration:dispatcher`、`requirements_iteration:verifier`、`interaction_design_iteration:dispatcher`、`interaction_design_iteration:verifier`、`visual_design_iteration:dispatcher`、`visual_design_iteration:verifier`、`architecture_design_iteration:dispatcher`、`architecture_design_iteration:verifier`、`detailed_design_iteration:dispatcher`、`detailed_design_iteration:verifier`、`design_iteration:dispatcher`、`design_iteration:verifier`、`development_iteration:dispatcher`、`development_iteration:verifier`、`test_iteration:dispatcher`、`test_iteration:verifier`、`code_summary_group:merger`、`design_consistency_maintenance:scanner`、`release:release_manager`、`release:verifier`、`release:deployer`、`release:observer`。这些运行时代码直接读取项目、执行 git/shell/scripts、操作 Issue/任务/MR、写任务评论并发送阶段操作。
 - **混合运行时**：`design_consistency_maintenance:integrator` 的集成 MR 创建、最终合入和 clean up，`design_baseline:integrator` 的 cleanup，以及 `design` / `design_change` / `design_correction` 审查者的 cleanup 阶段由代码完成；同一角色的设计内容审查、冲突解决等判断阶段仍走 LLM。
 - **已有确定性控制流程**：`code_summary_group:summarizer`、`design_baseline:architect` 使用专用图运行时，按固定步骤执行；内容判断仍可能调用模型。
 - **需要 LLM 的环节**：目标澄清、需求/交互/UI/架构/详细设计写作与评审、测试计划与测试报告、代码实现与代码评审、分诊、代码/设计检查、反馈审计与汇总、发布风险审批，以及各类 merge conflict 的语义解决。这些环节需要理解、创作、审查或权衡，不能仅靠固定命令完成。
@@ -246,11 +249,11 @@ work (designer)
 
 Issue 是问题的唯一记录；Issue 创建后自动生成 `issue_triage` 任务。分诊智能体读取 Issue、代码和设计证据，判断是代码缺陷、设计缺陷、需求缺陷、测试缺陷、重复、不是问题或需要补充信息。
 
-- 纯代码问题：创建 `code_change` 任务，input 包含 `issue_id`、`code_branch` 和 `fix_plan`；
-- 设计问题：按顺序创建 `design_change` 和依赖它的 `code_change`；
+- 纯代码问题：创建 `code_develop` 任务，input 包含 `issue_id`、`code_branch` 和 `fix_plan`；
+- 设计问题：按顺序创建 `design_change` 和依赖它的 `code_develop`；
 - 不需要修改：写分诊报告，建议拒绝或补充信息，由人类处置。
 
-`design_change` 经过 `analysis → design → design_review`，设计修改直接提交到设计空间 `source` 分支。`code_change` 经过 `plan → implement → code_review → test → merge`，代码在 `code/<issue-id>` 分支开发，评审和测试通过后合入目标分支，并把 Issue 推进到 `resolved`。
+`design_change` 经过 `analysis → design → design_review`，设计修改直接提交到设计空间 `main` 分支。`code_develop` 经过 `develop → test → merge_request → review_l2..l5 → human_review → merge → finalize → cleanup`，代码在 `code/<issue-id>` 分支开发，Git MR 评审和测试通过后合入目标分支，并把 Issue 推进到 `resolved`。
 
 ## 代码检查任务
 

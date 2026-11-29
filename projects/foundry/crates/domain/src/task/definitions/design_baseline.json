@@ -5,7 +5,7 @@
     {"name": "style_reviewer", "kind": "agent", "assignment": "design_baseline"},
     {"name": "content_reviewer", "kind": "agent", "assignment": "design_baseline"},
     {"name": "integrator", "kind": "agent", "assignment": "design_baseline"},
-    {"name": "acceptor", "kind": "human", "assignment": "design_space_reviewer"}
+    {"name": "acceptor", "kind": "human", "assignment": "arche_reviewer"}
   ],
   "initial_stage": "baseline",
   "stages": [

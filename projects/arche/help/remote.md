@@ -10,6 +10,8 @@
   arche push --force
   arche fetch
   arche pull
+  arche pull --rebase
+  arche pull --discard
 
 本地路径：
 
@@ -28,11 +30,46 @@ SSH：
 
 push：
 
+  - 只推送当前分支，工作区里其他本地分支不会一起推送；
   - 记录先进入 incoming/ quarantine；
   - ref 使用 expected-old CAS；
   - 非 force 要求 fast-forward；
-  - 多个 ref 使用 refs.transaction；
+  - 服务端支持多 ref 的 refs.transaction；
   - 受保护分支只能由 admin token 更新。
+
+pull：
+
+  - `arche pull` 只做 fast-forward；本地和远程分叉时直接报错；
+  - `arche pull --rebase` 在分叉时以远程提交为父，把本地快照重放到远程之上；
+  - 同一个 qname 两边都改了不同内容时报告冲突，不猜测合并结果；
+  - `Root` 的字段分别指向技术、需求、概念、交互空间，可以按字段合并；
+  - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
+
+放弃本地改动：
+
+  arche pull --discard
+
+  - 先 fetch，然后把当前分支直接指向 origin/<branch>；
+  - 丢弃本地分支提交、index 和 worktree 的改动；
+  - 用于准备阶段：pull 失败时强制回到远程状态。
+
+手动 rebase：
+
+  arche pull --rebase --manual
+
+  - 分叉时把本地工作保存到分支 `rebase-backup/<branch>-<timestamp>`；
+  - 当前分支和 worktree 直接重置到 `origin/<branch>`；
+  - 不改远程；之后手工把本地改动重新写到当前 worktree；
+  - 用 `arche diff --ref <backup>` 查看需要重做的对象；
+  - 用 `arche show <qname> --ref <backup> --format json` 查看原内容；
+  - 重新编辑后 `arche add -A`、`arche commit`、`arche push`。
+
+冲突检查不需要 clone，直接读取已 fetch 的提交：
+
+  arche show <qname> --ref origin/<branch> --format json
+  arche show <qname> --ref <commit> --format md --recursive
+
+`--ref` 可以是本地分支、`origin/<branch>` 或 commit hash；不修改工作区。
 
 pack：
 

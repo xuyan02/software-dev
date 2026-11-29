@@ -1,4 +1,4 @@
-//! Tools for design-space merge requests.
+//! Tools for arche merge requests.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ impl Tool for MergeRequestTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "merge_request".to_string(),
-            description: "Create, read, merge or clean up a design-space merge request. create_for_task attaches the MR to the current task and reuses the existing MR on retry."
+            description: "Create, read, merge or clean up an Arche merge request. create_for_task attaches the MR to the current task and reuses the existing MR on retry."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -75,7 +75,7 @@ impl Tool for MergeRequestTool {
                     ToolError::Failed("merge_request requires a project".to_string())
                 })?;
                 let branch = required(&arguments, "branch")?;
-                self.client.delete_design_space_branch(branch).await
+                self.client.delete_arche_branch(branch).await
             }
             other => {
                 return Err(ToolError::InvalidArguments(format!(

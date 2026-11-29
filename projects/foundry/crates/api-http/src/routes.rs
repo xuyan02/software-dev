@@ -5,16 +5,16 @@ use crate::dto::{
     AgentTemplateQuery, AssignAgentRequest, BindTaskActorRequest, CommentIssueForm,
     CommentIssueRequest, CreateAccountRequest, CreateAgentFromTemplateRequest,
     CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
-    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest,
-    DeleteDesignSpaceBranchRequest, FollowUpTaskRequest, IssueListQuery, IssueTransitionForm,
-    LoginForm, LoginQuery, LoginRequest, LoginResponse, MemberRoleForm, MergeRequestCommentForm,
-    MergeRequestOperationForm, NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm,
-    NewTriggerForm, NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm,
-    RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm,
-    SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm, SetupLoginForm,
-    SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
-    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest,
-    UpdateProjectRequest, UpdateTriggerRequest, ValidateWorkflowRequest,
+    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
+    FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
+    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
+    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
+    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
+    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
+    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
+    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
+    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
+    UpdateTriggerRequest, ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -177,14 +177,16 @@ pub struct AppState {
     pub agents: Arc<dyn AgentAdminUseCases>,
     pub agent_logs: Arc<foundry_shared::AgentLogFiles>,
     pub workflows: Arc<dyn WorkflowUseCases>,
+    pub quality: Arc<dyn foundry_app::QualityUseCases>,
     pub task_links: Arc<dyn TaskLinkUseCases>,
     pub auth: Arc<dyn AuthUseCases>,
     pub setup: Arc<SetupState>,
     pub editor: Arc<EditorAssets>,
-    /// Local design-space console reader.
-    pub design_space: Arc<crate::design_space::DesignSpaceAccess>,
+    /// Local arche console reader.
+    pub arche: Arc<crate::arche::ArcheAccess>,
     pub merge_requests: Arc<foundry_app::MergeRequestService>,
-    /// Deletes a project and its agent/design-space resources.
+    pub git_merge_requests: Arc<foundry_app::GitMergeRequestService>,
+    /// Deletes a project and its agent/arche resources.
     pub project_purger: Option<Arc<dyn ProjectPurger>>,
 }
 
@@ -237,7 +239,7 @@ pub async fn health() -> Json<Value> {
     }))
 }
 
-/// Vendored Mermaid bundle for the design-space diagram view.
+/// Vendored Mermaid bundle for the arche diagram view.
 pub async fn mermaid_script() -> Response {
     (
         [
@@ -1116,11 +1118,13 @@ pub async fn project_page(
                 .list(session.account.actor(), id)
                 .await
                 .unwrap_or_default();
+            let quality = state.quality.get(id).await.unwrap_or_default();
             Html(foundry_web::project_page(
                 &session.context,
                 &detail.project,
                 &members,
                 &triggers,
+                &quality,
                 account_can_manage(&session.account, &detail.project),
                 None,
             ))
@@ -1131,33 +1135,33 @@ pub async fn project_page(
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
-pub struct DesignSpaceQuery {
+pub struct ArcheQuery {
     #[serde(default)]
     pub branch: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-pub struct DesignSpaceSectionQuery {
+pub struct ArcheSectionQuery {
     #[serde(default)]
     pub branch: Option<String>,
     pub qname: String,
 }
 
-fn requested_design_space_branch(project: &Project, query: &DesignSpaceQuery) -> String {
+fn requested_arche_branch(project: &Project, query: &ArcheQuery) -> String {
     query
         .branch
         .as_deref()
         .map(str::trim)
         .filter(|branch| !branch.is_empty())
-        .unwrap_or(project.design_space_branch.as_str())
+        .unwrap_or(project.arche_branch.as_str())
         .to_string()
 }
 
-pub async fn design_space_page(
+pub async fn arche_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(query): Query<DesignSpaceQuery>,
+    Query(query): Query<ArcheQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1170,14 +1174,14 @@ pub async fn design_space_page(
         )
             .into_response();
     };
-    let access = &state.design_space;
+    let access = &state.arche;
     let branches = access.branches(&project).await.unwrap_or_default();
-    let mut branch = requested_design_space_branch(&project, &query);
+    let mut branch = requested_arche_branch(&project, &query);
     if !branches.iter().any(|candidate| candidate == &branch) {
-        branch = project.design_space_branch.clone();
+        branch = project.arche_branch.clone();
     }
     match access.overview(&project, &branch).await {
-        Ok(overview) => Html(foundry_web::design_space_page(
+        Ok(overview) => Html(foundry_web::arche_page(
             &session.context,
             &project,
             &overview,
@@ -1185,7 +1189,7 @@ pub async fn design_space_page(
             &branch,
         ))
         .into_response(),
-        Err(error) => Html(foundry_web::design_space_unavailable_page(
+        Err(error) => Html(foundry_web::arche_unavailable_page(
             &session.context,
             &project,
             &error,
@@ -1194,11 +1198,11 @@ pub async fn design_space_page(
     }
 }
 
-pub async fn design_space_tree(
+pub async fn arche_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(query): Query<DesignSpaceQuery>,
+    Query(query): Query<ArcheQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1211,19 +1215,19 @@ pub async fn design_space_tree(
         )
             .into_response();
     };
-    let access = &state.design_space;
-    let branch = requested_design_space_branch(&project, &query);
+    let access = &state.arche;
+    let branch = requested_arche_branch(&project, &query);
     match access.overview(&project, &branch).await {
         Ok(overview) => Json(overview).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 
-pub async fn design_space_element(
+pub async fn arche_element(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, hash)): Path<(Uuid, String)>,
-    Query(query): Query<DesignSpaceQuery>,
+    Query(query): Query<ArcheQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1236,20 +1240,20 @@ pub async fn design_space_element(
         )
             .into_response();
     };
-    let access = &state.design_space;
-    let branch = requested_design_space_branch(&project, &query);
-    let source_url = format!("/projects/{id}/design-space/elements/{hash}/source?branch={branch}");
+    let access = &state.arche;
+    let branch = requested_arche_branch(&project, &query);
+    let source_url = format!("/projects/{id}/arche/elements/{hash}/source?branch={branch}");
     match access.element(&project, &hash, &branch).await {
-        Ok(detail) => Html(foundry_web::design_space_element(&detail, &source_url)).into_response(),
-        Err(error) => Html(foundry_web::design_space_element_error(&error)).into_response(),
+        Ok(detail) => Html(foundry_web::arche_element(&detail, &source_url)).into_response(),
+        Err(error) => Html(foundry_web::arche_element_error(&error)).into_response(),
     }
 }
 
-pub async fn design_space_element_section(
+pub async fn arche_element_section(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, hash)): Path<(Uuid, String)>,
-    Query(query): Query<DesignSpaceSectionQuery>,
+    Query(query): Query<ArcheSectionQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1266,31 +1270,27 @@ pub async fn design_space_element_section(
     if qname.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Html(foundry_web::design_space_section_error("缺少章节 qname")),
+            Html(foundry_web::arche_section_error("缺少章节 qname")),
         )
             .into_response();
     }
-    let branch = requested_design_space_branch(
+    let branch = requested_arche_branch(
         &project,
-        &DesignSpaceQuery {
+        &ArcheQuery {
             branch: query.branch,
         },
     );
-    match state
-        .design_space
-        .section(&project, &hash, &branch, qname)
-        .await
-    {
-        Ok(markdown) => Html(foundry_web::design_space_section(&markdown)).into_response(),
-        Err(error) => Html(foundry_web::design_space_section_error(&error)).into_response(),
+    match state.arche.section(&project, &hash, &branch, qname).await {
+        Ok(markdown) => Html(foundry_web::arche_section(&markdown)).into_response(),
+        Err(error) => Html(foundry_web::arche_section_error(&error)).into_response(),
     }
 }
 
-pub async fn design_space_element_source(
+pub async fn arche_element_source(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, hash)): Path<(Uuid, String)>,
-    Query(query): Query<DesignSpaceQuery>,
+    Query(query): Query<ArcheQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1303,16 +1303,16 @@ pub async fn design_space_element_source(
         )
             .into_response();
     };
-    let access = &state.design_space;
-    let branch = requested_design_space_branch(&project, &query);
+    let access = &state.arche;
+    let branch = requested_arche_branch(&project, &query);
     match access.source(&project, &hash, &branch).await {
-        Ok(source) => Html(foundry_web::design_space_source(&source)).into_response(),
-        Err(error) => Html(foundry_web::design_space_source_error(&error)).into_response(),
+        Ok(source) => Html(foundry_web::arche_source(&source)).into_response(),
+        Err(error) => Html(foundry_web::arche_source_error(&error)).into_response(),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Design-space merge requests
+// Arche merge requests
 // ---------------------------------------------------------------------------
 
 fn merge_request_viewer(account: &foundry_domain::Account) -> TaskViewer {
@@ -1626,7 +1626,7 @@ pub async fn merge_request_operation_form(
             .map(str::trim)
             .filter(|key| !key.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("design-space-mr:{merge_request_id}:{operation}"));
+            .unwrap_or_else(|| format!("arche-mr:{merge_request_id}:{operation}"));
         if let Err(error) = state
             .tasks
             .send_operation(
@@ -1691,11 +1691,11 @@ pub async fn get_merge_request_for_task(
     Ok(Json(review))
 }
 
-pub async fn delete_design_space_branch(
+pub async fn delete_arche_branch(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
-    Json(body): Json<DeleteDesignSpaceBranchRequest>,
+    Json(body): Json<DeleteArcheBranchRequest>,
 ) -> Result<StatusCode, ApiError> {
     let account = auth::api_account(&state, &headers).await?;
     let project = state.projects.get(account.actor(), project_id).await?;
@@ -1703,7 +1703,7 @@ pub async fn delete_design_space_branch(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "current project role cannot delete design-space branches",
+            "current project role cannot delete arche branches",
         ));
     }
     state
@@ -1873,6 +1873,7 @@ async fn project_detail_error(
                 .list(session.account.actor(), id)
                 .await
                 .unwrap_or_default();
+            let quality = state.quality.get(id).await.unwrap_or_default();
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Html(foundry_web::project_page(
@@ -1880,6 +1881,7 @@ async fn project_detail_error(
                     &detail.project,
                     &members,
                     &triggers,
+                    &quality,
                     account_can_manage(&session.account, &detail.project),
                     Some(&message),
                 )),
@@ -2063,6 +2065,136 @@ pub async fn get_project(
 ) -> Result<Json<ProjectDetail>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
     Ok(Json(state.projects.detail(session.actor(), id).await?))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct QualityQuery {
+    #[serde(default)]
+    pub include_changes: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RaiseQualityRequest {
+    pub stage: String,
+    pub level: u8,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub allow_decrease: bool,
+}
+
+pub async fn raise_project_quality(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RaiseQualityRequest>,
+) -> Result<Json<foundry_domain::ProjectQuality>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), id).await?;
+    let stage = foundry_domain::QualityStage::parse(&body.stage).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_quality_stage",
+            format!("unknown quality stage {}", body.stage),
+        )
+    })?;
+    let quality = if body.allow_decrease {
+        state
+            .quality
+            .set(id, stage, body.level, &body.source, &body.evidence)
+            .await?
+    } else {
+        state
+            .quality
+            .raise(id, stage, body.level, &body.source, &body.evidence)
+            .await?
+    };
+    Ok(Json(quality))
+}
+
+pub async fn get_project_quality(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<QualityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    // Reuse the project detail check so callers only read projects they belong to.
+    let _ = state.projects.detail(session.actor(), id).await?;
+    let quality = state.quality.get(id).await?;
+    let changes = if query.include_changes {
+        Some(state.quality.history(id).await?)
+    } else {
+        None
+    };
+    Ok(Json(json!({ "quality": quality, "changes": changes })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SetProjectQualityForm {
+    pub stage: String,
+    pub level: u8,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+pub async fn set_project_quality_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(form): Form<SetProjectQualityForm>,
+) -> Response {
+    let session = match auth::web_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_project_manager(
+        &state,
+        &session,
+        id,
+        "只有项目 Owner 或全局管理员可以调整质量等级。",
+    )
+    .await
+    {
+        return response;
+    }
+    let Some(stage) = foundry_domain::QualityStage::parse(form.stage.trim()) else {
+        return project_detail_error(
+            &state,
+            &session,
+            id,
+            foundry_app::ServiceError::Validation(format!("未知的质量阶段 {}", form.stage.trim())),
+        )
+        .await;
+    };
+    if form.level > foundry_domain::MAX_STORED_LEVEL {
+        return project_detail_error(
+            &state,
+            &session,
+            id,
+            foundry_app::ServiceError::Validation(format!(
+                "质量等级必须在 L1..L{} 之间",
+                foundry_domain::MAX_STORED_LEVEL + 1
+            )),
+        )
+        .await;
+    }
+    let note = form.evidence.trim();
+    let evidence = if note.is_empty() {
+        format!("{} 手动调整", session.account.handle)
+    } else {
+        format!("{}（{} 手动调整）", note, session.account.handle)
+    };
+    match state
+        .quality
+        .set(id, stage, form.level, "manual", &evidence)
+        .await
+    {
+        Ok(_) => Redirect::to(&format!("/projects/{id}")).into_response(),
+        Err(error) => project_detail_error(&state, &session, id, error).await,
+    }
 }
 
 pub async fn update_project(
@@ -2999,26 +3131,20 @@ pub async fn send_task_operation_form(
         .rsplit_once(':')
         .map(|(_, name)| name)
         .unwrap_or(operation);
-    if design_space_approval_operation(&task, operation_name) {
-        if !state
-            .merge_requests
-            .has_merge_request(session.project.id, id)
-            .await
-            .unwrap_or(false)
-        {
-            return auth::web_forbidden("设计空间修改必须先创建合并请求，才能审批。");
+    let has_merge_request = state
+        .merge_requests
+        .has_merge_request(session.project.id, id)
+        .await
+        .unwrap_or(false);
+    if operation_name == foundry_domain::ARCHE_MERGE_OPERATION {
+        if !has_merge_request {
+            return auth::web_forbidden("设计空间修改必须先创建合并请求，才能合并。");
         }
         return auth::web_forbidden(
-            "这个任务有关联的合并请求，请从合并请求页面批准并记录设计内容摘要。",
+            "这个任务有关联的合并请求，请从合并请求页面批准并合并，不能直接推进任务。",
         );
     }
-    if (operation_name == "approved" || operation_name == "review_approved")
-        && state
-            .merge_requests
-            .has_merge_request(session.project.id, id)
-            .await
-            .unwrap_or(false)
-    {
+    if has_merge_request && (operation_name == "approved" || operation_name == "review_approved") {
         return auth::web_forbidden(
             "这个任务有关联的合并请求，请从合并请求页面批准并记录设计内容摘要。",
         );
@@ -3495,19 +3621,6 @@ pub async fn create_follow_up_task(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-fn design_space_approval_operation(task: &foundry_domain::Task, operation: &str) -> bool {
-    matches!(
-        task.workflow.as_str(),
-        "goal_clarification"
-            | "requirements_analysis"
-            | "design"
-            | "design_change"
-            | "design_correction"
-            | "design_baseline"
-    ) && task.stage.as_deref() == Some("human_review")
-        && matches!(operation, "merge" | "approved" | "review_approved")
-}
-
 pub async fn send_task_operation(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3542,46 +3655,27 @@ pub async fn send_task_operation(
         ));
     }
     let session = task_api_session(&state, &headers, id).await?;
-    let task = state
-        .tasks
-        .get(session.project.id, id, task_viewer(&session))
+    let has_merge_request = state
+        .merge_requests
+        .has_merge_request(session.project.id, id)
         .await?;
-    if design_space_approval_operation(&task, operation_name) {
-        if !state
-            .merge_requests
-            .has_merge_request(session.project.id, id)
-            .await?
-        {
+    if operation_name == foundry_domain::ARCHE_MERGE_OPERATION {
+        if !has_merge_request && session.account.kind == foundry_domain::AccountKind::Human {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "merge_request_required",
-                "design-space changes require a merge request before approval",
+                "arche changes require a merge request before approval",
             ));
         }
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "reserved_operation",
-            "use the merge request merge endpoint so the branch is moved",
-        ));
+        if has_merge_request {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "reserved_operation",
+                "use the merge request merge endpoint so the branch is moved",
+            ));
+        }
     }
-    if operation_name == foundry_domain::DESIGN_SPACE_MERGE_OPERATION
-        && state
-            .merge_requests
-            .has_merge_request(session.project.id, id)
-            .await?
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "reserved_operation",
-            "use the merge request merge endpoint so the branch is moved",
-        ));
-    }
-    if (operation_name == "approved" || operation_name == "review_approved")
-        && state
-            .merge_requests
-            .has_merge_request(session.project.id, id)
-            .await?
-    {
+    if (operation_name == "approved" || operation_name == "review_approved") && has_merge_request {
         let task = state
             .tasks
             .get(session.project.id, id, task_viewer(&session))
@@ -4217,4 +4311,770 @@ async fn workflow_form_error(
     let mut response = render_workflows(state, session, Some(&message)).await;
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     response
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateGitMergeRequestRequest {
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub base_commit: String,
+    pub head_commit: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateGitReviewThreadRequest {
+    pub anchor: foundry_domain::GitReviewAnchor,
+    pub body: String,
+    #[serde(default)]
+    pub blocking: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ReplyGitReviewThreadRequest {
+    pub body: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ResolveGitReviewThreadRequest {
+    pub resolution: String,
+}
+
+pub async fn list_git_merge_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<Vec<foundry_domain::GitMergeRequest>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let requests = state.git_merge_requests.list(project_id).await?;
+    Ok(Json(
+        requests.into_iter().map(|request| request.view()).collect(),
+    ))
+}
+
+pub async fn create_git_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<Uuid>,
+    Json(body): Json<CreateGitMergeRequestRequest>,
+) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let request = state
+        .git_merge_requests
+        .create(
+            project_id,
+            session.id,
+            foundry_app::CreateGitMergeRequest {
+                task_id: body.task_id,
+                title: body.title,
+                description: body.description,
+                source_branch: body.source_branch,
+                target_branch: body.target_branch,
+                base_commit: body.base_commit,
+                head_commit: body.head_commit,
+            },
+        )
+        .await?;
+    Ok(Json(request.view()))
+}
+
+pub async fn get_git_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::GitMergeRequestDetail>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .detail(project_id, merge_request_id)
+            .await?,
+    ))
+}
+
+pub async fn list_git_review_threads(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<foundry_domain::GitReviewThread>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .threads(project_id, merge_request_id)
+            .await?,
+    ))
+}
+
+pub async fn create_git_review_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<CreateGitReviewThreadRequest>,
+) -> Result<Json<foundry_domain::GitReviewThread>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let thread = state
+        .git_merge_requests
+        .create_thread(
+            project_id,
+            merge_request_id,
+            session.id,
+            foundry_app::CreateGitReviewThread {
+                author_kind: session.kind.as_str().to_string(),
+                anchor: body.anchor,
+                body: body.body,
+                blocking: body.blocking,
+            },
+        )
+        .await?;
+    Ok(Json(thread))
+}
+
+pub async fn reply_git_review_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id, thread_id)): Path<(Uuid, Uuid, Uuid)>,
+    Json(body): Json<ReplyGitReviewThreadRequest>,
+) -> Result<Json<foundry_domain::GitReviewCommentDAO>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .reply(
+                project_id,
+                merge_request_id,
+                thread_id,
+                session.id,
+                session.kind.as_str().to_string(),
+                body.body,
+            )
+            .await?,
+    ))
+}
+
+pub async fn resolve_git_review_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id, thread_id)): Path<(Uuid, Uuid, Uuid)>,
+    Json(body): Json<ResolveGitReviewThreadRequest>,
+) -> Result<Json<foundry_domain::GitReviewThreadDAO>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .resolve_thread(
+                project_id,
+                merge_request_id,
+                thread_id,
+                session.id,
+                body.resolution,
+            )
+            .await?,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateGitMergeRequestForm {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub base_commit: String,
+    pub head_commit: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GitMergeRequestCommentForm {
+    pub body: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GitReviewLineForm {
+    pub path: String,
+    pub line: u32,
+    pub side: String,
+    pub blob_sha: String,
+    pub body: String,
+    #[serde(default)]
+    pub blocking: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GitReviewReplyForm {
+    pub body: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GitReviewResolveForm {
+    pub resolution: String,
+}
+
+pub async fn git_merge_requests_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    let requests = match state.git_merge_requests.list(project.id).await {
+        Ok(requests) => requests
+            .into_iter()
+            .map(|request| request.view())
+            .collect::<Vec<_>>(),
+        Err(error) => return auth::web_error(error),
+    };
+    Html(foundry_web::git_merge_requests_page(
+        &session.context,
+        &project,
+        &requests,
+        None,
+    ))
+    .into_response()
+}
+
+pub async fn create_git_merge_request_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CreateGitMergeRequestForm>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能创建合并请求。");
+    }
+    let request = match state
+        .git_merge_requests
+        .create(
+            project.id,
+            session.account.id,
+            foundry_app::CreateGitMergeRequest {
+                task_id: None,
+                title: form.title,
+                description: form.description,
+                source_branch: form.source_branch,
+                target_branch: form.target_branch,
+                base_commit: form.base_commit,
+                head_commit: form.head_commit,
+            },
+        )
+        .await
+    {
+        Ok(request) => request,
+        Err(error) => return auth::web_error(error),
+    };
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{}",
+        project.id, request.id
+    ))
+    .into_response()
+}
+
+pub async fn git_merge_request_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    let detail = match state
+        .git_merge_requests
+        .detail(project.id, merge_request_id)
+        .await
+    {
+        Ok(detail) => detail,
+        Err(error) => return auth::web_error(error),
+    };
+    Html(foundry_web::git_merge_request_page(
+        &session.context,
+        &project,
+        &detail,
+        None,
+    ))
+    .into_response()
+}
+
+pub async fn create_git_merge_request_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Form(form): Form<GitMergeRequestCommentForm>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能评论合并请求。");
+    }
+    let result = state
+        .git_merge_requests
+        .create_thread(
+            project.id,
+            merge_request_id,
+            session.account.id,
+            foundry_app::CreateGitReviewThread {
+                author_kind: session.account.kind.as_str().to_string(),
+                anchor: foundry_domain::GitReviewAnchor::General,
+                body: form.body,
+                blocking: false,
+            },
+        )
+        .await;
+    if let Err(error) = result {
+        return auth::web_error(error);
+    }
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
+}
+
+pub async fn create_git_review_line(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Form(form): Form<GitReviewLineForm>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能评论合并请求。");
+    }
+    let side = match form.side.as_str() {
+        "base" => foundry_domain::GitReviewSide::Base,
+        "head" => foundry_domain::GitReviewSide::Head,
+        _ => {
+            return auth::web_forbidden("side 必须是 base 或 head。");
+        }
+    };
+    let result = state
+        .git_merge_requests
+        .create_thread(
+            project.id,
+            merge_request_id,
+            session.account.id,
+            foundry_app::CreateGitReviewThread {
+                author_kind: session.account.kind.as_str().to_string(),
+                anchor: foundry_domain::GitReviewAnchor::FileLine {
+                    path: form.path,
+                    line: form.line,
+                    side,
+                    blob_sha: form.blob_sha,
+                },
+                body: form.body,
+                blocking: form.blocking.as_deref() == Some("true"),
+            },
+        )
+        .await;
+    if let Err(error) = result {
+        return auth::web_error(error);
+    }
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
+}
+
+pub async fn reply_git_review_thread_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id, thread_id)): Path<(Uuid, Uuid, Uuid)>,
+    Form(form): Form<GitReviewReplyForm>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能评论合并请求。");
+    }
+    if let Err(error) = state
+        .git_merge_requests
+        .reply(
+            project.id,
+            merge_request_id,
+            thread_id,
+            session.account.id,
+            session.account.kind.as_str().to_string(),
+            form.body,
+        )
+        .await
+    {
+        return auth::web_error(error);
+    }
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
+}
+
+pub async fn resolve_git_review_thread_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id, thread_id)): Path<(Uuid, Uuid, Uuid)>,
+    Form(form): Form<GitReviewResolveForm>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能处理合并请求评论。");
+    }
+    if let Err(error) = state
+        .git_merge_requests
+        .resolve_thread(
+            project.id,
+            merge_request_id,
+            thread_id,
+            session.account.id,
+            form.resolution,
+        )
+        .await
+    {
+        return auth::web_error(error);
+    }
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct UpdateGitMergeRequestHeadRequest {
+    pub base_commit: String,
+    pub head_commit: String,
+}
+
+pub async fn update_git_merge_request_head(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<UpdateGitMergeRequestHeadRequest>,
+) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .update_head(
+                project_id,
+                merge_request_id,
+                body.base_commit,
+                body.head_commit,
+            )
+            .await?
+            .view(),
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateGitMergeRequestCheckRequest {
+    pub kind: String,
+    pub command: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub log: String,
+    pub commit: String,
+}
+
+pub async fn create_git_merge_request_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<CreateGitMergeRequestCheckRequest>,
+) -> Result<Json<foundry_domain::GitMergeRequestCheckDAO>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .add_check(
+                project_id,
+                merge_request_id,
+                foundry_app::AddGitMergeRequestCheck {
+                    kind: body.kind,
+                    command: body.command,
+                    exit_code: body.exit_code,
+                    summary: body.summary,
+                    log: body.log,
+                    commit: body.commit,
+                },
+            )
+            .await?,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SetGitMergeRequestDiffRequest {
+    pub base_commit: String,
+    pub head_commit: String,
+    pub patch: String,
+}
+
+pub async fn set_git_merge_request_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<SetGitMergeRequestDiffRequest>,
+) -> Result<Json<foundry_domain::GitMergeRequestDiffDAO>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .set_diff(
+                project_id,
+                merge_request_id,
+                body.base_commit,
+                body.head_commit,
+                body.patch,
+            )
+            .await?,
+    ))
+}
+
+pub async fn get_git_merge_request_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Option<foundry_domain::GitMergeRequestDiffDAO>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .detail(project_id, merge_request_id)
+            .await?
+            .diff,
+    ))
+}
+
+pub async fn approve_git_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let approved = state
+        .git_merge_requests
+        .approve(project_id, merge_request_id, session.id)
+        .await?;
+    advance_git_merge_request_task(&state, project_id, &approved, session.id).await;
+    Ok(Json(approved.view()))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct MergeGitMergeRequestRequest {
+    #[serde(default)]
+    pub merge_commit: Option<String>,
+}
+
+pub async fn merge_git_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<MergeGitMergeRequestRequest>,
+) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let project = state.projects.detail(session.actor(), project_id).await?;
+    let merge_request = match body.merge_commit.filter(|commit| !commit.trim().is_empty()) {
+        Some(merge_commit) => {
+            state
+                .git_merge_requests
+                .merge(project_id, merge_request_id, session.id, merge_commit)
+                .await?
+        }
+        None => {
+            state
+                .git_merge_requests
+                .deliver_merge(
+                    project_id,
+                    merge_request_id,
+                    &project.project.git_repository,
+                )
+                .await?
+        }
+    };
+    Ok(Json(merge_request.view()))
+}
+
+pub async fn approve_git_merge_request_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能批准合并请求。");
+    }
+    let approved = match state
+        .git_merge_requests
+        .approve(project.id, merge_request_id, session.account.id)
+        .await
+    {
+        Ok(approved) => approved,
+        Err(error) => return auth::web_error(error),
+    };
+    advance_git_merge_request_task(&state, project.id, &approved, session.account.id).await;
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
+}
+
+async fn advance_git_merge_request_task(
+    state: &AppState,
+    project_id: Uuid,
+    merge_request: &foundry_domain::GitMergeRequestDAO,
+    actor_id: Uuid,
+) {
+    let Some(task_id) = merge_request.task_id else {
+        return;
+    };
+    let _ = state
+        .tasks
+        .bind_actor(
+            project_id,
+            task_id,
+            foundry_domain::RoleKey::new("acceptor"),
+            actor_id,
+            actor_id,
+        )
+        .await;
+    let _ = state
+        .tasks
+        .send_operation(
+            project_id,
+            task_id,
+            actor_id,
+            OperationName::new("human_review:approved"),
+            format!(
+                "git-mr-approval:{}:{}",
+                merge_request.id, merge_request.head_commit
+            ),
+        )
+        .await;
+}
+
+pub async fn merge_git_merge_request_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(foundry_web::not_found_page(&session.context)),
+        )
+            .into_response();
+    };
+    if !can_contribute_to_project(&session.account, &project) {
+        return auth::web_forbidden("当前项目角色不能合入合并请求。");
+    }
+    if let Err(error) = state
+        .git_merge_requests
+        .deliver_merge(project.id, merge_request_id, &project.git_repository)
+        .await
+    {
+        return auth::web_error(error);
+    }
+    Redirect::to(&format!(
+        "/projects/{}/git-merge-requests/{merge_request_id}",
+        project.id
+    ))
+    .into_response()
 }

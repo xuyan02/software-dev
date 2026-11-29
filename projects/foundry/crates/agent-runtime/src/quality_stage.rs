@@ -1,0 +1,876 @@
+//! Shared deterministic machinery for one graded quality stage.
+//!
+//! Each stage still owns its workflow, agents, prompts and review standards.
+//! This module only implements the mechanical steps that are identical across
+//! stages:
+//!
+//! ```text
+//! prepare -> LLM design -> verify -> upload -> complete
+//! prepare -> LLM review -> upload -> gate
+//! finalize -> quality level -> downstream issues -> MR
+//! ```
+//!
+//! Nodes never hold a shell. Every command goes through the `shell` tool.
+
+use crate::arche_upload::ArcheUploadNode;
+use crate::quality_gate::QualityGate;
+use crate::quality_review::QualityGateNode;
+use crate::tool_shell::{call_shell, command_error, quote};
+use crate::{AgentRunRequest, RunError, RunResult, TaskCompleteNode};
+use async_trait::async_trait;
+use graph_agent::{
+    Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
+    ModelProfileRef, Node, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    TransitionIndex,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const PREPARE_NODE: &str = "quality_prepare";
+const DESIGN_NODE: &str = "quality_design";
+const REVIEW_NODE: &str = "quality_review";
+const VERIFY_NODE: &str = "quality_verify";
+const UPLOAD_NODE: &str = "quality_upload";
+const GATE_NODE: &str = "quality_gate";
+const COMPLETE_NODE: &str = "task_complete";
+const DONE_EXIT: &str = "done";
+const FAILED_EXIT: &str = "failed";
+
+/// Reviewer index 1..=4 guards workflow stage `review_l2`..=`review_l5`.
+pub(crate) fn review_stage(level: u8) -> String {
+    format!("review_l{}", level + 1)
+}
+
+/// One shell check run before upload.
+#[derive(Clone, Copy)]
+pub struct CheckSpec {
+    pub command: &'static str,
+    /// `arche check ...` always exits zero and reports problems on stdout.
+    /// Commands such as `arche structure check` signal success through the
+    /// exit status and may print a success line.
+    pub empty_output: bool,
+}
+
+/// Immutable per-stage configuration. The workflow, prompts and standards are
+/// still hardcoded by each stage; this only names the deterministic parts.
+#[derive(Clone)]
+pub struct StageSpec {
+    pub workflow: &'static str,
+    pub quality_stage: &'static str,
+    pub branch_prefix: &'static str,
+    pub checks: &'static [CheckSpec],
+    pub comment_target: Option<&'static str>,
+    pub pool: &'static str,
+    pub next_pool: Option<&'static str>,
+    pub label: &'static str,
+    pub next_label: &'static str,
+    pub next_description: &'static str,
+}
+
+pub struct StageDesignAgent {
+    graph: Graph,
+}
+
+impl StageDesignAgent {
+    pub fn new(
+        spec: &StageSpec,
+        system: PromptTemplate,
+        user: PromptTemplate,
+    ) -> Result<Self, GraphError> {
+        let graph = Graph::builder(format!("{}-work", spec.workflow))
+            .entry(PREPARE_NODE)
+            .exit(DONE_EXIT)
+            .exit(FAILED_EXIT)
+            .node(
+                PREPARE_NODE,
+                StagePrepareNode {
+                    spec: spec.clone(),
+                    create_branch: true,
+                },
+            )
+            .llm_node(DESIGN_NODE, PromptNode { system, user })
+            .node(VERIFY_NODE, StageVerifyNode { spec: spec.clone() })
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
+            .node(COMPLETE_NODE, TaskCompleteNode)
+            .edge(PREPARE_NODE, 0, DESIGN_NODE)
+            .edge(PREPARE_NODE, 1, FAILED_EXIT)
+            .edge(DESIGN_NODE, 0, VERIFY_NODE)
+            .edge(VERIFY_NODE, 0, UPLOAD_NODE)
+            .edge(VERIFY_NODE, 1, FAILED_EXIT)
+            .edge(UPLOAD_NODE, 0, COMPLETE_NODE)
+            .edge(UPLOAD_NODE, 1, FAILED_EXIT)
+            .edge(COMPLETE_NODE, 0, DONE_EXIT)
+            .edge(COMPLETE_NODE, 1, FAILED_EXIT)
+            .build()?;
+        Ok(Self { graph })
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+}
+
+pub struct StageReviewAgent {
+    graph: Graph,
+}
+
+impl StageReviewAgent {
+    pub fn new(
+        spec: &StageSpec,
+        level: u8,
+        system: PromptTemplate,
+        user: PromptTemplate,
+    ) -> Result<Self, GraphError> {
+        let stage = review_stage(level);
+        let comment_command = match spec.comment_target {
+            Some(target) => format!("comment list {target} --subtree --open"),
+            None => "comment list --open".to_owned(),
+        };
+        let graph = Graph::builder(format!("{}-{}", spec.workflow, stage))
+            .entry(PREPARE_NODE)
+            .exit(DONE_EXIT)
+            .exit(FAILED_EXIT)
+            .node(
+                PREPARE_NODE,
+                StagePrepareNode {
+                    spec: spec.clone(),
+                    create_branch: false,
+                },
+            )
+            .llm_node(REVIEW_NODE, PromptNode { system, user })
+            .node(UPLOAD_NODE, ArcheUploadNode::new()?)
+            .node(
+                GATE_NODE,
+                QualityGateNode::new(stage, spec.quality_stage, level, comment_command),
+            )
+            .edge(PREPARE_NODE, 0, REVIEW_NODE)
+            .edge(PREPARE_NODE, 1, FAILED_EXIT)
+            .edge(REVIEW_NODE, 0, UPLOAD_NODE)
+            .edge(UPLOAD_NODE, 0, GATE_NODE)
+            .edge(UPLOAD_NODE, 1, FAILED_EXIT)
+            .edge(GATE_NODE, 0, DONE_EXIT)
+            .edge(GATE_NODE, 1, FAILED_EXIT)
+            .build()?;
+        Ok(Self { graph })
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+}
+
+pub async fn run_design(
+    spec: &StageSpec,
+    model: Arc<dyn ModelGateway>,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<RunResult, RunError> {
+    let system =
+        PromptTemplate::parse(system_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let user =
+        PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let agent = StageDesignAgent::new(spec, system, user)
+        .map_err(|error| RunError::Graph(error.to_string()))?;
+    run_graph(
+        agent.graph,
+        &format!("{}-work", spec.workflow),
+        model,
+        tools,
+        request,
+    )
+    .await
+}
+
+pub async fn run_review(
+    spec: &StageSpec,
+    level: u8,
+    model: Arc<dyn ModelGateway>,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<RunResult, RunError> {
+    let system =
+        PromptTemplate::parse(system_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let user =
+        PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let agent = StageReviewAgent::new(spec, level, system, user)
+        .map_err(|error| RunError::Graph(error.to_string()))?;
+    run_graph(
+        agent.graph,
+        &format!("{}-{}", spec.workflow, review_stage(level)),
+        model,
+        tools,
+        request,
+    )
+    .await
+}
+
+/// Deterministically finalize one quality round.
+///
+/// - replay the four review decisions;
+/// - raise the project stage level to the clean-prefix candidate;
+/// - create one downstream work Issue;
+/// - create one comment-handling Issue when reviewers wrote comments;
+/// - complete the `finalize` stage.
+pub async fn run_finalize(
+    spec: &StageSpec,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+) -> Result<RunResult, RunError> {
+    let context = graph_agent::ToolContext {
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
+        project_id: request.project_id.clone(),
+    };
+    let task = tool_json(
+        &tools,
+        &context,
+        "task_get",
+        json!({ "task_id": request.task_id }),
+    )
+    .await?;
+    let current = tool_json(
+        &tools,
+        &context,
+        "project",
+        json!({ "action": "quality_get" }),
+    )
+    .await?;
+    let current = current
+        .get("quality")
+        .and_then(|quality| quality.get(spec.quality_stage))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            RunError::Graph(format!(
+                "project quality has no {} level",
+                spec.quality_stage
+            ))
+        })? as u8;
+    let mut gate = QualityGate::new(current);
+    let mut has_comments = false;
+    for level in 1..=4u8 {
+        let operation = find_operation(&task, &format!("{}:", review_stage(level)));
+        let reviewed = operation
+            .as_deref()
+            .is_some_and(|operation| operation.ends_with("_with_comments"));
+        has_comments |= reviewed;
+        gate.review(level, reviewed);
+    }
+    let candidate = gate.candidate_level();
+    let quality = tool_json(
+        &tools,
+        &context,
+        "project",
+        json!({
+            "action": "quality_set",
+            "stage": spec.quality_stage,
+            "level": candidate,
+            "source": format!("{}_finalize", spec.quality_stage),
+            "evidence": format!("clean prefix reached L{}", candidate + 1),
+        }),
+    )
+    .await?;
+    let downstream = match spec.next_pool {
+        Some(pool) => Some(
+            tool_json(
+                &tools,
+                &context,
+                "issue_create",
+                json!({
+                    "kind": "task_request",
+                    "title": spec.next_label,
+                    "description": spec.next_description,
+                    "pool": pool,
+                }),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let comment_issue = if has_comments {
+        Some(
+            tool_json(
+                &tools,
+                &context,
+                "issue_create",
+                json!({
+                    "kind": "task_request",
+                    "title": "处理审查评论",
+                    "description": format!(
+                        "本轮{}存在审查评论，请处理任务 {} 分支上的 open 评论。",
+                        spec.label, request.task_id
+                    ),
+                    "pool": spec.pool,
+                }),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let operation = "finalize:done";
+    tool_json(
+        &tools,
+        &context,
+        "task_operation",
+        json!({ "task_id": request.task_id, "operation": operation }),
+    )
+    .await?;
+    Ok(RunResult {
+        final_message: Some(
+            json!({
+                "candidate_level": candidate,
+                "quality": quality,
+                "downstream_issue": downstream,
+                "comment_issue": comment_issue,
+                "operation": operation,
+            })
+            .to_string(),
+        ),
+    })
+}
+
+struct StagePrepareNode {
+    spec: StageSpec,
+    create_branch: bool,
+}
+
+#[async_trait]
+impl Node for StagePrepareNode {
+    async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
+        let task_id = ctx.var::<String>("task_id")?;
+        let project = project_info(ctx).await?;
+        let result = match prepare_arche(
+            ctx,
+            &project,
+            &task_id,
+            self.spec.branch_prefix,
+            self.create_branch,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return Ok(json!({ "failed": true, "error": error })),
+        };
+        if let Some(workspace) = result.get("workspace").and_then(Value::as_str) {
+            ctx.set_var("workspace", workspace.to_owned())?;
+        }
+        if let Some(arche_workspace) = result.get("arche_workspace").and_then(Value::as_str) {
+            ctx.set_var("arche_workspace", arche_workspace.to_owned())?;
+        }
+        for (var, field) in [
+            ("project_id", "id"),
+            ("arche_url", "arche_url"),
+            ("arche_branch", "arche_branch"),
+        ] {
+            if let Some(value) = project.get(field).and_then(Value::as_str) {
+                ctx.set_var(var, value.to_owned())?;
+            }
+        }
+        if let Some(branch) = result.get("branch").and_then(Value::as_str) {
+            ctx.set_var("task_branch", branch.to_owned())?;
+        }
+        Ok(result)
+    }
+
+    fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        Ok(TransitionIndex(
+            if output.get("failed").and_then(Value::as_bool) == Some(true) {
+                1
+            } else {
+                0
+            },
+        ))
+    }
+
+    fn transition_count(&self) -> usize {
+        2
+    }
+}
+
+struct StageVerifyNode {
+    spec: StageSpec,
+}
+
+#[async_trait]
+impl Node for StageVerifyNode {
+    async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
+        let workspace = workspace(ctx)?;
+        let mut problems = Vec::new();
+        for check in self.spec.checks {
+            let command = format!("cd {} && {}", quote(&workspace), check.command);
+            match call_shell(ctx, &command).await {
+                Ok(output)
+                    if output.exit_code == Some(0)
+                        && (!check.empty_output
+                            || (output.stdout.trim().is_empty()
+                                && output.stderr.trim().is_empty())) => {}
+                Ok(output) => problems.push(command_error(check.command, &output)),
+                Err(error) => problems.push(format!("{} failed: {error}", check.command)),
+            }
+        }
+        Ok(json!({
+            "passed": problems.is_empty(),
+            "problems": problems,
+        }))
+    }
+
+    fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        Ok(TransitionIndex(
+            if output.get("passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            },
+        ))
+    }
+
+    fn transition_count(&self) -> usize {
+        2
+    }
+}
+
+/// Sync an existing branch before the agent starts working.
+///
+/// Prepared workspaces are disposable. If pulling fails for any reason, take
+/// the remote branch as-is and discard the local branch commit, index and
+/// worktree changes.
+async fn pull_before_work(ctx: &mut Context, workspace: &str) -> Result<(), String> {
+    let output = call_shell(
+        ctx,
+        &format!("cd {} && arche pull --rebase", quote(workspace)),
+    )
+    .await?;
+    if output.exit_code == Some(0) {
+        return Ok(());
+    }
+    let pull_error = command_error("arche pull --rebase", &output);
+    let discard = call_shell(
+        ctx,
+        &format!("cd {} && arche pull --discard", quote(workspace)),
+    )
+    .await?;
+    if discard.exit_code == Some(0) {
+        return Ok(());
+    }
+    Err(format!(
+        "{pull_error}\n{}",
+        command_error("arche pull --discard", &discard)
+    ))
+}
+
+async fn prepare_arche(
+    ctx: &mut Context,
+    project: &Value,
+    task_id: &str,
+    branch_prefix: &str,
+    create_branch: bool,
+) -> Result<Value, String> {
+    let workspace = "/home/project".to_owned();
+    let arche_workspace = workspace.clone();
+    let url = project
+        .get("arche_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let base = project
+        .get("arche_branch")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if url.trim().is_empty() {
+        return Err("project has no Arche design remote".to_owned());
+    }
+    let branch = if branch_prefix.ends_with('/') || branch_prefix.ends_with('-') {
+        format!("{}{}", branch_prefix, task_id.trim())
+    } else {
+        format!("{}-{}", branch_prefix.trim_end_matches('-'), task_id.trim())
+    };
+
+    let project_exists = shell_ok(ctx, format!("test -d {}", quote(&workspace))).await?;
+    let healthy = project_exists && is_healthy(ctx, &arche_workspace, &url).await?;
+    if project_exists && !healthy {
+        shell_run(ctx, format!("rm -rf {}", quote(&workspace))).await?;
+    }
+    if !project_exists || !healthy {
+        shell_run(ctx, format!("mkdir -p {}", quote(&workspace))).await?;
+        let clone = if base.trim().is_empty() {
+            format!("arche clone {} {}", quote(&url), quote(&arche_workspace))
+        } else {
+            format!(
+                "arche clone {} {} --branch {}",
+                quote(&url),
+                quote(&arche_workspace),
+                quote(&base)
+            )
+        };
+        shell_run(ctx, clone).await?;
+    } else {
+        shell_run(
+            ctx,
+            format!("cd {} && arche fetch", quote(&arche_workspace)),
+        )
+        .await?;
+    }
+
+    let head_path = format!("{}/.arche/HEAD", arche_workspace);
+    let on_branch = shell_ok(
+        ctx,
+        format!(
+            "test \"$(cat {})\" = {}",
+            quote(&head_path),
+            quote(&format!("ref: refs/heads/{branch}"))
+        ),
+    )
+    .await?;
+
+    let remote_branch = format!("{}/.arche/refs/remotes/origin/{}", arche_workspace, branch);
+    let remote_exists = shell_ok(ctx, format!("test -f {}", quote(&remote_branch))).await?;
+    let local_branch = format!("{}/.arche/refs/heads/{}", arche_workspace, branch);
+    let local_exists = shell_ok(ctx, format!("test -f {}", quote(&local_branch))).await?;
+    let mut created = false;
+    if remote_exists {
+        // Reusing an existing branch: never discard the agent's workspace.
+        // Already being on the branch is the normal retry/reviewer case.
+        if !on_branch {
+            shell_run(
+                ctx,
+                format!(
+                    "cd {} && arche checkout {}",
+                    quote(&arche_workspace),
+                    quote(&branch)
+                ),
+            )
+            .await?;
+            pull_before_work(ctx, &arche_workspace).await?;
+        } else {
+            // A previous run may have left the workspace on the branch while
+            // another agent advanced the remote. Fast-forward when the
+            // workspace is clean; keep uncommitted work otherwise.
+            let report = status(ctx, &arche_workspace).await?;
+            if report.staged.is_empty() && report.unstaged.is_empty() {
+                pull_before_work(ctx, &arche_workspace).await?;
+            }
+        }
+    } else {
+        if !create_branch {
+            return Ok(json!({
+                "failed": true,
+                "error": format!(
+                    "remote branch {branch} does not exist and create_branch is false"
+                ),
+                "workspace": workspace,
+                "arche_workspace": arche_workspace,
+                "branch": branch,
+            }));
+        }
+        if !on_branch {
+            // Creating a fresh work branch is the only case that discards
+            // leftovers: start from the current base branch, never from
+            // whatever the workspace happened to check out last.
+            shell_run(
+                ctx,
+                format!("cd {} && arche reset --hard", quote(&arche_workspace)),
+            )
+            .await?;
+            if !base.trim().is_empty() {
+                shell_run(
+                    ctx,
+                    format!(
+                        "cd {} && arche checkout {}",
+                        quote(&arche_workspace),
+                        quote(&base)
+                    ),
+                )
+                .await?;
+                pull_before_work(ctx, &arche_workspace).await?;
+            }
+            if local_exists {
+                shell_run(
+                    ctx,
+                    format!(
+                        "cd {} && arche branch delete {}",
+                        quote(&arche_workspace),
+                        quote(&branch)
+                    ),
+                )
+                .await?;
+            }
+            shell_run(
+                ctx,
+                format!(
+                    "cd {} && arche checkout -b {}",
+                    quote(&arche_workspace),
+                    quote(&branch)
+                ),
+            )
+            .await?;
+            created = true;
+        }
+        // Already on a local-only task branch: keep the workspace as-is.
+    }
+
+    Ok(json!({
+        "failed": false,
+        "workspace": workspace,
+        "arche_workspace": arche_workspace,
+        "branch": branch,
+        "created": created,
+        "remote_branch": remote_exists,
+    }))
+}
+
+#[derive(Debug, Default)]
+struct StatusReport {
+    branch: String,
+    staged: Vec<String>,
+    unstaged: Vec<String>,
+}
+
+async fn status(ctx: &mut Context, workspace: &str) -> Result<StatusReport, String> {
+    let output = call_shell(ctx, &format!("cd {} && arche status", quote(workspace))).await?;
+    if output.exit_code != Some(0) {
+        return Err(command_error("arche status", &output));
+    }
+    Ok(parse_status(&output.stdout))
+}
+
+fn parse_status(stdout: &str) -> StatusReport {
+    let mut report = StatusReport::default();
+    let mut section = 0;
+    for line in stdout.lines() {
+        if let Some(branch) = line.strip_prefix("branch: ") {
+            report.branch = branch.trim().to_owned();
+            continue;
+        }
+        let line = line.trim();
+        if line == "Changes to be committed:" {
+            section = 1;
+            continue;
+        }
+        if line == "Changes not staged for commit:" {
+            section = 2;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match section {
+            1 => report.staged.push(line.to_owned()),
+            2 => report.unstaged.push(line.to_owned()),
+            _ => {}
+        }
+    }
+    report
+}
+
+pub(crate) async fn is_healthy(
+    ctx: &mut Context,
+    arche_workspace: &str,
+    expected_remote: &str,
+) -> Result<bool, String> {
+    if expected_remote.trim().is_empty() {
+        return Ok(false);
+    }
+    let commands = [
+        format!("test -d {}", quote(&format!("{arche_workspace}/.arche"))),
+        format!("cd {} && arche status", quote(arche_workspace)),
+        format!("cd {} && arche log --limit 1", quote(arche_workspace)),
+        format!("cd {} && arche ls >/dev/null", quote(arche_workspace)),
+    ];
+    for command in commands {
+        if !shell_ok(ctx, command).await? {
+            return Ok(false);
+        }
+    }
+    let remote = call_shell(
+        ctx,
+        &format!("cd {} && arche remote show", quote(arche_workspace)),
+    )
+    .await?;
+    if remote.exit_code != Some(0) {
+        return Ok(false);
+    }
+    Ok(remote.stdout.trim().trim_end_matches('/') == expected_remote.trim().trim_end_matches('/'))
+}
+
+pub(crate) async fn project_info(ctx: &mut Context) -> Result<Value, NodeError> {
+    let registry = ctx.tool_registry()?.clone();
+    let output = registry
+        .call("project", json!({"action": "get"}), ctx.tool_context())
+        .await
+        .map_err(|error| NodeError::failed(error.message))?;
+    if output.is_error {
+        return Err(NodeError::failed(output.content));
+    }
+    serde_json::from_str(&output.content)
+        .map_err(|error| NodeError::failed(format!("project json: {error}")))
+}
+
+
+pub(crate) async fn shell_ok(ctx: &mut Context, command: String) -> Result<bool, String> {
+    Ok(call_shell(ctx, &command).await?.exit_code == Some(0))
+}
+
+pub(crate) async fn shell_run(ctx: &mut Context, command: String) -> Result<(), String> {
+    let output = call_shell(ctx, &command).await?;
+    if output.exit_code != Some(0) {
+        return Err(command_error(&command, &output));
+    }
+    Ok(())
+}
+
+fn workspace(ctx: &Context) -> Result<String, NodeError> {
+    ctx.var::<String>("arche_workspace")
+        .or_else(|_| ctx.var::<String>("workspace"))
+        .map_err(Into::into)
+}
+
+fn find_operation(task: &Value, prefix: &str) -> Option<String> {
+    task.get("operations")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|operation| {
+            operation
+                .get("payload")
+                .and_then(|payload| find_string(payload, prefix))
+        })
+        .next()
+}
+
+fn find_string(value: &Value, prefix: &str) -> Option<String> {
+    match value {
+        Value::String(text) if text.starts_with(prefix) => Some(text.clone()),
+        Value::Array(items) => items.iter().find_map(|item| find_string(item, prefix)),
+        Value::Object(map) => map.values().find_map(|item| find_string(item, prefix)),
+        _ => None,
+    }
+}
+
+async fn run_graph(
+    graph: Graph,
+    agent_id: &str,
+    model: Arc<dyn ModelGateway>,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+) -> Result<RunResult, RunError> {
+    let rendered_context = request.context.render();
+    let input = if rendered_context.is_empty() {
+        request.user_message.clone()
+    } else {
+        format!("{rendered_context}\n\n{}", request.user_message)
+    };
+    let mut tool_names = tools.names();
+    tool_names
+        .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let mut context = Context::new();
+    for (name, value) in [
+        ("task_id", request.task_id.clone()),
+        ("task_input", request.task_input.to_string()),
+        ("stage", request.stage.clone().unwrap_or_default()),
+        ("design_input", input.clone()),
+        ("review_input", input),
+    ] {
+        context
+            .set_var(name, value)
+            .map_err(|error| RunError::Graph(error.to_string()))?;
+    }
+    if let Some(project_id) = &request.project_id {
+        context
+            .set_var("project_id", project_id.clone())
+            .map_err(|error| RunError::Graph(error.to_string()))?;
+    }
+    for node in [DESIGN_NODE, REVIEW_NODE] {
+        context.set_llm_config(
+            node,
+            LlmConfig {
+                model: ModelProfileRef::new(""),
+                shared_system: PromptTemplate::literal(""),
+                tools: tool_names.clone(),
+                params: LlmParams::default(),
+            },
+        );
+    }
+    context.set_tool_context(graph_agent::ToolContext {
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
+        project_id: request.project_id.clone(),
+    });
+    let agent = Agent::new(agent_id, graph, llm);
+    let output = agent
+        .run(context, Value::Null)
+        .await
+        .map_err(|error| RunError::Graph(error.to_string()))?;
+    let text = output.output.to_string();
+    if output.exit.as_str() == FAILED_EXIT {
+        return Err(RunError::Graph(text));
+    }
+    Ok(RunResult {
+        final_message: Some(text),
+    })
+}
+
+struct PromptNode {
+    system: PromptTemplate,
+    user: PromptTemplate,
+}
+
+impl LlmNode for PromptNode {
+    fn system(&self) -> &PromptTemplate {
+        &self.system
+    }
+    fn user(&self) -> &PromptTemplate {
+        &self.user
+    }
+    fn to(&self, _output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        Ok(TransitionIndex(0))
+    }
+    fn transition_count(&self) -> usize {
+        1
+    }
+}
+
+struct NoSkills;
+
+impl SkillRegistry for NoSkills {
+    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
+        Ok(None)
+    }
+}
+
+async fn tool_json(
+    tools: &ToolRegistry,
+    context: &graph_agent::ToolContext,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, RunError> {
+    let output = tools
+        .call(name, arguments, context)
+        .await
+        .map_err(|error| RunError::Graph(format!("{name} failed: {error}")))?;
+    if output.is_error {
+        return Err(RunError::Graph(format!(
+            "{name} failed: {}",
+            output.content
+        )));
+    }
+    serde_json::from_str(&output.content)
+        .map_err(|error| RunError::Graph(format!("{name} returned invalid JSON: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::review_stage;
+
+    #[test]
+    fn reviewer_indices_map_to_workflow_stages() {
+        assert_eq!(review_stage(1), "review_l2");
+        assert_eq!(review_stage(4), "review_l5");
+    }
+}

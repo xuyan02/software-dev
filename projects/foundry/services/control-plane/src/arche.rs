@@ -1,0 +1,219 @@
+use async_trait::async_trait;
+use foundry_app::ports::ArcheProvisioner;
+use std::path::{Path, PathBuf};
+
+/// Move the legacy Arche branch `source` to `main`.
+///
+/// New repositories are created on `main`, so this is only needed once for
+/// repositories created before the rename. When `main` already has a divergent
+/// history (for example after an explicit baseline move), `main` is
+/// authoritative and the legacy `source` ref is left untouched.
+pub fn migrate_source_branch_to_main(path: &Path) -> Result<bool, String> {
+    let repo = arche_core::Repository::open(path)
+        .map_err(|error| format!("open Arche repository {}: {error}", path.display()))?;
+    let Some(source) = repo
+        .ref_hash("refs/heads/source")
+        .map_err(|error| format!("read source branch: {error}"))?
+    else {
+        return Ok(false);
+    };
+    if let Some(main) = repo
+        .ref_hash("refs/heads/main")
+        .map_err(|error| format!("read main branch: {error}"))?
+    {
+        if main != source
+            && !repo
+                .is_ancestor(main, source)
+                .map_err(|error| format!("compare source and main: {error}"))?
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "main and source have diverged; keeping main and leaving source untouched"
+            );
+            return Ok(false);
+        }
+    }
+    repo.set_ref("refs/heads/main", source)
+        .map_err(|error| format!("move main to source: {error}"))?;
+    repo.set_head("main")
+        .map_err(|error| format!("set HEAD to main: {error}"))?;
+    repo.branch_delete("source")
+        .map_err(|error| format!("delete legacy source branch: {error}"))?;
+    Ok(true)
+}
+
+/// Add the interaction space skeleton to `main` for repositories created
+/// before that space existed. Older repositories only get the roots injected
+/// into their worktree when the repository is opened; branch readers never see
+/// them.
+pub fn migrate_interaction_skeleton(path: &Path) -> Result<bool, String> {
+    let repo = arche_core::Repository::open(path)
+        .map_err(|error| format!("open Arche repository {}: {error}", path.display()))?;
+    repo.ensure_interaction_skeleton_commit("main", "foundry")
+        .map(|commit| commit.is_some())
+        .map_err(|error| format!("add interaction skeleton to main: {error}"))
+}
+
+pub fn host_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80")?;
+            Ok(socket.local_addr()?.ip().to_string())
+        })
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+/// Provision new projects as Arche repositories.
+///
+/// Arche stores one repository per project under the collection root the
+/// console reads.
+pub struct ArcheRepositoryProvisioner {
+    root: PathBuf,
+    ssh_base: String,
+}
+
+impl ArcheRepositoryProvisioner {
+    pub fn new(root: PathBuf, ssh_base: impl Into<String>) -> Self {
+        Self {
+            root,
+            ssh_base: ssh_base.into().trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl ArcheProvisioner for ArcheRepositoryProvisioner {
+    async fn create_arche(
+        &self,
+        repo: &str,
+        branch: &str,
+        source_url: &str,
+    ) -> Result<String, String> {
+        if repo.is_empty() || repo.contains('/') || repo.contains("..") {
+            return Err(format!("invalid Arche repository name: {repo}"));
+        }
+        let root = self.root.clone();
+        let name = repo.to_owned();
+        let branch = branch.to_owned();
+        let source_url = source_url.to_owned();
+        let url = format!("{}/{}", self.ssh_base, repo);
+        tokio::task::spawn_blocking(move || {
+            let path = root.join(&name);
+            if path.join(".arche").is_dir() {
+                return Ok(url);
+            }
+            if path.exists() {
+                return Err(format!(
+                    "{} already exists and is not an Arche repository",
+                    path.display()
+                ));
+            }
+            std::fs::create_dir_all(&root)
+                .map_err(|error| format!("create {}: {error}", root.display()))?;
+            let repo = arche_core::Repository::init_with_source(&path, Some(&source_url))
+                .map_err(|error| format!("create Arche repository {}: {error}", path.display()))?;
+            let current = repo
+                .current_branch()
+                .map_err(|error| format!("read Arche branch {}: {error}", path.display()))?;
+            let exists = repo
+                .branch_list()
+                .map_err(|error| format!("list Arche branches {}: {error}", path.display()))?
+                .iter()
+                .any(|candidate| candidate == &branch);
+            if !branch.trim().is_empty() && branch != current && !exists {
+                repo.branch_create(&branch)
+                    .map_err(|error| format!("create Arche branch {branch}: {error}"))?;
+            }
+            Ok(url)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provisions_an_arche_repository() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let provisioner = ArcheRepositoryProvisioner::new(
+            temp.path().to_path_buf(),
+            "ssh://foundry-arche@example.test",
+        );
+        let id = "01900000-0000-7000-8000-000000000001";
+        let url = provisioner
+            .create_arche(id, "main", "https://example.test/repo.git")
+            .await
+            .unwrap();
+        assert_eq!(url, format!("ssh://foundry-arche@example.test/{id}"));
+
+        let path = temp.path().join(id);
+        assert!(path.join(".arche").is_dir());
+        let repo = arche_core::Repository::open(&path).unwrap();
+        assert!(repo.branch_list().unwrap().contains(&"main".to_owned()));
+        assert!(!repo.branch_list().unwrap().contains(&"source".to_owned()));
+
+        // Provisioning the same project again is idempotent.
+        let again = provisioner
+            .create_arche(id, "main", "https://example.test/repo.git")
+            .await
+            .unwrap();
+        assert_eq!(again, url);
+    }
+
+    #[test]
+    fn interaction_skeleton_migration_is_idempotent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("repo");
+        arche_core::Repository::init(&path).unwrap();
+        assert!(!migrate_interaction_skeleton(&path).unwrap());
+    }
+
+    #[test]
+    fn moves_legacy_source_branch_to_main() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("repo");
+        let repo = arche_core::Repository::init_with_source(&path, None).unwrap();
+        repo.branch_create("source").unwrap();
+        repo.checkout("source", false).unwrap();
+        let source_head = repo
+            .commit_index_as("advance source", true, "test")
+            .unwrap();
+        repo.checkout("main", false).unwrap();
+
+        assert!(migrate_source_branch_to_main(&path).unwrap());
+
+        let repo = arche_core::Repository::open(&path).unwrap();
+        assert_eq!(repo.ref_hash("refs/heads/main").unwrap(), Some(source_head));
+        assert!(repo.ref_hash("refs/heads/source").unwrap().is_none());
+        assert_eq!(repo.current_branch().unwrap(), "main");
+
+        // Running the migration again is a no-op.
+        assert!(!migrate_source_branch_to_main(&path).unwrap());
+    }
+
+    #[test]
+    fn keeps_a_diverged_source_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("repo");
+        let repo = arche_core::Repository::init_with_source(&path, None).unwrap();
+        repo.branch_create("source").unwrap();
+        repo.checkout("source", false).unwrap();
+        let source_head = repo
+            .commit_index_as("advance source", true, "test")
+            .unwrap();
+        repo.checkout("main", false).unwrap();
+        let main_head = repo.commit_index_as("advance main", true, "test").unwrap();
+
+        assert!(!migrate_source_branch_to_main(&path).unwrap());
+
+        let repo = arche_core::Repository::open(&path).unwrap();
+        assert_eq!(repo.ref_hash("refs/heads/main").unwrap(), Some(main_head));
+        assert_eq!(
+            repo.ref_hash("refs/heads/source").unwrap(),
+            Some(source_head)
+        );
+    }
+}

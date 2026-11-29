@@ -20,7 +20,7 @@ pub struct Concept {
     pub name: SymbolHash,        // qname 本地 key，如 agent
     pub display_name: String,    // 展示名称，如“智能体”
     pub parent: SymbolHash,      // ConceptDirectory qname
-    pub explanation: ObjectHash, // DocumentParagraphList
+    pub explanation: ParagraphList, // inline paragraph list
 }
 ```
 
@@ -341,17 +341,17 @@ RequirementUser：
 用户字段、`display_name`、`situations` 和 `needs` 的完整写作规则见
 `arche help requirement-user`。
 
-RequirementStory（v3）：
+RequirementStory（v4）：
 
 ```text
 display_name         String                用户可见的故事名称
 protagonist          SymbolHash            主角
 supporters     Vec<SymbolHash>       辅助用户，不含主角
-preconditions        DocumentList          前置条件
+preconditions        字符串列表            前置条件
 frequency            u8                    主角经历故事的频率：always/often/sometimes/rarely
 narrative              DocumentParagraphList 故事详情，完整用户旅程，普通段落
 functions            Vec<SymbolHash>       故事中出现过的 RequirementFunction
-requirement          DocumentList          每项满足主角的什么需求
+requirement          字符串列表            每项满足主角的什么需求
 ```
 
 故事正文用连续普通段落写完整旅程：主角目标、每一步调用的功能、其他用户如何配合、
@@ -380,23 +380,23 @@ position             DocumentText
 functions            ObjectList<RequirementFunction>
 ```
 
-RequirementFunction（v2）：
+RequirementFunction（v7）：
 
 ```text
 display_name         String
 type                 u8                     operation / action / display / notification
 position             DocumentText
-preconditions        DocumentList
-inputs               DocumentList
-outputs              DocumentList
-effects              DocumentList
+preconditions        字符串列表
+inputs               字符串列表
+outputs              字符串列表
+effects              字符串列表
 ```
 
 ### 3.14 Concept
 
 ```text
 display_name    String
-explanation     DocumentParagraphList
+explanation     段落列表（JSON 字符串数组）
 ```
 
 概念写定义、边界和区别，不写实现细节，也不复制设计正文。
@@ -582,7 +582,7 @@ arche concept create concept/domain/identity/agent \
 ### 5.4 批量
 
 ```bash
-arche batch plan.json
+arche batch --json plan.json
 arche update technical/app --json fields.json
 arche show technical/app --format json
 arche show technical/app --format md

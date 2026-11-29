@@ -1,9 +1,9 @@
-//! In-memory persistence for design-space merge requests.
+//! In-memory persistence for arche merge requests.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
 use foundry_app::{MergeRequestHead, MergeRequestRepository, RepoError};
-use foundry_domain::{DesignSpaceMergeRequestDAO, DomainEvent, TaskActorDAO, TaskDAO};
+use foundry_domain::{ArcheMergeRequestDAO, DomainEvent, TaskActorDAO, TaskDAO};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ use uuid::Uuid;
 impl MergeRequestRepository for InMemoryStore {
     async fn insert_with_task(
         &self,
-        merge_request: &DesignSpaceMergeRequestDAO,
+        merge_request: &ArcheMergeRequestDAO,
         task: &TaskDAO,
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
@@ -32,7 +32,7 @@ impl MergeRequestRepository for InMemoryStore {
         Ok(())
     }
 
-    async fn insert(&self, merge_request: &DesignSpaceMergeRequestDAO) -> Result<(), RepoError> {
+    async fn insert(&self, merge_request: &ArcheMergeRequestDAO) -> Result<(), RepoError> {
         let mut requests = self.merge_requests.write().expect("lock poisoned");
         if requests.contains_key(&merge_request.id)
             || requests
@@ -52,7 +52,7 @@ impl MergeRequestRepository for InMemoryStore {
         &self,
         project_id: Uuid,
         task_id: Uuid,
-    ) -> Result<Option<DesignSpaceMergeRequestDAO>, RepoError> {
+    ) -> Result<Option<ArcheMergeRequestDAO>, RepoError> {
         Ok(self
             .merge_requests
             .read()
@@ -91,7 +91,7 @@ impl MergeRequestRepository for InMemoryStore {
         &self,
         project_id: Uuid,
         id: Uuid,
-    ) -> Result<Option<DesignSpaceMergeRequestDAO>, RepoError> {
+    ) -> Result<Option<ArcheMergeRequestDAO>, RepoError> {
         Ok(self
             .merge_requests
             .read()
@@ -101,8 +101,8 @@ impl MergeRequestRepository for InMemoryStore {
             .cloned())
     }
 
-    async fn list(&self, project_id: Uuid) -> Result<Vec<DesignSpaceMergeRequestDAO>, RepoError> {
-        let mut requests: Vec<DesignSpaceMergeRequestDAO> = self
+    async fn list(&self, project_id: Uuid) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
+        let mut requests: Vec<ArcheMergeRequestDAO> = self
             .merge_requests
             .read()
             .expect("lock poisoned")

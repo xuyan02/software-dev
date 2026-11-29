@@ -4,6 +4,7 @@ interaction-date-picker
     日期选择。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --format         日期格式，例如 `YYYY-MM-DD`，必填
@@ -16,10 +17,12 @@ interaction-date-picker
     page、panel、dialog 或 menu。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写具体日期；默认规则写在 note。
 
   创建：
     arche create interaction-date-picker --parent <宿主> --name <name> \
+      --display-name "截止日期选择器" \
       --position <一句话作用> --label "截止日期" --format "YYYY-MM-DD" \
       --validation "只能选择今天或之后的日期。"
 

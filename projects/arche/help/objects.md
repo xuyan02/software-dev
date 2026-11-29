@@ -54,6 +54,9 @@ hash8 由参数类型和修饰符计算；参数只取类型，不含参数名�
 共享/文档对象：
 
   root
-  <owner>/<field>                       DocumentText / DocumentList / DocumentParagraphList
-  <list>/<random>                       DocumentTopic
-  <owner>/<random>                      DocumentCode / DocumentMermaid / DocumentHtml
+  <owner>/<field>                       仅文档正文字段（DocumentText /
+                                        DocumentParagraphList / DocumentMermaid）
+  <owner>/<random>                      DocumentImage（ui_mockups 内嵌）
+  <list>/<random>                       DocumentTopic（文档正文中的 topic）
+  <topic>/body                          DocumentParagraphList
+  <owner>/<random>                      DocumentCode / DocumentHtml（文档正文块）

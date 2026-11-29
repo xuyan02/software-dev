@@ -62,13 +62,13 @@ requirements/<task-id>
 ```bash
 cd /home/project
 arche fetch
-arche checkout <design_space_branch>
+arche checkout <arche_branch>
 arche pull
 arche checkout requirements/<task-id> || arche checkout -b requirements/<task-id>
 arche status
 ```
 
-修改只在 `requirements/<task-id>` 分支进行，不直接写 `source`。
+修改只在 `requirements/<task-id>` 分支进行，不直接写 `main`。
 
 提交：
 
@@ -94,7 +94,7 @@ arche create requirement-function --name "<功能 key>" --parent <module-qname> 
 标量字段和引用字段都使用专用参数，例如 `--display-name`、`--priority`、
 `--user`、`--protagonist`、`--supporter`、`--function`、`--story`。创建和
 更新都可以用 `--json 文件|JSON` 一次传入全部字段，JSON 优先于普通参数；批量创建
-用 `arche batch 文件.json`。
+用 `arche batch --json 文件.json`。
 
 领域概念：
 
@@ -140,7 +140,7 @@ arche update <qname> --function <function-qname> --function <function-qname>
 - 主角和辅助用户按故事判定：同一用户可以在“发送快递”中是主角，在“管理仓库货物”中是辅助用户；
 - `narrative`：故事的详细情节，用连续普通段落写完整用户旅程——主角如何用一系列功能满足需求，辅助用户如何配合，每一步发生什么；不要拆成 topic；每个与系统交互的动作都必须对应 `functions` 中的功能；电话、会议、手工交接等线下活动也要写，但不列功能；
 - `functions`：旅程中出现过的所有功能 qname 列表；
-- `requirement`：DocumentList，每一项写清满足主角的什么需求。
+- `requirement`：字符串列表，每一项写清满足主角的什么需求。
 
 `arche show <qname>` 检查字段，`arche check` 验证引用和文档字段。
 

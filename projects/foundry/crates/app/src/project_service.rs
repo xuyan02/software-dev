@@ -4,7 +4,7 @@ use crate::commands::{
 };
 use crate::error::ServiceError;
 use crate::ports::{
-    AccountRepository, DesignSpaceProvisioner, EventSink, ProjectFilter, ProjectRepository,
+    AccountRepository, ArcheProvisioner, EventSink, ProjectFilter, ProjectRepository,
 };
 use crate::task::TaskDispatcher;
 use crate::workflow::{WorkflowCatalog, WorkflowLookup};
@@ -39,7 +39,7 @@ pub struct ProjectService<P, A, E> {
     events: Arc<E>,
     workflows: Arc<dyn WorkflowCatalog>,
     tasks: Arc<dyn TaskDispatcher>,
-    design_spaces: Arc<dyn DesignSpaceProvisioner>,
+    arche_repos: Arc<dyn ArcheProvisioner>,
 }
 
 impl<P, A, E> ProjectService<P, A, E>
@@ -54,7 +54,7 @@ where
         events: Arc<E>,
         workflows: Arc<dyn WorkflowCatalog>,
         tasks: Arc<dyn TaskDispatcher>,
-        design_spaces: Arc<dyn DesignSpaceProvisioner>,
+        arche_repos: Arc<dyn ArcheProvisioner>,
     ) -> Self {
         Self {
             projects,
@@ -62,7 +62,7 @@ where
             events,
             workflows,
             tasks,
-            design_spaces,
+            arche_repos,
         }
     }
 
@@ -122,21 +122,21 @@ where
             .validate()
             .map_err(|error| ServiceError::Validation(error.to_string()))?;
 
-        let design_space_url = self
-            .design_spaces
-            .create_design_space(
+        let arche_url = self
+            .arche_repos
+            .create_arche(
                 &project.id.to_string(),
-                &project.design_space_branch,
+                &project.arche_branch,
                 &project.git_repository,
             )
             .await
             .map_err(ServiceError::Internal)?;
-        if design_space_url.trim().is_empty() {
+        if arche_url.trim().is_empty() {
             return Err(ServiceError::Internal(
-                "design space provisioner returned an empty address".to_string(),
+                "Arche repository provisioner returned an empty address".to_string(),
             ));
         }
-        project.design_space_url = design_space_url;
+        project.arche_url = arche_url;
         let now = time::OffsetDateTime::now_utc();
         let mut root = TaskDAO::new(
             project.id,

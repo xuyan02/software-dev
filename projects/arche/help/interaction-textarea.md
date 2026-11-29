@@ -4,6 +4,7 @@ interaction-textarea
     多行文本输入。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；不填默认 false
@@ -17,11 +18,13 @@ interaction-textarea
     page、panel、dialog 或 menu。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 长文本、说明、评论用 textarea；短文本用 text-input。
     - 不写实际评论内容。
 
   创建：
     arche create interaction-textarea --parent <宿主> --name <name> \
+      --display-name "取消原因多行输入框" \
       --position <一句话作用> --label "取消原因" --rows 4 --required true
 
   更新：

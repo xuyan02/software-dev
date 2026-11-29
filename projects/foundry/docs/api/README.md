@@ -420,7 +420,7 @@ POST /api/v1/projects/{project}/merge-requests/{id}/merge
 | `POST` | `/api/v1/tasks/{id}/actors` | 把真人绑定到 human 任务角色 |
 | `POST` | `/api/v1/tasks/{id}/merge-requests` | 为已存在任务创建或刷新 DS MR |
 | `GET` | `/api/v1/tasks/{id}/merge-request` | 读取任务关联的 DS MR 摘要（不含完整 changes） |
-| `POST` | `/api/v1/projects/{project}/design-space/branches/delete` | 删除设计空间分支 |
+| `POST` | `/api/v1/projects/{project}/arche/branches/delete` | 删除设计空间分支 |
 
 创建子任务：
 
@@ -444,7 +444,7 @@ POST /api/v1/projects/{project}/merge-requests/{id}/merge
 
 `retry` 和 `abandon` 只允许项目 Maintainer/Owner 或全局管理员调用。`actors` 允许 Maintainer/Owner、全局管理员或项目 Agent 调用；Task Dispatcher 用它绑定人类角色。
 
-## Design-space 合并请求
+## Arche 合并请求
 
 合并请求保存源/目标分支、创建时的 commit 和合并结果；审批状态从关联 Task 派生，审批、评论和操作都走 Task。合并成功后平台自动删除源分支（受保护分支除外）；再次删除已删除的分支是幂等操作。
 
@@ -460,7 +460,7 @@ POST /api/v1/projects/{project}/merge-requests/{id}/merge
 ```json
 {
   "title": "Land feature branch",
-  "description": "Move the design space forward",
+  "description": "Move the Arche repository forward",
   "source_branch": "feature",
   "target_branch": "main"
 }

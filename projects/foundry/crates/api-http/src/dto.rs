@@ -1081,7 +1081,7 @@ pub struct AgentTemplateQuery {
 }
 
 // ---------------------------------------------------------------------------
-// Design-space merge requests
+// Arche merge requests
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1094,8 +1094,8 @@ pub struct CreateMergeRequestRequest {
 }
 
 impl CreateMergeRequestRequest {
-    pub fn into_command(self) -> foundry_app::CreateDesignSpaceMergeRequest {
-        foundry_app::CreateDesignSpaceMergeRequest {
+    pub fn into_command(self) -> foundry_app::CreateArcheMergeRequest {
+        foundry_app::CreateArcheMergeRequest {
             title: self.title,
             description: self.description,
             source_branch: self.source_branch,
@@ -1114,8 +1114,8 @@ pub struct CreateMergeRequestForm {
 }
 
 impl CreateMergeRequestForm {
-    pub fn into_command(self) -> foundry_app::CreateDesignSpaceMergeRequest {
-        foundry_app::CreateDesignSpaceMergeRequest {
+    pub fn into_command(self) -> foundry_app::CreateArcheMergeRequest {
+        foundry_app::CreateArcheMergeRequest {
             title: self.title,
             description: self.description,
             source_branch: self.source_branch,
@@ -1174,7 +1174,7 @@ pub struct SpawnChildTasksRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DeleteDesignSpaceBranchRequest {
+pub struct DeleteArcheBranchRequest {
     pub branch: String,
 }
 

@@ -34,10 +34,9 @@ pub use io::ObjectCodec;
 pub use object::{
     Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentImage, DocumentList,
     DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectKind,
-    ObjectList,
-    RequirementFunction, RequirementModule, RequirementRoot,
-    RequirementStory, RequirementSystem, RequirementUser, Root, TechnicalDirectory, TechnicalFile,
-    TechnicalModule, TechnicalRoot, TechnicalSystem,
+    ObjectList, RequirementFunction, RequirementModule, RequirementRoot, RequirementStory,
+    RequirementSystem, RequirementUser, Root, TechnicalDirectory, TechnicalFile, TechnicalModule,
+    TechnicalRoot, TechnicalSystem,
 };
 pub use priority::{
     PRIORITY_LEVELS, parse_priority, priority_display, priority_label, priority_slug,

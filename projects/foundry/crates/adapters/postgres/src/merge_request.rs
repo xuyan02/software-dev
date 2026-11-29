@@ -1,9 +1,9 @@
-//! Postgres persistence for design-space merge requests.
+//! Postgres persistence for arche merge requests.
 
 use crate::{PostgresStore, backend, map_write_error};
 use async_trait::async_trait;
 use foundry_app::{MergeRequestHead, MergeRequestRepository, RepoError};
-use foundry_domain::{DesignSpaceMergeRequestDAO, DomainEvent, TaskActorDAO, TaskDAO};
+use foundry_domain::{ArcheMergeRequestDAO, DomainEvent, TaskActorDAO, TaskDAO};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -28,8 +28,8 @@ struct MergeRequestRow {
     updated_at: OffsetDateTime,
 }
 
-fn row_to_merge_request(row: MergeRequestRow) -> DesignSpaceMergeRequestDAO {
-    DesignSpaceMergeRequestDAO {
+fn row_to_merge_request(row: MergeRequestRow) -> ArcheMergeRequestDAO {
+    ArcheMergeRequestDAO {
         id: row.id,
         project_id: row.project_id,
         title: row.title,
@@ -54,7 +54,7 @@ fn row_to_merge_request(row: MergeRequestRow) -> DesignSpaceMergeRequestDAO {
 impl MergeRequestRepository for PostgresStore {
     async fn insert_with_task(
         &self,
-        merge_request: &DesignSpaceMergeRequestDAO,
+        merge_request: &ArcheMergeRequestDAO,
         task: &TaskDAO,
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
@@ -76,7 +76,7 @@ impl MergeRequestRepository for PostgresStore {
             .map_err(map_write_error)?;
         }
         sqlx::query(
-            "insert into design_space_merge_requests \
+            "insert into arche_merge_requests \
              (id, project_id, title, description, source_branch, target_branch, \
               source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
@@ -108,9 +108,9 @@ impl MergeRequestRepository for PostgresStore {
         Ok(())
     }
 
-    async fn insert(&self, merge_request: &DesignSpaceMergeRequestDAO) -> Result<(), RepoError> {
+    async fn insert(&self, merge_request: &ArcheMergeRequestDAO) -> Result<(), RepoError> {
         sqlx::query(
-            "insert into design_space_merge_requests \
+            "insert into arche_merge_requests \
              (id, project_id, title, description, source_branch, target_branch, \
               source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
@@ -144,13 +144,13 @@ impl MergeRequestRepository for PostgresStore {
         &self,
         project_id: Uuid,
         task_id: Uuid,
-    ) -> Result<Option<DesignSpaceMergeRequestDAO>, RepoError> {
+    ) -> Result<Option<ArcheMergeRequestDAO>, RepoError> {
         let row: Option<MergeRequestRow> = sqlx::query_as(
             "select id, project_id, title, description, source_branch, target_branch, \
              source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
               created_by, created_at, updated_at \
-             from design_space_merge_requests where project_id = $1 and task_id = $2",
+             from arche_merge_requests where project_id = $1 and task_id = $2",
         )
         .bind(project_id)
         .bind(task_id)
@@ -168,7 +168,7 @@ impl MergeRequestRepository for PostgresStore {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
-            "update design_space_merge_requests set source_branch = $3, target_branch = $4, \
+            "update arche_merge_requests set source_branch = $3, target_branch = $4, \
              source_commit = $5, target_commit = $6, updated_at = $7 \
              where project_id = $1 and id = $2 and merge_commit is null",
         )
@@ -189,13 +189,13 @@ impl MergeRequestRepository for PostgresStore {
         &self,
         project_id: Uuid,
         id: Uuid,
-    ) -> Result<Option<DesignSpaceMergeRequestDAO>, RepoError> {
+    ) -> Result<Option<ArcheMergeRequestDAO>, RepoError> {
         let row: Option<MergeRequestRow> = sqlx::query_as(
             "select id, project_id, title, description, source_branch, target_branch, \
              source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
               created_by, created_at, updated_at \
-             from design_space_merge_requests where project_id = $1 and id = $2",
+             from arche_merge_requests where project_id = $1 and id = $2",
         )
         .bind(project_id)
         .bind(id)
@@ -205,13 +205,13 @@ impl MergeRequestRepository for PostgresStore {
         Ok(row.map(row_to_merge_request))
     }
 
-    async fn list(&self, project_id: Uuid) -> Result<Vec<DesignSpaceMergeRequestDAO>, RepoError> {
+    async fn list(&self, project_id: Uuid) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
         let rows: Vec<MergeRequestRow> = sqlx::query_as(
             "select id, project_id, title, description, source_branch, target_branch, \
              source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
               created_by, created_at, updated_at \
-             from design_space_merge_requests where project_id = $1 \
+             from arche_merge_requests where project_id = $1 \
              order by created_at desc",
         )
         .bind(project_id)
@@ -229,7 +229,7 @@ impl MergeRequestRepository for PostgresStore {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
-            "update design_space_merge_requests set merge_commit = $3, updated_at = $4 \
+            "update arche_merge_requests set merge_commit = $3, updated_at = $4 \
              where project_id = $1 and id = $2 and merge_commit is null",
         )
         .bind(project_id)
@@ -252,7 +252,7 @@ impl MergeRequestRepository for PostgresStore {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
-            "update design_space_merge_requests \
+            "update arche_merge_requests \
              set approved_content_digest = $3, approved_source_commit = $4, \
                  approved_by = $5, approved_at = $6, updated_at = $6 \
              where project_id = $1 and id = $2 and merge_commit is null",

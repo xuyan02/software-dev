@@ -38,11 +38,11 @@ openai_model = "deepseek-chat"
 # github_app_private_key_file = "/home/me/.foundry/github-app.pem"
 # github_api_base = "https://api.github.com"
 
-# Arche design-space repositories. New projects are created under this root;
+# Arche repositories. New projects are created under this root;
 # each project is one Arche repository. Agents reach them through the SSH
 # address below, served by the forced command installed from
 # projects/arche/deploy/.
-# design_space_root = "/home/me/.foundry/design-spaces"
+# arche_root = "/home/me/.foundry/arche"
 # arche_ssh_url = "ssh://foundry-arche@192.0.2.10"
 
 # Image used for an agent's persistent shell (CLI/API/Web artifact tests).

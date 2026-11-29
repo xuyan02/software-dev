@@ -33,7 +33,7 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
 - medium 是否只有 ui 或 cli，顶层对象类型是否与 medium 一致；
 - top_level 是否包含全部 page 和 dialog；
 - entry 是否只有一个，是否指向当前系统中的用户可感知交互对象；
-- Page、Panel、Dialog 是否有 display_name 和 position；
+- 所有交互对象是否有非空 display_name 和 position；display_name 是否写成控件名称（业务限定 + 控件类型），而不是控件文案或业务功能名；
 - Dialog 是否有 modal；
 - Menu、Notification 是否有 page/panel/dialog 宿主；
 - Tooltip 是否有 anchor，anchor 是否指向 InteractionElement；

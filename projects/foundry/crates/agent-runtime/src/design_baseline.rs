@@ -304,7 +304,7 @@ impl Node for PrepareNode {
         ctx.set_var("project_id", project.id.clone())?;
         ctx.set_var("git_branch", project.git_branch.clone())?;
         ctx.set_var("design_branch", branch.clone())?;
-        ctx.set_var("design_space_branch", project.design_space_branch.clone())?;
+        ctx.set_var("arche_branch", project.arche_branch.clone())?;
 
         let resuming = matches!(resume.as_str(), "design" | "verify");
         if resuming {
@@ -553,13 +553,7 @@ async fn prepare_workspace(
     let exists = arche_exists(shell, arche_workspace).await?;
 
     if !exists {
-        clone_workspace(
-            shell,
-            arche_workspace,
-            project,
-            &project.design_space_branch,
-        )
-        .await?;
+        clone_workspace(shell, arche_workspace, project, &project.arche_branch).await?;
     }
 
     // Reuse the workspace when possible; a fresh baseline may reset it, but a
@@ -573,7 +567,7 @@ async fn prepare_workspace(
             let _ = arche(
                 shell,
                 arche_workspace,
-                format!("checkout {}", q(&project.design_space_branch)),
+                format!("checkout {}", q(&project.arche_branch)),
             )
             .await;
             arche_ok(
@@ -625,13 +619,7 @@ async fn restore_workspace(
     let exists = arche_exists(shell, arche_workspace).await?;
 
     if !exists {
-        clone_workspace(
-            shell,
-            arche_workspace,
-            project,
-            &project.design_space_branch,
-        )
-        .await?;
+        clone_workspace(shell, arche_workspace, project, &project.arche_branch).await?;
         arche_ok(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
     } else {
         let status = arche(shell, arche_workspace, "status".to_owned()).await?;
@@ -688,7 +676,7 @@ async fn clone_workspace(
         shell,
         format!(
             "arche clone {} {} --branch {}",
-            q(&project.design_space_url),
+            q(&project.arche_url),
             q(arche_workspace),
             q(branch)
         ),
@@ -743,7 +731,7 @@ async fn refresh_merge_request(ctx: &Context) -> Result<(), NodeError> {
     let registry = ctx.tool_registry()?.clone();
     let task_id = ctx.var::<String>("task_id")?;
     let source_branch = ctx.var::<String>("design_branch")?;
-    let target_branch = ctx.var::<String>("design_space_branch")?;
+    let target_branch = ctx.var::<String>("arche_branch")?;
     registry
         .call(
             "merge_request",
@@ -795,8 +783,8 @@ async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
         id: field("id"),
         git_repository: field("git_repository"),
         git_branch: field("git_branch"),
-        design_space_url: field("design_space_url"),
-        design_space_branch: field("design_space_branch"),
+        arche_url: field("arche_url"),
+        arche_branch: field("arche_branch"),
     };
     if project.id.is_empty() {
         return Err(NodeError::failed("project has no id".to_owned()));
@@ -806,7 +794,7 @@ async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
             "project has no git repository; set it before running the design baseline".to_owned(),
         ));
     }
-    if project.design_space_url.is_empty() {
+    if project.arche_url.is_empty() {
         return Err(NodeError::failed(
             "project has no Arche design remote; provision it before running the design baseline"
                 .to_owned(),
@@ -819,8 +807,8 @@ struct ProjectInfo {
     id: String,
     git_repository: String,
     git_branch: String,
-    design_space_url: String,
-    design_space_branch: String,
+    arche_url: String,
+    arche_branch: String,
 }
 
 fn workspace(ctx: &Context) -> Result<String, NodeError> {

@@ -14,7 +14,7 @@
 
 1. 用 `task_get` 读取任务详情，确认当前任务要审查的设计字段或锚点文档，以及任务所属的 workflow 和角色。
 2. 检出并拉取待审查分支：
-   - 项目说明书：检出写作分支 `project-document-<task-id>`，不要读 `<design_space_branch>`：
+   - 项目说明书：检出写作分支 `project-document-<task-id>`，不要读 `<arche_branch>`：
      ```bash
      cd /home/project
      arche fetch

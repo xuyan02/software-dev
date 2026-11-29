@@ -37,8 +37,8 @@ pub struct Config {
     pub openai_base_url: Option<String>,
     pub openai_model: Option<String>,
     /// Local Arche repository collection root; each project is one repository.
-    pub design_space_root: PathBuf,
-    /// SSH base URL agents use to reach Arche design spaces, for example
+    pub arche_root: PathBuf,
+    /// SSH base URL agents use to reach Arche repositories, for example
     /// `ssh://foundry-arche@10.0.0.5`. Defaults to the detected host IP and the
     /// host's sshd on port 22.
     pub arche_ssh_url: Option<String>,
@@ -82,7 +82,7 @@ struct ConfigFile {
     openai_api_key: Option<String>,
     openai_base_url: Option<String>,
     openai_model: Option<String>,
-    design_space_root: Option<String>,
+    arche_root: Option<String>,
     arche_ssh_url: Option<String>,
     editor_dir: Option<String>,
     github_app_id: Option<GithubAppId>,
@@ -216,11 +216,11 @@ impl Config {
         let foundry_dir = default_config_path()
             .and_then(|path| path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(".foundry"));
-        let design_space_root = file
-            .design_space_root
+        let arche_root = file
+            .arche_root
             .map(|value| PathBuf::from(value.trim()))
             .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| foundry_dir.join("design-spaces"));
+            .unwrap_or_else(|| foundry_dir.join("arche"));
         let arche_ssh_url = file
             .arche_ssh_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -242,7 +242,7 @@ impl Config {
             openai_base_url: file.openai_base_url.filter(|value| !value.is_empty()),
             openai_model: file.openai_model.filter(|value| !value.is_empty()),
             arche_ssh_url,
-            design_space_root,
+            arche_root,
             editor_dir: PathBuf::from(
                 file.editor_dir
                     .unwrap_or_else(|| "web/workflow-editor/dist".to_string()),

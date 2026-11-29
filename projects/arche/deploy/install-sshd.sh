@@ -34,7 +34,7 @@ if ! runuser -u "$command_user" -- test -r "$authorized_keys"; then
 fi
 
 cat > "$config" <<EOF
-# Managed by Arche's design-space sshd installer.
+# Managed by Arche's arche sshd installer.
 #
 # Every key in the control-plane file carries a per-repository forced command
 # that runs /usr/local/bin/foundry-arche-stdio. Do not set ForceCommand here:

@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use foundry_adapter_memory::{InMemoryEventSink, InMemoryStore, InMemoryTaskDispatcher};
 use foundry_app::{
-    AccountService, CreateAccount, CreateDesignSpaceMergeRequest, CreateProject,
-    DesignSpaceGateway, DesignSpaceGatewayError, MergeRequestRepository, MergeRequestService,
-    ProjectService, TaskActorRow, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
+    AccountService, ArcheGateway, ArcheGatewayError, CreateAccount, CreateArcheMergeRequest,
+    CreateProject, MergeRequestRepository, MergeRequestService, ProjectService, TaskActorRow,
+    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     AccountKind, AccountRole, MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff,
@@ -28,11 +28,11 @@ struct FakeGateway {
 }
 
 #[async_trait]
-impl DesignSpaceGateway for FakeGateway {
+impl ArcheGateway for FakeGateway {
     async fn branches(
         &self,
         _project: &foundry_domain::Project,
-    ) -> Result<Vec<String>, DesignSpaceGatewayError> {
+    ) -> Result<Vec<String>, ArcheGatewayError> {
         Ok(vec![
             "main".to_string(),
             "feature".to_string(),
@@ -44,7 +44,7 @@ impl DesignSpaceGateway for FakeGateway {
         &self,
         _project: &foundry_domain::Project,
         branch: &str,
-    ) -> Result<Option<String>, DesignSpaceGatewayError> {
+    ) -> Result<Option<String>, ArcheGatewayError> {
         Ok(Some(match branch {
             "main" | "integration" => self.target.lock().unwrap().clone(),
             "feature" => self.source.lock().unwrap().clone(),
@@ -56,7 +56,7 @@ impl DesignSpaceGateway for FakeGateway {
         &self,
         _project: &foundry_domain::Project,
         _commit: &str,
-    ) -> Result<String, DesignSpaceGatewayError> {
+    ) -> Result<String, ArcheGatewayError> {
         Ok(self.digest.lock().unwrap().clone())
     }
 
@@ -65,7 +65,7 @@ impl DesignSpaceGateway for FakeGateway {
         _project: &foundry_domain::Project,
         ancestor: &str,
         descendant: &str,
-    ) -> Result<bool, DesignSpaceGatewayError> {
+    ) -> Result<bool, ArcheGatewayError> {
         Ok(ancestor == TARGET || ancestor == SOURCE || descendant == SOURCE)
     }
 
@@ -74,7 +74,7 @@ impl DesignSpaceGateway for FakeGateway {
         _project: &foundry_domain::Project,
         _from_commit: &str,
         _to_commit: &str,
-    ) -> Result<MergeRequestDiff, DesignSpaceGatewayError> {
+    ) -> Result<MergeRequestDiff, ArcheGatewayError> {
         Ok(MergeRequestDiff {
             changes: vec![MergeRequestChange {
                 status: MergeRequestChangeStatus::Modified,
@@ -91,7 +91,7 @@ impl DesignSpaceGateway for FakeGateway {
         _project: &foundry_domain::Project,
         _branch: &str,
         _commit: &str,
-    ) -> Result<usize, DesignSpaceGatewayError> {
+    ) -> Result<usize, ArcheGatewayError> {
         Ok(self.comments.load(Ordering::SeqCst))
     }
 
@@ -101,12 +101,10 @@ impl DesignSpaceGateway for FakeGateway {
         _target_branch: &str,
         expected_target: &str,
         source_commit: &str,
-    ) -> Result<(), DesignSpaceGatewayError> {
+    ) -> Result<(), ArcheGatewayError> {
         let mut target = self.target.lock().unwrap();
         if target.as_str() != expected_target {
-            return Err(DesignSpaceGatewayError::Conflict(
-                "target moved".to_string(),
-            ));
+            return Err(ArcheGatewayError::Conflict("target moved".to_string()));
         }
         *target = source_commit.to_string();
         Ok(())
@@ -116,7 +114,7 @@ impl DesignSpaceGateway for FakeGateway {
         &self,
         _project: &foundry_domain::Project,
         branch: &str,
-    ) -> Result<(), DesignSpaceGatewayError> {
+    ) -> Result<(), ArcheGatewayError> {
         self.deleted.lock().unwrap().push(branch.to_string());
         Ok(())
     }
@@ -168,7 +166,7 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
         Arc::clone(&events),
         Arc::clone(&catalog),
         dispatcher.clone(),
-        Arc::new(TestDesignSpaces),
+        Arc::new(TestArcheRepos),
     ));
     let mut project = projects
         .create(
@@ -228,11 +226,11 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
     }
 }
 
-struct TestDesignSpaces;
+struct TestArcheRepos;
 
 #[async_trait]
-impl foundry_app::DesignSpaceProvisioner for TestDesignSpaces {
-    async fn create_design_space(
+impl foundry_app::ArcheProvisioner for TestArcheRepos {
+    async fn create_arche(
         &self,
         repo: &str,
         _branch: &str,
@@ -250,7 +248,7 @@ async fn skip_human_review_auto_approves_and_merges_a_new_request() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Skip review".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),
@@ -277,9 +275,9 @@ async fn approval_and_merge_are_task_operations() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Land feature".to_string(),
-                description: "Move the design space forward".to_string(),
+                description: "Move the Arche repository forward".to_string(),
                 source_branch: "feature".to_string(),
                 target_branch: "main".to_string(),
             },
@@ -365,7 +363,7 @@ async fn merge_refuses_a_source_branch_with_comments() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Land with comments".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),
@@ -405,7 +403,7 @@ async fn merge_rejects_design_content_changed_after_approval() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Approved then changed".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),
@@ -441,7 +439,7 @@ async fn merge_allows_comments_when_target_is_an_integration_branch() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Group summary".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),
@@ -479,7 +477,7 @@ async fn merge_refuses_a_source_branch_that_moved_after_the_request_was_refreshe
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Stale source".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),
@@ -506,7 +504,7 @@ async fn merge_refuses_a_source_branch_that_moved_after_the_request_was_refreshe
 #[tokio::test]
 async fn protected_design_branches_cannot_be_deleted() {
     let harness = harness().await;
-    for branch in ["source", "main", "master"] {
+    for branch in ["main", "master"] {
         let error = harness
             .service
             .delete_branch(&harness.project, branch)
@@ -529,7 +527,7 @@ async fn rejection_is_a_task_operation() {
         .create(
             &harness.project,
             harness.admin.id,
-            CreateDesignSpaceMergeRequest {
+            CreateArcheMergeRequest {
                 title: "Reject feature".to_string(),
                 description: String::new(),
                 source_branch: "feature".to_string(),

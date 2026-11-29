@@ -100,7 +100,7 @@ sudo ./deploy/install.sh target/release/arche /srv/arche
 `ssh://foundry-arche@<宿主 IP>`，并重启控制平面。
 
 控制平面需要用 `umask 002` 启动（systemd 下设置 `UMask=0002`），并给
-`foundry-arche` 服务账户授予 `design_space_root` 的 ACL 读写权限。
+`foundry-arche` 服务账户授予 `arche_root` 的 ACL 读写权限。
 
 agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential` 取一次，
 写到胶囊的 `/run/foundry/arche_key` 和 `/run/foundry/arche_known_hosts`。
@@ -120,7 +120,7 @@ agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential`
 2. 删除带 `foundry.agent_id` 标签的胶囊；
 3. 删除每个 agent 的 `<workspace>/<project-id>` 工作区；
 4. 删除 agent 日志文件和 `source-cache/<project-id>-*`；
-5. 删除 `~/.foundry/design-spaces/<project-id>` 设计空间仓库（包括 `arche init` 创建的骨架对象、所有提交和分支）；
+5. 删除 `~/.foundry/arche/<project-id>` 设计空间仓库（包括 `arche init` 创建的骨架对象、所有提交和分支）；
 6. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户、SSH key、allowlist，刷新 `authorized_keys`。
 
 删除前确认没有仍需保留的设计空间或工作区数据。
@@ -287,7 +287,7 @@ AgentRun 队列、lease、checkpoint 和运行历史已移除；Agent 执行只�
    （都是 Agent）；两个 Reviewer 不修改文档，在写作分支上读取对象并用 `arche comment add`
    写意见，打回时任务回到 `writing`；
 5. Writer 读取评论，逐条处理后修改并推送，再次发送 `completed`；
-6. 两位 Reviewer 通过后，Content Reviewer 创建到 `design_space_branch` 的合并请求，
+6. 两位 Reviewer 通过后，Content Reviewer 创建到 `arche_branch` 的合并请求，
    人类在合并请求页批准并合并。项目文档的提交必须经过合并请求。
 
 

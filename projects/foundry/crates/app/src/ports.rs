@@ -1,17 +1,18 @@
 use crate::error::{EventError, RepoError, ServiceError};
 use foundry_domain::{
     Account, AccountKind, AccountStatus, Actor, DomainEvent, Issue, IssueKind, IssueSourceKind,
-    IssueStatus, Project, ProjectStatus, Session,
+    IssueStatus, Project, ProjectQuality, ProjectQualityHistory, ProjectStatus, QualityStage,
+    Session,
 };
 use uuid::Uuid;
 
-/// Allocates a server-side design space for a new project.
+/// Allocates a server-side Arche repository for a new project.
 #[async_trait::async_trait]
-pub trait DesignSpaceProvisioner: Send + Sync {
+pub trait ArcheProvisioner: Send + Sync {
     /// Create a repository named `repo` with an initial branch and record the
     /// read-only source Git URL in its repository metadata.
     /// Returns the concrete remote URL (for local servers usually HTTP).
-    async fn create_design_space(
+    async fn create_arche(
         &self,
         repo: &str,
         branch: &str,
@@ -84,6 +85,36 @@ pub trait ProjectRepository: Send + Sync {
     async fn get(&self, id: Uuid) -> Result<Option<Project>, RepoError>;
 
     async fn list(&self, filter: ProjectFilter) -> Result<Vec<Project>, RepoError>;
+}
+
+#[async_trait::async_trait]
+pub trait QualityRepository: Send + Sync {
+    async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError>;
+
+    async fn project_quality_history(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<ProjectQualityHistory>, RepoError>;
+
+    async fn raise_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError>;
+
+    async fn set_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError>;
 }
 
 #[derive(Debug, Clone, Default)]

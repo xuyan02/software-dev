@@ -44,6 +44,8 @@ Initial implementation slice:
 - PUSH2 bundles with incoming quarantine, fast-forward checks and ref CAS;
 - SSH forced-command and AuthorizedKeysCommand deployment scripts;
 - `commit --author` for audit trails;
+- global `-C, --repo <DIR>` to run any command against a repository without
+  changing directory;
 - CLI: `init [--source]`, `clone`, `remote add/show`, `push`, `fetch`, `pull`,
   `branch list/create/delete`, `checkout`, `create technical-*`,
   `structure assign/list/unassigned/check`, `update`, `comment add/list/resolve/clear`,

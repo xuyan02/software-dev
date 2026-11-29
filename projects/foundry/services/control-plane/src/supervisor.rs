@@ -407,8 +407,11 @@ fn role_can_start_without_model(role: &str) -> bool {
         role,
         "dispatcher"
             | "software_development:assessor"
-            | "code_change:tester"
-            | "code_change:merger"
+            | "code_develop:merge_request_creator"
+            | "code_develop:tester"
+            | "code_develop:merger"
+            | "code_develop:finalizer"
+            | "integration_test:finalizer"
             | "code_summary_group:merger"
             | "design_consistency_maintenance:scanner"
             | "design_iteration:dispatcher"
@@ -421,8 +424,18 @@ fn role_can_start_without_model(role: &str) -> bool {
             | "development_iteration:verifier"
             | "interaction_design_iteration:dispatcher"
             | "interaction_design_iteration:verifier"
-            | "ui_design_iteration:dispatcher"
-            | "ui_design_iteration:verifier"
+            | "visual_design_iteration:dispatcher"
+            | "visual_design_iteration:verifier"
+            | "architecture_design:finalizer"
+            | "architecture_design:merge_request_creator"
+            | "detailed_design:finalizer"
+            | "detailed_design:merge_request_creator"
+            | "interaction_design:finalizer"
+            | "interaction_design:merge_request_creator"
+            | "visual_design:finalizer"
+            | "visual_design:merge_request_creator"
+            | "requirement_design:finalizer"
+            | "requirement_design:merge_request_creator"
             | "requirements_iteration:dispatcher"
             | "requirements_iteration:verifier"
             | "test_iteration:dispatcher"
@@ -495,7 +508,7 @@ mod tests {
         for role in [
             "dispatcher",
             "software_development:assessor",
-            "code_change:tester",
+            "code_develop:tester",
             "release:observer",
         ] {
             assert!(role_can_start_without_model(role), "{role}");
@@ -503,7 +516,7 @@ mod tests {
         for role in [
             "goal_clarification:clarifier",
             "goal_clarification:writer",
-            "code_change:developer",
+            "code_develop:developer",
             "triage:triage",
         ] {
             assert!(!role_can_start_without_model(role), "{role}");

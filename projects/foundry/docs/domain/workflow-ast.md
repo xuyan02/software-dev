@@ -40,7 +40,7 @@
 |---|---|
 | `name` | 小写字母开头，只能包含小写字母、数字和下划线；同一流程内唯一 |
 | `kind` | `human` / `agent` |
-| `assignment` | 智能体角色填需要的 workflow；人类角色填需要的身份（例如 `design_space_reviewer`） |
+| `assignment` | 智能体角色填需要的 workflow；人类角色填需要的身份（例如 `arche_reviewer`） |
 
 一个角色恰好绑定一个 actor。智能体角色由调度器按 `assignment:name` 分配 Agent；人类角色由拥有 `assignment` 身份的人类绑定。具体账户由 Task 的 actor 绑定决定，定义不能指定具体账户。
 
@@ -237,12 +237,13 @@ count_children('iteration') >= 2
 ```
 
 - 语句：赋值 `x = expr`、`add expr to x`、`create_issue(...)`、`if`/`else`、块；空 action 合法。
-- 表达式：字面量、变量、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、布尔/比较/整数运算、括号。
+- 表达式：字面量、变量、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、布尔/比较/整数运算、括号。
 - 类型只有 `bool`、`string`、`int`、`actor_set`，以及只在 event 上下文出现的 `actor` 和 `string?`。
 - action 可以执行受控副作用（目前是 `create_issue`），但不能改变 task state/stage、不能完成任务；这些仍由 transition 和进入效果负责。
 - `on` 必须是纯 boolean 表达式，没有副作用。
-- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。
-- 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出。
+- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children` 和 `count_active_children` 是唯一的受控读取：Postgres 适配器直接在调用方事务里查询 `tasks` 表，不使用聚合快照；没有数据库的适配器（内存适配器、单元测试）使用其内存中的子任务。标题模板中的 `count_children` 在运行期同样优先按数据库计数。
+- `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”。两者都按 `parent_id` 和 workflow 精确匹配，不递归。
+- 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出或子任务查询失败。
 - 源文本上限 16 KiB，嵌套深度 32，语句数 1024。
 
 ### 创建 Issue

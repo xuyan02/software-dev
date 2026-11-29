@@ -2,6 +2,7 @@ use crate::{
     ABANDON_OPERATION, ACCEPT_OPERATION, ChildState, DependencyState, FAILED_OPERATION,
     OperationName, REJECT_OPERATION, RETRY_OPERATION, START_OPERATION, TaskActorDAO, TaskDAO,
     TaskError, TaskEvent, TaskMutation, TaskResult, TaskState, TaskWorkflow, WorkflowContext,
+    reborrow_conn,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -16,12 +17,15 @@ pub struct TaskAggregate {
 
 /// Apply one trigger event to a Task aggregate.
 ///
-/// This function is pure: the caller persists the returned mutation, the child
-/// tasks it contains and the appended events in one transaction.
-pub fn apply(
+/// The caller persists the returned mutation, the child tasks it contains and
+/// the appended events in one transaction. `pool` is available to workflow
+/// functions that need live database state. Pass the connection that holds the
+/// caller's transaction so workflow queries observe uncommitted rows.
+pub async fn apply(
     workflow: &dyn TaskWorkflow,
     aggregate: TaskAggregate,
     event: TaskEvent,
+    mut conn: Option<&mut sqlx::PgConnection>,
     now: OffsetDateTime,
 ) -> Result<TaskMutation, TaskError> {
     let TaskAggregate {
@@ -114,7 +118,7 @@ pub fn apply(
                     TaskError::InvalidOperation("task has no retryable failure stage".to_string())
                 })?;
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-            ctx.enter_stage(&target)?;
+            ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
             ctx.set_state(TaskState::InProgress)?;
             return Ok(ctx.into_mutation());
         }
@@ -138,7 +142,7 @@ pub fn apply(
                 })
                 .unwrap_or_else(|| "work".to_string());
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-            ctx.enter_stage(&target)?;
+            ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
             return Ok(ctx.into_mutation());
         }
         TaskEvent::Operation {
@@ -158,7 +162,7 @@ pub fn apply(
     }
 
     let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-    workflow.on_event(&mut ctx, event)?;
+    workflow.on_event(&mut ctx, event, conn).await?;
     Ok(ctx.into_mutation())
 }
 

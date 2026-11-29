@@ -1,17 +1,19 @@
-//! Pure domain model for Foundry.
+//! Domain model for Foundry.
 //!
-//! This crate must not depend on I/O, async runtimes, or web frameworks.
-//! If a type needs a database, an HTTP request, or a clock that can fail,
-//! it belongs in an adapter or the application layer.
+//! The domain may use I/O, async runtimes, or web frameworks when a rule needs
+//! them. Prefer small, testable interfaces so the rule remains covered without
+//! requiring a live database or network.
 
 pub mod account;
 pub mod agent;
 pub mod decision;
-pub mod design_space;
+pub mod arche;
 pub mod event;
+pub mod git_merge_request;
 pub mod issue;
 pub mod link;
 pub mod project;
+pub mod quality;
 pub mod state_machine;
 pub mod task;
 pub mod task_link;
@@ -21,11 +23,13 @@ pub mod workflow;
 pub use account::*;
 pub use agent::*;
 pub use decision::*;
-pub use design_space::*;
+pub use arche::*;
 pub use event::*;
+pub use git_merge_request::*;
 pub use issue::*;
 pub use link::*;
 pub use project::*;
+pub use quality::*;
 pub use state_machine::*;
 pub use task::*;
 pub use task_link::*;

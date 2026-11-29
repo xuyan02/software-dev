@@ -140,7 +140,7 @@ openai_model = "deepseek-chat"
 | `openai_api_key` | 无 | 平台智能体模型 key；不落库 |
 | `openai_base_url` | 平台默认 `http://127.0.0.1:11434/v1` | 平台智能体模型 base URL |
 | `openai_model` | 平台默认 `qwen2.5-coder` | 平台智能体模型名 |
-| `design_space_root` | `~/.foundry/design-spaces` | Arche 仓库集合根目录；每个项目一个仓库 |
+| `arche_root` | `~/.foundry/arche` | Arche 仓库集合根目录；每个项目一个仓库 |
 | `arche_ssh_url` | `ssh://foundry-arche@<宿主 IP>` | 智能体访问 Arche 设计空间的 SSH 地址；宿主需安装 `projects/arche/deploy/` 的 forced command |
 | `editor_dir` | `web/workflow-editor/dist` | 流程编辑器的构建产物目录 |
 | `github_app_id` | 无 | GitHub App ID；用于签发短期仓库 token |
@@ -303,7 +303,7 @@ domain ← app ← adapters
 services/* → 组合根
 ```
 
-- `crates/domain`：纯领域模型，无 I/O、无 async、无 Web 框架。
+- `crates/domain`：领域模型；按规则需要可以使用 I/O、async 和 Web 框架。
 - `crates/app`：用例、端口 trait、密码/会话、策略检查。
 - `crates/adapters/*`：内存、Postgres、Git、策略、对象存储。
 - `crates/api-*`：入站适配器（HTTP、MCP）。

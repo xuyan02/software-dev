@@ -1,13 +1,16 @@
 //! Arche remote client: local, HTTP and SSH transports.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
-use arche_core::protocol::{local_refs, read_ref_file, record_files};
+use arche_core::protocol::{read_ref_file, record_files};
+use arche_core::snapshot::Snapshot;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
 
 fn repack_quiet(repo: &Repository, context: &str) {
@@ -60,16 +63,112 @@ pub fn fetch(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-pub fn pull(repo: &Repository) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    Normal,
+    /// The current branch was reset to the remote tip. Local work is preserved
+    /// on `backup`; the caller should reapply it manually and commit.
+    ManualRebase {
+        backup: String,
+        /// Qnames that differ between the common ancestor and the local tip.
+        local_changes: Vec<String>,
+    },
+}
+
+fn local_snapshot_changes(
+    repo: &Repository,
+    local: CommitHash,
+    remote: CommitHash,
+) -> Result<Vec<String>> {
+    let base = repo
+        .common_ancestor(local, remote)?
+        .context("local and remote have no common ancestor")?;
+    let base = Snapshot::from_entries(repo.read_commit(base)?.objects);
+    let local = Snapshot::from_entries(repo.read_commit(local)?.objects);
+    let mut qnames = BTreeSet::new();
+    qnames.extend(base.entries().iter().map(|(qname, _)| *qname));
+    qnames.extend(local.entries().iter().map(|(qname, _)| *qname));
+    let root = SymbolHash::of("root");
+    let mut changes = Vec::new();
+    for qname in qnames {
+        if qname == root || base.get(qname) == local.get(qname) {
+            continue;
+        }
+        changes.push(repo.resolve(qname).unwrap_or_else(|_| qname.to_hex()));
+    }
+    Ok(changes)
+}
+
+pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome> {
+    if manual && !rebase {
+        bail!("--manual requires --rebase");
+    }
     let head = repo.head_snapshot()?;
     if repo.index_snapshot()? != head || repo.worktree_snapshot()? != head {
         bail!("index or worktree has local changes; commit or reset first");
     }
     fetch(repo)?;
     let branch = repo.current_branch()?;
+    let local_head = read_ref_file(repo.dir(), &format!("refs/heads/{branch}"))?;
+    let remote_head = read_ref_file(repo.dir(), &format!("refs/remotes/origin/{branch}"))?;
+    if local_head == remote_head {
+        return Ok(PullOutcome::Normal);
+    }
+    if rebase {
+        if manual {
+            if repo.is_ancestor(remote_head, local_head)? {
+                return Ok(PullOutcome::Normal);
+            }
+            if repo.is_ancestor(local_head, remote_head)? {
+                repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+                repo.adopt_commit(remote_head)?;
+                return Ok(PullOutcome::Normal);
+            }
+            let seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default();
+            let local_changes = local_snapshot_changes(repo, local_head, remote_head)?;
+            let backup = format!("rebase-backup/{branch}-{seconds}");
+            repo.branch_create(&backup)?;
+            repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+            repo.adopt_commit(remote_head)?;
+            repack_quiet(repo, "manual rebase");
+            return Ok(PullOutcome::ManualRebase {
+                backup,
+                local_changes,
+            });
+        }
+        repo.rebase_onto(remote_head)?;
+        repack_quiet(repo, "pull --rebase");
+        return Ok(PullOutcome::Normal);
+    }
+    if repo.is_ancestor(remote_head, local_head)? {
+        // Local has commits the remote does not have yet. Keep them; a later
+        // push will fast-forward the remote.
+        return Ok(PullOutcome::Normal);
+    }
+    if !repo.is_ancestor(local_head, remote_head)? {
+        bail!(
+            "local branch {branch} and origin/{branch} have diverged; \
+             rebase or reset before pulling"
+        );
+    }
+    repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+    repo.adopt_commit(remote_head)?;
+    Ok(PullOutcome::Normal)
+}
+
+/// Fetch and move the current branch to the remote tip, discarding the local
+/// branch commit, index and worktree.
+pub fn pull_discard(repo: &Repository) -> Result<()> {
+    fetch(repo)?;
+    let branch = repo.current_branch()?;
     let remote_head = read_ref_file(repo.dir(), &format!("refs/remotes/origin/{branch}"))?;
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
-    repo.adopt_commit(remote_head)
+    repo.adopt_commit(remote_head)?;
+    repack_quiet(repo, "pull --discard");
+    Ok(())
 }
 
 pub fn clone_from(
@@ -165,49 +264,127 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
 }
 
 fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBundle> {
-    let mut records = Vec::new();
+    // Push only the branch this checkout is actually publishing. Local
+    // branches for other tasks may be stale; they are not part of this push.
+    let branch = repo.current_branch()?;
+    let new = repo
+        .ref_hash(&format!("refs/heads/{branch}"))?
+        .unwrap_or(CommitHash::ZERO);
+    let expected = repo
+        .ref_hash(&format!("refs/remotes/origin/{branch}"))?
+        .unwrap_or(CommitHash::ZERO);
+    let mut refs = Vec::new();
+    if force || new != expected {
+        refs.push(RefCommand {
+            branch,
+            expected,
+            new,
+            force,
+        });
+    }
+    if refs.is_empty() {
+        // Nothing to publish on the branch; only comments may need syncing.
+        return Ok(PushBundle {
+            records: Vec::new(),
+            refs,
+        });
+    }
+
+    // Send only commits and objects reachable from the pushed commit. The
+    // remote already has everything up to `expected`, so stop there. Symbols
+    // are small and shared across branches; send them all.
+    let mut commits = HashSet::new();
+    let mut objects = HashSet::new();
+    let mut cursor = Some(new);
+    while let Some(hash) = cursor {
+        if hash.is_zero() || hash == expected || !commits.insert(hash) {
+            break;
+        }
+        let commit = repo.read_commit(hash)?;
+        objects.insert(commit.root);
+        for (_, object) in &commit.objects {
+            objects.insert(*object);
+        }
+        cursor = commit.parent;
+    }
+
+    let mut records: HashMap<(PackKind, Hash32), PackRecord> = HashMap::new();
     for relative in record_files(repo.dir())? {
         let bytes = fs::read(repo.dir().join(&relative))?;
         let name = relative.rsplit('/').next().unwrap_or_default();
-        let (kind, hash, payload) = if relative.starts_with("objects/") {
+        if relative.starts_with("objects/") {
             let hash = ObjectHash::from_hex(name)?;
+            if !objects.contains(&hash) {
+                continue;
+            }
             let payload = if bytes.starts_with(b"DSO2") {
                 bytes[4..].to_vec()
             } else {
                 bytes
             };
-            (PackKind::Object, hash.0, payload)
+            records.insert(
+                (PackKind::Object, hash.0),
+                PackRecord {
+                    kind: PackKind::Object,
+                    hash: hash.0,
+                    payload,
+                },
+            );
         } else if relative.starts_with("symbols/") {
             let hash = SymbolHash::from_hex(name)?;
-            (PackKind::Symbol, hash.0, bytes)
+            records.insert(
+                (PackKind::Symbol, hash.0),
+                PackRecord {
+                    kind: PackKind::Symbol,
+                    hash: hash.0,
+                    payload: bytes,
+                },
+            );
         } else if relative.starts_with("commits/") {
             let hash = CommitHash::from_hex(name)?;
-            (PackKind::Commit, hash.0, bytes)
+            if !commits.contains(&hash) {
+                continue;
+            }
+            records.insert(
+                (PackKind::Commit, hash.0),
+                PackRecord {
+                    kind: PackKind::Commit,
+                    hash: hash.0,
+                    payload: bytes,
+                },
+            );
         } else if relative.starts_with("packs/") {
-            let hash = Hash32::from_hex(name.trim_end_matches(".pack"))?;
-            (PackKind::Pack, hash, bytes)
-        } else {
-            continue;
-        };
-        records.push(PackRecord {
-            kind,
-            hash,
-            payload,
-        });
+            collect_packed_records(&bytes, &commits, &objects, &mut records)?;
+        }
     }
-    let mut refs = Vec::new();
-    for (branch, hash) in local_refs(repo.dir())? {
-        let expected = repo
-            .ref_hash(&format!("refs/remotes/origin/{branch}"))?
-            .unwrap_or(CommitHash::ZERO);
-        refs.push(RefCommand {
-            branch,
-            expected,
-            new: hash,
-            force,
-        });
+    Ok(PushBundle {
+        records: records.into_values().collect(),
+        refs,
+    })
+}
+
+fn collect_packed_records(
+    bytes: &[u8],
+    commits: &HashSet<CommitHash>,
+    objects: &HashSet<ObjectHash>,
+    records: &mut HashMap<(PackKind, Hash32), PackRecord>,
+) -> Result<()> {
+    for record in arche_core::pack::decode(bytes)? {
+        match record.kind {
+            PackKind::Pack => collect_packed_records(&record.payload, commits, objects, records)?,
+            PackKind::Object if objects.contains(&ObjectHash(record.hash)) => {
+                records.insert((record.kind, record.hash), record);
+            }
+            PackKind::Symbol => {
+                records.insert((record.kind, record.hash), record);
+            }
+            PackKind::Commit if commits.contains(&CommitHash(record.hash)) => {
+                records.insert((record.kind, record.hash), record);
+            }
+            _ => {}
+        }
     }
-    Ok(PushBundle { records, refs })
+    Ok(())
 }
 
 fn http_fetch(repo: &Repository, url: &str) -> Result<Option<String>> {
@@ -505,7 +682,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_ssh_file_list;
+    use super::*;
     use std::io::Cursor;
 
     #[test]
@@ -525,5 +702,52 @@ mod tests {
     fn rejects_a_file_list_that_ends_without_end() {
         let mut reader = Cursor::new(b"objects/0001/record\n".to_vec());
         assert!(read_ssh_file_list(&mut reader).is_err());
+    }
+
+    #[test]
+    fn push_bundle_only_contains_the_current_branch() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        let main_commit = repo.commit_index("main", false).unwrap();
+        repo.set_ref("refs/remotes/origin/main", main_commit)
+            .unwrap();
+
+        repo.branch_create("unrelated").unwrap();
+        repo.checkout("unrelated", false).unwrap();
+        let (other_qname, _) = repo.create_technical_system("other").unwrap();
+        repo.add_all().unwrap();
+        let unrelated_commit = repo.commit_index("unrelated", false).unwrap();
+        let unrelated_object = repo
+            .find_by_qname(&repo.resolve(other_qname).unwrap())
+            .unwrap();
+
+        repo.checkout("main", false).unwrap();
+        repo.create_technical_system("local").unwrap();
+        repo.add_all().unwrap();
+        let local_commit = repo.commit_index("local", false).unwrap();
+
+        let bundle = build_push_bundle(&repo, false).unwrap();
+        assert_eq!(bundle.refs.len(), 1);
+        assert_eq!(bundle.refs[0].branch, "main");
+        assert_eq!(bundle.refs[0].new, local_commit);
+        assert!(
+            bundle
+                .records
+                .iter()
+                .any(|record| record.kind == PackKind::Commit && record.hash == local_commit.0)
+        );
+        assert!(
+            !bundle
+                .records
+                .iter()
+                .any(|record| record.kind == PackKind::Commit && record.hash == unrelated_commit.0)
+        );
+        assert!(!bundle.records.iter().any(|record| {
+            record.kind == PackKind::Object && record.hash == unrelated_object.0
+        }));
     }
 }

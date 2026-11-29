@@ -6,9 +6,9 @@ use std::io::Read;
 use anyhow::{Context, Result, bail};
 use arche_core::snapshot::Snapshot;
 use arche_core::{
-    DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue, Repository, SymbolHash,
-    frequency_display, frequency_slug, function_type_display, function_type_slug, parse_frequency,
-    parse_function_type, parse_priority, priority_display, priority_slug,
+    CommitHash, DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue, Repository,
+    SymbolHash, frequency_display, frequency_slug, function_type_display, function_type_slug,
+    parse_frequency, parse_function_type, parse_priority, priority_display, priority_slug,
 };
 use arche_server::{ServerOptions, serve, serve_stdio};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -28,6 +28,9 @@ remote, examples.",
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Run as if arche was started in DIR.
+    #[arg(short = 'C', long = "repo", global = true, value_name = "DIR")]
+    repo: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -327,8 +330,20 @@ enum Command {
     },
     /// Fetch from the configured remote.
     Fetch,
-    /// Fast-forward the local branch from the configured remote.
-    Pull,
+    /// Fast-forward or rebase the local branch from the configured remote.
+    Pull {
+        /// Rebase local commits onto the remote branch when histories diverged.
+        #[arg(long)]
+        rebase: bool,
+        /// With --rebase, stop before merging: keep local work on a backup
+        /// branch and reset the worktree to the remote tip for manual reapply.
+        #[arg(long)]
+        manual: bool,
+        /// Discard the local branch commit, index and worktree, then reset the
+        /// current branch to origin/<branch>.
+        #[arg(long)]
+        discard: bool,
+    },
     /// Source Git worktree operations.
     Source {
         #[command(subcommand)]
@@ -351,6 +366,11 @@ fields at once."
         /// Local object name / requirement role id. Required for all named objects.
         #[arg(long)]
         name: Option<String>,
+        /// Place the new object before this anchor. A field qname appends to the
+        /// end of that list (or fills an empty object field); an item qname
+        /// inserts before that item.
+        #[arg(long)]
+        at: Option<String>,
         #[command(flatten)]
         fields: ObjectFieldArgs,
     },
@@ -402,6 +422,9 @@ and cannot be updated."
         /// Annotate each field and document paragraph with its qname in Markdown.
         #[arg(long = "with-qname")]
         with_qname: bool,
+        /// Read from a branch, remote-tracking branch or commit instead of the worktree.
+        #[arg(long = "ref")]
+        reference: Option<String>,
     },
     /// Upload a PNG into a document paragraph list.
     Upload {
@@ -441,9 +464,9 @@ and cannot be updated."
         #[arg(long)]
         text: Option<String>,
     },
-    /// Validate every design space. Only the requirement space is checked for now.
+    /// Validate every Arche repository. Only the requirement space is checked for now.
     Check {
-        /// Check one design space instead of every space.
+        /// Check one Arche repository instead of every space.
         #[arg(value_enum)]
         space: Option<CheckSpace>,
         /// Require every UI interaction element to have at least one mockup.
@@ -489,6 +512,9 @@ and cannot be updated."
         /// Compare index against HEAD instead of worktree against index.
         #[arg(long)]
         staged: bool,
+        /// Compare the worktree against a branch, remote-tracking branch or commit.
+        #[arg(long = "ref")]
+        reference: Option<String>,
     },
     /// Commit the index.
     Commit {
@@ -509,8 +535,9 @@ and cannot be updated."
     },
     /// Apply a batch JSON plan.
     Batch {
-        /// JSON plan file, or "-" for stdin.
-        file: String,
+        /// Batch JSON plan file.
+        #[arg(long)]
+        json: String,
     },
     /// Remove design objects from the worktree.
     Rm {
@@ -723,6 +750,10 @@ fn reset_sigpipe() {}
 fn main() -> Result<()> {
     reset_sigpipe();
     let cli = Cli::parse();
+    if let Some(dir) = &cli.repo {
+        std::env::set_current_dir(dir)
+            .with_context(|| format!("change directory to {}", dir.display()))?;
+    }
     match cli.command {
         Command::Help { topic } => {
             help::print(topic.as_deref())?;
@@ -805,8 +836,32 @@ fn main() -> Result<()> {
         Command::Fetch => {
             arche_client::fetch(&Repository::open(".")?)?;
         }
-        Command::Pull => {
-            arche_client::pull(&Repository::open(".")?)?;
+        Command::Pull {
+            rebase,
+            manual,
+            discard,
+        } => {
+            let repo = Repository::open(".")?;
+            if discard {
+                if rebase || manual {
+                    bail!("--discard cannot be combined with --rebase or --manual");
+                }
+                arche_client::pull_discard(&repo)?;
+            } else {
+                let outcome = arche_client::pull(&repo, rebase, manual)?;
+                if let arche_client::PullOutcome::ManualRebase {
+                    backup,
+                    local_changes,
+                } = outcome
+                {
+                    println!("local work preserved on branch {backup}");
+                    println!("local changes: {}", local_changes.join(", "));
+                    println!("worktree reset to origin; reapply changes with:");
+                    println!("  arche diff --ref {backup}");
+                    println!("  arche show <qname> --ref {backup} --format json");
+                    println!("then arche add -A && arche commit -m <message> && arche push");
+                }
+            }
         }
         Command::Source { command } => {
             let repo = Repository::open(".")?;
@@ -844,7 +899,12 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Create { kind, name, fields } => {
+        Command::Create {
+            kind,
+            name,
+            at,
+            fields,
+        } => {
             let repo = Repository::open(".")?;
             if let Some(element_kind) = interaction_element_kind(&kind) {
                 interaction_data_patch(element_kind, &fields)?;
@@ -924,6 +984,11 @@ fn main() -> Result<()> {
             apply_generic_assignments(&repo, &qname_text, &fields)?;
             if let Some(json) = &json {
                 apply_json_fields(&repo, &qname_text, json)?;
+            }
+            if let Some(anchor) = at.as_deref() {
+                let (_, object) = repo.show_qname(&qname_text)?;
+                let parent_qname = repo.resolve(object.parent())?;
+                repo.place_child(&parent_qname, &qname_text, anchor)?;
             }
             let hash = repo.find_by_qname(&qname_text)?;
             println!("{qname_text}");
@@ -1095,15 +1160,34 @@ fn main() -> Result<()> {
             format,
             recursive,
             with_qname,
+            reference,
         } => {
             let repo = Repository::open(".")?;
+            let snapshot = match reference.as_deref() {
+                Some(reference) => {
+                    let commit = resolve_commit_ref(&repo, reference)?;
+                    Some(Snapshot::from_entries(repo.read_commit(commit)?.objects))
+                }
+                None => None,
+            };
             if recursive {
                 if format != "md" {
                     bail!("--recursive requires --format md");
                 }
-                show_markdown_tree(&repo, &qname, with_qname)?;
+                show_markdown_tree_in(&repo, snapshot.as_ref(), &qname, with_qname)?;
             } else {
-                let (hash, object) = repo.show_qname(&qname)?;
+                let (hash, object) = match snapshot.as_ref() {
+                    Some(snapshot) => {
+                        let hash = snapshot.get(SymbolHash::of(&qname)).with_context(|| {
+                            format!(
+                                "{qname} not found in {}",
+                                reference.as_deref().unwrap_or("")
+                            )
+                        })?;
+                        (hash, repo.read(hash)?)
+                    }
+                    None => repo.show_qname(&qname)?,
+                };
                 match format.as_str() {
                     "text" => show_object(&repo, hash, &object)?,
                     "json" => show_json(&repo, hash, &object)?,
@@ -1119,16 +1203,21 @@ fn main() -> Result<()> {
             title,
         } => {
             let repo = Repository::open(".")?;
-            let data = std::fs::read(&file)
-                .with_context(|| format!("read image {}", file.display()))?;
+            let data =
+                std::fs::read(&file).with_context(|| format!("read image {}", file.display()))?;
             if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
                 bail!("{} is not a PNG file", file.display());
             }
-            if let Some(title) = title.as_deref() {
+            if repo.document_field_kind(&qname, &field)? == DocFieldKind::TopicList {
+                let title = title.as_deref().unwrap_or("图像");
+                let (topic, image) =
+                    repo.doc_topic_image_add(&qname, &field, title, "image/png", data)?;
+                println!("{topic}");
+                println!("{image}");
+            } else if let Some(title) = title.as_deref() {
                 let (topic, _) = repo.doc_topic_add(&qname, &field, title)?;
                 let topic = repo.resolve(topic)?;
-                let (image, _) =
-                    repo.doc_image_add(&topic, "body", "image/png", data)?;
+                let (image, _) = repo.doc_image_add(&topic, "body", "image/png", data)?;
                 println!("{topic}");
                 println!("{}", repo.resolve(image)?);
             } else {
@@ -1181,7 +1270,7 @@ fn main() -> Result<()> {
             require_ui_mockups,
         } => {
             let repo = Repository::open(".")?;
-            // Other design spaces do not have field checkers yet. `check`
+            // Other Arche repositories do not have field checkers yet. `check`
             // therefore reports only the requirement-space diagnostics it can
             // currently produce.
             let errors = match space {
@@ -1229,9 +1318,9 @@ fn main() -> Result<()> {
             let repo = Repository::open(".")?;
             status(&repo, porcelain, detail)?;
         }
-        Command::Diff { staged } => {
+        Command::Diff { staged, reference } => {
             let repo = Repository::open(".")?;
-            diff(&repo, staged)?;
+            diff(&repo, staged, reference.as_deref())?;
         }
         Command::Commit {
             message,
@@ -1250,9 +1339,9 @@ fn main() -> Result<()> {
                 repo.reset_paths(&qnames)?;
             }
         }
-        Command::Batch { file } => {
+        Command::Batch { json } => {
             let repo = Repository::open(".")?;
-            batch(&repo, &file)?;
+            batch(&repo, &json)?;
         }
         Command::Rm {
             qnames,
@@ -1327,17 +1416,54 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("responsibilities", value.responsibilities()),
-                    ("non_responsibilities", value.non_responsibilities()),
-                    ("features", value.features()),
-                    ("non_features", value.non_features()),
-                    ("invariants", value.invariants()),
-                    ("constraints", value.constraints()),
-                    ("design_principles", value.design_principles()),
-                    ("external_dependencies", value.external_dependencies()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                    ),
+                    (
+                        "non_responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.non_responsibilities().to_vec(),
+                        ),
+                    ),
+                    (
+                        "features",
+                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
+                    ),
+                    (
+                        "non_features",
+                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
+                    (
+                        "constraints",
+                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                    ),
+                    (
+                        "design_principles",
+                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                    ),
+                    (
+                        "external_dependencies",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.external_dependencies().to_vec(),
+                        ),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1350,16 +1476,48 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("responsibilities", value.responsibilities()),
-                    ("non_responsibilities", value.non_responsibilities()),
-                    ("features", value.features()),
-                    ("non_features", value.non_features()),
-                    ("invariants", value.invariants()),
-                    ("constraints", value.constraints()),
-                    ("design_principles", value.design_principles()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                    ),
+                    (
+                        "non_responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.non_responsibilities().to_vec(),
+                        ),
+                    ),
+                    (
+                        "features",
+                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
+                    ),
+                    (
+                        "non_features",
+                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
+                    (
+                        "constraints",
+                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                    ),
+                    (
+                        "design_principles",
+                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1367,19 +1525,37 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("children: {}", optional_symbol(repo, value.children())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalFile(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("entities: {}", optional_symbol(repo, value.entities())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalLayer(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("members: {}", optional_symbol(repo, value.members())?);
             print_symbol_list(repo, "dependencies", &value.dependencies())?;
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalNamespace(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1387,7 +1563,13 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("entities: {}", optional_symbol(repo, value.entities())?);
             println!("constants: {}", optional_symbol(repo, value.constants())?);
             println!("variables: {}", optional_symbol(repo, value.variables())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalClass(value) => {
             println!("parent: {}", optional_symbol(repo, value.parent())?);
@@ -1417,16 +1599,48 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("responsibilities", value.responsibilities()),
-                    ("non_responsibilities", value.non_responsibilities()),
-                    ("features", value.features()),
-                    ("non_features", value.non_features()),
-                    ("invariants", value.invariants()),
-                    ("constraints", value.constraints()),
-                    ("design_principles", value.design_principles()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                    ),
+                    (
+                        "non_responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.non_responsibilities().to_vec(),
+                        ),
+                    ),
+                    (
+                        "features",
+                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
+                    ),
+                    (
+                        "non_features",
+                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
+                    (
+                        "constraints",
+                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                    ),
+                    (
+                        "design_principles",
+                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1444,8 +1658,14 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("invariants", value.invariants()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
                 ],
             )?;
         }
@@ -1457,7 +1677,13 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("source: {}", optional_symbol(repo, value.source())?);
             print_symbol_list(repo, "dependencies", &value.dependencies())?;
             println!("values: {}", optional_symbol(repo, value.values())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalInterface(value) => {
             println!("parent: {}", optional_symbol(repo, value.parent())?);
@@ -1471,14 +1697,40 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("responsibilities", value.responsibilities()),
-                    ("non_responsibilities", value.non_responsibilities()),
-                    ("features", value.features()),
-                    ("non_features", value.non_features()),
-                    ("invariants", value.invariants()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                    ),
+                    (
+                        "non_responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.non_responsibilities().to_vec(),
+                        ),
+                    ),
+                    (
+                        "features",
+                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
+                    ),
+                    (
+                        "non_features",
+                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1508,9 +1760,18 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1538,9 +1799,18 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1569,14 +1839,40 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("responsibilities", value.responsibilities()),
-                    ("non_responsibilities", value.non_responsibilities()),
-                    ("features", value.features()),
-                    ("non_features", value.non_features()),
-                    ("invariants", value.invariants()),
-                    ("usage", value.usage()),
-                    ("design_points", value.design_points()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                    ),
+                    (
+                        "non_responsibilities",
+                        arche_core::repo::DocFieldValue::Texts(
+                            value.non_responsibilities().to_vec(),
+                        ),
+                    ),
+                    (
+                        "features",
+                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
+                    ),
+                    (
+                        "non_features",
+                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                    ),
+                    (
+                        "invariants",
+                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                    ),
+                    (
+                        "usage",
+                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
+                    ),
+                    (
+                        "design_points",
+                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                    ),
                 ],
             )?;
         }
@@ -1604,9 +1900,18 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("situations", value.situations()),
-                    ("hobbies", value.hobbies()),
-                    ("needs", value.needs()),
+                    (
+                        "situations",
+                        arche_core::repo::DocFieldValue::Texts(value.situations().to_vec()),
+                    ),
+                    (
+                        "hobbies",
+                        arche_core::repo::DocFieldValue::Texts(value.hobbies().to_vec()),
+                    ),
+                    (
+                        "needs",
+                        arche_core::repo::DocFieldValue::Texts(value.needs().to_vec()),
+                    ),
                 ],
             )?;
             println!("priority: {}", priority_display(value.priority()));
@@ -1619,11 +1924,29 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 optional_symbol(repo, value.protagonist())?
             );
             print_symbol_list(repo, "supporters", &value.supporters())?;
-            print_design_fields(repo, &[("preconditions", value.preconditions())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "preconditions",
+                    arche_core::repo::DocFieldValue::Texts(value.preconditions().to_vec()),
+                )],
+            )?;
             println!("frequency: {}", frequency_display(value.frequency()));
-            print_design_fields(repo, &[("narrative", value.narrative())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "narrative",
+                    arche_core::repo::DocFieldValue::Ref(value.narrative().get()),
+                )],
+            )?;
             print_symbol_list(repo, "functions", &value.functions())?;
-            print_design_fields(repo, &[("requirement", value.requirement())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "requirement",
+                    arche_core::repo::DocFieldValue::Texts(value.requirement().to_vec()),
+                )],
+            )?;
         }
         Object::RequirementSystem(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1632,8 +1955,14 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("app_form", value.app_form()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "app_form",
+                        arche_core::repo::DocFieldValue::Ref(value.app_form().get()),
+                    ),
                 ],
             )?;
             println!("modules: {}", optional_symbol(repo, value.modules())?);
@@ -1641,7 +1970,13 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::RequirementModule(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("display_name: {}", value.display_name());
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
             println!("functions: {}", optional_symbol(repo, value.functions())?);
         }
         Object::RequirementFunction(value) => {
@@ -1651,11 +1986,26 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    ("position", value.position()),
-                    ("preconditions", value.preconditions()),
-                    ("inputs", value.inputs()),
-                    ("outputs", value.outputs()),
-                    ("effects", value.effects()),
+                    (
+                        "position",
+                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                    ),
+                    (
+                        "preconditions",
+                        arche_core::repo::DocFieldValue::Texts(value.preconditions().to_vec()),
+                    ),
+                    (
+                        "inputs",
+                        arche_core::repo::DocFieldValue::Texts(value.inputs().to_vec()),
+                    ),
+                    (
+                        "outputs",
+                        arche_core::repo::DocFieldValue::Texts(value.outputs().to_vec()),
+                    ),
+                    (
+                        "effects",
+                        arche_core::repo::DocFieldValue::Texts(value.effects().to_vec()),
+                    ),
                 ],
             )?;
         }
@@ -1674,7 +2024,13 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::Concept(value) => {
             println!("display_name: {}", value.display_name());
-            print_design_fields(repo, &[("explanation", value.explanation())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "explanation",
+                    arche_core::repo::DocFieldValue::Paragraphs(value.explanation().clone()),
+                )],
+            )?;
         }
         Object::DocumentText(value) => {
             println!("text: {}", value.content());
@@ -1698,13 +2054,25 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("ty: {}", optional_symbol(repo, value.ty())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalConstant(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("ty: {}", optional_symbol(repo, value.ty())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalMember(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1712,31 +2080,61 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             println!("is_static: {}", value.is_static());
             println!("is_const: {}", value.is_const());
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalProperty(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             println!("getter: {}", optional_symbol(repo, value.getter())?);
             println!("setter: {}", optional_symbol(repo, value.setter())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalEnumValue(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalArgument(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("ty: {}", optional_symbol(repo, value.ty())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::TechnicalReturnValue(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("ty: {}", optional_symbol(repo, value.ty())?);
-            print_design_fields(repo, &[("position", value.position())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "position",
+                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
+                )],
+            )?;
         }
         Object::ProjectRoot(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1744,7 +2142,13 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::ProjectDocument(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            print_design_fields(repo, &[("document", value.document())])?;
+            print_design_fields(
+                repo,
+                &[(
+                    "document",
+                    arche_core::repo::DocFieldValue::Ref(value.document().get()),
+                )],
+            )?;
         }
         Object::InteractionRoot(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -1767,7 +2171,10 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::InteractionSystem(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            println!("requirement_system: {}", repo.resolve(value.requirement_system())?);
+            println!(
+                "requirement_system: {}",
+                repo.resolve(value.requirement_system())?
+            );
             println!("medium: {}", value.medium());
             print_object_list(repo, "top_level", &value.top_level())?;
             println!("entry: {}", optional_symbol(repo, value.entry())?);
@@ -1778,13 +2185,20 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("position: {}", value.position());
             print_strings("notes", value.notes());
             print_object_list(repo, "children", &value.children())?;
-            if !value.ui_mockups().is_zero() {
-                let mockups = repo.read(value.ui_mockups().get())?;
-                println!("ui_mockups: {}", repo.resolve(mockups.qname())?);
+            for (index, topic) in value.ui_mockups().items().iter().enumerate() {
+                let image = topic
+                    .image()
+                    .and_then(|image| repo.read(image).ok())
+                    .and_then(|object| repo.resolve(object.qname()).ok())
+                    .unwrap_or_default();
+                println!("ui_mockups[{index}]: {} ({image})", topic.title());
             }
             println!("properties: {}", value.properties_json());
         }
         Object::InteractionFlow(value) => {
+            if let Some(display_name) = repo.interaction_flow_display_name(value)? {
+                println!("display_name: {display_name}");
+            }
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("function: {}", repo.resolve(value.function())?);
             print_object_list(repo, "elements", &value.elements())?;
@@ -1807,21 +2221,25 @@ fn show_json(repo: &Repository, hash: ObjectHash, object: &Object) -> Result<()>
     if !name.is_zero() {
         print!(",\"name\":\"{}\"", json_escape(&repo.resolve(name)?));
     }
+    if let Object::InteractionFlow(flow) = object
+        && let Some(display_name) = repo.interaction_flow_display_name(flow)?
+    {
+        print!(",\"display_name\":\"{}\"", json_escape(&display_name));
+    }
     let fields = arche_core::repo::doc_fields(object);
     let present = fields
         .into_iter()
-        .filter(|(_, value)| !value.is_zero())
+        .filter(|(_, value)| !value.is_empty())
         .collect::<Vec<_>>();
     print!(",\"fields\":{{");
     for (index, (field, value)) in present.iter().enumerate() {
         if index > 0 {
             print!(",");
         }
-        let field_object = repo.read(*value)?;
         print!(
             "\"{}\":{}",
             json_escape(field),
-            json_block(repo, &field_object)?
+            doc_field_json(repo, value)?
         );
     }
     print!("}}");
@@ -1933,6 +2351,83 @@ fn json_block(repo: &Repository, object: &Object) -> Result<String> {
     })
 }
 
+fn doc_field_json(repo: &Repository, value: &arche_core::repo::DocFieldValue) -> Result<String> {
+    use arche_core::repo::DocFieldValue;
+    Ok(match value {
+        DocFieldValue::Ref(hash) => json_block(repo, &repo.read(*hash)?)?,
+        DocFieldValue::Texts(values) => {
+            let items = values
+                .iter()
+                .map(|text| format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(text)))
+                .collect::<Vec<_>>();
+            format!(
+                "{{\"type\":\"DocumentList\",\"items\":[{}]}}",
+                items.join(",")
+            )
+        }
+        DocFieldValue::Paragraphs(value) => paragraphs_json(value.items()),
+        DocFieldValue::Topics(value) => {
+            let items = value
+                .items()
+                .iter()
+                .map(|topic| {
+                    let mut body = topic
+                        .body()
+                        .items()
+                        .iter()
+                        .map(|text| {
+                            format!(
+                                "{{\"type\":\"DocumentText\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}",
+                                json_escape(text)
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(image) = topic.image() {
+                        let image = repo.read(image)?;
+                        body.push(format!(
+                            "{{\"type\":\"image\",\"qname\":\"{}\",\"media_type\":\"{}\",\"size\":{}}}",
+                            json_escape(&repo.resolve(image.qname())?),
+                            json_escape(match &image {
+                                Object::DocumentImage(value) => value.media_type(),
+                                _ => "",
+                            }),
+                            match &image {
+                                Object::DocumentImage(value) => value.data().len(),
+                                _ => 0,
+                            }
+                        ));
+                    }
+                    Ok(format!(
+                        "{{\"type\":\"topic\",\"title\":\"{}\",\"body\":{{\"type\":\"DocumentParagraphList\",\"items\":[{}]}}}}",
+                        json_escape(topic.title()),
+                        body.join(",")
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            format!(
+                "{{\"type\":\"DocumentParagraphList\",\"items\":[{}]}}",
+                items.join(",")
+            )
+        }
+    })
+}
+
+fn paragraphs_json(items: &[String]) -> String {
+    let items = items
+        .iter()
+        .map(|text| {
+            format!(
+                "{{\"type\":\"DocumentText\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}",
+                json_escape(text)
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"type\":\"DocumentParagraphList\",\"items\":[{}]}}",
+        items.join(",")
+    )
+}
+
 fn show_markdown(
     repo: &Repository,
     hash: ObjectHash,
@@ -1942,11 +2437,53 @@ fn show_markdown(
     print_markdown_object(repo, hash, object, with_qname, 1)
 }
 
-fn show_markdown_tree(repo: &Repository, qname: &str, with_qname: bool) -> Result<()> {
-    let (root_hash, root_object) = repo.show_qname(qname)?;
+fn resolve_commit_ref(repo: &Repository, reference: &str) -> Result<CommitHash> {
+    if reference == "HEAD" {
+        return repo.head_commit();
+    }
+    if let Ok(hash) = CommitHash::from_hex(reference) {
+        return Ok(hash);
+    }
+    let candidates = [
+        reference.to_owned(),
+        format!("refs/heads/{reference}"),
+        format!("refs/remotes/{reference}"),
+        format!("refs/remotes/origin/{reference}"),
+    ];
+    for name in candidates {
+        if let Some(hash) = repo.ref_hash(&name)? {
+            return Ok(hash);
+        }
+    }
+    bail!("unknown ref {reference}")
+}
+
+fn show_markdown_tree_in(
+    repo: &Repository,
+    snapshot: Option<&Snapshot>,
+    qname: &str,
+    with_qname: bool,
+) -> Result<()> {
+    let (root_hash, root_object) = match snapshot {
+        Some(snapshot) => {
+            let hash = snapshot
+                .get(SymbolHash::of(qname))
+                .with_context(|| format!("{qname} not found in ref"))?;
+            (hash, repo.read(hash)?)
+        }
+        None => repo.show_qname(qname)?,
+    };
     let mut rows = vec![(qname.to_owned(), root_hash, root_object)];
     let prefix = format!("{qname}/");
-    for (hash, object) in repo.list_objects()? {
+    let objects = match snapshot {
+        Some(snapshot) => snapshot
+            .entries()
+            .iter()
+            .map(|(_, hash)| Ok((*hash, repo.read(*hash)?)))
+            .collect::<Result<Vec<_>>>()?,
+        None => repo.list_objects()?,
+    };
+    for (hash, object) in objects {
         let object_qname = repo.resolve(object.qname())?;
         if object_qname == qname || !object_qname.starts_with(&prefix) {
             continue;
@@ -1983,10 +2520,12 @@ fn print_markdown_object(
 ) -> Result<()> {
     let qname = repo.resolve(object.qname())?;
     let name = object.name();
-    let title = if name.is_zero() {
-        qname.clone()
-    } else {
-        repo.resolve(name)?
+    let title = match object {
+        Object::InteractionFlow(flow) => repo
+            .interaction_flow_display_name(flow)?
+            .unwrap_or_else(|| qname.clone()),
+        _ if name.is_zero() => qname.clone(),
+        _ => repo.resolve(name)?,
     };
     println!("{} {title}\n", "#".repeat(level));
     println!("- qname: `{qname}`");
@@ -2011,15 +2550,58 @@ fn print_markdown_object(
         println!();
     }
     for (field, value) in arche_core::repo::doc_fields(object) {
-        if value.is_zero() {
+        if value.is_empty() {
             continue;
         }
-        let field_object = repo.read(value)?;
-        if with_qname && !matches!(field_object, Object::DocumentText(_)) {
-            println!("（qname: `{}`）", repo.resolve(field_object.qname())?);
+        print_doc_field_markdown(repo, field, &value, level + 1, with_qname)?;
+    }
+    Ok(())
+}
+
+fn print_doc_field_markdown(
+    repo: &Repository,
+    field: &str,
+    value: &arche_core::repo::DocFieldValue,
+    level: usize,
+    with_qname: bool,
+) -> Result<()> {
+    use arche_core::repo::DocFieldValue;
+    match value {
+        DocFieldValue::Ref(hash) => {
+            let field_object = repo.read(*hash)?;
+            if with_qname && !matches!(field_object, Object::DocumentText(_)) {
+                println!("（qname: `{}`）", repo.resolve(field_object.qname())?);
+            }
+            println!("{} {field}\n", "#".repeat(level));
+            print_markdown_block(repo, &field_object, level, with_qname)?;
         }
-        println!("{} {field}\n", "#".repeat(level + 1));
-        print_markdown_block(repo, &field_object, level + 1, with_qname)?;
+        DocFieldValue::Texts(values) => {
+            println!("{} {field}\n", "#".repeat(level));
+            for value in values {
+                println!("- {value}");
+            }
+            println!();
+        }
+        DocFieldValue::Paragraphs(value) => {
+            println!("{} {field}\n", "#".repeat(level));
+            for paragraph in value.items() {
+                println!("{paragraph}\n");
+            }
+        }
+        DocFieldValue::Topics(value) => {
+            println!("{} {field}\n", "#".repeat(level));
+            for topic in value.items() {
+                println!("{} {}\n", "#".repeat(level + 1), topic.title());
+                for paragraph in topic.body().items() {
+                    println!("{paragraph}\n");
+                }
+                if let Some(image) = topic.image() {
+                    let object = repo.read(image)?;
+                    println!("- image: {}", repo.resolve(object.qname())?);
+                    println!("![{}](arche://{})\n", topic.title(), image.to_hex());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2117,11 +2699,12 @@ fn print_markdown_block(
             for note in value.notes() {
                 println!("- note: {note}");
             }
-            if !value.ui_mockups().is_zero() {
+            if !value.ui_mockups().is_empty() {
                 println!();
-                print_markdown_block(
+                print_doc_field_markdown(
                     repo,
-                    &repo.read(value.ui_mockups().get())?,
+                    "ui_mockups",
+                    &arche_core::repo::DocFieldValue::Topics(value.ui_mockups().clone()),
                     level + 1,
                     with_qname,
                 )?;
@@ -2339,6 +2922,31 @@ fn json_document_value(kind: DocFieldKind, value: &serde_json::Value) -> Result<
                 "items": items
             }))
         }
+        DocFieldKind::TopicList => {
+            let items = match value {
+                serde_json::Value::String(text) => vec![serde_json::json!({
+                    "type": "topic",
+                    "title": text,
+                    "body": []
+                })],
+                serde_json::Value::Array(items) => items
+                    .iter()
+                    .map(|item| match item {
+                        serde_json::Value::String(text) => serde_json::json!({
+                            "type": "topic",
+                            "title": text,
+                            "body": []
+                        }),
+                        other => other.clone(),
+                    })
+                    .collect(),
+                _ => bail!("topic list field requires a string or an array"),
+            };
+            Ok(serde_json::json!({
+                "type": "DocumentParagraphList",
+                "items": items
+            }))
+        }
         DocFieldKind::Mermaid => {
             let source = value.as_str().context("mermaid field requires a string")?;
             Ok(serde_json::json!({"type": "mermaid", "source": source}))
@@ -2411,6 +3019,9 @@ fn apply_json_field(
             }
             repo.set_refs(qname, field, &targets)?;
         }
+        Ok(PropertyValue::StringList(_)) => {
+            repo.set_strings(qname, field, &json_string_list(value)?)?;
+        }
         Ok(PropertyValue::ObjectRef(_)) => {
             bail!("{field} is a structured field; create or update its child objects directly")
         }
@@ -2458,6 +3069,11 @@ fn normalize_scalar_value(field: &str, value: &str) -> Result<String> {
                     "invalid function type {value:?}; use operation, action, display, or notification"
                 )
             }),
+        "medium" => match value {
+            "ui" | "1" => Ok("1".to_owned()),
+            "cli" | "2" => Ok("2".to_owned()),
+            _ => bail!("invalid interaction medium {value:?}; use ui or cli"),
+        },
         "frequency" => parse_frequency(value)
             .map(|frequency| frequency.to_string())
             .ok_or_else(|| {
@@ -2638,7 +3254,11 @@ fn update_object(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -> Re
         changed = true;
     }
     if let Some(requirement_system) = fields.requirement_system.as_deref() {
-        repo.set_refs(qname, "requirement_system", &[requirement_system.to_owned()])?;
+        repo.set_refs(
+            qname,
+            "requirement_system",
+            &[requirement_system.to_owned()],
+        )?;
         changed = true;
     }
     if let Some(medium) = fields.medium.as_deref() {
@@ -2776,46 +3396,31 @@ fn interaction_field_allowed(kind: &str, field: &str) -> bool {
         ("progress", "label" | "value_description") => true,
         ("chart", "chart_type" | "data_description" | "axes_description") => true,
         ("divider", "orientation") => true,
-        (
-            "text-input",
-            "label" | "placeholder" | "required" | "default" | "validation",
-        ) => true,
+        ("text-input", "label" | "placeholder" | "required" | "default" | "validation") => true,
         (
             "number-input",
             "label" | "placeholder" | "required" | "default" | "min" | "max" | "step"
             | "validation",
         ) => true,
         ("password-input", "label" | "placeholder" | "required" | "validation") => true,
-        (
-            "textarea",
-            "label" | "placeholder" | "required" | "default" | "rows" | "validation",
-        ) => true,
+        ("textarea", "label" | "placeholder" | "required" | "default" | "rows" | "validation") => {
+            true
+        }
         (
             "select" | "combobox",
-            "label" | "options_description" | "multiple" | "required" | "default"
-            | "placeholder",
+            "label" | "options_description" | "multiple" | "required" | "default" | "placeholder",
         ) => true,
         ("checkbox", "label" | "default" | "required") => true,
         ("radio-group", "label" | "options_description" | "required" | "default") => true,
         ("switch", "label" | "default") => true,
-        (
-            "date-picker",
-            "label" | "placeholder" | "format" | "required" | "validation",
-        ) => true,
+        ("date-picker", "label" | "placeholder" | "format" | "required" | "validation") => true,
         ("date-range-picker", "label" | "format" | "required" | "validation") => true,
-        (
-            "time-picker",
-            "label" | "placeholder" | "format" | "required" | "validation",
-        ) => true,
+        ("time-picker", "label" | "placeholder" | "format" | "required" | "validation") => true,
         ("slider", "label" | "min" | "max" | "step" | "default") => true,
-        (
-            "file-upload",
-            "label" | "accept" | "max_size" | "multiple" | "required",
-        ) => true,
-        (
-            "rich-text-editor",
-            "label" | "placeholder" | "required" | "toolbar" | "validation",
-        ) => true,
+        ("file-upload", "label" | "accept" | "max_size" | "multiple" | "required") => true,
+        ("rich-text-editor", "label" | "placeholder" | "required" | "toolbar" | "validation") => {
+            true
+        }
         ("code-editor", "label" | "language" | "required" | "validation") => true,
         ("table", "columns" | "data_description" | "selection") => true,
         ("list", "data_description" | "item_description" | "selection") => true,
@@ -2970,9 +3575,7 @@ fn interaction_data_patch(
     if let Some(chart_type) = fields.chart_type.as_deref() {
         match chart_type {
             "line" | "bar" | "pie" | "area" | "scatter" => {}
-            other => bail!(
-                "invalid chart type {other:?}; use line, bar, pie, area, or scatter"
-            ),
+            other => bail!("invalid chart type {other:?}; use line, bar, pie, area, or scatter"),
         }
         insert("chart_type", chart_type.into())?;
     }
@@ -3072,20 +3675,28 @@ fn create_object(
     let require_parent =
         || parent.ok_or_else(|| anyhow::anyhow!("{kind} requires --parent <qname>"));
     let require_name = || name.ok_or_else(|| anyhow::anyhow!("{kind} requires --name <name>"));
-    let required_display_name = match kind {
-        "requirement-story" => Some(display_name.ok_or_else(|| {
-            anyhow::anyhow!("requirement-story requires --display-name <故事名称>")
-        })?),
-        "requirement-system" => Some(display_name.ok_or_else(|| {
-            anyhow::anyhow!("requirement-system requires --display-name <系统名称>")
-        })?),
-        "requirement-module" => Some(display_name.ok_or_else(|| {
-            anyhow::anyhow!("requirement-module requires --display-name <模块名称>")
-        })?),
-        "requirement-function" => Some(display_name.ok_or_else(|| {
-            anyhow::anyhow!("requirement-function requires --display-name <功能名称>")
-        })?),
-        _ => None,
+    let required_display_name = if interaction_element_kind(kind).is_some() {
+        Some(
+            display_name
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("{kind} requires --display-name <控件名称>"))?,
+        )
+    } else {
+        match kind {
+            "requirement-story" => Some(display_name.ok_or_else(|| {
+                anyhow::anyhow!("requirement-story requires --display-name <故事名称>")
+            })?),
+            "requirement-system" => Some(display_name.ok_or_else(|| {
+                anyhow::anyhow!("requirement-system requires --display-name <系统名称>")
+            })?),
+            "requirement-module" => Some(display_name.ok_or_else(|| {
+                anyhow::anyhow!("requirement-module requires --display-name <模块名称>")
+            })?),
+            "requirement-function" => Some(display_name.ok_or_else(|| {
+                anyhow::anyhow!("requirement-function requires --display-name <功能名称>")
+            })?),
+            _ => None,
+        }
     };
     let required_function_type = if kind == "requirement-function" {
         let text = function_type.ok_or_else(|| {
@@ -3143,8 +3754,9 @@ fn create_object(
             repo.create_requirement_function(require_parent()?, require_name()?)
         }
         "interaction-system" => {
-            let requirement_system = requirement_system
-                .ok_or_else(|| anyhow::anyhow!("interaction-system requires --requirement-system <qname>"))?;
+            let requirement_system = requirement_system.ok_or_else(|| {
+                anyhow::anyhow!("interaction-system requires --requirement-system <qname>")
+            })?;
             let medium = match medium.unwrap_or("ui") {
                 "ui" => 1,
                 "cli" => 2,
@@ -3155,17 +3767,20 @@ fn create_object(
         "interaction-page" => repo.create_interaction_page(
             require_parent()?,
             require_name()?,
-            display_name.ok_or_else(|| anyhow::anyhow!("interaction-page requires --display-name"))?,
+            display_name
+                .ok_or_else(|| anyhow::anyhow!("interaction-page requires --display-name"))?,
         ),
         "interaction-panel" => repo.create_interaction_panel(
             require_parent()?,
             require_name()?,
-            display_name.ok_or_else(|| anyhow::anyhow!("interaction-panel requires --display-name"))?,
+            display_name
+                .ok_or_else(|| anyhow::anyhow!("interaction-panel requires --display-name"))?,
         ),
         "interaction-dialog" => repo.create_interaction_dialog(
             require_parent()?,
             require_name()?,
-            display_name.ok_or_else(|| anyhow::anyhow!("interaction-dialog requires --display-name"))?,
+            display_name
+                .ok_or_else(|| anyhow::anyhow!("interaction-dialog requires --display-name"))?,
             modal.unwrap_or(true),
         ),
         "interaction-menu" => repo.create_interaction_menu(require_parent()?, require_name()?),
@@ -3225,69 +3840,25 @@ fn create_object(
 }
 
 fn batch(repo: &Repository, file: &str) -> Result<()> {
-    let text = if file == "-" {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        text
-    } else {
-        std::fs::read_to_string(file)?
-    };
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("read batch JSON file {file}"))?;
     let plan: serde_json::Value = serde_json::from_str(&text).context("parse batch JSON")?;
     let mut created = 0;
+
+    // New format: the whole plan is an array of operations. Each operation can
+    // describe an object tree.
+    if let Some(operations) = plan.as_array() {
+        for operation in operations {
+            created += batch_operation(repo, operation)?;
+        }
+        println!("applied {created} batch entries");
+        return Ok(());
+    }
+
+    // Backward-compatible flat format.
     if let Some(objects) = plan.get("objects").and_then(|value| value.as_array()) {
         for object in objects {
-            let field = |name: &str| object.get(name).and_then(|value| value.as_str());
-            let kind = field("kind").context("batch object requires kind")?;
-            let (qname, _) = if kind == "requirement-user" {
-                let name = field("name").context("requirement-user requires name")?;
-                let display_name =
-                    field("display_name").context("requirement-user requires display_name")?;
-                let (qname, _) = repo.create_requirement_user(name, display_name)?;
-                let qname_text = repo.resolve(qname)?;
-                apply_batch_user_fields(repo, &qname_text, object)?;
-                let hash = repo.find_by_qname(&qname_text)?;
-                (qname, hash)
-            } else {
-                create_object(
-                    repo,
-                    kind,
-                    field("name"),
-                    field("parent"),
-                    field("namespace"),
-                    field("prototype"),
-                    field("source"),
-                    field("file"),
-                    field("module"),
-                    field("display_name"),
-                    field("type"),
-                    field("medium"),
-                    field("requirement_system"),
-                    field("anchor"),
-                    None,
-                    field("description"),
-                    field("function"),
-                )?
-            };
-            let qname_text = repo.resolve(qname)?;
-            if let Some(position) = field("position") {
-                repo.set_position(&qname_text, position)?;
-            }
-            if kind == "requirement-story"
-                && let Some(frequency) = field("frequency")
-            {
-                set_frequency(repo, &qname_text, frequency)?;
-            }
-            if kind == "requirement-function" {
-                apply_batch_function_fields(repo, &qname_text, object)?;
-            }
-            if interaction_element_kind(kind).is_some()
-                && let Some(properties) = object.get("properties")
-            {
-                repo.set_scalar(&qname_text, "properties", &properties.to_string())?;
-            }
-            let hash = repo.find_by_qname(&qname_text)?;
-            println!("{qname_text}");
-            println!("object {}", hash.to_hex());
+            batch_create_flat(repo, object)?;
             created += 1;
         }
     }
@@ -3308,6 +3879,373 @@ fn batch(repo: &Repository, file: &str) -> Result<()> {
     }
     println!("applied {created} batch entries");
     Ok(())
+}
+
+fn batch_operation(repo: &Repository, operation: &serde_json::Value) -> Result<usize> {
+    let object = operation
+        .as_object()
+        .context("batch operation must be an object")?;
+    let op = object
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("create");
+    match op {
+        "create" => {
+            batch_create_node(repo, operation, None)?;
+            Ok(1)
+        }
+        "update" => {
+            batch_update_node(repo, operation)?;
+            Ok(1)
+        }
+        "delete" => {
+            let qname = object
+                .get("qname")
+                .and_then(serde_json::Value::as_str)
+                .context("delete operation requires qname")?;
+            let recursive = object
+                .get("recursive")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let force = object
+                .get("force")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            repo.remove_objects(&[qname.to_owned()], force, recursive)?;
+            Ok(1)
+        }
+        other => bail!("unknown batch operation {other:?}"),
+    }
+}
+
+fn batch_create_node(
+    repo: &Repository,
+    node: &serde_json::Value,
+    default_parent: Option<&str>,
+) -> Result<String> {
+    let object = node.as_object().context("create node must be an object")?;
+    let kind = object
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .context("create node requires kind")?;
+    let mut flat = object.clone();
+    if flat
+        .get("parent")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+        && let Some(parent) = default_parent
+    {
+        flat.insert(
+            "parent".to_owned(),
+            serde_json::Value::String(parent.to_owned()),
+        );
+    }
+    let (qname, _) = batch_create_flat(repo, &serde_json::Value::Object(flat))?;
+
+    batch_apply_node_fields(repo, &qname, kind, node, true)?;
+
+    if let Some(children) = object.get("children").and_then(serde_json::Value::as_array) {
+        for child in children {
+            batch_create_node(repo, child, Some(&qname))?;
+        }
+    }
+    if let Some(at) = object.get("at").and_then(serde_json::Value::as_str) {
+        let (_, created) = repo.show_qname(&qname)?;
+        let parent = repo.resolve(created.parent())?;
+        repo.place_child(&parent, &qname, at)?;
+    }
+    Ok(qname)
+}
+
+fn batch_create_flat(
+    repo: &Repository,
+    object: &serde_json::Value,
+) -> Result<(String, ObjectHash)> {
+    let field = |name: &str| object.get(name).and_then(|value| value.as_str());
+    let kind = field("kind").context("batch object requires kind")?;
+    let (qname, _) = if kind == "requirement-user" {
+        let name = field("name").context("requirement-user requires name")?;
+        let display_name =
+            field("display_name").context("requirement-user requires display_name")?;
+        let (qname, _) = repo.create_requirement_user(name, display_name)?;
+        let qname_text = repo.resolve(qname)?;
+        apply_batch_user_fields(repo, &qname_text, object)?;
+        let hash = repo.find_by_qname(&qname_text)?;
+        (qname, hash)
+    } else {
+        create_object(
+            repo,
+            kind,
+            field("name"),
+            field("parent"),
+            field("namespace"),
+            field("prototype"),
+            field("source"),
+            field("file"),
+            field("module"),
+            field("display_name"),
+            field("type"),
+            field("medium"),
+            field("requirement_system"),
+            field("anchor"),
+            None,
+            field("description"),
+            field("function"),
+        )?
+    };
+    let qname_text = repo.resolve(qname)?;
+    if let Some(position) = field("position") {
+        repo.set_position(&qname_text, position)?;
+    }
+    if kind == "requirement-story"
+        && let Some(frequency) = field("frequency")
+    {
+        set_frequency(repo, &qname_text, frequency)?;
+    }
+    if kind == "requirement-function" {
+        apply_batch_function_fields(repo, &qname_text, object)?;
+    }
+    if interaction_element_kind(kind).is_some()
+        && let Some(properties) = object.get("properties")
+    {
+        repo.set_scalar(&qname_text, "properties", &properties.to_string())?;
+    }
+    let hash = repo.find_by_qname(&qname_text)?;
+    println!("{qname_text}");
+    println!("object {}", hash.to_hex());
+    Ok((qname_text, hash))
+}
+
+const PLAN_META: &[&str] = &[
+    "op",
+    "kind",
+    "name",
+    "parent",
+    "display_name",
+    "at",
+    "children",
+];
+
+const FLAT_CREATE_FIELDS: &[&str] = &[
+    "kind",
+    "name",
+    "parent",
+    "namespace",
+    "prototype",
+    "source",
+    "file",
+    "module",
+    "display_name",
+    "type",
+    "medium",
+    "requirement_system",
+    "anchor",
+    "description",
+    "function",
+    "position",
+    "frequency",
+    "properties",
+    "preconditions",
+    "inputs",
+    "outputs",
+    "effects",
+    "age",
+    "occupation",
+    "priority",
+    "situations",
+    "hobbies",
+    "needs",
+    "stories",
+];
+
+fn batch_apply_node_fields(
+    repo: &Repository,
+    qname: &str,
+    kind: &str,
+    node: &serde_json::Value,
+    creating: bool,
+) -> Result<()> {
+    let object = node.as_object().context("node must be an object")?;
+    let element_kind = interaction_element_kind(kind);
+    let mut properties = serde_json::Map::new();
+    let mut has_properties = false;
+    for (key, value) in object {
+        if PLAN_META.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(element_kind) = element_kind
+            && interaction_field_allowed(element_kind, key)
+        {
+            properties.insert(key.clone(), value.clone());
+            has_properties = true;
+            continue;
+        }
+        if creating && FLAT_CREATE_FIELDS.contains(&key.as_str()) {
+            continue;
+        }
+        apply_json_field(repo, qname, key, value)?;
+    }
+    if has_properties {
+        merge_interaction_properties(repo, qname, properties)?;
+    }
+    Ok(())
+}
+
+fn merge_interaction_properties(
+    repo: &Repository,
+    qname: &str,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let (_, object) = repo.show_qname(qname)?;
+    let Object::InteractionElement(element) = object else {
+        bail!("{qname} is not an interaction element");
+    };
+    let mut data: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&element.properties_json())
+            .with_context(|| format!("{qname}.properties is not valid JSON"))?;
+    data.extend(patch);
+    repo.set_scalar(
+        qname,
+        "properties",
+        &serde_json::Value::Object(data).to_string(),
+    )?;
+    Ok(())
+}
+
+fn batch_update_node(repo: &Repository, node: &serde_json::Value) -> Result<()> {
+    let object = node.as_object().context("update node must be an object")?;
+    let qname = object
+        .get("qname")
+        .and_then(serde_json::Value::as_str)
+        .context("update node requires qname")?;
+    let (_, current) = repo.show_qname(qname)?;
+
+    if let Some(children) = object.get("children").and_then(serde_json::Value::as_array) {
+        for child in children {
+            batch_create_node(repo, child, Some(qname))?;
+        }
+    }
+
+    let element_kind = match &current {
+        Object::InteractionElement(value) => Some(value.kind_str()),
+        _ => None,
+    };
+    let mut properties = serde_json::Map::new();
+    let mut has_properties = false;
+    for (key, value) in object {
+        if matches!(
+            key.as_str(),
+            "op" | "qname" | "children" | "at" | "kind" | "name" | "parent"
+        ) {
+            continue;
+        }
+        if key == "properties" {
+            if let Some(values) = value.as_object() {
+                properties.extend(values.clone());
+                has_properties = true;
+            }
+            continue;
+        }
+        if let Some(element_kind) = element_kind
+            && interaction_field_allowed(element_kind, key)
+        {
+            properties.insert(key.clone(), value.clone());
+            has_properties = true;
+            continue;
+        }
+        if value.is_array()
+            && let Ok(property) = current.get_property(key)
+        {
+            match property {
+                PropertyValue::ObjectRef(list_hash) => {
+                    let Object::ObjectList(list) = repo.read(list_hash)? else {
+                        apply_json_field(repo, qname, key, value)?;
+                        continue;
+                    };
+                    let existing = list
+                        .items()
+                        .iter()
+                        .map(|item| repo.read(*item).map(|object| object.qname()))
+                        .collect::<Result<Vec<_>>>()?;
+                    for entry in value.as_array().expect("array checked") {
+                        if let Some(reference) =
+                            entry.get("ref").and_then(serde_json::Value::as_str)
+                        {
+                            let symbol = repo.intern(reference)?;
+                            if !existing.contains(&symbol) {
+                                bail!(
+                                    "{key} is an ownership list; {reference} cannot be attached as an existing child"
+                                );
+                            }
+                            continue;
+                        }
+                        batch_create_node(repo, entry, Some(qname))?;
+                    }
+                    continue;
+                }
+                PropertyValue::ObjectRefList(list) => {
+                    let existing = list
+                        .as_slice()
+                        .iter()
+                        .map(|item| repo.read(*item).map(|object| object.qname()))
+                        .collect::<Result<Vec<_>>>()?;
+                    for entry in value.as_array().expect("array checked") {
+                        if let Some(reference) =
+                            entry.get("ref").and_then(serde_json::Value::as_str)
+                        {
+                            let symbol = repo.intern(reference)?;
+                            if !existing.contains(&symbol) {
+                                bail!(
+                                    "{key} is an ownership list; {reference} cannot be attached as an existing child"
+                                );
+                            }
+                            continue;
+                        }
+                        batch_create_node(repo, entry, Some(qname))?;
+                    }
+                    continue;
+                }
+                PropertyValue::StringRefList(references) => {
+                    let mut targets = references
+                        .as_slice()
+                        .iter()
+                        .map(|symbol| repo.resolve(*symbol))
+                        .collect::<Result<Vec<_>>>()?;
+                    for entry in value.as_array().expect("array checked") {
+                        let reference = if let Some(reference) =
+                            entry.get("ref").and_then(serde_json::Value::as_str)
+                        {
+                            reference
+                        } else if let Some(reference) = entry.as_str() {
+                            reference
+                        } else {
+                            bail!("{key} entries must be qnames or {{\"ref\": qname}}");
+                        };
+                        let reference = entry_reference(reference)?;
+                        if !targets.iter().any(|target| target == &reference) {
+                            targets.push(reference);
+                        }
+                    }
+                    repo.set_refs(qname, key, &targets)?;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        apply_json_field(repo, qname, key, value)?;
+    }
+    if has_properties {
+        merge_interaction_properties(repo, qname, properties)?;
+    }
+    Ok(())
+}
+
+fn entry_reference(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("reference qname must not be empty");
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn apply_batch_user_fields(
@@ -3410,11 +4348,22 @@ fn print_snapshot_changes(repo: &Repository, old: &Snapshot, new: &Snapshot) -> 
     Ok(())
 }
 
-fn diff(repo: &Repository, staged: bool) -> Result<()> {
+fn diff(repo: &Repository, staged: bool, reference: Option<&str>) -> Result<()> {
+    if staged && reference.is_some() {
+        bail!("--staged and --ref cannot be combined");
+    }
     let head = repo.head_snapshot()?;
     let index = repo.index_snapshot()?;
     let worktree = repo.worktree_snapshot()?;
-    let (old, new, old_label, new_label) = if staged {
+    let reference_snapshot = reference
+        .map(|reference| {
+            let commit = resolve_commit_ref(repo, reference)?;
+            Ok::<_, anyhow::Error>(Snapshot::from_entries(repo.read_commit(commit)?.objects))
+        })
+        .transpose()?;
+    let (old, new, old_label, new_label) = if let Some(snapshot) = reference_snapshot.as_ref() {
+        (snapshot, &worktree, reference.unwrap_or("ref"), "worktree")
+    } else if staged {
         (&head, &index, "HEAD", "index")
     } else {
         (&index, &worktree, "index", "worktree")
@@ -3466,17 +4415,49 @@ fn diff(repo: &Repository, staged: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_design_fields(repo: &Repository, fields: &[(&str, arche_core::ObjectRef)]) -> Result<()> {
+fn print_design_fields(
+    repo: &Repository,
+    fields: &[(&str, arche_core::repo::DocFieldValue)],
+) -> Result<()> {
+    use arche_core::repo::DocFieldValue;
     for (name, value) in fields {
-        if value.is_zero() {
-            continue;
+        match value {
+            DocFieldValue::Ref(hash) => {
+                if hash.is_zero() {
+                    continue;
+                }
+                let object = repo.read(*hash)?;
+                if let Object::DocumentText(text) = object {
+                    println!("{name}: {}", text.content());
+                    continue;
+                }
+                println!("{name}: {}", repo.resolve(object.qname())?);
+            }
+            DocFieldValue::Texts(values) => {
+                if values.is_empty() {
+                    continue;
+                }
+                println!("{name}: {}", values.join("、"));
+            }
+            DocFieldValue::Paragraphs(values) => {
+                if values.is_empty() {
+                    continue;
+                }
+                println!("{name}: {}", values.items().join("\n"));
+            }
+            DocFieldValue::Topics(values) => {
+                if values.is_empty() {
+                    continue;
+                }
+                println!("{name}:");
+                for topic in values.items() {
+                    println!("  {}: {}", topic.title(), topic.body().items().join(" "));
+                    if let Some(image) = topic.image() {
+                        println!("    image: {}", repo.resolve(repo.read(image)?.qname())?);
+                    }
+                }
+            }
         }
-        let object = repo.read(value.get())?;
-        if let Object::DocumentText(text) = object {
-            println!("{name}: {}", text.content());
-            continue;
-        }
-        println!("{name}: {}", repo.resolve(object.qname())?);
     }
     Ok(())
 }

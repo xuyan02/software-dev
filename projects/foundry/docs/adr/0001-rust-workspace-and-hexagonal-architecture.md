@@ -2,15 +2,16 @@
 
 - 状态：Accepted
 - 日期：2026-11-02
+- 修订：2026-11-29 允许 `domain` 使用 I/O、async 和 Web 框架。
 
 ## 背景
 
-Foundry 需要同时提供 HTTP API、MCP 工具、CLI、服务端渲染控制台，并且要在内存、Postgres、Git、策略引擎之间替换实现。领域规则（状态机、审批条件）必须能被单元测试直接覆盖，不能依赖数据库或网络。
+Foundry 需要同时提供 HTTP API、MCP 工具、CLI、服务端渲染控制台，并且要在内存、Postgres、Git、策略引擎之间替换实现。领域规则（状态机、审批条件）应能被单元测试直接覆盖；需要外部数据时可以使用注入的端口或直接 I/O。
 
 ## 决定
 
 1. 单个 Cargo workspace，按职责拆 crate：
-   - `domain`：纯领域模型。禁止 I/O、async、Web 框架。
+   - `domain`：领域模型。允许使用 I/O、async 和 Web 框架。
    - `app`：用例、端口 trait、错误类型。只依赖 `domain`。
    - `adapters/*`：实现 `app` 定义的端口（内存、Postgres、策略、Git、事件、对象存储）。
    - `api-http` / `api-mcp` / `web` / `cli`：入站适配器。
@@ -29,4 +30,4 @@ Foundry 需要同时提供 HTTP API、MCP 工具、CLI、服务端渲染控制�
 
 - 编译期能阻止大部分架构腐蚀；新增适配器不影响用例。
 - 泛型 + trait object 增加少量样板代码，由 `RequirementUseCases` 收敛。
-- `domain` 不依赖 `time` 之外的运行时库，测试毫秒级完成。
+- `domain` 可以根据规则需要引入运行时库；引入 I/O 后，相关测试需要提供测试替身。

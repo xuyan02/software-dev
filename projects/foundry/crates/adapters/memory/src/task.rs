@@ -418,7 +418,7 @@ impl TaskDispatcher for InMemoryTaskDispatcher {
         task_id: Uuid,
         command: Option<TaskCommand>,
     ) -> Result<(), TaskDispatchError> {
-        self.store.process_partition(task_id, command)
+        self.store.process_partition(task_id, command).await
     }
 
     async fn dispatch_ready(&self) -> Result<usize, TaskDispatchError> {
@@ -479,7 +479,7 @@ impl TaskDispatcher for InMemoryTaskDispatcher {
         };
         let mut processed = 0;
         for id in ids {
-            match self.store.process_partition(id, None) {
+            match self.store.process_partition(id, None).await {
                 Ok(()) => processed += 1,
                 Err(TaskDispatchError::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -505,18 +505,22 @@ impl InMemoryTaskDispatcher {
 }
 
 impl InMemoryStore {
-    fn process_partition(
+    async fn process_partition(
         &self,
         task_id: Uuid,
         command: Option<TaskCommand>,
     ) -> Result<(), TaskDispatchError> {
-        let mut stored = self.tasks.write().expect("lock poisoned");
         // Work on a copy so a rejected command or a failing workflow leaves no
-        // input row, event or cursor advance behind.
-        let mut state = stored.clone();
-        let mut aggregate = state
-            .aggregate(task_id)
-            .ok_or(TaskDispatchError::NotFound(task_id))?;
+        // input row, event or cursor advance behind. Workflow calls may await,
+        // so the store lock is released before the event loop runs.
+        let (mut state, mut aggregate) = {
+            let stored = self.tasks.read().expect("lock poisoned");
+            let state = stored.clone();
+            let aggregate = state
+                .aggregate(task_id)
+                .ok_or(TaskDispatchError::NotFound(task_id))?;
+            (state, aggregate)
+        };
 
         if let Some(command) = command {
             self.apply_command(&mut state, &mut aggregate, command)?;
@@ -542,8 +546,10 @@ impl InMemoryStore {
                     &*workflow,
                     aggregate,
                     trigger,
+                    None,
                     OffsetDateTime::now_utc(),
                 )
+                .await
                 .map_err(task_error)?;
                 for child in &mut mutation.children {
                     let reference = self
@@ -569,7 +575,7 @@ impl InMemoryStore {
             }
         }
         state.cursors.insert(task_id, last_seq);
-        *stored = state;
+        *self.tasks.write().expect("lock poisoned") = state;
         Ok(())
     }
 

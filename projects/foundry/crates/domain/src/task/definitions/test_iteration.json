@@ -5,11 +5,9 @@
     {"name": "verifier", "kind": "agent", "assignment": "test_iteration"}
   ],
   "vars": {
-    "expected": {"type": "int", "display_name": "Expected test tasks", "initial": -1},
     "done": {"type": "int", "display_name": "Completed test tasks"},
     "failed": {"type": "int", "display_name": "Failed test tasks"},
     "no_work": {"type": "bool", "display_name": "No work"},
-    "did_work": {"type": "bool", "display_name": "Did work"},
     "outcome": {"type": "string", "display_name": "Outcome"}
   },
   "initial_stage": "dispatch",
@@ -17,13 +15,16 @@
     {
       "name": "dispatch",
       "active_roles": ["dispatcher"],
+      "vars": {
+        "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
+      },
       "operations": [
         {
           "name": "dispatched",
           "display_name": "测试任务已创建",
           "description": "已从测试池选批，并创建测试执行任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nexpected = count_children('test_execution')"
+          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -35,8 +36,8 @@
       ],
       "transitions": [
         {"on": "no_work", "to": "waiting"},
-        {"on": "expected > 0", "action": "did_work = true", "to": "working"},
-        {"on": "expected == 0", "to": "waiting"}
+        {"on": "attempted and count_active_children('integration_test') > 0", "to": "working"},
+        {"on": "attempted and count_active_children('integration_test') == 0", "to": "waiting"}
       ]
     },
     {
@@ -64,11 +65,11 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'test_execution' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'test_execution' and event.child.state == 'failed' { failed = failed + 1 }"
+          "action": "if event.child.workflow == 'integration_test' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'integration_test' and event.child.state == 'failed' { failed = failed + 1 }"
         }
       ],
       "transitions": [
-        {"on": "done + failed == expected", "to": "verify"}
+        {"on": "count_active_children('integration_test') == 0", "to": "verify"}
       ]
     },
     {

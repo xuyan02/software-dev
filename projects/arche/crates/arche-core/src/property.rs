@@ -3,17 +3,16 @@ use std::fmt;
 use crate::hash::{GitCommit, ObjectHash, SymbolHash};
 use crate::object::{
     Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentImage, DocumentList,
-    DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectList,
-    ProjectDocument,
-    InteractionElement, InteractionElementData, InteractionElementKind, InteractionFlow,
-    InteractionFlowDirectory, InteractionFlowRoot, InteractionRoot, InteractionSystem,
-    InteractionSystemRoot, ProjectRoot, RequirementFunction,
-    RequirementModule, RequirementRoot,
-    RequirementStory, RequirementSystem, RequirementUser, Root, TechnicalArgument, TechnicalClass,
-    TechnicalConstant, TechnicalDirectory, TechnicalEnum, TechnicalEnumValue, TechnicalFile,
-    TechnicalFunction, TechnicalInterface, TechnicalLayer, TechnicalMember, TechnicalMethod,
-    TechnicalMixin, TechnicalModule, TechnicalNamespace, TechnicalPart, TechnicalProperty,
-    TechnicalReturnValue, TechnicalRoot, TechnicalStruct, TechnicalSystem, TechnicalVariable,
+    DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, InteractionElement,
+    InteractionElementData, InteractionElementKind, InteractionFlow, InteractionFlowDirectory,
+    InteractionFlowRoot, InteractionRoot, InteractionSystem, InteractionSystemRoot, Object,
+    ObjectList, ParagraphList, ProjectDocument, ProjectRoot, RequirementFunction,
+    RequirementModule, RequirementRoot, RequirementStory, RequirementSystem, RequirementUser, Root,
+    TechnicalArgument, TechnicalClass, TechnicalConstant, TechnicalDirectory, TechnicalEnum,
+    TechnicalEnumValue, TechnicalFile, TechnicalFunction, TechnicalInterface, TechnicalLayer,
+    TechnicalMember, TechnicalMethod, TechnicalMixin, TechnicalModule, TechnicalNamespace,
+    TechnicalPart, TechnicalProperty, TechnicalReturnValue, TechnicalRoot, TechnicalStruct,
+    TechnicalSystem, TechnicalVariable, TopicList,
 };
 use crate::refs::{ObjectRefList, StringRefList};
 use crate::source::{SourcePath, SourceSpan};
@@ -27,6 +26,8 @@ pub enum PropertyValue {
     StringRef(SymbolHash),
     StringRefList(StringRefList),
     StringList(Vec<String>),
+    ParagraphList(ParagraphList),
+    TopicList(TopicList),
     ObjectRef(ObjectHash),
     ObjectRefList(ObjectRefList),
     SourcePath(SourcePath),
@@ -43,6 +44,8 @@ impl PropertyValue {
             Self::StringRef(_) => ValueKind::StringRef,
             Self::StringRefList(_) => ValueKind::StringRefList,
             Self::StringList(_) => ValueKind::StringList,
+            Self::ParagraphList(_) => ValueKind::ParagraphList,
+            Self::TopicList(_) => ValueKind::TopicList,
             Self::ObjectRef(_) => ValueKind::ObjectRef,
             Self::ObjectRefList(_) => ValueKind::ObjectRefList,
             Self::SourcePath(_) => ValueKind::SourcePath,
@@ -60,6 +63,8 @@ pub enum ValueKind {
     StringRef,
     StringRefList,
     StringList,
+    ParagraphList,
+    TopicList,
     ObjectRef,
     ObjectRefList,
     SourcePath,
@@ -206,6 +211,38 @@ impl PropertyField for Vec<String> {
     }
 }
 
+impl PropertyField for ParagraphList {
+    fn to_property(&self) -> PropertyValue {
+        PropertyValue::ParagraphList(self.clone())
+    }
+
+    fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
+        match value {
+            PropertyValue::ParagraphList(value) => {
+                *self = value;
+                Ok(())
+            }
+            value => Err(type_mismatch(property, ValueKind::ParagraphList, &value)),
+        }
+    }
+}
+
+impl PropertyField for TopicList {
+    fn to_property(&self) -> PropertyValue {
+        PropertyValue::TopicList(self.clone())
+    }
+
+    fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
+        match value {
+            PropertyValue::TopicList(value) => {
+                *self = value;
+                Ok(())
+            }
+            value => Err(type_mismatch(property, ValueKind::TopicList, &value)),
+        }
+    }
+}
+
 impl PropertyField for InteractionElementKind {
     fn to_property(&self) -> PropertyValue {
         PropertyValue::String(self.as_str().to_owned())
@@ -214,9 +251,8 @@ impl PropertyField for InteractionElementKind {
     fn set_property(&mut self, property: &str, value: PropertyValue) -> Result<(), PropertyError> {
         match value {
             PropertyValue::String(value) => {
-                *self = InteractionElementKind::from_str(&value).ok_or_else(|| {
-                    PropertyError::ValueOutOfRange(property.to_owned())
-                })?;
+                *self = InteractionElementKind::from_str(&value)
+                    .ok_or_else(|| PropertyError::ValueOutOfRange(property.to_owned()))?;
                 Ok(())
             }
             value => Err(type_mismatch(property, ValueKind::String, &value)),
@@ -435,16 +471,16 @@ impl_properties!(TechnicalSystem {
     "constants" => constants : ObjectRef,
     "variables" => variables : ObjectRef,
     "position" => position : ObjectRef,
-    "responsibilities" => responsibilities : ObjectRef,
-    "non_responsibilities" => non_responsibilities : ObjectRef,
-    "features" => features : ObjectRef,
-    "non_features" => non_features : ObjectRef,
-    "invariants" => invariants : ObjectRef,
-    "constraints" => constraints : ObjectRef,
-    "design_principles" => design_principles : ObjectRef,
-    "external_dependencies" => external_dependencies : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "responsibilities" => responsibilities : StringList,
+    "non_responsibilities" => non_responsibilities : StringList,
+    "features" => features : StringList,
+    "non_features" => non_features : StringList,
+    "invariants" => invariants : StringList,
+    "constraints" => constraints : StringList,
+    "design_principles" => design_principles : StringList,
+    "external_dependencies" => external_dependencies : StringList,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalModule {
@@ -454,15 +490,15 @@ impl_properties!(TechnicalModule {
     "constants" => constants : ObjectRef,
     "variables" => variables : ObjectRef,
     "position" => position : ObjectRef,
-    "responsibilities" => responsibilities : ObjectRef,
-    "non_responsibilities" => non_responsibilities : ObjectRef,
-    "features" => features : ObjectRef,
-    "non_features" => non_features : ObjectRef,
-    "invariants" => invariants : ObjectRef,
-    "constraints" => constraints : ObjectRef,
-    "design_principles" => design_principles : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "responsibilities" => responsibilities : StringList,
+    "non_responsibilities" => non_responsibilities : StringList,
+    "features" => features : StringList,
+    "non_features" => non_features : StringList,
+    "invariants" => invariants : StringList,
+    "constraints" => constraints : StringList,
+    "design_principles" => design_principles : StringList,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(Root {
@@ -516,15 +552,42 @@ impl_properties!(InteractionSystem {
 impl PropertyAccess for InteractionElement {
     fn properties(&self) -> Vec<PropertySpec> {
         vec![
-            PropertySpec { name: "qname".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "name".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "parent".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "display_name".into(), kind: ValueKind::String },
-            PropertySpec { name: "position".into(), kind: ValueKind::String },
-            PropertySpec { name: "notes".into(), kind: ValueKind::StringList },
-            PropertySpec { name: "children".into(), kind: ValueKind::ObjectRefList },
-            PropertySpec { name: "ui_mockups".into(), kind: ValueKind::ObjectRef },
-            PropertySpec { name: "properties".into(), kind: ValueKind::String },
+            PropertySpec {
+                name: "qname".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "name".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "parent".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "display_name".into(),
+                kind: ValueKind::String,
+            },
+            PropertySpec {
+                name: "position".into(),
+                kind: ValueKind::String,
+            },
+            PropertySpec {
+                name: "notes".into(),
+                kind: ValueKind::StringList,
+            },
+            PropertySpec {
+                name: "children".into(),
+                kind: ValueKind::ObjectRefList,
+            },
+            PropertySpec {
+                name: "ui_mockups".into(),
+                kind: ValueKind::TopicList,
+            },
+            PropertySpec {
+                name: "properties".into(),
+                kind: ValueKind::String,
+            },
         ]
     }
 
@@ -539,17 +602,13 @@ impl PropertyAccess for InteractionElement {
             "children" => Ok(PropertyValue::ObjectRefList(ObjectRefList(
                 self.common.children.clone(),
             ))),
-            "ui_mockups" => Ok(PropertyValue::ObjectRef(self.common.ui_mockups)),
+            "ui_mockups" => Ok(PropertyValue::TopicList(self.common.ui_mockups.clone())),
             "properties" => Ok(PropertyValue::String(self.data.to_json())),
             _ => Err(PropertyError::UnknownProperty(name.to_owned())),
         }
     }
 
-    fn set_property(
-        &mut self,
-        name: &str,
-        value: PropertyValue,
-    ) -> Result<(), PropertyError> {
+    fn set_property(&mut self, name: &str, value: PropertyValue) -> Result<(), PropertyError> {
         match name {
             "qname" | "name" => Err(PropertyError::ReadOnly(name.to_owned())),
             "parent" => PropertyField::set_property(&mut self.common.parent, name, value),
@@ -559,13 +618,7 @@ impl PropertyAccess for InteractionElement {
             "position" => PropertyField::set_property(&mut self.common.position, name, value),
             "notes" => PropertyField::set_property(&mut self.common.notes, name, value),
             "children" => PropertyField::set_property(&mut self.common.children, name, value),
-            "ui_mockups" => match value {
-                PropertyValue::ObjectRef(hash) => {
-                    self.common.ui_mockups = hash;
-                    Ok(())
-                }
-                value => Err(type_mismatch(name, ValueKind::ObjectRef, &value)),
-            },
+            "ui_mockups" => PropertyField::set_property(&mut self.common.ui_mockups, name, value),
             "properties" => match value {
                 PropertyValue::String(text) => {
                     self.data = InteractionElementData::from_json(self.kind(), &text)
@@ -609,11 +662,26 @@ impl_properties!(DocumentHtml {});
 impl PropertyAccess for DocumentImage {
     fn properties(&self) -> Vec<PropertySpec> {
         vec![
-            PropertySpec { name: "qname".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "name".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "parent".into(), kind: ValueKind::StringRef },
-            PropertySpec { name: "media_type".into(), kind: ValueKind::String },
-            PropertySpec { name: "size".into(), kind: ValueKind::Int },
+            PropertySpec {
+                name: "qname".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "name".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "parent".into(),
+                kind: ValueKind::StringRef,
+            },
+            PropertySpec {
+                name: "media_type".into(),
+                kind: ValueKind::String,
+            },
+            PropertySpec {
+                name: "size".into(),
+                kind: ValueKind::Int,
+            },
         ]
     }
 
@@ -635,16 +703,16 @@ impl PropertyAccess for DocumentImage {
 
 impl_properties!(Concept {
     "display_name" => display_name : String,
-    "explanation" => explanation : ObjectRef,
+    "explanation" => explanation : ParagraphList,
 });
 
 impl_properties!(RequirementUser {
     "display_name" => display_name : String,
     "age" => age : String,
     "occupation" => occupation : String,
-    "situations" => situations : ObjectRef,
-    "hobbies" => hobbies : ObjectRef,
-    "needs" => needs : ObjectRef,
+    "situations" => situations : StringList,
+    "hobbies" => hobbies : StringList,
+    "needs" => needs : StringList,
     "priority" => priority : Int,
     "stories" => stories : StringRefList,
 });
@@ -653,11 +721,11 @@ impl_properties!(RequirementStory {
     "display_name" => display_name : String,
     "protagonist" => protagonist : StringRef,
     "supporters" => supporters : StringRefList,
-    "preconditions" => preconditions : ObjectRef,
+    "preconditions" => preconditions : StringList,
     "frequency" => frequency : Int,
     "narrative" => narrative : ObjectRef,
     "functions" => functions : StringRefList,
-    "requirement" => requirement : ObjectRef,
+    "requirement" => requirement : StringList,
 });
 
 impl_properties!(RequirementSystem {
@@ -680,7 +748,10 @@ impl_properties!(RequirementFunction {
     "parent" => parent : StringRef,
     "display_name" => display_name : String,
     "type" => function_type : Int,
-    "preconditions" => preconditions : ObjectRef,
+    "preconditions" => preconditions : StringList,
+    "inputs" => inputs : StringList,
+    "outputs" => outputs : StringList,
+    "effects" => effects : StringList,
 });
 
 impl_properties!(TechnicalDirectory {
@@ -731,15 +802,15 @@ impl_properties!(TechnicalClass {
     "members" => members : ObjectRef,
     "properties" => properties : ObjectRef,
     "position" => position : ObjectRef,
-    "responsibilities" => responsibilities : ObjectRef,
-    "non_responsibilities" => non_responsibilities : ObjectRef,
-    "features" => features : ObjectRef,
-    "non_features" => non_features : ObjectRef,
-    "invariants" => invariants : ObjectRef,
-    "constraints" => constraints : ObjectRef,
-    "design_principles" => design_principles : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "responsibilities" => responsibilities : StringList,
+    "non_responsibilities" => non_responsibilities : StringList,
+    "features" => features : StringList,
+    "non_features" => non_features : StringList,
+    "invariants" => invariants : StringList,
+    "constraints" => constraints : StringList,
+    "design_principles" => design_principles : StringList,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalStruct {
@@ -754,7 +825,7 @@ impl_properties!(TechnicalStruct {
     "constants" => constants : ObjectRef,
     "members" => members : ObjectRef,
     "position" => position : ObjectRef,
-    "invariants" => invariants : ObjectRef,
+    "invariants" => invariants : StringList,
 });
 
 impl_properties!(TechnicalEnum {
@@ -798,13 +869,13 @@ impl_properties!(TechnicalInterface {
     "dependencies" => dependencies : StringRefList,
     "methods" => methods : ObjectRef,
     "position" => position : ObjectRef,
-    "responsibilities" => responsibilities : ObjectRef,
-    "non_responsibilities" => non_responsibilities : ObjectRef,
-    "features" => features : ObjectRef,
-    "non_features" => non_features : ObjectRef,
-    "invariants" => invariants : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "responsibilities" => responsibilities : StringList,
+    "non_responsibilities" => non_responsibilities : StringList,
+    "features" => features : StringList,
+    "non_features" => non_features : StringList,
+    "invariants" => invariants : StringList,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalMethod {
@@ -820,8 +891,8 @@ impl_properties!(TechnicalMethod {
     "position" => position : ObjectRef,
     "arguments" => arguments : ObjectRef,
     "return_value" => return_value : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalFunction {
@@ -835,8 +906,8 @@ impl_properties!(TechnicalFunction {
     "position" => position : ObjectRef,
     "arguments" => arguments : ObjectRef,
     "return_value" => return_value : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalMixin {
@@ -854,13 +925,13 @@ impl_properties!(TechnicalMixin {
     "methods" => methods : ObjectRef,
     "types" => types : ObjectRef,
     "position" => position : ObjectRef,
-    "responsibilities" => responsibilities : ObjectRef,
-    "non_responsibilities" => non_responsibilities : ObjectRef,
-    "features" => features : ObjectRef,
-    "non_features" => non_features : ObjectRef,
-    "invariants" => invariants : ObjectRef,
-    "usage" => usage : ObjectRef,
-    "design_points" => design_points : ObjectRef,
+    "responsibilities" => responsibilities : StringList,
+    "non_responsibilities" => non_responsibilities : StringList,
+    "features" => features : StringList,
+    "non_features" => non_features : StringList,
+    "invariants" => invariants : StringList,
+    "usage" => usage : TopicList,
+    "design_points" => design_points : TopicList,
 });
 
 impl_properties!(TechnicalPart {
@@ -1083,16 +1154,16 @@ mod tests {
             constants: ObjectHash::ZERO,
             variables: ObjectHash::ZERO,
             position: ObjectHash::ZERO,
-            responsibilities: ObjectHash::ZERO,
-            non_responsibilities: ObjectHash::ZERO,
-            features: ObjectHash::ZERO,
-            non_features: ObjectHash::ZERO,
-            invariants: ObjectHash::ZERO,
-            constraints: ObjectHash::ZERO,
-            design_principles: ObjectHash::ZERO,
-            external_dependencies: ObjectHash::ZERO,
-            usage: ObjectHash::ZERO,
-            design_points: ObjectHash::ZERO,
+            responsibilities: Vec::new(),
+            non_responsibilities: Vec::new(),
+            features: Vec::new(),
+            non_features: Vec::new(),
+            invariants: Vec::new(),
+            constraints: Vec::new(),
+            design_principles: Vec::new(),
+            external_dependencies: Vec::new(),
+            usage: TopicList::default(),
+            design_points: TopicList::default(),
         }
     }
 
@@ -1185,15 +1256,15 @@ mod tests {
             members: ObjectHash::ZERO,
             properties: ObjectHash::ZERO,
             position: ObjectHash::ZERO,
-            responsibilities: ObjectHash::ZERO,
-            non_responsibilities: ObjectHash::ZERO,
-            features: ObjectHash::ZERO,
-            non_features: ObjectHash::ZERO,
-            invariants: ObjectHash::ZERO,
-            constraints: ObjectHash::ZERO,
-            design_principles: ObjectHash::ZERO,
-            usage: ObjectHash::ZERO,
-            design_points: ObjectHash::ZERO,
+            responsibilities: Vec::new(),
+            non_responsibilities: Vec::new(),
+            features: Vec::new(),
+            non_features: Vec::new(),
+            invariants: Vec::new(),
+            constraints: Vec::new(),
+            design_principles: Vec::new(),
+            usage: TopicList::default(),
+            design_points: TopicList::default(),
         };
         let interface = SymbolHash::of("technical/Iface");
         assert!(

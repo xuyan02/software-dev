@@ -16,17 +16,11 @@
 
   {
     "fields": {
-      "responsibilities": {
-        "type": "DocumentList",
-        "items": [{"type": "text", "text": "签发令牌"}]
-      },
-      "usage": {
-        "type": "DocumentParagraphList",
-        "items": [
-          {"type": "topic", "title": "登录流程", "body": {"items": []}},
-          {"type": "code", "language": "rust", "source": "let token = login(user, pass);"}
-        ]
-      }
+      "responsibilities": ["签发令牌"],
+      "usage": [
+        {"title": "登录流程", "body": []},
+        {"title": "签名示例", "body": ["let token = login(user, pass);"]}
+      ]
     }
   }
 

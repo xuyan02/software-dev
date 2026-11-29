@@ -6,19 +6,22 @@
 
 use foundry_app::{
     AccountFilter, AccountRepository, AgentAdminUseCases, EventError, EventSink, IssueFilter,
-    IssueRepository, ProjectFilter, ProjectRepository, RepoError, ServiceError, SessionRepository,
+    IssueRepository, ProjectFilter, ProjectRepository, QualityRepository, RepoError, ServiceError,
+    SessionRepository,
 };
 use foundry_domain::{
     Account, Actor, AgentDefinition, AgentOverview, AgentTemplateView, AssignAgentToTask,
     CreateAgentFromTemplate, DomainEvent, Issue, IssueKind, IssuePool, IssueSource,
-    IssueSourceKind, IssueStatus, Project, ReadyTaskView, Session, TaskDAO, TaskIssueCreate,
-    TaskLink, TaskLinkKind, TaskLinkRelation, TransitionEvidence,
+    IssueSourceKind, IssueStatus, MAX_STORED_LEVEL, Project, ProjectQuality, ProjectQualityHistory,
+    QualityStage, ReadyTaskView, Session, TaskDAO, TaskIssueCreate, TaskLink, TaskLinkKind,
+    TaskLinkRelation, TransitionEvidence,
 };
 use std::collections::HashMap;
 use std::sync::RwLock;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod git_merge_request;
 mod merge_request;
 mod task;
 mod task_link;
@@ -38,9 +41,18 @@ pub struct InMemoryStore {
     pub(crate) tasks: RwLock<MemoryTasks>,
     pub(crate) workflows: RwLock<MemoryWorkflows>,
     pub(crate) task_links: RwLock<MemoryTaskLinks>,
-    pub(crate) merge_requests: RwLock<HashMap<Uuid, foundry_domain::DesignSpaceMergeRequestDAO>>,
+    pub(crate) merge_requests: RwLock<HashMap<Uuid, foundry_domain::ArcheMergeRequestDAO>>,
+    pub(crate) git_merge_requests: RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestDAO>>,
+    pub(crate) git_review_threads: RwLock<HashMap<Uuid, foundry_domain::GitReviewThreadDAO>>,
+    pub(crate) git_review_comments: RwLock<HashMap<Uuid, foundry_domain::GitReviewCommentDAO>>,
+    pub(crate) git_merge_request_checks:
+        RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestCheckDAO>>,
+    pub(crate) git_merge_request_diffs:
+        RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestDiffDAO>>,
     pub(crate) triggers: RwLock<Vec<foundry_domain::Trigger>>,
     pub(crate) trigger_runs: RwLock<Vec<foundry_domain::TriggerRun>>,
+    quality: RwLock<HashMap<Uuid, ProjectQuality>>,
+    quality_history: RwLock<Vec<ProjectQualityHistory>>,
 }
 
 impl InMemoryStore {
@@ -415,6 +427,31 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .retain(|_, request| request.project_id != id);
+        self.git_merge_requests
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, request| request.project_id != id);
+        self.git_review_threads
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, thread| thread.project_id != id);
+        self.git_review_comments
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, comment| comment.project_id != id);
+        self.git_merge_request_checks
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, check| check.project_id != id);
+        self.git_merge_request_diffs
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, diff| diff.project_id != id);
+        self.quality.write().expect("lock poisoned").remove(&id);
+        self.quality_history
+            .write()
+            .expect("lock poisoned")
+            .retain(|entry| entry.project_id != id);
         projects.remove(&id);
         Ok(())
     }
@@ -434,6 +471,95 @@ impl ProjectRepository for InMemoryStore {
             .collect();
         result.sort_by_key(|project| project.created_at);
         Ok(result)
+    }
+}
+
+#[async_trait::async_trait]
+impl QualityRepository for InMemoryStore {
+    async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
+        let mut quality = self.quality.write().expect("lock poisoned");
+        Ok(*quality.entry(project_id).or_default())
+    }
+
+    async fn project_quality_history(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
+        let mut result = self
+            .quality_history
+            .read()
+            .expect("lock poisoned")
+            .iter()
+            .filter(|entry| entry.project_id == project_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        result.sort_by_key(|entry| std::cmp::Reverse((entry.created_at, entry.id)));
+        Ok(result)
+    }
+
+    async fn raise_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        self.apply_quality(project_id, stage, level, source, task_id, evidence, true)
+    }
+
+    async fn set_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        self.apply_quality(project_id, stage, level, source, task_id, evidence, false)
+    }
+}
+
+impl InMemoryStore {
+    fn apply_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+        only_raise: bool,
+    ) -> Result<ProjectQuality, RepoError> {
+        if level > MAX_STORED_LEVEL {
+            return Err(RepoError::Invalid(format!(
+                "quality level {level} is outside 0..=4"
+            )));
+        }
+        let mut quality = self.quality.write().expect("lock poisoned");
+        let value = quality.entry(project_id).or_default();
+        let old = value.level(stage);
+        let new = if only_raise { old.max(level) } else { level };
+        if new != old {
+            value.set_level(stage, new).map_err(RepoError::Invalid)?;
+            self.quality_history
+                .write()
+                .expect("lock poisoned")
+                .push(ProjectQualityHistory {
+                    id: Uuid::now_v7(),
+                    project_id,
+                    stage,
+                    old_level: old,
+                    new_level: new,
+                    source: source.to_owned(),
+                    task_id,
+                    evidence: evidence.to_owned(),
+                    created_at: OffsetDateTime::now_utc(),
+                });
+        }
+        Ok(*value)
     }
 }
 

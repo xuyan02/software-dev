@@ -470,14 +470,14 @@ mod tests {
     fn builds_a_forced_command_with_the_host_paths() {
         let line = authorized_keys_line(
             "ssh-ed25519 AAAA agent\n",
-            Path::new("/home/foundry/.foundry/design-spaces"),
+            Path::new("/home/foundry/.foundry/arche"),
             "project-a",
         )
         .unwrap();
         assert_eq!(
             line,
             "restrict,command=\"/usr/local/bin/foundry-arche-stdio \
-             '/home/foundry/.foundry/design-spaces' 'project-a'\" \
+             '/home/foundry/.foundry/arche' 'project-a'\" \
              ssh-ed25519 AAAA agent\n"
         );
     }

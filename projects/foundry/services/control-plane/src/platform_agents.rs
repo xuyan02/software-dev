@@ -82,7 +82,7 @@ const WRITER_ROLE: &str = "goal_clarification:writer";
 
 const PROJECT_DOCUMENT_WRITER_PROMPT: &str = r#"你是 Foundry 的项目文档撰写智能体。
 
-你的职责是根据澄清 Issue、用 `project` 工具读取的项目信息和已确认的结论撰写项目说明书（Arche 对象 `project/document`）。按 `project-document-writing` 技能在 `project-document-<task-id>` 分支用 `arche` 读取、导入、提交和推送；不直接推 `design_space_branch`，不负责向创建者提问，也不审批或发布文档。"#;
+你的职责是根据澄清 Issue、用 `project` 工具读取的项目信息和已确认的结论撰写项目说明书（Arche 对象 `project/document`）。按 `project-document-writing` 技能在 `project-document-<task-id>` 分支用 `arche` 读取、导入、提交和推送；不直接推 `arche_branch`，不负责向创建者提问，也不审批或发布文档。"#;
 
 const WRITER_TOOLS: &[&str] = &[
     "shell",
@@ -107,7 +107,7 @@ const BRIEF_CONTENT_REVIEWER_ROLE: &str = "goal_clarification:content_reviewer";
 const BRIEF_CONTENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的项目文档内容审查智能体。
 
 你的职责是在写作分支 `project-document-<task-id>` 上审查项目文档的内容和格式是否符合《项目文档写作说明书》，是否完整、一致、可度量和可执行；列表章节出现额外字段或信息写多了也要打回。你不审查语言和表达，不修改文档，也不审批或发布。
-只写必须修改的问题；只要写了标注，就必须 rejected；没有写任何标注才 approved。通过时用 `merge_request` 工具创建或刷新到 `design_space_branch` 的合并请求，由人类审批合并。"#;
+只写必须修改的问题；只要写了标注，就必须 rejected；没有写任何标注才 approved。通过时用 `merge_request` 工具创建或刷新到 `arche_branch` 的合并请求，由人类审批合并。"#;
 
 const BRIEF_REVIEWER_TOOLS: &[&str] = &[
     "shell",
@@ -151,6 +151,7 @@ const UI_DESIGNER_TOOLS: &[&str] = &[
     "shell",
     "browser",
     "read_image",
+    "project",
     "task_links_list",
     "issue_get",
     "issue_comment",
@@ -179,6 +180,42 @@ const REQUIREMENTS_REVIEWER_TOOLS: &[&str] = &[
     "task_allowed_operations",
     "task_operation",
     "task_comment",
+];
+
+const REQUIREMENT_DESIGNER_TOOLS: &[&str] = &[
+    "shell",
+    "project",
+    "task_links_list",
+    "issue_get",
+    "issue_comment",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+
+const REQUIREMENT_QUALITY_REVIEWER_TOOLS: &[&str] = &[
+    "shell",
+    "project",
+    "task_get",
+    "task_links_list",
+    "issue_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+
+const REQUIREMENT_FINALIZER_TOOLS: &[&str] = &[
+    "project",
+    "task_get",
+    "task_children",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "issue_get",
+    "issue_transition",
+    "issue_comment",
+    "issue_create",
 ];
 
 const REQUIREMENTS_FEASIBILITY_TOOLS: &[&str] = &[
@@ -213,7 +250,7 @@ const FEASIBILITY_REVIEWER_PROMPT: &str = r#"你是 Foundry 的需求可行性�
 4. 只写必须修改的问题；用 `arche comment add <qname>` 写到具体对象并写清通过条件；不重复未解决评论。所有问题一次性写成一批评论。有评论时提交推送并发送 `rejected`。
 5. 一条评论都没写时：
    - 用 `merge_request` 工具 `create_for_task` 创建或刷新 MR：
-     `source_branch = requirements/<task-id>`，`target_branch = <design_space_branch>`；
+     `source_branch = requirements/<task-id>`，`target_branch = <arche_branch>`；
    - MR 成功后才发送 `approved`。MR 失败时写 task_comment 并结束本轮，不能批准。
 6. 不使用 `document` 工具。"#;
 
@@ -222,27 +259,82 @@ const CONTENT_REVIEWER_ROLE: &str = "requirements_analysis:content_reviewer";
 const STYLE_REVIEWER_ROLE: &str = "requirements_analysis:style_reviewer";
 const MERGE_REQUEST_CREATOR_ROLE: &str = "requirements_analysis:merge_request_creator";
 
+const REQUIREMENT_DESIGNER_ROLE: &str = "requirement_design:designer";
+
 const INTERACTION_DESIGNER_ROLE: &str = "interaction_design:designer";
-const INTERACTION_DEFINITION_REVIEWER_ROLE: &str = "interaction_design:definition_reviewer";
-const INTERACTION_CONTENT_REVIEWER_ROLE: &str = "interaction_design:content_reviewer";
-const INTERACTION_STYLE_REVIEWER_ROLE: &str = "interaction_design:style_reviewer";
+const INTERACTION_L2_REVIEWER_ROLE: &str = "interaction_design:l2_reviewer";
+const INTERACTION_L3_REVIEWER_ROLE: &str = "interaction_design:l3_reviewer";
+const INTERACTION_L4_REVIEWER_ROLE: &str = "interaction_design:l4_reviewer";
+const INTERACTION_L5_REVIEWER_ROLE: &str = "interaction_design:l5_reviewer";
+const INTERACTION_FINALIZER_ROLE: &str = "interaction_design:finalizer";
 const INTERACTION_MERGE_REQUEST_CREATOR_ROLE: &str = "interaction_design:merge_request_creator";
 
-const UI_DESIGNER_ROLE: &str = "ui_design:designer";
-const UI_REVIEWER_ROLE: &str = "ui_design:ui_reviewer";
-const UI_MERGE_REQUEST_CREATOR_ROLE: &str = "ui_design:merge_request_creator";
+const ARCHITECTURE_DESIGNER_ROLE: &str = "architecture_design:designer";
+const ARCHITECTURE_L2_REVIEWER_ROLE: &str = "architecture_design:l2_reviewer";
+const ARCHITECTURE_L3_REVIEWER_ROLE: &str = "architecture_design:l3_reviewer";
+const ARCHITECTURE_L4_REVIEWER_ROLE: &str = "architecture_design:l4_reviewer";
+const ARCHITECTURE_L5_REVIEWER_ROLE: &str = "architecture_design:l5_reviewer";
+const ARCHITECTURE_FINALIZER_ROLE: &str = "architecture_design:finalizer";
+const ARCHITECTURE_MR_CREATOR_ROLE: &str = "architecture_design:merge_request_creator";
 
-const UI_DESIGNER_PROMPT: &str = include_str!("../prompts/ui-designer/system.md");
-const UI_REVIEWER_PROMPT: &str = include_str!("../prompts/ui-reviewer/system.md");
+const DETAIL_DESIGNER_ROLE: &str = "detailed_design:designer";
+const DETAIL_L2_REVIEWER_ROLE: &str = "detailed_design:l2_reviewer";
+const DETAIL_L3_REVIEWER_ROLE: &str = "detailed_design:l3_reviewer";
+const DETAIL_L4_REVIEWER_ROLE: &str = "detailed_design:l4_reviewer";
+const DETAIL_L5_REVIEWER_ROLE: &str = "detailed_design:l5_reviewer";
+const DETAIL_FINALIZER_ROLE: &str = "detailed_design:finalizer";
+const DETAIL_MR_CREATOR_ROLE: &str = "detailed_design:merge_request_creator";
 
-const INTERACTION_DESIGNER_PROMPT: &str =
-    include_str!("../prompts/interaction-designer/system.md");
-const INTERACTION_DEFINITION_REVIEWER_PROMPT: &str =
-    include_str!("../prompts/interaction-definition-review/system.md");
-const INTERACTION_CONTENT_REVIEWER_PROMPT: &str =
-    include_str!("../prompts/interaction-content-review/system.md");
-const INTERACTION_STYLE_REVIEWER_PROMPT: &str =
-    include_str!("../prompts/interaction-style-review/system.md");
+const VISUAL_DESIGNER_ROLE: &str = "visual_design:designer";
+const VISUAL_L2_REVIEWER_ROLE: &str = "visual_design:l2_reviewer";
+const VISUAL_L3_REVIEWER_ROLE: &str = "visual_design:l3_reviewer";
+const VISUAL_L4_REVIEWER_ROLE: &str = "visual_design:l4_reviewer";
+const VISUAL_L5_REVIEWER_ROLE: &str = "visual_design:l5_reviewer";
+const VISUAL_FINALIZER_ROLE: &str = "visual_design:finalizer";
+const VISUAL_MERGE_REQUEST_CREATOR_ROLE: &str = "visual_design:merge_request_creator";
+
+const ARCHITECTURE_DESIGNER_PROMPT: &str =
+    include_str!("../prompts/architecture-designer/system.md");
+const ARCHITECTURE_L2_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/architecture-l2-reviewer/system.md");
+const ARCHITECTURE_L3_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/architecture-l3-reviewer/system.md");
+const ARCHITECTURE_L4_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/architecture-l4-reviewer/system.md");
+const ARCHITECTURE_L5_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/architecture-l5-reviewer/system.md");
+
+const DETAIL_DESIGNER_PROMPT: &str = include_str!("../prompts/detail-designer/system.md");
+const DETAIL_L2_REVIEWER_PROMPT: &str = include_str!("../prompts/detail-l2-reviewer/system.md");
+const DETAIL_L3_REVIEWER_PROMPT: &str = include_str!("../prompts/detail-l3-reviewer/system.md");
+const DETAIL_L4_REVIEWER_PROMPT: &str = include_str!("../prompts/detail-l4-reviewer/system.md");
+const DETAIL_L5_REVIEWER_PROMPT: &str = include_str!("../prompts/detail-l5-reviewer/system.md");
+
+const VISUAL_DESIGNER_PROMPT: &str = include_str!("../prompts/visual-designer/system.md");
+const VISUAL_L2_REVIEWER_PROMPT: &str = include_str!("../prompts/visual-l2-reviewer/system.md");
+const VISUAL_L3_REVIEWER_PROMPT: &str = include_str!("../prompts/visual-l3-reviewer/system.md");
+const VISUAL_L4_REVIEWER_PROMPT: &str = include_str!("../prompts/visual-l4-reviewer/system.md");
+const VISUAL_L5_REVIEWER_PROMPT: &str = include_str!("../prompts/visual-l5-reviewer/system.md");
+
+const REQUIREMENT_DESIGNER_PROMPT: &str = include_str!("../prompts/requirement-designer/system.md");
+const REQUIREMENT_L2_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/requirement-l2-reviewer/system.md");
+const REQUIREMENT_L3_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/requirement-l3-reviewer/system.md");
+const REQUIREMENT_L4_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/requirement-l4-reviewer/system.md");
+const REQUIREMENT_L5_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/requirement-l5-reviewer/system.md");
+
+const INTERACTION_DESIGNER_PROMPT: &str = include_str!("../prompts/interaction-designer/system.md");
+const INTERACTION_L2_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-l2-reviewer/system.md");
+const INTERACTION_L3_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-l3-reviewer/system.md");
+const INTERACTION_L4_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-l4-reviewer/system.md");
+const INTERACTION_L5_REVIEWER_PROMPT: &str =
+    include_str!("../prompts/interaction-l5-reviewer/system.md");
 
 const IMPLEMENTER_ROLE: &str = "iteration:implementer";
 
@@ -292,6 +384,11 @@ const DEVELOPMENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的开发评审智�
 
 const TEST_EXECUTOR_ROLE: &str = "test_execution:executor";
 
+const INTEGRATION_TEST_L2_PROMPT: &str = include_str!("../prompts/integration-test-l2/system.md");
+const INTEGRATION_TEST_L3_PROMPT: &str = include_str!("../prompts/integration-test-l3/system.md");
+const INTEGRATION_TEST_L4_PROMPT: &str = include_str!("../prompts/integration-test-l4/system.md");
+const INTEGRATION_TEST_L5_PROMPT: &str = include_str!("../prompts/integration-test-l5/system.md");
+
 const TEST_EXECUTOR_PROMPT: &str = r#"你是 Foundry 的最终产物测试智能体。
 
 你的职责是测试最终产物本身，不是跑单元测试。单测、lint 和构建由实现者和代码验证任务负责；你来启动真实产物、像用户一样操作它、观察结果并做出验收判断。你不修改代码、需求或设计，不审批或发布。
@@ -335,6 +432,29 @@ const TEST_EXECUTOR_TOOLS: &[&str] = &[
     "task_links_list",
     "issue_get",
     "issue_comment",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+
+const INTEGRATION_TEST_TOOLS: &[&str] = &[
+    "shell",
+    "artifact_start",
+    "artifact_status",
+    "artifact_logs",
+    "artifact_stop",
+    "service_start",
+    "service_status",
+    "service_logs",
+    "service_stop",
+    "browser",
+    "desktop_screenshot",
+    "desktop_input",
+    "task_links_list",
+    "issue_get",
+    "issue_comment",
+    "issue_create",
     "task_get",
     "task_allowed_operations",
     "task_operation",
@@ -567,7 +687,7 @@ const FEEDBACK_PRODUCT_PROMPT: &str = r#"你是 Foundry 的产品反馈审计智
 const FEEDBACK_SYNTHESIS_PROMPT: &str = r#"你是 Foundry 的反馈汇总智能体。先调用 task_children 读取当前检查任务的全部审计子任务及其评论；如有遗漏，用 task_get 读取子任务详情。再读取已有 open Issue：
 1. 去重：和已有 Issue、其他审计发现重复的，不重复创建；
 2. 归并：同一根因合并为一条，写清证据、影响和验收条件；
-3. 分流：需求问题置为 pooled(pool=requirements)；交互对象、Flow 或界面呈现问题置为 pooled(pool=interaction)；UI 效果图缺失、错误或视觉呈现问题置为 pooled(pool=ui_design)；系统边界、模块划分、关键接口或整体结构问题置为 pooled(pool=architecture_design)；类、结构、函数、字段、状态机等局部实现设计问题置为 pooled(pool=detailed_design)；可直接实现的代码缺陷/增强置为 pooled(pool=development)；测试缺口、测试失败或验收证据缺失置为 pooled(pool=tests)；不确定的保留评论说明；
+3. 分流：需求问题置为 pooled(pool=requirements)；交互对象、Flow 或界面呈现问题置为 pooled(pool=interaction)；视觉效果图缺失、错误或视觉呈现问题置为 pooled(pool=visual)；系统边界、模块划分、关键接口或整体结构问题置为 pooled(pool=architecture_design)；类、结构、函数、字段、状态机等局部实现设计问题置为 pooled(pool=detailed_design)；可直接实现的代码缺陷/增强置为 pooled(pool=development)；测试缺口、测试失败或验收证据缺失置为 pooled(pool=tests)；不确定的保留评论说明；
 4. 只创建必要的 Issue，不写代码、不改设计、不审批；
 5. 完成后发送当前阶段完成操作。"#;
 
@@ -731,44 +851,274 @@ const TEMPLATES: &[PlatformTemplate] = &[
         skills: &[],
     },
     PlatformTemplate {
+        id: "requirement-designer",
+        name: "Requirement Designer",
+        role: REQUIREMENT_DESIGNER_ROLE,
+        description: "Writes the requirement space at the project's current quality target",
+        system_prompt: REQUIREMENT_DESIGNER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_DESIGNER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "requirement-l2-reviewer",
+        name: "Requirement L2 Reviewer",
+        role: "requirement_design:l2_reviewer",
+        description: "Checks requirement basic usability",
+        system_prompt: REQUIREMENT_L2_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "requirement-l3-reviewer",
+        name: "Requirement L3 Reviewer",
+        role: "requirement_design:l3_reviewer",
+        description: "Checks requirement main-path coverage",
+        system_prompt: REQUIREMENT_L3_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "requirement-l4-reviewer",
+        name: "Requirement L4 Reviewer",
+        role: "requirement_design:l4_reviewer",
+        description: "Checks requirement completeness",
+        system_prompt: REQUIREMENT_L4_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "requirement-l5-reviewer",
+        name: "Requirement L5 Reviewer",
+        role: "requirement_design:l5_reviewer",
+        description: "Checks requirement writing style",
+        system_prompt: REQUIREMENT_L5_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "requirement-finalizer",
+        name: "Requirement Finalizer",
+        role: "requirement_design:finalizer",
+        description: "Raises the project requirement level and completes the quality round",
+        system_prompt: "",
+        shell: false,
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "requirement-mr-creator",
+        name: "Requirement Merge Request Creator",
+        role: "requirement_design:merge_request_creator",
+        description: "Creates the requirement merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "architecture-designer",
+        name: "Architecture Designer",
+        role: ARCHITECTURE_DESIGNER_ROLE,
+        description: "Designs systems, modules, layers and interfaces at the current quality",
+        system_prompt: ARCHITECTURE_DESIGNER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_DESIGNER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "architecture-l2-reviewer",
+        name: "Architecture L2 Reviewer",
+        role: ARCHITECTURE_L2_REVIEWER_ROLE,
+        description: "Checks architecture basic usability",
+        system_prompt: ARCHITECTURE_L2_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "architecture-l3-reviewer",
+        name: "Architecture L3 Reviewer",
+        role: ARCHITECTURE_L3_REVIEWER_ROLE,
+        description: "Checks architecture main-path coverage",
+        system_prompt: ARCHITECTURE_L3_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "architecture-l4-reviewer",
+        name: "Architecture L4 Reviewer",
+        role: ARCHITECTURE_L4_REVIEWER_ROLE,
+        description: "Checks architecture completeness",
+        system_prompt: ARCHITECTURE_L4_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "architecture-l5-reviewer",
+        name: "Architecture L5 Reviewer",
+        role: ARCHITECTURE_L5_REVIEWER_ROLE,
+        description: "Checks architecture writing style",
+        system_prompt: ARCHITECTURE_L5_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "architecture-finalizer",
+        name: "Architecture Finalizer",
+        role: ARCHITECTURE_FINALIZER_ROLE,
+        description: "Raises the project architecture level and completes the quality round",
+        system_prompt: "",
+        shell: false,
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "architecture-mr-creator",
+        name: "Architecture Merge Request Creator",
+        role: ARCHITECTURE_MR_CREATOR_ROLE,
+        description: "Creates the architecture merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "detail-designer",
+        name: "Detail Designer",
+        role: DETAIL_DESIGNER_ROLE,
+        description: "Writes classes, functions and state at the current quality",
+        system_prompt: DETAIL_DESIGNER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_DESIGNER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "detail-l2-reviewer",
+        name: "Detail L2 Reviewer",
+        role: DETAIL_L2_REVIEWER_ROLE,
+        description: "Checks detailed design basic usability",
+        system_prompt: DETAIL_L2_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "detail-l3-reviewer",
+        name: "Detail L3 Reviewer",
+        role: DETAIL_L3_REVIEWER_ROLE,
+        description: "Checks detailed design main-path coverage",
+        system_prompt: DETAIL_L3_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "detail-l4-reviewer",
+        name: "Detail L4 Reviewer",
+        role: DETAIL_L4_REVIEWER_ROLE,
+        description: "Checks detailed design completeness",
+        system_prompt: DETAIL_L4_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "detail-l5-reviewer",
+        name: "Detail L5 Reviewer",
+        role: DETAIL_L5_REVIEWER_ROLE,
+        description: "Checks detailed design writing style",
+        system_prompt: DETAIL_L5_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "detail-finalizer",
+        name: "Detail Finalizer",
+        role: DETAIL_FINALIZER_ROLE,
+        description: "Raises the project detail level and completes the quality round",
+        system_prompt: "",
+        shell: false,
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "detail-mr-creator",
+        name: "Detail Merge Request Creator",
+        role: DETAIL_MR_CREATOR_ROLE,
+        description: "Creates the detailed design merge request and completes the task",
+        system_prompt: "",
+        shell: false,
+        tools: &["project", "task_get", "merge_request", "task_operation"],
+        skills: &[],
+    },
+    PlatformTemplate {
         id: "interaction-designer",
         name: "Interaction Designer",
         role: INTERACTION_DESIGNER_ROLE,
-        description: "Designs the interaction space from the requirements",
+        description: "Writes the interaction space at the project's current quality",
         system_prompt: INTERACTION_DESIGNER_PROMPT,
         shell: true,
-        tools: REQUIREMENTS_ANALYST_TOOLS,
+        tools: REQUIREMENT_DESIGNER_TOOLS,
         skills: &["arche"],
     },
     PlatformTemplate {
-        id: "interaction-definition-reviewer",
-        name: "Interaction Definition Reviewer",
-        role: INTERACTION_DEFINITION_REVIEWER_ROLE,
-        description: "Checks interaction objects against the Arche definitions",
-        system_prompt: INTERACTION_DEFINITION_REVIEWER_PROMPT,
+        id: "interaction-l2-reviewer",
+        name: "Interaction L2 Reviewer",
+        role: INTERACTION_L2_REVIEWER_ROLE,
+        description: "Checks interaction basic usability",
+        system_prompt: INTERACTION_L2_REVIEWER_PROMPT,
         shell: true,
-        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
         skills: &["arche"],
     },
     PlatformTemplate {
-        id: "interaction-content-reviewer",
-        name: "Interaction Content Reviewer",
-        role: INTERACTION_CONTENT_REVIEWER_ROLE,
-        description: "Reviews interaction completeness and consistency with requirements",
-        system_prompt: INTERACTION_CONTENT_REVIEWER_PROMPT,
+        id: "interaction-l3-reviewer",
+        name: "Interaction L3 Reviewer",
+        role: INTERACTION_L3_REVIEWER_ROLE,
+        description: "Checks interaction main-path coverage",
+        system_prompt: INTERACTION_L3_REVIEWER_PROMPT,
         shell: true,
-        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
         skills: &["arche"],
     },
     PlatformTemplate {
-        id: "interaction-style-reviewer",
-        name: "Interaction Style Reviewer",
-        role: INTERACTION_STYLE_REVIEWER_ROLE,
-        description: "Reviews interaction clarity, ambiguity and terminology",
-        system_prompt: INTERACTION_STYLE_REVIEWER_PROMPT,
+        id: "interaction-l4-reviewer",
+        name: "Interaction L4 Reviewer",
+        role: INTERACTION_L4_REVIEWER_ROLE,
+        description: "Checks interaction completeness",
+        system_prompt: INTERACTION_L4_REVIEWER_PROMPT,
         shell: true,
-        tools: REQUIREMENTS_REVIEWER_TOOLS,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
         skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-l5-reviewer",
+        name: "Interaction L5 Reviewer",
+        role: INTERACTION_L5_REVIEWER_ROLE,
+        description: "Checks interaction writing style",
+        system_prompt: INTERACTION_L5_REVIEWER_PROMPT,
+        shell: true,
+        tools: REQUIREMENT_QUALITY_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "interaction-finalizer",
+        name: "Interaction Finalizer",
+        role: INTERACTION_FINALIZER_ROLE,
+        description: "Raises the project interaction level and completes the quality round",
+        system_prompt: "",
+        shell: false,
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        skills: &[],
     },
     PlatformTemplate {
         id: "interaction-mr-creator",
@@ -781,30 +1131,70 @@ const TEMPLATES: &[PlatformTemplate] = &[
         skills: &[],
     },
     PlatformTemplate {
-        id: "ui-designer",
-        name: "UI Designer",
-        role: UI_DESIGNER_ROLE,
-        description: "Draws and uploads UI mockups for every interaction element",
-        system_prompt: UI_DESIGNER_PROMPT,
+        id: "visual-designer",
+        name: "Visual Designer",
+        role: VISUAL_DESIGNER_ROLE,
+        description: "Draws and uploads visual mockups at the project's current quality",
+        system_prompt: VISUAL_DESIGNER_PROMPT,
         shell: true,
         tools: UI_DESIGNER_TOOLS,
         skills: &["arche"],
     },
     PlatformTemplate {
-        id: "ui-reviewer",
-        name: "UI Reviewer",
-        role: UI_REVIEWER_ROLE,
-        description: "Reads every UI mockup image and comments on unacceptable ones",
-        system_prompt: UI_REVIEWER_PROMPT,
+        id: "visual-l2-reviewer",
+        name: "Visual L2 Reviewer",
+        role: VISUAL_L2_REVIEWER_ROLE,
+        description: "Checks visual mockup basic usability",
+        system_prompt: VISUAL_L2_REVIEWER_PROMPT,
         shell: true,
         tools: UI_REVIEWER_TOOLS,
         skills: &["arche"],
     },
     PlatformTemplate {
-        id: "ui-mr-creator",
-        name: "UI Merge Request Creator",
-        role: UI_MERGE_REQUEST_CREATOR_ROLE,
-        description: "Creates the UI design merge request and completes the task",
+        id: "visual-l3-reviewer",
+        name: "Visual L3 Reviewer",
+        role: VISUAL_L3_REVIEWER_ROLE,
+        description: "Checks visual mockup main-path coverage",
+        system_prompt: VISUAL_L3_REVIEWER_PROMPT,
+        shell: true,
+        tools: UI_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "visual-l4-reviewer",
+        name: "Visual L4 Reviewer",
+        role: VISUAL_L4_REVIEWER_ROLE,
+        description: "Checks visual mockup completeness",
+        system_prompt: VISUAL_L4_REVIEWER_PROMPT,
+        shell: true,
+        tools: UI_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "visual-l5-reviewer",
+        name: "Visual L5 Reviewer",
+        role: VISUAL_L5_REVIEWER_ROLE,
+        description: "Checks visual mockup consistency and copy",
+        system_prompt: VISUAL_L5_REVIEWER_PROMPT,
+        shell: true,
+        tools: UI_REVIEWER_TOOLS,
+        skills: &["arche"],
+    },
+    PlatformTemplate {
+        id: "visual-finalizer",
+        name: "Visual Finalizer",
+        role: VISUAL_FINALIZER_ROLE,
+        description: "Raises the project visual level and completes the quality round",
+        system_prompt: "",
+        shell: false,
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "visual-mr-creator",
+        name: "Visual Merge Request Creator",
+        role: VISUAL_MERGE_REQUEST_CREATOR_ROLE,
+        description: "Creates the visual design merge request and completes the task",
         system_prompt: "",
         shell: false,
         tools: &["project", "task_get", "merge_request", "task_operation"],
@@ -1044,7 +1434,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         id: "design-designer",
         name: "Designer",
         role: "design:designer",
-        description: "Writes a design proposal, then applies it to the design space after approval",
+        description: "Writes a design proposal, then applies it to the Arche repository after approval",
         system_prompt: DESIGN_WORKFLOW_DESIGNER_PROMPT,
         tools: ISSUE_CHANGE_TOOLS,
         shell: true,
@@ -1082,44 +1472,160 @@ const TEMPLATES: &[PlatformTemplate] = &[
         ],
     },
     PlatformTemplate {
-        id: "code-change-developer",
+        id: "code-develop-developer",
         name: "Code Change Developer",
-        role: "code_change:developer",
+        role: "code_develop:developer",
         description: "Plans and implements a code fix for an Issue",
-        system_prompt: CODE_CHANGE_DEVELOPER_PROMPT,
+        system_prompt: CODE_DEVELOP_DEVELOPER_PROMPT,
         tools: ISSUE_CHANGE_TOOLS,
         shell: true,
         skills: &["issue-loop"],
     },
     PlatformTemplate {
-        id: "code-change-reviewer",
+        id: "code-develop-reviewer",
         name: "Code Change Reviewer",
-        role: "code_change:code_reviewer",
+        role: "code_develop:code_reviewer",
         description: "Reviews a code fix and reports out-of-scope issues",
-        system_prompt: CODE_CHANGE_REVIEWER_PROMPT,
+        system_prompt: CODE_DEVELOP_REVIEWER_PROMPT,
         tools: ISSUE_REVIEW_TOOLS,
         shell: true,
         skills: &["issue-loop"],
     },
     PlatformTemplate {
-        id: "code-change-tester",
+        id: "code-develop-tester",
         name: "Code Change Tester",
-        role: "code_change:tester",
+        role: "code_develop:tester",
         description: "Verifies a code fix against the Issue acceptance",
-        system_prompt: CODE_CHANGE_TESTER_PROMPT,
+        system_prompt: CODE_DEVELOP_TESTER_PROMPT,
         tools: ISSUE_REVIEW_TOOLS,
         shell: true,
         skills: &["issue-loop"],
     },
     PlatformTemplate {
-        id: "code-change-merger",
+        id: "code-develop-merger",
         name: "Code Change Merger",
-        role: "code_change:merger",
+        role: "code_develop:merger",
         description: "Merges a verified code fix and resolves the Issue",
-        system_prompt: CODE_CHANGE_MERGER_PROMPT,
+        system_prompt: CODE_DEVELOP_MERGER_PROMPT,
         tools: ISSUE_MERGER_TOOLS,
         shell: true,
         skills: &["issue-loop"],
+    },
+    PlatformTemplate {
+        id: "code-develop-merge-request-creator",
+        name: "Code Merge Request Creator",
+        role: "code_develop:merge_request_creator",
+        description: "Creates or refreshes the task's Git merge request",
+        system_prompt: "",
+        tools: &[
+            "shell",
+            "project",
+            "task_get",
+            "git_merge_request",
+            "task_operation",
+        ],
+        shell: true,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "code-develop-l2-reviewer",
+        name: "Code L2 Reviewer",
+        role: "code_develop:l2_reviewer",
+        description: "Checks code basic usability",
+        system_prompt: CODE_L2_REVIEWER_PROMPT,
+        tools: ISSUE_REVIEW_TOOLS,
+        shell: true,
+        skills: &["issue-loop"],
+    },
+    PlatformTemplate {
+        id: "code-develop-l3-reviewer",
+        name: "Code L3 Reviewer",
+        role: "code_develop:l3_reviewer",
+        description: "Checks code main-path coverage",
+        system_prompt: CODE_L3_REVIEWER_PROMPT,
+        tools: ISSUE_REVIEW_TOOLS,
+        shell: true,
+        skills: &["issue-loop"],
+    },
+    PlatformTemplate {
+        id: "code-develop-l4-reviewer",
+        name: "Code L4 Reviewer",
+        role: "code_develop:l4_reviewer",
+        description: "Checks code completeness and implementation quality",
+        system_prompt: CODE_L4_REVIEWER_PROMPT,
+        tools: ISSUE_REVIEW_TOOLS,
+        shell: true,
+        skills: &["issue-loop"],
+    },
+    PlatformTemplate {
+        id: "code-develop-l5-reviewer",
+        name: "Code L5 Reviewer",
+        role: "code_develop:l5_reviewer",
+        description: "Checks code style, naming and comments",
+        system_prompt: CODE_L5_REVIEWER_PROMPT,
+        tools: ISSUE_REVIEW_TOOLS,
+        shell: true,
+        skills: &["issue-loop"],
+    },
+    PlatformTemplate {
+        id: "code-develop-finalizer",
+        name: "Code Finalizer",
+        role: "code_develop:finalizer",
+        description: "Raises the project code level and hands off integration tests",
+        system_prompt: "",
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        shell: false,
+        skills: &[],
+    },
+    PlatformTemplate {
+        id: "integration-test-l2",
+        name: "Integration Test L2",
+        role: "integration_test:test_l2",
+        description: "Tests install/start and one main task",
+        system_prompt: INTEGRATION_TEST_L2_PROMPT,
+        tools: INTEGRATION_TEST_TOOLS,
+        shell: true,
+        skills: &["test-execution"],
+    },
+    PlatformTemplate {
+        id: "integration-test-l3",
+        name: "Integration Test L3",
+        role: "integration_test:test_l3",
+        description: "Tests basic end-to-end functions",
+        system_prompt: INTEGRATION_TEST_L3_PROMPT,
+        tools: INTEGRATION_TEST_TOOLS,
+        shell: true,
+        skills: &["test-execution"],
+    },
+    PlatformTemplate {
+        id: "integration-test-l4",
+        name: "Integration Test L4",
+        role: "integration_test:test_l4",
+        description: "Tests all functions, errors and regressions",
+        system_prompt: INTEGRATION_TEST_L4_PROMPT,
+        tools: INTEGRATION_TEST_TOOLS,
+        shell: true,
+        skills: &["test-execution"],
+    },
+    PlatformTemplate {
+        id: "integration-test-l5",
+        name: "Integration Test L5",
+        role: "integration_test:test_l5",
+        description: "Tests performance, experience, accessibility and stability",
+        system_prompt: INTEGRATION_TEST_L5_PROMPT,
+        tools: INTEGRATION_TEST_TOOLS,
+        shell: true,
+        skills: &["test-execution"],
+    },
+    PlatformTemplate {
+        id: "integration-test-finalizer",
+        name: "Integration Test Finalizer",
+        role: "integration_test:finalizer",
+        description: "Evaluates the four tests and writes the product level",
+        system_prompt: "",
+        tools: REQUIREMENT_FINALIZER_TOOLS,
+        shell: false,
+        skills: &[],
     },
     PlatformTemplate {
         id: "style-inspection",
@@ -1155,7 +1661,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         id: "consistency-inspection",
         name: "Code Design Consistency Inspector",
         role: "consistency_inspection:consistency_inspector",
-        description: "Compares existing code with the design space and reports Issues",
+        description: "Compares existing code with the Arche repository and reports Issues",
         system_prompt: CONSISTENCY_INSPECTION_PROMPT,
         tools: INSPECTION_TOOLS,
         shell: true,
@@ -1200,7 +1706,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         id: "development-iteration-dispatcher",
         name: "Development Dispatcher",
         role: "development_iteration:dispatcher",
-        description: "Selects work from the development pool and creates the round's code_change tasks",
+        description: "Selects work from the development pool and creates the round's code_develop tasks",
         system_prompt: DEVELOPMENT_ITERATION_DISPATCHER_PROMPT,
         tools: DEVELOPMENT_ITERATION_DISPATCHER_TOOLS,
         shell: false,
@@ -1239,7 +1745,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
     PlatformTemplate {
         id: "ui-design-iteration-dispatcher",
         name: "UI Design Dispatcher",
-        role: "ui_design_iteration:dispatcher",
+        role: "visual_design_iteration:dispatcher",
         description: "Selects UI-design-pool Issues and creates a UI design task",
         system_prompt: UI_DESIGN_ITERATION_DISPATCHER_PROMPT,
         tools: UI_DESIGN_ITERATION_DISPATCHER_TOOLS,
@@ -1249,7 +1755,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
     PlatformTemplate {
         id: "ui-design-iteration-verifier",
         name: "UI Design Verifier",
-        role: "ui_design_iteration:verifier",
+        role: "visual_design_iteration:verifier",
         description: "Verifies UI design work and hands accepted Issues to architecture design",
         system_prompt: UI_DESIGN_ITERATION_VERIFIER_PROMPT,
         tools: UI_DESIGN_ITERATION_VERIFIER_TOOLS,
@@ -1577,7 +2083,7 @@ const DEVELOPMENT_ITERATION_VERIFIER_TOOLS: &[&str] = &[
 ];
 
 const UI_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
-    "ui_design_pool_batch",
+    "visual_pool_batch",
     "task_spawn_children",
     "task_get",
     "task_allowed_operations",
@@ -1754,25 +2260,24 @@ const TEST_ITERATION_VERIFIER_TOOLS: &[&str] = &[
 ];
 
 const UI_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
-    "UI 设计迭代分派器（确定性运行时）：读取 UI 设计池，创建 ui_design 子任务。";
+    "视觉设计迭代分派器（确定性运行时）：读取视觉设计池，创建 visual_design 子任务。";
 const UI_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
-    "UI 设计迭代验收器（确定性运行时）：检查 ui_design 结果，关闭 Issue 并把后续工作交给架构设计池。";
+    "视觉设计迭代验收器（确定性运行时）：检查 visual_design 结果并关闭已完成的 Issue。";
 const ARCHITECTURE_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
-    "架构设计迭代分派器（确定性运行时）：读取架构设计池，创建 design 子任务并限定 design_scope=architecture。";
+    "架构设计迭代分派器（确定性运行时）：读取架构设计池，创建 architecture_design 子任务。";
 const ARCHITECTURE_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
-    "架构设计迭代验收器（确定性运行时）：检查架构设计结果，关闭 Issue 并把后续工作交给详细设计池。";
+    "架构设计迭代验收器（确定性运行时）：检查架构设计结果并关闭已完成的 Issue。";
 const DETAILED_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
-    "详细设计迭代分派器（确定性运行时）：读取详细设计池，创建 design 子任务并限定 design_scope=detailed。";
+    "详细设计迭代分派器（确定性运行时）：读取详细设计池，创建 detailed_design 子任务。";
 const DETAILED_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
-    "详细设计迭代验收器（确定性运行时）：检查详细设计结果，关闭 Issue 并把后续工作交给开发池。";
+    "详细设计迭代验收器（确定性运行时）：检查详细设计结果并关闭已完成的 Issue。";
 const INTERACTION_DESIGN_ITERATION_DISPATCHER_PROMPT: &str =
     "交互设计迭代分派器（确定性运行时）：读取交互池，创建 interaction_design 子任务。";
-const INTERACTION_DESIGN_ITERATION_VERIFIER_PROMPT: &str =
-    "交互设计迭代验收器（确定性运行时）：检查 interaction_design 结果，关闭 Issue 并把后续工作交给设计池。";
+const INTERACTION_DESIGN_ITERATION_VERIFIER_PROMPT: &str = "交互设计迭代验收器（确定性运行时）：检查 interaction_design 结果，关闭 Issue 并把后续工作交给设计池。";
 const REQUIREMENTS_ITERATION_DISPATCHER_PROMPT: &str =
-    "需求设计迭代分派器（确定性运行时）：读取需求池，创建 requirements_analysis 子任务。";
+    "需求设计迭代分派器（确定性运行时）：读取需求池，创建 requirement 子任务。";
 const REQUIREMENTS_ITERATION_VERIFIER_PROMPT: &str =
-    "需求设计迭代验收器（确定性运行时）：检查 requirements_analysis 结果并关闭或退回 Issue。";
+    "需求设计迭代验收器（确定性运行时）：检查 requirement 结果并关闭或退回 Issue。";
 const TEST_ITERATION_DISPATCHER_PROMPT: &str =
     "测试迭代分派器（确定性运行时）：读取测试池，创建 test_execution 子任务。";
 const TEST_ITERATION_VERIFIER_PROMPT: &str =
@@ -1840,8 +2345,8 @@ const DEVELOPMENT_ITERATION_DISPATCHER_PROMPT: &str = r#"你是 Foundry 的开�
    - 同一问题的 Issue 合并成一个开发任务；canonical Issue 负责，dup 不单独选；
    - 考虑本轮总工作量，不要一次选明显做不完的量；没有硬截止；
    - 只创建任务，不指定智能体；同一个智能体同时只能做一个任务。
-4. 如果发现某个 Issue 需要先做设计，不要创建 code_change；用 issue_transition 把它改为 pooled(pool=architecture_design)，并写评论说明设计范围和证据。
-5. 用 task_spawn_children 创建 code_change 子任务：
+4. 如果发现某个 Issue 需要先做设计，不要创建 code_develop；用 issue_transition 把它改为 pooled(pool=architecture_design)，并写评论说明设计范围和证据。
+5. 用 task_spawn_children 创建 code_develop 子任务：
    - title、description 必填；
    - input 带 issue_ids（本任务处理的所有 Issue id）和 requirements（问题、期望行为、验收要求的摘要）；
    - 需要先后的任务用 depends_on 指定同批任务下标；没有依赖的任务可以并行。
@@ -1852,7 +2357,7 @@ const DEVELOPMENT_ITERATION_DISPATCHER_PROMPT: &str = r#"你是 Foundry 的开�
 
 const DEVELOPMENT_ITERATION_VERIFIER_PROMPT: &str = r#"你是 Foundry 的开发交付检查智能体。当前任务是 development_iteration；先用 task_get 读取当前任务 id 和子任务。
 
-1. 读取本轮所有 code_change 子任务及其 input.issue_ids。
+1. 读取本轮所有 code_develop 子任务及其 input.issue_ids。
 2. 检查每个子任务：
    - 代码已合入目标分支；
    - 测试和验收证据通过；
@@ -1875,10 +2380,10 @@ const DESIGN_INSPECTION_PROMPT: &str = r#"你是 Foundry 的设计检查智能�
 
 工作区准备（缺失时先创建）：
 - 工作区只有 /home/project：
-  arche clone <design_space_url> /home/project --branch <design_space_branch>
+  arche clone <arche_url> /home/project --branch <arche_branch>
 - 源码由设计空间管理，不需要另建 git checkout。用 arche source fetch 获取源码，
   用 arche source ls / arche source cat <path> 阅读，用 arche source sync 生成 technical/directory 和 technical/file 对象。
-- design_space_url 是 Arche 专用端点，不是 git 仓库。不要对它使用 git clone、git fetch 或 git push；
+- arche_url 是 Arche 专用端点，不是 git 仓库。不要对它使用 git clone、git fetch 或 git push；
   这些命令会被服务端拒绝，设计空间只能用 arche 命令操作。
 
 先确定代码和设计空间的状态：
@@ -1888,7 +2393,7 @@ const DESIGN_INSPECTION_PROMPT: &str = r#"你是 Foundry 的设计检查智能�
 
 按以下分支处理：
 - 代码为空且设计空间为空：这是正常情况。写任务评论说明，发送 inspect:completed，不创建 Issue。
-- 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用“设计缺失：<范围>”，设置 labels: ["design-space-missing"]，附代码提交、文件数量和范围证据；发送 inspect:completed。
+- 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用“设计缺失：<范围>”，设置 labels: ["arche-missing"]，附代码提交、文件数量和范围证据；发送 inspect:completed。
 - 设计空间不为空：进行设计检查：
   - 设计文档是否完整、可理解、与需求一致；
   - 设计字段和 arche check 是否符合规范；
@@ -1930,6 +2435,8 @@ const LEGACY_ISSUE_TRIAGE_TOOLS: &[&str] = &[
 
 const ISSUE_CHANGE_TOOLS: &[&str] = &[
     "shell",
+    "git_merge_request",
+    "project",
     "issue_get",
     "issue_comment",
     "task_get",
@@ -1940,6 +2447,8 @@ const ISSUE_CHANGE_TOOLS: &[&str] = &[
 ];
 const ISSUE_REVIEW_TOOLS: &[&str] = &[
     "shell",
+    "git_merge_request",
+    "project",
     "issue_get",
     "issue_comment",
     "issue_create",
@@ -1965,6 +2474,7 @@ const DESIGN_CHANGE_REVIEW_TOOLS: &[&str] = &[
 ];
 const ISSUE_MERGER_TOOLS: &[&str] = &[
     "shell",
+    "git_merge_request",
     "issue_get",
     "issue_comment",
     "issue_transition",
@@ -1987,7 +2497,7 @@ const ISSUE_TRIAGE_PROMPT: &str = r#"你是 Foundry 的 Issue 分诊智能体。
    - 判断是否重复。重复时用 issue_transition 把重复 Issue 置为 duplicate，duplicate_of 指向更早的 canonical Issue；在重复 Issue 和 canonical Issue 各写一条合并评论；不创建任务；
    - 需求错误、需求缺失、验收标准问题：用 issue_transition 置为 pooled(pool=requirements)，并写清需求问题、目标和证据；不创建任务；
    - 交互对象、Flow、界面呈现或命令行交互与需求不一致：用 issue_transition 置为 pooled(pool=interaction)，并写清需要更新的交互设计、相关需求和证据；不创建任务；
-   - UI 效果图缺失、与交互设计不一致或视觉呈现不合格：用 issue_transition 置为 pooled(pool=ui_design)，并写清元素、状态和问题；不创建任务；
+   - 视觉效果图缺失、与交互设计不一致或视觉呈现不合格：用 issue_transition 置为 pooled(pool=visual)，并写清元素、状态和问题；不创建任务；
    - 需要架构设计（新的系统边界、模块划分、层级或关键接口决定）：用 issue_transition 置为 pooled(pool=architecture_design)，并用 issue_comment 写清设计要求：问题、目标、范围、约束、证据；不创建任务；
    - 需要详细设计（类、结构、函数、字段、状态机等局部实现设计）：用 issue_transition 置为 pooled(pool=detailed_design)，并用 issue_comment 写清设计要求；不创建任务；
    - 局部设计错误或不一致，答案已经确定：用 task_create_follow_up 创建 design_correction 任务；
@@ -1996,7 +2506,7 @@ const ISSUE_TRIAGE_PROMPT: &str = r#"你是 Foundry 的 Issue 分诊智能体。
    - 咨询或其他非开发问题：写评论说明，不创建任务。
 4. 所有 pending 处理完后，用 task_allowed_operations 找到 triage:done 并发送；无法继续时发送平台失败操作 failed。
 5. 不修改代码或设计空间。"#;
-const LEGACY_ISSUE_TRIAGE_PROMPT: &str = "你是 Foundry 的 Issue 分诊智能体。读取 Issue、代码和设计证据，分类、判断根因、写分诊报告并创建任务。若 Issue 带 design-space-missing 标签，或代码存在但 technical 设计对象为空，创建 design_baseline 任务；其他设计问题创建 design_change，纯代码问题创建 code_change。不要直接修代码或改设计。";
+const LEGACY_ISSUE_TRIAGE_PROMPT: &str = "你是 Foundry 的 Issue 分诊智能体。读取 Issue、代码和设计证据，分类、判断根因、写分诊报告并创建任务。若 Issue 带 arche-missing 标签，或代码存在但 technical 设计对象为空，创建 design_baseline 任务；其他设计问题创建 design_change，纯代码问题创建 code_develop。不要直接修代码或改设计。";
 
 const DESIGN_CHANGE_DESIGNER_PROMPT: &str = "你是 Foundry 的设计变更智能体。先检查 technical 设计对象是否存在；不存在时不要创建自由格式设计文档，写评论并发送 analysis:failed，让 design_baseline 任务建立规范技术设计。存在时根据 Issue 分析设计影响，在 design-change/<task-id> 分支更新 Arche 技术对象和设计字段，提交并推送该分支；不要直接 push source，不要改代码。";
 
@@ -2005,10 +2515,15 @@ const DESIGN_CORRECTION_REVIEWER_PROMPT: &str = "你是 Foundry 的设计修正�
 const DESIGN_WORKFLOW_DESIGNER_PROMPT: &str = "你是 Foundry 的设计智能体。先用 task_get 读取 input.issue_ids、input.requirements 和 input.design_scope；requirements 是本轮设计的问题、目标和范围。design_scope=architecture 时只处理系统边界、模块划分、层级、目录、关键接口和对外契约，不展开到类、函数、字段和局部状态机。design_scope=detailed 时在已合入的架构设计下细化类、结构、枚举、接口、函数、字段、参数、状态机、局部数据流和实现约束，不重新定义系统边界或模块划分。design_scope 缺失时按普通设计处理，兼容旧任务。proposal 阶段在 design/<task-id> 分支创建 concept/technical/draft/<draft-id> 草案对象（草案使用自己的 ID 和名字，Issue 只写在背景里），用 explanation 字段写完整设计草案：必须包含设计要点，逐项写清状态机、继承体系、参数、数据/存储格式、流程、并发、语义调整等所有可能产生疑问和误解的内容；只有确实存在多个可行方向时才简要写方案选择，不展开候选详细设计；不写验收标准，不写待定/开放问题。不改现有技术对象；把草案 qname 写进任务评论。apply 阶段在草案获批后按草案的目标设计、设计要点和实施计划修改 Arche 技术对象和设计字段，删除草案对象，运行 arche check、arche structure check，提交并推送；不要改代码。";
 const DESIGN_WORKFLOW_REVIEWER_PROMPT: &str = "你是 Foundry 的设计审查智能体。proposal_review 阶段按 design-draft 审查草案对象：设计要点是否覆盖本次设计的关键机制和所有可能产生疑问的内容、方案选择是否只在确有多个方向时出现、是否没有验收标准和待定问题。design_review 阶段审查实际设计修改是否与获批草案一致。你同时检查设计字段规范、arche check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新 MR，人类批准后由平台机械合入；cleanup 阶段删除 design 临时分支。";
 const DESIGN_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的设计变更审查智能体。设计审查阶段检查设计修改是否真正解决 Issue、是否与需求和架构一致，不审文风，不直接修改设计。你同时检查设计字段规范、arche check、术语、可理解性和关键细节覆盖；不要只找设计错误。规范违反直接给出位置、规则和证据；术语、缺失、矛盾和设计-代码不一致用具体问题反馈，不直接给修改意见。通过时创建/刷新关联 MR。人类批准后由平台机械合入 source，合入失败转 conflict_resolution；cleanup 阶段删除 design-change 临时分支。";
-const CODE_CHANGE_DEVELOPER_PROMPT: &str = "你是 Foundry 的代码修复智能体。根据 Issue、分诊计划和设计空间实现代码修复和测试，推送到 code/<issue-id> 分支。";
-const CODE_CHANGE_REVIEWER_PROMPT: &str = "你是 Foundry 的代码评审智能体。评审 code_change 任务的分支；只处理本次范围，超范围问题创建 Issue。一次看完本分支全部改动，一次性提出所有必须修复的问题，不要分批提出。";
-const CODE_CHANGE_TESTER_PROMPT: &str = "你是 Foundry 的代码验证智能体。检出 code_change 分支，运行测试和验收检查（项目提供 scripts/verify.sh 时优先运行它），在任务评论中记录命令、分支 head 提交和结果。";
-const CODE_CHANGE_MERGER_PROMPT: &str = "你是 Foundry 的代码合入智能体。只有人类批准后才能合入；合入前确认 code_change 分支 head 仍是 tester 记录的提交。合入目标分支、把 Issue 标记为 resolved，并在 cleanup 阶段删除 code_change 临时分支。";
+const CODE_L2_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l2-reviewer/system.md");
+const CODE_L3_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l3-reviewer/system.md");
+const CODE_L4_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l4-reviewer/system.md");
+const CODE_L5_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l5-reviewer/system.md");
+
+const CODE_DEVELOP_DEVELOPER_PROMPT: &str = "你是 Foundry 的代码修复智能体。根据 Issue、分诊计划和设计空间实现代码修复和测试，推送到 code/<issue-id> 分支。完成实现后读取当前任务的 Git MR open 评论并逐条修复。";
+const CODE_DEVELOP_REVIEWER_PROMPT: &str = "你是 Foundry 的代码评审智能体。评审 code_develop 任务的分支；只处理本次范围，超范围问题创建 Issue。一次看完本分支全部改动，一次性提出所有必须修复的问题，不要分批提出。";
+const CODE_DEVELOP_TESTER_PROMPT: &str = "你是 Foundry 的代码验证智能体。检出 code_develop 分支，运行测试和验收检查（项目提供 scripts/verify.sh 时优先运行它），在任务评论中记录命令、分支 head 提交和结果。";
+const CODE_DEVELOP_MERGER_PROMPT: &str = "你是 Foundry 的代码合入智能体。只有人类批准后才能合入；合入前确认 code_develop 分支 head 仍是 tester 记录的提交。合入目标分支、把 Issue 标记为 resolved，并在 cleanup 阶段删除 code_develop 临时分支。";
 
 const GROUP_SUMMARY_PROMPT: &str = "你是 Foundry 的 CodeSummary 组智能体。只处理当前任务 input.files 指定的文件，复用或创建组 MR，完成后自动提交。";
 const CONSISTENCY_SCANNER_PROMPT: &str = "你是 Foundry 的技术设计一致性扫描智能体。按当前 dispatch 阶段执行基础同步、变化扫描、分组和子任务创建。";
@@ -2035,10 +2550,10 @@ const DESIGN_BASELINE_STYLE_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设计�
 当前任务的分支是 design-baseline/<task-id>；用 task_get 读取任务 id。
 
 工作区准备：
-- 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
+- 用 project action=get 读取 arche_url、git_repository、arche_branch。
 - 工作区为 /home/project。不存在时：
   mkdir -p /home/project
-  arche clone <design_space_url> /home/project --branch <design_space_branch>
+  arche clone <arche_url> /home/project --branch <arche_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 1. 用 arche status --porcelain --detail、arche diff 看本次改动。
@@ -2065,10 +2580,10 @@ const DESIGN_BASELINE_CONTENT_REVIEWER_PROMPT: &str = r#"你是 Foundry 的设�
 当前任务的分支是 design-baseline/<task-id>；用 task_get 读取任务 id。
 
 工作区准备：
-- 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
+- 用 project action=get 读取 arche_url、git_repository、arche_branch。
 - 工作区为 /home/project。不存在时：
   mkdir -p /home/project
-  arche clone <design_space_url> /home/project --branch <design_space_branch>
+  arche clone <arche_url> /home/project --branch <arche_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 1. 用 arche status --porcelain --detail、arche diff 看本次全部改动。
@@ -2109,10 +2624,10 @@ const DESIGN_BASELINE_INTEGRATOR_PROMPT: &str = r#"你是 Foundry 的设计基�
 当前任务的分支是 design-baseline/<task-id>；用 task_get 读取任务 id。
 
 工作区准备：
-- 用 project action=get 读取 design_space_url、git_repository、design_space_branch。
+- 用 project action=get 读取 arche_url、git_repository、arche_branch。
 - 工作区为 /home/project。不存在时：
   mkdir -p /home/project
-  arche clone <design_space_url> /home/project --branch <design_space_branch>
+  arche clone <arche_url> /home/project --branch <arche_branch>
 - 然后 arche fetch、arche checkout design-baseline/<task-id>。
 
 merge：

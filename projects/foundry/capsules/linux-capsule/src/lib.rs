@@ -414,7 +414,7 @@ impl LinuxCapsule {
         let session_dir = std::env::temp_dir().join(format!("linux-capsule-{id}"));
         tokio::fs::create_dir_all(&session_dir).await?;
         // /tmp is disk-backed per session. A 64 MB tmpfs is too small for
-        // cloning design spaces or running builds there.
+        // cloning Arche repositories or running builds there.
         tokio::fs::create_dir_all(session_dir.join("tmp")).await?;
 
         for file in &spec.files {
@@ -626,7 +626,7 @@ fn build_create_args(
         "--pids-limit".to_string(),
         "512".to_string(),
         "--memory".to_string(),
-        "2048m".to_string(),
+        "8192m".to_string(),
         "--cpus".to_string(),
         "2".to_string(),
         "--tmpfs".to_string(),
@@ -771,7 +771,7 @@ mod tests {
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--security-opt no-new-privileges"));
         assert!(joined.contains("--pids-limit 512"));
-        assert!(joined.contains("--memory 2048m"));
+        assert!(joined.contains("--memory 8192m"));
         assert!(joined.contains("--cpus 2"));
         assert!(joined.contains("-v /tmp/session/tmp:/tmp:rw"));
         assert!(!joined.contains("/tmp:rw,size=64m"));

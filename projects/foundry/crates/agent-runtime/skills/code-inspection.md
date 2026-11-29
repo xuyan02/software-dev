@@ -30,7 +30,7 @@ Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 
 缺失时创建：
 
 ```bash
-arche clone <design_space_url> /home/project --branch <design_space_branch>
+arche clone <arche_url> /home/project --branch <arche_branch>
 ```
 
 源码由设计空间管理，不需要另建 git checkout：
@@ -42,7 +42,7 @@ arche source cat <path>
 arche source sync      # 生成 technical/directory 和 technical/file 对象
 ```
 
-`design_space_url`（`ssh://.../<project-id>`）只接受 `arche` 协议。不要对它使用
+`arche_url`（`ssh://.../<project-id>`）只接受 `arche` 协议。不要对它使用
 `git clone`、`git fetch` 或 `git push`；服务端会拒绝，主机密钥也不在 Git 的
 `known_hosts` 里。设计空间的凭证由 `arche` 自己读取，不需要环境变量或 `-i` 参数。
 
@@ -88,11 +88,11 @@ arche source sync      # 生成 technical/directory 和 technical/file 对象
 1. 代码仓库没有源码，设计空间也为空：写评论说明，发送 `inspect:completed`。
 2. 代码仓库有源码，但设计空间没有系统/模块和设计字段：
    - 这是设计缺失，不是正常空设计空间；
-   - 创建 Issue，标题使用 `设计空间缺失：...`，设置 `labels: ["design-space-missing"]`，说明设计空间为空但代码存在，附上代码提交、源码文件数量、顶层元素数量和范围；
+   - 创建 Issue，标题使用 `设计空间缺失：...`，设置 `labels: ["arche-missing"]`，说明设计空间为空但代码存在，附上代码提交、源码文件数量、顶层元素数量和范围；
    - 通常聚合成一个 Issue，不要为每个文件创建 Issue；
    - 发送 `inspect:completed`。
 3. 代码仓库有源码，但技术对象和设计字段为空：
-   - 创建 Issue，标题使用 `设计缺失：规范技术设计不存在`，设置 `labels: ["design-space-missing"]`；
+   - 创建 Issue，标题使用 `设计缺失：规范技术设计不存在`，设置 `labels: ["arche-missing"]`；
    - 说明缺少统一技术对象和设计字段，附上代码范围和证据；
    - 发送 `inspect:completed`。
 4. 设计空间存在系统/模块时，继续比较：
@@ -126,7 +126,7 @@ arche search --has-design
 分支：
 
 1. 代码为空且设计空间为空：这是正常情况。写任务评论说明，发送 `inspect:completed`，不创建 Issue。
-2. 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用 `设计缺失：<范围>`，设置 `labels: ["design-space-missing"]`，说明代码提交、文件数量、顶层元素数量和范围；发送 `inspect:completed`。
+2. 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用 `设计缺失：<范围>`，设置 `labels: ["arche-missing"]`，说明代码提交、文件数量、顶层元素数量和范围；发送 `inspect:completed`。
 3. 设计空间不为空：继续检查：
    - 设计文档是否完整、可理解、与需求一致；
    - 系统/模块边界、接口、依赖是否清晰；

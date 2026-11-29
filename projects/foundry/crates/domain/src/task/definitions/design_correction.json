@@ -3,7 +3,7 @@
   "roles": [
     {"name": "designer", "kind": "agent", "assignment": "design_correction"},
     {"name": "design_reviewer", "kind": "agent", "assignment": "design_correction"},
-    {"name": "acceptor", "kind": "human", "assignment": "design_space_reviewer"}
+    {"name": "acceptor", "kind": "human", "assignment": "arche_reviewer"}
   ],
   "initial_stage": "analysis",
   "stages": [

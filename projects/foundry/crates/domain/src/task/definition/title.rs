@@ -1,5 +1,7 @@
 use super::validate::{ValidationIssue, is_valid_key};
 use crate::{ChildState, TaskError};
+use std::collections::BTreeMap;
+use uuid::Uuid;
 
 pub const MAX_TITLE_TEMPLATE_LEN: usize = 500;
 pub const MAX_GENERATED_TITLE_LEN: usize = 200;
@@ -22,7 +24,10 @@ enum Segment {
 }
 
 pub struct TitleContext<'a> {
+    pub task_id: Uuid,
     pub task_title: &'a str,
+    /// Used only when no database connection is available. Runtime rendering
+    /// with a connection counts the `tasks` table instead.
     pub children: &'a [ChildState],
 }
 
@@ -79,19 +84,62 @@ impl TitleTemplate {
         &self.raw
     }
 
+    /// Render using the in-memory children. Used by adapters without a
+    /// database and by editor tests.
     pub fn render(&self, ctx: &TitleContext<'_>) -> Result<String, TaskError> {
+        self.build(ctx.task_title, |workflow| {
+            ctx.children
+                .iter()
+                .filter(|child| child.workflow.as_str() == workflow)
+                .count() as i64
+        })
+    }
+
+    /// Render with counts from the caller's database connection. Without a
+    /// connection this falls back to the in-memory children.
+    pub async fn render_async(
+        &self,
+        ctx: &TitleContext<'_>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<String, TaskError> {
+        let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+        for segment in &self.segments {
+            let Segment::Count { workflow, .. } = segment else {
+                continue;
+            };
+            if counts.contains_key(workflow.as_str()) {
+                continue;
+            }
+            let count = if let Some(conn) = conn.as_deref_mut() {
+                sqlx::query_scalar(
+                    "select count(*) from tasks where parent_id = $1 and workflow = $2",
+                )
+                .bind(ctx.task_id)
+                .bind(workflow)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|error| TaskError::Workflow(error.to_string()))?
+            } else {
+                ctx.children
+                    .iter()
+                    .filter(|child| child.workflow.as_str() == workflow)
+                    .count() as i64
+            };
+            counts.insert(workflow.as_str(), count);
+        }
+        self.build(ctx.task_title, |workflow| {
+            counts.get(workflow).copied().unwrap_or(0)
+        })
+    }
+
+    fn build(&self, task_title: &str, count: impl Fn(&str) -> i64) -> Result<String, TaskError> {
         let mut title = String::new();
         for segment in &self.segments {
             match segment {
                 Segment::Text(text) => title.push_str(text),
-                Segment::TaskTitle => title.push_str(ctx.task_title),
+                Segment::TaskTitle => title.push_str(task_title),
                 Segment::Count { workflow, offset } => {
-                    let count = ctx
-                        .children
-                        .iter()
-                        .filter(|child| child.workflow.as_str() == workflow)
-                        .count() as i64;
-                    title.push_str(&(count + offset).to_string());
+                    title.push_str(&(count(workflow) + offset).to_string());
                 }
             }
         }

@@ -1,11 +1,11 @@
+pub mod arche;
 pub mod auth;
-pub mod design_space;
 pub mod dto;
 pub mod error;
 #[allow(dead_code)]
 mod routes;
 
-pub use design_space::DesignSpaceAccess;
+pub use arche::ArcheAccess;
 pub use error::ApiError;
 pub use routes::{AppState, EditorAssets, ProjectPurger, SetupState};
 
@@ -67,24 +67,24 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/select", post(routes::select_project_form))
         .route("/projects/{id}", get(routes::project_page))
         .route(
-            "/projects/{id}/design-space",
-            get(routes::design_space_page),
+            "/projects/{id}/arche",
+            get(routes::arche_page),
         )
         .route(
-            "/projects/{id}/design-space/tree",
-            get(routes::design_space_tree),
+            "/projects/{id}/arche/tree",
+            get(routes::arche_tree),
         )
         .route(
-            "/projects/{id}/design-space/elements/{hash}",
-            get(routes::design_space_element),
+            "/projects/{id}/arche/elements/{hash}",
+            get(routes::arche_element),
         )
         .route(
-            "/projects/{id}/design-space/elements/{hash}/section",
-            get(routes::design_space_element_section),
+            "/projects/{id}/arche/elements/{hash}/section",
+            get(routes::arche_element_section),
         )
         .route(
-            "/projects/{id}/design-space/elements/{hash}/source",
-            get(routes::design_space_element_source),
+            "/projects/{id}/arche/elements/{hash}/source",
+            get(routes::arche_element_source),
         )
         .route(
             "/projects/{id}/merge-requests",
@@ -111,6 +111,38 @@ pub fn router(state: AppState) -> Router {
             post(routes::merge_request_operation_form),
         )
         .route(
+            "/projects/{id}/git-merge-requests",
+            get(routes::git_merge_requests_page).post(routes::create_git_merge_request_form),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}",
+            get(routes::git_merge_request_page),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/approve",
+            post(routes::approve_git_merge_request_form),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/merge",
+            post(routes::merge_git_merge_request_form),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/comments",
+            post(routes::create_git_merge_request_comment),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/threads",
+            post(routes::create_git_review_line),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/threads/{thread_id}/comments",
+            post(routes::reply_git_review_thread_form),
+        )
+        .route(
+            "/projects/{id}/git-merge-requests/{merge_request_id}/threads/{thread_id}/resolve",
+            post(routes::resolve_git_review_thread_form),
+        )
+        .route(
             "/projects/{id}/inspections",
             post(routes::create_inspection_form),
         )
@@ -128,6 +160,10 @@ pub fn router(state: AppState) -> Router {
             post(routes::delete_trigger_form),
         )
         .route("/projects/{id}/edit", post(routes::update_project_form))
+        .route(
+            "/projects/{id}/quality",
+            post(routes::set_project_quality_form),
+        )
         .route("/projects/{id}/delete", post(routes::delete_project_form))
         .route("/projects/{id}/members", post(routes::add_member_form))
         .route(
@@ -182,6 +218,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::get_project)
                 .patch(routes::update_project)
                 .delete(routes::delete_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/quality",
+            get(routes::get_project_quality).post(routes::raise_project_quality),
         )
         .route(
             "/api/v1/projects/{id}/members",
@@ -246,8 +286,48 @@ pub fn router(state: AppState) -> Router {
             post(routes::merge_merge_request),
         )
         .route(
-            "/api/v1/projects/{project}/design-space/branches/delete",
-            post(routes::delete_design_space_branch),
+            "/api/v1/projects/{project}/git-merge-requests",
+            get(routes::list_git_merge_requests).post(routes::create_git_merge_request),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}",
+            get(routes::get_git_merge_request),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/head",
+            post(routes::update_git_merge_request_head),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/checks",
+            post(routes::create_git_merge_request_check),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/diff",
+            get(routes::get_git_merge_request_diff).post(routes::set_git_merge_request_diff),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/approve",
+            post(routes::approve_git_merge_request),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/merge",
+            post(routes::merge_git_merge_request),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/threads",
+            get(routes::list_git_review_threads).post(routes::create_git_review_thread),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/threads/{thread_id}/comments",
+            post(routes::reply_git_review_thread),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/threads/{thread_id}/resolve",
+            post(routes::resolve_git_review_thread),
+        )
+        .route(
+            "/api/v1/projects/{project}/arche/branches/delete",
+            post(routes::delete_arche_branch),
         )
         .route(
             "/api/v1/projects/{project}/inspections",

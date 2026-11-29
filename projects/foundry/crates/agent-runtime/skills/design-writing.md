@@ -2,7 +2,7 @@
 
 本技能规定 Arche 中每种对象的设计字段写什么、格式是什么。命令、qname、字段位置和 staging 见 `arche` 技能。
 
-**模型映射**：Arche 没有独立文档树；下文中的设计字段就是对象字段。`DocumentTopic`、`DocumentList`、`DocumentCode`、`DocumentMermaid`、`DocumentHtml` 是 Arche 的字段对象，写入命令见 `arche` 技能。
+**模型映射**：Arche 没有独立文档树；下文中的设计字段就是对象字段。普通列表字段是内联字符串数组，usage/design_points 是内联 topic 列表。`DocumentParagraphList`、`DocumentCode`、`DocumentMermaid`、`DocumentHtml` 仍用于文档正文，写入命令见 `arche` 技能。
 
 ## 1. 概念与术语
 
@@ -56,7 +56,7 @@
   - 每个块默认只建一个 `DocumentTopic`；topic 的标题是块名（例如“定位”“职责”）。
   - “设计要点”是一组 topic：每个设计点一个 `DocumentTopic`，topic 标题是问题类别（例如“状态”“继承结构”“数据库结构”“并发模型”），正文写这个点的设计选择和约束；多个设计点按重要性排序，位置由块序列指定。
   - 块的内容写在 topic 的段落里；一个块有多个段落时继续加段落，不要重复建同名 topic。
-  - 需要列表时，在 topic 的段落里放 `DocumentList`。
+  - topic 正文是段落列表；需要列举时直接写多个条目段落，不要为列表再建对象。
   - 不要把块名写成文档章节标题，也不要为块再建设计字段。
   - 文档里的 topic 标题一律用对象文档规定的字段名或设计要点的设计点名称，不含“可省略”“默认不写”等状态说明，也不加“列表”“块”等后缀。
   - 只使用对象“写什么”列出的块，不要新增未列出的块名。
@@ -1205,7 +1205,7 @@ Class 写该类在实现或使用中必须满足的条件，例如线程模型�
 - 变体格式：`变体 <name>：<显式值或含义>。`；
 - 没有字段或变体时整块省略；
 - 字段和变体不是设计子对象，不建 Part；
-- 不写方法、实现步骤或 design-space qname。
+- 不写方法、实现步骤或 arche qname。
 
 正例：
 
@@ -1234,7 +1234,7 @@ Class 写该类在实现或使用中必须满足的条件，例如线程模型�
 - 父类或父接口只能有一个；
 - 外部库的父类或父接口也要写；
 - 限定名按代码中的写法原样写；
-- 不写 design-space qname；
+- 不写 arche qname；
 - 不写为什么继承、继承契约、方法、说明或其他内容。
 
 父类正例：
@@ -1263,7 +1263,7 @@ ns::BaseService
 technical/namespace/app/BaseService
 ```
 
-错误原因：写的是 design-space qname，不是代码限定名。
+错误原因：写的是 arche qname，不是代码限定名。
 
 ```text
 BaseService 和 OtherService
@@ -1295,7 +1295,7 @@ crate::auth::TokenValidator
 technical/namespace/app/TokenValidator
 ```
 
-错误原因：写的是 design-space qname，不是代码限定名。
+错误原因：写的是 arche qname，不是代码限定名。
 
 #### 接口列表
 
@@ -1314,7 +1314,7 @@ technical/namespace/app/TokenValidator
 - 外部库接口也要写；
 - 泛型参数按代码原样写；
 - 只写接口限定名，不加句号；
-- 不写 design-space qname；
+- 不写 arche qname；
 - 不写为什么实现、接口契约、方法、说明或其他内容。
 
 正例：
@@ -1347,7 +1347,7 @@ crate::store::Repository<Order>
 technical/namespace/app/Authenticator
 ```
 
-错误原因：写的是 design-space qname，不是代码限定名。
+错误原因：写的是 arche qname，不是代码限定名。
 
 ```text
 Authenticator（提供认证）
@@ -1378,7 +1378,7 @@ Authenticator、Refreshable
 - 外部库 mixin 也要写；
 - 泛型参数按代码原样写；
 - 只写限定名，不加句号；
-- 不写 design-space qname；
+- 不写 arche qname；
 - 不写为什么混入、混入契约、方法、说明或其他内容。
 
 正例：
@@ -1403,7 +1403,7 @@ crate::behaviour::Logging
 technical/namespace/app/Logging
 ```
 
-错误原因：写的是 design-space qname，不是代码限定名。
+错误原因：写的是 arche qname，不是代码限定名。
 
 ```text
 Logging、Retryable

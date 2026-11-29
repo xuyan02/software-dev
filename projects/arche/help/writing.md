@@ -24,9 +24,8 @@ TechnicalMethod、TechnicalFunction、TechnicalMixin 的文档字段按 schema �
 
 - position 通常是 DocumentText，直接写一句话；
 - responsibilities / non_responsibilities / features / non_features /
-  invariants / constraints 通常是 DocumentList，每个条目一个句子；
-- usage / design_points 是 DocumentParagraphList，可放段落、topic、代码块、
-  Mermaid、HTML；
+  invariants / constraints 是内联字符串列表，每个条目一个句子；
+- usage / design_points 是内联 topic 列表，每个 topic 有标题和段落列表；
 - design_points 每个设计点一个 topic，标题写问题类别
   （如“状态”“继承结构”“并发模型”），按重要性排序；
 - 不要使用对象 schema 之外的字段名；

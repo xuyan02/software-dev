@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -8,7 +9,16 @@ use anyhow::{Context, Result, bail};
 use crate::hash::{CommitHash, Hash32};
 
 pub const PACK_MAGIC: &[u8; 4] = b"PAK2";
+/// Legacy transport format; still accepted by `decode`.
 const PACK_VERSION: u8 = 1;
+/// On-disk format with a sorted tail index.
+const PACK_INDEXED_VERSION: u8 = 2;
+/// Entry: kind (1) + hash (32) + record offset (8).
+const INDEX_ENTRY_SIZE: usize = 41;
+/// Footer: magic (4) + version (1) + index offset (8) + entry count (4).
+const INDEX_FOOTER_MAGIC: &[u8; 4] = b"PIX2";
+const INDEX_FOOTER_VERSION: u8 = 1;
+const INDEX_FOOTER_SIZE: usize = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackKind {
@@ -46,18 +56,121 @@ pub struct PackRecord {
     pub payload: Vec<u8>,
 }
 
+fn encode_record(bytes: &mut Vec<u8>, record: &PackRecord) {
+    bytes.push(record.kind.tag());
+    bytes.extend_from_slice(record.hash.as_bytes());
+    bytes.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&record.payload);
+}
+
+/// Legacy pack without a tail index. Used by the push transport.
 pub fn encode(records: &[PackRecord]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(PACK_MAGIC);
     bytes.push(PACK_VERSION);
     bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
     for record in records {
-        bytes.push(record.kind.tag());
-        bytes.extend_from_slice(record.hash.as_bytes());
-        bytes.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&record.payload);
+        encode_record(&mut bytes, record);
     }
     bytes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexEntry {
+    kind: PackKind,
+    hash: Hash32,
+    /// Offset of the record header.
+    offset: u64,
+}
+
+impl IndexEntry {
+    fn key(self) -> (Hash32, u8) {
+        (self.hash, self.kind.tag())
+    }
+}
+
+fn encode_index_entry(bytes: &mut Vec<u8>, entry: IndexEntry) {
+    bytes.push(entry.kind.tag());
+    bytes.extend_from_slice(entry.hash.as_bytes());
+    bytes.extend_from_slice(&entry.offset.to_le_bytes());
+}
+
+fn decode_index_entry(bytes: &[u8]) -> Result<IndexEntry> {
+    if bytes.len() < INDEX_ENTRY_SIZE {
+        bail!("truncated pack index entry");
+    }
+    Ok(IndexEntry {
+        kind: PackKind::from_tag(bytes[0])?,
+        hash: Hash32::from_bytes(bytes[1..33].try_into().expect("32 bytes")),
+        offset: u64::from_le_bytes(bytes[33..41].try_into().expect("eight bytes")),
+    })
+}
+
+/// Encode an on-disk pack with a sorted tail index.
+///
+/// Layout:
+///
+/// ```text
+/// header (9)
+/// records
+/// index entries: kind + hash + record offset, sorted by (hash, kind)
+/// footer: "PIX2" + version + index offset + entry count
+/// ```
+pub fn encode_indexed(records: &[PackRecord]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(PACK_MAGIC);
+    bytes.push(PACK_INDEXED_VERSION);
+    bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+
+    let mut entries = Vec::with_capacity(records.len());
+    for record in records {
+        entries.push(IndexEntry {
+            kind: record.kind,
+            hash: record.hash,
+            offset: bytes.len() as u64,
+        });
+        encode_record(&mut bytes, record);
+    }
+    entries.sort_by_key(|entry| entry.key());
+
+    let index_offset = bytes.len() as u64;
+    for entry in &entries {
+        encode_index_entry(&mut bytes, *entry);
+    }
+    bytes.extend_from_slice(INDEX_FOOTER_MAGIC);
+    bytes.push(INDEX_FOOTER_VERSION);
+    bytes.extend_from_slice(&index_offset.to_le_bytes());
+    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    bytes
+}
+
+/// Read the footer and validate that the index covers the tail exactly.
+fn decode_index_footer(bytes: &[u8]) -> Result<(usize, usize)> {
+    if bytes.len() < 9 + INDEX_FOOTER_SIZE {
+        bail!("indexed pack is too short");
+    }
+    let footer = &bytes[bytes.len() - INDEX_FOOTER_SIZE..];
+    if &footer[..4] != INDEX_FOOTER_MAGIC {
+        bail!("invalid pack index footer");
+    }
+    if footer[4] != INDEX_FOOTER_VERSION {
+        bail!("unsupported pack index version {}", footer[4]);
+    }
+    let offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
+    let count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as usize;
+    let offset = usize::try_from(offset).context("pack index offset does not fit usize")?;
+    let index_len = count
+        .checked_mul(INDEX_ENTRY_SIZE)
+        .context("pack index size overflow")?;
+    if offset < 9
+        || offset
+            .checked_add(index_len)
+            .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE))
+            != Some(bytes.len())
+    {
+        bail!("pack index bounds are inconsistent");
+    }
+    Ok((offset, count))
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Vec<PackRecord>> {
@@ -67,9 +180,11 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<PackRecord>> {
     if &bytes[..4] != PACK_MAGIC {
         bail!("invalid pack magic");
     }
-    if bytes[4] != PACK_VERSION {
-        bail!("unsupported pack version {}", bytes[4]);
-    }
+    let record_end = match bytes[4] {
+        PACK_VERSION => bytes.len(),
+        PACK_INDEXED_VERSION => decode_index_footer(bytes)?.0,
+        other => bail!("unsupported pack version {other}"),
+    };
     let count = u32::from_le_bytes(bytes[5..9].try_into().expect("four bytes")) as usize;
     let mut position = 9;
     let mut records = Vec::with_capacity(count);
@@ -92,8 +207,8 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<PackRecord>> {
             payload,
         });
     }
-    if position != bytes.len() {
-        bail!("pack has trailing bytes");
+    if position != record_end {
+        bail!("pack has trailing bytes before its index");
     }
     Ok(records)
 }
@@ -187,28 +302,146 @@ fn read_hash(bytes: &[u8], position: &mut usize) -> Result<Hash32> {
     Ok(Hash32::from_bytes(value.try_into().expect("32 bytes")))
 }
 
-type PackIndex = HashMap<(PackKind, Hash32), Vec<u8>>;
+struct PackIndex {
+    /// Sorted by `(hash, kind)`.
+    entries: Vec<IndexEntry>,
+    file: Mutex<File>,
+}
+
+impl PackIndex {
+    fn find(&self, kind: PackKind, hash: Hash32) -> Option<IndexEntry> {
+        let target = (hash, kind.tag());
+        self.entries
+            .binary_search_by_key(&target, |entry| entry.key())
+            .ok()
+            .map(|index| self.entries[index])
+    }
+
+    fn read_payload(&self, entry: IndexEntry) -> Result<Vec<u8>> {
+        let mut file = self.file.lock().expect("pack index lock poisoned");
+        file.seek(SeekFrom::Start(entry.offset))?;
+        let mut header = [0u8; 37];
+        file.read_exact(&mut header)?;
+        let kind = PackKind::from_tag(header[0])?;
+        let hash = Hash32::from_bytes(header[1..33].try_into().expect("32 bytes"));
+        let size = u32::from_le_bytes(header[33..37].try_into().expect("four bytes")) as usize;
+        if kind != entry.kind || hash != entry.hash {
+            bail!("pack index points at a different record");
+        }
+        let mut payload = vec![0u8; size];
+        file.read_exact(&mut payload)?;
+        Ok(payload)
+    }
+}
 
 static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<PackIndex>>>> = OnceLock::new();
+
+/// Scan a legacy pack once, recording record offsets but not payloads.
+fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 9u64;
+    for _ in 0..count {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; 37];
+        file.read_exact(&mut header)?;
+        let kind = PackKind::from_tag(header[0])?;
+        let hash = Hash32::from_bytes(header[1..33].try_into().expect("32 bytes"));
+        let size = u32::from_le_bytes(header[33..37].try_into().expect("four bytes")) as usize;
+        entries.push(IndexEntry { kind, hash, offset });
+        offset = offset
+            .checked_add(37 + size as u64)
+            .context("pack record offset overflow")?;
+    }
+    if offset != file.metadata()?.len() {
+        bail!("pack has trailing bytes");
+    }
+    entries.sort_by_key(|entry| entry.key());
+    Ok(entries)
+}
+
+/// Read the sorted tail index without touching record payloads.
+fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexEntry>> {
+    let len = file.metadata()?.len();
+    if len < (9 + INDEX_FOOTER_SIZE) as u64 {
+        bail!("indexed pack is too short");
+    }
+    file.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
+    let mut footer = [0u8; INDEX_FOOTER_SIZE];
+    file.read_exact(&mut footer)?;
+    if &footer[..4] != INDEX_FOOTER_MAGIC {
+        bail!("invalid pack index footer");
+    }
+    if footer[4] != INDEX_FOOTER_VERSION {
+        bail!("unsupported pack index version {}", footer[4]);
+    }
+    let index_offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
+    let count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as usize;
+    let index_len = count
+        .checked_mul(INDEX_ENTRY_SIZE)
+        .context("pack index size overflow")?;
+    if index_offset < 9
+        || index_offset
+            .checked_add(index_len as u64)
+            .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
+            != Some(len)
+    {
+        bail!("pack index bounds are inconsistent");
+    }
+    if count > record_count {
+        bail!("pack index has more entries than records");
+    }
+    file.seek(SeekFrom::Start(index_offset))?;
+    let mut bytes = vec![0u8; index_len];
+    file.read_exact(&mut bytes)?;
+    let mut entries = Vec::with_capacity(count);
+    for entry in bytes.chunks_exact(INDEX_ENTRY_SIZE) {
+        let entry = decode_index_entry(entry)?;
+        if entry.offset < 9 || entry.offset >= index_offset {
+            bail!("pack index entry offset is outside the record section");
+        }
+        entries.push(entry);
+    }
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].key() > pair[1].key())
+    {
+        bail!("pack index is not sorted");
+    }
+    Ok(entries)
+}
 
 fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(index) = cache.lock().expect("pack cache poisoned").get(path) {
         return Ok(Arc::clone(index));
     }
-    let bytes = fs::read(path)?;
-    let mut index = PackIndex::new();
-    for record in decode(&bytes)? {
-        index
-            .entry((record.kind, record.hash))
-            .or_insert(record.payload);
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 9];
+    file.read_exact(&mut header)?;
+    if &header[..4] != PACK_MAGIC {
+        bail!("invalid pack magic");
     }
-    let index = Arc::new(index);
+    let count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as usize;
+    let entries = match header[4] {
+        PACK_VERSION => scan_legacy_index(&mut file, count)?,
+        PACK_INDEXED_VERSION => read_indexed_index(&mut file, count)?,
+        other => bail!("unsupported pack version {other}"),
+    };
+    let index = Arc::new(PackIndex {
+        entries,
+        file: Mutex::new(file),
+    });
     cache
         .lock()
         .expect("pack cache poisoned")
         .insert(path.to_path_buf(), Arc::clone(&index));
     Ok(index)
+}
+
+fn invalidate_pack(path: &Path) {
+    if let Some(cache) = PACK_CACHE.get() {
+        cache.lock().expect("pack cache poisoned").remove(path);
+    }
 }
 
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
@@ -222,9 +455,251 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
             continue;
         }
         let index = pack_index(&entry.path())?;
-        if let Some(payload) = index.get(&(kind, hash)) {
-            return Ok(Some(payload.clone()));
+        if let Some(record) = index.find(kind, hash) {
+            return Ok(Some(index.read_payload(record)?));
         }
     }
     Ok(None)
+}
+
+fn write_record(file: &mut File, record: &PackRecord) -> Result<u64> {
+    let offset = file.stream_position()?;
+    let size = u32::try_from(record.payload.len()).context("pack record payload is too large")?;
+    let mut header = Vec::with_capacity(37);
+    header.push(record.kind.tag());
+    header.extend_from_slice(record.hash.as_bytes());
+    header.extend_from_slice(&size.to_le_bytes());
+    file.write_all(&header)?;
+    file.write_all(&record.payload)?;
+    Ok(offset)
+}
+
+/// Append records by overwriting the old tail index.
+///
+/// New records are written at the old index offset, followed by a newly sorted
+/// index and footer. Duplicate `(kind, hash)` entries point at the newest
+/// record. The pack file name is not changed; callers that care about the
+/// content-addressed file name should repack afterwards.
+pub fn append(path: &Path, records: &[PackRecord]) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0u8; 9];
+    file.read_exact(&mut header)?;
+    if &header[..4] != PACK_MAGIC {
+        bail!("invalid pack magic");
+    }
+    if header[4] != PACK_INDEXED_VERSION {
+        bail!("pack has no tail index; repack it before appending");
+    }
+    let old_count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as usize;
+
+    if len < (9 + INDEX_FOOTER_SIZE) as u64 {
+        bail!("indexed pack is too short");
+    }
+    file.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
+    let mut footer = [0u8; INDEX_FOOTER_SIZE];
+    file.read_exact(&mut footer)?;
+    if &footer[..4] != INDEX_FOOTER_MAGIC || footer[4] != INDEX_FOOTER_VERSION {
+        bail!("invalid pack index footer");
+    }
+    let index_offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
+    let index_count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as usize;
+    let index_len = index_count
+        .checked_mul(INDEX_ENTRY_SIZE)
+        .context("pack index size overflow")?;
+    if index_offset < 9
+        || index_offset
+            .checked_add(index_len as u64)
+            .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
+            != Some(len)
+    {
+        bail!("pack index bounds are inconsistent");
+    }
+
+    file.seek(SeekFrom::Start(index_offset))?;
+    let mut index_bytes = vec![0u8; index_len];
+    file.read_exact(&mut index_bytes)?;
+    let mut entries = BTreeMap::new();
+    for entry in index_bytes.chunks_exact(INDEX_ENTRY_SIZE) {
+        let entry = decode_index_entry(entry)?;
+        entries.insert(entry.key(), entry);
+    }
+
+    file.seek(SeekFrom::Start(index_offset))?;
+    for record in records {
+        let offset = write_record(&mut file, record)?;
+        let entry = IndexEntry {
+            kind: record.kind,
+            hash: record.hash,
+            offset,
+        };
+        entries.insert(entry.key(), entry);
+    }
+    let new_index_offset = file.stream_position()?;
+    let entries = entries.into_values().collect::<Vec<_>>();
+    for entry in &entries {
+        let mut bytes = Vec::with_capacity(INDEX_ENTRY_SIZE);
+        encode_index_entry(&mut bytes, *entry);
+        file.write_all(&bytes)?;
+    }
+    file.write_all(INDEX_FOOTER_MAGIC)?;
+    file.write_all(&[INDEX_FOOTER_VERSION])?;
+    file.write_all(&new_index_offset.to_le_bytes())?;
+    file.write_all(&(entries.len() as u32).to_le_bytes())?;
+    let end = file.stream_position()?;
+    file.set_len(end)?;
+
+    let new_count = old_count
+        .checked_add(records.len())
+        .context("pack record count overflow")?;
+    file.seek(SeekFrom::Start(5))?;
+    file.write_all(&(new_count as u32).to_le_bytes())?;
+    file.flush()?;
+    invalidate_pack(path);
+    Ok(())
+}
+
+/// Whether a pack already carries the tail index.
+pub fn is_indexed(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 5];
+    file.read_exact(&mut header)?;
+    if &header[..4] != PACK_MAGIC {
+        bail!("invalid pack magic");
+    }
+    Ok(header[4] == PACK_INDEXED_VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn record(kind: PackKind, payload: &[u8]) -> PackRecord {
+        PackRecord {
+            kind,
+            hash: Hash32::sha256(payload),
+            payload: payload.to_vec(),
+        }
+    }
+
+    fn write_pack(dir: &TempDir, bytes: &[u8]) -> PathBuf {
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let path = packs.join("test.pack");
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn indexed_pack_round_trips_and_finds_every_record() {
+        let records = vec![
+            record(PackKind::Object, b"object-one"),
+            record(PackKind::Symbol, b"symbol-one"),
+            record(PackKind::Commit, b"commit-one"),
+        ];
+        let bytes = encode_indexed(&records);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.len(), records.len());
+        for (decoded, expected) in decoded.iter().zip(&records) {
+            assert_eq!(decoded.kind, expected.kind);
+            assert_eq!(decoded.hash, expected.hash);
+            assert_eq!(decoded.payload, expected.payload);
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &bytes);
+        assert!(is_indexed(&path).unwrap());
+        for expected in &records {
+            let payload = find(dir.path(), expected.kind, expected.hash)
+                .unwrap()
+                .expect("packed record");
+            assert_eq!(payload, expected.payload);
+        }
+    }
+
+    #[test]
+    fn legacy_pack_without_an_index_is_still_readable() {
+        let records = vec![record(PackKind::Object, b"legacy")];
+        let bytes = encode(&records);
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &bytes);
+        assert!(!is_indexed(&path).unwrap());
+        assert_eq!(decode(&bytes).unwrap()[0].payload, b"legacy");
+        let payload = find(dir.path(), PackKind::Object, records[0].hash)
+            .unwrap()
+            .expect("legacy record");
+        assert_eq!(payload, b"legacy");
+    }
+
+    #[test]
+    fn append_overwrites_the_old_index_and_keeps_both_records() {
+        let first = record(PackKind::Object, b"first");
+        let second = record(PackKind::Object, b"second");
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &encode_indexed(&[first.clone()]));
+        append(&path, &[second.clone()]).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            find(dir.path(), PackKind::Object, first.hash)
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            find(dir.path(), PackKind::Object, second.hash)
+                .unwrap()
+                .unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn append_makes_a_duplicate_key_point_at_the_new_record() {
+        let old = PackRecord {
+            kind: PackKind::Object,
+            hash: Hash32::sha256(b"same-key"),
+            payload: b"old".to_vec(),
+        };
+        let new = PackRecord {
+            kind: PackKind::Object,
+            hash: old.hash,
+            payload: b"new".to_vec(),
+        };
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &encode_indexed(&[old]));
+        append(&path, &[new]).unwrap();
+
+        assert_eq!(
+            find(dir.path(), PackKind::Object, Hash32::sha256(b"same-key"))
+                .unwrap()
+                .unwrap(),
+            b"new"
+        );
+        // The physical record is still present; only the index is deduplicated.
+        assert_eq!(decode(&fs::read(&path).unwrap()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn binary_search_handles_many_entries() {
+        let records = (0..200)
+            .map(|index| record(PackKind::Object, format!("value-{index}").as_bytes()))
+            .collect::<Vec<_>>();
+        let dir = TempDir::new().unwrap();
+        write_pack(&dir, &encode_indexed(&records));
+        for expected in &records {
+            assert_eq!(
+                find(dir.path(), expected.kind, expected.hash)
+                    .unwrap()
+                    .unwrap(),
+                expected.payload
+            );
+        }
+    }
 }

@@ -45,6 +45,10 @@ struct AccessToken {
 }
 
 impl GitHubApp {
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
     pub fn from_config(config: &Config) -> Result<Option<Self>, String> {
         let (Some(app_id), Some(path)) = (
             config.github_app_id,

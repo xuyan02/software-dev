@@ -447,8 +447,10 @@ impl TaskDispatcher for PostgresTaskDispatcher {
                         children: std::mem::take(&mut children),
                     },
                     event,
+                    Some(&mut *tx),
                     OffsetDateTime::now_utc(),
                 )
+                .await
                 .map_err(task_error)?;
 
                 persist_mutation(&mut tx, &mutation).await?;
@@ -555,34 +557,17 @@ impl TaskDispatcher for PostgresTaskDispatcher {
     }
 }
 
-/// Pick the approval operation an enabled `skip_human_review` switch should
-/// send. Only stages whose active roles are human review roles qualify.
+/// Pick the operation a human would click on the current stage when
+/// `skip_human_review` is enabled. Only stages whose active roles are all human
+/// qualify.
+///
+/// The caller decides how to execute it: operations that move an Arche branch
+/// (`merge`) must go through the merge-request service, everything else can be
+/// sent to the workflow directly.
 fn auto_approval_operation(
     workflow: &dyn TaskWorkflow,
     task: &TaskDAO,
 ) -> Option<(foundry_domain::OperationName, Vec<String>)> {
-    // Clarification must keep a human in the loop. Document review and
-    // design-space merge have their own approval side effects and are handled
-    // by the control-plane loops, never by the task engine alone.
-    if matches!(
-        task.workflow.as_str(),
-        "goal_clarification"
-            | "requirements_analysis"
-            | "interaction_design"
-            | "ui_design"
-            | "architecture_design"
-            | "detailed_design"
-            | "iteration"
-            | "test_planning"
-            | "test_execution"
-            | "design_space_merge"
-            | "design"
-            | "design_baseline"
-            | "design_change"
-            | "design_correction"
-    ) {
-        return None;
-    }
     let stage_name = task.stage.as_ref().map(|stage| stage.as_str())?;
     let stage = workflow.stage(stage_name)?;
     if stage.active_roles.is_empty() {
@@ -631,11 +616,23 @@ fn auto_approval_operation(
     ))
 }
 
+/// A human `merge` decision is executed by the merge-request service because
+/// only that service can move the target branch. The task engine defers it.
+fn needs_merge_request_service(operation: &foundry_domain::OperationName) -> bool {
+    operation
+        .as_str()
+        .rsplit_once(':')
+        .map(|(_, name)| name)
+        .unwrap_or(operation.as_str())
+        == foundry_domain::ARCHE_MERGE_OPERATION
+}
+
 impl PostgresTaskDispatcher {
-    /// When `skip_human_review` is enabled, send the stage's human approval
-    /// operation once for the current stage visit. The operation still runs
-    /// through the normal workflow action and transition; only the human's
-    /// decision is supplied automatically.
+    /// When `skip_human_review` is enabled, supply the human decision for the
+    /// current stage once. A plain approval is sent to the workflow directly.
+    /// A `merge` decision on a task with an Arche merge request is left to the
+    /// merge-request service, which approves and fast-forwards the branch
+    /// before sending the same operation.
     async fn try_auto_approve_human_review(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -675,6 +672,14 @@ impl PostgresTaskDispatcher {
         else {
             return Ok(false);
         };
+        // A `merge` decision moves an Arche branch. That side effect belongs to
+        // the merge-request service: it creates the request when missing,
+        // approves it, fast-forwards the target branch and only then sends this
+        // operation. Sending it here would advance the workflow without
+        // merging, so always leave it to that service.
+        if needs_merge_request_service(&operation) {
+            return Ok(false);
+        }
         let assigned = aggregate
             .actors
             .iter()
@@ -1356,52 +1361,55 @@ mod auto_approval_tests {
                 .unwrap_or_else(|| panic!("missing workflow {id}"))
         };
 
-        let (code_change, roles) = auto_approval_operation(
-            find("code_change"),
-            &task_for("code_change", "human_review"),
+        let (code_develop, roles) = auto_approval_operation(
+            find("code_develop"),
+            &task_for("code_develop", "human_review"),
         )
         .unwrap();
-        assert_eq!(code_change.as_str(), "human_review:approved");
+        assert_eq!(code_develop.as_str(), "human_review:approved");
         assert_eq!(roles, vec!["acceptor".to_string()]);
 
-        // MR-backed design workflows merge mechanically when the MR is
-        // approved, so there is no human "approved" task operation to
-        // auto-send here.
-        assert!(
-            auto_approval_operation(
-                find("design_change"),
-                &task_for("design_change", "human_review")
-            )
-            .is_none()
-        );
+        // MR-backed workflows select the same decision the human would make.
+        // The dispatcher defers `merge` decisions to the merge-request service
+        // when the task has an Arche merge request.
+        let (design_change, _) = auto_approval_operation(
+            find("design_change"),
+            &task_for("design_change", "human_review"),
+        )
+        .unwrap();
+        assert_eq!(design_change.as_str(), "human_review:merge");
+        assert!(needs_merge_request_service(&design_change));
+        assert!(!needs_merge_request_service(&code_develop));
 
-        // Design-space merges are performed by the merge-request service so
-        // the branch actually moves; the task engine must not shortcut them.
-        assert!(
-            auto_approval_operation(
-                find("design_space_merge"),
-                &task_for("design_space_merge", "review")
-            )
-            .is_none()
-        );
+        let (arche_merge, _) = auto_approval_operation(
+            find("arche_merge"),
+            &task_for("arche_merge", "review"),
+        )
+        .unwrap();
+        assert_eq!(arche_merge.as_str(), "review:review_approved");
 
-        assert!(
-            auto_approval_operation(
-                find("goal_clarification"),
-                &task_for("goal_clarification", "human_review")
-            )
-            .is_none()
-        );
+        let (clarification, _) = auto_approval_operation(
+            find("goal_clarification"),
+            &task_for("goal_clarification", "human_review"),
+        )
+        .unwrap();
+        assert_eq!(clarification.as_str(), "human_review:merge");
+
+        // Workflows without human roles never qualify.
         assert!(
             auto_approval_operation(
                 find("requirements_analysis"),
-                &task_for("requirements_analysis", "human_review")
+                &task_for("requirements_analysis", "merge_request")
             )
             .is_none()
         );
+
         assert!(
-            auto_approval_operation(find("code_change"), &task_for("code_change", "code_review"))
-                .is_none()
+            auto_approval_operation(
+                find("code_develop"),
+                &task_for("code_develop", "code_review")
+            )
+            .is_none()
         );
         assert!(
             auto_approval_operation(find("iteration"), &task_for("iteration", "review")).is_none()

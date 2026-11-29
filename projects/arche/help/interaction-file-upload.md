@@ -4,6 +4,7 @@ interaction-file-upload
     文件上传。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --label       字段标签，必填
     --accept      允许的文件类型；可重复
     --max-size    单文件大小上限，字节
@@ -16,10 +17,12 @@ interaction-file-upload
     page、panel、dialog 或 menu。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写实际上传 URL；写清允许类型。
 
   创建：
     arche create interaction-file-upload --parent <宿主> --name <name> \
+      --display-name "附件上传框" \
       --position <一句话作用> --label "附件" \
       --accept application/pdf --max-size 10485760 --multiple true
 

@@ -6,9 +6,9 @@ use uuid::Uuid;
 use crate::{PostgresStore, backend};
 
 impl PostgresStore {
-    /// Design-space-writing tasks waiting for human approval without an MR.
+    /// Arche-writing tasks waiting for human approval without an MR.
     /// Returns `(task_id, project_id, workflow, acceptor_id)`.
-    pub async fn design_space_human_review_tasks(
+    pub async fn arche_human_review_tasks(
         &self,
     ) -> Result<Vec<(Uuid, Uuid, String, Uuid)>, RepoError> {
         sqlx::query_as(
@@ -18,8 +18,6 @@ impl PostgresStore {
              join task_actors a on a.task_id = t.id and a.active and a.role_key = 'acceptor' \
              where t.state = 'in_progress' \
                and t.stage = 'human_review' \
-               and t.workflow in ('goal_clarification', 'requirements_analysis', 'design', \
-                                  'design_change', 'design_correction', 'design_baseline') \
              group by t.id, t.project_id, t.workflow",
         )
         .fetch_all(&self.pool)
@@ -27,12 +25,12 @@ impl PostgresStore {
         .map_err(backend)
     }
 
-    /// Pending design-space merge requests whose project skips approvals.
+    /// Pending arche merge requests whose project skips approvals.
     /// Returns the owner account that will stand in as the reviewer.
     pub async fn pending_auto_design_merges(&self) -> Result<Vec<(Uuid, Uuid, Uuid)>, RepoError> {
         sqlx::query_as(
             "select mr.project_id, mr.id, owner.account_id \
-             from design_space_merge_requests mr \
+             from arche_merge_requests mr \
              join tasks t on t.id = mr.task_id \
              join projects p on p.id = mr.project_id \
              join lateral ( \

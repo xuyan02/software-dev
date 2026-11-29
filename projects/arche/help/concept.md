@@ -18,7 +18,7 @@
 
   name            qname 的本地 key，如 agent
   display_name    展示名称，如“智能体”
-  explanation     DocumentParagraphList
+  explanation     段落列表（JSON 字符串数组）
 
 同一个 key 可以同时存在于三个目录：
 

@@ -23,8 +23,8 @@
         },
         {
           "create_child": {
-            "workflow": "ui_design_iteration",
-            "title": "UI 设计迭代"
+            "workflow": "visual_design_iteration",
+            "title": "视觉设计迭代"
           }
         },
         {

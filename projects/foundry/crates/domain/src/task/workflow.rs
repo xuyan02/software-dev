@@ -143,8 +143,9 @@ pub struct ActiveActor {
 /// The workflow aggregate while one trigger is being applied.
 ///
 /// It owns the task, actors and children so stage entry can update variables,
-/// active actors and children coherently. The interpreter is trusted code: it
-/// can only call the methods here, never perform I/O.
+/// active actors and children coherently. The interpreter only mutates state
+/// through these methods; child-count functions may read the caller's
+/// transaction connection.
 pub struct WorkflowContext<'a> {
     workflow: &'a dyn TaskWorkflow,
     task: TaskDAO,
@@ -323,7 +324,11 @@ impl<'a> WorkflowContext<'a> {
     /// It rebuilds stage variables from their initial values, reactivates the
     /// stage's roles and runs its `created` effects. Entering the current stage
     /// is a valid self-transition. Task variables are left untouched.
-    pub fn enter_stage(&mut self, name: &str) -> Result<(), TaskError> {
+    pub async fn enter_stage(
+        &mut self,
+        name: &str,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
         let workflow = self.workflow;
         let Some(stage) = workflow.stages().iter().find(|stage| stage.name == name) else {
             return Err(TaskError::UnknownStage(name.to_string()));
@@ -343,10 +348,15 @@ impl<'a> WorkflowContext<'a> {
             match effect {
                 CreatedEffect::SetState(state) => self.set_state(state)?,
                 CreatedEffect::CreateChild(spec) => {
-                    let title = spec.title.render(&TitleContext {
+                    let context = TitleContext {
+                        task_id: self.task.id,
                         task_title: &self.task.title,
                         children: &self.children,
-                    })?;
+                    };
+                    let title = spec
+                        .title
+                        .render_async(&context, reborrow_conn(&mut conn))
+                        .await?;
                     self.create_child(spec.workflow.as_str(), title);
                 }
             }
@@ -553,6 +563,13 @@ impl<'a> WorkflowContext<'a> {
     }
 }
 
+/// Lend a connection to one call without consuming the caller's option.
+pub(crate) fn reborrow_conn<'a>(
+    conn: &'a mut Option<&mut sqlx::PgConnection>,
+) -> Option<&'a mut sqlx::PgConnection> {
+    conn.as_mut().map(|conn| &mut **conn)
+}
+
 fn system_event(
     kind: DomainEventKind,
     aggregate_id: Uuid,
@@ -571,10 +588,11 @@ fn system_event(
 
 /// A workflow definition the runtime can execute.
 ///
-/// Implementations must be deterministic and do no I/O. The read-only methods
-/// default to the declarative body when one is present; test doubles that only
-/// need custom effects can leave [`Self::body`] as `None` and override
-/// [`Self::on_event`].
+/// Implementations should be deterministic; any I/O they perform must be
+/// explicit and testable. The read-only methods default to the declarative body
+/// when one is present; test doubles that only need custom effects can leave
+/// [`Self::body`] as `None` and override [`Self::on_event`].
+#[async_trait::async_trait]
 pub trait TaskWorkflow: Send + Sync {
     fn id(&self) -> &str;
 
@@ -623,5 +641,10 @@ pub trait TaskWorkflow: Send + Sync {
             .unwrap_or_default()
     }
 
-    fn on_event(&self, ctx: &mut WorkflowContext<'_>, event: TaskEvent) -> Result<(), TaskError>;
+    async fn on_event(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        event: TaskEvent,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError>;
 }

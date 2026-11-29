@@ -34,7 +34,9 @@ use uuid::Uuid;
 
 mod agent_runs;
 mod agents;
+mod git_merge_request;
 mod merge_request;
+mod quality;
 mod task;
 mod task_link;
 mod trigger;
@@ -43,7 +45,9 @@ mod workflow;
 pub use task::*;
 pub use workflow::*;
 
-pub use agents::{AssignedTask, listen_issue_changes, listen_task_changes};
+pub use agents::{
+    AssignedTask, FoundryChange, listen_foundry_changes, listen_issue_changes, listen_task_changes,
+};
 
 pub(crate) use task_link::insert_task_link_row;
 
@@ -54,8 +58,15 @@ pub struct PostgresStore {
 
 impl PostgresStore {
     pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
+        Self::connect_with_max_connections(database_url, 10).await
+    }
+
+    pub async fn connect_with_max_connections(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_connections)
             .connect(database_url)
             .await?;
         Ok(Self { pool })
@@ -471,7 +482,7 @@ impl ProjectRepository for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         sqlx::query(
             "insert into projects \
-             (id, name, description, git_repository, git_branch, design_space_url, design_space_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
+             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(project.id)
@@ -479,8 +490,8 @@ impl ProjectRepository for PostgresStore {
         .bind(&project.description)
         .bind(&project.git_repository)
         .bind(&project.git_branch)
-        .bind(&project.design_space_url)
-        .bind(&project.design_space_branch)
+        .bind(&project.arche_url)
+        .bind(&project.arche_branch)
         .bind(project.skip_human_review)
         .bind(project.test_capsule.as_str())
         .bind(project.status.as_str())
@@ -505,7 +516,7 @@ impl ProjectRepository for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         sqlx::query(
             "insert into projects \
-             (id, name, description, git_repository, git_branch, design_space_url, design_space_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
+             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(project.id)
@@ -513,8 +524,8 @@ impl ProjectRepository for PostgresStore {
         .bind(&project.description)
         .bind(&project.git_repository)
         .bind(&project.git_branch)
-        .bind(&project.design_space_url)
-        .bind(&project.design_space_branch)
+        .bind(&project.arche_url)
+        .bind(&project.arche_branch)
         .bind(project.skip_human_review)
         .bind(project.test_capsule.as_str())
         .bind(project.status.as_str())
@@ -536,7 +547,7 @@ impl ProjectRepository for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let result = sqlx::query(
             "update projects set name = $3, description = $4, git_repository = $5, git_branch = $6, \
-             design_space_url = $7, design_space_branch = $8, skip_human_review = $9, test_capsule = $10, status = $11, version = $12, updated_at = $13 \
+             arche_url = $7, arche_branch = $8, skip_human_review = $9, test_capsule = $10, status = $11, version = $12, updated_at = $13 \
              where id = $1 and version = $2",
         )
         .bind(project.id)
@@ -545,8 +556,8 @@ impl ProjectRepository for PostgresStore {
         .bind(&project.description)
         .bind(&project.git_repository)
         .bind(&project.git_branch)
-        .bind(&project.design_space_url)
-        .bind(&project.design_space_branch)
+        .bind(&project.arche_url)
+        .bind(&project.arche_branch)
         .bind(project.skip_human_review)
         .bind(project.test_capsule.as_str())
         .bind(project.status.as_str())
@@ -572,7 +583,7 @@ impl ProjectRepository for PostgresStore {
 
     async fn get(&self, id: Uuid) -> Result<Option<Project>, RepoError> {
         let row = sqlx::query_as::<_, ProjectRow>(
-            "select id, name, description, git_repository, git_branch, design_space_url, design_space_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
+            "select id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
              from projects where id = $1",
         )
         .bind(id)
@@ -707,7 +718,7 @@ impl ProjectRepository for PostgresStore {
     async fn list(&self, filter: ProjectFilter) -> Result<Vec<Project>, RepoError> {
         let status = filter.status.map(|status| status.as_str().to_string());
         let rows = sqlx::query_as::<_, ProjectRow>(
-            "select id, name, description, git_repository, git_branch, design_space_url, design_space_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
+            "select id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
              from projects \
              where ($1::text is null or status = $1) \
              and ($2::text is null or strpos(lower(name), lower($2)) > 0) \
@@ -758,8 +769,8 @@ impl IntoProject for ProjectRow {
             description,
             git_repository,
             git_branch,
-            design_space_url,
-            design_space_branch,
+            arche_url,
+            arche_branch,
             skip_human_review,
             test_capsule,
             status,
@@ -774,8 +785,8 @@ impl IntoProject for ProjectRow {
             description,
             git_repository,
             git_branch,
-            design_space_url,
-            design_space_branch,
+            arche_url,
+            arche_branch,
             skip_human_review,
             test_capsule: test_capsule.parse().map_err(|_| {
                 RepoError::Backend(format!("unknown project capsule profile {test_capsule}"))

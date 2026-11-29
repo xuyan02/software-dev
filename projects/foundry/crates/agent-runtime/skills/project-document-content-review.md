@@ -19,12 +19,12 @@
 ## 审查前读取
 
 1. `task_get` 读取任务详情，确认当前任务是项目说明书内容审查，并取得 `<task-id>`。
-2. 用 `project` 工具读取 design_space_url、design_space_branch、git_repository，然后准备 Arche 工作区：
+2. 用 `project` 工具读取 arche_url、arche_branch、git_repository，然后准备 Arche 工作区：
 
    ```bash
    mkdir -p /home/project
-   arche clone <design_space_url> /home/project \
-     --branch <design_space_branch>
+   arche clone <arche_url> /home/project \
+     --branch <arche_branch>
    cd /home/project
    arche fetch
    arche checkout project-document-<task-id>
@@ -110,7 +110,7 @@
        "action": "create_for_task",
        "task_id": "<task-id>",
        "source_branch": "project-document-<task-id>",
-       "target_branch": "<design_space_branch>",
+       "target_branch": "<arche_branch>",
        "title": "Project document: <project name>",
        "description": "项目说明书已完成文风审查和内容审查，申请合入设计空间。"
      }

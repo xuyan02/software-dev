@@ -5,7 +5,7 @@ interaction-panel
     也不是新的任务上下文。
 
   字段：
-    --display-name   组标题，必填
+    --display-name   面板控件名称，必填；如“筛选条件面板”
     --position       一句话说明分组的作用
     --note           特殊状态或边界说明
 
@@ -13,13 +13,14 @@ interaction-panel
     page、dialog 或另一个 panel。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - children 只放 UI 元素或另一个 panel；不能形成循环。
     - 不用 panel 表达页面跳转或新任务上下文。
 
   创建：
     arche create interaction-panel --parent <page|panel|dialog> \
-      --name <name> --display-name <标题> --position <一句话作用>
+      --name <name> --display-name <控件名称> --position <一句话作用>
 
   更新：
-    arche update <panel> --display-name <标题> --position <一句话作用> [--note <说明>]
+    arche update <panel> --display-name <控件名称> --position <一句话作用> [--note <说明>]
 

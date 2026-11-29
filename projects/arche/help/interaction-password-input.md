@@ -4,6 +4,7 @@ interaction-password-input
     密码输入。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；不填默认 false
@@ -15,10 +16,12 @@ interaction-password-input
     page、panel、dialog 或 menu。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写 default；不写实际密码或掩码字符。
 
   创建：
     arche create interaction-password-input --parent <宿主> --name <name> \
+      --display-name "密码输入框" \
       --position <一句话作用> --label "密码" --required true \
       --validation "至少 8 个字符，包含字母和数字。"
 

@@ -63,10 +63,7 @@ JSON 创建和更新：
       "requirement/system/governance/initialization/create-first-admin"
     ],
     "fields": {
-      "preconditions": {
-        "type": "DocumentList",
-        "items": [{"type": "text", "text": "平台已经部署。"}]
-      },
+      "preconditions": ["平台已经部署。"],
       "narrative": {
         "type": "DocumentParagraphList",
         "items": [
@@ -74,12 +71,7 @@ JSON 创建和更新：
            "content": [{"type": "text", "text": "张伟使用“创建首个管理员账户”功能建立账户。"}]}
         ]
       },
-      "requirement": {
-        "type": "DocumentList",
-        "items": [
-          {"type": "text", "text": "满足张伟完成初始化并进入工作台的需求。"}
-        ]
-      }
+      "requirement": ["满足张伟完成初始化并进入工作台的需求。"]
     }
   }
 
@@ -136,7 +128,7 @@ supporters  Vec<SymbolHash>
         除主角外的人都必须在此列表中；他们的 needs 不作为本故事的 requirement
         条目；arche check 会校验。
 
-preconditions  DocumentList
+preconditions  字符串列表
   含义：故事开始前已经成立、可以核对的条件或状态。
   写法：每条写一个事实，用陈述句，写“已经……/已具备……/已配置……”；不写操作
         步骤、目的或期望；与本旅程无关的条件不要写。
@@ -307,7 +299,7 @@ functions  Vec<SymbolHash>
   反例：漏掉配合者使用的功能；把交互 qname 当功能；列未出现的功能凑数。
   约束：每个功能必须至少被一个故事覆盖；arche check 会校验引用类型。
 
-requirement  DocumentList
+requirement  字符串列表
   含义：本故事满足主角的哪些需求，以及解决主角在满足需求过程中的哪一部分问题。
   写法：每条一个主角目标，从主角视角写成“满足<主角><目标>的需求”或“解决<主角>
         在<目标>过程中<问题>的需求”；与主角的 needs 能对应；可以补充验收结果，
@@ -356,13 +348,10 @@ narrative 和 requirement 用 `arche update --json` 一次写入（普通段落�
            "content": [{"type": "text", "text": "系统创建账户后让张伟登录并进入工作台；张伟随后在工作台邀请李娜，李娜接受邀请后可以登录。"}]}
         ]
       },
-      "requirement": {
-        "type": "DocumentList",
-        "items": [
-          {"type": "text", "text": "满足平台管理员张伟完成首次初始化并进入工作台的需求。"},
-          {"type": "text", "text": "满足张伟在初始化后邀请后续管理员加入、无需重复初始化的需求。"}
-        ]
-      }
+      "requirement": [
+        "满足平台管理员张伟完成首次初始化并进入工作台的需求。",
+        "满足张伟在初始化后邀请后续管理员加入、无需重复初始化的需求。"
+      ]
     }
   }
 

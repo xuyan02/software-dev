@@ -4,6 +4,7 @@ interaction-number-input
     数字输入。
 
   字段：
+    --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；不填默认 false
@@ -19,10 +20,12 @@ interaction-number-input
     page、panel、dialog 或 menu。
 
   写法：
+    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写实际数值或运行时计算结果；写清单位和合法范围。
 
   创建：
     arche create interaction-number-input --parent <宿主> --name <name> \
+      --display-name "重试次数输入框" \
       --position <一句话作用> --label "重试次数" --min 0 --max 10 --step 1 \
       --default 3
 

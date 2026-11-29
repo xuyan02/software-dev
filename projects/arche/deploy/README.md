@@ -14,12 +14,12 @@ install-sshd.sh                 安装 sshd drop-in 并 reload
 
 ## 安装
 
-Foundry 默认把设计空间放在 `~/.foundry/design-spaces`，并自动生成
+Foundry 默认把设计空间放在 `~/.foundry/arche`，并自动生成
 `~/.foundry/arche-sshd/authorized_keys`。仓库根应指向同一目录：
 
 ```bash
 cargo build --release -p arche
-sudo ./install.sh target/release/arche /home/xuyan/.foundry/design-spaces
+sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
 ```
 
@@ -86,12 +86,12 @@ arche serve --stdio --root /srv/arche/project-a
 
 ## Foundry 集成
 
-Foundry 新项目会在 `design_space_root` 下创建 Arche 仓库，并由控制平面动态写入
+Foundry 新项目会在 `arche_root` 下创建 Arche 仓库，并由控制平面动态写入
 SSH 公钥。接入宿主 sshd 时：
 
 1. 安装 `foundry-arche-stdio`（本目录的 `install.sh`，或手动复制到
    `/usr/local/bin`）；
-2. 让 `foundry-arche` 服务账户能读写 Foundry 的 `design_space_root`（建议 POSIX ACL）；
+2. 让 `foundry-arche` 服务账户能读写 Foundry 的 `arche_root`（建议 POSIX ACL）；
 3. 在宿主 sshd 的 `Match User foundry-arche` 块中，把 `AuthorizedKeysCommand`
    指向 Foundry 生成的 `~/.foundry/arche-sshd/authorized_keys`。可以复用
    `foundry-arche-authorized-keys`：
@@ -109,5 +109,5 @@ SSH 公钥。接入宿主 sshd 时：
 Foundry 写出的行形如：
 
 ```text
-restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/design-spaces' '<project-id>'" ssh-ed25519 AAAA...
+restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/arche' '<project-id>'" ssh-ed25519 AAAA...
 ```

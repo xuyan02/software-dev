@@ -1,0 +1,214 @@
+//! Project quality level persistence.
+
+use foundry_app::{QualityRepository, RepoError};
+use foundry_domain::{MAX_STORED_LEVEL, ProjectQuality, ProjectQualityHistory, QualityStage};
+use sqlx::{Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::{PostgresStore, backend};
+
+impl PostgresStore {
+    pub async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
+        self.ensure_project_quality(project_id).await?;
+        let row = sqlx::query(
+            "select requirement, interaction, visual, architecture, \
+                    detail, code, product \
+             from project_quality where project_id = $1",
+        )
+        .bind(project_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(ProjectQuality {
+            requirement: row.get::<i16, _>("requirement") as u8,
+            interaction: row.get::<i16, _>("interaction") as u8,
+            visual: row.get::<i16, _>("visual") as u8,
+            architecture: row.get::<i16, _>("architecture") as u8,
+            detail: row.get::<i16, _>("detail") as u8,
+            code: row.get::<i16, _>("code") as u8,
+            product: row.get::<i16, _>("product") as u8,
+        })
+    }
+
+    /// Raise one stage level. Never lowers it.
+    pub async fn raise_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        self.apply_project_quality(project_id, stage, level, source, task_id, evidence, true)
+            .await
+    }
+
+    /// Set one stage level exactly. Product tests use this because they may
+    /// downgrade a project after a regression.
+    pub async fn set_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        self.apply_project_quality(project_id, stage, level, source, task_id, evidence, false)
+            .await
+    }
+
+    async fn apply_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+        only_raise: bool,
+    ) -> Result<ProjectQuality, RepoError> {
+        if level > MAX_STORED_LEVEL {
+            return Err(RepoError::Invalid(format!(
+                "quality level {level} is outside 0..=4"
+            )));
+        }
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        ensure_row(&mut tx, project_id).await?;
+        let column = stage.column();
+        let old: i16 = sqlx::query_scalar(&format!(
+            "select {column} from project_quality where project_id = $1 for update"
+        ))
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let old = old as u8;
+        let new = if only_raise { old.max(level) } else { level };
+        if new != old {
+            sqlx::query(&format!(
+                "update project_quality set {column} = $2, updated_at = now() \
+                 where project_id = $1"
+            ))
+            .bind(project_id)
+            .bind(new as i16)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            sqlx::query(
+                "insert into project_quality_history \
+                 (id, project_id, stage, old_level, new_level, source, task_id, evidence) \
+                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(project_id)
+            .bind(stage.as_str())
+            .bind(old as i16)
+            .bind(new as i16)
+            .bind(source)
+            .bind(task_id)
+            .bind(evidence)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
+        self.project_quality(project_id).await
+    }
+
+    pub async fn project_quality_history(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
+        let rows = sqlx::query(
+            "select id, stage, old_level, new_level, source, task_id, evidence, created_at \
+             from project_quality_history where project_id = $1 \
+             order by created_at desc, id desc",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                let stage: String = row.get("stage");
+                let stage = QualityStage::parse(&stage)
+                    .ok_or_else(|| RepoError::Backend(format!("unknown quality stage {stage}")))?;
+                Ok(ProjectQualityHistory {
+                    id: row.get("id"),
+                    project_id,
+                    stage,
+                    old_level: row.get::<i16, _>("old_level") as u8,
+                    new_level: row.get::<i16, _>("new_level") as u8,
+                    source: row.get("source"),
+                    task_id: row.get("task_id"),
+                    evidence: row.get("evidence"),
+                    created_at: row.get("created_at"),
+                })
+            })
+            .collect()
+    }
+
+    async fn ensure_project_quality(&self, project_id: Uuid) -> Result<(), RepoError> {
+        sqlx::query("insert into project_quality (project_id) values ($1) on conflict do nothing")
+            .bind(project_id)
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl QualityRepository for PostgresStore {
+    async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
+        PostgresStore::project_quality(self, project_id).await
+    }
+
+    async fn project_quality_history(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
+        PostgresStore::project_quality_history(self, project_id).await
+    }
+
+    async fn raise_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        PostgresStore::raise_project_quality(
+            self, project_id, stage, level, source, task_id, evidence,
+        )
+        .await
+    }
+
+    async fn set_project_quality(
+        &self,
+        project_id: Uuid,
+        stage: QualityStage,
+        level: u8,
+        source: &str,
+        task_id: Option<Uuid>,
+        evidence: &str,
+    ) -> Result<ProjectQuality, RepoError> {
+        PostgresStore::set_project_quality(
+            self, project_id, stage, level, source, task_id, evidence,
+        )
+        .await
+    }
+}
+
+async fn ensure_row(tx: &mut Transaction<'_, Postgres>, project_id: Uuid) -> Result<(), RepoError> {
+    sqlx::query("insert into project_quality (project_id) values ($1) on conflict do nothing")
+        .bind(project_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(backend)?;
+    Ok(())
+}
