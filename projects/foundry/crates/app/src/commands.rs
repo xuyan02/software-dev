@@ -1,7 +1,7 @@
 use foundry_domain::{
-    AccountKind, AccountRole, AccountStatus, Actor, CapsuleProfile, IssueKind, IssuePool,
-    IssueSeverity, IssueSource, IssueStatus, ProjectRole, ProjectStatus, WorkflowBody, WorkflowId,
-    WorkflowLayout, WorkflowVersionRef,
+    AccountKind, AccountRole, AccountStatus, Actor, CapsuleProfile, IssueConclusion, IssueKind,
+    IssuePool, IssueSeverity, IssueSource, IssueStatus, ProjectRole, ProjectStatus, WorkflowBody,
+    WorkflowId, WorkflowLayout, WorkflowVersionRef,
 };
 
 #[derive(Debug, Clone)]
@@ -160,4 +160,31 @@ pub struct TransitionIssue {
     pub resolution: Option<String>,
     pub duplicate_of: Option<uuid::Uuid>,
     pub pool: Option<IssuePool>,
+}
+
+/// Writes or replaces the disposition conclusion of an open issue.
+#[derive(Debug, Clone)]
+pub struct DisposeIssue {
+    pub project_id: uuid::Uuid,
+    pub id: uuid::Uuid,
+    pub actor: Actor,
+    pub conclusion: IssueConclusion,
+    pub reason: String,
+    pub duplicate_of: Option<uuid::Uuid>,
+    pub expected_version: Option<u32>,
+}
+
+/// Turns a disposed issue into a task of the project.
+#[derive(Debug, Clone)]
+pub struct ConvertIssueToTask {
+    pub project_id: uuid::Uuid,
+    pub id: uuid::Uuid,
+    pub actor: Actor,
+    /// Account the task is created for; the entry resolves it from the actor.
+    pub actor_account_id: uuid::Uuid,
+    /// Task the new task hangs under; the project root task in practice.
+    pub parent_task_id: uuid::Uuid,
+    /// Published workflow the new task runs.
+    pub workflow: String,
+    pub expected_version: Option<u32>,
 }

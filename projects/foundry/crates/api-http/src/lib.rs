@@ -50,6 +50,14 @@ pub fn router(state: AppState) -> Router {
             "/issues/{id}/transitions",
             post(routes::transition_issue_form),
         )
+        .route(
+            "/issues/{id}/disposition",
+            post(routes::dispose_issue_form),
+        )
+        .route(
+            "/issues/{id}/conversion/task",
+            post(routes::convert_issue_to_task_form),
+        )
         .route("/tasks", get(routes::tasks_index))
         .route("/tasks/state", get(routes::tasks_state))
         .route("/tasks/{id}", get(routes::task_page))
@@ -364,6 +372,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/issues/{id}", get(routes::get_issue))
         .route("/api/v1/issues/{id}/comments", post(routes::comment_issue))
         .route("/api/v1/issues/{id}/triage", post(routes::triage_issue))
+        .route(
+            "/api/v1/issues/{id}/disposition",
+            post(routes::dispose_issue),
+        )
+        .route(
+            "/api/v1/issues/{id}/conversion/task",
+            post(routes::convert_issue_to_task),
+        )
         .route(
             "/api/v1/issues/{id}/transitions",
             post(routes::transition_issue),

@@ -77,11 +77,6 @@ async fn main() -> anyhow::Result<()> {
     ));
     reevaluate_transitions(store.as_ref(), task_dispatcher.as_ref()).await;
 
-    let issues = Arc::new(IssueService::new(
-        Arc::clone(&store),
-        Arc::clone(&events),
-        Arc::clone(&policy),
-    ));
     let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
     let arche_ssh_base = config
         .arche_ssh_url
@@ -124,6 +119,11 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&task_dispatcher),
         Arc::clone(&workflows),
     ));
+    let issue_tasks: Arc<dyn foundry_app::IssueTaskDispatch> = tasks.clone();
+    let issues = Arc::new(
+        IssueService::new(Arc::clone(&store), Arc::clone(&events), Arc::clone(&policy))
+            .with_task_dispatch(issue_tasks),
+    );
     let workflows_admin: Arc<dyn WorkflowUseCases> = Arc::new(WorkflowService::new(
         Arc::clone(&store),
         Arc::clone(&store),

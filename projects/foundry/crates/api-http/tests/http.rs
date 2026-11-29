@@ -160,7 +160,6 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
     let policy = Arc::new(DemoPolicy);
     store.seed_builtin_workflows().unwrap();
 
-    let issues = IssueService::new(Arc::clone(&store), Arc::clone(&events), policy);
     let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
 
     let admin = accounts
@@ -221,6 +220,10 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         .unwrap();
     dispatcher.dispatch_ready().await.unwrap();
     dispatcher.process_pending(100).await.unwrap();
+
+    let issue_tasks: Arc<dyn foundry_app::IssueTaskDispatch> = tasks.clone();
+    let issues = IssueService::new(Arc::clone(&store), Arc::clone(&events), policy)
+        .with_task_dispatch(issue_tasks);
 
     let triggers: Arc<dyn TriggerUseCases> = Arc::new(TriggerService::new(
         Arc::clone(&store),
@@ -1182,6 +1185,155 @@ async fn issue_triage_result_is_structured() {
         fetched["triage"]["root_cause"],
         "The design does not define the error path"
     );
+}
+
+#[tokio::test]
+async fn a_disposed_issue_keeps_its_status_and_records_the_conclusion() {
+    let harness = harness().await;
+    let issue = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({
+                "title": "Login falls back to the old page",
+                "description": "After a failed login the old page shows up",
+                "kind": "feedback"
+            }),
+        ),
+    )
+    .await;
+    let issue_id = issue["id"].as_str().unwrap();
+    let disposed = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/issues/{issue_id}/disposition"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({
+                "conclusion": "not_a_problem",
+                "reason": "这是预期行为，旧页面只在刷新时出现"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(disposed["conclusion"], "not_a_problem");
+    assert_eq!(
+        disposed["conclusion_reason"],
+        "这是预期行为，旧页面只在刷新时出现"
+    );
+    assert_eq!(disposed["status"], "open");
+    assert!(disposed["conversion"].is_null());
+
+    // A disposed issue is no longer offered to the triage task.
+    let batch = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            "/api/v1/issues/triage-batch",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert!(
+        batch["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|issue| issue["id"] != json!(issue_id))
+    );
+}
+
+#[tokio::test]
+async fn a_disposed_issue_can_be_converted_into_a_task() {
+    let harness = harness().await;
+    let issue = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({
+                "title": "Extract the login state machine",
+                "description": "The login flow is duplicated in three pages",
+                "kind": "task_request"
+            }),
+        ),
+    )
+    .await;
+    let issue_id = issue["id"].as_str().unwrap();
+
+    // Converting before the disposition conclusion is written is refused.
+    let refused = send(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/issues/{issue_id}/conversion/task"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({ "workflow": "code_develop" }),
+        ),
+    )
+    .await;
+    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/issues/{issue_id}/disposition"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({ "conclusion": "to_task", "reason": "交给开发排期" }),
+        ),
+    )
+    .await;
+    let converted = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/issues/{issue_id}/conversion/task"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({ "workflow": "code_develop" }),
+        ),
+    )
+    .await;
+    assert_eq!(converted["conversion"]["kind"], "task");
+    let task_id = converted["conversion"]["task_id"].as_str().unwrap();
+    let task = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/tasks/{task_id}"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(task["title"], "Extract the login state machine");
+    assert_eq!(task["input"]["issue_id"], issue_id);
+
+    // An issue is converted at most once.
+    let again = send(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/issues/{issue_id}/conversion/task"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({ "workflow": "code_develop" }),
+        ),
+    )
+    .await;
+    assert_eq!(again.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

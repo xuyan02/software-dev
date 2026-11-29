@@ -8,11 +8,11 @@ use foundry_domain::{
     Account, AccountKind, AccountRole, AccountStatus, AgentDefinition, AgentOverview,
     CapsuleProfile, GitMergeRequest, GitMergeRequestDetail, GitMergeRequestDiffDAO,
     GitMergeRequestStatus, GitReviewAnchor, GitReviewThread, GitReviewThreadStatus, Issue,
-    IssueClassification, IssueConfidence, IssueKind, IssueSeverity, IssueSourceKind, IssueStatus,
-    MergeRequestChangeStatus, MergeRequestDetail, MergeRequestReview, MergeRequestStatus, Project,
-    ProjectQuality, ProjectRole, ProjectStatus, QualityStage, RoleKind, Task, TaskDispatchState,
-    TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, Trigger, WorkflowDefinition,
-    WorkflowOption, WorkflowOwner,
+    IssueClassification, IssueConclusion, IssueConfidence, IssueConversion, IssueKind,
+    IssueSeverity, IssueSourceKind, IssueStatus, MergeRequestChangeStatus, MergeRequestDetail,
+    MergeRequestReview, MergeRequestStatus, Project, ProjectQuality, ProjectRole, ProjectStatus,
+    QualityStage, RoleKind, Task, TaskDispatchState, TaskLink, TaskLinkKind, TaskLinkRelation,
+    TaskState, Trigger, WorkflowDefinition, WorkflowOption, WorkflowOwner,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -2450,6 +2450,34 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
         })
         .unwrap_or_default();
 
+    let disposition = issue
+        .conclusion
+        .map(|conclusion| {
+            format!(
+                r#"<h2>处置结论</h2><div class="card"><p><strong>{conclusion}</strong></p>{reason}</div>"#,
+                conclusion = issue_conclusion_label(conclusion),
+                reason = issue
+                    .conclusion_reason
+                    .as_deref()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .map(|reason| format!(r#"<p class="meta">理由：{}</p>"#, escape(reason)))
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    let conversion = match &issue.conversion {
+        Some(IssueConversion::Task { task_id }) => format!(
+            r#"<p class="meta">已转为任务 <a href="/tasks/{task_id}"><code>{task_id}</code></a></p>"#
+        ),
+        Some(IssueConversion::RequirementStory { story_anchor }) => {
+            format!(
+                r#"<p class="meta">已转为需求条目 <code>{}</code></p>"#,
+                escape(story_anchor)
+            )
+        }
+        None => String::new(),
+    };
+
     let comments = if issue.comments.is_empty() {
         r#"<p class="empty">还没有讨论。</p>"#.to_string()
     } else {
@@ -2530,6 +2558,77 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
                 false,
             ),
             viewer = escape(&ctx.viewer.display_name),
+        )
+    } else {
+        String::new()
+    };
+
+    let disposition_form = if ctx.can_dispose() {
+        let options = [
+            IssueConclusion::Close,
+            IssueConclusion::NotAProblem,
+            IssueConclusion::Duplicate,
+            IssueConclusion::ToRequirementAnalysis,
+            IssueConclusion::ToTask,
+        ]
+        .iter()
+        .map(|conclusion| (conclusion.as_str(), issue_conclusion_label(*conclusion)))
+        .collect::<Vec<_>>();
+        format!(
+            r#"<h2>写入处置结论</h2>
+<form method="post" action="/issues/{id}/disposition">
+  <div class="grid">
+    {conclusion}
+    {duplicate_of}
+  </div>
+  {reason}
+  <p class="hint">处置结论是议题上的字段，不改变议题状态；结论为重复时须指向本项目内处于打开状态的议题。将以 {viewer} 的身份记录结论与理由。</p>
+  <div class="actions"><button type="submit">写入处置结论</button></div>
+</form>"#,
+            id = issue.id,
+            conclusion = select_field(
+                "conclusion",
+                "处置结论",
+                issue
+                    .conclusion
+                    .map(IssueConclusion::as_str)
+                    .unwrap_or("to_task"),
+                &options,
+            ),
+            duplicate_of = input_field(
+                "duplicate_of",
+                "重复的目标议题 ID",
+                &issue
+                    .duplicate_of
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                false,
+            ),
+            reason = textarea_field(
+                "reason",
+                "理由 *",
+                issue.conclusion_reason.as_deref().unwrap_or(""),
+                Some("写清为什么这样处置；重复时说明与原议题的关系。"),
+            ),
+            viewer = escape(&ctx.viewer.display_name),
+        )
+    } else {
+        String::new()
+    };
+
+    let conversion_form = if ctx.can_dispose()
+        && issue.conclusion == Some(IssueConclusion::ToTask)
+        && issue.conversion.is_none()
+    {
+        format!(
+            r#"<h2>转为任务</h2>
+<form method="post" action="/issues/{id}/conversion/task">
+  {workflow}
+  <p class="hint">按所选的流程定义在本项目建任务，任务记着本议题编号；一条议题只能转换一次。</p>
+  <div class="actions"><button type="submit">转为任务</button></div>
+</form>"#,
+            id = issue.id,
+            workflow = input_field("workflow", "流程定义 *", "code_develop", false),
         )
     } else {
         String::new()
@@ -2627,9 +2726,13 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
 {linked_tasks}
 {resolution}
 {duplicate}
+{disposition}
+{conversion}
 <h2>讨论</h2>
 {comments}
 {comment_form}
+{disposition_form}
+{conversion_form}
 {transition_form}
 <h2>状态历史</h2><ul>{history}</ul>
 {auto_refresh}"#,
@@ -2659,8 +2762,12 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
         linked_tasks = linked_tasks,
         resolution = resolution,
         duplicate = duplicate,
+        disposition = disposition,
+        conversion = conversion,
         comments = comments,
         comment_form = comment_form,
+        disposition_form = disposition_form,
+        conversion_form = conversion_form,
         transition_form = transition_form,
         history = history,
         auto_refresh = issue_refresh_script(issue),
@@ -5745,6 +5852,17 @@ fn issue_status_label(status: IssueStatus) -> &'static str {
         Closed => "已关闭",
         Rejected => "不处理",
         Duplicate => "重复",
+    }
+}
+
+fn issue_conclusion_label(conclusion: IssueConclusion) -> &'static str {
+    use IssueConclusion::*;
+    match conclusion {
+        Close => "关闭",
+        NotAProblem => "不处理",
+        Duplicate => "重复",
+        ToRequirementAnalysis => "转需求分析",
+        ToTask => "转任务",
     }
 }
 

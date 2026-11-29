@@ -1,13 +1,14 @@
 use foundry_app::{
-    AddProjectMemberByHandle, CommentIssue, CreateAccount, CreateIssue, CreateProject,
-    CreateWorkflow, RenameWorkflow, SaveWorkflowDraft, SetMemberIdentity, SetProjectMemberRole,
-    TaskFilter, TransitionIssue, UpdateAccount, UpdateProject, WorkflowScope,
+    AddProjectMemberByHandle, CommentIssue, ConvertIssueToTask, CreateAccount, CreateIssue,
+    CreateProject, CreateWorkflow, DisposeIssue, RenameWorkflow, SaveWorkflowDraft,
+    SetMemberIdentity, SetProjectMemberRole, TaskFilter, TransitionIssue, UpdateAccount,
+    UpdateProject, WorkflowScope,
 };
 use foundry_domain::{
     AccountKind, AccountRole, AccountStatus, Actor, CapsuleProfile, IssueClassification,
-    IssueConfidence, IssueKind, IssuePool, IssueSeverity, IssueSource, IssueSourceKind,
-    IssueStatus, IssueTriage, ProjectRole, ProjectStatus, RoleKey, StageKey, TaskDispatchState,
-    TaskState, WorkflowBody, WorkflowId, WorkflowVersionRef,
+    IssueConclusion, IssueConfidence, IssueKind, IssuePool, IssueSeverity, IssueSource,
+    IssueSourceKind, IssueStatus, IssueTriage, ProjectRole, ProjectStatus, RoleKey, StageKey,
+    TaskDispatchState, TaskState, WorkflowBody, WorkflowId, WorkflowVersionRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -601,6 +602,66 @@ impl TransitionIssueRequest {
     }
 }
 
+/// Writes or replaces the disposition conclusion of an open issue.
+#[derive(Debug, Deserialize)]
+pub struct DisposeIssueRequest {
+    pub conclusion: IssueConclusion,
+    pub reason: String,
+    #[serde(default)]
+    pub duplicate_of: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub expected_version: Option<u32>,
+}
+
+impl DisposeIssueRequest {
+    pub fn into_command(
+        self,
+        project_id: uuid::Uuid,
+        id: uuid::Uuid,
+        actor: Actor,
+    ) -> DisposeIssue {
+        DisposeIssue {
+            project_id,
+            id,
+            actor,
+            conclusion: self.conclusion,
+            reason: self.reason,
+            duplicate_of: self.duplicate_of,
+            expected_version: self.expected_version,
+        }
+    }
+}
+
+/// Turns a disposed issue into a task of the project.
+#[derive(Debug, Deserialize)]
+pub struct ConvertIssueToTaskRequest {
+    /// Published workflow the new task runs.
+    pub workflow: String,
+    #[serde(default)]
+    pub expected_version: Option<u32>,
+}
+
+impl ConvertIssueToTaskRequest {
+    pub fn into_command(
+        self,
+        project_id: uuid::Uuid,
+        id: uuid::Uuid,
+        actor: Actor,
+        actor_account_id: uuid::Uuid,
+        parent_task_id: uuid::Uuid,
+    ) -> ConvertIssueToTask {
+        ConvertIssueToTask {
+            project_id,
+            id,
+            actor,
+            actor_account_id,
+            parent_task_id,
+            workflow: self.workflow,
+            expected_version: self.expected_version,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IssueListQuery {
     #[serde(default)]
@@ -747,6 +808,74 @@ impl IssueTransitionForm {
             resolution: optional_text(&self.resolution),
             duplicate_of,
             pool: None,
+        })
+    }
+}
+
+/// Console form that writes or replaces the disposition conclusion.
+#[derive(Debug, Deserialize)]
+pub struct IssueDispositionForm {
+    #[serde(default)]
+    pub conclusion: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub duplicate_of: String,
+}
+
+impl IssueDispositionForm {
+    pub fn into_command(
+        self,
+        project_id: uuid::Uuid,
+        id: uuid::Uuid,
+        actor: Actor,
+    ) -> Result<DisposeIssue, String> {
+        let conclusion = IssueConclusion::parse(self.conclusion.trim())
+            .ok_or_else(|| "未知的处置结论".to_string())?;
+        let duplicate_of = optional_text(&self.duplicate_of)
+            .map(|value| value.parse::<uuid::Uuid>())
+            .transpose()
+            .map_err(|_| "重复的目标议题 ID 不是合法 UUID".to_string())?;
+        Ok(DisposeIssue {
+            project_id,
+            id,
+            actor,
+            conclusion,
+            reason: self.reason,
+            duplicate_of,
+            expected_version: None,
+        })
+    }
+}
+
+/// Console form that turns a disposed issue into a task.
+#[derive(Debug, Deserialize)]
+pub struct IssueConversionForm {
+    #[serde(default)]
+    pub workflow: String,
+}
+
+impl IssueConversionForm {
+    pub fn into_command(
+        self,
+        project_id: uuid::Uuid,
+        id: uuid::Uuid,
+        actor: Actor,
+        actor_account_id: uuid::Uuid,
+        parent_task_id: uuid::Uuid,
+    ) -> Result<ConvertIssueToTask, String> {
+        let workflow = self.workflow.trim().to_string();
+        if workflow.is_empty() {
+            return Err("请填写任务所用的流程定义".to_string());
+        }
+        Ok(ConvertIssueToTask {
+            project_id,
+            id,
+            actor,
+            actor_account_id,
+            parent_task_id,
+            workflow,
+            expected_version: None,
         })
     }
 }

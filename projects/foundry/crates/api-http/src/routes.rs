@@ -3,18 +3,19 @@ use crate::auth::{self, ApiSession, WebAccountSession, WebSession};
 use crate::dto::{
     AccountUpdateForm, AddMemberForm, AddMemberRequest, AddTaskLinkRequest, AgentListQuery,
     AgentTemplateQuery, AssignAgentRequest, BindTaskActorRequest, CommentIssueForm,
-    CommentIssueRequest, CreateAccountRequest, CreateAgentFromTemplateRequest,
-    CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
-    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
-    FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
-    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
-    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
-    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
-    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
-    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
-    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
-    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
-    UpdateTriggerRequest, ValidateWorkflowRequest,
+    CommentIssueRequest, ConvertIssueToTaskRequest, CreateAccountRequest,
+    CreateAgentFromTemplateRequest, CreateInspectionRequest, CreateIssueRequest,
+    CreateMergeRequestForm, CreateMergeRequestRequest, CreateProjectRequest, CreateTriggerRequest,
+    CreateWorkflowRequest, DeleteArcheBranchRequest, DisposeIssueRequest, FollowUpTaskRequest,
+    IssueConversionForm, IssueDispositionForm, IssueListQuery, IssueTransitionForm, LoginForm,
+    LoginQuery, LoginRequest, LoginResponse, MemberRoleForm, MergeRequestCommentForm,
+    MergeRequestOperationForm, NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm,
+    NewTriggerForm, NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm,
+    RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm,
+    SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm, SetupLoginForm,
+    SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
+    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest,
+    UpdateProjectRequest, UpdateTriggerRequest, ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -2780,7 +2781,11 @@ pub async fn issue_triage_batch(
         .await?;
     let pending = issues
         .iter()
-        .filter(|issue| issue.status == foundry_domain::IssueStatus::Open && issue.triage.is_none())
+        .filter(|issue| {
+            issue.status == foundry_domain::IssueStatus::Open
+                && issue.triage.is_none()
+                && issue.conclusion.is_none()
+        })
         .cloned()
         .collect::<Vec<_>>();
     Ok(Json(json!({
@@ -2872,6 +2877,51 @@ pub async fn triage_issue(
         state
             .issues
             .set_triage(session.actor(), session.project.id, id, body.into_triage())
+            .await?,
+    ))
+}
+
+pub async fn dispose_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DisposeIssueRequest>,
+) -> Result<Json<foundry_domain::Issue>, ApiError> {
+    let session = auth::api_session(&state, &headers).await?;
+    require_contribute(&session)?;
+    Ok(Json(
+        state
+            .issues
+            .dispose(body.into_command(session.project.id, id, session.actor()))
+            .await?,
+    ))
+}
+
+pub async fn convert_issue_to_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ConvertIssueToTaskRequest>,
+) -> Result<Json<foundry_domain::Issue>, ApiError> {
+    let session = auth::api_session(&state, &headers).await?;
+    require_contribute(&session)?;
+    let parent_task_id = session.project.root_task_id.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_root_task",
+            "project has no root task",
+        )
+    })?;
+    Ok(Json(
+        state
+            .issues
+            .convert_to_task(body.into_command(
+                session.project.id,
+                id,
+                session.actor(),
+                session.account.id,
+                parent_task_id,
+            ))
             .await?,
     ))
 }
@@ -3029,6 +3079,64 @@ pub async fn transition_issue_form(
         Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
     };
     match state.issues.transition(command).await {
+        Ok(_) => Redirect::to(&format!("/issues/{id}")).into_response(),
+        Err(error) => auth::web_error(error),
+    }
+}
+
+pub async fn dispose_issue_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(form): Form<IssueDispositionForm>,
+) -> Response {
+    let session = match auth::web_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if !session.can_dispose() {
+        return auth::web_forbidden("当前项目角色不允许处置议题。");
+    }
+    let command = match form.into_command(session.project.id, id, session.actor()) {
+        Ok(command) => command,
+        Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
+    };
+    match state.issues.dispose(command).await {
+        Ok(_) => Redirect::to(&format!("/issues/{id}")).into_response(),
+        Err(error) => auth::web_error(error),
+    }
+}
+
+pub async fn convert_issue_to_task_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(form): Form<IssueConversionForm>,
+) -> Response {
+    let session = match auth::web_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if !session.can_dispose() {
+        return auth::web_forbidden("当前项目角色不允许转换议题。");
+    }
+    let parent_task_id = match session.project.root_task_id {
+        Some(parent_task_id) => parent_task_id,
+        None => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, "项目没有根任务").into_response();
+        }
+    };
+    let command = match form.into_command(
+        session.project.id,
+        id,
+        session.actor(),
+        session.account.id,
+        parent_task_id,
+    ) {
+        Ok(command) => command,
+        Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
+    };
+    match state.issues.convert_to_task(command).await {
         Ok(_) => Redirect::to(&format!("/issues/{id}")).into_response(),
         Err(error) => auth::web_error(error),
     }

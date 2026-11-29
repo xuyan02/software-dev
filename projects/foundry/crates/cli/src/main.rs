@@ -125,6 +125,28 @@ enum IssueCommand {
         #[arg(long)]
         version: Option<u32>,
     },
+    /// Write or replace the disposition conclusion of an open issue.
+    Dispose {
+        id: String,
+        /// close, not_a_problem, duplicate, to_requirement_analysis or to_task.
+        #[arg(long)]
+        conclusion: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        duplicate_of: Option<String>,
+        #[arg(long)]
+        version: Option<u32>,
+    },
+    /// Turn a disposed issue into a task of the project.
+    ConvertTask {
+        id: String,
+        /// Published workflow the new task runs.
+        #[arg(long)]
+        workflow: String,
+        #[arg(long)]
+        version: Option<u32>,
+    },
 }
 
 #[tokio::main]
@@ -231,6 +253,48 @@ async fn main() -> Result<()> {
                     auth,
                     "POST",
                     &format!("/api/v1/issues/{id}/transitions"),
+                    Some(payload.to_string()),
+                )
+                .await?;
+            }
+            IssueCommand::Dispose {
+                id,
+                conclusion,
+                reason,
+                duplicate_of,
+                version,
+            } => {
+                let auth = auth.require()?;
+                let payload = json!({
+                    "conclusion": conclusion,
+                    "reason": reason,
+                    "duplicate_of": duplicate_of,
+                    "expected_version": version,
+                });
+                print_response(
+                    &url,
+                    auth,
+                    "POST",
+                    &format!("/api/v1/issues/{id}/disposition"),
+                    Some(payload.to_string()),
+                )
+                .await?;
+            }
+            IssueCommand::ConvertTask {
+                id,
+                workflow,
+                version,
+            } => {
+                let auth = auth.require()?;
+                let payload = json!({
+                    "workflow": workflow,
+                    "expected_version": version,
+                });
+                print_response(
+                    &url,
+                    auth,
+                    "POST",
+                    &format!("/api/v1/issues/{id}/conversion/task"),
                     Some(payload.to_string()),
                 )
                 .await?;

@@ -1,11 +1,14 @@
-use crate::commands::{CommentIssue, CreateIssue, TransitionIssue};
+use crate::commands::{
+    CommentIssue, ConvertIssueToTask, CreateIssue, DisposeIssue, TransitionIssue,
+};
 use crate::error::ServiceError;
 use crate::ports::{
-    Action, ActionContext, EventSink, IssueFilter, IssueRepository, PolicyEngine, Resource,
+    Action, ActionContext, EventSink, IssueFilter, IssueRepository, IssueTaskDispatch,
+    IssueTaskRequest, PolicyEngine, Resource,
 };
 use foundry_domain::{
-    Actor, DomainEvent, DomainEventKind, Issue, IssueKind, IssueStatus, IssueTriage,
-    TransitionEvidence,
+    Actor, DomainEvent, DomainEventKind, Issue, IssueConclusion, IssueConversion, IssueKind,
+    IssueStatus, IssueTriage, TransitionEvidence,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -19,6 +22,9 @@ pub struct IssueService<R, E, P> {
     repository: Arc<R>,
     events: Arc<E>,
     policy: Arc<P>,
+    /// Creates the task an issue is converted into. Optional so the issue
+    /// module keeps working where no workflow-task module is wired.
+    task_dispatch: Option<Arc<dyn IssueTaskDispatch>>,
 }
 
 impl<R, E, P> IssueService<R, E, P>
@@ -32,7 +38,14 @@ where
             repository,
             events,
             policy,
+            task_dispatch: None,
         }
+    }
+
+    /// Wires the workflow-task module so disposed issues can become tasks.
+    pub fn with_task_dispatch(mut self, task_dispatch: Arc<dyn IssueTaskDispatch>) -> Self {
+        self.task_dispatch = Some(task_dispatch);
+        self
     }
 
     pub async fn create(&self, actor: Actor, command: CreateIssue) -> Result<Issue, ServiceError> {
@@ -157,6 +170,117 @@ where
         Ok(issue)
     }
 
+    /// Writes or replaces the disposition conclusion of an open issue.
+    ///
+    /// A duplicate conclusion must point at another open issue of the same
+    /// project; every other conclusion must leave the duplicate target empty.
+    pub async fn dispose(&self, command: DisposeIssue) -> Result<Issue, ServiceError> {
+        let mut issue = self.get(command.project_id, command.id).await?;
+        check_version(&issue, command.expected_version)?;
+
+        let actor = command.actor;
+        self.policy.check(&ActionContext {
+            actor: actor.clone(),
+            action: Action::DispositionIssue,
+            resource: Resource::Issue(command.id),
+        })?;
+
+        if command.conclusion == IssueConclusion::Duplicate {
+            let target_id = command.duplicate_of.ok_or_else(|| {
+                ServiceError::Validation(
+                    "duplicate_of is required for the duplicate conclusion".to_string(),
+                )
+            })?;
+            if target_id == issue.id {
+                return Err(ServiceError::Validation(
+                    "an issue cannot be a duplicate of itself".to_string(),
+                ));
+            }
+            let target = self.get(command.project_id, target_id).await?;
+            if target.status != IssueStatus::Open {
+                return Err(ServiceError::Validation(
+                    "duplicate_of must point at an open issue of this project".to_string(),
+                ));
+            }
+        } else if command.duplicate_of.is_some() {
+            return Err(ServiceError::Validation(
+                "duplicate_of is only allowed for the duplicate conclusion".to_string(),
+            ));
+        }
+
+        let previous_version = issue.version;
+        issue
+            .record_conclusion(command.conclusion, command.reason, command.duplicate_of)
+            .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        self.repository.save(&issue, previous_version).await?;
+        self.emit(DomainEventKind::IssueUpdated, &issue, actor)
+            .await?;
+        Ok(issue)
+    }
+
+    /// Turns a disposed issue into a task and records the task id on the issue.
+    ///
+    /// The task is created first: an orphan task is recoverable, an issue
+    /// pointing at a task that was never created is not.
+    pub async fn convert_to_task(
+        &self,
+        command: ConvertIssueToTask,
+    ) -> Result<Issue, ServiceError> {
+        let mut issue = self.get(command.project_id, command.id).await?;
+        check_version(&issue, command.expected_version)?;
+
+        let actor = command.actor;
+        self.policy.check(&ActionContext {
+            actor: actor.clone(),
+            action: Action::ConvertIssue,
+            resource: Resource::Issue(command.id),
+        })?;
+
+        if issue.conclusion != Some(IssueConclusion::ToTask) {
+            return Err(ServiceError::Validation(
+                "the issue must be disposed with the to_task conclusion before it becomes a task"
+                    .to_string(),
+            ));
+        }
+        if issue.conversion.is_some() {
+            return Err(ServiceError::Validation(
+                "the issue has already been converted".to_string(),
+            ));
+        }
+        let dispatch = self
+            .task_dispatch
+            .as_ref()
+            .ok_or_else(|| ServiceError::Internal("task dispatch is not configured".to_string()))?;
+        let workflow = command.workflow.trim().to_string();
+        if workflow.is_empty() {
+            return Err(ServiceError::Validation(
+                "a workflow is required to convert an issue into a task".to_string(),
+            ));
+        }
+        let task_id = dispatch
+            .create_task_for_issue(
+                command.project_id,
+                IssueTaskRequest {
+                    actor_account_id: command.actor_account_id,
+                    parent_task_id: command.parent_task_id,
+                    workflow,
+                    title: issue.title.clone(),
+                    description: issue.description.clone(),
+                    issue_id: issue.id,
+                },
+            )
+            .await?;
+
+        let previous_version = issue.version;
+        issue
+            .record_conversion(IssueConversion::Task { task_id })
+            .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        self.repository.save(&issue, previous_version).await?;
+        self.emit(DomainEventKind::IssueUpdated, &issue, actor)
+            .await?;
+        Ok(issue)
+    }
+
     pub async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError> {
         let mut issue = self.get(command.project_id, command.id).await?;
         let from = issue.status;
@@ -232,6 +356,8 @@ pub trait IssueUseCases: Send + Sync {
         id: Uuid,
         triage: IssueTriage,
     ) -> Result<Issue, ServiceError>;
+    async fn dispose(&self, command: DisposeIssue) -> Result<Issue, ServiceError>;
+    async fn convert_to_task(&self, command: ConvertIssueToTask) -> Result<Issue, ServiceError>;
     async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError>;
 }
 
@@ -270,6 +396,14 @@ where
         triage: IssueTriage,
     ) -> Result<Issue, ServiceError> {
         IssueService::set_triage(self, actor, project_id, id, triage).await
+    }
+
+    async fn dispose(&self, command: DisposeIssue) -> Result<Issue, ServiceError> {
+        IssueService::dispose(self, command).await
+    }
+
+    async fn convert_to_task(&self, command: ConvertIssueToTask) -> Result<Issue, ServiceError> {
+        IssueService::convert_to_task(self, command).await
     }
 
     async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError> {

@@ -222,6 +222,106 @@ pub struct IssueStatusChange {
     pub at: OffsetDateTime,
 }
 
+/// How an issue was disposed of once it had been triaged.
+///
+/// The conclusion is a field on the issue, not a status: an issue keeps its
+/// lifecycle status while the conclusion, the target pool and the conversion
+/// result are recorded next to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueConclusion {
+    /// Close the issue without turning it into work.
+    Close,
+    /// Recorded but not acted on.
+    NotAProblem,
+    /// Same as another open issue of this project.
+    Duplicate,
+    /// Hand the issue to requirement analysis.
+    ToRequirementAnalysis,
+    /// Turn the issue into a task.
+    ToTask,
+}
+
+impl IssueConclusion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::NotAProblem => "not_a_problem",
+            Self::Duplicate => "duplicate",
+            Self::ToRequirementAnalysis => "to_requirement_analysis",
+            Self::ToTask => "to_task",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "close" => Some(Self::Close),
+            "not_a_problem" => Some(Self::NotAProblem),
+            "duplicate" => Some(Self::Duplicate),
+            "to_requirement_analysis" => Some(Self::ToRequirementAnalysis),
+            "to_task" => Some(Self::ToTask),
+            _ => None,
+        }
+    }
+
+    /// The pool an issue may be routed to once it has been converted.
+    ///
+    /// Issues turned into a requirement only belong in the requirements pool;
+    /// issues turned into a task are routed by the task's own workflow, so any
+    /// work pool except the requirements pool accepts them.
+    pub fn allowed_pools(self) -> Option<&'static [IssuePool]> {
+        match self {
+            Self::ToRequirementAnalysis => Some(&[IssuePool::Requirements]),
+            Self::ToTask => Some(&[
+                IssuePool::ArchitectureDesign,
+                IssuePool::Interaction,
+                IssuePool::DetailedDesign,
+                IssuePool::Design,
+                IssuePool::Development,
+                IssuePool::Tests,
+                IssuePool::Visual,
+            ]),
+            Self::Close | Self::NotAProblem | Self::Duplicate => None,
+        }
+    }
+}
+
+/// Where a converted issue went.
+///
+/// The referenced object lives in the module that owns it (the requirements
+/// draft or the task); the issue only stores the reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueConversion {
+    /// Story anchor appended to the requirements draft.
+    RequirementStory { story_anchor: String },
+    /// Task created from the issue.
+    Task { task_id: Uuid },
+}
+
+impl IssueConversion {
+    pub fn task_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Task { task_id } => Some(*task_id),
+            Self::RequirementStory { .. } => None,
+        }
+    }
+
+    pub fn story_anchor(&self) -> Option<&str> {
+        match self {
+            Self::RequirementStory { story_anchor } => Some(story_anchor.as_str()),
+            Self::Task { .. } => None,
+        }
+    }
+
+    fn required_conclusion(&self) -> IssueConclusion {
+        match self {
+            Self::RequirementStory { .. } => IssueConclusion::ToRequirementAnalysis,
+            Self::Task { .. } => IssueConclusion::ToTask,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("issue validation failed: {}", .0.join("; "))]
 pub struct IssueValidationError(pub Vec<String>);
@@ -364,6 +464,15 @@ pub struct Issue {
     pub duplicate_of: Option<Uuid>,
     #[serde(default)]
     pub resolution: Option<String>,
+    /// The disposition conclusion written while the issue was open.
+    #[serde(default)]
+    pub conclusion: Option<IssueConclusion>,
+    /// Why the conclusion was written; required together with the conclusion.
+    #[serde(default)]
+    pub conclusion_reason: Option<String>,
+    /// Where the converted issue went; empty until the first conversion.
+    #[serde(default)]
+    pub conversion: Option<IssueConversion>,
     #[serde(default)]
     pub comments: Vec<IssueComment>,
     #[serde(default)]
@@ -410,6 +519,9 @@ impl Issue {
             actual: None,
             duplicate_of: None,
             resolution: None,
+            conclusion: None,
+            conclusion_reason: None,
+            conversion: None,
             comments: Vec::new(),
             links: Vec::new(),
             history: Vec::new(),
@@ -460,6 +572,105 @@ impl Issue {
         });
         self.touch();
         Ok(())
+    }
+
+    /// Writes or replaces the disposition conclusion of an open issue.
+    ///
+    /// The conclusion, its reason, the duplicate target and the conversion
+    /// result are fields next to the lifecycle status; writing a conclusion
+    /// does not change the status. Recorded conclusions are replaced by later
+    /// writes, one conclusion and one reason at a time.
+    pub fn record_conclusion(
+        &mut self,
+        conclusion: IssueConclusion,
+        reason: impl Into<String>,
+        duplicate_of: Option<Uuid>,
+    ) -> Result<(), IssueTransitionError> {
+        if self.status != IssueStatus::Open {
+            return Err(IssueTransitionError::NotReady(
+                "a disposition conclusion is only written while the issue is open".to_string(),
+            ));
+        }
+        let reason = reason.into().trim().to_string();
+        if reason.is_empty() {
+            return Err(IssueTransitionError::NotReady(
+                "a disposition reason is required".to_string(),
+            ));
+        }
+        match conclusion {
+            IssueConclusion::Duplicate => {
+                let target = duplicate_of.ok_or_else(|| {
+                    IssueTransitionError::NotReady(
+                        "duplicate_of is required for the duplicate conclusion".to_string(),
+                    )
+                })?;
+                if target == self.id {
+                    return Err(IssueTransitionError::NotReady(
+                        "an issue cannot be a duplicate of itself".to_string(),
+                    ));
+                }
+            }
+            _ => {
+                if duplicate_of.is_some() {
+                    return Err(IssueTransitionError::NotReady(
+                        "duplicate_of is only allowed for the duplicate conclusion".to_string(),
+                    ));
+                }
+            }
+        }
+        self.conclusion = Some(conclusion);
+        self.conclusion_reason = Some(reason);
+        self.duplicate_of = duplicate_of;
+        self.touch();
+        Ok(())
+    }
+
+    /// Records where a disposed issue was converted to.
+    ///
+    /// Conversion requires the matching conclusion and happens at most once;
+    /// it does not change the lifecycle status.
+    pub fn record_conversion(
+        &mut self,
+        conversion: IssueConversion,
+    ) -> Result<(), IssueTransitionError> {
+        if self.conversion.is_some() {
+            return Err(IssueTransitionError::NotReady(
+                "the issue has already been converted".to_string(),
+            ));
+        }
+        let required = conversion.required_conclusion();
+        match self.conclusion {
+            Some(actual) if actual == required => {}
+            _ => {
+                return Err(IssueTransitionError::NotReady(format!(
+                    "conversion requires the {} conclusion",
+                    required.as_str()
+                )));
+            }
+        }
+        self.conversion = Some(conversion);
+        self.touch();
+        Ok(())
+    }
+
+    /// The task this issue was converted into, if any.
+    pub fn converted_task_id(&self) -> Option<Uuid> {
+        self.conversion.as_ref().and_then(IssueConversion::task_id)
+    }
+
+    /// The requirements-draft story anchor this issue was converted into.
+    pub fn converted_story_anchor(&self) -> Option<&str> {
+        self.conversion
+            .as_ref()
+            .and_then(IssueConversion::story_anchor)
+    }
+
+    /// A conclusion is recorded and the issue has been acted on.
+    ///
+    /// The status remains the source of truth for the workflow; this helper
+    /// only reports whether a disposition conclusion exists.
+    pub fn is_disposed(&self) -> bool {
+        self.conclusion.is_some()
     }
 
     pub fn transition_to(
@@ -713,5 +924,165 @@ mod tests {
             .unwrap();
         assert_eq!(issue.status, IssueStatus::Open);
         assert!(issue.resolution.is_none());
+    }
+
+    #[test]
+    fn conclusions_round_trip() {
+        for conclusion in [
+            IssueConclusion::Close,
+            IssueConclusion::NotAProblem,
+            IssueConclusion::Duplicate,
+            IssueConclusion::ToRequirementAnalysis,
+            IssueConclusion::ToTask,
+        ] {
+            assert_eq!(
+                IssueConclusion::parse(conclusion.as_str()),
+                Some(conclusion)
+            );
+        }
+    }
+
+    #[test]
+    fn conclusion_records_reason_and_keeps_status() {
+        let mut issue = issue();
+        issue
+            .record_conclusion(IssueConclusion::ToTask, " 交给开发 ", None)
+            .expect("an open issue accepts a conclusion");
+        assert_eq!(issue.conclusion, Some(IssueConclusion::ToTask));
+        assert_eq!(issue.conclusion_reason.as_deref(), Some("交给开发"));
+        assert!(issue.is_disposed());
+        assert_eq!(issue.status, IssueStatus::Open);
+        assert_eq!(issue.version, 2);
+    }
+
+    #[test]
+    fn conclusion_requires_a_reason() {
+        let mut issue = issue();
+        let error = issue
+            .record_conclusion(IssueConclusion::Close, "   ", None)
+            .expect_err("an empty reason must be rejected");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+        assert!(issue.conclusion.is_none());
+    }
+
+    #[test]
+    fn only_the_duplicate_conclusion_carries_a_target() {
+        let mut issue = issue();
+        let target = Uuid::now_v7();
+
+        let error = issue
+            .record_conclusion(IssueConclusion::Duplicate, "same as another", None)
+            .expect_err("a duplicate needs a target");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+
+        let error = issue
+            .record_conclusion(IssueConclusion::NotAProblem, "没有排期", Some(target))
+            .expect_err("only a duplicate carries a target");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+
+        let error = issue
+            .record_conclusion(
+                IssueConclusion::Duplicate,
+                "same as another",
+                Some(issue.id),
+            )
+            .expect_err("an issue cannot duplicate itself");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+
+        issue
+            .record_conclusion(IssueConclusion::Duplicate, "same as another", Some(target))
+            .unwrap();
+        assert_eq!(issue.duplicate_of, Some(target));
+    }
+
+    #[test]
+    fn a_disposed_issue_is_no_longer_open_for_conclusions() {
+        let mut issue = issue();
+        issue
+            .record_conclusion(IssueConclusion::Close, "重复反馈", None)
+            .unwrap();
+        issue
+            .transition_to(
+                IssueStatus::Resolved,
+                &Actor::human("pm"),
+                TransitionEvidence {
+                    resolution: Some("closed".to_string()),
+                    duplicate_of: None,
+                    pool: None,
+                },
+            )
+            .unwrap();
+        let error = issue
+            .record_conclusion(IssueConclusion::ToTask, "改为开发", None)
+            .expect_err("a resolved issue no longer accepts conclusions");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+        assert_eq!(issue.conclusion, Some(IssueConclusion::Close));
+    }
+
+    #[test]
+    fn conversion_requires_the_matching_conclusion() {
+        let mut issue = issue();
+        let error = issue
+            .record_conversion(IssueConversion::Task {
+                task_id: Uuid::now_v7(),
+            })
+            .expect_err("a task conversion needs the to_task conclusion");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+
+        issue
+            .record_conclusion(IssueConclusion::ToTask, "交给开发", None)
+            .unwrap();
+        let task_id = Uuid::now_v7();
+        issue
+            .record_conversion(IssueConversion::Task { task_id })
+            .unwrap();
+        assert_eq!(issue.converted_task_id(), Some(task_id));
+        assert!(issue.converted_story_anchor().is_none());
+
+        let error = issue
+            .record_conversion(IssueConversion::Task {
+                task_id: Uuid::now_v7(),
+            })
+            .expect_err("conversion happens once");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+        assert_eq!(issue.converted_task_id(), Some(task_id));
+    }
+
+    #[test]
+    fn requirement_conversion_requires_the_analysis_conclusion() {
+        let mut issue = issue();
+        issue
+            .record_conclusion(IssueConclusion::ToRequirementAnalysis, "补一条故事", None)
+            .unwrap();
+        let error = issue
+            .record_conversion(IssueConversion::Task {
+                task_id: Uuid::now_v7(),
+            })
+            .expect_err("a task conversion does not match the analysis conclusion");
+        assert!(matches!(error, IssueTransitionError::NotReady(_)));
+
+        issue
+            .record_conversion(IssueConversion::RequirementStory {
+                story_anchor: "退款失败可重试".to_string(),
+            })
+            .unwrap();
+        assert_eq!(issue.converted_story_anchor(), Some("退款失败可重试"));
+        assert!(issue.converted_task_id().is_none());
+    }
+
+    #[test]
+    fn only_converted_issues_have_a_target_pool() {
+        assert!(IssueConclusion::Close.allowed_pools().is_none());
+        assert!(IssueConclusion::NotAProblem.allowed_pools().is_none());
+        assert!(IssueConclusion::Duplicate.allowed_pools().is_none());
+        assert_eq!(
+            IssueConclusion::ToRequirementAnalysis.allowed_pools(),
+            Some([IssuePool::Requirements].as_slice())
+        );
+        let pools = IssueConclusion::ToTask
+            .allowed_pools()
+            .expect("task conversions are routed to a work pool");
+        assert!(pools.contains(&IssuePool::Development));
+        assert!(!pools.contains(&IssuePool::Requirements));
     }
 }

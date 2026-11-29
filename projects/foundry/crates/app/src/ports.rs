@@ -43,6 +43,34 @@ pub struct IssueFilter {
     pub text: Option<String>,
 }
 
+/// The task a disposed issue is turned into.
+#[derive(Debug, Clone)]
+pub struct IssueTaskRequest {
+    /// Account the task is created for.
+    pub actor_account_id: Uuid,
+    /// Task the new task hangs under; the project root task in practice.
+    pub parent_task_id: Uuid,
+    /// Published workflow the new task runs.
+    pub workflow: String,
+    pub title: String,
+    pub description: String,
+    /// Traceability: the issue the task was created from.
+    pub issue_id: Uuid,
+}
+
+/// Creates the task an issue is converted into.
+///
+/// The workflow-task module owns task creation; the issue module only stores
+/// the returned task id as its conversion result.
+#[async_trait::async_trait]
+pub trait IssueTaskDispatch: Send + Sync {
+    async fn create_task_for_issue(
+        &self,
+        project_id: Uuid,
+        request: IssueTaskRequest,
+    ) -> Result<Uuid, ServiceError>;
+}
+
 #[async_trait::async_trait]
 pub trait AccountRepository: Send + Sync {
     async fn insert(&self, account: &Account) -> Result<(), RepoError>;
@@ -145,6 +173,8 @@ pub enum Action {
     CreateIssue,
     CommentIssue,
     TriageIssue,
+    DispositionIssue,
+    ConvertIssue,
     TransitionIssue { from: IssueStatus, to: IssueStatus },
 }
 

@@ -32,6 +32,12 @@ impl PolicyEngine for DemoPolicy {
                     )))
                 }
             }
+            (Actor::Agent { .. }, Action::DispositionIssue | Action::ConvertIssue) => {
+                Err(PolicyDenied::new(
+                    "agents may not dispose of or convert issues; \
+                 the disposition conclusion is a project maintainer decision",
+                ))
+            }
             (Actor::System, _) => Err(PolicyDenied::new(
                 "system actors cannot change work items without a human or agent identity",
             )),
@@ -127,5 +133,27 @@ mod tests {
                 IssueStatus::Rejected,
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn only_humans_dispose_of_or_convert_issues() {
+        for action in [Action::DispositionIssue, Action::ConvertIssue] {
+            DemoPolicy
+                .check(&ActionContext {
+                    actor: Actor::human("pm"),
+                    action: action.clone(),
+                    resource: Resource::Issue(Uuid::now_v7()),
+                })
+                .unwrap_or_else(|error| panic!("human {action:?}: {error:?}"));
+            assert!(
+                DemoPolicy
+                    .check(&ActionContext {
+                        actor: Actor::agent("triager", "triager"),
+                        action,
+                        resource: Resource::Issue(Uuid::now_v7()),
+                    })
+                    .is_err()
+            );
+        }
     }
 }

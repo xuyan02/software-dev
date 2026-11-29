@@ -16,3 +16,4 @@ node_modules/
 # Shell image build artifacts (rebuild from target/{debug,release}/arche or ds)
 projects/foundry/deploy/shell/ds
 projects/foundry/deploy/shell/arche
+.arche/

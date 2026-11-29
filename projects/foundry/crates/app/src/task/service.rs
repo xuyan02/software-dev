@@ -1005,3 +1005,29 @@ impl TaskUseCases for TaskService {
         self.history(project_id, id, viewer, limit, offset).await
     }
 }
+
+/// Issues converted into tasks go through the same task creation path as any
+/// other project-scoped task: the issue module only stores the task id.
+#[async_trait::async_trait]
+impl crate::ports::IssueTaskDispatch for TaskService {
+    async fn create_task_for_issue(
+        &self,
+        project_id: Uuid,
+        request: crate::ports::IssueTaskRequest,
+    ) -> Result<Uuid, ServiceError> {
+        let task = self
+            .create_task(
+                project_id,
+                NewTask {
+                    parent_id: request.parent_task_id,
+                    workflow: request.workflow,
+                    title: request.title,
+                    description: request.description,
+                    input: json!({ "issue_id": request.issue_id }),
+                },
+                request.actor_account_id,
+            )
+            .await?;
+        Ok(task.id)
+    }
+}
