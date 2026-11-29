@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nodejs \
         npm \
         openssh-client \
+        python3-pil \
     && rm -rf /var/lib/apt/lists/*
 
 # Headless browser used by the test agent to operate the final artifact and

@@ -302,7 +302,8 @@ table.field-diff td.diff-after { background:rgba(46,160,67,.10); }
 .markdown table { width:100%; border-collapse:collapse; background:transparent; }
 .markdown th, .markdown td { padding:6px 10px; border:1px solid var(--line); }
 .markdown th { background:var(--bg); }
-.markdown img { max-width:100%; }
+.markdown img { max-width:100%; height:auto; display:block; margin:12px 0;
+               border:1px solid var(--line); border-radius:6px; background:var(--bg); }
 .brief { margin-top:8px; }
 .brief h2 { margin-top:26px; }
 .brief h3 { margin:0 0 6px; font-size:14px; color:var(--muted); }
@@ -1116,6 +1117,26 @@ fn inline_markdown(text: &str, depth: usize) -> String {
                     index = end + 1;
                 } else {
                     out.push('`');
+                    index += 1;
+                }
+            }
+            '!' => {
+                if index + 1 < characters.len()
+                    && characters[index + 1] == '['
+                    && let Some((label, url, end)) = markdown_link(&characters, index + 1)
+                {
+                    if markdown_safe_url(&url) {
+                        out.push_str(&format!(
+                            r#"<img src="{}" alt="{}" loading="lazy">"#,
+                            escape(&url),
+                            escape(&label)
+                        ));
+                    } else {
+                        out.push_str(&escape(&format!("![{label}]({url})")));
+                    }
+                    index = end;
+                } else {
+                    out.push('!');
                     index += 1;
                 }
             }
@@ -5841,6 +5862,17 @@ mod tests {
         assert!(html.contains(r#"href="https://example.com""#));
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn markdown_renders_images() {
+        let html = markdown_to_html("![加入成员 ／ 默认](/projects/p/arche/images/abc)");
+        assert!(
+            html.contains(
+                r#"<img src="/projects/p/arche/images/abc" alt="加入成员 ／ 默认" loading="lazy">"#
+            ),
+            "{html}"
+        );
     }
 
     #[test]

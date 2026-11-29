@@ -250,6 +250,116 @@ fn iteration_keeps_working_until_no_child_is_active() {
 }
 
 #[test]
+fn iteration_with_active_child_reevaluates_to_working() {
+    let workflow = builtin("interaction_design_iteration");
+    let mut iteration = task(
+        "interaction_design_iteration",
+        TaskState::InProgress,
+        Some("dispatch"),
+    );
+    iteration
+        .stage_variables
+        .insert("attempted".to_string(), VariableValue::Bool(false));
+    let task_id = iteration.id;
+    let dispatcher = Uuid::now_v7();
+    let verifier = Uuid::now_v7();
+    let child = ChildState {
+        task_id: Uuid::now_v7(),
+        workflow: WorkflowId::new("interaction_design"),
+        state: TaskState::Pending,
+        result: None,
+    };
+    let state = aggregate(
+        iteration,
+        vec![
+            actor(task_id, "dispatcher", dispatcher, true),
+            actor(task_id, "verifier", verifier, false),
+        ],
+        vec![],
+        vec![child],
+    );
+
+    // Restarting must not treat a stale `no_work` as permission to dispatch
+    // again while a child is still active.
+    let mutation = apply(&workflow, state, TaskEvent::Reevaluate, now()).unwrap();
+    assert_eq!(mutation.task.stage.as_deref(), Some("working"));
+}
+
+#[test]
+fn iteration_child_created_moves_to_working_without_an_operation() {
+    let workflow = builtin("interaction_design_iteration");
+    let mut iteration = task(
+        "interaction_design_iteration",
+        TaskState::InProgress,
+        Some("dispatch"),
+    );
+    iteration
+        .stage_variables
+        .insert("attempted".to_string(), VariableValue::Bool(false));
+    let task_id = iteration.id;
+    let dispatcher = Uuid::now_v7();
+    let child_id = Uuid::now_v7();
+    let child = ChildState {
+        task_id: child_id,
+        workflow: WorkflowId::new("interaction_design"),
+        state: TaskState::Pending,
+        result: None,
+    };
+    let state = aggregate(
+        iteration,
+        vec![actor(task_id, "dispatcher", dispatcher, true)],
+        vec![],
+        vec![child],
+    );
+    let mutation = apply(
+        &workflow,
+        state,
+        TaskEvent::ChildCreated {
+            child_id,
+            child_workflow: WorkflowId::new("interaction_design"),
+            child_title: "交互设计: 1".to_string(),
+        },
+        now(),
+    )
+    .unwrap();
+    assert_eq!(mutation.task.stage.as_deref(), Some("working"));
+}
+
+#[test]
+fn iteration_wake_with_active_child_skips_dispatch() {
+    let workflow = builtin("interaction_design_iteration");
+    let mut iteration = task(
+        "interaction_design_iteration",
+        TaskState::InProgress,
+        Some("waiting"),
+    );
+    iteration
+        .stage_variables
+        .insert("woken".to_string(), VariableValue::Bool(false));
+    let task_id = iteration.id;
+    let dispatcher = Uuid::now_v7();
+    let verifier = Uuid::now_v7();
+    let child = ChildState {
+        task_id: Uuid::now_v7(),
+        workflow: WorkflowId::new("interaction_design"),
+        state: TaskState::InProgress,
+        result: None,
+    };
+    let state = aggregate(
+        iteration,
+        vec![
+            actor(task_id, "dispatcher", dispatcher, true),
+            actor(task_id, "verifier", verifier, false),
+        ],
+        vec![],
+        vec![child],
+    );
+
+    let woken = operation(&workflow, state, "waiting:work_arrived", dispatcher);
+    assert_eq!(woken.task.stage.as_deref(), Some("working"));
+}
+
+#[test]
 fn iteration_waits_for_work_after_the_pool_is_empty() {
     for (workflow_id, child_workflow) in [
         ("design_iteration", "design"),

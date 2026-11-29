@@ -43,6 +43,7 @@ pull：
   - `arche pull --rebase` 在分叉时以远程提交为父，把本地快照重放到远程之上；
   - 同一个 qname 两边都改了不同内容时报告冲突，不猜测合并结果；
   - `Root` 的字段分别指向技术、需求、概念、交互空间，可以按字段合并；
+  - 更新评论时以本地评论为准：远端同名评论不会覆盖本地 resolved/cleared 状态；
   - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
 
 放弃本地改动：
@@ -75,4 +76,13 @@ pack：
 
   push、clone、fetch 成功后自动 repack；
   自动 repack 会合并 loose records 和已有 pack，减少 inode；
-  已经只有一个 pack 且没有 loose records 时不重写。
+  已经只有一个 indexed pack 且没有 loose records 时不重写；
+  只有一个 indexed pack 时，新 loose records 会直接 append 到该 pack；
+  `arche repack --legacy` 写出旧版 v1 pack，供无法读取 v2 的服务端使用。
+
+fetch：
+
+  pull 只请求当前分支的 commit、snapshot 对象和符号；
+  服务端不再列出 pack 文件，pack 内对象通过虚拟 loose 路径按需读取；
+  本地已存在 loose 或 packed record 时跳过下载；
+  当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。

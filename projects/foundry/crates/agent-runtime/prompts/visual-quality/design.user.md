@@ -9,7 +9,9 @@
 
 - 用 `project` 工具的 `quality_get` 读取项目当前 visual 等级，只做到当前等级加一级的质量；
 - 读取当前分支的 open 评论并处理；
-- 为每个交互元素绘制并上传 PNG 效果图，上传前必须用 `read_image` 亲眼查看；
+- 用 Python + Pillow（`PIL`）为每个交互元素绘制并上传 PNG 效果图；
+- 不要使用 HTML/CSS、浏览器截图或文生图模型；
+- 每张图生成后必须用 `read_image` 工具亲眼查看；
 - CLI 的 command、mode 不绘制效果图；
 - 完成后运行 `arche check interaction --require-ui-mockups`，有输出就修复；
 - 上传由运行时负责，不要自己执行 add、commit、push。

@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
@@ -334,7 +335,26 @@ impl PackIndex {
     }
 }
 
-static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<PackIndex>>>> = OnceLock::new();
+/// Identity of the pack file contents at the time an index was read.
+///
+/// The server appends to a pack in place, so another process can rewrite the
+/// tail index without touching this process's cache. Comparing the file stamp
+/// makes the cache see that update instead of serving a stale index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn pack_stamp(path: &Path) -> Result<PackStamp> {
+    let metadata = fs::metadata(path)?;
+    Ok(PackStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PackStamp, Arc<PackIndex>)>>> = OnceLock::new();
 
 /// Scan a legacy pack once, recording record offsets but not payloads.
 fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
@@ -401,20 +421,13 @@ fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexE
         }
         entries.push(entry);
     }
-    if entries
-        .windows(2)
-        .any(|pair| pair[0].key() > pair[1].key())
-    {
+    if entries.windows(2).any(|pair| pair[0].key() > pair[1].key()) {
         bail!("pack index is not sorted");
     }
     Ok(entries)
 }
 
-fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
-    let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(index) = cache.lock().expect("pack cache poisoned").get(path) {
-        return Ok(Arc::clone(index));
-    }
+fn load_pack_index(path: &Path) -> Result<PackIndex> {
     let mut file = File::open(path)?;
     let mut header = [0u8; 9];
     file.read_exact(&mut header)?;
@@ -427,21 +440,71 @@ fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
         PACK_INDEXED_VERSION => read_indexed_index(&mut file, count)?,
         other => bail!("unsupported pack version {other}"),
     };
-    let index = Arc::new(PackIndex {
+    Ok(PackIndex {
         entries,
         file: Mutex::new(file),
-    });
-    cache
-        .lock()
-        .expect("pack cache poisoned")
-        .insert(path.to_path_buf(), Arc::clone(&index));
-    Ok(index)
+    })
+}
+
+fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
+    let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    for _ in 0..4 {
+        let stamp = pack_stamp(path)?;
+        {
+            let cache = cache.lock().expect("pack cache poisoned");
+            if let Some((cached, index)) = cache.get(path)
+                && *cached == stamp
+            {
+                return Ok(Arc::clone(index));
+            }
+        }
+        let index = match load_pack_index(path) {
+            Ok(index) => index,
+            Err(error) => {
+                // The writer may have been replacing the index while we read
+                // it. Retry only if the file changed; otherwise report it.
+                if pack_stamp(path)? != stamp {
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        let after = pack_stamp(path)?;
+        if after != stamp {
+            continue;
+        }
+        let index = Arc::new(index);
+        cache
+            .lock()
+            .expect("pack cache poisoned")
+            .insert(path.to_path_buf(), (after, Arc::clone(&index)));
+        return Ok(index);
+    }
+    bail!("pack kept changing while being read: {}", path.display())
 }
 
 fn invalidate_pack(path: &Path) {
     if let Some(cache) = PACK_CACHE.get() {
         cache.lock().expect("pack cache poisoned").remove(path);
     }
+}
+
+pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
+    let packs = dir.join("packs");
+    if !packs.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(packs)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let index = pack_index(&entry.path())?;
+        if index.find(kind, hash).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
@@ -595,6 +658,26 @@ mod tests {
     }
 
     #[test]
+    fn cache_reloads_when_pack_is_rewritten_by_another_process() {
+        let dir = TempDir::new().unwrap();
+        let first = record(PackKind::Commit, b"commit-one");
+        let second = record(PackKind::Commit, b"commit-two");
+        let path = write_pack(&dir, &encode_indexed(&[first.clone()]));
+        assert_eq!(
+            find(dir.path(), PackKind::Commit, first.hash).unwrap(),
+            Some(first.payload.clone())
+        );
+
+        // Simulate the server rewriting the tail index in place. This does not
+        // call invalidate_pack, so the cache must notice the file stamp change.
+        fs::write(&path, encode_indexed(&[first, second.clone()])).unwrap();
+        assert_eq!(
+            find(dir.path(), PackKind::Commit, second.hash).unwrap(),
+            Some(second.payload)
+        );
+    }
+
+    #[test]
     fn indexed_pack_round_trips_and_finds_every_record() {
         let records = vec![
             record(PackKind::Object, b"object-one"),
@@ -619,6 +702,17 @@ mod tests {
                 .expect("packed record");
             assert_eq!(payload, expected.payload);
         }
+    }
+
+    #[test]
+    fn contains_finds_packed_records_without_reading_payloads() {
+        let record = record(PackKind::Object, b"packed");
+        let missing = Hash32::sha256(b"missing");
+        let dir = TempDir::new().unwrap();
+        write_pack(&dir, &encode_indexed(&[record.clone()]));
+        assert!(contains(dir.path(), PackKind::Object, record.hash).unwrap());
+        assert!(!contains(dir.path(), PackKind::Object, missing).unwrap());
+        assert!(!contains(dir.path(), PackKind::Symbol, record.hash).unwrap());
     }
 
     #[test]

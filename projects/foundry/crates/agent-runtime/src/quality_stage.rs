@@ -609,9 +609,15 @@ async fn prepare_arche(
                 ),
             )
             .await?;
+            // Create the remote task branch now, at the base commit. The
+            // agent commits and uploads onto this branch later.
+            shell_run(ctx, format!("cd {} && arche push", quote(&arche_workspace))).await?;
             created = true;
+        } else {
+            // Already on a local-only task branch: keep the workspace, but
+            // publish the branch now so later uploads can pull from it.
+            shell_run(ctx, format!("cd {} && arche push", quote(&arche_workspace))).await?;
         }
-        // Already on a local-only task branch: keep the workspace as-is.
     }
 
     Ok(json!({
@@ -710,7 +716,6 @@ pub(crate) async fn project_info(ctx: &mut Context) -> Result<Value, NodeError> 
     serde_json::from_str(&output.content)
         .map_err(|error| NodeError::failed(format!("project json: {error}")))
 }
-
 
 pub(crate) async fn shell_ok(ctx: &mut Context, command: String) -> Result<bool, String> {
     Ok(call_shell(ctx, &command).await?.exit_code == Some(0))

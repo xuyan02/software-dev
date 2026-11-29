@@ -34,7 +34,7 @@ use crate::snapshot::Snapshot;
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{list_files, write_atomic};
+use crate::util::{fanout_path, list_files, write_atomic};
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -158,6 +158,11 @@ impl ListField {
         }
         Ok(())
     }
+}
+
+fn relative_record(directory: &str, hash: Hash32) -> String {
+    let hex = hash.to_hex();
+    format!("{directory}/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
 fn clean_zero_items(object: &mut Object) {
@@ -855,6 +860,25 @@ impl Repository {
         write_atomic(&self.dir.join(relative), bytes, &self.tmp)
     }
 
+    /// Whether a packed record already contains this kind/hash.
+    pub fn has_packed_record(&self, kind: PackKind, hash: Hash32) -> Result<bool> {
+        crate::pack::contains(&self.dir, kind, hash)
+    }
+
+    /// Whether a loose or packed record for this kind/hash exists locally.
+    pub fn has_record(&self, kind: PackKind, hash: Hash32) -> Result<bool> {
+        let root = match kind {
+            PackKind::Object => self.dir.join("objects"),
+            PackKind::Symbol => self.dir.join("symbols"),
+            PackKind::Commit => self.dir.join("commits"),
+            PackKind::Pack => return Ok(false),
+        };
+        if fanout_path(&root, hash).is_file() {
+            return Ok(true);
+        }
+        self.has_packed_record(kind, hash)
+    }
+
     /// Read a transferable record, falling back to packed records.
     ///
     /// Auto-repack can remove a loose file between `LIST` and `GET`. The
@@ -899,6 +923,46 @@ impl Repository {
             }
         }
         Ok(None)
+    }
+
+    /// Transferable record paths needed by one branch.
+    ///
+    /// Only the branch commit chain, its snapshot objects and the symbol store
+    /// are listed. Pack files are intentionally omitted: objects that live in a
+    /// pack are served through their virtual loose path by `record_bytes`.
+    pub fn branch_record_files(&self, branch: &str) -> Result<Vec<String>> {
+        let head = self
+            .ref_hash(&format!("refs/heads/{branch}"))?
+            .with_context(|| format!("branch {branch} not found"))?;
+        let mut commits = HashSet::new();
+        let mut objects = HashSet::new();
+        let mut cursor = Some(head);
+        while let Some(commit_hash) = cursor {
+            if !commits.insert(commit_hash) {
+                break;
+            }
+            let commit = self.read_commit(commit_hash)?;
+            for (_, object) in commit.objects {
+                objects.insert(object);
+            }
+            cursor = commit.parent;
+        }
+        let mut files = Vec::with_capacity(commits.len() + objects.len());
+        for hash in commits {
+            files.push(relative_record("commits", hash.0));
+        }
+        for hash in objects {
+            files.push(relative_record("objects", hash.0));
+        }
+        for path in list_files(&self.dir.join("symbols"))? {
+            let relative = path
+                .strip_prefix(&self.dir)
+                .context("symbol path is outside repository")?;
+            files.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+        files.sort();
+        files.dedup();
+        Ok(files)
     }
 
     pub fn root(&self) -> &Path {
@@ -1091,13 +1155,100 @@ impl Repository {
         Ok(())
     }
 
+    /// Gather loose object, symbol and commit records without touching packs.
+    fn collect_loose_records(&self) -> Result<(Vec<PackRecord>, Vec<std::path::PathBuf>)> {
+        let mut records = Vec::new();
+        let mut loose = Vec::new();
+        for path in list_files(&self.dir.join("objects"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(hash) = ObjectHash::from_hex(name) else {
+                continue;
+            };
+            let bytes = fs::read(&path)?;
+            if bytes.starts_with(b"DSO2") {
+                records.push(PackRecord {
+                    kind: PackKind::Object,
+                    hash: hash.0,
+                    payload: bytes[4..].to_vec(),
+                });
+                loose.push(path);
+            }
+        }
+        for path in list_files(&self.dir.join("symbols"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(hash) = SymbolHash::from_hex(name) else {
+                continue;
+            };
+            records.push(PackRecord {
+                kind: PackKind::Symbol,
+                hash: hash.0,
+                payload: fs::read(&path)?,
+            });
+            loose.push(path);
+        }
+        for path in list_files(&self.dir.join("commits"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(hash) = CommitHash::from_hex(name) else {
+                continue;
+            };
+            records.push(PackRecord {
+                kind: PackKind::Commit,
+                hash: hash.0,
+                payload: fs::read(&path)?,
+            });
+            loose.push(path);
+        }
+        Ok((records, loose))
+    }
+
     /// Merge loose records and every existing pack into one pack.
     ///
     /// Repacking is intentionally idempotent: a repository that already has a
     /// single pack and no loose records is left untouched.
     pub fn repack(&self) -> Result<usize> {
+        self.repack_with_format(false)
+    }
+
+    /// Repack using the legacy v1 format, for a server binary that cannot read
+    /// the indexed v2 pack.
+    pub fn repack_legacy(&self) -> Result<usize> {
+        self.repack_with_format(true)
+    }
+
+    fn repack_with_format(&self, legacy: bool) -> Result<usize> {
         let _lock = self.lock_refs()?;
         let packs_dir = self.dir.join("packs");
+
+        // Fast path: one indexed pack plus loose records. Append into the
+        // existing pack instead of decoding and rewriting the whole pack.
+        let pack_files = if packs_dir.is_dir() {
+            list_files(&packs_dir)?
+                .into_iter()
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("pack"))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if !legacy && pack_files.len() == 1 && crate::pack::is_indexed(&pack_files[0])? {
+            let (loose_records, loose_files) = self.collect_loose_records()?;
+            if !loose_records.is_empty() {
+                crate::pack::append(&pack_files[0], &loose_records)?;
+                for path in loose_files {
+                    fs::remove_file(path)?;
+                }
+                return Ok(loose_records.len());
+            }
+            if loose_files.is_empty() {
+                return Ok(0);
+            }
+        }
+
         let mut old_packs = Vec::new();
         let mut records: HashMap<(PackKind, Hash32), PackRecord> = HashMap::new();
 
@@ -1199,7 +1350,11 @@ impl Repository {
 
         let mut records = records.into_values().collect::<Vec<_>>();
         records.sort_by_key(|record| (record.kind.tag(), record.hash));
-        let bytes = crate::pack::encode_indexed(&records);
+        let bytes = if legacy {
+            crate::pack::encode(&records)
+        } else {
+            crate::pack::encode_indexed(&records)
+        };
         let pack = Hash32::sha256(&bytes);
         let path = packs_dir.join(format!("{}.pack", pack.to_hex()));
         fs::create_dir_all(&packs_dir)?;
@@ -3065,6 +3220,11 @@ impl Repository {
     /// Import a remote comment snapshot. Returns the merged store.
     pub fn import_comments(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         self.comments.merge(bytes, remote_authoritative)
+    }
+
+    /// Import remote comments while keeping every local comment unchanged.
+    pub fn import_comments_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.comments.merge_preserving_local(bytes)
     }
 
     /// Replace the comment store with an authoritative server snapshot.

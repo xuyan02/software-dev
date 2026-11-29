@@ -106,6 +106,15 @@ impl ArcheAccess {
             .map_err(|error| error.to_string())?
     }
 
+    pub async fn image(&self, project: &Project, hash: &str) -> Result<(String, Vec<u8>), String> {
+        let access = self.clone();
+        let project = project.clone();
+        let hash = hash.to_owned();
+        tokio::task::spawn_blocking(move || access.image_blocking(&project, &hash))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
     fn repo_path(&self, project: &Project) -> Result<PathBuf, String> {
         let name =
             repo_name(&project.arche_url).ok_or_else(|| "项目还没有分配设计空间".to_string())?;
@@ -131,7 +140,11 @@ impl ArcheAccess {
         branch: &str,
     ) -> Result<ArcheDetail, String> {
         let path = self.repo_path(project)?;
-        repo::detail(&path, hash, branch)
+        let mut detail = repo::detail(&path, hash, branch)?;
+        if let Some(design) = detail.design.as_mut() {
+            *design = rewrite_arche_images(design, &project.id.to_string());
+        }
+        Ok(detail)
     }
 
     fn section_blocking(
@@ -142,7 +155,13 @@ impl ArcheAccess {
         qname: &str,
     ) -> Result<String, String> {
         let path = self.repo_path(project)?;
-        repo::section(&path, hash, branch, qname)
+        let markdown = repo::section(&path, hash, branch, qname)?;
+        Ok(rewrite_arche_images(&markdown, &project.id.to_string()))
+    }
+
+    fn image_blocking(&self, project: &Project, hash: &str) -> Result<(String, Vec<u8>), String> {
+        let path = self.repo_path(project)?;
+        repo::image(&path, hash)
     }
 
     fn source_blocking(
@@ -445,6 +464,11 @@ fn language_for_path(path: &str) -> String {
         _ => "",
     }
     .to_owned()
+}
+
+/// Turn content-addressed `arche://<hash>` references into console image URLs.
+fn rewrite_arche_images(markdown: &str, project_id: &str) -> String {
+    markdown.replace("arche://", &format!("/projects/{project_id}/arche/images/"))
 }
 
 fn repo_name(url: &str) -> Option<String> {

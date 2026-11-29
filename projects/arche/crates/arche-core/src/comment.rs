@@ -199,6 +199,28 @@ impl CommentStore {
         Ok(encode_comments(&comments))
     }
 
+    /// Merge a remote snapshot without letting it overwrite any comment that
+    /// already exists locally. Remote-only comments are still added; ID
+    /// collisions renumber the incoming comment.
+    pub fn merge_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let incoming = decode_comments(bytes)?;
+        let mut comments = self.load()?;
+        for mut remote in incoming {
+            if comments
+                .iter()
+                .any(|comment| same_comment(comment, &remote))
+            {
+                continue;
+            }
+            if comments.iter().any(|comment| comment.id == remote.id) {
+                remote.id = next_id(&comments);
+            }
+            comments.push(remote);
+        }
+        self.save(&comments)?;
+        Ok(encode_comments(&comments))
+    }
+
     fn load(&self) -> Result<Vec<Comment>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -293,4 +315,88 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn comment(id: u64, body: &str, resolved: bool) -> Comment {
+        Comment {
+            id,
+            branch: "main".to_owned(),
+            target: "technical/app".to_owned(),
+            body: body.to_owned(),
+            conclusion: if resolved {
+                "已处理".to_owned()
+            } else {
+                String::new()
+            },
+            resolved_by: if resolved {
+                "agent".to_owned()
+            } else {
+                String::new()
+            },
+            resolved,
+            created_by: "reviewer".to_owned(),
+            created_at: 1,
+            updated_at: 1,
+            deleted: false,
+        }
+    }
+
+    fn store(temp: &TempDir) -> CommentStore {
+        let tmp = temp.path().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        CommentStore::new(temp.path(), tmp)
+    }
+
+    #[test]
+    fn preserving_local_merge_keeps_local_state_and_adds_remote_only() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(1, "local", true);
+        store.save(&[local.clone()]).unwrap();
+
+        let remote_same = comment(1, "local", false);
+        let remote_only = comment(2, "remote-only", false);
+        let merged = decode_comments(
+            &store
+                .merge_preserving_local(&encode_comments(&[remote_same, remote_only]))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let kept = merged.iter().find(|comment| comment.id == 1).unwrap();
+        assert!(kept.resolved);
+        assert_eq!(kept.conclusion, "已处理");
+        assert!(merged.iter().any(|comment| comment.body == "remote-only"));
+    }
+
+    #[test]
+    fn preserving_local_merge_renumbers_remote_id_collisions() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(1, "local", true);
+        store.save(&[local.clone()]).unwrap();
+
+        let remote_other = comment(1, "remote-other", false);
+        let merged = decode_comments(
+            &store
+                .merge_preserving_local(&encode_comments(&[remote_other]))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            merged.iter().find(|comment| comment.id == 1).unwrap().body,
+            "local"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|comment| comment.body == "remote-other" && comment.id != 1)
+        );
+    }
 }

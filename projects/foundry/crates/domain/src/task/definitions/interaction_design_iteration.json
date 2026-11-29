@@ -18,6 +18,9 @@
       "vars": {
         "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
       },
+      "events": [
+        {"event": "child.created", "action": "no_work = false"}
+      ],
       "operations": [
         {
           "name": "dispatched",
@@ -35,8 +38,8 @@
         }
       ],
       "transitions": [
+        {"on": "count_active_children('interaction_design') > 0", "to": "working"},
         {"on": "no_work", "to": "waiting"},
-        {"on": "attempted and count_active_children('interaction_design') > 0", "to": "working"},
         {"on": "attempted and count_active_children('interaction_design') == 0", "to": "waiting"}
       ]
     },
@@ -52,10 +55,11 @@
           "display_name": "有新的可调度 Issue",
           "description": "新的 Issue 已进入交互池，重新分派。",
           "roles": ["dispatcher"],
-          "action": "woken = true"
+          "action": "woken = true\nno_work = false"
         }
       ],
       "transitions": [
+        {"on": "woken and count_active_children('interaction_design') > 0", "to": "working"},
         {"on": "woken", "to": "dispatch"}
       ]
     },

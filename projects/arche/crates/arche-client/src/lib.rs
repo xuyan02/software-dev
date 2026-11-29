@@ -5,7 +5,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
@@ -13,10 +16,132 @@ use arche_core::protocol::{read_ref_file, record_files};
 use arche_core::snapshot::Snapshot;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
 
+/// Emit a heartbeat line while a long fetch/pull is running.
+///
+/// `agentd` treats five minutes without stdout/stderr as an idle timeout.
+/// Fetch and repack can be silent for longer than that.
+struct Progress {
+    phase: Arc<Mutex<String>>,
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Progress {
+    fn new(phase: &str) -> Self {
+        let label = phase.to_owned();
+        let phase = Arc::new(Mutex::new(label.clone()));
+        let shared = Arc::clone(&phase);
+        let (stop, stop_rx) = mpsc::channel();
+        eprintln!("arche: {label} started");
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            loop {
+                match stop_rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let phase = shared.lock().map(|phase| phase.clone()).unwrap_or_default();
+                        eprintln!(
+                            "arche: {phase} still running ({}s)",
+                            started.elapsed().as_secs()
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            phase,
+            stop: Some(stop),
+            handle: Some(handle),
+        }
+    }
+
+    fn set_phase(&self, phase: &str) {
+        if let Ok(mut current) = self.phase.lock() {
+            *current = phase.to_owned();
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn repack_quiet(repo: &Repository, context: &str) {
     if let Err(error) = repo.repack() {
         eprintln!("arche: repack after {context} failed: {error:#}");
     }
+}
+
+fn packed_identity(relative: &str) -> Option<(PackKind, Hash32)> {
+    let name = relative.rsplit('/').next()?;
+    if relative.starts_with("objects/") {
+        ObjectHash::from_hex(name)
+            .ok()
+            .map(|hash| (PackKind::Object, hash.0))
+    } else if relative.starts_with("symbols/") {
+        SymbolHash::from_hex(name)
+            .ok()
+            .map(|hash| (PackKind::Symbol, hash.0))
+    } else if relative.starts_with("commits/") {
+        CommitHash::from_hex(name)
+            .ok()
+            .map(|hash| (PackKind::Commit, hash.0))
+    } else {
+        None
+    }
+}
+
+/// A loose file already present by path, or the same record in a local pack.
+fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
+    if repo.dir().join(relative).exists() {
+        return Ok(true);
+    }
+    let Some((kind, hash)) = packed_identity(relative) else {
+        return Ok(false);
+    };
+    repo.has_packed_record(kind, hash)
+}
+
+/// True when the commit and every object/symbol in its snapshot already exist
+/// locally. In that case a pull for this branch needs no record transfer.
+fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool> {
+    // History must be present too: pull may need ancestors for ff/rebase.
+    let mut cursor = Some(head);
+    loop {
+        let Some(hash) = cursor else {
+            return Ok(true);
+        };
+        if hash.is_zero() {
+            return Ok(true);
+        }
+        if !repo.has_record(PackKind::Commit, hash.0)? {
+            return Ok(false);
+        }
+        let commit = match repo.read_commit(hash) {
+            Ok(commit) => commit,
+            Err(_) => return Ok(false),
+        };
+        if hash == head {
+            for (qname, object) in &commit.objects {
+                if !repo.has_record(PackKind::Symbol, qname.0)?
+                    || !repo.has_record(PackKind::Object, object.0)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        cursor = commit.parent;
+    }
+}
+
+struct FetchTransfer {
+    source: Option<String>,
+    downloaded: bool,
 }
 
 pub fn push(repo: &Repository, force: bool) -> Result<()> {
@@ -44,22 +169,53 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
 }
 
 pub fn fetch(repo: &Repository) -> Result<()> {
+    let _progress = Progress::new("fetch");
+    fetch_with_comment_policy(repo, false, false)
+}
+
+fn fetch_with_comment_policy(
+    repo: &Repository,
+    preserve_local_comments: bool,
+    current_branch_only: bool,
+) -> Result<()> {
     let remote_url = repo.remote_url().context("no remote configured")?;
-    if is_http(remote_url) {
-        http_fetch(repo, remote_url)?;
+    let transfer = if is_http(remote_url) {
+        http_fetch(
+            repo,
+            remote_url,
+            preserve_local_comments,
+            current_branch_only,
+        )?
     } else if is_ssh(remote_url) {
-        ssh_fetch(repo, remote_url)?;
+        ssh_fetch(
+            repo,
+            remote_url,
+            preserve_local_comments,
+            current_branch_only,
+        )?
     } else {
         let remote = Repository::open(remote_url)?;
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
         }
         let branch = repo.current_branch()?;
-        let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
-        repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
-        repo.import_comments(&remote.export_comments()?, true)?;
+        if let Some(remote_head) = remote.ref_hash(&format!("refs/heads/{branch}"))? {
+            repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+        }
+        let comments = remote.export_comments()?;
+        if preserve_local_comments {
+            repo.import_comments_preserving_local(&comments)?;
+        } else {
+            repo.import_comments(&comments, true)?;
+        }
+        FetchTransfer {
+            source: None,
+            downloaded: true,
+        }
+    };
+    if transfer.downloaded {
+        repack_quiet(repo, "fetch");
     }
-    repack_quiet(repo, "fetch");
     Ok(())
 }
 
@@ -107,10 +263,18 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
     if repo.index_snapshot()? != head || repo.worktree_snapshot()? != head {
         bail!("index or worktree has local changes; commit or reset first");
     }
-    fetch(repo)?;
+    let progress = Progress::new("pull (fetch)");
+    // --rebase must not let the remote comment snapshot overwrite a local
+    // resolve/clear that has not been pushed yet.
+    fetch_with_comment_policy(repo, rebase, true)?;
+    progress.set_phase("pull (rebase)");
     let branch = repo.current_branch()?;
     let local_head = read_ref_file(repo.dir(), &format!("refs/heads/{branch}"))?;
-    let remote_head = read_ref_file(repo.dir(), &format!("refs/remotes/origin/{branch}"))?;
+    let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
+        // A new local branch has no remote counterpart yet; the later push
+        // creates it.
+        return Ok(PullOutcome::Normal);
+    };
     if local_head == remote_head {
         return Ok(PullOutcome::Normal);
     }
@@ -182,9 +346,9 @@ pub fn clone_from(
         repo.set_remote(remote_path)?;
         let repo = Repository::open(&path)?;
         let source = if is_http(remote_path) {
-            http_fetch(&repo, remote_path)?
+            http_fetch(&repo, remote_path, false, false)?.source
         } else {
-            ssh_fetch(&repo, remote_path)?
+            ssh_fetch(&repo, remote_path, false, false)?.source
         };
         if let Some(source) = source {
             repo.set_source_url(&source)?;
@@ -387,35 +551,73 @@ fn collect_packed_records(
     Ok(())
 }
 
-fn http_fetch(repo: &Repository, url: &str) -> Result<Option<String>> {
+fn http_fetch(
+    repo: &Repository,
+    url: &str,
+    preserve_local_comments: bool,
+    current_branch_only: bool,
+) -> Result<FetchTransfer> {
     let client = http_client();
     let base = url.trim_end_matches('/');
     let refs = remote_refs(url)?;
     for (branch, hash) in refs {
         repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
     }
-    let listing = client.get(format!("{base}/files")).send()?;
-    if !listing.status().is_success() {
-        bail!("fetch files: HTTP {}", listing.status());
-    }
-    for relative in listing.text()?.lines() {
-        if relative.trim().is_empty() || repo.dir().join(relative).exists() {
-            continue;
+    let skip_records = if current_branch_only {
+        let branch = repo.current_branch()?;
+        match repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? {
+            Some(head) => branch_snapshot_is_local(repo, head)?,
+            None => false,
         }
-        let response = client.get(format!("{base}/files/{relative}")).send()?;
+    } else {
+        false
+    };
+    let mut downloaded = false;
+    if !skip_records {
+        let url = if current_branch_only {
+            let branch = repo.current_branch()?;
+            format!("{base}/files?branch={branch}")
+        } else {
+            format!("{base}/files")
+        };
+        let response = client.get(&url).send()?;
+        let response = if !response.status().is_success() && current_branch_only {
+            // Older server: retry the unscoped listing.
+            client.get(format!("{base}/files")).send()?
+        } else {
+            response
+        };
         if !response.status().is_success() {
-            bail!("fetch {relative}: HTTP {}", response.status());
+            bail!("fetch files: HTTP {}", response.status());
         }
-        let bytes = response.bytes()?;
-        repo.write_record(relative, &bytes)?;
+        for relative in response.text()?.lines() {
+            if relative.trim().is_empty() || local_record_exists(repo, relative)? {
+                continue;
+            }
+            let response = client.get(format!("{base}/files/{relative}")).send()?;
+            if !response.status().is_success() {
+                bail!("fetch {relative}: HTTP {}", response.status());
+            }
+            let bytes = response.bytes()?;
+            repo.write_record(relative, &bytes)?;
+            downloaded = true;
+        }
     }
     let comments = client.get(format!("{base}/comments")).send()?;
     if comments.status().is_success() {
-        repo.import_comments(&comments.bytes()?, true)?;
+        let bytes = comments.bytes()?;
+        if preserve_local_comments {
+            repo.import_comments_preserving_local(&bytes)?;
+        } else {
+            repo.import_comments(&bytes, true)?;
+        }
     } else if comments.status() != reqwest::StatusCode::NOT_FOUND {
         bail!("fetch comments: HTTP {}", comments.status());
     }
-    http_source(url)
+    Ok(FetchTransfer {
+        source: http_source(url)?,
+        downloaded,
+    })
 }
 
 fn http_source(url: &str) -> Result<Option<String>> {
@@ -504,7 +706,31 @@ fn read_ssh_file_list(stdout: &mut impl BufRead) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn ssh_fetch(repo: &Repository, url: &str) -> Result<Option<String>> {
+fn read_ssh_file_list_after(stdout: &mut impl BufRead, first: &str) -> Result<Vec<String>> {
+    if first == "END" {
+        return Ok(Vec::new());
+    }
+    let mut files = vec![first.to_owned()];
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line)? == 0 {
+            bail!("ssh fetch: connection closed while reading file list");
+        }
+        let relative = line.trim_end();
+        if relative == "END" {
+            break;
+        }
+        files.push(relative.to_owned());
+    }
+    Ok(files)
+}
+
+fn ssh_fetch(
+    repo: &Repository,
+    url: &str,
+    preserve_local_comments: bool,
+    current_branch_only: bool,
+) -> Result<FetchTransfer> {
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
     stdin.flush()?;
@@ -524,27 +750,59 @@ fn ssh_fetch(repo: &Repository, url: &str) -> Result<Option<String>> {
             )?;
         }
     }
-    writeln!(stdin, "LIST")?;
-    stdin.flush()?;
-    let files = read_ssh_file_list(&mut stdout)?;
-    for relative in files {
-        if repo.dir().join(&relative).exists() {
-            continue;
+    let skip_records = if current_branch_only {
+        let branch = repo.current_branch()?;
+        match repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? {
+            Some(head) => branch_snapshot_is_local(repo, head)?,
+            None => false,
         }
-        writeln!(stdin, "GET {relative}")?;
-        stdin.flush()?;
-        let mut header = String::new();
-        if stdout.read_line(&mut header)? == 0 {
-            bail!("ssh fetch {relative}: connection closed before response");
+    } else {
+        false
+    };
+    let mut downloaded = false;
+    if !skip_records {
+        let files = if current_branch_only {
+            let branch = repo.current_branch()?;
+            writeln!(stdin, "LIST {branch}")?;
+            stdin.flush()?;
+            let mut first = String::new();
+            if stdout.read_line(&mut first)? == 0 {
+                bail!("ssh fetch: connection closed while reading file list");
+            }
+            let first = first.trim_end();
+            if first.starts_with("ERR") {
+                // Older server without branch-scoped listing.
+                writeln!(stdin, "LIST")?;
+                stdin.flush()?;
+                read_ssh_file_list(&mut stdout)?
+            } else {
+                read_ssh_file_list_after(&mut stdout, first)?
+            }
+        } else {
+            writeln!(stdin, "LIST")?;
+            stdin.flush()?;
+            read_ssh_file_list(&mut stdout)?
+        };
+        for relative in files {
+            if local_record_exists(repo, &relative)? {
+                continue;
+            }
+            writeln!(stdin, "GET {relative}")?;
+            stdin.flush()?;
+            let mut header = String::new();
+            if stdout.read_line(&mut header)? == 0 {
+                bail!("ssh fetch {relative}: connection closed before response");
+            }
+            let len = header
+                .trim()
+                .strip_prefix("OK ")
+                .with_context(|| format!("ssh fetch {relative}: {header}"))?;
+            let len: usize = len.parse()?;
+            let mut bytes = vec![0u8; len];
+            stdout.read_exact(&mut bytes)?;
+            repo.write_record(&relative, &bytes)?;
+            downloaded = true;
         }
-        let len = header
-            .trim()
-            .strip_prefix("OK ")
-            .with_context(|| format!("ssh fetch {relative}: {header}"))?;
-        let len: usize = len.parse()?;
-        let mut bytes = vec![0u8; len];
-        stdout.read_exact(&mut bytes)?;
-        repo.write_record(&relative, &bytes)?;
     }
     writeln!(stdin, "SOURCE")?;
     stdin.flush()?;
@@ -577,10 +835,14 @@ fn ssh_fetch(repo: &Repository, url: &str) -> Result<Option<String>> {
     let len: usize = len.parse()?;
     let mut bytes = vec![0u8; len];
     stdout.read_exact(&mut bytes)?;
-    repo.import_comments(&bytes, true)?;
+    if preserve_local_comments {
+        repo.import_comments_preserving_local(&bytes)?;
+    } else {
+        repo.import_comments(&bytes, true)?;
+    }
     drop(stdin);
     let _ = child.wait();
-    Ok(source)
+    Ok(FetchTransfer { source, downloaded })
 }
 
 fn http_client() -> reqwest::blocking::Client {

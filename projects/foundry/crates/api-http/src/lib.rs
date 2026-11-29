@@ -71,6 +71,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::arche_page),
         )
         .route(
+            "/projects/{id}/arche/images/{hash}",
+            get(routes::arche_image),
+        )
+        .route(
             "/projects/{id}/arche/tree",
             get(routes::arche_tree),
         )

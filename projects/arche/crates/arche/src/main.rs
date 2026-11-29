@@ -553,7 +553,11 @@ and cannot be updated."
     /// Remove unreachable loose objects.
     Gc,
     /// Merge loose records and existing packs into one pack file.
-    Repack,
+    Repack {
+        /// Write a legacy v1 pack without the tail index.
+        #[arg(long)]
+        legacy: bool,
+    },
     /// Show commit history.
     Log {
         #[arg(long, default_value_t = 20)]
@@ -1356,9 +1360,13 @@ fn main() -> Result<()> {
             let removed = repo.gc()?;
             println!("removed {removed} unreachable objects");
         }
-        Command::Repack => {
+        Command::Repack { legacy } => {
             let repo = Repository::open(".")?;
-            let count = repo.repack()?;
+            let count = if legacy {
+                repo.repack_legacy()?
+            } else {
+                repo.repack()?
+            };
             println!("packed {count} records");
         }
         Command::Log { limit } => {

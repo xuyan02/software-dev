@@ -1697,7 +1697,8 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
         run_in(&client_repo, &["show", "technical/app", "--format", "json"]).contains("服务端定位")
     );
     assert!(
-        !run_in(&client_repo, &["show", "technical/app", "--format", "json"]).contains("未提交定位")
+        !run_in(&client_repo, &["show", "technical/app", "--format", "json"])
+            .contains("未提交定位")
     );
     let leftover = arche()
         .current_dir(&client_repo)
@@ -1708,6 +1709,103 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
     let local = fs::read_to_string(client_repo.join(".arche/refs/heads/main")).unwrap();
     let remote = fs::read_to_string(client_repo.join(".arche/refs/remotes/origin/main")).unwrap();
     assert_eq!(local.trim(), remote.trim());
+}
+
+#[test]
+fn pull_rebase_on_a_new_local_branch_is_a_noop() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+    run_in(&client_repo, &["branch", "create", "feature"]);
+    run_in(&client_repo, &["checkout", "feature"]);
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--rebase"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn pull_rebase_keeps_local_comment_resolution_when_remote_is_unchanged() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    let added = run_in(
+        &client_repo,
+        &["comment", "add", "technical/app", "评论内容"],
+    );
+    let id = added.trim().strip_prefix("comment ").expect("comment id");
+    run_in(&client_repo, &["push"]);
+    run_in(
+        &client_repo,
+        &[
+            "comment",
+            "resolve",
+            id,
+            "--conclusion",
+            "已修改",
+            "--agent",
+            "agent",
+        ],
+    );
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--rebase"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(run_in(&client_repo, &["comment", "list", "--open"]), "");
+    assert!(
+        run_in(&client_repo, &["comment", "list"])
+            .contains(&format!("{id}\tresolved\ttechnical/app")),
+        "local resolution must survive pull --rebase"
+    );
 }
 
 #[test]
@@ -1754,6 +1852,41 @@ fn push_only_sends_the_current_branch() {
     run_in(&client_repo, &["add", "-A"]);
     run_in(&client_repo, &["commit", "-m", "advance main"]);
     run_in(&client_repo, &["push"]);
+}
+
+#[test]
+fn push_creates_a_missing_remote_branch() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(&client_repo, &["checkout", "-b", "tasks/t1"]);
+    run_in(&client_repo, &["push"]);
+
+    let branches = run_in(&server_repo, &["branch", "list"]);
+    assert!(branches.contains("tasks/t1"), "{branches}");
 }
 
 #[test]

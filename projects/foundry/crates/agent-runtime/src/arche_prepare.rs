@@ -208,9 +208,14 @@ async fn prepare_arche(
                 ),
             )
             .await?;
+            // Create the remote task branch now, at the base commit.
+            run_ok(shell, format!("cd {} && arche push", q(&arche_workspace))).await?;
             created = true;
+        } else {
+            // Already on a local-only task branch: keep the workspace, but
+            // publish the branch now so later uploads can pull from it.
+            run_ok(shell, format!("cd {} && arche push", q(&arche_workspace))).await?;
         }
-        // Already on a local-only task branch: keep the workspace as-is.
     }
 
     Ok(json!({
@@ -342,10 +347,7 @@ async fn run_ok(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, 
 /// Prepared workspaces are disposable. If pulling fails, take the remote
 /// branch as-is and discard the local branch commit, index and worktree
 /// changes.
-async fn pull_before_work(
-    shell: &Arc<dyn Shell>,
-    arche_workspace: &str,
-) -> Result<(), NodeError> {
+async fn pull_before_work(shell: &Arc<dyn Shell>, arche_workspace: &str) -> Result<(), NodeError> {
     let output = arche(shell, arche_workspace, "pull --rebase".to_owned()).await?;
     if output.exit_code == Some(0) {
         return Ok(());
@@ -572,6 +574,38 @@ mod tests {
                 .iter()
                 .any(|command| command.contains("arche checkout -b"))
         );
+        // The remote branch must exist before later uploads pull from it.
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains(" && arche push"))
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_push_when_creating_branches_is_disabled() {
+        let shell = FakeShell::new(|command| {
+            if command.contains("test -d '/home/project'") || command.contains("test -f") {
+                output(1)
+            } else {
+                output(0)
+            }
+        });
+        let _ = prepare_arche(
+            &(shell.clone() as Arc<dyn Shell>),
+            &project(),
+            "task-1",
+            "requirement-",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !shell
+                .commands()
+                .iter()
+                .any(|command| command.contains("arche push"))
+        );
     }
 
     #[tokio::test]
@@ -604,6 +638,12 @@ mod tests {
             !commands
                 .iter()
                 .any(|command| command.contains("arche checkout"))
+        );
+        // A resumed local-only branch still needs its remote created.
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains(" && arche push"))
         );
     }
 

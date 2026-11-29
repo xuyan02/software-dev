@@ -149,7 +149,6 @@ const REQUIREMENTS_ANALYST_TOOLS: &[&str] = &[
 
 const UI_DESIGNER_TOOLS: &[&str] = &[
     "shell",
-    "browser",
     "read_image",
     "project",
     "task_links_list",
@@ -2090,6 +2089,7 @@ const UI_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
     "task_operation",
     "task_comment",
     "task_history",
+    "task_add_link",
     "issue_get",
     "issue_transition",
     "issue_comment",
@@ -2187,6 +2187,7 @@ const INTERACTION_DESIGN_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
     "task_operation",
     "task_comment",
     "task_history",
+    "task_add_link",
     "issue_get",
     "issue_transition",
     "issue_comment",

@@ -456,6 +456,21 @@ fn source_commit(repo: &Repository, commit: &Commit) -> String {
     String::new()
 }
 
+pub(super) fn image(path: &Path, hash: &str) -> Result<(String, Vec<u8>), String> {
+    let repo = open(path)?;
+    let hash = ObjectHash::from_hex(hash).map_err(|error| error.to_string())?;
+    let object = repo.read(hash).map_err(|error| error.to_string())?;
+    let Object::DocumentImage(image) = object else {
+        return Err("对象不是设计图片".to_string());
+    };
+    let media_type = if image.media_type().trim().is_empty() {
+        "image/png"
+    } else {
+        image.media_type()
+    };
+    Ok((media_type.to_owned(), image.data().to_vec()))
+}
+
 pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetail, String> {
     let repo = open(path)?;
     let Some((_, commit)) = commit_of(&repo, branch)? else {
@@ -778,11 +793,11 @@ fn field_map(repo: &Repository, hash: ObjectHash) -> Result<BTreeMap<String, Str
                         text.push_str(&format!("{value}\n\n"));
                     }
                     if let Some(image) = topic.image() {
-                        let object = repo.read(image).map_err(|error| error.to_string())?;
-                        let qname = repo
-                            .resolve(object.qname())
-                            .map_err(|error| error.to_string())?;
-                        text.push_str(&format!("![{}]({qname})\n\n", topic.title()));
+                        text.push_str(&format!(
+                            "![{}](arche://{})\n\n",
+                            topic.title(),
+                            image.to_hex()
+                        ));
                     }
                 }
             }
@@ -1029,11 +1044,11 @@ fn design_markdown(
                         out.push_str(&format!("{value}\n\n"));
                     }
                     if let Some(image) = topic.image() {
-                        let object = repo.read(image).map_err(|error| error.to_string())?;
-                        let qname = repo
-                            .resolve(object.qname())
-                            .map_err(|error| error.to_string())?;
-                        out.push_str(&format!("![{}]({qname})\n\n", topic.title()));
+                        out.push_str(&format!(
+                            "![{}](arche://{})\n\n",
+                            topic.title(),
+                            image.to_hex()
+                        ));
                     }
                 }
             }
@@ -1166,6 +1181,47 @@ mod tests {
         assert!(branches(temp.path()).unwrap().contains(&branch));
         assert_eq!(content_digest(temp.path(), &head).unwrap().len(), 64);
         assert_eq!(comment_count(temp.path(), &branch, &head).unwrap(), 0);
+    }
+
+    #[test]
+    fn renders_topic_images_and_reads_their_bytes() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (requirement, _) = repo.create_requirement_system("platform").unwrap();
+        let requirement = repo.resolve(requirement).unwrap();
+        let (system, _) = repo
+            .create_interaction_system("platform", &requirement, 1)
+            .unwrap();
+        let system = repo.resolve(system).unwrap();
+        let (dialog, _) = repo
+            .create_interaction_dialog(&system, "add-member", "加入成员", true)
+            .unwrap();
+        let dialog = repo.resolve(dialog).unwrap();
+        let data = b"\x89PNG\r\n\x1a\nnot-a-real-image".to_vec();
+        repo.doc_topic_image_add(&dialog, "ui_mockups", "默认", "image/png", data.clone())
+            .unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("image", true).unwrap();
+        let branch = repo.current_branch().unwrap();
+
+        let overview = overview(temp.path(), &branch).unwrap();
+        let element = overview
+            .elements
+            .iter()
+            .find(|element| element.qname == dialog)
+            .expect("dialog element");
+        let detail = detail(temp.path(), &element.hash, &branch).unwrap();
+        let design = detail.design.expect("design markdown");
+        assert!(design.contains("![默认](arche://"), "{design}");
+
+        let hash = design
+            .split("arche://")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("image hash");
+        let (media_type, bytes) = image(temp.path(), hash).unwrap();
+        assert_eq!(media_type, "image/png");
+        assert_eq!(bytes, data);
     }
 
     #[test]

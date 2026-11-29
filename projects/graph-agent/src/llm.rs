@@ -269,6 +269,8 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
 
             let registry = ctx.tool_registry()?.clone();
             let tool_context = ctx.tool_context().clone();
+            let mut image_tools = Vec::new();
+            let mut pending_images = Vec::new();
             for call in message.tool_calls {
                 let (content, images) = if !allowed.contains(&call.name) {
                     (
@@ -317,16 +319,24 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                 ctx.history_mut().push(tool_message.clone());
                 messages.push(tool_message);
                 if !images.is_empty() {
-                    let image_message = LlmMessage::user_with_images(
-                        format!(
-                            "Images returned by tool {}. Inspect them visually.",
-                            call.name
-                        ),
-                        images,
-                    );
-                    ctx.history_mut().push(image_message.clone());
-                    messages.push(image_message);
+                    image_tools.push(call.name);
+                    pending_images.extend(images);
                 }
+            }
+            // Tool messages must directly follow the assistant's tool_calls.
+            // Attach returned images only after every tool response, otherwise
+            // an image `user` message can split a multi-call tool batch and the
+            // provider rejects the request.
+            if !pending_images.is_empty() {
+                let image_message = LlmMessage::user_with_images(
+                    format!(
+                        "Images returned by tools {}. Inspect them visually.",
+                        image_tools.join(", ")
+                    ),
+                    pending_images,
+                );
+                ctx.history_mut().push(image_message.clone());
+                messages.push(image_message);
             }
         }
     }
@@ -668,13 +678,58 @@ mod tests {
     use super::*;
     use crate::{
         Agent, Graph, LlmConfig, LlmParams, PromptTemplate, ScriptedModel, Tool, ToolContext,
-        ToolDefinition, ToolError, ToolOutput, ToolRegistry,
+        ToolDefinition, ToolError, ToolImage, ToolOutput, ToolRegistry,
     };
     use std::sync::Arc;
 
     struct TestLlm;
 
     struct BigTool;
+
+    struct ImageTool;
+
+    #[async_trait]
+    impl Tool for ImageTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "image".to_owned(),
+                description: "Return an image.".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(
+            &self,
+            _arguments: Value,
+            _context: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::success("image").with_images(vec![ToolImage {
+                media_type: "image/png".to_owned(),
+                data_base64: "AA==".to_owned(),
+            }]))
+        }
+    }
+
+    struct EchoTool;
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "echo".to_owned(),
+                description: "Return text.".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(
+            &self,
+            _arguments: Value,
+            _context: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::success("ok"))
+        }
+    }
 
     #[async_trait]
     impl Tool for BigTool {
@@ -749,6 +804,72 @@ mod tests {
         fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    async fn images_follow_all_tool_messages() {
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(ImageTool)).unwrap();
+        tools.register(Arc::new(EchoTool)).unwrap();
+        let model = Arc::new(ScriptedModel::new(vec![
+            LlmResponse::tool_calls(vec![
+                crate::message::LlmToolCall {
+                    id: "call-image".to_owned(),
+                    name: "image".to_owned(),
+                    arguments: serde_json::json!({}),
+                    argument_error: None,
+                },
+                crate::message::LlmToolCall {
+                    id: "call-echo".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: serde_json::json!({}),
+                    argument_error: None,
+                },
+            ]),
+            LlmResponse::final_answer(serde_json::json!({ "ok": true }).to_string()),
+        ]));
+        let llm = Arc::new(LlmRuntime::new(
+            model.clone(),
+            Arc::new(tools),
+            Arc::new(NoSkills),
+        ));
+        let graph = Graph::builder("image-order")
+            .entry("agent")
+            .exit("done")
+            .llm_node("agent", TestLlm)
+            .edge("agent", 0, "done")
+            .build()
+            .unwrap();
+        let agent = Agent::new("image-order", graph, llm);
+
+        let mut context = Context::new();
+        context.set_llm_config(
+            "agent",
+            LlmConfig {
+                model: ModelProfileRef::new("test"),
+                shared_system: PromptTemplate::literal(""),
+                tools: vec!["image".to_owned(), "echo".to_owned()],
+                params: LlmParams::default(),
+            },
+        );
+        agent
+            .run(context, serde_json::json!("inspect"))
+            .await
+            .unwrap();
+
+        let requests = model.requests();
+        let messages = &requests[1].messages;
+        let call_index = messages
+            .iter()
+            .rposition(|message| !message.tool_calls.is_empty())
+            .expect("assistant tool call");
+        let after = &messages[call_index + 1..];
+        assert_eq!(after[0].role, LlmRole::Tool);
+        assert_eq!(after[0].tool_call_id.as_deref(), Some("call-image"));
+        assert_eq!(after[1].role, LlmRole::Tool);
+        assert_eq!(after[1].tool_call_id.as_deref(), Some("call-echo"));
+        assert_eq!(after[2].role, LlmRole::User);
+        assert_eq!(after[2].images.len(), 1);
     }
 
     #[tokio::test]

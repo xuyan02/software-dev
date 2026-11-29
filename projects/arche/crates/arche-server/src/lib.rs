@@ -333,8 +333,17 @@ fn route(
                 ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
                 ("PUT", "comments") => Ok(("200 OK", repo.import_comments(&request.body, false)?)),
                 ("GET", "files") => {
+                    let branch = request.path.split_once('?').and_then(|(_, query)| {
+                        query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("branch="))
+                    });
+                    let files = match branch {
+                        Some(branch) if !branch.is_empty() => repo.branch_record_files(branch)?,
+                        _ => record_files(repo.dir())?,
+                    };
                     let mut body = String::new();
-                    for relative in record_files(repo.dir())? {
+                    for relative in files {
                         body.push_str(&relative);
                         body.push('\n');
                     }
@@ -502,6 +511,20 @@ fn run_stdio(root: &Path) -> Result<()> {
             }
             body.push_str("END\n");
             output.write_all(body.as_bytes())?;
+            output.flush()?;
+        } else if let Some(branch) = line.strip_prefix("LIST ") {
+            match repo.branch_record_files(branch.trim()) {
+                Ok(files) => {
+                    let mut body = String::new();
+                    for relative in files {
+                        body.push_str(&relative);
+                        body.push('\n');
+                    }
+                    body.push_str("END\n");
+                    output.write_all(body.as_bytes())?;
+                }
+                Err(error) => write_error(&mut output, &error)?,
+            }
             output.flush()?;
         } else if line == "LIST" {
             let mut body = String::new();

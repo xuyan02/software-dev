@@ -20,7 +20,7 @@ use crate::error::workflow_error;
 use axum::Form;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use foundry_app::{
     AccountFilter, AccountUseCases, AddTaskLink, AgentAdminUseCases, AuthUseCases, CreateTrigger,
@@ -1195,6 +1195,47 @@ pub async fn arche_page(
             &error,
         ))
         .into_response(),
+    }
+}
+
+pub async fn arche_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, hash)): Path<(Uuid, String)>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(project) = session_project(&session, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.arche.image(&project, &hash).await {
+        Ok((media_type, bytes)) => {
+            let media_type = if media_type.eq_ignore_ascii_case("image/png")
+                || media_type.eq_ignore_ascii_case("image/jpeg")
+            {
+                media_type
+            } else {
+                "application/octet-stream".to_string()
+            };
+            let mut response = HeaderMap::new();
+            response.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(&media_type)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+            );
+            response.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            response.insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            (response, bytes).into_response()
+        }
+        Err(error) => (StatusCode::NOT_FOUND, error).into_response(),
     }
 }
 

@@ -14,13 +14,18 @@
 
 工作方式：
 
+- 用 Python + Pillow（`PIL`）绘制 PNG 效果图。
+- 不要使用 HTML/CSS、浏览器截图或文生图模型；图片必须由 PIL 绘制。
 - 为每个 视觉交互元素创建一个或多个效果图。元素有多个状态时，每个状态一张图。
 - CLI 的 command、mode 不绘制 视觉效果图。
 - 每张图只包含该元素本身，不把整页或无关元素画进去；页面元素画完整页面布局。
-- 图片必须是 PNG，尺寸自定但清晰可读，文字必须是中文且与交互元素文案一致。
-- 用 HTML/CSS 在 `/home/project` 下生成临时页面，用 `browser` 工具打开并截图到
-  `/tmp/foundry-artifacts/<name>.png`，再把该文件上传到 Arche。
-- 允许用 `shell` 安装或调用本地渲染工具；最终产物必须是 PNG 文件。
+- 图片必须是 PNG，建议使用 2 倍尺寸绘制以保证清晰可读，文字必须是中文且与交互元素文案一致。
+- 中文字体优先使用 `/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc`，也可先用
+  `fc-list :lang=zh` 查找可用字体。
+- 绘制脚本放在 `/tmp/foundry-artifacts/`，图片也输出到
+  `/tmp/foundry-artifacts/<name>.png`，再上传到 Arche。
+- 用 `shell` 执行 `python3` 脚本；最终产物必须是 PIL 生成的 PNG 文件。
+- 不要修改交互元素的其它字段，不要改需求，不要改代码。
 
 上传：
 
@@ -28,7 +33,7 @@
   `按钮：启动 / 默认`、`按钮：启动 / 禁用`。
 - 用以下命令上传：
   `arche upload <element-qname> --field ui-mockups --title "<状态标题>" --file <png>`
-- 上传前必须用 `read_image` 亲眼看图：
+- 每张图生成后必须用 `read_image` 工具亲眼看图：
   `read_image <png-path>`
 - 图片不符合要求时重新生成，不要上传不合格图片。
 - 不要修改交互元素的其它字段，不要改需求，不要改代码。
