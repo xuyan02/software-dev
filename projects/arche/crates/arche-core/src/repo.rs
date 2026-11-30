@@ -1370,7 +1370,34 @@ impl Repository {
         Ok(records.len())
     }
 
+    /// Remove unreachable objects from loose storage and from packs.
+    ///
+    /// Commits and symbols are retained; only object records are filtered. If
+    /// at least one packed object is unreachable, the packs are rewritten into
+    /// one new content-addressed pack so the removed records stop occupying
+    /// disk. Old pack cache entries are invalidated so their file handles are
+    /// closed immediately.
     pub fn gc(&self) -> Result<usize> {
+        let _lock = self.lock_refs()?;
+        let reachable = self.reachable_objects()?;
+        let mut removed = 0;
+        for path in list_files(&self.dir.join("objects"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(hash) = ObjectHash::from_hex(name) else {
+                continue;
+            };
+            if !reachable.contains(&hash) {
+                fs::remove_file(path)?;
+                removed += 1;
+            }
+        }
+        removed += self.gc_packs(&reachable)?;
+        Ok(removed)
+    }
+
+    fn reachable_objects(&self) -> Result<HashSet<ObjectHash>> {
         let mut reachable = HashSet::new();
         for snapshot in [
             self.head_snapshot()?,
@@ -1381,6 +1408,7 @@ impl Repository {
                 reachable.insert(*hash);
             }
         }
+        let mut commits = HashSet::new();
         for path in list_files(&self.dir.join("commits"))? {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
@@ -1388,6 +1416,12 @@ impl Repository {
             let Ok(hash) = CommitHash::from_hex(name) else {
                 continue;
             };
+            commits.insert(hash);
+        }
+        for hash in crate::pack::commit_hashes(&self.dir)? {
+            commits.insert(CommitHash(hash));
+        }
+        for hash in commits {
             let commit = self.commits.read(hash)?;
             reachable.insert(commit.root);
             for (_, object) in commit.objects {
@@ -1405,20 +1439,81 @@ impl Repository {
                 }
             }
         }
+        Ok(reachable)
+    }
+
+    fn gc_packs(&self, reachable: &HashSet<ObjectHash>) -> Result<usize> {
+        let packs_dir = self.dir.join("packs");
+        let pack_files = list_files(&packs_dir)?
+            .into_iter()
+            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("pack"))
+            .collect::<Vec<_>>();
+        if pack_files.is_empty() {
+            return Ok(0);
+        }
+
+        let mut records = HashMap::new();
         let mut removed = 0;
-        for path in list_files(&self.dir.join("objects"))? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(hash) = ObjectHash::from_hex(name) else {
-                continue;
-            };
-            if !reachable.contains(&hash) {
-                fs::remove_file(path)?;
-                removed += 1;
+        for path in &pack_files {
+            let bytes = fs::read(path)?;
+            let packed = crate::pack::decode(&bytes)
+                .with_context(|| format!("decode pack {}", path.display()))?;
+            for record in packed {
+                self.retain_pack_record(record, reachable, &mut records, &mut removed)?;
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        let mut records = records.into_values().collect::<Vec<_>>();
+        records.sort_by_key(|record| (record.kind.tag(), record.hash));
+        if records.is_empty() {
+            for path in pack_files {
+                fs::remove_file(&path)?;
+                crate::pack::invalidate_pack(&path);
+            }
+            return Ok(removed);
+        }
+
+        let bytes = crate::pack::encode_indexed(&records);
+        let hash = Hash32::sha256(&bytes);
+        let path = packs_dir.join(format!("{}.pack", hash.to_hex()));
+        fs::create_dir_all(&packs_dir)?;
+        write_atomic(&path, &bytes, &self.tmp)?;
+        for old in pack_files {
+            if old != path {
+                fs::remove_file(&old)?;
+                crate::pack::invalidate_pack(&old);
             }
         }
         Ok(removed)
+    }
+
+    fn retain_pack_record(
+        &self,
+        record: PackRecord,
+        reachable: &HashSet<ObjectHash>,
+        records: &mut HashMap<(PackKind, Hash32), PackRecord>,
+        removed: &mut usize,
+    ) -> Result<()> {
+        if record.hash.is_zero() {
+            return Ok(());
+        }
+        if record.kind == PackKind::Pack {
+            let packed =
+                crate::pack::decode(&record.payload).context("decode nested pack record")?;
+            for inner in packed {
+                self.retain_pack_record(inner, reachable, records, removed)?;
+            }
+            return Ok(());
+        }
+        if record.kind == PackKind::Object && !reachable.contains(&ObjectHash(record.hash)) {
+            *removed += 1;
+            return Ok(());
+        }
+        records.insert((record.kind, record.hash), record);
+        Ok(())
     }
 
     pub fn ref_hash(&self, name: &str) -> Result<Option<CommitHash>> {
@@ -7516,6 +7611,71 @@ mod tests {
         let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
         let bytes = repo.record_bytes(&relative).unwrap().unwrap();
         assert!(bytes.starts_with(b"DSO2"));
+    }
+
+    #[test]
+    fn gc_prunes_unreachable_objects_from_packs() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("keep").unwrap();
+
+        let unreachable = ObjectHash(Hash32::sha256(b"unreachable"));
+        let path = fanout_path(&repo.dir().join("objects"), unreachable.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"DSO2unreachable").unwrap();
+        assert!(repo.repack().unwrap() > 0);
+
+        let packs = || {
+            fs::read_dir(repo.dir().join("packs"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "pack")
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = packs();
+        assert_eq!(before.len(), 1);
+        let before_len = fs::metadata(&before[0]).unwrap().len();
+
+        let removed = repo.gc().unwrap();
+        assert!(removed >= 1);
+        let after = packs();
+        assert_eq!(after.len(), 1);
+        assert!(fs::metadata(&after[0]).unwrap().len() < before_len);
+        assert!(!crate::pack::contains(repo.dir(), PackKind::Object, unreachable.0).unwrap());
+        assert!(repo.find_by_qname("technical/keep").is_ok());
+        assert!(!repo.log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gc_keeps_objects_referenced_by_packed_branch_commits() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.branch_create("feature").unwrap();
+        repo.checkout("feature", false).unwrap();
+        repo.create_technical_system("feature-only").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("feature only", false).unwrap();
+        let feature = repo
+            .ref_hash("refs/heads/feature")
+            .unwrap()
+            .expect("feature commit");
+        repo.checkout("main", false).unwrap();
+        repo.repack().unwrap();
+
+        repo.gc().unwrap();
+
+        let commit = repo.read_commit(feature).unwrap();
+        assert!(repo.read(commit.root).is_ok());
+        for (_, object) in commit.objects {
+            assert!(
+                repo.read(object).is_ok(),
+                "gc removed an object referenced by a packed branch commit"
+            );
+        }
     }
 
     #[test]

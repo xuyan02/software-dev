@@ -483,10 +483,60 @@ fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
     bail!("pack kept changing while being read: {}", path.display())
 }
 
-fn invalidate_pack(path: &Path) {
+pub(crate) fn invalidate_pack(path: &Path) {
     if let Some(cache) = PACK_CACHE.get() {
         cache.lock().expect("pack cache poisoned").remove(path);
     }
+}
+
+/// Hashes of every commit record stored in this repository's packs.
+///
+/// Indexed packs are read through their tail index so this does not load the
+/// full pack payload. Legacy packs with nested packs are decoded as needed.
+pub(crate) fn commit_hashes(dir: &Path) -> Result<Vec<Hash32>> {
+    let packs = dir.join("packs");
+    if !packs.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut hashes = Vec::new();
+    for entry in fs::read_dir(&packs)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("pack") {
+            continue;
+        }
+        let index = pack_index(&path)?;
+        for record in &index.entries {
+            match record.kind {
+                PackKind::Commit => hashes.push(record.hash),
+                PackKind::Pack => {
+                    let nested = decode(&index.read_payload(*record)?)?;
+                    collect_commit_hashes(&nested, &mut hashes)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    Ok(hashes)
+}
+
+fn collect_commit_hashes(records: &[PackRecord], hashes: &mut Vec<Hash32>) -> Result<()> {
+    for record in records {
+        match record.kind {
+            PackKind::Commit => hashes.push(record.hash),
+            PackKind::Pack => {
+                let nested = decode(&record.payload)?;
+                collect_commit_hashes(&nested, hashes)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {

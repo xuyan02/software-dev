@@ -550,7 +550,7 @@ and cannot be updated."
         #[arg(long)]
         recursive: bool,
     },
-    /// Remove unreachable loose objects.
+    /// Remove unreachable objects from loose storage and packs.
     Gc,
     /// Merge loose records and existing packs into one pack file.
     Repack {
