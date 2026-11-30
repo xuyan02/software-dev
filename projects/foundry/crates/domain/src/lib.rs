@@ -6,8 +6,8 @@
 
 pub mod account;
 pub mod agent;
-pub mod decision;
 pub mod arche;
+pub mod decision;
 pub mod event;
 pub mod git_merge_request;
 pub mod issue;
@@ -22,8 +22,8 @@ pub mod workflow;
 
 pub use account::*;
 pub use agent::*;
-pub use decision::*;
 pub use arche::*;
+pub use decision::*;
 pub use event::*;
 pub use git_merge_request::*;
 pub use issue::*;

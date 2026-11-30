@@ -74,7 +74,11 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "Requirements analysis",
         REQUIREMENTS_ANALYSIS,
     ),
-    ("requirement_design", "Requirement design", REQUIREMENT_DESIGN),
+    (
+        "requirement_design",
+        "Requirement design",
+        REQUIREMENT_DESIGN,
+    ),
     (
         "interaction_design",
         "Interaction design",
@@ -94,11 +98,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("iteration", "Iteration", ITERATION),
     ("release", "Release", RELEASE),
     ("project_review", "Project review", PROJECT_REVIEW),
-    (
-        "arche_merge",
-        "Arche merge",
-        ARCHE_MERGE,
-    ),
+    ("arche_merge", "Arche merge", ARCHE_MERGE),
     (
         "code_summary_group",
         "Code summary group",

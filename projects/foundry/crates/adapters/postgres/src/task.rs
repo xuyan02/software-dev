@@ -1381,11 +1381,9 @@ mod auto_approval_tests {
         assert!(needs_merge_request_service(&design_change));
         assert!(!needs_merge_request_service(&code_develop));
 
-        let (arche_merge, _) = auto_approval_operation(
-            find("arche_merge"),
-            &task_for("arche_merge", "review"),
-        )
-        .unwrap();
+        let (arche_merge, _) =
+            auto_approval_operation(find("arche_merge"), &task_for("arche_merge", "review"))
+                .unwrap();
         assert_eq!(arche_merge.as_str(), "review:review_approved");
 
         let (clarification, _) = auto_approval_operation(

@@ -409,16 +409,97 @@ async fn code_merge_request_creator(
         }),
     )
     .await?;
+    let merge_request_id = merge_request
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let diff = store_merge_request_diff(
+        tools,
+        shell,
+        context,
+        &merge_request_id,
+        url,
+        &source,
+        target,
+        &base,
+        &head,
+    )
+    .await;
     let evidence = format!(
-        "已创建 Git 合并请求 {}\nsource={source}\nbase={base}\nhead={head}\ntarget={target}",
-        merge_request
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
+        "已创建 Git 合并请求 {merge_request_id}\nsource={source}\nbase={base}\nhead={head}\ntarget={target}\n{diff}"
     );
     comment(tools, context, task_id, &evidence).await?;
     send(tools, context, task_id, "merge_request:created").await?;
     Ok(evidence)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_merge_request_diff(
+    tools: &ToolRegistry,
+    shell: &Arc<dyn Shell>,
+    context: &ToolContext,
+    merge_request_id: &str,
+    url: &str,
+    source: &str,
+    target: &str,
+    base: &str,
+    head: &str,
+) -> String {
+    if merge_request_id.is_empty() {
+        return "diff=skipped: merge request has no id".to_string();
+    }
+    let command = merge_request_diff_command(url, source, target, base, head);
+    let output = match shell.exec(&command).await {
+        Ok(output) => output,
+        Err(error) => return format!("diff=failed: {error}"),
+    };
+    if output.exit_code != Some(0) {
+        return format!("diff=failed: {}", truncate(&shell_evidence(&output), 2_000));
+    }
+    if output.stdout.trim().is_empty() {
+        return "diff=empty".to_string();
+    }
+    match tool_json(
+        tools,
+        context,
+        "git_merge_request",
+        json!({
+            "action": "set_diff",
+            "merge_request_id": merge_request_id,
+            "base_commit": base,
+            "head_commit": head,
+            "body": output.stdout,
+        }),
+    )
+    .await
+    {
+        Ok(_) => "diff=stored".to_string(),
+        Err(error) => format!("diff=store_failed: {error}"),
+    }
+}
+
+fn merge_request_diff_command(
+    url: &str,
+    source: &str,
+    target: &str,
+    base: &str,
+    head: &str,
+) -> String {
+    let source_ref = format!("+refs/heads/{source}:refs/remotes/mr/source");
+    let target_ref = format!("+refs/heads/{target}:refs/remotes/mr/target");
+    format!(
+        "tmp=$(mktemp -d) || exit 1; \
+         trap 'rm -rf \"$tmp\"' EXIT; \
+         git -C \"$tmp\" init -q && \
+         git -C \"$tmp\" fetch --no-tags {} {} {} && \
+         git -C \"$tmp\" diff {} {} --",
+        quote(url),
+        quote(&source_ref),
+        quote(&target_ref),
+        quote(base),
+        quote(head),
+    )
 }
 
 async fn code_tester(
@@ -3073,5 +3154,21 @@ mod tests {
         });
         assert_eq!(recorded_head(&task).as_deref(), Some("bbbbbbb"));
         assert_eq!(recorded_head(&json!({ "comments": [] })), None);
+    }
+
+    #[test]
+    fn merge_request_diff_command_fetches_both_branches_and_diffs_exact_commits() {
+        let command = merge_request_diff_command(
+            "https://example.test/repo.git",
+            "code/1",
+            "main",
+            "base",
+            "head",
+        );
+        assert!(command.contains("mktemp -d"));
+        assert!(command.contains("+refs/heads/code/1:refs/remotes/mr/source"));
+        assert!(command.contains("+refs/heads/main:refs/remotes/mr/target"));
+        assert!(command.contains("git -C \"$tmp\" diff 'base' 'head' --"));
+        assert!(command.contains("trap 'rm -rf \"$tmp\"' EXIT"));
     }
 }

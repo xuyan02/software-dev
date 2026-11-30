@@ -108,9 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_args();
     // One process per platform agent; keep each pool small so the whole
     // fleet stays below Postgres max_connections.
-    let store = Arc::new(
-        PostgresStore::connect_with_max_connections(&config.database_url, 1).await?,
-    );
+    let store =
+        Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 1).await?);
 
     let definition = store
         .agent_definition(config.agent_id)
@@ -449,6 +448,28 @@ async fn run_agent_watcher(
     shell: Option<Arc<dyn Shell>>,
 ) -> anyhow::Result<()> {
     let mut handled: HashMap<Uuid, TaskFingerprint> = HashMap::new();
+    // Every agent used to hold a dedicated LISTEN connection in addition to
+    // its store pool. With ~47 platform agents that exhausts Postgres
+    // max_connections (100). Polling uses the existing pool connection; only
+    // triage still needs instant issue notifications.
+    if definition.role != "triage:triage" {
+        loop {
+            scan_assigned_tasks(
+                Arc::clone(&store),
+                config,
+                definition,
+                Arc::clone(&model),
+                shell.clone(),
+                &mut handled,
+                false,
+            )
+            .await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown_requested() => return Ok(()),
+            }
+        }
+    }
     loop {
         let mut notifications = match listen_foundry_changes(&config.database_url).await {
             Ok(receiver) => receiver,
@@ -1503,10 +1524,7 @@ fn build_runtime(
             Arc::new(tools),
         ))
     } else if definition.role == "code_develop:developer" {
-        Ok(AgentRuntime::new_code_develop(
-            model,
-            Arc::new(tools),
-        ))
+        Ok(AgentRuntime::new_code_develop(model, Arc::new(tools)))
     } else if let Some(level) = definition
         .role
         .strip_prefix("code_develop:l")

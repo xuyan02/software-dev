@@ -131,6 +131,38 @@ struct ArcheAddNode;
 impl Node for ArcheAddNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let workspace = workspace(ctx)?;
+        // Review agents may inspect a referenced branch and leave the
+        // worktree on it. Uploads must always publish the task's own branch.
+        if let Ok(task_branch) = ctx.var::<String>("task_branch") {
+            let status = match run_arche(ctx, &workspace, "status").await {
+                Ok(output) if output.exit_code == Some(0) => parse_status(&output.stdout),
+                Ok(output) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "workspace": workspace,
+                        "error": command_error("arche status", &output),
+                    }));
+                }
+                Err(error) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "workspace": workspace,
+                        "error": error,
+                    }));
+                }
+            };
+            if status.branch != task_branch {
+                if let Err(error) =
+                    run_arche(ctx, &workspace, format!("checkout {}", quote(&task_branch))).await
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "workspace": workspace,
+                        "error": error,
+                    }));
+                }
+            }
+        }
         match run_arche(ctx, &workspace, "add -A").await {
             Ok(output) if output.exit_code == Some(0) => {
                 let status = match run_arche(ctx, &workspace, "status").await {
@@ -520,7 +552,22 @@ impl Node for ArchePushNode {
             }));
         }
 
-        match run_arche(ctx, &workspace, "push").await {
+        let mut lock_retries = 0u64;
+        let output = loop {
+            match run_arche(ctx, &workspace, "push").await {
+                Ok(output)
+                    if output.exit_code != Some(0)
+                        && lock_retries < 5
+                        && (output.stderr.contains("refs are locked")
+                            || output.stdout.contains("refs are locked")) =>
+                {
+                    lock_retries += 1;
+                    tokio::time::sleep(Duration::from_secs(lock_retries)).await;
+                }
+                other => break other,
+            }
+        };
+        match output {
             Ok(output) if output.exit_code == Some(0) => Ok(json!({
                 "ok": true,
                 "pushed": true,

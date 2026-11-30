@@ -21,13 +21,12 @@ use foundry_adapter_postgres::{
 };
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
-    AccountService, AgentAdminUseCases, AuthService, CreateArcheMergeRequest,
-    ArcheGateway, GitMergeRequestRepository, GitMergeRequestService, IssueFilter,
-    IssueService, IssueUseCases, MergeRequestRepository, MergeRequestService, NewTask,
-    ProjectFilter, ProjectRepository, ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher,
-    TaskFilter, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
-    TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
-    WorkflowUseCases,
+    AccountService, AgentAdminUseCases, ArcheGateway, AuthService, CreateArcheMergeRequest,
+    GitMergeRequestRepository, GitMergeRequestService, IssueFilter, IssueService, IssueUseCases,
+    MergeRequestRepository, MergeRequestService, NewTask, ProjectFilter, ProjectRepository,
+    ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher, TaskFilter, TaskLinkService,
+    TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases, TaskViewer, TriggerService,
+    TriggerUseCases, WorkflowCatalog, WorkflowService, WorkflowUseCases,
 };
 use foundry_domain::{OperationName, StageKey, TaskState, WorkflowId};
 use foundry_shared::{AgentLogFiles, Config};
@@ -37,8 +36,8 @@ use std::time::Duration;
 
 mod agent_admin;
 mod agent_credentials;
-mod arche_ssh;
 mod arche;
+mod arche_ssh;
 mod git_delivery;
 mod git_gateway;
 mod github_app;
@@ -61,9 +60,8 @@ async fn main() -> anyhow::Result<()> {
             None => tracing::info!("no config file found; using environment and defaults"),
         },
     }
-    let store = Arc::new(
-        PostgresStore::connect_with_max_connections(&config.database_url, 5).await?,
-    );
+    let store =
+        Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 5).await?);
     store.migrate().await?;
     migrate_arche_repositories(store.as_ref(), &config.arche_root).await?;
     store.seed_builtin_workflows().await?;
@@ -105,11 +103,9 @@ async fn main() -> anyhow::Result<()> {
         .refresh_authorized_keys()
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
-    let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> =
-        Arc::new(arche::ArcheRepositoryProvisioner::new(
-            config.arche_root.clone(),
-            &arche_ssh_base,
-        ));
+    let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> = Arc::new(
+        arche::ArcheRepositoryProvisioner::new(config.arche_root.clone(), &arche_ssh_base),
+    );
     let projects = Arc::new(ProjectService::new(
         Arc::clone(&store),
         Arc::clone(&store),
@@ -750,10 +746,7 @@ fn arche_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
 /// Every task that changes the Arche repository must have a merge request before
 /// a human can approve it. Reviewers normally create it; this reconciliation
 /// closes the gap when an LLM reviewer forgets.
-async fn ensure_arche_merge_requests(
-    store: &PostgresStore,
-    merge_requests: &MergeRequestService,
-) {
+async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &MergeRequestService) {
     let rows = match store.arche_human_review_tasks().await {
         Ok(rows) => rows,
         Err(error) => {
