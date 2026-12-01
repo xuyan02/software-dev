@@ -152,6 +152,10 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         ssh_push(repo, remote_url, force)?;
     } else {
         let remote = Repository::open(remote_url)?;
+        // The record trees land one after another and the ref that makes them
+        // reachable moves last, so a collection pass on the remote must not run
+        // until the whole push is done: see `Repository::write_guard`.
+        let _records = remote.write_guard()?;
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&repo.dir().join(name), &remote.dir().join(name))?;
         }
@@ -195,6 +199,10 @@ fn fetch_with_comment_policy(
         )?
     } else {
         let remote = Repository::open(remote_url)?;
+        // The fetched records are written into this repository tree by tree and
+        // the refs that make them reachable move after the last one, so a
+        // concurrent collection pass has to wait: see `Repository::write_guard`.
+        let _records = repo.write_guard()?;
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
         }
@@ -382,6 +390,9 @@ pub fn clone_from(
     let remote = Repository::open(remote_path)?;
     let branch = branch.unwrap_or(&remote.current_branch()?).to_owned();
     let repo = Repository::init_with_source(&path, remote.source_url())?;
+    // Same window as a fetch: the trees are copied before the refs and the
+    // index/worktree that make the records reachable are published.
+    let _records = repo.write_guard()?;
     for name in ["objects", "symbols", "commits", "packs"] {
         copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
     }
@@ -557,6 +568,10 @@ fn http_fetch(
     preserve_local_comments: bool,
     current_branch_only: bool,
 ) -> Result<FetchTransfer> {
+    // A fetch (or a clone, which calls this directly) writes records into the
+    // repository before it publishes the refs that make them reachable; see
+    // `Repository::write_guard`.
+    let _records = repo.write_guard()?;
     let client = http_client();
     let base = url.trim_end_matches('/');
     let refs = remote_refs(url)?;
@@ -731,6 +746,10 @@ fn ssh_fetch(
     preserve_local_comments: bool,
     current_branch_only: bool,
 ) -> Result<FetchTransfer> {
+    // A fetch (or a clone, which calls this directly) writes records into the
+    // repository before it publishes the refs that make them reachable; see
+    // `Repository::write_guard`.
+    let _records = repo.write_guard()?;
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
     stdin.flush()?;

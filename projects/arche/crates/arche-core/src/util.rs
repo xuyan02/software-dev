@@ -50,7 +50,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
     }
 }
 
-/// Exclusive use of what `path` protects, across threads and processes.
+/// Use of what `path` protects, across threads and processes.
+///
+/// One holder at a time for [`lock_file`], any number of holders at a time for
+/// [`lock_file_shared`]: the two kinds exclude each other, the shared kind does
+/// not exclude itself.
 ///
 /// The lock is an operating-system lock on the file itself, so it lives exactly
 /// as long as the handle that took it: the kernel releases it when the holder's
@@ -72,7 +76,8 @@ impl Drop for FileLock {
     }
 }
 
-/// Take the lock published at `path`, waiting for its holder to release it.
+/// Take the lock published at `path` exclusively, waiting for every other
+/// holder to release it.
 ///
 /// The wait is unbounded on purpose: a critical section lasts as long as the
 /// holder's file system work (`fsync` included), so a slow or loaded disk queues
@@ -83,6 +88,20 @@ pub fn lock_file(path: &Path) -> Result<FileLock> {
     let file = open_lock_file(path)?;
     file.lock()
         .with_context(|| format!("lock {}", path.display()))?;
+    Ok(FileLock { file })
+}
+
+/// Take the lock published at `path` for shared use, waiting only for a holder
+/// that took it exclusively.
+///
+/// This is the reader side of a lock a maintenance step takes exclusively: any
+/// number of operations can run at the same time under it, and the exclusive
+/// holder waits for all of them (`gc` in the repository is the case it exists
+/// for).
+pub fn lock_file_shared(path: &Path) -> Result<FileLock> {
+    let file = open_lock_file(path)?;
+    file.lock_shared()
+        .with_context(|| format!("lock {} for shared use", path.display()))?;
     Ok(FileLock { file })
 }
 
@@ -159,6 +178,11 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
 
     use tempfile::TempDir;
@@ -193,5 +217,49 @@ mod tests {
         assert!(try_lock_file(&path).unwrap().is_none());
         drop(held);
         assert!(try_lock_file(&path).unwrap().is_some());
+    }
+
+    /// Shared holders run together and only the exclusive side waits for them:
+    /// a maintenance step that takes the lock exclusively must queue until every
+    /// operation that is writing records is done, while those operations never
+    /// queue behind each other.
+    #[test]
+    fn shared_holders_exclude_nobody_but_the_exclusive_one() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("maintenance.lock");
+
+        // Any number of operations write records under the shared lock ...
+        let first = lock_file_shared(&path).unwrap();
+        let second = lock_file_shared(&path).unwrap();
+        // ... and the step that deletes what they have not published yet cannot
+        // start while one of them is unfinished.
+        assert!(
+            try_lock_file(&path).unwrap().is_none(),
+            "the exclusive holder was handed the lock while writers held it"
+        );
+
+        drop(second);
+        drop(first);
+        // The exclusive holder excludes the writers as well, so a writer that
+        // arrives while it runs waits instead of writing into the pass.
+        let exclusive = lock_file(&path).unwrap();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let path = path.clone();
+            let acquired = Arc::clone(&acquired);
+            thread::spawn(move || {
+                let _lock = lock_file_shared(&path).unwrap();
+                acquired.store(true, Ordering::SeqCst);
+            })
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "a writer was handed the lock while it was held exclusively"
+        );
+
+        drop(exclusive);
+        writer.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
     }
 }

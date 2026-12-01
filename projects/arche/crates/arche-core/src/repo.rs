@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -32,7 +33,9 @@ use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{FileLock, fanout_path, list_files, lock_file, lock_path, write_atomic};
+use crate::util::{
+    FileLock, fanout_path, list_files, lock_file, lock_file_shared, lock_path, write_atomic,
+};
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -56,6 +59,46 @@ impl<'a> From<&'a Snapshot> for SnapshotPublish<'a> {
 impl<'a> From<&'a SnapshotEdit> for SnapshotPublish<'a> {
     fn from(edit: &'a SnapshotEdit) -> Self {
         Self::Update(edit)
+    }
+}
+
+/// One snapshot table opened for editing by one repository operation.
+///
+/// The edit is the operation: it holds the table's publish lock ([`SnapshotEdit`])
+/// and the repository-wide lock that keeps [`Repository::gc`] out
+/// ([`Repository::write_guard`]) from the moment the operation starts changing
+/// things until it publishes the table. Both are needed: the table lock makes the
+/// entries of one operation reach the file together, and the maintenance lock
+/// covers what the table cannot - the objects, commits and records the operation
+/// saved *before* it publishes the entries that point at them, which `gc` would
+/// otherwise collect as unreferenced.
+///
+/// The table is read and written through [`Deref`]/[`DerefMut`], so an operation
+/// keeps using its edit like a [`Snapshot`]; publishing it goes through
+/// [`Repository::write_snapshot`], which is the last step of the operation.
+struct RepositoryEdit {
+    edit: SnapshotEdit,
+    /// Held until the edit is published or dropped, see [`Repository::write_guard`].
+    _write: FileLock,
+}
+
+impl Deref for RepositoryEdit {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        &self.edit
+    }
+}
+
+impl DerefMut for RepositoryEdit {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        &mut self.edit
+    }
+}
+
+impl<'a> From<&'a RepositoryEdit> for SnapshotPublish<'a> {
+    fn from(opened: &'a RepositoryEdit) -> Self {
+        Self::Update(&opened.edit)
     }
 }
 
@@ -1060,29 +1103,39 @@ impl Repository {
         self.snapshot(SnapshotName::Worktree)
     }
 
-    /// The `index` table copied for editing, with the file's publish lock held
-    /// until the edit is published.
+    /// The `index` table opened for one operation, with the file's publish lock
+    /// and the repository's maintenance lock held until the edit is published.
     ///
     /// Callers need their own copy because they change it; the name keeps that
     /// cost visible at the call site, and read-only callers use
-    /// [`Self::index_snapshot`] instead. Taking the copy and the lock together is
-    /// what makes a repository operation the unit other writers see: see
-    /// [`SnapshotEdit`] for why the entries one operation writes have to reach
-    /// the file together.
-    fn editable_index_snapshot(&self) -> Result<SnapshotEdit> {
-        self.snapshots
-            .edit(&self.dir.join(SnapshotName::Index.file_name()))
+    /// [`Self::index_snapshot`] instead. See [`RepositoryEdit`] for what the two
+    /// locks cover and [`SnapshotEdit`] for why the entries one operation writes
+    /// have to reach the file together.
+    fn editable_index_snapshot(&self) -> Result<RepositoryEdit> {
+        self.edit_snapshot(SnapshotName::Index)
     }
 
-    /// The `worktree` table copied for editing, with the file's publish lock held
+    /// The `worktree` table opened for one operation, with the same locks held
     /// until the edit is published.
     ///
     /// One call stack holds one edit per table: opening another edit of the same
     /// file waits for the lock the first one holds, which cannot be released
     /// before the call returns.
-    fn editable_worktree_snapshot(&self) -> Result<SnapshotEdit> {
-        self.snapshots
-            .edit(&self.dir.join(SnapshotName::Worktree.file_name()))
+    fn editable_worktree_snapshot(&self) -> Result<RepositoryEdit> {
+        self.edit_snapshot(SnapshotName::Worktree)
+    }
+
+    /// Open `name` for a read-modify-write.
+    ///
+    /// The maintenance lock is taken before the table is read, so the operation
+    /// holds it for everything it does after this point - including every object
+    /// it saves before it publishes the entries that point at them.
+    fn edit_snapshot(&self, name: SnapshotName) -> Result<RepositoryEdit> {
+        let write = self.write_guard()?;
+        Ok(RepositoryEdit {
+            edit: self.snapshots.edit(&self.dir.join(name.file_name()))?,
+            _write: write,
+        })
     }
 
     /// Decoded snapshot shared with every other read-only caller.
@@ -1097,12 +1150,56 @@ impl Repository {
         lock_file(&lock_path(&self.dir.join(name.file_name())))
     }
 
+    /// Path of the lock that separates writing records from collecting them.
+    ///
+    /// An operation in this crate writes before it points: it saves the objects,
+    /// commits and records it produces and publishes the entries and refs that
+    /// make them reachable afterwards. [`Self::gc`] deletes every object no
+    /// table, commit or ref mentions, and the bytes it deletes cannot be
+    /// recovered, so a pass that runs inside that window breaks the repository -
+    /// the entry or ref that lands afterwards points at nothing.
+    ///
+    /// One lock covers the whole window for every producer: an operation holds it
+    /// shared ([`Self::write_guard`]) from the moment it starts changing things
+    /// until its last reference is published, and `gc` holds it exclusively
+    /// ([`Self::collection_guard`]) for its whole pass. The snapshot locks
+    /// ([`Self::lock_snapshot`]) only cover editors of one table, which is why
+    /// this lock exists as well.
+    fn maintenance_lock(&self) -> PathBuf {
+        self.dir.join("maintenance.lock")
+    }
+
+    /// Hold collection off while this operation saves records it has not
+    /// published a reference to yet.
+    ///
+    /// Every entry point that can leave records behind unreferenced takes this:
+    /// a table edit ([`RepositoryEdit`]), a rebase or a skeleton bootstrap that
+    /// writes objects before its commit, [`Self::publish_incoming`] while it
+    /// moves a bundle into place, [`Self::repack`] while it rewrites where the
+    /// records live, and the transports while they copy record trees and only
+    /// then move a ref (`arche-client`). The lock is shared, so operations still
+    /// run in parallel with each other and only a collection pass queues.
+    ///
+    /// The wait is unbounded, like every lock in this crate: a collection pass
+    /// queues behind an in-flight operation instead of failing, because the
+    /// alternative - deleting a record an operation is about to reference - is
+    /// the failure it exists to prevent.
+    pub fn write_guard(&self) -> Result<FileLock> {
+        lock_file_shared(&self.maintenance_lock())
+    }
+
+    /// The exclusive side of [`Self::maintenance_lock`], for a pass that deletes
+    /// what no reference points at.
+    fn collection_guard(&self) -> Result<FileLock> {
+        lock_file(&self.maintenance_lock())
+    }
+
     /// Publish a table into one of the snapshot files.
     ///
-    /// A [`SnapshotEdit`] is the table a read-modify-write built while holding the
-    /// file's publish lock, so publishing it is the last step of one atomic
-    /// operation; a plain [`Snapshot`] replaces the file, for the callers that own
-    /// the whole table.
+    /// A [`RepositoryEdit`] is the table one operation built while holding both
+    /// the file's publish lock and the maintenance lock, so publishing it is the
+    /// last step of that operation; a plain [`Snapshot`] replaces the file, for
+    /// the callers that own the whole table and publish no new records with it.
     fn write_snapshot<'a>(
         &self,
         name: SnapshotName,
@@ -1205,6 +1302,11 @@ impl Repository {
         if !incoming.is_dir() {
             return Ok(0);
         }
+        // The bundle lands record by record, and the commit that makes its objects
+        // reachable may be the last one to move: the whole import holds collection
+        // off, so a pass cannot run with the objects in place and the commit still
+        // in `incoming/`.
+        let _write = self.write_guard()?;
         let mut count = 0;
         for path in list_files(&incoming)? {
             let relative = path
@@ -1300,6 +1402,10 @@ impl Repository {
     }
 
     fn repack_with_format(&self, legacy: bool) -> Result<usize> {
+        // Repacking moves records between files (a loose object becomes a pack
+        // entry and is removed), so a collection pass must not read the tree while
+        // it runs.
+        let _write = self.write_guard()?;
         let _lock = self.lock_refs()?;
         let packs_dir = self.dir.join("packs");
 
@@ -1449,12 +1555,17 @@ impl Repository {
     }
 
     pub fn gc(&self) -> Result<usize> {
-        // An operation saves its new objects before it publishes the entries that
-        // point at them, so a pass that collects everything no table points at
-        // must not run between those two steps. Both tables are held for the whole
-        // pass for the same reason a writer holds one for its whole operation:
-        // reachability is a statement about the tables, not about one file system
-        // call. Readers are unaffected; writers queue for one maintenance command.
+        // An operation saves its new objects and records before it publishes the
+        // entries and refs that point at them, so a pass that collects everything
+        // no reference points at must not run between those two steps. The
+        // maintenance lock is what covers that window: every producer holds it
+        // shared for its whole operation ([`Self::write_guard`]) and this pass
+        // holds it exclusively, so no producer can be halfway through when the
+        // reachable set is computed and the files are deleted. Both tables are
+        // held as well, because reachability is a statement about the tables and
+        // they must not change while it is computed. Readers are unaffected;
+        // writers queue for one maintenance command.
+        let _collection = self.collection_guard()?;
         let _index = self.lock_snapshot(SnapshotName::Index)?;
         let _worktree = self.lock_snapshot(SnapshotName::Worktree)?;
         let mut reachable = HashSet::new();
@@ -1562,6 +1673,11 @@ impl Repository {
     /// The resulting commit has `upstream` as its parent and the merged
     /// snapshot as its contents.
     pub fn rebase_onto(&self, upstream: CommitHash) -> Result<CommitHash> {
+        // A rebase saves the objects of its merged snapshot before the commit that
+        // makes them reachable exists, so it is one operation as far as a
+        // collection pass is concerned: from the fast paths that adopt the
+        // upstream commit to the commit it writes last.
+        let _write = self.write_guard()?;
         let local = self.head_commit()?;
         if local == upstream || self.is_ancestor(upstream, local)? {
             return Ok(local);
@@ -3185,7 +3301,7 @@ impl Repository {
         owner_qname: &str,
         field: &str,
         allowed: &[DocFieldKind],
-    ) -> Result<(SnapshotEdit, SymbolHash, ObjectHash, DocFieldKind)> {
+    ) -> Result<(RepositoryEdit, SymbolHash, ObjectHash, DocFieldKind)> {
         let owner_symbol = self.intern(owner_qname)?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         let owner_hash = snapshot
@@ -6141,6 +6257,9 @@ impl Repository {
         branch: &str,
         author: &str,
     ) -> Result<Option<CommitHash>> {
+        // The skeleton objects are saved before the commit that lists them, which
+        // is the only thing that makes them reachable.
+        let _write = self.write_guard()?;
         let branch_ref = format!("refs/heads/{branch}");
         let Some(current) = self.ref_hash(&branch_ref)? else {
             return Ok(None);
@@ -6222,6 +6341,9 @@ impl Repository {
     }
 
     fn bootstrap(&self) -> Result<()> {
+        // The whole initial skeleton is saved object by object and committed at
+        // the end, so a collection pass must not see the repository in between.
+        let _write = self.write_guard()?;
         let mut config = String::from("format = 2\n");
         if let Some(source_url) = &self.source_url {
             config.push_str(&format!("source={source_url}\n"));
@@ -7118,8 +7240,11 @@ impl Store for Repository {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Barrier};
     use std::thread;
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
@@ -7270,6 +7395,106 @@ mod tests {
         );
         assert!(repo.find_by_qname("technical/app/first").is_ok());
         assert!(repo.find_by_qname("technical/app/second").is_ok());
+    }
+
+    /// An operation saves the objects it creates before it publishes the entries
+    /// that point at them, and `gc` deletes every object no table or commit
+    /// mentions. The pass therefore has to wait for the operation: the bytes it
+    /// would delete cannot be recovered, and the entry that lands afterwards
+    /// points at nothing.
+    #[test]
+    fn gc_waits_for_an_operation_that_has_not_published_its_objects_yet() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_requirement_story("order-story").unwrap();
+        drop(repo);
+        let root = temp.path().to_path_buf();
+
+        let (saved_tx, saved) = mpsc::channel();
+        let (publish_tx, publish) = mpsc::channel();
+        let writer = {
+            let root = root.clone();
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                // What a rebase, a bootstrap or a transport does: hold collection
+                // off, save the records, and publish the reference to them later.
+                let _write = repo.write_guard().unwrap();
+                let qname = repo.intern("requirement/story/draft").unwrap();
+                let hash = repo
+                    .save_object(&Object::ObjectList(ObjectList {
+                        qname,
+                        name: repo.intern("draft").unwrap(),
+                        parent: repo.intern("requirement/story").unwrap(),
+                        items: Vec::new(),
+                    }))
+                    .unwrap();
+                saved_tx.send(()).unwrap();
+                publish.recv().unwrap();
+                // Publishing the entry is a separate step; the object is on disk
+                // and unreferenced until it lands.
+                let mut edit = repo.editable_worktree_snapshot().unwrap();
+                edit.insert(qname, hash);
+                repo.write_snapshot(SnapshotName::Worktree, &edit).unwrap();
+                hash
+            })
+        };
+        saved.recv().unwrap();
+
+        let collected = Arc::new(AtomicBool::new(false));
+        let collector = {
+            let root = root.clone();
+            let collected = Arc::clone(&collected);
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                let removed = repo.gc().unwrap();
+                collected.store(true, Ordering::SeqCst);
+                removed
+            })
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !collected.load(Ordering::SeqCst),
+            "gc ran inside an operation that had saved but not published its object"
+        );
+
+        publish_tx.send(()).unwrap();
+        let saved = writer.join().unwrap();
+        collector.join().unwrap();
+
+        let repo = Repository::open(&root).unwrap();
+        assert_eq!(
+            repo.find_by_qname("requirement/story/draft").unwrap(),
+            saved,
+            "the operation's entry is in the table"
+        );
+        repo.read(saved)
+            .expect("the object the operation published is still on disk");
+    }
+
+    /// The other side of the same lock: an object nothing points at is still
+    /// collected, so holding collection off never turns `gc` into a no-op.
+    #[test]
+    fn gc_removes_an_object_no_table_or_commit_points_at() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let qname = repo.intern("requirement/story/abandoned").unwrap();
+        let abandoned = repo
+            .save_object(&Object::ObjectList(ObjectList {
+                qname,
+                name: repo.intern("abandoned").unwrap(),
+                parent: repo.intern("requirement/story").unwrap(),
+                items: Vec::new(),
+            }))
+            .unwrap();
+        assert!(repo.read(abandoned).is_ok());
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(
+            removed, 1,
+            "gc collected exactly the object no reference points at"
+        );
+        assert!(repo.read(abandoned).is_err());
+        assert!(repo.find_by_qname("requirement/story").is_ok());
     }
 
     /// A repository written by an older version converges to the cacheable
