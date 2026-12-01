@@ -302,6 +302,85 @@ fn relative_record(directory: &str, hash: Hash32) -> String {
     format!("{directory}/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
+/// The kind of record a record path names, and the hash that name spells.
+///
+/// Every record tree is content addressed and every record name is a hash: an
+/// object, symbol or commit is stored under the hash of its content and a pack
+/// under the hash of the bytes it was written from. The name is the only thing
+/// that points at a record, so the pair is what a record that arrives from another
+/// end is checked against before it is stored under it.
+fn record_path_name(relative: &str) -> Result<(PackKind, Hash32)> {
+    let kind = if relative.starts_with("objects/") {
+        PackKind::Object
+    } else if relative.starts_with("symbols/") {
+        PackKind::Symbol
+    } else if relative.starts_with("commits/") {
+        PackKind::Commit
+    } else if relative.starts_with("packs/") {
+        PackKind::Pack
+    } else {
+        bail!("{relative} is not a record path");
+    };
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    let name = match kind {
+        PackKind::Pack => name
+            .strip_suffix(".pack")
+            .with_context(|| format!("record {relative} is not a pack path"))?,
+        _ => name,
+    };
+    let hash = Hash32::from_hex(name)
+        .with_context(|| format!("record {relative} is not named after a hash"))?;
+    Ok((kind, hash))
+}
+
+/// Check that `bytes` are the record `kind` stores under `hash`.
+///
+/// The record trees are content addressed, so the bytes of a record and the name
+/// it is stored under have to agree. A record can arrive from another end - a
+/// push bundle, a fetch from a server, a stdio transfer - and storing one whose
+/// content its name does not describe replaces whatever this repository already
+/// serves under that name with bytes nothing can read; the name is the only thing
+/// that points at a record, so the damage shows up as "this object cannot be
+/// decoded" with no trace of where it came from.
+///
+/// A pack is the one kind whose file name is not a hash of its current bytes -
+/// appending to a pack keeps its name - so for a pack the check is that it is a
+/// pack at all ([`crate::pack::check_file`]).
+fn check_record_content(kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<()> {
+    match kind {
+        PackKind::Object => {
+            if crate::store::object_record_name(bytes)?.0 != hash {
+                bail!(
+                    "object {} is not the content its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Symbol => {
+            let text = std::str::from_utf8(bytes).context("symbol is not UTF-8")?;
+            if SymbolStore::hash(text).0 != hash {
+                bail!(
+                    "symbol {} is not the text its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Commit => {
+            if Hash32::sha256(bytes) != hash {
+                bail!(
+                    "commit {} is not the content its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Pack => {
+            crate::pack::decode(bytes)
+                .with_context(|| format!("pack {} does not decode", hash.to_hex()))?;
+        }
+    }
+    Ok(())
+}
+
 fn clean_zero_items(object: &mut Object) {
     match object {
         Object::ObjectList(value) => value.items.retain(|item| !item.is_zero()),
@@ -1592,17 +1671,35 @@ impl Repository {
         write_atomic(&self.incoming_path(id)?.join(relative), bytes, &self.tmp)
     }
 
+    /// Move a staging area's records into the record trees.
+    ///
+    /// A record tree is content addressed: objects, symbols and commits are stored
+    /// under the hash of their content, a pack under the hash of the bytes it was
+    /// written from, and the name is the only thing that points at a record. A
+    /// staged record therefore has to be the record its name spells before it is
+    /// stored ([`check_record_content`]), and a record already stored under that
+    /// name is never swapped for different bytes: one push - or one fetch from a
+    /// server that answers the wrong bytes - otherwise replaces a record this
+    /// repository serves, and every later read of that name fails with nothing left
+    /// to say where the bytes came from.
+    ///
+    /// The whole area is checked before anything is moved, so a transfer that
+    /// carries one record its name does not vouch for is refused whole instead of
+    /// leaving half of it in the trees.
+    ///
+    /// Returns how many records were written. A record the repository already
+    /// stores byte for byte is not one of them: it goes with the area.
+    ///
+    /// Collection stays off for the import - the commit that makes a bundle's
+    /// objects reachable may be the last record to move, and a pass must not run
+    /// with the objects in place and the commit still in `incoming/`.
     pub fn publish_incoming(&self, id: &str) -> Result<usize> {
         let incoming = self.incoming_path(id)?;
         if !incoming.is_dir() {
             return Ok(0);
         }
-        // The bundle lands record by record, and the commit that makes its objects
-        // reachable may be the last one to move: the whole import holds collection
-        // off, so a pass cannot run with the objects in place and the commit still
-        // in `incoming/`.
         let _write = self.write_guard()?;
-        let mut count = 0;
+        let mut plan = Vec::new();
         for path in list_files(&incoming)? {
             let relative = path
                 .strip_prefix(&incoming)?
@@ -1611,7 +1708,67 @@ impl Repository {
             if !valid_record_path(&relative) {
                 bail!("invalid incoming record {relative}");
             }
+            let (kind, hash) = record_path_name(&relative)?;
+            // A record of a snapshot is small enough to be read and checked as it
+            // is. A pack is a container - far too large to hold in memory for a
+            // check - so its shape is checked, and it is compared with the pack
+            // already stored under that name when there is one.
+            let bytes = if kind == PackKind::Pack {
+                crate::pack::check_file(&path).with_context(|| {
+                    format!("incoming record {relative} is not a pack this build can read")
+                })?;
+                None
+            } else {
+                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                check_record_content(kind, hash, &bytes).with_context(|| {
+                    format!("incoming record {relative} is not the content its name is the hash of")
+                })?;
+                Some(bytes)
+            };
             let target = self.dir.join(&relative);
+            let replace = match &bytes {
+                // What this repository already stores under the name settles the
+                // move: identical bytes are already published, and a served record is
+                // never swapped for different ones.
+                Some(bytes) => match self.stored_record(kind, hash)? {
+                    Some(stored) if stored == *bytes => false,
+                    Some(stored) => {
+                        if check_record_content(kind, hash, &stored).is_ok() {
+                            // Two contents under one name mean that one of them is
+                            // not what the name says; the copy that is here is the
+                            // one that works, so the transfer that brought the other
+                            // is refused rather than allowed to overwrite it.
+                            bail!(
+                                "incoming record {relative} would replace a record this repository serves with different bytes"
+                            );
+                        }
+                        // What is stored cannot be served at all - it is not what
+                        // its name says - so the checked copy repairs it instead of
+                        // replacing content that worked.
+                        true
+                    }
+                    None => true,
+                },
+                None => {
+                    if !target.is_file() {
+                        true
+                    } else if crate::util::files_equal(&path, &target)? {
+                        false
+                    } else if crate::pack::check_file(&target).is_ok() {
+                        bail!(
+                            "incoming record {relative} would replace a record this repository serves with different bytes"
+                        );
+                    } else {
+                        true
+                    }
+                }
+            };
+            if replace {
+                plan.push((path, target));
+            }
+        }
+        let mut count = 0;
+        for (path, target) in plan {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -2245,6 +2402,16 @@ impl Repository {
         }
         match kind {
             PackKind::Object => {
+                // Decoding alone would also accept a record whose bytes are not
+                // what its name says, and a read through that name would then hand
+                // out a different object than the one that was checked. The record
+                // is read back through the same check a record arriving from
+                // another end passes before it is stored.
+                let bytes = self
+                    .stored_record(kind, hash)?
+                    .with_context(|| format!("object {} is missing", hash.to_hex()))?;
+                check_record_content(kind, hash, &bytes)
+                    .with_context(|| format!("object {} cannot be served", hash.to_hex()))?;
                 Object::load(self, ObjectHash(hash))
                     .with_context(|| format!("object {} cannot be decoded", hash.to_hex()))?;
             }
@@ -2261,12 +2428,31 @@ impl Repository {
                 }
             }
             PackKind::Commit => {
+                let bytes = self
+                    .stored_record(kind, hash)?
+                    .with_context(|| format!("commit {} is missing", hash.to_hex()))?;
+                check_record_content(kind, hash, &bytes)
+                    .with_context(|| format!("commit {} cannot be served", hash.to_hex()))?;
                 self.read_commit(CommitHash(hash))
                     .with_context(|| format!("commit {} cannot be decoded", hash.to_hex()))?;
             }
             PackKind::Pack => {}
         }
         Ok(())
+    }
+
+    /// The bytes stored for the record `hash` of `kind`, loose or packed.
+    fn stored_record(&self, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
+        let directory = match kind {
+            PackKind::Object => "objects",
+            PackKind::Symbol => "symbols",
+            PackKind::Commit => "commits",
+            // A pack is stored under the hash of the bytes it was written from, but
+            // not in the fanout layout of the record trees and not as a record of a
+            // snapshot.
+            PackKind::Pack => bail!("a pack file is not a record of a snapshot"),
+        };
+        self.record_bytes(&relative_record(directory, hash))
     }
 
     /// Move one ref after checking what the other end said about it.
@@ -8846,6 +9032,128 @@ mod tests {
         drop(lease);
     }
 
+    /// The check a transfer's records pass before they are stored rests on the
+    /// record trees being content addressed: an object is stored under the hash of
+    /// the bytes that store it. If that ever stops holding, every publish refuses
+    /// its records, so the invariant is pinned here.
+    #[test]
+    fn an_object_record_is_named_after_its_content() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let hash = repo.find_by_qname("technical").unwrap();
+        let bytes = repo
+            .record_bytes(&relative_record("objects", hash.0))
+            .unwrap()
+            .expect("the record of a live object");
+        assert_eq!(crate::store::object_record_name(&bytes).unwrap(), hash);
+    }
+
+    /// A push bundle - or a fetch from a server - names the record it carries, and
+    /// the name is the only thing that points at one. A record whose content its
+    /// name does not describe must therefore never be stored: it would replace what
+    /// this repository serves under that name with bytes nothing can read.
+    #[test]
+    fn a_record_whose_content_its_name_does_not_describe_is_not_published() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let hash = repo.find_by_qname("technical").unwrap();
+        let relative = relative_record("objects", hash.0);
+        let good = repo.record_bytes(&relative).unwrap().unwrap();
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &relative, b"DSO2\x01\x01 not this object")
+            .unwrap();
+
+        let error = repo.publish_incoming(&id).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not the content its name is the hash of"),
+            "{error:#}"
+        );
+        assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+        assert!(repo.read(hash).is_ok());
+        drop(lease);
+    }
+
+    /// A record that is here but cannot be served at all is the one case where a
+    /// transfer may write over it: the copy it brings is checked, so the repair
+    /// cannot be worse than what it replaces.
+    #[test]
+    fn a_record_that_cannot_be_served_is_repaired_by_the_copy_a_transfer_brings() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let hash = repo.find_by_qname("technical").unwrap();
+        let relative = relative_record("objects", hash.0);
+        let good = repo.record_bytes(&relative).unwrap().unwrap();
+        fs::write(repo.dir().join(&relative), b"DSO2\x01\x01 truncat").unwrap();
+        assert!(repo.read(hash).is_err());
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &relative, &good).unwrap();
+
+        assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+        assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+        assert!(repo.read(hash).is_ok());
+        drop(lease);
+    }
+
+    /// The record a client already has is carried by every push, and a transfer
+    /// that brings the same bytes must not write them again - nor replace them.
+    #[test]
+    fn a_record_this_repository_already_stores_is_not_published_again() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let hash = repo.find_by_qname("technical").unwrap();
+        let relative = relative_record("objects", hash.0);
+        let good = repo.record_bytes(&relative).unwrap().unwrap();
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &relative, &good).unwrap();
+
+        assert_eq!(repo.publish_incoming(&id).unwrap(), 0);
+        assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+        drop(lease);
+    }
+
+    /// Two packs under one name would mean two different contents behind one name.
+    /// Whichever of them is here is kept, and the transfer that brought the other
+    /// one is refused - replacing a pack drops every record only it holds.
+    #[test]
+    fn a_transfer_does_not_replace_a_pack_it_brings_a_different_copy_of() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("technical/one").unwrap();
+        repo.repack().unwrap();
+        let stored = crate::util::list_files(&repo.dir().join("packs")).unwrap();
+        assert_eq!(stored.len(), 1, "repack left {stored:?}");
+        let name = stored[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap()
+            .to_owned();
+        let good = fs::read(&stored[0]).unwrap();
+
+        // A second, equally readable pack, offered under the first one's name.
+        let other = TempDir::new().unwrap();
+        let other_repo = Repository::init(other.path()).unwrap();
+        other_repo.intern("technical/two").unwrap();
+        other_repo.repack().unwrap();
+        let other_packs = crate::util::list_files(&other_repo.dir().join("packs")).unwrap();
+        let other_pack = fs::read(&other_packs[0]).unwrap();
+        assert_ne!(other_pack, good);
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &format!("packs/{name}"), &other_pack)
+            .unwrap();
+
+        let error = repo.publish_incoming(&id).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("would replace a record this repository serves"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&stored[0]).unwrap(), good);
+        drop(lease);
+    }
+
     /// A name another session already holds is answered with another name, not by
     /// waiting for that session to finish: the push session registry opens areas
     /// while holding its own lock, and a wait there would stop every push to the
@@ -8994,8 +9302,11 @@ mod tests {
         let error = repo
             .update_ref_checked("refs/heads/broken", None, hash, true)
             .unwrap_err();
+        // The record is refused before it is even decoded: its content is not what
+        // the name it is stored under hashes to, which is the same shortage of
+        // bytes seen from the other side.
         assert!(
-            format!("{error:#}").contains("cannot be decoded"),
+            format!("{error:#}").contains("is not the content its name is the hash of"),
             "{error:#}"
         );
         assert_eq!(repo.ref_hash("refs/heads/broken").unwrap(), None);

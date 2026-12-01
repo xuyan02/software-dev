@@ -577,13 +577,16 @@ fn route(
                     }
                     // The records a push published become reachable only when the
                     // refs move, so the two steps are one critical section: see
-                    // `Repository::write_guard`.
+                    // `Repository::write_guard`. A record the bundle is not allowed
+                    // to store answer the request the same way a refused ref update
+                    // does: the push as a whole did not happen.
                     let result = {
                         let _records = repo.write_guard()?;
-                        if let Some(session) = &session {
-                            repo.publish_incoming(&session.area)?;
-                        }
-                        repo.update_refs_transaction(&updates)
+                        let published = match &session {
+                            Some(session) => repo.publish_incoming(&session.area).map(|_| ()),
+                            None => Ok(()),
+                        };
+                        published.and_then(|()| repo.update_refs_transaction(&updates))
                     };
                     drop(session);
                     if let Err(error) = result {
@@ -619,11 +622,13 @@ fn route(
                     }
                     // Publishing the bundle and moving the refs is one critical
                     // section for collection: the refs are satisfied by these very
-                    // records only after both steps.
+                    // records only after both steps. A record the bundle is not
+                    // allowed to store refuses the whole push.
                     let result = {
                         let _records = repo.write_guard()?;
-                        repo.publish_incoming(&session.area)?;
-                        repo.update_refs_transaction(&updates)
+                        repo.publish_incoming(&session.area)
+                            .map(|_| ())
+                            .and_then(|()| repo.update_refs_transaction(&updates))
                     };
                     drop(session);
                     if let Err(error) = result {

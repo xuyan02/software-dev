@@ -146,6 +146,64 @@ pub fn encode_indexed(records: &[PackRecord]) -> Vec<u8> {
     bytes
 }
 
+/// Check that `path` holds a pack this build can read.
+///
+/// A pack is a container, not a record of a snapshot: its file name is the hash of
+/// the bytes it was written from, and appending to it leaves that name alone. What
+/// makes a pack usable is therefore its shape - the magic, the format version and a
+/// tail index that lies inside the file - rather than a hash of its content; the
+/// records it carries are named after their own content and are checked where they
+/// are read.
+///
+/// This is the check a transfer makes before a pack it brought replaces a pack this
+/// repository already serves: bytes that are not a pack at all would make every
+/// record inside them unreadable.
+pub fn check_file(path: &Path) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut header = [0u8; 9];
+    file.read_exact(&mut header)
+        .with_context(|| format!("read the header of {}", path.display()))?;
+    if &header[..4] != PACK_MAGIC {
+        bail!("invalid pack magic");
+    }
+    match header[4] {
+        PACK_VERSION => Ok(()),
+        PACK_INDEXED_VERSION => {
+            let len = file
+                .metadata()
+                .with_context(|| format!("read {}", path.display()))?
+                .len();
+            if len < (9 + INDEX_FOOTER_SIZE) as u64 {
+                bail!("indexed pack is too short");
+            }
+            file.seek(SeekFrom::End(-(INDEX_FOOTER_SIZE as i64)))
+                .with_context(|| format!("seek in {}", path.display()))?;
+            let mut footer = [0u8; INDEX_FOOTER_SIZE];
+            file.read_exact(&mut footer)
+                .with_context(|| format!("read the index footer of {}", path.display()))?;
+            if &footer[..4] != INDEX_FOOTER_MAGIC {
+                bail!("invalid pack index footer");
+            }
+            if footer[4] != INDEX_FOOTER_VERSION {
+                bail!("unsupported pack index version {}", footer[4]);
+            }
+            let offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
+            let count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as u64;
+            let index_len = count * INDEX_ENTRY_SIZE as u64;
+            if offset < 9
+                || offset
+                    .checked_add(index_len)
+                    .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
+                    != Some(len)
+            {
+                bail!("pack index bounds are inconsistent");
+            }
+            Ok(())
+        }
+        other => bail!("unsupported pack version {other}"),
+    }
+}
+
 /// Read the footer and validate that the index covers the tail exactly.
 fn decode_index_footer(bytes: &[u8]) -> Result<(usize, usize)> {
     if bytes.len() < 9 + INDEX_FOOTER_SIZE {
@@ -727,6 +785,33 @@ mod tests {
         let path = packs.join("test.pack");
         fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// A pack that arrives from another end is checked by its shape before it is
+    /// stored: it is a container, so what has to hold is that this build can read
+    /// it at all - the magic, the version, and a tail index inside the file.
+    #[test]
+    fn a_written_pack_checks_out_and_what_is_not_a_pack_does_not() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![record(PackKind::Commit, b"commit-one")];
+        let indexed = encode_indexed(&records);
+        let path = write_pack(&dir, &indexed);
+        check_file(&path).unwrap();
+
+        let legacy = dir.path().join("packs").join("legacy.pack");
+        fs::write(&legacy, encode(&records)).unwrap();
+        check_file(&legacy).unwrap();
+
+        let mut truncated = indexed.clone();
+        truncated.truncate(indexed.len() - 5);
+        fs::write(&path, &truncated).unwrap();
+        assert!(check_file(&path).is_err(), "a cut-off index checked out");
+
+        fs::write(&path, b"not a pack at all").unwrap();
+        assert!(
+            check_file(&path).is_err(),
+            "bytes that are no pack checked out"
+        );
     }
 
     #[test]

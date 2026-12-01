@@ -203,12 +203,17 @@ fn a_ref_naming_an_upload_that_never_arrived_is_refused() {
     let address = serve(&root);
 
     // A session that uploaded one record and then named a commit it never sent.
-    let relative = format!("symbols/ab/cd/{}", "ab".repeat(32));
+    // A symbol is stored under the hash of its text, so the uploaded record is
+    // named after the bytes it carries: the push publishes it, and the ref that
+    // follows is what this test is about.
+    let text = "a symbol";
+    let hash = SymbolHash::of(text).to_hex();
+    let relative = format!("symbols/{}/{}/{}", &hash[..2], &hash[2..4], hash);
     let status = request(
         address,
         "PUT",
         &format!("/project/files/{relative}?push=session-1"),
-        b"a symbol",
+        text.as_bytes(),
     );
     assert_eq!(status, 200);
 
@@ -225,6 +230,49 @@ fn a_ref_naming_an_upload_that_never_arrived_is_refused() {
 
     let after = Repository::open(&server_repo).unwrap();
     assert_eq!(after.ref_hash("refs/heads/main").unwrap(), Some(expected));
+    let left = fs::read_dir(after.dir().join("incoming"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "the refused push left its staging area behind");
+}
+
+/// A push decides both the record names and the bytes behind them, and a session
+/// is published by the refs request that follows - including one that carries no
+/// refs at all. A record whose content is not what its name says must therefore be
+/// refused at publish time, or one upload replaces a record the server already
+/// serves with bytes nothing can read.
+#[test]
+fn a_pushed_record_whose_content_its_name_does_not_describe_is_refused() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let server = Repository::open(&server_repo).unwrap();
+    let address = serve(&root);
+
+    // A record the server holds and serves: an object of the commit that is here.
+    let hash = server.find_by_qname("technical").unwrap();
+    let hex = hash.0.to_hex();
+    let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+    let good = server.record_bytes(&relative).unwrap().unwrap();
+
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{relative}?push=session-1"),
+        b"DSO2\x01\x00 not this object",
+    );
+    assert_eq!(status, 200);
+
+    // An empty refs request publishes what the session staged.
+    let status = request(address, "PUT", "/project/refs?push=session-1", b"");
+    assert_eq!(
+        status, 409,
+        "a record that is not what its name says was published"
+    );
+
+    let after = Repository::open(&server_repo).unwrap();
+    assert_eq!(after.record_bytes(&relative).unwrap().unwrap(), good);
+    assert!(after.read(hash).is_ok());
     let left = fs::read_dir(after.dir().join("incoming"))
         .map(|entries| entries.count())
         .unwrap_or(0);

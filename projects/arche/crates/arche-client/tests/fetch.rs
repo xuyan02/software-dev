@@ -9,9 +9,17 @@ use std::time::Duration;
 use arche_core::{CommitHash, Hash32, Repository};
 use tempfile::TempDir;
 
+/// The text of the one record the stub remote serves.
+const SERVED_TEXT: &str = "staged-record";
+
 /// The one record the stub remote serves.
+///
+/// A symbol is stored under the hash of its text, so the name in the listing and
+/// the bytes the remote answers with have to agree: a fetch checks that before it
+/// stores a record, the same way a server does when it takes a push.
 fn served_record() -> String {
-    format!("symbols/ab/cd/{}", "ab".repeat(32))
+    let hex = arche_core::SymbolHash::of(SERVED_TEXT).to_hex();
+    format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
 /// A remote that answers a fetch, except for `/comments`: that response waits
@@ -51,7 +59,7 @@ fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
                 }
                 let listing = format!("{}\n", served_record());
                 let (status, body): (&str, &[u8]) = if path.contains("/files/") {
-                    ("200 OK", b"staged-record")
+                    ("200 OK", SERVED_TEXT.as_bytes())
                 } else if path.ends_with("/files") {
                     ("200 OK", listing.as_bytes())
                 } else if path.ends_with("/refs") {
@@ -177,8 +185,12 @@ fn traversing_remote() -> SocketAddr {
                     ("200 OK", Vec::new())
                 } else if path.ends_with("/comments") || path.ends_with("/source") {
                     ("404 Not Found", Vec::new())
+                } else if path.ends_with(&served_record()) {
+                    // The record the listing named, whose name is the hash of its
+                    // text - a fetch checks that before it stores the record.
+                    ("200 OK", SERVED_TEXT.as_bytes().to_vec())
                 } else {
-                    // The record, and the answer to a name that left the trees.
+                    // The answer to a name that left the trees.
                     ("200 OK", b"overwritten".to_vec())
                 };
                 let _ = write!(

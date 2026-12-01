@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::commit::Commit;
 use crate::data::{InputObject, OutputObject};
@@ -24,6 +25,36 @@ pub trait Store {
     fn find_symbol(&self, text: &str) -> Result<SymbolHash>;
 
     fn intern_symbol(&self, text: &str) -> Result<SymbolHash>;
+}
+
+/// The name a loose object record's content hashes to.
+///
+/// A loose record is [`LOOSE_MAGIC`], the record version, the object kind and the
+/// fields its codec writes; an object's name is the hash of the kind, the version
+/// and those same fields. So a record is named after its content whichever record
+/// version wrote it, and a name can be checked against the bytes it is stored
+/// under.
+///
+/// That check is what keeps the record trees content addressed: a record that
+/// arrives from another end is only stored once it hashes to the name it came in
+/// under, so a transfer cannot replace a record this repository already serves
+/// with bytes under the same name that no reader can open.
+pub fn object_record_name(record: &[u8]) -> Result<ObjectHash> {
+    if record.len() < 6 {
+        bail!("object record is too short");
+    }
+    if &record[..4] != LOOSE_MAGIC {
+        bail!("invalid loose object magic");
+    }
+    ObjectKind::from_tag(record[5])?;
+    // The hash is taken over the kind, the version and the fields, while the record
+    // stores the version before the kind - the same bytes in the order the codecs
+    // write them, with the magic left out. Hashed in place: a record can be large,
+    // and checking it must not cost a copy of it.
+    let mut hasher = Sha256::new();
+    hasher.update([record[5], record[4]]);
+    hasher.update(&record[6..]);
+    Ok(ObjectHash(Hash32::from_bytes(hasher.finalize().into())))
 }
 
 struct LooseInputObject {
