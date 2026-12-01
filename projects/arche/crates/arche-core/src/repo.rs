@@ -1638,6 +1638,11 @@ impl Repository {
         Ok(())
     }
 
+    /// Serialise ref updates across handles and processes.
+    ///
+    /// The lock is an operating-system lock on `refs.lock`, so a guard that a
+    /// killed process left behind does not block later updates: the file's
+    /// existence no longer means "locked", only the kernel side lock does.
     fn lock_refs(&self) -> Result<FileLock> {
         lock_file(&self.dir.join("refs.lock"))
     }

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::codec::{Reader, Writer};
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
-use crate::util::{lock_file, lock_path, write_atomic};
+use crate::util::{lock_file, lock_path, try_lock_file, write_atomic};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IDX3";
 /// Magic of the format written before snapshots carried a generation stamp.
@@ -309,10 +309,12 @@ fn fill(handle: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
 /// only ever republishes bytes that are still on disk while it holds that lock:
 /// a write that lands in between makes the read drop the upgrade instead of
 /// replacing the write's content. Writes keep the repository's "last publisher
-/// wins" semantics among themselves.
+/// wins" semantics among themselves. The lock is an operating-system lock, so it
+/// ends with the handle that holds it even when that handle's process is killed,
+/// and a leftover lock file never keeps a later publish out.
 ///
-/// Caching is an accelerator: a miss, a failed upgrade or a poisoned lock all
-/// fall back to decoding the file, never to an error.
+/// Caching is an accelerator: a miss, a failed upgrade, a lock held elsewhere or
+/// a poisoned cache mutex all fall back to decoding the file, never to an error.
 ///
 /// Clones of a [`Repository`](crate::repo::Repository) share the entries, so a
 /// rewrite through one handle also drops what the others would otherwise keep
@@ -381,8 +383,12 @@ impl SnapshotCache {
     /// (which then fails and the upgrade is dropped) or after this rename. Every
     /// writer in this crate publishes under that lock, so the comparison holds
     /// for any mix of handles and processes running this code.
+    ///
+    /// The lock is taken without waiting, because republishing is optional: a
+    /// read that meets a writer drops the upgrade instead of queueing behind it,
+    /// so a slow publish never turns a lookup into a stall.
     fn upgrade(&self, path: &Path, tmp: &Path, read: &[u8], snapshot: &Snapshot) -> SnapshotStamp {
-        let Ok(_lock) = lock_file(&lock_path(path)) else {
+        let Ok(Some(_lock)) = try_lock_file(&lock_path(path)) else {
             return SnapshotStamp::Unstamped;
         };
         if fs::read(path).ok().as_deref() != Some(read) {
@@ -406,7 +412,10 @@ impl SnapshotCache {
         snapshot: &Snapshot,
     ) -> Result<()> {
         // The lock is what keeps a concurrent read's upgrade from replacing this
-        // content with the older table that read decoded.
+        // content with the older table that read decoded. A publish waits for the
+        // holder instead of failing: the critical section is only as long as the
+        // other handle's file system work, and the kernel frees it when that
+        // handle's process ends.
         let published = lock_file(&lock_path(path))
             .and_then(|_lock| write_atomic(path, &snapshot.encode(), tmp));
         // Never serve a decode that predates this write.
@@ -613,7 +622,37 @@ mod tests {
 
         let second = cache.read(SnapshotName::Index, &path, temp.path()).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
-        assert!(!lock_path(&path).exists(), "the upgrade released its lock");
+        assert!(
+            try_lock_file(&lock_path(&path)).unwrap().is_some(),
+            "the upgrade released its lock"
+        );
+    }
+
+    /// A read must never queue behind a publish: the upgrade it would perform is
+    /// optional, so it drops it and decodes, instead of waiting for a writer that
+    /// may be busy with a slow disk.
+    #[test]
+    fn upgrade_drops_the_republish_while_a_writer_holds_the_lock() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("index");
+        let cache = SnapshotCache::new();
+        let legacy = snapshot_of(&["technical"]);
+        fs::write(&path, legacy_bytes(&legacy)).unwrap();
+        let read = fs::read(&path).unwrap();
+        let decoded = Snapshot::decode(&read).unwrap();
+
+        let writer = lock_file(&lock_path(&path)).unwrap();
+        assert_eq!(
+            cache.upgrade(&path, temp.path(), &read, &decoded),
+            SnapshotStamp::Unstamped
+        );
+        assert_eq!(fs::read(&path).unwrap(), read, "the file was left alone");
+
+        drop(writer);
+        assert_eq!(
+            cache.upgrade(&path, temp.path(), &read, &decoded),
+            SnapshotStamp::of(&legacy.encode()).unwrap()
+        );
     }
 
     /// A read may only republish the bytes it decoded: entries another handle

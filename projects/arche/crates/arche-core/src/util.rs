@@ -1,12 +1,11 @@
 use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::hash::Hash32;
 
@@ -53,44 +52,73 @@ pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
 
 /// Exclusive use of what `path` protects, across threads and processes.
 ///
-/// The lock is the existence of the file: `create_new` either wins it or reports
-/// that someone else holds it, so a holder in another process excludes this one
-/// without shared memory. Dropping the guard removes the file.
+/// The lock is an operating-system lock on the file itself, so it lives exactly
+/// as long as the handle that took it: the kernel releases it when the holder's
+/// process ends, however it ends. A killed, crashed or out-of-memory holder
+/// therefore cannot leave the repository unchangeable, and no lock has to be
+/// reaped by age or by a cleanup pass on open. Two handles that open the file
+/// separately get separate open file descriptions, so the lock excludes them
+/// even when both live in one process.
 pub struct FileLock {
-    path: PathBuf,
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Closing the file releases the lock as well; unlocking explicitly keeps
+        // the handover independent of when the `File` itself is dropped.
+        let _ = self.file.unlock();
     }
 }
 
-/// Take the lock published at `path`, waiting up to two seconds for its holder.
+/// Take the lock published at `path`, waiting for its holder to release it.
 ///
-/// A holder that dies without dropping the guard leaves the file behind, exactly
-/// like a crashed `refs.lock` holder; the lock is not reaped by age.
+/// The wait is unbounded on purpose: a critical section lasts as long as the
+/// holder's file system work (`fsync` included), so a slow or loaded disk queues
+/// the next writer instead of turning a publish that would succeed into an
+/// error. Waiting cannot outlive a holder that dies, because the kernel drops
+/// the lock with the process.
 pub fn lock_file(path: &Path) -> Result<FileLock> {
+    let file = open_lock_file(path)?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(FileLock { file })
+}
+
+/// Take the lock at `path` only if it is free right now.
+///
+/// A caller whose work is optional - republishing a legacy snapshot during a
+/// read - uses this so it skips the critical section instead of queueing behind
+/// whoever holds it.
+pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+}
+
+/// Open the lock file at `path`, creating it and its directory if needed.
+///
+/// The file is never removed, not even when the last holder drops it: swapping
+/// the inode behind the same path would let one holder lock the file that a
+/// second holder has already replaced. Its existence therefore means nothing
+/// about the lock; only the operating system's lock does.
+fn open_lock_file(path: &Path) -> Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
-    for _ in 0..200 {
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(file) => {
-                return Ok(FileLock {
-                    path: path.to_path_buf(),
-                    _file: file,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
-        }
-    }
-    bail!("{} is locked", path.display())
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open lock file {}", path.display()))
 }
 
 /// Path of the lock that serialises writers of `path`.
@@ -126,4 +154,43 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     }
     file.sort();
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tempfile::TempDir;
+
+    /// The lock has to bind to its holder, not to the file: a lock file that a
+    /// killed holder left behind must not keep the next holder out, because
+    /// nothing in the repository would ever remove it again.
+    #[test]
+    fn a_lock_file_without_a_holder_does_not_block() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree.lock");
+        // Whatever a holder that died before releasing its lock left on disk.
+        fs::write(&path, b"pid 4242\n").unwrap();
+
+        let lock = lock_file(&path).unwrap();
+        assert!(try_lock_file(&path).unwrap().is_none(), "the lock is held");
+        drop(lock);
+        assert!(
+            try_lock_file(&path).unwrap().is_some(),
+            "dropping the guard released the lock"
+        );
+    }
+
+    /// Two locks taken through separate handles exclude each other, so handles
+    /// that share one process serialise just like handles in different ones.
+    #[test]
+    fn two_handles_in_one_process_exclude_each_other() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("refs.lock");
+
+        let held = lock_file(&path).unwrap();
+        assert!(try_lock_file(&path).unwrap().is_none());
+        drop(held);
+        assert!(try_lock_file(&path).unwrap().is_some());
+    }
 }
