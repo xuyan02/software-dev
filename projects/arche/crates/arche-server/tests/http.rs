@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use arche_core::protocol::record_files;
@@ -455,5 +456,170 @@ fn a_fetch_after_a_push_brings_the_new_tip() {
             .has_record(arche_core::pack::PackKind::Commit, pushed.0)
             .unwrap(),
         "the records of the new tip never arrived"
+    );
+}
+
+/// A client's record listing names every record the repository can serve, not the
+/// pack that stores them. A pack's name is the hash of the whole record set it
+/// holds, which says nothing about one of its records, and this server repacks after
+/// every push - so a listing of the files on disk is a listing of one pack. What a
+/// transfer has to answer is "do I have these records", one record at a time.
+#[test]
+fn a_full_listing_names_records_rather_than_the_pack_that_holds_them() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    let repo = Repository::init(&server_repo).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    // What a push does to the server: the loose records move into the one pack.
+    repo.repack().unwrap();
+    assert!(
+        arche_core::util::list_files(&repo.dir().join("commits"))
+            .unwrap()
+            .is_empty(),
+        "the commits are still loose; the test would not cover the pack"
+    );
+    drop(repo);
+    let address = serve(&root);
+
+    let (status, body) = request_with_body(address, "GET", "/project/files", b"");
+    assert_eq!(status, 200);
+    let listing = String::from_utf8(body).unwrap();
+    assert!(
+        !listing
+            .lines()
+            .any(|relative| relative.starts_with("packs/")),
+        "the listing names the pack rather than the records inside it: {listing}"
+    );
+    for prefix in ["commits/", "objects/", "symbols/"] {
+        assert!(
+            listing.lines().any(|relative| relative.starts_with(prefix)),
+            "the listing names no {prefix} record: {listing}"
+        );
+    }
+    // Every listed name is a record the fetch can ask for: a listing that cannot be
+    // served is a transfer that stops at the first name.
+    for relative in listing.lines() {
+        let (status, _) =
+            request_with_body(address, "GET", &format!("/project/files/{relative}"), b"");
+        assert_eq!(status, 200, "{relative} was listed but cannot be served");
+    }
+}
+
+/// A proxy in front of `upstream` that records the path of every request, so a test
+/// can see what a transfer actually carried.
+fn counting_proxy(upstream: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let recorded = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut client) = stream else { break };
+            let recorded = Arc::clone(&recorded);
+            thread::spawn(move || {
+                // The head is read a byte at a time: what follows it is the body,
+                // and that goes to the server as it arrives.
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match client.read(&mut byte) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                if let Some(path) = String::from_utf8_lossy(&head).split_whitespace().nth(1) {
+                    recorded.lock().unwrap().push(path.to_owned());
+                }
+                let Ok(mut server) = TcpStream::connect(upstream) else {
+                    return;
+                };
+                if server.write_all(&head).is_err() {
+                    return;
+                }
+                let mut upload = client.try_clone().unwrap();
+                let mut download = server.try_clone().unwrap();
+                let forward = thread::spawn(move || {
+                    let _ = std::io::copy(&mut upload, &mut server);
+                    let _ = server.shutdown(Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut download, &mut client);
+                let _ = client.shutdown(Shutdown::Write);
+                let _ = forward.join();
+            });
+        }
+    });
+    (address, seen)
+}
+
+/// A fetch carries what the two ends differ by, not what the repository holds. A
+/// client that cloned before a push has every record but the new ones; a listing of
+/// records is what lets it ask that per record. The pack the server holds is the
+/// whole repository, so a fetch that cannot answer that question carries the pack
+/// again - the cost of a transfer would then follow the size of the repository
+/// rather than the size of the change.
+#[test]
+fn a_fetch_after_a_push_carries_only_the_new_records() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    let repo = Repository::init(&server_repo).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    drop(repo);
+    let server = serve(&root);
+    let (proxied, seen) = counting_proxy(server);
+
+    let first = TempDir::new().unwrap();
+    let fetcher = arche_client::clone_from(
+        &format!("http://{proxied}/project"),
+        first.path(),
+        Some("main"),
+    )
+    .unwrap();
+    let already = fetcher.all_record_files().unwrap();
+    assert!(!already.is_empty());
+
+    let second = TempDir::new().unwrap();
+    let pusher = arche_client::clone_from(
+        &format!("http://{server}/project"),
+        second.path(),
+        Some("main"),
+    )
+    .unwrap();
+    pusher.create_technical_system("pushed").unwrap();
+    pusher.add_all().unwrap();
+    let pushed = pusher.commit_index("a new tip", false).unwrap();
+    arche_client::push(&pusher, false).unwrap();
+    // From here on, what the proxy records is what the fetch asks for.
+    seen.lock().unwrap().clear();
+
+    arche_client::fetch(&fetcher).unwrap();
+
+    assert_eq!(
+        fetcher.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(pushed),
+        "the fetch left the remote-tracking ref at the old tip"
+    );
+    let asked = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|path| path.strip_prefix("/project/files/").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(
+        !asked.iter().any(|relative| relative.starts_with("packs/")),
+        "the fetch carried the pack, which is the whole repository: {asked:?}"
+    );
+    for relative in &asked {
+        assert!(
+            !already.contains(relative),
+            "{relative} is already here and was carried again"
+        );
+    }
+    assert!(
+        !asked.is_empty(),
+        "the fetch carried nothing at all; the new tip's records have to come"
     );
 }

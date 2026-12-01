@@ -102,12 +102,19 @@ fn packed_identity(relative: &str) -> Option<(PackKind, Hash32)> {
 
 /// A loose file already present by path, or the same record in a local pack.
 ///
-/// The name of a record is the only thing that says what the transfer would
-/// carry: objects, symbols and commits are named after their content and packs
-/// after the record set they hold, so a local file that really holds that name's
-/// records means the transfer has nothing to do for it. A pack written by a
-/// version that appended to it without renaming still disagrees with its name, so
-/// the file is checked against it rather than trusted for existing.
+/// A transfer's listing names records, and a record's name is the whole of what it
+/// says: objects, symbols and commits are named after their content, so a local
+/// pack that holds that record means the transfer has nothing to do for it. The
+/// decision is per record, and that is what makes a transfer cost what the two
+/// ends differ by rather than what the repository holds.
+///
+/// A pack named by a listing is the one name this cannot be decided from: a pack is
+/// named after the record set it holds, and this repository's pack holds its own
+/// records - the union of what it fetched and what it committed - which in general
+/// is not the set the other end stores. Equal names are equal sets; a different
+/// name says nothing, so the pack is carried. Only a server that lists the files on
+/// disk names packs at all - one that lists records, as this one does, names every
+/// record of the pack instead.
 fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
     let path = repo.dir().join(relative);
     if let Some(stem) = relative
@@ -120,6 +127,9 @@ fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
         if !path.is_file() {
             return Ok(false);
         }
+        // A pack written by a version that appended to it without renaming still
+        // disagrees with its name, so the file is checked against it rather than
+        // trusted for existing.
         return Ok(arche_core::pack::stored_name(&path).is_ok_and(|name| name == expected));
     }
     if path.exists() {
@@ -1243,30 +1253,48 @@ fn read_ssh_file_list(stdout: &mut impl BufRead) -> Result<String> {
 /// Read a stdio listing to its `END`, with `first` (when given) already read.
 ///
 /// Each name is bounded like a name in an HTTP listing, and so is how many names
-/// one listing may carry: the names come from the other end, and the transfer
-/// holds all of them before it fetches the first record.
+/// one listing may carry, and so is the listing as a whole
+/// ([`MAX_LISTING_BODY`]): the names come from the other end, and the transfer
+/// holds all of them before it fetches the first record. Bounding a line and a
+/// count alone does not bound what this process holds - the product of the two is
+/// far more than the body an HTTP listing may bring, and the same names are held
+/// again as the listing, the queue and the set of names already seen.
 fn read_ssh_file_list_after(stdout: &mut impl BufRead, first: Option<&str>) -> Result<String> {
-    let mut names = Vec::new();
-    if let Some(first) = first {
-        if first == "END" {
-            return Ok(String::new());
-        }
-        names.push(first.to_owned());
-    }
+    read_ssh_listing(stdout, first, MAX_LISTING_BODY, "ssh fetch file list")
+}
+
+/// Read an `END`-terminated stdio listing within `bytes` bytes.
+///
+/// The line and name bounds are per name and per listing; this is what keeps a
+/// peer that sends many short names from choosing how much this process holds, the
+/// way [`MAX_LISTING_BODY`] bounds the body a listing arrives in over HTTP.
+fn read_ssh_listing(
+    stdout: &mut impl BufRead,
+    first: Option<&str>,
+    bytes: usize,
+    what: &str,
+) -> Result<String> {
+    let mut listing = String::new();
+    let mut count = 0usize;
+    let mut next = first.map(str::to_owned);
     loop {
-        let Some(name) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch file list")? else {
-            bail!("ssh fetch: connection closed while reading file list");
+        let name = match next.take() {
+            Some(name) => Some(name),
+            None => read_ssh_line(stdout, MAX_LISTED_NAME, what)?,
+        };
+        let Some(name) = name else {
+            bail!("{what}: connection closed before END");
         };
         if name == "END" {
             break;
         }
-        if names.len() >= MAX_LISTED_NAMES {
-            bail!("remote listed more than {MAX_LISTED_NAMES} records");
+        if count >= MAX_LISTED_NAMES {
+            bail!("remote listed more than {MAX_LISTED_NAMES} names");
         }
-        names.push(name);
-    }
-    let mut listing = String::new();
-    for name in names {
+        if listing.len() + name.len() + 1 > bytes {
+            bail!("{what}: listing is larger than {bytes} bytes");
+        }
+        count += 1;
         listing.push_str(&name);
         listing.push('\n');
     }
@@ -1282,20 +1310,10 @@ fn ssh_fetch(
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
     stdin.flush()?;
-    let mut ref_lines = Vec::new();
-    loop {
-        let Some(line) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh fetch refs")? else {
-            bail!("ssh fetch: connection closed while reading refs");
-        };
-        if line == "END" {
-            break;
-        }
-        if ref_lines.len() >= MAX_LISTED_NAMES {
-            bail!("remote listed more than {MAX_LISTED_NAMES} branches");
-        }
-        ref_lines.push(line);
-    }
-    let refs = listed_refs(ref_lines.iter().map(String::as_str))?;
+    // A ref listing is a listing like the record one: the same bounds keep the
+    // other end from choosing how much this process holds for it.
+    let ref_listing = read_ssh_listing(&mut stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
+    let refs = listed_refs(ref_listing.lines())?;
     // The remote-tracking refs are set after the records land, not while the
     // session runs: see [`FetchStaging`].
     let branch = current_branch_only
@@ -1538,6 +1556,50 @@ mod tests {
     fn rejects_a_file_list_that_ends_without_end() {
         let mut reader = Cursor::new(b"objects/0001/record\n".to_vec());
         assert!(read_ssh_file_list(&mut reader).is_err());
+    }
+
+    /// The line bound and the name count are two limits whose product the other
+    /// end still decides, and the HTTP side bounds the same names by the body that
+    /// brings them. A listing of many short names is refused here for the same
+    /// reason: what is read is held as one listing, then queued, then checked
+    /// against the names already seen.
+    #[test]
+    fn a_listing_beyond_the_byte_budget_is_refused() {
+        let name = format!("objects/ab/cd/{}\n", "ab".repeat(32));
+        let mut text = String::new();
+        while text.len() <= 1024 {
+            text.push_str(&name);
+        }
+        text.push_str("END\n");
+        let mut reader = Cursor::new(text.into_bytes());
+        let error = read_ssh_listing(&mut reader, None, 1024, "ssh fetch file list")
+            .expect_err("a listing larger than its budget was accepted");
+        assert!(format!("{error:#}").contains("larger than"), "{error:#}");
+    }
+
+    /// A listing that fits the budget is read whole, including the first line when
+    /// the caller has already read it.
+    #[test]
+    fn a_listing_within_the_budget_is_read_whole() {
+        let text = "objects/ab/cd/first\nsymbols/ab/cd/second\nEND\n";
+        let mut reader = Cursor::new(text.as_bytes());
+        let mut already = Cursor::new(text.as_bytes());
+        let mut first = String::new();
+        already.read_line(&mut first).unwrap();
+        let listing =
+            read_ssh_listing(&mut reader, None, MAX_LISTING_BODY, "ssh fetch file list").unwrap();
+        assert_eq!(listing.lines().count(), 2);
+        let listing = read_ssh_listing(
+            &mut already,
+            Some(first.trim_end()),
+            MAX_LISTING_BODY,
+            "ssh fetch file list",
+        )
+        .unwrap();
+        assert_eq!(
+            listing, "objects/ab/cd/first\nsymbols/ab/cd/second\n",
+            "the first line the caller read was not part of the listing"
+        );
     }
 
     #[test]

@@ -1202,23 +1202,69 @@ impl Repository {
         Ok(files)
     }
 
+    /// Every record this repository can serve a transfer, under the path it is
+    /// asked for.
+    ///
+    /// A record is named after its content - objects, symbols and commits by their
+    /// hash - and a pack is only the file the records are stored in: every push
+    /// repacks, which moves the records into the pack and removes the files they
+    /// were stored under. A listing of the files on disk therefore names the pack
+    /// rather than the records inside it, and a pack's name is the hash of the
+    /// record *set* it holds, not a list of it - nothing can be asked whether one
+    /// of its records is here. What a transfer has to answer is exactly that
+    /// question, so every record is listed under its own name, loose or packed, and
+    /// served through that same path by [`Self::record_bytes`].
+    ///
+    /// Packs are not listed: a pack that is not a record of its own (one a bundle
+    /// carried) is not something a fetch can use, and the records of the pack this
+    /// repository stores are named here individually.
+    pub fn all_record_files(&self) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        for (directory, kind) in [
+            ("objects", PackKind::Object),
+            ("symbols", PackKind::Symbol),
+            ("commits", PackKind::Commit),
+        ] {
+            for hash in self.record_hashes(directory, kind)? {
+                files.push(relative_record(directory, hash));
+            }
+        }
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     /// Every symbol record this repository holds, loose or packed.
     ///
     /// The symbol store is content-addressed like the object and commit stores,
     /// so the set is the hashes of the files under `symbols/` plus the hashes the
     /// packs hold.
     fn symbol_hashes(&self) -> Result<Vec<Hash32>> {
+        Ok(self
+            .record_hashes("symbols", PackKind::Symbol)?
+            .into_iter()
+            .collect())
+    }
+
+    /// The hashes of the records of `kind` stored under `directory`, loose or in a
+    /// pack.
+    ///
+    /// A record tree is scanned for the names of the files in it, and the packs are
+    /// asked for the records of that kind they hold: a repack moves loose records
+    /// into a pack and removes them, so the files under `directory` are only the
+    /// records that happen to still be loose.
+    fn record_hashes(&self, directory: &str, kind: PackKind) -> Result<HashSet<Hash32>> {
         let mut hashes = HashSet::new();
-        for path in list_files(&self.dir.join("symbols"))? {
+        for path in list_files(&self.dir.join(directory))? {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if let Ok(hash) = SymbolHash::from_hex(name) {
-                hashes.insert(hash.0);
+            if let Ok(hash) = Hash32::from_hex(name) {
+                hashes.insert(hash);
             }
         }
-        hashes.extend(crate::pack::hashes(&self.dir, PackKind::Symbol)?);
-        Ok(hashes.into_iter().collect())
+        hashes.extend(crate::pack::hashes(&self.dir, kind)?);
+        Ok(hashes)
     }
 
     pub fn root(&self) -> &Path {
@@ -2041,7 +2087,11 @@ impl Repository {
         write_atomic(&path, &bytes, &self.tmp)?;
         for old in old_packs {
             if old != path {
-                fs::remove_file(old)?;
+                fs::remove_file(&old)?;
+                // The packs this one replaces are gone; an index cached under one
+                // of their paths holds the removed file open and can never be
+                // asked for again.
+                crate::pack::invalidate_pack(&old);
             }
         }
         for path in loose {
@@ -2082,6 +2132,12 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
+        // The file is under `named` now, and the old path no longer names it. An
+        // index cached under that path - a serving read of the pack before it was
+        // renamed - holds the file open and is never asked for again, so it goes
+        // with the path.
+        crate::pack::invalidate_pack(path);
+        crate::pack::invalidate_pack(&named);
         Ok(())
     }
 

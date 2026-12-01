@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
-use arche_core::protocol::{
-    BRANCH_NOT_FOUND, record_files, valid_record_path, validate_branch_name,
-};
+use arche_core::protocol::{BRANCH_NOT_FOUND, valid_record_path, validate_branch_name};
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Repository};
@@ -664,7 +662,7 @@ fn route(
                             }
                             repo.branch_record_files(branch)?
                         }
-                        _ => record_files(repo.dir())?,
+                        _ => repo.all_record_files()?,
                     };
                     let mut body = String::new();
                     for relative in files {
@@ -1052,7 +1050,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.flush()?;
         } else if line == "LIST" {
             let mut body = String::new();
-            for relative in record_files(repo.dir())? {
+            for relative in repo.all_record_files()? {
                 body.push_str(&relative);
                 body.push('\n');
             }

@@ -538,18 +538,16 @@ fn load_pack_index(path: &Path) -> Result<PackIndex> {
     })
 }
 
-fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
-    let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+/// Read the index of `path`, retrying while the file keeps changing under it.
+///
+/// A pack is read while another process may be replacing it: the server appends to
+/// its pack, and a transfer publishes a pack by renaming one onto its name. An
+/// index read from a file that changed while it was read is not an answer about
+/// either version, so it is read again - within a bound, because a writer that
+/// never settles is not a reader's problem to wait out.
+fn load_stable_index(path: &Path) -> Result<(PackStamp, PackIndex)> {
     for _ in 0..4 {
         let stamp = pack_stamp(path)?;
-        {
-            let cache = cache.lock().expect("pack cache poisoned");
-            if let Some((cached, index)) = cache.get(path)
-                && *cached == stamp
-            {
-                return Ok(Arc::clone(index));
-            }
-        }
         let index = match load_pack_index(path) {
             Ok(index) => index,
             Err(error) => {
@@ -565,20 +563,64 @@ fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
         if after != stamp {
             continue;
         }
-        let index = Arc::new(index);
-        cache
-            .lock()
-            .expect("pack cache poisoned")
-            .insert(path.to_path_buf(), (after, Arc::clone(&index)));
-        return Ok(index);
+        return Ok((after, index));
     }
     bail!("pack kept changing while being read: {}", path.display())
 }
 
-fn invalidate_pack(path: &Path) {
+fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
+    let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let stamp = pack_stamp(path)?;
+    {
+        let cache = cache.lock().expect("pack cache poisoned");
+        if let Some((cached, index)) = cache.get(path)
+            && *cached == stamp
+        {
+            return Ok(Arc::clone(index));
+        }
+    }
+    let (stamp, index) = load_stable_index(path)?;
+    let index = Arc::new(index);
+    let mut cache = cache.lock().expect("pack cache poisoned");
+    // An entry is a path, the index read from it and the file that index reads
+    // through. Paths move: [`append`] publishes a pack under the name its records
+    // earn, a repack replaces the packs it collected, and a collection pass removes
+    // what nothing points at - and a path that is gone is never asked for again.
+    // An entry whose file is gone can therefore never be used, while it still holds
+    // an open file, so it is dropped here: what the cache keeps is one entry per
+    // pack that is there. Callers that move a pack also drop its entry themselves
+    // ([`invalidate_pack`]); this is what keeps the ones they cannot cover - a file
+    // removed by another process, a path this build renamed itself - from adding
+    // up.
+    cache.retain(|cached, _| cached.is_file());
+    cache.insert(path.to_path_buf(), (stamp, Arc::clone(&index)));
+    drop(cache);
+    Ok(index)
+}
+
+/// Drop the cache entry of `path`, with the open file it holds.
+///
+/// A pack's path changes when it is published under the name its records earn and a
+/// repack replaces the packs it collected. The entry goes where the path stops
+/// being the file the index was read from.
+pub(crate) fn invalidate_pack(path: &Path) {
     if let Some(cache) = PACK_CACHE.get() {
         cache.lock().expect("pack cache poisoned").remove(path);
     }
+}
+
+/// The paths the pack cache holds an index for.
+#[cfg(test)]
+pub(crate) fn cached_paths() -> Vec<PathBuf> {
+    let Some(cache) = PACK_CACHE.get() else {
+        return Vec::new();
+    };
+    cache
+        .lock()
+        .expect("pack cache poisoned")
+        .keys()
+        .cloned()
+        .collect()
 }
 
 /// Domain separator of a pack name, so a name cannot be confused with the hash of
@@ -620,8 +662,14 @@ fn set_name(entries: impl Iterator<Item = (PackKind, Hash32)>) -> Hash32 {
 /// Reading a pack's name is reading its tail index, not its records, so this is
 /// cheap enough to check the name of a pack a listing names against the pack
 /// stored here.
+///
+/// The index is not taken from the cache [`contains`], [`find`] and [`hashes`]
+/// read packs through. What is named here is a file that is about to stop being
+/// that path's file - the temporary file [`append`] publishes, the pack a transfer
+/// staged - and the answer is wanted once; an entry keyed by such a path would hold
+/// the file open and never be asked for again, and `append` runs after every push.
 pub fn stored_name(path: &Path) -> Result<Hash32> {
-    let index = pack_index(path)?;
+    let (_, index) = load_stable_index(path)?;
     Ok(set_name(
         index.entries.iter().map(|entry| (entry.kind, entry.hash)),
     ))
@@ -903,6 +951,95 @@ mod tests {
         assert_eq!(
             find(dir.path(), PackKind::Commit, second.hash).unwrap(),
             Some(second.payload)
+        );
+    }
+
+    /// Naming a pack answers a question about a file that is about to stop being
+    /// that path's file - the temporary file `append` publishes, the pack a
+    /// transfer staged - and the answer is wanted once. Caching it would leave an
+    /// entry, and the file it holds open, keyed by a path nothing asks for again;
+    /// `append` runs after every push.
+    #[test]
+    fn naming_a_pack_does_not_put_its_path_in_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let first = record(PackKind::Commit, b"commit-one");
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&first)));
+        assert_eq!(
+            stored_name(&path).unwrap(),
+            record_set_name(std::slice::from_ref(&first))
+        );
+        let cached = cached_paths();
+        assert!(
+            !cached.contains(&path),
+            "naming a pack cached the path it was read from: {cached:?}"
+        );
+    }
+
+    /// A pack that is appended to is published under the name its records earn and
+    /// the pack it replaces is removed. The index a reader cached under the old path
+    /// holds the removed file open and can never be asked for again, so the entry
+    /// goes with the path.
+    #[test]
+    fn an_appended_pack_leaves_no_entry_for_the_path_it_replaced() {
+        let dir = TempDir::new().unwrap();
+        let first = record(PackKind::Commit, b"commit-one");
+        let second = record(PackKind::Commit, b"commit-two");
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let path = packs.join("start.pack");
+        fs::write(&path, encode_indexed(std::slice::from_ref(&first))).unwrap();
+        // A serving read, which is what fills the cache.
+        find(dir.path(), PackKind::Commit, first.hash).unwrap();
+        assert!(cached_paths().contains(&path), "the pack was never cached");
+        let tmp = dir.path().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let temp = tmp.join("write-test.tmp");
+
+        append(&path, std::slice::from_ref(&second), &temp).unwrap();
+
+        let named = packs.join(format!(
+            "{}.pack",
+            record_set_name(&[first, second]).to_hex()
+        ));
+        assert!(
+            named.is_file(),
+            "the appended pack is not under the name its records earn"
+        );
+        assert!(
+            !path.exists(),
+            "the pack the append replaced is still there"
+        );
+        let cached = cached_paths();
+        assert!(
+            !cached.contains(&path),
+            "the pack that was replaced stayed in the pack cache: {cached:?}"
+        );
+    }
+
+    /// A path a pack is no longer stored under can never be asked for again, so the
+    /// entry it left - and the file that entry holds open - is dropped the next time
+    /// the cache takes an index in.
+    #[test]
+    fn an_entry_for_a_pack_that_is_gone_does_not_stay_in_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let first = record(PackKind::Commit, b"commit-one");
+        let second = record(PackKind::Commit, b"commit-two");
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let gone = packs.join("gone.pack");
+        fs::write(&gone, encode_indexed(std::slice::from_ref(&first))).unwrap();
+        find(dir.path(), PackKind::Commit, first.hash).unwrap();
+        assert!(cached_paths().contains(&gone), "the pack was never cached");
+        fs::remove_file(&gone).unwrap();
+
+        let other = packs.join("other.pack");
+        fs::write(&other, encode_indexed(std::slice::from_ref(&second))).unwrap();
+        find(dir.path(), PackKind::Commit, second.hash).unwrap();
+
+        let cached = cached_paths();
+        assert!(
+            !cached.contains(&gone),
+            "a pack that is not on disk is still in the cache: {cached:?}"
         );
     }
 

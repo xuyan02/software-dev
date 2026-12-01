@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -994,7 +994,8 @@ fn a_fetch_does_not_trust_a_pack_name_its_records_do_not_earn() {
     let url = format!("http://{address}/repo");
     let repo = open_with_remote(temp.path(), &url);
     // A pack stored under that name that holds other records: the name says
-    // nothing about what is under it.
+    // nothing about what is under it, so a file with the listed name is not
+    // evidence that the listing's records are here.
     let other = TempDir::new().unwrap();
     let other_repo = Repository::init(other.path()).unwrap();
     other_repo
@@ -1011,6 +1012,16 @@ fn a_fetch_does_not_trust_a_pack_name_its_records_do_not_earn() {
         name,
         "the test built the same record set twice"
     );
+    let local = repo.dir().join("packs").join(format!("{name}.pack"));
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::copy(&other_packs[0], &local).unwrap();
+    assert_eq!(
+        arche_core::pack::stored_name(&local).unwrap().to_hex(),
+        arche_core::pack::stored_name(&other_packs[0])
+            .unwrap()
+            .to_hex(),
+        "the local pack under the listed name does not hold the other records"
+    );
 
     arche_client::fetch(&repo).unwrap();
 
@@ -1023,4 +1034,90 @@ fn a_fetch_does_not_trust_a_pack_name_its_records_do_not_earn() {
             "the fetch skipped the pack the listing named because a file had its name"
         );
     }
+}
+
+/// A remote that answers one listing, serves `served` for every record it is asked
+/// for, and counts the records it was asked for.
+fn counting_remote(listing: String, served: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let counter = Arc::clone(&asked);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let counter = Arc::clone(&counter);
+            let listing = listing.clone();
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                    ("200 OK", Vec::new())
+                } else if path.ends_with("/files") {
+                    ("200 OK", listing.into_bytes())
+                } else if path.contains("/files/") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", served)
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, asked)
+}
+
+/// What a transfer has to answer is "do I have these records", and a record's name
+/// says that for the record: a second fetch of records that are already here
+/// carries nothing at all. A repository that committed anything holds more than the
+/// remote does, so a listing that named the pack holding those records - whose name
+/// is the whole set it holds - could never answer that question, and every fetch
+/// would carry the remote's whole pack again.
+#[test]
+fn a_second_fetch_of_the_same_records_carries_nothing() {
+    let temp = TempDir::new().unwrap();
+    let (address, asked) = counting_remote(
+        format!("{}\n", served_record()),
+        SERVED_TEXT.as_bytes().to_vec(),
+    );
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    arche_client::fetch(&repo).unwrap();
+    let carried = asked.load(Ordering::SeqCst);
+    assert_eq!(carried, 1, "the first fetch did not carry the record");
+    let hash = Hash32::from_hex(served_record().rsplit('/').next().unwrap()).unwrap();
+    assert!(
+        repo.has_packed_record(arche_core::pack::PackKind::Symbol, hash)
+            .unwrap(),
+        "the record the remote served is not here"
+    );
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        carried,
+        "a fetch carried records that are already here"
+    );
 }
