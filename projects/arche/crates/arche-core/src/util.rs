@@ -40,18 +40,39 @@ pub fn unique_session_id(prefix: &str) -> String {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
+    write_atomic_with(path, tmp_dir, |file| {
+        file.write_all(bytes)
+            .with_context(|| format!("write temporary file for {}", path.display()))
+    })
+}
+
+/// Publish `path` from a whole file built by `fill`.
+///
+/// The file is written under `tmp_dir` and then renamed onto `path`, so a reader
+/// sees either the old file or the new one, and a write that fails or is killed
+/// halfway leaves the old file in place instead of a truncated one. This is the
+/// form to use when the content is too large to hold in memory at once: `fill`
+/// writes it straight to the temporary file.
+pub fn write_atomic_with<F>(path: &Path, tmp_dir: &Path, fill: F) -> Result<()>
+where
+    F: FnOnce(&mut fs::File) -> Result<()>,
+{
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
     fs::create_dir_all(tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
     let temp = unique_tmp_path(tmp_dir, "write");
-    {
-        let mut file = fs::File::create(&temp)
-            .with_context(|| format!("create temporary file {}", temp.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("write temporary file {}", temp.display()))?;
-        file.sync_all().ok();
+    let filled = fs::File::create(&temp)
+        .with_context(|| format!("create temporary file {}", temp.display()))
+        .and_then(|mut file| {
+            fill(&mut file)?;
+            file.sync_all().ok();
+            Ok(())
+        });
+    if let Err(error) = filled {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
     }
     match fs::rename(&temp, path) {
         Ok(()) => Ok(()),

@@ -1,12 +1,12 @@
 //! Wire-level helpers shared by the Arche client and server.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use crate::hash::CommitHash;
-use crate::util::list_files;
+use crate::util::{list_files, write_atomic};
 
 /// Every immutable record file in a repository, relative to its `.arche`
 /// directory and sorted.
@@ -78,11 +78,31 @@ pub fn write_ref_file(base: &Path, name: &str, hash: CommitHash) -> Result<()> {
         bail!("refusing to write ref {name}: not a ref path");
     }
     let path = base.join(name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, format!("{}\n", hash.to_hex()))?;
-    Ok(())
+    write_atomic(
+        &path,
+        format!("{}\n", hash.to_hex()).as_bytes(),
+        &tmp_dir(base),
+    )
+}
+
+/// Point `HEAD` at the text it holds (`ref: refs/heads/<branch>`).
+///
+/// `HEAD` is published the same way as a ref: a process killed or a disk that
+/// fails mid-write leaves the previous `HEAD` in place. A truncated `HEAD` is
+/// not recoverable from anything else in the repository, and
+/// [`crate::repo::Repository::current_branch`] - which every branch-relative
+/// command goes through - fails on it, so there is no state to fall back to.
+pub fn write_head_file(base: &Path, text: &str) -> Result<()> {
+    write_atomic(&base.join("HEAD"), text.as_bytes(), &tmp_dir(base))
+}
+
+/// Where a whole-file publish stages its temporary file.
+///
+/// A single directory below `.arche` and not next to the target: a temporary
+/// name beside `refs/heads/<branch>` would be read as a ref of its own, and one
+/// beside a pack as a pack.
+fn tmp_dir(base: &Path) -> PathBuf {
+    base.join("tmp")
 }
 
 pub fn read_ref_file(base: &Path, name: &str) -> Result<CommitHash> {
@@ -165,6 +185,30 @@ mod tests {
 
         assert!(read_ref_file(temp.path(), "refs/heads/../../HEAD").is_err());
         assert!(read_ref_file(temp.path(), "HEAD").is_err());
+    }
+
+    /// A ref is published whole: a write that cannot finish leaves the previous
+    /// value readable instead of a truncated file that every command reading the
+    /// ref fails on.
+    #[test]
+    fn a_failed_ref_write_leaves_the_previous_value() {
+        let temp = TempDir::new().unwrap();
+        let old = CommitHash::from_hex(&"ab".repeat(32)).unwrap();
+        let new = CommitHash::from_hex(&"cd".repeat(32)).unwrap();
+        write_ref_file(temp.path(), "refs/heads/main", old).unwrap();
+        // The temporary area a publish stages its file in is unusable, so the
+        // rename cannot happen.
+        fs::remove_dir_all(temp.path().join("tmp")).unwrap();
+        fs::write(temp.path().join("tmp"), b"not a directory").unwrap();
+
+        write_ref_file(temp.path(), "refs/heads/main", new)
+            .expect_err("a ref was published without a temporary area");
+
+        assert_eq!(
+            read_ref_file(temp.path(), "refs/heads/main").unwrap(),
+            old,
+            "a failed ref write changed the ref in place"
+        );
     }
 
     #[test]

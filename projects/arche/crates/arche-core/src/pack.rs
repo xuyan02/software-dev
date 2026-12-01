@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 
 use crate::hash::{CommitHash, Hash32};
+use crate::util::write_atomic_with;
 
 pub const PACK_MAGIC: &[u8; 4] = b"PAK2";
 /// Legacy transport format; still accepted by `decode`.
@@ -595,20 +596,27 @@ fn write_record(file: &mut File, record: &PackRecord) -> Result<u64> {
     Ok(offset)
 }
 
-/// Append records by overwriting the old tail index.
+/// Append records by publishing a new pack with an extended tail index.
 ///
-/// New records are written at the old index offset, followed by a newly sorted
-/// index and footer. Duplicate `(kind, hash)` entries point at the newest
-/// record. The pack file name is not changed; callers that care about the
-/// content-addressed file name should repack afterwards.
-pub fn append(path: &Path, records: &[PackRecord]) -> Result<()> {
+/// The new content is written to `tmp` and renamed onto `path`, so a reader sees
+/// either the pack as it was or the pack with the new records - never the state
+/// between the two. It cannot be written in place: the old tail index is the end
+/// of the bytes a reader is looking at, and rewriting it under a reader made
+/// [`read_indexed_index`] read record bytes as index entries, which is an error
+/// no retry can recover from ([`pack_index`] only retries when the file changed,
+/// and an in-place append changes `mtime` and `len` at moments of its own).
+///
+/// Duplicate `(kind, hash)` entries point at the newest record. The pack file
+/// name is not changed; callers that care about the content-addressed file name
+/// should repack afterwards.
+pub fn append(path: &Path, records: &[PackRecord], tmp: &Path) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let len = file.metadata()?.len();
+    let mut source = File::open(path)?;
+    let len = source.metadata()?.len();
     let mut header = [0u8; 9];
-    file.read_exact(&mut header)?;
+    source.read_exact(&mut header)?;
     if &header[..4] != PACK_MAGIC {
         bail!("invalid pack magic");
     }
@@ -620,9 +628,9 @@ pub fn append(path: &Path, records: &[PackRecord]) -> Result<()> {
     if len < (9 + INDEX_FOOTER_SIZE) as u64 {
         bail!("indexed pack is too short");
     }
-    file.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
+    source.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
     let mut footer = [0u8; INDEX_FOOTER_SIZE];
-    file.read_exact(&mut footer)?;
+    source.read_exact(&mut footer)?;
     if &footer[..4] != INDEX_FOOTER_MAGIC || footer[4] != INDEX_FOOTER_VERSION {
         bail!("invalid pack index footer");
     }
@@ -640,45 +648,51 @@ pub fn append(path: &Path, records: &[PackRecord]) -> Result<()> {
         bail!("pack index bounds are inconsistent");
     }
 
-    file.seek(SeekFrom::Start(index_offset))?;
+    source.seek(SeekFrom::Start(index_offset))?;
     let mut index_bytes = vec![0u8; index_len];
-    file.read_exact(&mut index_bytes)?;
+    source.read_exact(&mut index_bytes)?;
     let mut entries = BTreeMap::new();
     for entry in index_bytes.chunks_exact(INDEX_ENTRY_SIZE) {
         let entry = decode_index_entry(entry)?;
         entries.insert(entry.key(), entry);
     }
 
-    file.seek(SeekFrom::Start(index_offset))?;
-    for record in records {
-        let offset = write_record(&mut file, record)?;
-        let entry = IndexEntry {
-            kind: record.kind,
-            hash: record.hash,
-            offset,
-        };
-        entries.insert(entry.key(), entry);
-    }
-    let new_index_offset = file.stream_position()?;
-    let entries = entries.into_values().collect::<Vec<_>>();
-    for entry in &entries {
-        let mut bytes = Vec::with_capacity(INDEX_ENTRY_SIZE);
-        encode_index_entry(&mut bytes, *entry);
-        file.write_all(&bytes)?;
-    }
-    file.write_all(INDEX_FOOTER_MAGIC)?;
-    file.write_all(&[INDEX_FOOTER_VERSION])?;
-    file.write_all(&new_index_offset.to_le_bytes())?;
-    file.write_all(&(entries.len() as u32).to_le_bytes())?;
-    let end = file.stream_position()?;
-    file.set_len(end)?;
-
     let new_count = old_count
         .checked_add(records.len())
         .context("pack record count overflow")?;
-    file.seek(SeekFrom::Start(5))?;
-    file.write_all(&(new_count as u32).to_le_bytes())?;
-    file.flush()?;
+    let new_count =
+        u32::try_from(new_count).context("pack holds more records than a pack can name")?;
+    write_atomic_with(path, tmp, |file| {
+        // The header and the record section are copied as they are; everything
+        // that follows the old index offset is rebuilt below.
+        source.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut (&mut source).take(index_offset), file)?;
+        for record in records {
+            let offset = write_record(file, record)?;
+            let entry = IndexEntry {
+                kind: record.kind,
+                hash: record.hash,
+                offset,
+            };
+            entries.insert(entry.key(), entry);
+        }
+        let new_index_offset = file.stream_position()?;
+        let entries = entries.into_values().collect::<Vec<_>>();
+        for entry in &entries {
+            let mut bytes = Vec::with_capacity(INDEX_ENTRY_SIZE);
+            encode_index_entry(&mut bytes, *entry);
+            file.write_all(&bytes)?;
+        }
+        let index_count = u32::try_from(entries.len())
+            .context("pack index has more entries than a footer can name")?;
+        file.write_all(INDEX_FOOTER_MAGIC)?;
+        file.write_all(&[INDEX_FOOTER_VERSION])?;
+        file.write_all(&new_index_offset.to_le_bytes())?;
+        file.write_all(&index_count.to_le_bytes())?;
+        file.seek(SeekFrom::Start(5))?;
+        file.write_all(&new_count.to_le_bytes())?;
+        Ok(())
+    })?;
     invalidate_pack(path);
     Ok(())
 }
@@ -788,12 +802,12 @@ mod tests {
     }
 
     #[test]
-    fn append_overwrites_the_old_index_and_keeps_both_records() {
+    fn append_keeps_both_records() {
         let first = record(PackKind::Object, b"first");
         let second = record(PackKind::Object, b"second");
         let dir = TempDir::new().unwrap();
         let path = write_pack(&dir, &encode_indexed(&[first.clone()]));
-        append(&path, &[second.clone()]).unwrap();
+        append(&path, &[second.clone()], &dir.path().join("tmp")).unwrap();
 
         let bytes = fs::read(&path).unwrap();
         let decoded = decode(&bytes).unwrap();
@@ -812,6 +826,51 @@ mod tests {
         );
     }
 
+    /// The tail index of the pack being appended to is the end of the bytes a
+    /// reader is looking at, so it may not be overwritten under one: the new
+    /// content is published under the same name by rename. A reader that opened
+    /// the pack before the append therefore still holds a whole pack.
+    #[test]
+    fn append_publishes_a_new_pack_instead_of_rewriting_the_open_one() {
+        let first = record(PackKind::Object, b"first");
+        let second = record(PackKind::Object, b"second");
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &encode_indexed(&[first]));
+        let mut held = File::open(&path).unwrap();
+
+        append(&path, &[second], &dir.path().join("tmp")).unwrap();
+
+        let mut opened_before = Vec::new();
+        held.read_to_end(&mut opened_before).unwrap();
+        assert_eq!(
+            decode(&opened_before).unwrap().len(),
+            1,
+            "the append rewrote the pack a reader already had open"
+        );
+        assert_eq!(decode(&fs::read(&path).unwrap()).unwrap().len(), 2);
+    }
+
+    /// The publish either replaces the pack or leaves it alone: a temporary area
+    /// that cannot be used fails the append before the pack is touched.
+    #[test]
+    fn a_failed_append_leaves_the_pack_it_was_given() {
+        let first = record(PackKind::Object, b"first");
+        let second = record(PackKind::Object, b"second");
+        let dir = TempDir::new().unwrap();
+        let path = write_pack(&dir, &encode_indexed(&[first]));
+        let before = fs::read(&path).unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"a file where the temporary area should be").unwrap();
+
+        append(&path, &[second], &blocked).expect_err("append published without a temporary area");
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "a failed append changed the pack in place"
+        );
+    }
+
     #[test]
     fn append_makes_a_duplicate_key_point_at_the_new_record() {
         let old = PackRecord {
@@ -826,7 +885,7 @@ mod tests {
         };
         let dir = TempDir::new().unwrap();
         let path = write_pack(&dir, &encode_indexed(&[old]));
-        append(&path, &[new]).unwrap();
+        append(&path, &[new], &dir.path().join("tmp")).unwrap();
 
         assert_eq!(
             find(dir.path(), PackKind::Object, Hash32::sha256(b"same-key"))

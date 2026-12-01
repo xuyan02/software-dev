@@ -532,7 +532,7 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     if !comments.status().is_success() {
         bail!("push comments: HTTP {}", comments.status());
     }
-    repo.replace_comments(&comments.bytes()?)?;
+    repo.replace_comments(&read_http_body(comments, "push comments")?)?;
     Ok(())
 }
 
@@ -685,6 +685,66 @@ fn branch_records_present(
 /// repacks continuously cannot turn a fetch into a loop.
 const MAX_RELISTS: usize = 4;
 
+/// The largest body the client accepts from the other end.
+///
+/// Every framed answer declares its length - `OK <len>` on stdio, a
+/// `Content-Length` over HTTP - and that length belongs to the other end: a
+/// server whose framing is buggy, an older version, a proxy that rewrites a
+/// response or a corrupted stream can name an amount unrelated to the bytes that
+/// follow. The declared number must not become an allocation before it is
+/// bounded: over-allocating either waits for bytes that never come, or fails the
+/// allocation, and an allocation failure in Rust aborts the process - no error is
+/// returned, so `FetchStaging::drop` never runs and the staging area and its
+/// lease stay behind until a later `sweep_incoming`.
+///
+/// The limit is the one the server puts on a request body
+/// (`MAX_REQUEST_BODY`), because one push bundle is the largest thing the two
+/// sides exchange.
+const MAX_RESPONSE_BODY: usize = 128 * 1024 * 1024;
+
+/// Read the body declared by an `OK <len>` line.
+///
+/// `declared` is the other end's number, so it is bounded before it is turned
+/// into an allocation; the device then has to deliver all of it, because the
+/// declared length frames everything the session reads after the body.
+fn read_ssh_declared(stdout: &mut impl Read, declared: &str, what: &str) -> Result<Vec<u8>> {
+    let len: usize = declared
+        .trim()
+        .parse()
+        .with_context(|| format!("{what}: invalid byte count {declared:?}"))?;
+    if len > MAX_RESPONSE_BODY {
+        bail!("{what}: declared {len} bytes, more than {MAX_RESPONSE_BODY}");
+    }
+    let mut bytes = vec![0u8; len];
+    stdout
+        .read_exact(&mut bytes)
+        .with_context(|| format!("{what}: expected {len} bytes"))?;
+    Ok(bytes)
+}
+
+/// Read an HTTP response body, bounding what the response declares as well as
+/// what it actually delivers.
+///
+/// `take` is what bounds a response whose declared length is missing or wrong:
+/// the bytes that arrive are counted, and a body over the limit is refused
+/// instead of being read into memory.
+fn read_http_body(response: reqwest::blocking::Response, what: &str) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > MAX_RESPONSE_BODY as u64
+    {
+        bail!("{what}: declared {len} bytes, more than {MAX_RESPONSE_BODY}");
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_RESPONSE_BODY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("{what}: read response body"))?;
+    if bytes.len() > MAX_RESPONSE_BODY {
+        bail!("{what}: body is larger than {MAX_RESPONSE_BODY} bytes");
+    }
+    Ok(bytes)
+}
+
 /// Take one fresh listing, after a pack name turned out to be gone.
 ///
 /// Running out of the budget is a failed transfer, never a dropped name: what the
@@ -819,14 +879,14 @@ fn http_fetch(
                 }
                 bail!("fetch {relative}: HTTP {}", response.status());
             }
-            let bytes = response.bytes()?;
+            let bytes = read_http_body(response, &format!("fetch {relative}"))?;
             staging.stage(&relative, &bytes)?;
             downloaded = true;
         }
     }
     let comments = client.get(format!("{base}/comments")).send()?;
     let comments = if comments.status().is_success() {
-        Some(comments.bytes()?)
+        Some(read_http_body(comments, "fetch comments")?)
     } else if comments.status() == reqwest::StatusCode::NOT_FOUND {
         None
     } else {
@@ -922,9 +982,7 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         .trim()
         .strip_prefix("OK ")
         .with_context(|| format!("ssh push comments: {header}"))?;
-    let len: usize = len.parse()?;
-    let mut bytes = vec![0u8; len];
-    stdout.read_exact(&mut bytes)?;
+    let bytes = read_ssh_declared(&mut stdout, len, "ssh push comments")?;
     repo.replace_comments(&bytes)?;
     drop(stdin);
     let _ = child.wait();
@@ -1068,9 +1126,7 @@ fn ssh_fetch(
                 }
                 bail!("ssh fetch {relative}: {header}");
             };
-            let len: usize = len.parse()?;
-            let mut bytes = vec![0u8; len];
-            stdout.read_exact(&mut bytes)?;
+            let bytes = read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
             staging.stage(&relative, &bytes)?;
             downloaded = true;
         }
@@ -1085,9 +1141,7 @@ fn ssh_fetch(
         .trim()
         .strip_prefix("OK ")
         .with_context(|| format!("ssh fetch source: {header}"))?;
-    let len: usize = len.parse()?;
-    let mut bytes = vec![0u8; len];
-    stdout.read_exact(&mut bytes)?;
+    let bytes = read_ssh_declared(&mut stdout, len, "ssh fetch source")?;
     let source = if bytes.is_empty() {
         None
     } else {
@@ -1103,9 +1157,7 @@ fn ssh_fetch(
         .trim()
         .strip_prefix("OK ")
         .with_context(|| format!("ssh fetch comments: {header}"))?;
-    let len: usize = len.parse()?;
-    let mut comments = vec![0u8; len];
-    stdout.read_exact(&mut comments)?;
+    let comments = read_ssh_declared(&mut stdout, len, "ssh fetch comments")?;
     // The session is done before the guard is taken: waiting on the remote must
     // not be part of the critical section a collection pass queues on.
     drop(stdin);

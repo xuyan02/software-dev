@@ -628,3 +628,93 @@ fn a_fetch_does_not_read_a_server_error_as_a_repacked_pack() {
         "the transfer hid the server's answer: {error:#}"
     );
 }
+
+/// A remote whose record answer declares a body far larger than the client
+/// accepts, and then sends nothing.
+///
+/// The declared length is the other end's number: a peer whose framing is buggy,
+/// an older version, a proxy that rewrites the response or a corrupted stream can
+/// name an amount unrelated to the bytes that follow. Reading it as the size to
+/// allocate either waits for bytes that never come or fails the allocation, which
+/// in Rust aborts the process instead of returning the error that discards the
+/// staging area.
+fn oversized_record_remote(declared: u64) -> SocketAddr {
+    let record = served_record();
+    let listing = format!("{record}\n");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let record = record.clone();
+            let listing = listing.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                if path.ends_with(&record) {
+                    // The declared body is never sent.
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                    );
+                } else if path.ends_with("/files") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        listing.len()
+                    );
+                    let _ = stream.write_all(listing.as_bytes());
+                } else if path.ends_with("/refs") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+        }
+    });
+    address
+}
+
+/// A body the remote declares is bounded before it becomes an allocation, the
+/// same way the server bounds what a client declares: the fetch fails with the
+/// limit instead of waiting for a size the remote chose, and the staging area is
+/// reclaimed because the failure is an error, not an aborted process.
+#[test]
+fn a_declared_body_beyond_the_limit_is_refused_before_it_is_allocated() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let address = oversized_record_remote(64 * 1024 * 1024 * 1024);
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    let error = arche_client::fetch(&repo).expect_err("an unbounded body was accepted");
+
+    assert!(
+        format!("{error:#}").contains("more than"),
+        "the transfer trusted the declared length: {error:#}"
+    );
+    let staged = std::fs::read_dir(repo.dir().join("incoming"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(staged, 0, "the refused transfer left a staging area");
+}

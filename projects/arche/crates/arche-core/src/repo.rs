@@ -28,7 +28,8 @@ use crate::object::{
 use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{
-    read_ref_file, refs_under, valid_record_path, validate_branch_name, write_ref_file,
+    read_ref_file, refs_under, valid_record_path, validate_branch_name, write_head_file,
+    write_ref_file,
 };
 use crate::refs::StringRefList;
 use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
@@ -959,8 +960,14 @@ impl Repository {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         lines.push(format!("remote={remote}"));
-        fs::write(path, format!("{}\n", lines.join("\n")))?;
-        Ok(())
+        // `config` is read on every open, so it is published whole like a ref: a
+        // process killed mid-write would otherwise leave a config that no longer
+        // names its remote.
+        write_atomic(
+            &path,
+            format!("{}\n", lines.join("\n")).as_bytes(),
+            &self.tmp,
+        )
     }
 
     /// Point a ref at a commit. Used by the remote client.
@@ -970,8 +977,7 @@ impl Repository {
 
     /// Make `branch` the current branch without changing its commit.
     pub fn set_head(&self, branch: &str) -> Result<()> {
-        fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
-        Ok(())
+        write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))
     }
 
     /// Read a commit by hash. Used by the remote client.
@@ -1722,7 +1728,7 @@ impl Repository {
         if !legacy && pack_files.len() == 1 && crate::pack::is_indexed(&pack_files[0])? {
             let (loose_records, loose_files) = self.collect_loose_records()?;
             if !loose_records.is_empty() {
-                crate::pack::append(&pack_files[0], &loose_records)?;
+                crate::pack::append(&pack_files[0], &loose_records, &self.tmp)?;
                 for path in loose_files {
                     fs::remove_file(path)?;
                 }
@@ -2460,7 +2466,7 @@ impl Repository {
             // worktree already hold its snapshot - local changes included - and the
             // checkout only moves the name HEAD points at.
             write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
-            fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
+            write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))?;
             return Ok(());
         }
         let head = self.head_snapshot()?;
@@ -2468,7 +2474,7 @@ impl Repository {
             bail!("index or worktree has local changes; commit or reset first");
         }
         write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
-        fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
+        write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))?;
         let snapshot = Snapshot::from_entries(commit.objects);
         self.write_snapshot(SnapshotName::Index, &snapshot)?;
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
@@ -6937,9 +6943,9 @@ impl Repository {
         if let Some(remote_url) = &self.remote_url {
             config.push_str(&format!("remote={remote_url}\n"));
         }
-        fs::write(self.dir.join("config"), config).with_context(|| "write Arche config")?;
-        fs::write(self.dir.join("HEAD"), format!("ref: {MAIN_REF}\n"))
-            .with_context(|| "write HEAD")?;
+        write_atomic(&self.dir.join("config"), config.as_bytes(), &self.tmp)
+            .with_context(|| "write Arche config")?;
+        write_head_file(&self.dir, &format!("ref: {MAIN_REF}\n")).with_context(|| "write HEAD")?;
 
         let technical_name = self.intern("technical")?;
         let requirements_name = self.intern("requirement")?;
