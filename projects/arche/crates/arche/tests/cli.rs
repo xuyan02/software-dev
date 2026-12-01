@@ -2898,3 +2898,69 @@ fn a_push_session_that_ends_before_its_refs_leaves_no_staging_area() {
         "the abandoned push session left its records behind"
     );
 }
+
+/// One `REFSET` block is one ref update, like the `PUT refs` and `BUNDLE` a push
+/// uses: a block whose second ref is refused must not leave the first one moved,
+/// because the client is told the block failed and has no way to learn which of
+/// its refs the remote took.
+#[test]
+fn a_refset_block_moves_all_its_refs_or_none_of_them() {
+    let temp = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let output = arche().current_dir(temp.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    arche().arg("init").arg(temp.path()).output().unwrap();
+    let base = fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    run(&["create", "technical-system", "--name", "app"]);
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "second", "--author", "tester"]);
+    let tip = fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_ne!(base, tip, "the second commit did not move the branch");
+    run(&["branch", "create", "other"]);
+
+    let mut server = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+
+    // The first ref would move `main` back to `base`; the second is stale, so the
+    // block as a whole is refused.
+    writeln!(stdin, "REFSET").unwrap();
+    writeln!(stdin, "main\t{tip}\t{base}\t1").unwrap();
+    writeln!(stdin, "other\t{base}\t{tip}").unwrap();
+    writeln!(stdin, "END").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.starts_with("ERR"), "{line}");
+    drop(stdin);
+    let _ = server.wait();
+
+    assert_eq!(
+        fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
+            .unwrap()
+            .trim(),
+        tip,
+        "a refused ref block moved the ref before the one that was refused"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join(".arche/refs/heads/other"))
+            .unwrap()
+            .trim(),
+        tip,
+        "the refused ref block moved its second ref"
+    );
+}

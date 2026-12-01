@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
-use arche_core::protocol::{BRANCH_NOT_FOUND, valid_record_path, validate_branch_name};
+use arche_core::protocol::{
+    BRANCH_NOT_FOUND, LISTING_PAGE_BYTES, listing_page, valid_record_path, validate_branch_name,
+};
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Repository};
@@ -530,11 +532,12 @@ fn route(
             let repo = Repository::open(&repo_path)?;
             match (method, rest) {
                 ("GET", "refs") => {
+                    // One read per ref, and a branch another client deletes while
+                    // the listing is made is a branch this listing does not have:
+                    // see `Repository::branch_refs`.
                     let mut body = String::new();
-                    for branch in repo.branch_list()? {
-                        let path = repo.dir().join("refs/heads").join(&branch);
-                        let hash = fs::read_to_string(path)?;
-                        body.push_str(&format!("{branch}\t{}\n", hash.trim()));
+                    for (branch, hash) in repo.branch_refs()? {
+                        body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
                     }
                     Ok(("200 OK", body.into_bytes()))
                 }
@@ -640,11 +643,23 @@ fn route(
                 ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
                 ("PUT", "comments") => Ok(("200 OK", repo.import_comments(&request.body, false)?)),
                 ("GET", "files") => {
-                    let branch = request.path.split_once('?').and_then(|(_, query)| {
-                        query
-                            .split('&')
-                            .find_map(|pair| pair.strip_prefix("branch="))
-                    });
+                    let query = request
+                        .path
+                        .split_once('?')
+                        .map(|(_, query)| query)
+                        .unwrap_or("");
+                    let branch = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("branch="));
+                    // `after=` is what a client that pages asks with, and an empty
+                    // cursor is the first page: the answer then says whether the
+                    // listing goes on. A request without it is a client that reads
+                    // one listing, so it is answered with the whole listing, as
+                    // before.
+                    let after = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("after="));
+                    let after = after.map(|after| (!after.is_empty()).then_some(after));
                     let files = match branch {
                         Some(branch) if !branch.is_empty() => {
                             // The branch name becomes `refs/heads/{branch}` on the
@@ -664,11 +679,24 @@ fn route(
                         }
                         _ => repo.all_record_files()?,
                     };
-                    let mut body = String::new();
-                    for relative in files {
-                        body.push_str(&relative);
-                        body.push('\n');
-                    }
+                    let body = match after {
+                        Some(after) => {
+                            listing_page(
+                                files.iter().map(String::as_str),
+                                after,
+                                LISTING_PAGE_BYTES,
+                            )
+                            .0
+                        }
+                        None => {
+                            let mut body = String::new();
+                            for relative in files {
+                                body.push_str(&relative);
+                                body.push('\n');
+                            }
+                            body
+                        }
+                    };
                     Ok(("200 OK", body.into_bytes()))
                 }
                 (method, relative) if relative.starts_with("files/") => {
@@ -1012,12 +1040,52 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.flush()?;
         } else if line == "REFS" {
             let mut body = String::new();
-            for branch in repo.branch_list()? {
-                let path = repo.dir().join("refs/heads").join(&branch);
-                let hash = fs::read_to_string(path)?;
-                body.push_str(&format!("{branch}\t{}\n", hash.trim()));
+            // As over HTTP: one read per ref, tolerant of a branch that is deleted
+            // while the listing is made.
+            for (branch, hash) in repo.branch_refs()? {
+                body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
             }
             body.push_str("END\n");
+            output.write_all(body.as_bytes())?;
+            output.flush()?;
+        } else if let Some(rest) = line.strip_prefix("PAGELIST\t") {
+            // One page of the record listing: the names after a cursor, and
+            // whether the listing goes on. A listing names every record this
+            // repository holds, so its size belongs to the repository and not to
+            // one response: see `LISTING_PAGE_BYTES`.
+            let (branch, after) = rest.split_once('\t').unwrap_or((rest, ""));
+            let after = (!after.is_empty()).then_some(after);
+            let files = if branch.is_empty() {
+                match repo.all_record_files() {
+                    Ok(files) => files,
+                    Err(error) => {
+                        write_error(&mut output, &error)?;
+                        output.flush()?;
+                        continue;
+                    }
+                }
+            } else {
+                if let Err(error) = validate_branch_name(branch) {
+                    write_error(&mut output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+                if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
+                    writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
+                    output.flush()?;
+                    continue;
+                }
+                match repo.branch_record_files(branch) {
+                    Ok(files) => files,
+                    Err(error) => {
+                        write_error(&mut output, &error)?;
+                        output.flush()?;
+                        continue;
+                    }
+                }
+            };
+            let (body, _) =
+                listing_page(files.iter().map(String::as_str), after, LISTING_PAGE_BYTES);
             output.write_all(body.as_bytes())?;
             output.flush()?;
         } else if let Some(branch) = line.strip_prefix("LIST ") {
@@ -1128,16 +1196,17 @@ fn run_stdio(root: &Path) -> Result<()> {
             let area = session.as_ref().map(|session| session.area.clone());
             let result = {
                 let _records = repo.write_guard()?;
-                let mut result = match &area {
+                let published = match &area {
                     Some(area) => repo.publish_incoming(area).map(|_| ()),
                     None => Ok(()),
                 };
-                for (name, expected, new, force) in &updates {
-                    if result.is_ok() {
-                        result = repo.update_ref_checked(name, *expected, *new, *force);
-                    }
-                }
-                result
+                // One `REFSET` is one ref update, exactly like the `PUT refs` and
+                // `BUNDLE` a push uses: all of the block or none of it, with the
+                // journal that makes a half-written update recoverable. Applying
+                // the refs one at a time would leave a client whose second ref was
+                // refused with a remote that moved its first one and no way to
+                // learn which.
+                published.and_then(|()| repo.update_refs_transaction(&updates))
             };
             // The staging area is done with either way: published on success,
             // dropped on failure.

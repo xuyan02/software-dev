@@ -1543,6 +1543,18 @@ impl Repository {
             .collect())
     }
 
+    /// Every branch and the commit it points at, read once.
+    ///
+    /// What a ref listing reports is this pair, and the two have to come from the
+    /// same read: reading the branch names first and the ref files again is two
+    /// looks at a directory other clients are writing, so one of them can see a
+    /// branch the other cannot. [`refs_under`] tolerates a ref that is removed
+    /// while it is being read, which makes a listing of a repository that is being
+    /// written a listing of the branches it has, not a failed listing.
+    pub fn branch_refs(&self) -> Result<Vec<(String, CommitHash)>> {
+        refs_under(&self.dir, "refs/heads")
+    }
+
     pub fn incoming_path(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty() || id.contains('/') || id.contains("..") {
             bail!("invalid push id");
@@ -8714,6 +8726,30 @@ mod tests {
                 .contains(&"requirements/abc".to_string())
         );
         repo.branch_delete("requirements/abc").unwrap();
+    }
+
+    /// A ref listing answers which branches the repository has now, and another
+    /// client may delete one while the listing is made - Foundry deletes a branch
+    /// after every merge. A branch that is gone is a branch the listing does not
+    /// have, not a failed listing: a fetch that happened to run at that moment
+    /// would otherwise fail as a whole.
+    #[test]
+    fn a_ref_that_is_gone_while_it_is_listed_is_not_a_failed_listing() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("init", true).unwrap();
+        // The entry is there and the file it names is not: what a ref deleted
+        // between the directory read and the file read looks like.
+        std::os::unix::fs::symlink("removed", repo.dir().join("refs/heads/vanished")).unwrap();
+
+        assert_eq!(
+            repo.branch_refs().unwrap(),
+            vec![("main".to_owned(), head)],
+            "a ref that is gone failed the whole listing"
+        );
+        assert_eq!(repo.branch_list().unwrap(), vec!["main".to_owned()]);
     }
 
     #[test]

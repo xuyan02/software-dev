@@ -13,7 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
 use arche_core::protocol::{
-    BRANCH_NOT_FOUND, read_ref_file, record_files, valid_record_path, validate_branch_name,
+    BRANCH_NOT_FOUND, listing_cursor, read_ref_file, record_files, valid_record_path,
+    validate_branch_name,
 };
 use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::snapshot::Snapshot;
@@ -749,21 +750,20 @@ const MAX_RESPONSE_BODY: usize = 128 * 1024 * 1024;
 /// speaking the protocol, not a name to carry.
 const MAX_LISTED_NAME: usize = 4 * 1024;
 
-/// Most names one listing may carry.
+/// Most bytes one listing answer may carry.
 ///
-/// The listing is held in memory in full before the first record is fetched, and
-/// what arrives is the other end's choosing: a server that keeps naming records,
-/// or a stream that never ends, would grow this process until the allocation
-/// fails - and an allocation failure in Rust aborts, so no error is returned and
-/// [`FetchStaging::drop`] never runs. The number is what a repository of a
-/// million records needs, far past any listing a real remote sends.
-const MAX_LISTED_NAMES: usize = 1_000_000;
-
-/// Most bytes a record listing may occupy.
+/// A listing names every record the remote can serve, so how long it is belongs to
+/// the remote's repository: a clone of a big repository lists more names than a
+/// small one. This is therefore not a limit on the repositories a remote may hold -
+/// a server answers one page of a listing at a time, each bounded by
+/// [`arche_core::protocol::LISTING_PAGE_BYTES`], and the transfer fetches the
+/// records of a page before asking for the next. What is bounded here is one
+/// answer: a page, or the whole listing from a server that does not page.
 ///
-/// The count above bounds the names a listing may carry; this bounds the body
-/// that brings them, so a body whose lines are short but endless is refused
-/// before the names are read out of it.
+/// The answer comes from the other end, and this process holds it before it fetches
+/// the first record of it, so an answer over this is refused instead of being read
+/// into memory - an allocation failure in Rust aborts, no error is returned, and
+/// [`FetchStaging::drop`] never runs.
 const MAX_LISTING_BODY: usize = 64 * 1024 * 1024;
 
 /// Most bytes the remote's source URL may occupy.
@@ -887,15 +887,14 @@ fn may_relist(relative: &str, relists: &mut usize) -> Result<()> {
     Ok(())
 }
 
-/// Add the names of a fresh listing to what the transfer still has to fetch.
+/// Add the names of a listing page to what the transfer still has to fetch.
 ///
 /// A name that reached this queue once is never queued again, so a server that
 /// keeps listing the same records cannot make one transfer fetch them twice; a
 /// name that does not reach into a record tree is dropped, as in
-/// [`listed_record_paths`], because the remote chose it. What is left is bounded:
-/// one name may not be longer than [`MAX_LISTED_NAME`] and one transfer may not
-/// hold more than [`MAX_LISTED_NAMES`] of them, or the listing is refused instead
-/// of being held in memory.
+/// [`listed_record_paths`], because the remote chose it. What is left is the names
+/// of one page - bounded because the page that brought them is bounded - and one
+/// name may not be longer than [`MAX_LISTED_NAME`].
 fn extend_pending<'a>(
     pending: &mut VecDeque<String>,
     seen: &mut HashSet<String>,
@@ -907,9 +906,6 @@ fn extend_pending<'a>(
         }
         if name.len() > MAX_LISTED_NAME {
             bail!("remote listed a record name longer than {MAX_LISTED_NAME} bytes");
-        }
-        if !seen.contains(name) && seen.len() >= MAX_LISTED_NAMES {
-            bail!("remote listed more than {MAX_LISTED_NAMES} records");
         }
         if seen.insert(name.to_owned()) {
             pending.push_back(name.to_owned());
@@ -934,13 +930,23 @@ fn listed_record_paths(listing: &str) -> impl Iterator<Item = &str> {
 
 /// What a record listing request came back with.
 enum RecordListing {
-    /// The names of the listing, and whether it was the branch-scoped one.
-    Names { listing: String, scoped: bool },
+    /// The names of one page of the listing, where the next page starts, and
+    /// whether the listing covered a single branch.
+    Names {
+        listing: String,
+        next: Option<String>,
+        scoped: bool,
+    },
     /// The remote does not have that branch: there is nothing of it to carry.
     MissingBranch,
 }
 
-/// The record listing of `branch`, or of every record when it is `None`.
+/// The record listing of `branch` after `after`, or of every record when it is
+/// `None`.
+///
+/// A listing names every record the remote can serve, so it is asked for one page
+/// at a time: `after` is `None` for the first page and the cursor the previous page
+/// named after that ([`arche_core::protocol::LISTING_PAGE_BYTES`]).
 ///
 /// The `scoped` value says whether the listing that came back covered one branch.
 /// A server that does not know `?branch=` answers `404` for the path - the same
@@ -953,22 +959,28 @@ fn http_record_listing(
     client: &reqwest::blocking::Client,
     base: &str,
     branch: Option<&str>,
+    after: Option<&str>,
 ) -> Result<RecordListing> {
+    let cursor = after.unwrap_or_default();
     let Some(branch) = branch else {
-        let response = client.get(format!("{base}/files")).send()?;
+        let response = client.get(format!("{base}/files?after={cursor}")).send()?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
+            next: listing_cursor(&listing),
             listing,
             scoped: false,
         });
     };
-    let response = client.get(format!("{base}/files?branch={branch}")).send()?;
+    let response = client
+        .get(format!("{base}/files?branch={branch}&after={cursor}"))
+        .send()?;
     if response.status().is_success() {
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
+            next: listing_cursor(&listing),
             listing,
             scoped: true,
         });
@@ -981,13 +993,15 @@ fn http_record_listing(
             return Ok(RecordListing::MissingBranch);
         }
         // The server does not know `?branch=` at all: it answers the path as
-        // unknown, without a body. Older than branch-scoped listing.
+        // unknown, without a body. Older than branch-scoped listing, and older
+        // than paged listing as well - the whole listing is what it answers.
         let response = client.get(format!("{base}/files")).send()?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
+            next: None,
             listing,
             scoped: false,
         });
@@ -1019,61 +1033,67 @@ fn http_fetch(
     // as a fallback handed over every record instead.
     let mut scoped = true;
     if !skip_records {
-        let listing = match http_record_listing(&client, base, branch.as_deref())? {
-            RecordListing::Names {
-                listing,
-                scoped: listed,
-            } => {
-                scoped = listed;
-                listing
-            }
-            // The branch is gone between the ref listing and the record listing:
-            // there is nothing of it to carry, and none of its refs can be pointed
-            // at a commit this transfer did not bring.
-            RecordListing::MissingBranch => String::new(),
-        };
-        let mut pending: VecDeque<String> = VecDeque::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
         let mut relists = 0;
-        while let Some(relative) = pending.pop_front() {
-            if local_record_exists(repo, &relative)? {
-                continue;
-            }
-            let response = client.get(format!("{base}/files/{relative}")).send()?;
-            if !response.status().is_success() {
-                // A pack is where records were stored when the listing was made,
-                // not a record of its own: every push repacks, and a repack writes
-                // a new pack and removes the old file. Asking for the listing again
-                // names the pack that holds those records now, so a name that is
-                // gone costs the pack, not the transfer. Only a 404 says the name is
-                // gone - a 500, a 403 or a 400 is about the request, and following
-                // it as a stale name would drop the records it carried and let the
-                // transfer end as if it had succeeded.
-                if relative.starts_with("packs/")
-                    && response.status() == reqwest::StatusCode::NOT_FOUND
-                {
-                    may_relist(&relative, &mut relists)?;
-                    match http_record_listing(&client, base, branch.as_deref())? {
-                        RecordListing::Names {
-                            listing,
-                            scoped: listed,
-                        } => {
-                            scoped = listed;
-                            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
-                        }
-                        RecordListing::MissingBranch => bail!(
-                            "fetch {relative}: the remote no longer has branch {}",
-                            branch.as_deref().unwrap_or_default()
-                        ),
-                    }
+        // Where the next page of the listing starts: `None` asks for the first
+        // page, and a page that names no next one is the last of the listing.
+        let mut after: Option<String> = None;
+        loop {
+            let (listing, next, listed) =
+                match http_record_listing(&client, base, branch.as_deref(), after.as_deref())? {
+                    RecordListing::Names {
+                        listing,
+                        next,
+                        scoped: listed,
+                    } => (listing, next, listed),
+                    // The branch is gone between the ref listing and the record
+                    // listing: there is nothing of it to carry, and none of its
+                    // refs can be pointed at a commit this transfer did not bring.
+                    RecordListing::MissingBranch => (String::new(), None, scoped),
+                };
+            scoped = listed;
+            let mut pending: VecDeque<String> = VecDeque::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
+            let mut relist = false;
+            while let Some(relative) = pending.pop_front() {
+                if local_record_exists(repo, &relative)? {
                     continue;
                 }
-                bail!("fetch {relative}: HTTP {}", response.status());
+                let response = client.get(format!("{base}/files/{relative}")).send()?;
+                if !response.status().is_success() {
+                    // A pack is where records were stored when the listing was
+                    // made, not a record of its own: every push repacks, and a
+                    // repack writes a new pack and removes the old file. Asking
+                    // for the listing again names the pack that holds those
+                    // records now, so a name that is gone costs the pack, not the
+                    // transfer. Only a 404 says the name is gone - a 500, a 403 or
+                    // a 400 is about the request, and following it as a stale name
+                    // would drop the records it carried and let the transfer end
+                    // as if it had succeeded.
+                    if relative.starts_with("packs/")
+                        && response.status() == reqwest::StatusCode::NOT_FOUND
+                    {
+                        may_relist(&relative, &mut relists)?;
+                        // A listing is taken again page for page from the start:
+                        // what is already here is skipped, and the names that hold
+                        // the record now are somewhere in it.
+                        relist = true;
+                        break;
+                    }
+                    bail!("fetch {relative}: HTTP {}", response.status());
+                }
+                let bytes = read_http_body(response, &format!("fetch {relative}"))?;
+                staging.stage(&relative, &bytes)?;
+                downloaded = true;
             }
-            let bytes = read_http_body(response, &format!("fetch {relative}"))?;
-            staging.stage(&relative, &bytes)?;
-            downloaded = true;
+            if relist {
+                after = None;
+                continue;
+            }
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
         }
     }
     let comments = client.get(format!("{base}/comments")).send()?;
@@ -1141,8 +1161,8 @@ fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
 /// Parse the `name<TAB>hash` lines of a ref listing.
 ///
 /// A ref listing is a listing like the record one: the lines come from the other
-/// end, so one line may not be longer than [`MAX_LISTED_NAME`] and one listing may
-/// not name more than [`MAX_LISTED_NAMES`] branches.
+/// end, so one line may not be longer than [`MAX_LISTED_NAME`] and the listing as a
+/// whole is bounded by the body it arrives in ([`MAX_LISTING_BODY`]).
 fn listed_refs<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<(String, CommitHash)>> {
     let mut refs = Vec::new();
     for line in lines {
@@ -1152,9 +1172,6 @@ fn listed_refs<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<(Stri
         let Some((branch, hash)) = line.split_once('\t') else {
             continue;
         };
-        if refs.len() >= MAX_LISTED_NAMES {
-            bail!("remote listed more than {MAX_LISTED_NAMES} branches");
-        }
         refs.push(remote_ref(branch, hash)?);
     }
     Ok(refs)
@@ -1195,15 +1212,58 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// The record listing of `branch`, or of every record when it is `None`.
+/// The record listing of `branch` after `after`, or of every record when it is
+/// `None`, one page at a time.
 ///
-/// The scoped listing has two answers that are not the listing: a server that has
-/// no such branch says so ([`BRANCH_NOT_FOUND`]), which is an answer about the
-/// branch, and a server that does not know `LIST <branch>` answers an unknown
-/// command, which is the one case that falls back to the listing of every record.
-/// Any other error is the server saying the listing failed, and following it as a
-/// fallback would carry the whole repository past it.
+/// `PAGELIST` takes the branch (empty for every record) and the cursor, and answers
+/// one page. The first answer is either the page, or which of the two answers that
+/// are not a listing this is: a server that has no such branch says so
+/// ([`BRANCH_NOT_FOUND`]), and a server that does not know `PAGELIST` answers an
+/// unknown command - the one case that falls back to the whole listing, the way
+/// that server has always answered `LIST`. Any other error is the server saying the
+/// listing failed, and following it as a fallback would carry the whole repository
+/// past it.
 fn ssh_record_listing(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    branch: Option<&str>,
+    after: Option<&str>,
+) -> Result<RecordListing> {
+    writeln!(
+        stdin,
+        "PAGELIST\t{}\t{}",
+        branch.unwrap_or_default(),
+        after.unwrap_or_default()
+    )?;
+    stdin.flush()?;
+    let Some(first) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch file list")? else {
+        bail!("ssh fetch: connection closed while reading file list");
+    };
+    if first == format!("ERR {BRANCH_NOT_FOUND}") {
+        return Ok(RecordListing::MissingBranch);
+    }
+    if first.starts_with("ERR unknown command") {
+        // Older server without paged listings.
+        return ssh_record_listing_whole(stdin, stdout, branch);
+    }
+    if first.starts_with("ERR") {
+        bail!("ssh fetch: {first}");
+    }
+    let (listing, next) = read_ssh_page(
+        stdout,
+        Some(&first),
+        MAX_LISTING_BODY,
+        "ssh fetch file list",
+    )?;
+    Ok(RecordListing::Names {
+        listing,
+        next,
+        scoped: branch.is_some(),
+    })
+}
+
+/// The whole record listing, for a server that does not page.
+fn ssh_record_listing_whole(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
     branch: Option<&str>,
@@ -1214,6 +1274,7 @@ fn ssh_record_listing(
         let listing = read_ssh_file_list(stdout)?;
         return Ok(RecordListing::Names {
             listing,
+            next: None,
             scoped: false,
         });
     };
@@ -1232,6 +1293,7 @@ fn ssh_record_listing(
         let listing = read_ssh_file_list(stdout)?;
         return Ok(RecordListing::Names {
             listing,
+            next: None,
             scoped: false,
         });
     }
@@ -1241,33 +1303,71 @@ fn ssh_record_listing(
     let listing = read_ssh_file_list_after(stdout, Some(&first))?;
     Ok(RecordListing::Names {
         listing,
+        next: None,
         scoped: true,
     })
 }
 
+/// Read one page of a stdio listing.
+///
+/// A page ends with `END` on the last of them and `MORE <cursor>` when the listing
+/// goes on, so what the caller gets is the names of this page and where the next
+/// one starts. The names come from the other end, and one page is held before the
+/// first record of it is fetched: one line may not be longer than
+/// [`MAX_LISTED_NAME`] and the page as a whole not larger than `bytes`.
+fn read_ssh_page(
+    stdout: &mut impl BufRead,
+    first: Option<&str>,
+    bytes: usize,
+    what: &str,
+) -> Result<(String, Option<String>)> {
+    let mut listing = String::new();
+    let mut pending_line = first.map(str::to_owned);
+    loop {
+        let line = match pending_line.take() {
+            Some(line) => Some(line),
+            None => read_ssh_line(stdout, MAX_LISTED_NAME, what)?,
+        };
+        let Some(line) = line else {
+            bail!("{what}: connection closed before END");
+        };
+        if line == "END" {
+            return Ok((listing, None));
+        }
+        if let Some(cursor) = line.strip_prefix("MORE ") {
+            return Ok((listing, Some(cursor.to_owned())));
+        }
+        if listing.len() + line.len() + 1 > bytes {
+            bail!("{what}: listing is larger than {bytes} bytes");
+        }
+        listing.push_str(&line);
+        listing.push('\n');
+    }
+}
+
 /// Read a stdio record listing up to its `END`.
+///
+/// This is the whole listing, which is what a server that does not page answers:
+/// one that does is asked page by page ([`read_ssh_page`]).
 fn read_ssh_file_list(stdout: &mut impl BufRead) -> Result<String> {
     read_ssh_file_list_after(stdout, None)
 }
 
 /// Read a stdio listing to its `END`, with `first` (when given) already read.
 ///
-/// Each name is bounded like a name in an HTTP listing, and so is how many names
-/// one listing may carry, and so is the listing as a whole
-/// ([`MAX_LISTING_BODY`]): the names come from the other end, and the transfer
-/// holds all of them before it fetches the first record. Bounding a line and a
-/// count alone does not bound what this process holds - the product of the two is
-/// far more than the body an HTTP listing may bring, and the same names are held
-/// again as the listing, the queue and the set of names already seen.
+/// One name may not be longer than [`MAX_LISTED_NAME`] and the listing as a whole
+/// not larger than [`MAX_LISTING_BODY`]: the names come from the other end, and the
+/// transfer holds all of them before it fetches the first record.
 fn read_ssh_file_list_after(stdout: &mut impl BufRead, first: Option<&str>) -> Result<String> {
     read_ssh_listing(stdout, first, MAX_LISTING_BODY, "ssh fetch file list")
 }
 
 /// Read an `END`-terminated stdio listing within `bytes` bytes.
 ///
-/// The line and name bounds are per name and per listing; this is what keeps a
-/// peer that sends many short names from choosing how much this process holds, the
-/// way [`MAX_LISTING_BODY`] bounds the body a listing arrives in over HTTP.
+/// The per-name bound keeps one line from choosing an allocation, and the byte
+/// bound keeps a peer that sends many short names from choosing how much this
+/// process holds - the way [`MAX_LISTING_BODY`] bounds a listing that arrives over
+/// HTTP.
 fn read_ssh_listing(
     stdout: &mut impl BufRead,
     first: Option<&str>,
@@ -1275,10 +1375,9 @@ fn read_ssh_listing(
     what: &str,
 ) -> Result<String> {
     let mut listing = String::new();
-    let mut count = 0usize;
-    let mut next = first.map(str::to_owned);
+    let mut pending_line = first.map(str::to_owned);
     loop {
-        let name = match next.take() {
+        let name = match pending_line.take() {
             Some(name) => Some(name),
             None => read_ssh_line(stdout, MAX_LISTED_NAME, what)?,
         };
@@ -1288,13 +1387,9 @@ fn read_ssh_listing(
         if name == "END" {
             break;
         }
-        if count >= MAX_LISTED_NAMES {
-            bail!("remote listed more than {MAX_LISTED_NAMES} names");
-        }
         if listing.len() + name.len() + 1 > bytes {
             bail!("{what}: listing is larger than {bytes} bytes");
         }
-        count += 1;
         listing.push_str(&name);
         listing.push('\n');
     }
@@ -1326,66 +1421,72 @@ fn ssh_fetch(
     // listing keeps the transfer to one branch.
     let mut scoped = true;
     if !skip_records {
-        let listing = match ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())? {
-            RecordListing::Names {
-                listing,
-                scoped: listed,
-            } => {
-                scoped = listed;
-                listing
-            }
-            // The branch is gone between the ref listing and the record listing,
-            // as over HTTP: nothing of it to carry.
-            RecordListing::MissingBranch => String::new(),
-        };
-        // A name from the remote is only used when it names a record: see
-        // `extend_pending` and `listed_record_paths`.
-        let mut pending: VecDeque<String> = VecDeque::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
         let mut relists = 0;
-        while let Some(relative) = pending.pop_front() {
-            if local_record_exists(repo, &relative)? {
-                continue;
-            }
-            writeln!(stdin, "GET {relative}")?;
-            stdin.flush()?;
-            let Some(header) = read_ssh_line(
+        // As over HTTP: one page at a time, `None` being the first one.
+        let mut after: Option<String> = None;
+        loop {
+            let (listing, next, listed) = match ssh_record_listing(
+                &mut stdin,
                 &mut stdout,
-                MAX_LISTED_NAME,
-                &format!("ssh fetch {relative}"),
-            )?
-            else {
-                bail!("ssh fetch {relative}: connection closed before response");
+                branch.as_deref(),
+                after.as_deref(),
+            )? {
+                RecordListing::Names {
+                    listing,
+                    next,
+                    scoped: listed,
+                } => (listing, next, listed),
+                // The branch is gone between the ref listing and the record
+                // listing, as over HTTP: nothing of it to carry.
+                RecordListing::MissingBranch => (String::new(), None, scoped),
             };
-            let Some(len) = header.strip_prefix("OK ") else {
-                // The same rule as over HTTP: only a server that says it does not
-                // have the name may be followed with a fresh listing. Any other
-                // error - a refused path, a record that failed to read - is about
-                // the request, and treating it as a stale name would carry the
-                // transfer past the records it was supposed to bring.
-                if relative.starts_with("packs/") && header == "ERR record not found" {
-                    may_relist(&relative, &mut relists)?;
-                    match ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())? {
-                        RecordListing::Names {
-                            listing,
-                            scoped: listed,
-                        } => {
-                            scoped = listed;
-                            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
-                        }
-                        RecordListing::MissingBranch => bail!(
-                            "ssh fetch {relative}: the remote no longer has branch {}",
-                            branch.as_deref().unwrap_or_default()
-                        ),
-                    }
+            scoped = listed;
+            // A name from the remote is only used when it names a record: see
+            // `extend_pending` and `listed_record_paths`.
+            let mut pending: VecDeque<String> = VecDeque::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
+            let mut relist = false;
+            while let Some(relative) = pending.pop_front() {
+                if local_record_exists(repo, &relative)? {
                     continue;
                 }
-                bail!("ssh fetch {relative}: {header}");
-            };
-            let bytes = read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
-            staging.stage(&relative, &bytes)?;
-            downloaded = true;
+                writeln!(stdin, "GET {relative}")?;
+                stdin.flush()?;
+                let Some(header) = read_ssh_line(
+                    &mut stdout,
+                    MAX_LISTED_NAME,
+                    &format!("ssh fetch {relative}"),
+                )?
+                else {
+                    bail!("ssh fetch {relative}: connection closed before response");
+                };
+                let Some(len) = header.strip_prefix("OK ") else {
+                    // The same rule as over HTTP: only a server that says it does
+                    // not have the name may be followed with a fresh listing. Any
+                    // other error - a refused path, a record that failed to read -
+                    // is about the request, and treating it as a stale name would
+                    // carry the transfer past the records it was supposed to bring.
+                    if relative.starts_with("packs/") && header == "ERR record not found" {
+                        may_relist(&relative, &mut relists)?;
+                        // Taken again from the first page, as over HTTP.
+                        relist = true;
+                        break;
+                    }
+                    bail!("ssh fetch {relative}: {header}");
+                };
+                let bytes = read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
+                staging.stage(&relative, &bytes)?;
+                downloaded = true;
+            }
+            if relist {
+                after = None;
+                continue;
+            }
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
         }
     }
     writeln!(stdin, "SOURCE")?;

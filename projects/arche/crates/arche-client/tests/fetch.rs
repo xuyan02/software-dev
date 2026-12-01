@@ -50,6 +50,9 @@ fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
                 if path.ends_with("/comments") {
                     // The transfer sits in this read until the test lets go.
                     let (lock, condvar) = &*gate;
@@ -59,11 +62,11 @@ fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
                     }
                 }
                 let listing = format!("{}\n", served_record());
-                let (status, body): (&str, &[u8]) = if path.contains("/files/") {
+                let (status, body): (&str, &[u8]) = if route.contains("/files/") {
                     ("200 OK", SERVED_TEXT.as_bytes())
-                } else if path.ends_with("/files") {
+                } else if route.ends_with("/files") {
                     ("200 OK", listing.as_bytes())
-                } else if path.ends_with("/refs") {
+                } else if route.ends_with("/refs") {
                     ("200 OK", b"")
                 } else {
                     ("404 Not Found", b"")
@@ -179,10 +182,13 @@ fn traversing_remote() -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/files") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/files") {
                     let listing = format!("{}\n../../HEAD\n", served_record());
                     ("200 OK", listing.into_bytes())
-                } else if path.ends_with("/refs") {
+                } else if route.ends_with("/refs") {
                     ("200 OK", Vec::new())
                 } else if path.ends_with("/comments") || path.ends_with("/source") {
                     ("404 Not Found", Vec::new())
@@ -319,8 +325,11 @@ fn ref_traversing_remote() -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
                 let hash = "11".repeat(32);
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     ("200 OK", format!("../../../HEAD\t{hash}\n").into_bytes())
                 } else if path.ends_with("/comments") {
                     ("404 Not Found", Vec::new())
@@ -417,9 +426,12 @@ fn two_branch_remote(carried: &str, elsewhere: &str) -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     ("200 OK", refs.into_bytes())
-                } else if path.contains("/files") {
+                } else if route.contains("/files") {
                     // The branch this fetch carries is already here, so its
                     // scoped listing has nothing to add.
                     ("200 OK", Vec::new())
@@ -504,7 +516,10 @@ fn repacking_remote(stale: String, fresh: String, pack: Vec<u8>) -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/files") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/files") {
                     let mut count = listings.lock().unwrap();
                     *count += 1;
                     let name = if *count == 1 { &stale } else { &fresh };
@@ -514,7 +529,7 @@ fn repacking_remote(stale: String, fresh: String, pack: Vec<u8>) -> SocketAddr {
                     ("404 Not Found", Vec::new())
                 } else if path.ends_with(&format!("/files/packs/{fresh}.pack")) {
                     ("200 OK", pack.clone())
-                } else if path.ends_with("/refs") {
+                } else if route.ends_with("/refs") {
                     ("200 OK", Vec::new())
                 } else {
                     ("404 Not Found", Vec::new())
@@ -595,11 +610,14 @@ fn failing_remote(carried: String) -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     ("200 OK", refs.into_bytes())
-                } else if path.ends_with("/files") {
+                } else if route.ends_with("/files") {
                     ("200 OK", listing.clone().into_bytes())
-                } else if path.contains("/files/packs/") {
+                } else if route.contains("/files/packs/") {
                     // The pack the listing just named, which this server fails to
                     // read back.
                     ("500 Internal Server Error", Vec::new())
@@ -677,20 +695,23 @@ fn oversized_record_remote(declared: u64) -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
                 if path.ends_with(&record) {
                     // The declared body is never sent.
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
                     );
-                } else if path.ends_with("/files") {
+                } else if route.ends_with("/files") {
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         listing.len()
                     );
                     let _ = stream.write_all(listing.as_bytes());
-                } else if path.ends_with("/refs") {
+                } else if route.ends_with("/refs") {
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -767,14 +788,17 @@ fn listing_remote(
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     ("200 OK", refs.into_bytes())
                 } else if path.contains("/files?branch=") {
                     (scoped_status, scoped_body)
-                } else if path.ends_with("/files") {
+                } else if route.ends_with("/files") {
                     flag.store(true, Ordering::SeqCst);
                     ("200 OK", unscoped)
-                } else if path.contains("/files/") {
+                } else if route.contains("/files/") {
                     ("200 OK", SERVED_TEXT.as_bytes().to_vec())
                 } else {
                     ("404 Not Found", Vec::new())
@@ -942,12 +966,15 @@ fn single_pack_remote(name: String, pack: Vec<u8>) -> SocketAddr {
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
                 let (status, body): (&str, Vec<u8>) =
                     if path.ends_with(&format!("/files/packs/{name}.pack")) {
                         ("200 OK", pack)
-                    } else if path.ends_with("/files") {
+                    } else if route.ends_with("/files") {
                         ("200 OK", listing.into_bytes())
-                    } else if path.ends_with("/refs") {
+                    } else if route.ends_with("/refs") {
                         ("200 OK", Vec::new())
                     } else {
                         ("404 Not Found", Vec::new())
@@ -1065,11 +1092,14 @@ fn counting_remote(listing: String, served: Vec<u8>) -> (SocketAddr, Arc<AtomicU
                     }
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     ("200 OK", Vec::new())
-                } else if path.ends_with("/files") {
+                } else if route.ends_with("/files") {
                     ("200 OK", listing.into_bytes())
-                } else if path.contains("/files/") {
+                } else if route.contains("/files/") {
                     counter.fetch_add(1, Ordering::SeqCst);
                     ("200 OK", served)
                 } else {
@@ -1120,4 +1150,103 @@ fn a_second_fetch_of_the_same_records_carries_nothing() {
         carried,
         "a fetch carried records that are already here"
     );
+}
+
+/// A listing names every record the remote can serve, so a transfer takes it one
+/// page at a time: a page that ends with `MORE <name>` names where the next one
+/// starts. A transfer that read the first page and stopped would publish the
+/// records it happened to find there and call the rest of the repository absent.
+#[test]
+fn a_fetch_reads_every_page_of_a_listing() {
+    // A symbol record is named after its text, so each page names one text.
+    let mut records = [
+        "technical/page-one".to_owned(),
+        "technical/page-two".to_owned(),
+    ]
+    .into_iter()
+    .map(|text| {
+        let hex = arche_core::SymbolHash::of(&text).to_hex();
+        (
+            format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+            text,
+        )
+    })
+    .collect::<Vec<_>>();
+    records.sort();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = records.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+                let cursor = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/files") {
+                    // Two pages: the first names one record and where to go on,
+                    // the second names the other and ends the listing.
+                    let body = if cursor.is_empty() {
+                        format!("{}\nMORE {}\n", served[0].0, served[0].0)
+                    } else if cursor == served[0].0 {
+                        format!("{}\nEND\n", served[1].0)
+                    } else {
+                        "END\n".to_owned()
+                    };
+                    ("200 OK", body.into_bytes())
+                } else if let Some((_, text)) = route
+                    .split_once("/files/")
+                    .and_then(|(_, name)| served.iter().find(|(record, _)| record == name))
+                {
+                    ("200 OK", text.as_bytes().to_vec())
+                } else if route.ends_with("/refs") {
+                    ("200 OK", Vec::new())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    arche_client::fetch(&repo).unwrap();
+
+    for (_, text) in &records {
+        assert!(
+            repo.has_record(
+                arche_core::pack::PackKind::Symbol,
+                arche_core::SymbolHash::of(text).0,
+            )
+            .unwrap(),
+            "the record on a later page of the listing was not carried: {text}"
+        );
+    }
 }

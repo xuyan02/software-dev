@@ -1374,6 +1374,12 @@ PUT  /<repo>/files/<relative>
 POST /<repo>/push
 ```
 
+全量记录清单按页返回：`GET /<repo>/files?after=<cursor>`（`after=` 为空是第一页），
+结束页以 `END` 结尾，还有下一页时以 `MORE <cursor>` 结尾；不带 `after=` 的请求仍返回
+整份清单（旧客户端）。stdio 的对应命令是 `PAGELIST\t<branch|空>\t<cursor>`。
+清单每个记录一行，条数随仓库规模增长，所以一次应答的大小不能由仓库规模决定：
+客户端每读完一页就取这一页的记录，再要下一页。
+
 ### 14.3 PUSH2
 
 - 一次上传缺失对象、符号、提交和 ref 命令；
