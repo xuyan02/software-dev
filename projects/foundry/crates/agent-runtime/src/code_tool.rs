@@ -37,7 +37,7 @@ impl Tool for CodeTool {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close"]
+                        "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen"]
                     },
                     "path": {
                         "type": "string",
@@ -179,6 +179,11 @@ impl Tool for CodeTool {
             "close" => {
                 self.client
                     .code_close(task_id, parse_uuid(&arguments, "comment_id")?)
+                    .await
+            }
+            "reopen" => {
+                self.client
+                    .code_reopen(task_id, parse_uuid(&arguments, "comment_id")?)
                     .await
             }
             other => {

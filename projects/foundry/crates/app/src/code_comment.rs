@@ -77,6 +77,9 @@ pub trait CodeCommentUseCases: Send + Sync {
     ) -> Result<CodeComment, ServiceError>;
     async fn resolve(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
     async fn close(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
+    /// Reopen a resolved comment when the fix is insufficient. Only the author
+    /// may reopen it.
+    async fn reopen(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
     /// Re-anchor after a head update; `None` marks the comment outdated.
     async fn reanchor(
         &self,
@@ -271,6 +274,33 @@ where
             .save_state(
                 comment_id,
                 CodeCommentState::Closed,
+                actor_id,
+                OffsetDateTime::now_utc(),
+            )
+            .await?;
+        self.thread(comment_id).await
+    }
+
+    async fn reopen(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError> {
+        let comment = self
+            .comments
+            .get_comment(comment_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("code comment", comment_id))?;
+        if comment.author_id != actor_id {
+            return Err(ServiceError::Forbidden(
+                "only the author may reopen this comment".to_string(),
+            ));
+        }
+        if comment.state != CodeCommentState::Resolved {
+            return Err(ServiceError::Validation(
+                "only a resolved comment can be reopened".to_string(),
+            ));
+        }
+        self.comments
+            .save_state(
+                comment_id,
+                CodeCommentState::Open,
                 actor_id,
                 OffsetDateTime::now_utc(),
             )

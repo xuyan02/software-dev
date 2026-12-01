@@ -107,6 +107,12 @@ async fn main() -> anyhow::Result<()> {
     let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> = Arc::new(
         arche::ArcheRepositoryProvisioner::new(config.arche_root.clone(), &arche_ssh_base),
     );
+    let github =
+        github_app::GitHubApp::from_config(&config).map_err(|error| anyhow::anyhow!(error))?;
+    let github = github.map(Arc::new);
+    if github.is_some() {
+        tracing::info!("GitHub App credential broker enabled");
+    }
     let git_gateway_root = foundry_shared::default_foundry_dir().join("git");
     let git_ssh_base = format!("fornax@{}", arche::host_ip());
     tracing::info!(
@@ -121,7 +127,8 @@ async fn main() -> anyhow::Result<()> {
             git_gateway_root.clone(),
             store.pool().clone(),
         )
-        .map_err(|error| anyhow::anyhow!(error))?,
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_github(github.clone()),
     );
     git_ssh.resume_pending().await;
     let git_projects = Arc::new(git_ssh::GitProjects::new(Arc::clone(&git_ssh)));
@@ -161,12 +168,6 @@ async fn main() -> anyhow::Result<()> {
         config.session_ttl_hours,
     ));
     let credential_auth = Arc::clone(&auth);
-    let github =
-        github_app::GitHubApp::from_config(&config).map_err(|error| anyhow::anyhow!(error))?;
-    let github = github.map(Arc::new);
-    if github.is_some() {
-        tracing::info!("GitHub App credential broker enabled");
-    }
 
     let setup_required = accounts.setup_required().await?;
     if setup_required {

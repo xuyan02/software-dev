@@ -5,6 +5,7 @@
 //! `fornax-git-authorized-key`, which reads the active keys from Postgres, so
 //! there is no generated `authorized_keys` file.
 
+use base64::Engine as _;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -39,6 +40,7 @@ pub struct GitSsh {
     repos_root: PathBuf,
     pool: PgPool,
     master: [u8; 32],
+    github: Option<Arc<crate::github_app::GitHubApp>>,
     lock: Mutex<()>,
 }
 
@@ -55,8 +57,15 @@ impl GitSsh {
             repos_root: absolute_path(repos_root),
             pool,
             master,
+            github: None,
             lock: Mutex::new(()),
         })
+    }
+
+    /// Use the GitHub App credential broker for the initial HTTPS import.
+    pub fn with_github(mut self, github: Option<Arc<crate::github_app::GitHubApp>>) -> Self {
+        self.github = github;
+        self
     }
 
     /// Return the key and repository URL for an agent's shell.
@@ -354,7 +363,9 @@ impl GitSsh {
         }
 
         let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
-        let mut child = match tokio::process::Command::new("git")
+        let authorization = self.github_authorization(&upstream).await;
+        let mut command = tokio::process::Command::new("git");
+        command
             .arg("-C")
             .arg(&repo)
             .args([
@@ -369,9 +380,16 @@ impl GitSsh {
             .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+        if let Some(value) = authorization {
+            // Keep the token in the child environment instead of the command
+            // line so it never appears in process listings or error text.
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                .env("GIT_CONFIG_VALUE_0", value);
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 let _ = self
@@ -524,6 +542,32 @@ impl GitSsh {
             "+refs/heads/*:refs/remotes/origin/*",
         )
         .await
+    }
+
+    /// GitHub App installation token as a Basic authorization header for the
+    /// initial HTTPS import. Nothing is returned for non-GitHub upstreams.
+    async fn github_authorization(&self, upstream: &str) -> Option<String> {
+        let github = self.github.as_ref()?;
+        let upstream = upstream.trim();
+        if !(upstream.starts_with("https://github.com/")
+            || upstream.starts_with("http://github.com/"))
+        {
+            return None;
+        }
+        match github.token_for_repo(upstream).await {
+            Ok(credential) => {
+                let value = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{}:{}", credential.username, credential.token));
+                Some(format!("Authorization: Basic {value}"))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "GitHub App token unavailable; importing without credentials"
+                );
+                None
+            }
+        }
     }
 
     async fn write_import(

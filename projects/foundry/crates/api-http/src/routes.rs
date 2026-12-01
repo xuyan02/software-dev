@@ -3221,6 +3221,23 @@ pub async fn index(State(state): State<AppState>, headers: HeaderMap) -> Respons
         Ok(session) => session,
         Err(response) => return response,
     };
+    // While the current project is still importing its repository, the
+    // workbench has nothing usable to show; keep the progress page reachable
+    // even after switching projects.
+    if let Some(import) = state.git_import.as_ref()
+        && let Ok(Some(status)) = import.status(session.project.id).await
+        && !status.ready()
+    {
+        return Html(foundry_web::project_git_import_page(
+            &session.context,
+            &session.project,
+            &status.state,
+            status.progress,
+            &status.detail,
+            &status.error,
+        ))
+        .into_response();
+    }
     let issues = match state
         .issues
         .list(session.project.id, IssueFilter::default())
@@ -3996,6 +4013,21 @@ pub async fn close_code_comment(
         state
             .code_comments
             .close(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+pub async fn reopen_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .reopen(session.account.id, comment_id)
             .await?,
     ))
 }

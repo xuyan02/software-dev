@@ -1591,7 +1591,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         id: "code-optimization-l2-reviewer",
         name: "Code Optimization L2 Reviewer",
         role: "code_optimization:l2_reviewer",
-        description: "Reviews buildability and basic usability without cloning",
+        description: "Reviews code defects and functional closed loops without cloning",
         system_prompt: CODE_OPTIMIZATION_L2_PROMPT,
         tools: CODE_OPTIMIZATION_REVIEW_TOOLS,
         shell: false,
@@ -2549,20 +2549,12 @@ const CODE_OPTIMIZATION_DEVELOPER_TOOLS: &[&str] = &[
     "git_merge_request",
     "project",
     "task_get",
-    "task_allowed_operations",
-    "task_operation",
     "task_comment",
     "task_history",
 ];
 /// Reviewers never clone: they only read code and discuss comments.
-const CODE_OPTIMIZATION_REVIEW_TOOLS: &[&str] = &[
-    "code",
-    "task_get",
-    "task_allowed_operations",
-    "task_operation",
-    "task_comment",
-    "task_history",
-];
+const CODE_OPTIMIZATION_REVIEW_TOOLS: &[&str] =
+    &["code", "task_get", "task_comment", "task_history"];
 const CODE_OPTIMIZATION_MERGER_TOOLS: &[&str] = &[
     "git_merge_request",
     "task_get",

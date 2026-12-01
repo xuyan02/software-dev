@@ -25,10 +25,11 @@ reviewer 不 clone 代码，也不使用 shell。用 `code` 工具在线读取�
 - `{"action":"comments","path":"src/main.rs","state":"open"}`：读取评论线程，含作者和时间。
 - `{"action":"comments","scope":"mine"}`：只看自己创建的；`scope=related` 包含自己创建、回复过、
   resolve 过或 close 过的评论；默认 `all`。
-- `{"action":"comment","path":"src/main.rs","line":42,"body":"问题、失败条件、通过条件"}`：提交一条 open 评论。
+- `{"action":"comment","path":"src/main.rs","line":42,"body":"错误现象、触发条件、原因分析"}`：提交一条 open 评论。
 - `{"action":"reply","comment_id":"...","body":"..."}`：在评论线程里讨论。
 - `{"action":"resolve","comment_id":"..."}`：开发修复后把评论标记为 resolved。
 - `{"action":"close","comment_id":"..."}`：评论作者复查后关闭（只有作者能 close）。
+- `{"action":"reopen","comment_id":"..."}`：评论作者确认修复不充分时重新打开（只有作者能 reopen）。
 
 不指定 `ref` 时读取本任务 MR 的 head；没有 MR 时读取项目主分支。
 
@@ -42,31 +43,38 @@ reviewer 不 clone 代码，也不使用 shell。用 `code` 工具在线读取�
 
 ## 评论规则
 
-- 每条问题单独一条评论，写清文件、行为、失败条件和通过条件。
+- 每条问题单独一条评论，只写错误描述和错误分析：现象、触发条件、为什么会发生、影响范围。
+  reviewer 的判断依据和根因分析是评论的全部内容，修复方式由 develop 决定。
 - 不重复已有 open 评论；不同意见用 reply 讨论。
-- reviewer 提交评论并决定通过/打回；develop 修复后必须把对应评论 resolve 并回复修复说明。
-- reviewer 复查 resolved 评论，确认修复后 close 自己提交的评论，再提交 `approved`。
-- 仍有问题时继续 reply/新开评论并提交 `rejected`。
+- reviewer 负责找问题、写评论；develop 修复后必须把对应评论 resolve 并回复修复说明。
+- reviewer 复查自己创建的 resolved 评论：确认修复后 close，未修复则 reopen 并 reply。
+- reviewer 的阶段操作由 LLM 之后的确定性 gate 发送：有 open 评论 → 打回；仍有未关闭的
+  resolved 评论 → 回到 LLM 继续处理；全部关闭 → 通过。LLM 本身不发送 approve/reject。
 - 任务 head 更新时，评论所在行如果仍存在，会自动换算到新 commit；所在行/文件被删除的评论
   会标记 `outdated`，保留历史但不再当作当前位置。
 
 ## 开发（develop）
 
-使用 `shell` 中的 git 命令：
+代码在 `/home/project`，已经位于本任务的 MR 分支 `code/<task-id>`。所有 git 命令都在这个目录
+执行；分支已存在，直接编辑、commit、push。
 
-1. `project` 工具或任务上下文给出 `git_repository`（Fornax 托管地址）与 `git_branch`（目标分支）。
-2. 仓库已就绪时直接使用；否则 `git clone <git_repository> /home/project`。
-3. 一个任务固定对应一个分支 `code/<task-id>` 和一个 MR。用 `git_merge_request get_for_task`
-   读取 `source_branch`；只在这个分支上工作，不自行创建或命名分支。
-4. `code comments` 读取 open/resolved 评论，逐条修复；修复后 `code resolve` 并 `code reply` 说明改动。
-5. `git add`、`git commit`、`git push -u origin <branch>`。
-6. 用 `git_merge_request` 创建或刷新 MR（base/head 用 `git rev-parse` 与 `git ls-remote` 的真实值），
+1. `code comments` 读取 open/resolved 评论。对每条评论先找根因，再修根因：
+   - reviewer 只给错误描述和分析，修复方式由你判断；
+   - 顺调用链检查产生方、消费方和相邻实现；
+   - 常见根因：实现错误、迁移/接口未完成、旧代码未删除、废弃实现残留、功能只做了一半、
+     重复实现并存、入口/消费方缺失；
+   - 极不完整且无人引用的代码可能是未删干净的废弃代码，按根因删除或补全，
+     而不是只改评论指向的那一行。
+2. 修复后 `code reply` 写清根因、改动范围和验证结果，再 `code resolve`。
+3. `git add`、`git commit`、`git push -u origin <branch>`。
+4. 用 `git_merge_request` 刷新 MR（base/head 用 `git rev-parse` 与 `git ls-remote` 的真实值），
    再 `set_diff` 保存 `git diff <base> <head>`。
-7. 发送 `develop:completed`。
+5. 任务完成由确定性 gate 判断：只要还有 open 评论，gate 会再次唤醒你继续修复；全部处理完后
+   gate 发送 `develop:completed`。LLM 不直接发送阶段操作。
 
 ## 审查等级
 
-- L2：能构建、能启动，至少一条完整用户路径可用；无编译错误、缺失依赖、启动崩溃。
-- L3：主路径逻辑正确，错误处理、边界条件、并发/资源问题。
-- L4：完整性、实现质量、可维护性、性能与安全性；是否覆盖任务目标。
+- L2：代码缺陷与功能闭环（创建/写入是否有查看/使用、接口是否注册、事件是否有消费者等）。
+- L3：主路径正确性、错误处理、边界条件、并发与资源。
+- L4：完整性、实现质量、可维护性、性能与安全性。
 - L5：命名、结构、注释、格式与风格一致性。

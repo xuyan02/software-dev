@@ -4484,6 +4484,32 @@ async fn code_endpoints_read_source_and_thread_review_comments() {
     .await;
     assert_eq!(resolved["state"], "resolved");
 
+    let reopened = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments/{comment_id}/reopen"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(reopened["state"], "open");
+
+    let resolved = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments/{comment_id}/resolve"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(resolved["state"], "resolved");
+
     let closed = body_json(
         &harness.router,
         json_request(

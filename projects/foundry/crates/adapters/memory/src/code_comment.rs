@@ -134,7 +134,10 @@ impl CodeCommentRepository for InMemoryStore {
                 comment.closed_by = Some(actor_id);
                 comment.closed_at = Some(at);
             }
-            CodeCommentState::Open => {}
+            CodeCommentState::Open => {
+                comment.resolved_by = None;
+                comment.resolved_at = None;
+            }
         }
         Ok(())
     }

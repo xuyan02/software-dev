@@ -1148,6 +1148,19 @@ async fn execute_task(
         }
     }
 
+    let mut developer_prepare = None;
+    if is_code_optimization_developer(&definition.role)
+        && task.workflow.as_str() == "code_optimization"
+    {
+        match prepare_developer_workspace(&client, task, shell.as_ref()).await {
+            Ok(note) => developer_prepare = Some(note),
+            Err(error) => {
+                tracing::warn!(task_id = %task.task_id, error = %error, "developer prepare failed");
+                return Err(error);
+            }
+        }
+    }
+
     let task_id = task.task_id.to_string();
     let system_prompt = system_prompt_for(definition).map_err(|error| anyhow::anyhow!(error))?;
     let mut request = AgentRunRequest::new(
@@ -1167,19 +1180,34 @@ async fn execute_task(
     if let Some(details) = task_context(&client, task.task_id, definition.account_id).await {
         request.context.push("task", task_id.clone(), details);
     }
+    if let Some(note) = developer_prepare {
+        request
+            .context
+            .push("developer_workspace", "local_repo", note);
+    }
 
-    let succeeded = match runtime.run(request).await {
-        Ok(result) => {
-            tracing::info!(
-                task_id = %task.task_id,
-                final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
-                "agent task completed"
-            );
-            true
-        }
-        Err(error) => {
-            tracing::warn!(task_id = %task.task_id, error = %error, "agent task failed");
-            false
+    let succeeded = if is_code_optimization_reviewer(&definition.role)
+        && task.workflow.as_str() == "code_optimization"
+    {
+        run_code_reviewer_loop(&runtime, &client, task, request).await
+    } else if is_code_optimization_developer(&definition.role)
+        && task.workflow.as_str() == "code_optimization"
+    {
+        run_code_developer_loop(&runtime, &client, task, request).await
+    } else {
+        match runtime.run(request).await {
+            Ok(result) => {
+                tracing::info!(
+                    task_id = %task.task_id,
+                    final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
+                    "agent task completed"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(task_id = %task.task_id, error = %error, "agent task failed");
+                false
+            }
         }
     };
 
@@ -1199,6 +1227,277 @@ async fn execute_task(
         finish_design_baseline_review(&client, task, definition, succeeded).await;
     }
     Ok(())
+}
+
+fn is_code_optimization_developer(role: &str) -> bool {
+    role == "code_optimization:developer"
+}
+
+/// Deterministic prepare node for the developer: make sure `/home/project` is
+/// a clone of the hosted repository, fetched, on the task's MR branch.
+async fn prepare_developer_workspace(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    shell: Option<&Arc<dyn Shell>>,
+) -> anyhow::Result<String> {
+    let shell = shell.ok_or_else(|| anyhow::anyhow!("developer has no shell"))?;
+    let project = client
+        .get_project()
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot read project: {error}"))?;
+    let url = project
+        .get("git_repository")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("project has no git_repository"))?;
+    let task_id = task.task_id.to_string();
+    let branch = client
+        .list_git_merge_requests()
+        .await
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .and_then(|requests| {
+            requests
+                .into_iter()
+                .find(|request| {
+                    request.get("task_id").and_then(Value::as_str) == Some(task_id.as_str())
+                })
+                .and_then(|request| {
+                    request
+                        .get("source_branch")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| format!("code/{}", task.task_id));
+    let command = format!(
+        "set -e\n\
+         repo=/home/project\n\
+         url={url}\n\
+         branch={branch}\n\
+         if [ -d \"$repo/.git\" ]; then git -C \"$repo\" remote set-url origin \"$url\"; \
+         else git clone \"$url\" \"$repo\"; fi\n\
+         git -C \"$repo\" fetch --all --prune\n\
+         if git -C \"$repo\" rev-parse --verify --quiet \"$branch\" >/dev/null 2>&1; then \
+           git -C \"$repo\" checkout \"$branch\"; \
+         else git -C \"$repo\" checkout -b \"$branch\" \"origin/$branch\"; fi\n\
+         git -C \"$repo\" config user.name 'Foundry Developer'\n\
+         git -C \"$repo\" config user.email 'developer@foundry.local'\n\
+         git -C \"$repo\" status --short",
+        url = shell_quote(url),
+        branch = shell_quote(&branch),
+    );
+    let output = shell
+        .exec(&command)
+        .await
+        .map_err(|error| anyhow::anyhow!("prepare developer workspace: {error}"))?;
+    if output.exit_code != Some(0) {
+        anyhow::bail!(
+            "prepare developer workspace failed\n{}",
+            shell_output_text(&output)
+        );
+    }
+    Ok(format!(
+        "/home/project ready on branch {branch}\n{}",
+        shell_output_text(&output)
+    ))
+}
+
+/// After each developer LLM pass, check for remaining open review comments.
+/// The developer gate loops the LLM until every open comment is handled.
+async fn run_code_developer_loop(
+    runtime: &AgentRuntime,
+    client: &Arc<FoundryClient>,
+    task: &AssignedTask,
+    mut request: AgentRunRequest,
+) -> bool {
+    let mut attempt = 0usize;
+    loop {
+        match runtime.run(request.clone()).await {
+            Ok(result) => tracing::info!(
+                task_id = %task.task_id,
+                attempt,
+                final = %truncate(result.final_message.as_deref().unwrap_or(""), 500),
+                "developer LLM finished"
+            ),
+            Err(error) => {
+                tracing::warn!(task_id = %task.task_id, error = %error, "developer LLM failed");
+                return false;
+            }
+        }
+        let comments = match client
+            .code_comments(task.task_id, None, None, Some("all"))
+            .await
+        {
+            Ok(comments) => comments,
+            Err(error) => {
+                tracing::warn!(task_id = %task.task_id, error = %error, "cannot read open comments");
+                return false;
+            }
+        };
+        let open = comments
+            .as_array()
+            .map(|comments| {
+                comments
+                    .iter()
+                    .filter(|comment| comment.get("state").and_then(Value::as_str) == Some("open"))
+                    .map(|comment| {
+                        format!(
+                            "{} ({}:{})",
+                            comment
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                            comment
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                            comment.get("line").and_then(Value::as_u64).unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if open.is_empty() {
+            send_stage_operation(client, task, "completed").await;
+            return true;
+        }
+        attempt += 1;
+        request.context.push(
+            "developer_gate",
+            format!("attempt {attempt}"),
+            format!(
+                "还有 {} 条 open 评论没有处理：{}。\
+                 继续定位根因、修复、push 并 resolve；处理完后会再次进入这个检查节点。",
+                open.len(),
+                open.join(", ")
+            ),
+        );
+    }
+}
+
+fn is_code_optimization_reviewer(role: &str) -> bool {
+    matches!(
+        role,
+        "code_optimization:l2_reviewer"
+            | "code_optimization:l3_reviewer"
+            | "code_optimization:l4_reviewer"
+            | "code_optimization:l5_reviewer"
+    )
+}
+
+enum ReviewGate {
+    Decided,
+    NeedsLlm(Vec<String>),
+}
+
+/// Run the reviewer LLM, then a deterministic gate. The gate approves only when
+/// every comment this reviewer created is closed; open comments reject the
+/// review, and resolved-but-unclosed comments send the LLM back to verify them.
+async fn run_code_reviewer_loop(
+    runtime: &AgentRuntime,
+    client: &Arc<FoundryClient>,
+    task: &AssignedTask,
+    mut request: AgentRunRequest,
+) -> bool {
+    let mut attempt = 0usize;
+    loop {
+        match runtime.run(request.clone()).await {
+            Ok(result) => tracing::info!(
+                task_id = %task.task_id,
+                attempt,
+                final = %truncate(result.final_message.as_deref().unwrap_or(""), 500),
+                "reviewer LLM finished"
+            ),
+            Err(error) => {
+                tracing::warn!(task_id = %task.task_id, error = %error, "reviewer LLM failed");
+                return false;
+            }
+        }
+        match review_gate(client, task).await {
+            ReviewGate::Decided => return true,
+            ReviewGate::NeedsLlm(comments) => {
+                attempt += 1;
+                request.context.push(
+                    "review_gate",
+                    format!("attempt {attempt}"),
+                    format!(
+                        "你还有 {} 条自己创建的 resolved 评论没有关闭：{}。\
+                         请逐一读取当前代码验证；确认修复后 close，未修复则 reopen。\
+                         完成后再进入确定性 gate 判定。",
+                        comments.len(),
+                        comments.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+}
+
+async fn review_gate(client: &FoundryClient, task: &AssignedTask) -> ReviewGate {
+    let comments = match client
+        .code_comments(task.task_id, None, None, Some("mine"))
+        .await
+    {
+        Ok(comments) => comments,
+        Err(error) => {
+            tracing::warn!(task_id = %task.task_id, error = %error, "cannot read reviewer comments");
+            return ReviewGate::NeedsLlm(Vec::new());
+        }
+    };
+    let comments = comments.as_array().cloned().unwrap_or_default();
+    let mut open = 0usize;
+    let mut resolved = Vec::new();
+    for comment in comments {
+        match comment.get("state").and_then(Value::as_str) {
+            Some("open") => open += 1,
+            Some("resolved") => {
+                let id = comment
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let path = comment
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let line = comment.get("line").and_then(Value::as_u64).unwrap_or(0);
+                resolved.push(format!("{id} ({path}:{line})"));
+            }
+            _ => {}
+        }
+    }
+    if open > 0 {
+        let _ = send_stage_operation(client, task, "rejected").await;
+        ReviewGate::Decided
+    } else if !resolved.is_empty() {
+        ReviewGate::NeedsLlm(resolved)
+    } else {
+        let _ = send_stage_operation(client, task, "approved").await;
+        ReviewGate::Decided
+    }
+}
+
+async fn send_stage_operation(client: &FoundryClient, task: &AssignedTask, verdict: &str) {
+    let Some(stage) = task.stage.as_deref().filter(|stage| !stage.is_empty()) else {
+        return;
+    };
+    let key = Uuid::now_v7().to_string();
+    match client
+        .send_task_operation(task.task_id, &format!("{stage}:{verdict}"), &key)
+        .await
+    {
+        Ok(_) => tracing::info!(
+            task_id = %task.task_id,
+            operation = %format!("{stage}:{verdict}"),
+            "stage operation decided"
+        ),
+        Err(error) => tracing::warn!(
+            task_id = %task.task_id,
+            error = %error,
+            "cannot send review gate operation"
+        ),
+    }
 }
 
 async fn finish_codesummary(client: &FoundryClient, task: &AssignedTask, succeeded: bool) {
@@ -1335,6 +1634,18 @@ fn truncate_log_line(line: &str) -> String {
     let mut truncated: String = line.chars().take(MAX_CHARS).collect();
     truncated.push('…');
     truncated
+}
+
+fn shell_output_text(output: &ShellOutput) -> String {
+    format!(
+        "exit_code={}\nstdout:\n{}\nstderr:\n{}",
+        output
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_string()),
+        output.stdout.trim_end(),
+        output.stderr.trim_end(),
+    )
 }
 
 fn shell_quote(text: &str) -> String {

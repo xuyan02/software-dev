@@ -960,6 +960,22 @@ impl FoundryClient {
         .await
     }
 
+    pub async fn code_reopen(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/reopen",
+                self.base_url.trim_end_matches('/')
+            ),
+            json!({}),
+            None,
+        )
+        .await
+    }
+
     async fn get(&self, url: &str) -> Result<Value, FoundryError> {
         self.get_scoped(url, None).await
     }

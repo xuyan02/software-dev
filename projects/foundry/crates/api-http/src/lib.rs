@@ -431,6 +431,10 @@ pub fn router(state: AppState) -> Router {
             post(routes::close_code_comment),
         )
         .route(
+            "/api/v1/tasks/{id}/code/comments/{comment_id}/reopen",
+            post(routes::reopen_code_comment),
+        )
+        .route(
             "/api/v1/tasks/{id}/operations",
             post(routes::send_task_operation),
         )

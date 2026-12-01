@@ -168,8 +168,10 @@ impl CodeCommentRepository for PostgresStore {
         let result = sqlx::query(
             "update code_comments set \
                state = $2, updated_at = $4, \
-               resolved_by = case when $2 = 'resolved' then $3 else resolved_by end, \
-               resolved_at = case when $2 = 'resolved' then $4 else resolved_at end, \
+               resolved_by = case when $2 = 'resolved' then $3 \
+                                  when $2 = 'open' then null else resolved_by end, \
+               resolved_at = case when $2 = 'resolved' then $4 \
+                                  when $2 = 'open' then null else resolved_at end, \
                closed_by = case when $2 = 'closed' then $3 else closed_by end, \
                closed_at = case when $2 = 'closed' then $4 else closed_at end \
              where id = $1",
