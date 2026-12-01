@@ -1,10 +1,12 @@
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::hash::Hash32;
 
@@ -47,6 +49,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
             Err(error).with_context(|| format!("publish {}", path.display()))
         }
     }
+}
+
+/// Exclusive use of what `path` protects, across threads and processes.
+///
+/// The lock is the existence of the file: `create_new` either wins it or reports
+/// that someone else holds it, so a holder in another process excludes this one
+/// without shared memory. Dropping the guard removes the file.
+pub struct FileLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Take the lock published at `path`, waiting up to two seconds for its holder.
+///
+/// A holder that dies without dropping the guard leaves the file behind, exactly
+/// like a crashed `refs.lock` holder; the lock is not reaped by age.
+pub fn lock_file(path: &Path) -> Result<FileLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    for _ in 0..200 {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => {
+                return Ok(FileLock {
+                    path: path.to_path_buf(),
+                    _file: file,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+    bail!("{} is locked", path.display())
+}
+
+/// Path of the lock that serialises writers of `path`.
+pub fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 pub fn fanout_path(root: &Path, hash: Hash32) -> PathBuf {

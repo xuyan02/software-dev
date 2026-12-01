@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::codec::{Reader, Writer};
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
-use crate::util::write_atomic;
+use crate::util::{lock_file, lock_path, write_atomic};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IDX3";
 /// Magic of the format written before snapshots carried a generation stamp.
@@ -305,6 +305,12 @@ fn fill(handle: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
 /// republishes what it decoded when the file still predates the generation
 /// header, so a handle that never writes also stops decoding.
 ///
+/// Both publishes are serialised by a lock next to the file, so the read side
+/// only ever republishes bytes that are still on disk while it holds that lock:
+/// a write that lands in between makes the read drop the upgrade instead of
+/// replacing the write's content. Writes keep the repository's "last publisher
+/// wins" semantics among themselves.
+///
 /// Caching is an accelerator: a miss, a failed upgrade or a poisoned lock all
 /// fall back to decoding the file, never to an error.
 ///
@@ -333,7 +339,8 @@ impl SnapshotCache {
     /// carried a generation is republished in the current format after being
     /// decoded, so a repository that is only ever read converges to a cacheable
     /// file instead of decoding the same table on every lookup; failing to
-    /// republish (read-only checkout, full disk) only costs that optimisation.
+    /// republish (read-only checkout, full disk, another handle writing right
+    /// now) only costs that optimisation.
     pub fn read(&self, name: SnapshotName, path: &Path, tmp: &Path) -> Result<Arc<Snapshot>> {
         let Some(file) = SnapshotFile::open(path)? else {
             return Ok(Arc::new(Snapshot::default()));
@@ -353,20 +360,37 @@ impl SnapshotCache {
         let stamp = if stamp.cacheable() {
             stamp
         } else {
-            self.upgrade(path, tmp, &snapshot)
+            // `bytes` are the legacy content of this decode; the upgrade only
+            // republishes them if the file still holds exactly them.
+            self.upgrade(path, tmp, &bytes, &snapshot)
         };
         self.put(name, stamp, Arc::clone(&snapshot));
         Ok(snapshot)
     }
 
-    /// Publish `snapshot` in the current format and return the stamp of the
-    /// content that was published; `Unstamped` when publishing failed, which
-    /// leaves the file as it was and the cache empty for it.
-    fn upgrade(&self, path: &Path, tmp: &Path, snapshot: &Snapshot) -> SnapshotStamp {
+    /// Republish a legacy file in the current format and return the stamp of the
+    /// content that was published; `Unstamped` when the file was left alone,
+    /// which keeps this decode out of the cache.
+    ///
+    /// A read may only republish what it read: the file holds `read` and nothing
+    /// has published since, because entries that another handle inserted are not
+    /// rebuilt by a later write and `gc` deletes objects no snapshot points at.
+    /// Taking the file's lock for the check and the rename makes that a
+    /// comparison the writer cannot slip into: [`SnapshotCache::write`] holds the
+    /// same lock while it publishes, so a writer either lands before this check
+    /// (which then fails and the upgrade is dropped) or after this rename. Every
+    /// writer in this crate publishes under that lock, so the comparison holds
+    /// for any mix of handles and processes running this code.
+    fn upgrade(&self, path: &Path, tmp: &Path, read: &[u8], snapshot: &Snapshot) -> SnapshotStamp {
+        let Ok(_lock) = lock_file(&lock_path(path)) else {
+            return SnapshotStamp::Unstamped;
+        };
+        if fs::read(path).ok().as_deref() != Some(read) {
+            return SnapshotStamp::Unstamped;
+        }
+        // The decoded entries are the whole content of the bytes just compared,
+        // so the republish only changes the format, not what the file means.
         let encoded = snapshot.encode();
-        // The decoded entries are already the whole content, so republishing
-        // them is idempotent with respect to the file's meaning: the snapshot
-        // only moves to a format whose content a reader can identify.
         if write_atomic(path, &encoded, tmp).is_err() {
             return SnapshotStamp::Unstamped;
         }
@@ -381,10 +405,13 @@ impl SnapshotCache {
         tmp: &Path,
         snapshot: &Snapshot,
     ) -> Result<()> {
-        let written = write_atomic(path, &snapshot.encode(), tmp);
+        // The lock is what keeps a concurrent read's upgrade from replacing this
+        // content with the older table that read decoded.
+        let published = lock_file(&lock_path(path))
+            .and_then(|_lock| write_atomic(path, &snapshot.encode(), tmp));
         // Never serve a decode that predates this write.
         self.invalidate(name);
-        written
+        published
     }
 
     /// Cached decode of `name` that is still valid for `stamp`.
@@ -586,6 +613,40 @@ mod tests {
 
         let second = cache.read(SnapshotName::Index, &path, temp.path()).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        assert!(!lock_path(&path).exists(), "the upgrade released its lock");
+    }
+
+    /// A read may only republish the bytes it decoded: entries another handle
+    /// inserted in between are not rebuilt by a later write, and `gc` deletes
+    /// objects no snapshot points at, so replacing them would lose them for good.
+    #[test]
+    fn upgrade_keeps_a_snapshot_published_while_the_read_was_in_progress() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let cache = SnapshotCache::new();
+        let legacy = snapshot_of(&["technical"]);
+        fs::write(&path, legacy_bytes(&legacy)).unwrap();
+
+        // A reader reads and decodes the legacy content ...
+        let read = fs::read(&path).unwrap();
+        let decoded = Snapshot::decode(&read).unwrap();
+        assert_eq!(decoded, legacy);
+
+        // ... and another handle publishes an object of its own before that
+        // reader gets to republish anything.
+        let inserted = snapshot_of(&["technical", "requirement"]);
+        cache
+            .write(SnapshotName::Worktree, &path, temp.path(), &inserted)
+            .unwrap();
+
+        assert_eq!(
+            cache.upgrade(&path, temp.path(), &read, &decoded),
+            SnapshotStamp::Unstamped
+        );
+        assert_eq!(
+            Snapshot::decode(&fs::read(&path).unwrap()).unwrap(),
+            inserted
+        );
     }
 
     /// Rolling the file back to earlier content must serve the entries of that

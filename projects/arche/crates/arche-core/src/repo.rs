@@ -1,12 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -35,7 +32,7 @@ use crate::snapshot::{Snapshot, SnapshotCache, SnapshotName};
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{fanout_path, list_files, write_atomic};
+use crate::util::{FileLock, fanout_path, list_files, lock_file, write_atomic};
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -68,17 +65,6 @@ fn requires_design(object: &Object) -> bool {
             | Object::TechnicalFunction(_)
             | Object::TechnicalMethod(_)
     )
-}
-
-struct RefLock {
-    path: PathBuf,
-    _file: fs::File,
-}
-
-impl Drop for RefLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 /// The fixed objects that make up the interaction space skeleton.
@@ -1652,20 +1638,8 @@ impl Repository {
         Ok(())
     }
 
-    fn lock_refs(&self) -> Result<RefLock> {
-        let path = self.dir.join("refs.lock");
-        for _ in 0..200 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    return Ok(RefLock { path, _file: file });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        bail!("refs are locked")
+    fn lock_refs(&self) -> Result<FileLock> {
+        lock_file(&self.dir.join("refs.lock"))
     }
 
     pub fn branch_create(&self, name: &str) -> Result<()> {
