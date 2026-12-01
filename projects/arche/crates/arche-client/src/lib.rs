@@ -685,6 +685,40 @@ fn branch_records_present(
 /// repacks continuously cannot turn a fetch into a loop.
 const MAX_RELISTS: usize = 4;
 
+/// Take one fresh listing, after a pack name turned out to be gone.
+///
+/// Running out of the budget is a failed transfer, never a dropped name: what the
+/// pack held may be part of what the transfer has to carry, and a transfer that
+/// skipped it would finish "successfully" with the refs it was supposed to move
+/// left at their old values. See [`MAX_RELISTS`].
+fn may_relist(relative: &str, relists: &mut usize) -> Result<()> {
+    if *relists >= MAX_RELISTS {
+        bail!(
+            "fetch {relative}: gone, and a fresh listing still names it after {MAX_RELISTS} of them"
+        );
+    }
+    *relists += 1;
+    Ok(())
+}
+
+/// Add the names of a fresh listing to what the transfer still has to fetch.
+///
+/// A name that reached this queue once is never queued again, so a server that
+/// keeps listing the same records cannot make one transfer fetch them twice; a
+/// name that does not reach into a record tree is dropped, as in
+/// [`listed_record_paths`], because the remote chose it.
+fn extend_pending<'a>(
+    pending: &mut VecDeque<String>,
+    seen: &mut HashSet<String>,
+    names: impl IntoIterator<Item = &'a str>,
+) {
+    for name in names {
+        if valid_record_path(name) && seen.insert(name.to_owned()) {
+            pending.push_back(name.to_owned());
+        }
+    }
+}
+
 /// The record paths a listing names, in the order the remote listed them.
 ///
 /// Every name in a listing is both the URL of a record and the path that record
@@ -755,9 +789,9 @@ fn http_fetch(
     if !skip_records {
         let (listing, listing_scoped) = http_record_listing(&client, base, branch.as_deref())?;
         scoped = listing_scoped;
-        let mut pending: VecDeque<String> =
-            listed_record_paths(&listing).map(str::to_owned).collect();
-        let mut seen: HashSet<String> = pending.iter().cloned().collect();
+        let mut pending: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        extend_pending(&mut pending, &mut seen, listed_record_paths(&listing));
         let mut relists = 0;
         while let Some(relative) = pending.pop_front() {
             if local_record_exists(repo, &relative)? {
@@ -765,25 +799,22 @@ fn http_fetch(
             }
             let response = client.get(format!("{base}/files/{relative}")).send()?;
             if !response.status().is_success() {
-                if relative.starts_with("packs/") {
-                    // A pack is where records were stored when the listing was
-                    // made, not a record of its own: every push repacks, and a
-                    // repack writes a new pack and removes the old file. Asking
-                    // for the listing again names the pack that holds those
-                    // records now, so a name that is gone costs the pack, not the
-                    // transfer. The budget bounds a server that repacks faster
-                    // than the listing can be followed.
-                    if relists < MAX_RELISTS {
-                        relists += 1;
-                        let (listing, listing_scoped) =
-                            http_record_listing(&client, base, branch.as_deref())?;
-                        scoped = listing_scoped;
-                        for name in listed_record_paths(&listing) {
-                            if seen.insert(name.to_owned()) {
-                                pending.push_back(name.to_owned());
-                            }
-                        }
-                    }
+                // A pack is where records were stored when the listing was made,
+                // not a record of its own: every push repacks, and a repack writes
+                // a new pack and removes the old file. Asking for the listing again
+                // names the pack that holds those records now, so a name that is
+                // gone costs the pack, not the transfer. Only a 404 says the name is
+                // gone - a 500, a 403 or a 400 is about the request, and following
+                // it as a stale name would drop the records it carried and let the
+                // transfer end as if it had succeeded.
+                if relative.starts_with("packs/")
+                    && response.status() == reqwest::StatusCode::NOT_FOUND
+                {
+                    may_relist(&relative, &mut relists)?;
+                    let (listing, listing_scoped) =
+                        http_record_listing(&client, base, branch.as_deref())?;
+                    scoped = listing_scoped;
+                    extend_pending(&mut pending, &mut seen, listed_record_paths(&listing));
                     continue;
                 }
                 bail!("fetch {relative}: HTTP {}", response.status());
@@ -1005,12 +1036,10 @@ fn ssh_fetch(
             ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())?;
         scoped = listing_scoped;
         // A name from the remote is only used when it names a record: see
-        // `listed_record_paths`.
-        let mut pending: VecDeque<String> = files
-            .into_iter()
-            .filter(|relative| valid_record_path(relative))
-            .collect();
-        let mut seen: HashSet<String> = pending.iter().cloned().collect();
+        // `extend_pending` and `listed_record_paths`.
+        let mut pending: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        extend_pending(&mut pending, &mut seen, files.iter().map(String::as_str));
         let mut relists = 0;
         while let Some(relative) = pending.pop_front() {
             if local_record_exists(repo, &relative)? {
@@ -1024,22 +1053,17 @@ fn ssh_fetch(
             }
             let header = header.trim_end();
             let Some(len) = header.strip_prefix("OK ") else {
-                if relative.starts_with("packs/") {
-                    // The same rule as over HTTP: a pack name is where records
-                    // were stored when the listing was made, and every push
-                    // repacks, so a name that is gone is answered by asking for
-                    // the listing again rather than by failing the transfer.
-                    if relists < MAX_RELISTS {
-                        relists += 1;
-                        let (files, listing_scoped) =
-                            ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())?;
-                        scoped = listing_scoped;
-                        for name in files.into_iter().filter(|name| valid_record_path(name)) {
-                            if seen.insert(name.clone()) {
-                                pending.push_back(name);
-                            }
-                        }
-                    }
+                // The same rule as over HTTP: only a server that says it does not
+                // have the name may be followed with a fresh listing. Any other
+                // error - a refused path, a record that failed to read - is about
+                // the request, and treating it as a stale name would carry the
+                // transfer past the records it was supposed to bring.
+                if relative.starts_with("packs/") && header == "ERR record not found" {
+                    may_relist(&relative, &mut relists)?;
+                    let (files, listing_scoped) =
+                        ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())?;
+                    scoped = listing_scoped;
+                    extend_pending(&mut pending, &mut seen, files.iter().map(String::as_str));
                     continue;
                 }
                 bail!("ssh fetch {relative}: {header}");

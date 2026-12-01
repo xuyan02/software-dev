@@ -80,11 +80,38 @@ const INCOMING_NAME_ATTEMPTS: usize = 16;
 /// A parent chain is a straight line, so the commits a single request can make a
 /// server read is bounded by how deep the history it walks is - and the other end
 /// controls what it uploads. The limit keeps every walk bounded regardless of what
-/// that other end sent. [`Repository::is_ancestor`] and
-/// [`Repository::common_ancestor`] refuse a walk that reaches it, because what they
-/// answer is a statement about the whole chain; [`Repository::check_ref_target`]
-/// stops at it, because what it checks is the segment one update brought.
+/// that other end sent, and every walk treats reaching it as a refusal, because
+/// what each of them answers is a statement about a whole chain:
+/// [`Repository::is_ancestor`], [`Repository::common_ancestor`] and
+/// [`Repository::log`] refuse it, and so does [`Repository::check_ref_target`] - an
+/// update that would leave part of its history unchecked is refused rather than
+/// accepted, since a ref may only move onto what this repository can serve.
 const MAX_ANCESTRY_DEPTH: usize = 100_000;
+
+/// The records one ref check has already read back.
+///
+/// Object and symbol records are addressed by the hash of their content, so a name
+/// that showed up once is the same record wherever it appears: a walk over a
+/// history checks each of them once, however many commits share it. See
+/// [`Repository::verify_record`].
+#[derive(Default)]
+struct VerifiedRecords {
+    objects: HashSet<Hash32>,
+    symbols: HashSet<Hash32>,
+}
+
+impl VerifiedRecords {
+    /// Remember that `hash` of `kind` is checked; `false` when it already was.
+    fn insert(&mut self, kind: PackKind, hash: Hash32) -> bool {
+        match kind {
+            PackKind::Object => self.objects.insert(hash),
+            PackKind::Symbol => self.symbols.insert(hash),
+            // A commit is read on the walk itself, and a pack is not a record of a
+            // snapshot; neither is a snapshot record that repeats.
+            PackKind::Commit | PackKind::Pack => true,
+        }
+    }
+}
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -2055,9 +2082,7 @@ impl Repository {
     ///
     /// The records therefore have to be here, and readable, before the ref that
     /// makes them part of this repository moves; "a file is there" is not enough
-    /// for that, which is what [`Self::verify_record`] is for. The commits before
-    /// the target one are checked as records only: their snapshots were checked
-    /// when this repository first reached them.
+    /// for that, which is what [`Self::verify_record`] is for.
     ///
     /// The walk down the history stops at `since`, the value the other end said
     /// the ref had, because that is where this update's history ends: a push
@@ -2069,56 +2094,33 @@ impl Repository {
     /// `REFSET`/`BUNDLE`, local push and `pull --rebase` takes - and would turn a
     /// deep history into a reason to refuse a legitimate update.
     ///
+    /// Every commit in that stretch is checked in full, not just `new`: the
+    /// commits between `since` and `new` are what this request brought, they are
+    /// as new to this repository as `new` itself, and a branch is read through its
+    /// whole history - [`Self::branch_record_files`] names the objects of every
+    /// commit in it, and a client fails the whole fetch of the first one that is
+    /// missing. Reading only the commit record of a parent would let a push whose
+    /// bundle was cut short move the ref onto a history no client can fetch, and
+    /// [`Self::gc`] keeps that history as reachable roots.
+    ///
     /// What it walks is still a chain of records the other end uploaded, and a
     /// record's name need not match its content, so the walk is bounded: a hash
     /// seen twice means the chain loops - a commit whose `parent` leads back into
-    /// itself - and [`MAX_ANCESTRY_DEPTH`] caps how much one request may read when
-    /// the chain does not pass through `since` (a force push onto a history of its
-    /// own). Hitting that cap ends the walk instead of refusing the update: it is
-    /// there to bound one request, not to make the length of the repository history
-    /// a verdict on an update, and the commit the branch is read through - `new`
-    /// itself, with its snapshot records - has been checked in full above. The loop
-    /// check stays an error, because a chain that comes back to itself never ends.
+    /// itself - and [`MAX_ANCESTRY_DEPTH`] is how many commits one request may
+    /// check. Both are errors rather than an early stop: a walk that ends before it
+    /// reaches `since` has not checked the history the ref would make reachable,
+    /// and a ref may only move onto what was checked.
     fn check_ref_target(
         &self,
         name: &str,
         new: CommitHash,
         since: Option<CommitHash>,
     ) -> Result<()> {
-        let commit = self.read_commit(new).with_context(|| {
-            format!(
-                "ref {name} names commit {} which is not in this repository",
-                new.to_hex()
-            )
-        })?;
-        // The commit and the objects of its snapshot are what a branch is made of;
-        // a record that cannot be served here makes every read of the branch fail.
-        self.verify_record(PackKind::Object, commit.root.0)
-            .with_context(|| {
-                format!(
-                    "ref {name} names commit {} whose root object {} cannot be served",
-                    new.to_hex(),
-                    commit.root.to_hex()
-                )
-            })?;
-        for (qname, object) in &commit.objects {
-            self.verify_record(PackKind::Object, object.0)
-                .with_context(|| {
-                    format!(
-                        "ref {name} names commit {} whose object {} cannot be served",
-                        new.to_hex(),
-                        object.to_hex()
-                    )
-                })?;
-            self.verify_record(PackKind::Symbol, qname.0)
-                .with_context(|| {
-                    format!(
-                        "ref {name} names commit {} whose symbol {} cannot be served",
-                        new.to_hex(),
-                        qname.to_hex()
-                    )
-                })?;
-        }
+        // The records a history shares between its commits are checked once: a
+        // snapshot largely repeats the objects of the commit before it, and one
+        // request can bring a long chain of them under `refs.lock`.
+        let mut verified = VerifiedRecords::default();
+        let commit = self.check_commit_served(name, new, &mut verified)?;
         // `new` is already what this ref points at, so there is nothing this
         // update brought to walk through.
         if since == Some(new) {
@@ -2139,21 +2141,69 @@ impl Repository {
                 );
             }
             if seen.len() > MAX_ANCESTRY_DEPTH {
-                // Only the commits this request brought are left, and the chain
-                // does not reach `since`; the bound ends the walk rather than the
-                // update, see this function's documentation.
-                break;
+                bail!(
+                    "ref {name} names commit {} whose history is deeper than {MAX_ANCESTRY_DEPTH} commits and does not reach the commit the update was based on",
+                    new.to_hex()
+                );
             }
-            let parent = self.read_commit(hash).with_context(|| {
-                format!(
-                    "ref {name} names commit {} whose parent {} cannot be read",
-                    new.to_hex(),
-                    hash.to_hex()
-                )
-            })?;
-            cursor = parent.parent;
+            let checked = self
+                .check_commit_served(name, hash, &mut verified)
+                .with_context(|| {
+                    format!(
+                        "ref {name} names commit {}, whose history passes through",
+                        new.to_hex()
+                    )
+                })?;
+            cursor = checked.parent;
         }
         Ok(())
+    }
+
+    /// Check that this repository can serve `hash` and the snapshot it records.
+    ///
+    /// The commit and the objects of its snapshot are what a branch is made of; a
+    /// record that cannot be served here makes every read of the branch fail, so
+    /// each of them is read back through [`Self::verify_record`] before a ref is
+    /// allowed to depend on it.
+    fn check_commit_served(
+        &self,
+        name: &str,
+        hash: CommitHash,
+        verified: &mut VerifiedRecords,
+    ) -> Result<Commit> {
+        let commit = self.read_commit(hash).with_context(|| {
+            format!(
+                "ref {name} names commit {} which is not in this repository",
+                hash.to_hex()
+            )
+        })?;
+        self.verify_record(PackKind::Object, commit.root.0, verified)
+            .with_context(|| {
+                format!(
+                    "ref {name} names commit {} whose root object {} cannot be served",
+                    hash.to_hex(),
+                    commit.root.to_hex()
+                )
+            })?;
+        for (qname, object) in &commit.objects {
+            self.verify_record(PackKind::Object, object.0, verified)
+                .with_context(|| {
+                    format!(
+                        "ref {name} names commit {} whose object {} cannot be served",
+                        hash.to_hex(),
+                        object.to_hex()
+                    )
+                })?;
+            self.verify_record(PackKind::Symbol, qname.0, verified)
+                .with_context(|| {
+                    format!(
+                        "ref {name} names commit {} whose symbol {} cannot be served",
+                        hash.to_hex(),
+                        qname.to_hex()
+                    )
+                })?;
+        }
+        Ok(commit)
     }
 
     /// Check that this repository can serve the record `hash` of `kind`.
@@ -2165,13 +2215,25 @@ impl Repository {
     /// open and that [`Self::gc`] keeps alive, because everything a commit reaches
     /// is a reachable root. So the record is read back and decoded, and a symbol is
     /// also checked against the text its name is the hash of.
-    fn verify_record(&self, kind: PackKind, hash: Hash32) -> Result<()> {
+    ///
+    /// `verified` is what one walk has already read back: a record's name is the
+    /// hash of its content, so the same name is the same record and a history that
+    /// repeats its objects from one commit to the next costs one check per object.
+    fn verify_record(
+        &self,
+        kind: PackKind,
+        hash: Hash32,
+        verified: &mut VerifiedRecords,
+    ) -> Result<()> {
         let noun = match kind {
             PackKind::Object => "object",
             PackKind::Symbol => "symbol",
             PackKind::Commit => "commit",
             PackKind::Pack => bail!("a pack file is not a record of a snapshot"),
         };
+        if !verified.insert(kind, hash) {
+            return Ok(());
+        }
         if !self.has_record(kind, hash)? {
             bail!("{noun} {} is missing", hash.to_hex());
         }
@@ -2266,32 +2328,63 @@ impl Repository {
         for (name, _, new, _) in updates {
             text.push_str(&format!("{name}\t{}\n", new.to_hex()));
         }
-        fs::write(&journal, text)?;
+        // The journal is what a crash between the ref writes is recovered from, so
+        // it has to be there whole or not at all. `fs::write` truncates first, and a
+        // process killed inside that window leaves a file whose first line can stop
+        // in the middle of a hash - which [`Self::recover_ref_transaction`] runs on
+        // every open, so the cost of a half-written journal used to be a repository
+        // that no command could open until someone deleted the file by hand.
+        write_atomic(&journal, text.as_bytes(), &self.tmp)?;
         for (name, _, new, _) in updates {
             write_ref_file(&self.dir, name, *new)?;
         }
-        fs::remove_file(journal)?;
-        Ok(())
+        // This update holds `refs.lock`, so no other process is inside the same
+        // transaction; a missing journal here means something outside Arche removed
+        // it, and the refs above are already written either way.
+        remove_journal(&journal)
     }
 
+    /// Apply the ref updates a killed process left behind.
+    ///
+    /// Runs on every [`Repository::open`], so it may never turn a journal into a
+    /// reason the repository cannot be opened: the journal is the *recovery* of a
+    /// half-applied update, and a line that does not parse leaves the ref it names
+    /// at the value it already has - the state a process killed before that line's
+    /// ref was written was in anyway. What it may not do is write something that is
+    /// not a branch ref, hence the path and name checks.
     pub fn recover_ref_transaction(&self) -> Result<()> {
         let journal = self.dir.join("refs.transaction");
         if !journal.exists() {
             return Ok(());
         }
-        let text = fs::read_to_string(&journal)?;
+        // Only one process may replay a journal: another one opening the same
+        // repository at the same time would replay the same lines and remove the
+        // file from under this one. With the lock taken first, the second process
+        // reads it as absent instead of failing on the removal below.
         let _lock = self.lock_refs()?;
+        let text = match fs::read_to_string(&journal) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
         for line in text.lines() {
             let Some((name, hash)) = line.split_once('\t') else {
                 continue;
             };
-            if !name.starts_with("refs/heads/") {
-                bail!("invalid ref transaction path {name}");
+            let Some(branch) = name.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            let Ok(hash) = CommitHash::from_hex(hash) else {
+                // A journal written in place by an older version can stop in the
+                // middle of a hash; see `update_refs_transaction`.
+                continue;
+            };
+            if validate_branch_name(branch).is_err() {
+                continue;
             }
-            write_ref_file(&self.dir, name, CommitHash::from_hex(hash)?)?;
+            write_ref_file(&self.dir, name, hash)?;
         }
-        fs::remove_file(journal)?;
-        Ok(())
+        remove_journal(&journal)
     }
 
     /// Serialise ref updates across handles and processes.
@@ -2332,34 +2425,49 @@ impl Repository {
         Ok(())
     }
 
+    /// Switch to `branch`, creating it at the current commit when `create` is set.
+    ///
+    /// Nothing is written until every reason to refuse the checkout is settled:
+    /// the target commit is readable and, for a switch, the index and worktree carry
+    /// no local changes. A `checkout` that failed used to leave its branch behind -
+    /// a branch the user never switched to, which `arche branch create` then calls
+    /// "already exists", and, when the remote-tracking commit this repository cannot
+    /// read, a `refs/heads/<branch>` that every read of the branch fails on. Since
+    /// that ref is the branch's current value, repairing it meant editing `.arche`
+    /// by hand.
     pub fn checkout(&self, branch: &str, create: bool) -> Result<()> {
         validate_branch_name(branch)?;
         let path = self.dir.join("refs/heads").join(branch);
-        if create {
+        let target = if create {
             if path.exists() {
                 bail!("branch {branch} already exists");
             }
-            write_ref_file(
-                &self.dir,
-                &format!("refs/heads/{branch}"),
-                self.head_commit()?,
-            )?;
+            self.head_commit()?
+        } else if path.exists() {
+            read_ref_file(&self.dir, &format!("refs/heads/{branch}"))?
+        } else {
+            // A branch of the remote this repository has not checked out yet: the
+            // local branch is created from the remote-tracking ref, which is where a
+            // commit this repository cannot read would come from.
+            match self.ref_hash(&format!("refs/remotes/origin/{branch}"))? {
+                Some(remote) => remote,
+                None => bail!("branch {branch} does not exist"),
+            }
+        };
+        let commit = self.commits.read(target)?;
+        if create {
+            // The branch starts at the commit that is current, so the index and
+            // worktree already hold its snapshot - local changes included - and the
+            // checkout only moves the name HEAD points at.
+            write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
             fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
             return Ok(());
-        }
-        if !path.exists() {
-            let remote = self.ref_hash(&format!("refs/remotes/origin/{branch}"))?;
-            let Some(remote) = remote else {
-                bail!("branch {branch} does not exist");
-            };
-            write_ref_file(&self.dir, &format!("refs/heads/{branch}"), remote)?;
         }
         let head = self.head_snapshot()?;
         if self.index_snapshot()?.as_ref() != &head || self.worktree_snapshot()?.as_ref() != &head {
             bail!("index or worktree has local changes; commit or reset first");
         }
-        let target = read_ref_file(&self.dir, &format!("refs/heads/{branch}"))?;
-        let commit = self.commits.read(target)?;
+        write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
         fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
         let snapshot = Snapshot::from_entries(commit.objects);
         self.write_snapshot(SnapshotName::Index, &snapshot)?;
@@ -7430,6 +7538,19 @@ impl Repository {
     }
 }
 
+/// Remove a ref transaction journal, tolerating one that is already gone.
+///
+/// The caller holds `refs.lock`, so this is not a race with another process: a
+/// journal that is missing here was removed outside Arche, and recovery has
+/// already applied what it held.
+fn remove_journal(journal: &Path) -> Result<()> {
+    match fs::remove_file(journal) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn run_git(mut command: Command, label: &str) -> Result<()> {
     let output = command.output().with_context(|| format!("run {label}"))?;
     if !output.status.success() {
@@ -9005,8 +9126,154 @@ mod tests {
         let error = repo
             .update_ref_checked("refs/heads/orphan", None, orphan_hash, true)
             .unwrap_err();
-        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("not in this repository"),
+            "{error:#}"
+        );
         assert_eq!(repo.ref_hash("refs/heads/orphan").unwrap(), None);
+    }
+
+    /// The commits between the value the update expected and `new` are what this
+    /// request brought: they are as new to this repository as `new` itself, and a
+    /// branch is read through its whole history - [`Repository::branch_record_files`]
+    /// names the objects of every commit in it, and a client fails the whole fetch
+    /// of the first one that is gone. Checking the parent commits as records only
+    /// would move the ref onto a history nobody can fetch, and `gc` keeps that
+    /// history as reachable roots, so nothing would repair it.
+    #[test]
+    fn a_ref_is_not_moved_to_a_history_whose_records_are_missing() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let base_commit = repo.read_commit(base).unwrap();
+
+        // A commit in the middle whose snapshot names an object no upload brought.
+        let absent = ObjectHash(Hash32::sha256(b"an object the push left behind"));
+        let middle = Commit {
+            parent: Some(base),
+            root: base_commit.root,
+            message: "the commit in the middle".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 1,
+            objects: vec![(SymbolHash::of("technical/middle"), absent)],
+        };
+        let middle_hash = middle.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), middle_hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, middle.encode()).unwrap();
+
+        // The tip itself is complete: what is missing is only in the history below
+        // it, which the update brings all the same.
+        let tip = Commit {
+            parent: Some(middle_hash),
+            root: base_commit.root,
+            message: "the tip".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 2,
+            objects: base_commit.objects.clone(),
+        };
+        let tip_hash = tip.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), tip_hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, tip.encode()).unwrap();
+
+        repo.update_ref_checked("refs/heads/other", None, base, true)
+            .unwrap();
+        let error = repo
+            .update_ref_checked("refs/heads/other", Some(base), tip_hash, true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+        assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(base));
+    }
+
+    /// A failed checkout must not change the repository. The local branch it would
+    /// have created is a branch the user never switched to - `arche branch create`
+    /// then calls it "already exists" - and, when the commit it names cannot be
+    /// read, it is a `refs/heads/<branch>` that every read of the branch fails on.
+    #[test]
+    fn a_failed_checkout_leaves_no_branch_behind() {
+        // A remote-tracking ref naming a commit this repository never received.
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let missing = CommitHash(Hash32::sha256(b"a commit the fetch never brought"));
+        crate::protocol::write_ref_file(repo.dir(), "refs/remotes/origin/elsewhere", missing)
+            .unwrap();
+
+        assert!(repo.checkout("elsewhere", false).is_err());
+        assert_eq!(repo.ref_hash("refs/heads/elsewhere").unwrap(), None);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+
+        // A branch only the remote has, checked out with local changes in the way.
+        let head = repo.head_commit().unwrap();
+        let head_commit = repo.read_commit(head).unwrap();
+        crate::protocol::write_ref_file(repo.dir(), "refs/remotes/origin/next", head).unwrap();
+        let mut dirty = repo.worktree_snapshot().unwrap().as_ref().clone();
+        dirty.insert(SymbolHash::of("technical/dirty"), head_commit.root);
+        repo.write_snapshot(SnapshotName::Worktree, &dirty).unwrap();
+
+        let error = repo.checkout("next", false).unwrap_err();
+        assert!(format!("{error:#}").contains("local changes"), "{error:#}");
+        assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), None);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+    }
+
+    /// The journal of a multi-ref update is replayed by `Repository::open`, so it is
+    /// on the path of every command: a journal cut short - what writing it in place
+    /// used to leave behind when the process was killed inside the write - has to
+    /// leave the repository openable. The ref a complete line names is applied, the
+    /// one a half line names keeps the value it already had, which is exactly the
+    /// state the killed process left.
+    #[test]
+    fn a_half_written_ref_journal_does_not_close_the_repository() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        let journal = repo.dir().join("refs.transaction");
+        let truncated = &head.to_hex()[..32];
+        fs::write(
+            &journal,
+            format!(
+                "refs/heads/kept\t{}\nrefs/heads/cut\t{truncated}\n",
+                head.to_hex()
+            ),
+        )
+        .unwrap();
+
+        let reopened = Repository::open(temp.path()).expect("the repository stopped opening");
+        assert_eq!(reopened.ref_hash("refs/heads/kept").unwrap(), Some(head));
+        assert_eq!(reopened.ref_hash("refs/heads/cut").unwrap(), None);
+        assert!(!journal.exists(), "the journal survived the replay");
+    }
+
+    /// A ref transaction is written before any ref moves and removed after the last
+    /// one, so a process killed in between is recovered from it on the next open -
+    /// and the refs it moved are all of them or, for a journal that never landed,
+    /// none.
+    #[test]
+    fn a_ref_transaction_lands_whole_and_leaves_no_journal() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+
+        repo.update_refs_transaction(&[
+            ("refs/heads/one".to_owned(), None, head, true),
+            ("refs/heads/two".to_owned(), None, head, true),
+        ])
+        .unwrap();
+
+        assert!(!repo.dir().join("refs.transaction").exists());
+        assert_eq!(repo.ref_hash("refs/heads/one").unwrap(), Some(head));
+        assert_eq!(repo.ref_hash("refs/heads/two").unwrap(), Some(head));
+
+        // A journal left by a killed update is applied when the repository opens.
+        crate::protocol::write_ref_file(repo.dir(), "refs/heads/three", head).unwrap();
+        fs::write(
+            repo.dir().join("refs.transaction"),
+            format!("refs/heads/three\t{}\n", head.to_hex()),
+        )
+        .unwrap();
+        let reopened = Repository::open(temp.path()).unwrap();
+        assert_eq!(reopened.ref_hash("refs/heads/three").unwrap(), Some(head));
     }
 
     /// A pack is stored under the hash of its content, so its name is the whole of

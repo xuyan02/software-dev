@@ -550,3 +550,81 @@ fn a_fetch_follows_a_pack_that_a_repack_replaced() {
         "the record in the pack the repack replaced never arrived"
     );
 }
+
+/// A remote that answers the pack its own listing named with a server error, the
+/// way a server whose record store fails under it does.
+fn failing_remote(carried: String) -> SocketAddr {
+    let refs = format!("main\t{carried}\n");
+    let listing = format!(
+        "packs/{}.pack\n",
+        Hash32::sha256(b"a pack this server cannot read").to_hex()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let refs = refs.clone();
+            let listing = listing.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                    ("200 OK", refs.into_bytes())
+                } else if path.ends_with("/files") {
+                    ("200 OK", listing.clone().into_bytes())
+                } else if path.contains("/files/packs/") {
+                    // The pack the listing just named, which this server fails to
+                    // read back.
+                    ("500 Internal Server Error", Vec::new())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    address
+}
+
+/// Only a 404 says the name itself is gone. A 500, a 403 or a 400 is the server
+/// saying the request failed, and following it as a stale pack name would drop the
+/// records that pack holds and let the transfer finish as if it had succeeded:
+/// `arche pull` would report success with `refs/remotes/origin/<branch>` still at
+/// its old commit, and `arche clone` would report "remote has no branches" instead
+/// of the error the server actually answered.
+#[test]
+fn a_fetch_does_not_read_a_server_error_as_a_repacked_pack() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let address = failing_remote(head.to_hex());
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    let error = arche_client::fetch(&repo).expect_err("a failed record read was taken as success");
+
+    assert!(
+        format!("{error:#}").contains("HTTP 500"),
+        "the transfer hid the server's answer: {error:#}"
+    );
+}
