@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
-use arche_core::protocol::{read_ref_file, record_files, valid_record_path};
+use arche_core::protocol::{read_ref_file, record_files, valid_record_path, validate_branch_name};
 use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::snapshot::Snapshot;
 use arche_core::util::FileLock;
@@ -472,6 +472,9 @@ pub fn clone_from(
 
     let remote = Repository::open(remote_path)?;
     let branch = branch.unwrap_or(&remote.current_branch()?).to_owned();
+    // `branch` names `refs/heads/{branch}` below, and it comes from the command
+    // line or from the other repository's HEAD.
+    validate_branch_name(&branch)?;
     let repo = Repository::init_with_source(&path, remote.source_url())?;
     // Same window as a fetch: the trees are copied before the refs and the
     // index/worktree that make the records reachable are published.
@@ -758,6 +761,19 @@ fn http_source(url: &str) -> Result<Option<String>> {
     Ok((!source.is_empty()).then_some(source))
 }
 
+/// One `name<TAB>hash` line of a ref listing.
+///
+/// The name is a branch name this end turns into a ref path -
+/// `refs/remotes/origin/{name}`, and `refs/heads/{name}` for a clone - so it is
+/// checked here, where the other end's text stops being text. `Path::join` keeps
+/// `..`, so a listing line naming `../../../HEAD` would otherwise be written as
+/// `.arche/HEAD` instead of a remote-tracking ref.
+fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
+    validate_branch_name(branch)
+        .with_context(|| format!("remote listed an invalid branch name {branch}"))?;
+    Ok((branch.to_owned(), CommitHash::from_hex(hash)?))
+}
+
 fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
     let base = url.trim_end_matches('/');
     let response = http_client().get(format!("{base}/refs")).send()?;
@@ -769,7 +785,7 @@ fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
         let Some((branch, hash)) = line.split_once('\t') else {
             continue;
         };
-        refs.push((branch.to_owned(), CommitHash::from_hex(hash)?));
+        refs.push(remote_ref(branch, hash)?);
     }
     Ok(refs)
 }
@@ -870,7 +886,7 @@ fn ssh_fetch(
             break;
         }
         if let Some((branch, hash)) = line.split_once('\t') {
-            refs.push((branch.to_owned(), CommitHash::from_hex(hash)?));
+            refs.push(remote_ref(branch, hash)?);
         }
     }
     // The remote-tracking refs are set after the records land, not while the

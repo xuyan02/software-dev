@@ -279,3 +279,101 @@ fn a_fetch_leaves_a_staging_area_that_still_has_an_owner() {
     );
     drop(lease);
 }
+
+/// A remote that lists a branch name which would leave the refs tree.
+///
+/// The list is the same one a real server sends (`name<TAB>hash`), so the name
+/// is the only untrusted part.
+fn ref_traversing_remote() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let hash = "11".repeat(32);
+                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                    ("200 OK", format!("../../../HEAD\t{hash}\n").into_bytes())
+                } else if path.ends_with("/comments") {
+                    ("404 Not Found", Vec::new())
+                } else {
+                    ("200 OK", b"body".to_vec())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    address
+}
+
+/// A branch name in a listing becomes `refs/remotes/origin/{name}`, a path under
+/// `.arche`: one holding `..` would overwrite `HEAD` instead of a remote-tracking
+/// ref. The transfer refuses it before anything is written.
+#[test]
+fn a_listed_branch_name_outside_the_refs_tree_is_refused() {
+    let address = ref_traversing_remote();
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    let head = repo.head_commit().unwrap();
+
+    let error = arche_client::fetch(&repo).expect_err("a branch name that leaves the refs tree");
+
+    assert!(
+        format!("{error:#}").contains("invalid branch name"),
+        "{error:#}"
+    );
+    assert_eq!(
+        repo.head_commit().unwrap(),
+        head,
+        "a listed branch name wrote HEAD"
+    );
+    assert!(
+        !repo.dir().join("refs/remotes/origin/HEAD").exists(),
+        "a listed branch name wrote outside refs/remotes/origin"
+    );
+}
+
+/// The lease of a killed transfer can outlive its area - the area is removed
+/// before the lease goes - so a sweep that only looked at areas would leave the
+/// lease in place for the life of the repository.
+#[test]
+fn a_fetch_reclaims_a_lease_whose_area_is_already_gone() {
+    let (address, gate) = stalling_remote();
+    *gate.0.lock().unwrap() = true;
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let incoming = repo.dir().join("incoming");
+    let orphan = incoming.join("fetch-3-3.lock");
+    std::fs::create_dir_all(&incoming).unwrap();
+    std::fs::write(&orphan, b"").unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert!(
+        !orphan.exists(),
+        "the transfer left the lease of a killed transfer in place"
+    );
+}

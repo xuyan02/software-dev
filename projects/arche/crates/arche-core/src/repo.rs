@@ -27,7 +27,9 @@ use crate::object::{
 };
 use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
-use crate::protocol::{read_ref_file, refs_under, valid_record_path, write_ref_file};
+use crate::protocol::{
+    read_ref_file, refs_under, valid_record_path, validate_branch_name, write_ref_file,
+};
 use crate::refs::StringRefList;
 use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::{SourcePath, SourceSpan};
@@ -45,6 +47,9 @@ use crate::util::{
 /// from the other sessions in that directory (`arche serve` push bundles, whose
 /// ids come from the client that pushes and hold no lease).
 pub const TRANSFER_SESSION_PREFIX: &str = "fetch-";
+
+/// Suffix of the lease file that sits next to a transfer's staging area.
+const LEASE_SUFFIX: &str = ".lock";
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -1324,7 +1329,10 @@ impl Repository {
         // `incoming_path` is where an id is checked; the lease is named from the
         // same checked id.
         self.incoming_path(id)?;
-        Ok(self.dir.join("incoming").join(format!("{id}.lock")))
+        Ok(self
+            .dir
+            .join("incoming")
+            .join(format!("{id}{LEASE_SUFFIX}")))
     }
 
     /// Take the staging area `id` and create it.
@@ -1345,7 +1353,8 @@ impl Repository {
         Ok(lease)
     }
 
-    /// Remove the staging areas that a killed client transfer left behind.
+    /// Remove the staging areas, and the leases left over from them, that a
+    /// killed client transfer left behind.
     ///
     /// A transfer that does not finish - `SIGKILL`, an out-of-memory kill, a
     /// stopped container - never gets to discard its own area, and no other path
@@ -1355,6 +1364,13 @@ impl Repository {
     /// an area of that kind whose lease is free has no owner left and is garbage.
     /// Areas that are still leased are skipped, and so are the sessions of other
     /// kinds, which do not name theirs with that prefix.
+    ///
+    /// Both the area and its lease are collected, by the same rule: the two are
+    /// ordered - the lease is taken before the area is created, and the area is
+    /// removed before the lease goes - so a process killed inside either window
+    /// leaves one of them without the other. A sweep that only looked at areas
+    /// would leave a lease whose area is already gone in place for the life of
+    /// the repository.
     pub fn sweep_incoming(&self) -> Result<usize> {
         let root = self.dir.join("incoming");
         if !root.is_dir() {
@@ -1363,9 +1379,7 @@ impl Repository {
         let mut removed = 0;
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
+            let file_type = entry.file_type()?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -1373,23 +1387,46 @@ impl Repository {
             if !name.starts_with(TRANSFER_SESSION_PREFIX) {
                 continue;
             }
+            // An area is a directory named after its session, its lease the same
+            // name with [`LEASE_SUFFIX`]; either can be the only one left.
+            let id = if file_type.is_dir() {
+                name
+            } else if file_type.is_file() {
+                match name.strip_suffix(LEASE_SUFFIX) {
+                    Some(id) if !id.is_empty() => id,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let Ok(area) = self.incoming_path(id) else {
+                // Not a name this repository could have created; leaving it is
+                // better than failing a collection pass over it.
+                continue;
+            };
+            let lease = self.incoming_lease_path(id)?;
             // A free lease means the process that took it is gone. Taking it also
-            // keeps a second sweep out of the area this one is removing.
-            let lease = self.incoming_lease_path(name)?;
+            // keeps a second sweep out of what this one is removing.
             let Some(_lease) = try_lock_file(&lease)? else {
                 continue;
             };
             // An area is given up by its transfer only after it has released the
-            // lease, so one that disappears from here was already being removed.
-            match fs::remove_dir_all(entry.path()) {
+            // lease, so one that disappears from here was already being removed;
+            // the same holds for the lease of an area that is already gone.
+            match fs::remove_dir_all(&area) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("remove {}", entry.path().display()));
+                    return Err(error).with_context(|| format!("remove {}", area.display()));
                 }
             }
-            let _ = fs::remove_file(&lease);
+            match fs::remove_file(&lease) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", lease.display()));
+                }
+            }
             removed += 1;
         }
         Ok(removed)
@@ -1431,8 +1468,9 @@ impl Repository {
         if incoming.exists() {
             fs::remove_dir_all(incoming)?;
         }
-        // The lease goes with the area it belongs to; a file left behind would
-        // look like an owner that no sweep can reach.
+        // The lease goes with the area it belongs to: a transfer that leaves
+        // before it gets here - it was killed, or `publish_incoming` already
+        // removed the area - is what `sweep_incoming` collects the pair for.
         match fs::remove_file(&lease) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1964,6 +2002,7 @@ impl Repository {
     }
 
     pub fn branch_delete(&self, name: &str) -> Result<()> {
+        validate_branch_name(name)?;
         if self.current_branch()? == name {
             bail!("cannot delete the current branch");
         }
@@ -7088,23 +7127,6 @@ fn validate_concept_path(path: &str, _directory: bool) -> Result<()> {
     }
     if segments.iter().any(|segment| segment.is_empty()) {
         bail!("concept path contains an empty segment");
-    }
-    Ok(())
-}
-
-fn validate_branch_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.starts_with('-')
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.contains("..")
-        || name.contains('\\')
-        || name.chars().any(char::is_whitespace)
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        bail!("invalid branch name {name}");
     }
     Ok(())
 }

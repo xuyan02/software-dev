@@ -14,8 +14,28 @@ use std::thread;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
-use arche_core::protocol::{record_files, valid_record_path};
+use arche_core::protocol::{record_files, valid_record_path, validate_branch_name};
 use arche_core::{CommitHash, Repository};
+
+/// One ref update line of a push: `branch<TAB>expected<TAB>new[<TAB>force]`.
+///
+/// The branch becomes `refs/heads/{branch}` under `.arche`, and both the line and
+/// the bundle commands it stands next to come from the client. `Path::join` keeps
+/// `..`, so a name holding one is refused here, where the line is parsed, rather
+/// than when it has already become a path out of the refs tree.
+fn ref_update(fields: &[&str]) -> Result<(String, Option<CommitHash>, CommitHash, bool)> {
+    let branch = fields[0];
+    validate_branch_name(branch).with_context(|| format!("invalid branch name {branch}"))?;
+    let expected = CommitHash::from_hex(fields[1])?;
+    let new = CommitHash::from_hex(fields[2])?;
+    let force = fields.get(3).is_some_and(|value| *value == "1");
+    Ok((
+        format!("refs/heads/{branch}"),
+        (!expected.is_zero()).then_some(expected),
+        new,
+        force,
+    ))
+}
 
 fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     let message = format!("{error:#}").replace(['\r', '\n'], " ");
@@ -279,22 +299,19 @@ fn route(
                         if fields.len() < 3 {
                             continue;
                         }
-                        let branch = fields[0];
-                        if !admin && protected.iter().any(|name| name == branch) {
+                        let update = match ref_update(&fields) {
+                            Ok(update) => update,
+                            Err(error) => {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            }
+                        };
+                        if !admin && protected.iter().any(|name| name == fields[0]) {
                             return Ok((
                                 "403 Forbidden",
                                 b"protected branch requires admin token".to_vec(),
                             ));
                         }
-                        let expected = CommitHash::from_hex(fields[1])?;
-                        let new = CommitHash::from_hex(fields[2])?;
-                        let force = fields.get(3).is_some_and(|value| *value == "1");
-                        updates.push((
-                            format!("refs/heads/{branch}"),
-                            (!expected.is_zero()).then_some(expected),
-                            new,
-                            force,
-                        ));
+                        updates.push(update);
                     }
                     if let Err(error) = repo.update_refs_transaction(&updates) {
                         return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
@@ -604,21 +621,19 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(b"OK\n")?;
             output.flush()?;
         } else if line == "REFSET" {
-            // The published records become reachable with the refs below, so the
-            // two steps share one critical section: see `Repository::write_guard`.
-            let _records = repo.write_guard()?;
-            let mut result = match &push {
-                Some(id) => repo.publish_incoming(id).map(|_| ()),
-                None => Ok(()),
-            };
-            if result.is_err()
-                && let Some(id) = &push
-            {
-                let _ = repo.discard_incoming(id);
-            }
+            // The refs are read to `END` before the maintenance lock is taken: how
+            // long a client takes to send them is decided by the client, and the
+            // lock is what a collection pass queues on, so the wait cannot be part
+            // of the critical section. Only publishing the records and moving the
+            // refs - the local work that has to stay together - is: see
+            // `Repository::write_guard`.
+            let mut updates = Vec::new();
             loop {
                 let mut ref_line = String::new();
                 if input.read_line(&mut ref_line)? == 0 {
+                    // The client ended the session before `END`, so its records
+                    // were never published and there is nothing to make
+                    // reachable.
                     return Ok(());
                 }
                 let ref_line = ref_line.trim_end_matches(['\r', '\n']);
@@ -629,19 +644,27 @@ fn run_stdio(root: &Path) -> Result<()> {
                 if fields.len() < 3 {
                     continue;
                 }
-                let branch = fields[0];
-                let expected = CommitHash::from_hex(fields[1])?;
-                let new = CommitHash::from_hex(fields[2])?;
-                let force = fields.get(3).is_some_and(|value| *value == "1");
-                if result.is_ok() {
-                    result = repo.update_ref_checked(
-                        &format!("refs/heads/{branch}"),
-                        (!expected.is_zero()).then_some(expected),
-                        new,
-                        force,
-                    );
-                }
+                updates.push(ref_update(&fields)?);
             }
+            let result = {
+                let _records = repo.write_guard()?;
+                let mut result = match &push {
+                    Some(id) => repo.publish_incoming(id).map(|_| ()),
+                    None => Ok(()),
+                };
+                for (name, expected, new, force) in &updates {
+                    if result.is_ok() {
+                        result = repo.update_ref_checked(name, *expected, *new, *force);
+                    }
+                }
+                result
+            };
+            // The staging area is done with either way: published on success,
+            // dropped on failure.
+            if let Some(id) = &push {
+                let _ = repo.discard_incoming(id);
+            }
+            push = None;
             match result {
                 Ok(()) => {
                     repack_quiet(&repo, "SSH ref push");
@@ -652,10 +675,6 @@ fn run_stdio(root: &Path) -> Result<()> {
                     write_error(&mut output, &error)?;
                 }
             }
-            if let Some(id) = &push {
-                let _ = repo.discard_incoming(id);
-            }
-            push = None;
             output.flush()?;
         } else {
             writeln!(output, "ERR unknown command: {line}")?;

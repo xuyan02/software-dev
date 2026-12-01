@@ -2734,3 +2734,53 @@ fn batch_array_creates_updates_and_deletes() {
         .unwrap();
     assert!(!deleted.status.success(), "{deleted:?}");
 }
+
+/// `REFSET` is part of the file-push protocol: the client sends the refs and then
+/// `END`. Reading them happens before the maintenance lock is taken, because how
+/// long the client takes is decided by the client, and the lock is what `arche gc`
+/// queues on: a client that stops sending must not make collection wait.
+#[test]
+fn a_refset_that_never_ends_does_not_stop_a_collection_pass() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let head = fs::read_to_string(temp.path().join(".arche/refs/heads/main")).unwrap();
+    let head = head.trim().to_owned();
+
+    let mut server = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    writeln!(stdin, "REFSET").unwrap();
+    // One ref, then silence: the session does not reach `END`.
+    writeln!(stdin, "main\t{head}\t{head}").unwrap();
+    stdin.flush().unwrap();
+
+    let mut collection = arche().current_dir(temp.path()).arg("gc").spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = collection.try_wait().unwrap() {
+            assert!(status.success(), "{status:?}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = collection.kill();
+            let _ = collection.wait();
+            panic!("gc waited for a refset that was still reading the client's refs");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    writeln!(stdin, "END").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "OK");
+    drop(stdin);
+    let _ = server.wait();
+}

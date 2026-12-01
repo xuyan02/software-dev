@@ -287,6 +287,12 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<PushBundle> {
                 .to_vec(),
         )?;
         position += len;
+        // A bundle names the branches the receiving side moves to
+        // `refs/heads/{branch}`, and it comes from a client: a name holding `..`
+        // would be joined as a path out of the refs tree, so it is refused here,
+        // where the bundle stops being bytes.
+        crate::protocol::validate_branch_name(&branch)
+            .with_context(|| format!("push bundle names an invalid branch {branch}"))?;
         let expected = read_hash(bytes, &mut position)?;
         let new = read_hash(bytes, &mut position)?;
         let force = *bytes.get(position).context("push bundle is truncated")? != 0;
@@ -821,5 +827,39 @@ mod tests {
                 expected.payload
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+
+    fn bundle_naming(branch: &str) -> Vec<u8> {
+        encode_bundle(&PushBundle {
+            records: Vec::new(),
+            refs: vec![RefCommand {
+                branch: branch.to_owned(),
+                expected: CommitHash::ZERO,
+                new: CommitHash(Hash32::sha256(b"tip")),
+                force: false,
+            }],
+        })
+    }
+
+    #[test]
+    fn a_bundle_round_trips_its_ref_commands() {
+        let decoded = decode_bundle(&bundle_naming("feature/x")).unwrap();
+        assert_eq!(decoded.refs.len(), 1);
+        assert_eq!(decoded.refs[0].branch, "feature/x");
+    }
+
+    /// A bundle's branch names become `refs/heads/{branch}` in the receiving
+    /// repository and the bundle comes from a client, so a name that would leave
+    /// the refs tree is refused where the bytes are decoded.
+    #[test]
+    fn a_bundle_naming_a_branch_outside_the_refs_tree_is_refused() {
+        let error = decode_bundle(&bundle_naming("../../../HEAD"))
+            .expect_err("traversal through the refs tree");
+        assert!(format!("{error:#}").contains("invalid branch name"));
     }
 }

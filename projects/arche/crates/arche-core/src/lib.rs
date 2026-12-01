@@ -42,7 +42,10 @@ pub use priority::{
     PRIORITY_LEVELS, parse_priority, priority_display, priority_label, priority_slug,
 };
 pub use property::{PropertyAccess, PropertyError, PropertySpec, PropertyValue, ValueKind};
-pub use protocol::{read_ref_file, record_files, valid_record_path, write_ref_file};
+pub use protocol::{
+    read_ref_file, record_files, valid_record_path, valid_ref_name, validate_branch_name,
+    write_ref_file,
+};
 pub use refs::{ObjectRef, ObjectRefList, StringRef, StringRefList};
 pub use repo::{DocFieldKind, Repository};
 pub use source::{SourcePath, SourceSpan};

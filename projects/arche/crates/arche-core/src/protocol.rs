@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::hash::CommitHash;
 use crate::util::list_files;
@@ -33,7 +33,50 @@ pub fn valid_record_path(relative: &str) -> bool {
             || relative.starts_with("packs/"))
 }
 
+/// Whether `name` may be used as a branch name.
+///
+/// A branch name is both a path segment (`refs/heads/{name}`) and a value that
+/// crosses the wire, so it is checked where a name is accepted - a checkout, a
+/// clone argument, a branch the other end listed or pushed - and not only where
+/// it is turned into a path.
+pub fn validate_branch_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("..")
+        || name.contains('\\')
+        || name.chars().any(char::is_whitespace)
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        bail!("invalid branch name {name}");
+    }
+    Ok(())
+}
+
+/// Whether `name` is a path inside the refs tree.
+///
+/// A ref name is built out of a name the other end sent -
+/// `refs/heads/{branch}` from a push, `refs/remotes/origin/{branch}` from a
+/// listing - and [`Path::join`] keeps `..`, so `refs/heads/../../HEAD` is
+/// `.arche/HEAD`: a ref write with such a name overwrites a table or `config`,
+/// and a read returns it. Both ref access paths check this, so the refusal does
+/// not depend on which caller built the name.
+pub fn valid_ref_name(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 pub fn write_ref_file(base: &Path, name: &str, hash: CommitHash) -> Result<()> {
+    if !valid_ref_name(name) {
+        bail!("refusing to write ref {name}: not a ref path");
+    }
     let path = base.join(name);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -43,6 +86,9 @@ pub fn write_ref_file(base: &Path, name: &str, hash: CommitHash) -> Result<()> {
 }
 
 pub fn read_ref_file(base: &Path, name: &str) -> Result<CommitHash> {
+    if !valid_ref_name(name) {
+        bail!("refusing to read ref {name}: not a ref path");
+    }
     let text = fs::read_to_string(base.join(name))?;
     CommitHash::from_hex(text.trim())
 }
@@ -79,4 +125,67 @@ fn collect_refs(root: &Path, dir: &Path, refs: &mut Vec<(String, CommitHash)>) -
 
 pub fn local_refs(base: &Path) -> Result<Vec<(String, CommitHash)>> {
     refs_under(base, "refs/heads")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ref_names_must_stay_inside_the_refs_tree() {
+        assert!(valid_ref_name("refs/heads/main"));
+        assert!(valid_ref_name("refs/remotes/origin/feature/x"));
+        assert!(!valid_ref_name("refs/heads/../../HEAD"));
+        assert!(!valid_ref_name("refs/heads/../config"));
+        assert!(!valid_ref_name("refs/heads/./main"));
+        assert!(!valid_ref_name("/etc/passwd"));
+        assert!(!valid_ref_name("refs/heads/a\\b"));
+        assert!(!valid_ref_name("refs//heads/main"));
+        assert!(!valid_ref_name("HEAD"));
+    }
+
+    /// The name of a ref becomes a path under `.arche`, so a name that leaves
+    /// the refs tree reaches a table or `config` instead of a ref. Both the write
+    /// and the read side refuse it themselves, whatever the caller built.
+    #[test]
+    fn a_ref_name_that_leaves_the_refs_tree_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let head = temp.path().join("HEAD");
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+
+        let error = write_ref_file(temp.path(), "refs/heads/../../HEAD", CommitHash::ZERO)
+            .expect_err("traversal through the refs tree");
+        assert!(format!("{error:#}").contains("not a ref path"));
+        assert_eq!(
+            fs::read_to_string(&head).unwrap(),
+            "ref: refs/heads/main\n",
+            "a ref name wrote HEAD"
+        );
+
+        assert!(read_ref_file(temp.path(), "refs/heads/../../HEAD").is_err());
+        assert!(read_ref_file(temp.path(), "HEAD").is_err());
+    }
+
+    #[test]
+    fn branch_names_follow_the_shape_of_a_ref_segment() {
+        assert!(validate_branch_name("main").is_ok());
+        assert!(validate_branch_name("feature/x").is_ok());
+        for name in [
+            "",
+            "-main",
+            "/main",
+            "main/",
+            "a..b",
+            "../main",
+            "main/../x",
+            "a\\b",
+            "a b",
+        ] {
+            assert!(
+                validate_branch_name(name).is_err(),
+                "{name:?} was accepted as a branch name"
+            );
+        }
+    }
 }
