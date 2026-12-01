@@ -32,15 +32,15 @@ use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{FileLock, fanout_path, list_files, lock_file, write_atomic};
+use crate::util::{FileLock, fanout_path, list_files, lock_file, lock_path, write_atomic};
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
 /// What a caller hands to [`Repository::write_snapshot`].
 ///
-/// A snapshot file is one table that every writer rewrites as a whole, so the two
-/// ways of producing a new one have to stay distinguishable at the call site: an
-/// [`SnapshotEdit`] is merged into whatever is on disk, while a plain
+/// A snapshot file is one table, and the two ways of producing a new one have to
+/// stay distinguishable at the call site: an [`SnapshotEdit`] is the table a
+/// read-modify-write built under the file's publish lock, while a plain
 /// [`Snapshot`] replaces the file.
 enum SnapshotPublish<'a> {
     Replace(&'a Snapshot),
@@ -1060,19 +1060,29 @@ impl Repository {
         self.snapshot(SnapshotName::Worktree)
     }
 
-    /// Private copy of the `index` snapshot for a caller that edits it.
+    /// The `index` table copied for editing, with the file's publish lock held
+    /// until the edit is published.
     ///
-    /// The copy is explicit in the name so the cost stays visible at the call
-    /// site; read-only callers use [`Self::index_snapshot`] instead. The copy
-    /// carries the table it came from, so publishing it only adds the entries
-    /// this caller touched instead of replacing everything with the copy.
+    /// Callers need their own copy because they change it; the name keeps that
+    /// cost visible at the call site, and read-only callers use
+    /// [`Self::index_snapshot`] instead. Taking the copy and the lock together is
+    /// what makes a repository operation the unit other writers see: see
+    /// [`SnapshotEdit`] for why the entries one operation writes have to reach
+    /// the file together.
     fn editable_index_snapshot(&self) -> Result<SnapshotEdit> {
-        Ok(SnapshotEdit::of(self.index_snapshot()?.as_ref().clone()))
+        self.snapshots
+            .edit(&self.dir.join(SnapshotName::Index.file_name()))
     }
 
-    /// Private copy of the `worktree` snapshot for a caller that edits it.
+    /// The `worktree` table copied for editing, with the file's publish lock held
+    /// until the edit is published.
+    ///
+    /// One call stack holds one edit per table: opening another edit of the same
+    /// file waits for the lock the first one holds, which cannot be released
+    /// before the call returns.
     fn editable_worktree_snapshot(&self) -> Result<SnapshotEdit> {
-        Ok(SnapshotEdit::of(self.worktree_snapshot()?.as_ref().clone()))
+        self.snapshots
+            .edit(&self.dir.join(SnapshotName::Worktree.file_name()))
     }
 
     /// Decoded snapshot shared with every other read-only caller.
@@ -1081,11 +1091,18 @@ impl Repository {
         self.snapshots.read(name, &path, &self.tmp)
     }
 
+    /// Hold off every writer of `name` for a pass that reasons about the table as
+    /// a whole, like [`Self::gc`].
+    fn lock_snapshot(&self, name: SnapshotName) -> Result<FileLock> {
+        lock_file(&lock_path(&self.dir.join(name.file_name())))
+    }
+
     /// Publish a table into one of the snapshot files.
     ///
-    /// A [`SnapshotEdit`] is merged into the table that is on disk when the
-    /// publish happens, so a writer only adds what it changed; a plain
-    /// [`Snapshot`] replaces the file, for the callers that own the whole table.
+    /// A [`SnapshotEdit`] is the table a read-modify-write built while holding the
+    /// file's publish lock, so publishing it is the last step of one atomic
+    /// operation; a plain [`Snapshot`] replaces the file, for the callers that own
+    /// the whole table.
     fn write_snapshot<'a>(
         &self,
         name: SnapshotName,
@@ -1098,10 +1115,9 @@ impl Repository {
                 self.snapshots.write(name, &path, &self.tmp, &snapshot)
             }
             SnapshotPublish::Update(edit) => {
-                self.snapshots
-                    .update(name, &path, &self.tmp, edit, |merged| {
-                        self.prepare_snapshot(name, merged)
-                    })
+                self.snapshots.update(name, &self.tmp, edit, |edited| {
+                    self.prepare_snapshot(name, edited)
+                })
             }
         }
     }
@@ -1433,6 +1449,14 @@ impl Repository {
     }
 
     pub fn gc(&self) -> Result<usize> {
+        // An operation saves its new objects before it publishes the entries that
+        // point at them, so a pass that collects everything no table points at
+        // must not run between those two steps. Both tables are held for the whole
+        // pass for the same reason a writer holds one for its whole operation:
+        // reachability is a statement about the tables, not about one file system
+        // call. Readers are unaffected; writers queue for one maintenance command.
+        let _index = self.lock_snapshot(SnapshotName::Index)?;
+        let _worktree = self.lock_snapshot(SnapshotName::Worktree)?;
         let mut reachable = HashSet::new();
         let head = self.head_snapshot()?;
         let index = self.index_snapshot()?;
@@ -6061,8 +6085,17 @@ impl Repository {
     }
 
     fn ensure_interaction_root(&self) -> Result<()> {
-        let mut snapshot = self.editable_worktree_snapshot()?;
         let root_qname = self.intern("root")?;
+        // Opening a repository must not queue for the worktree lock only to find
+        // the skeleton already in place, which is what every checkout written by
+        // this version has.
+        if self.interaction_root_present(root_qname)? {
+            return Ok(());
+        }
+        // The skeleton is missing: the edit makes the root, the interaction root
+        // and its two lists one publish, so no other writer can see the root
+        // pointing at an interaction space that is not there yet.
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let Some(root_hash) = snapshot.get(root_qname) else {
             return Ok(());
         };
@@ -6070,6 +6103,7 @@ impl Repository {
             return Ok(());
         };
         if !root.interaction.is_zero() {
+            // Another writer added the skeleton while this one waited for the lock.
             return Ok(());
         }
         let skeleton = self.interaction_skeleton(root_qname)?;
@@ -6081,6 +6115,18 @@ impl Repository {
         snapshot.insert(root_qname, root_hash);
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
+    }
+
+    /// Whether the worktree root already points at an interaction root, read
+    /// without taking the worktree's publish lock.
+    fn interaction_root_present(&self, root_qname: SymbolHash) -> Result<bool> {
+        let Some(root_hash) = self.worktree_snapshot()?.get(root_qname) else {
+            return Ok(false);
+        };
+        Ok(match self.read(root_hash)? {
+            Object::Root(root) => !root.interaction.is_zero(),
+            _ => false,
+        })
     }
 
     /// Add the interaction space skeleton to `branch` as a new commit.
@@ -7072,6 +7118,9 @@ impl Store for Repository {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -7120,38 +7169,107 @@ mod tests {
         assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
     }
 
-    /// Two handles that each copy the worktree, insert an object of their own and
-    /// publish must both keep their entry: the later publish is merged into the
-    /// table that is on disk, instead of replacing it with the copy that does not
-    /// know about the earlier writer's object (which `gc` would then delete).
+    /// Two requests that append to the same field are two read-modify-writes of
+    /// one table. The second one has to read the field with the first item in it,
+    /// instead of publishing the field it read before the first append: that
+    /// would drop the earlier item while both requests report success.
     #[test]
-    fn worktree_edits_from_two_handles_keep_both_entries() {
+    fn concurrent_appends_to_one_field_keep_both_items() {
         let temp = TempDir::new().unwrap();
-        let first = Repository::init(temp.path()).unwrap();
-        let second = Repository::open(temp.path()).unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_requirement_story("order-story").unwrap();
+        drop(repo);
 
-        // Two requests that both read the table before either of them publishes.
-        let mut mine = first.editable_worktree_snapshot().unwrap();
-        let mut theirs = second.editable_worktree_snapshot().unwrap();
-        let mine_qname = SymbolHash::of("requirement/story/mine");
-        let theirs_qname = SymbolHash::of("requirement/story/theirs");
-        let mine_hash = ObjectHash(Hash32::sha256(b"mine"));
-        let theirs_hash = ObjectHash(Hash32::sha256(b"theirs"));
-        mine.insert(mine_qname, mine_hash);
-        theirs.insert(theirs_qname, theirs_hash);
+        let root = temp.path().to_path_buf();
+        let start = Arc::new(Barrier::new(3));
+        let append = |text: &'static str| {
+            let root = root.clone();
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                // Both requests have the repository open before either writes.
+                start.wait();
+                repo.doc_list_item_add("requirement/story/order-story", "requirement", text)
+                    .unwrap();
+            })
+        };
+        let first = append("first");
+        let second = append("second");
+        start.wait();
+        first.join().unwrap();
+        second.join().unwrap();
 
-        first.write_snapshot(SnapshotName::Worktree, &mine).unwrap();
-        second
-            .write_snapshot(SnapshotName::Worktree, &theirs)
-            .unwrap();
-
-        let worktree = first.worktree_snapshot().unwrap();
-        assert_eq!(worktree.get(mine_qname), Some(mine_hash));
+        let repo = Repository::open(&root).unwrap();
+        let hash = repo.find_by_qname("requirement/story/order-story").unwrap();
+        let Object::RequirementStory(story) = repo.read(hash).unwrap() else {
+            panic!("not a story");
+        };
+        let mut items = story.requirement().to_vec();
+        items.sort();
         assert_eq!(
-            worktree.get(theirs_qname),
-            Some(theirs_hash),
-            "the later writer dropped the entry the earlier one published"
+            items,
+            ["first".to_owned(), "second".to_owned()],
+            "the later request published the field it read before the earlier one"
         );
+    }
+
+    /// Two requests that add a module to the same system each create a module
+    /// entry and rewrite the parent system's module list. The second one has to
+    /// read the list with the first module in it, instead of publishing the list
+    /// it read: that would keep its own module entry in the table while no list
+    /// points at it - found by name, absent from every structure query, and
+    /// collected by `gc`.
+    #[test]
+    fn concurrent_module_creations_keep_both_modules() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        drop(repo);
+
+        let root = temp.path().to_path_buf();
+        let start = Arc::new(Barrier::new(3));
+        let create = |name: &'static str| {
+            let root = root.clone();
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                start.wait();
+                repo.create_technical_module("technical/app", name).unwrap();
+            })
+        };
+        let first = create("first");
+        let second = create("second");
+        start.wait();
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let repo = Repository::open(&root).unwrap();
+        let parent = repo.find_by_qname("technical/app").unwrap();
+        let Object::TechnicalSystem(system) = repo.read(parent).unwrap() else {
+            panic!("technical/app is not a system");
+        };
+        let modules = match repo.read(system.modules().get()).unwrap() {
+            Object::ObjectList(list) => {
+                let mut modules = list
+                    .items()
+                    .iter()
+                    .map(|item| repo.resolve(repo.read(*item).unwrap().qname()).unwrap())
+                    .collect::<Vec<_>>();
+                modules.sort();
+                modules
+            }
+            other => panic!("modules is {}", other.kind().name()),
+        };
+        assert_eq!(
+            modules,
+            [
+                "technical/app/first".to_owned(),
+                "technical/app/second".to_owned()
+            ],
+            "the parent system lists only the module the later request created"
+        );
+        assert!(repo.find_by_qname("technical/app/first").is_ok());
+        assert!(repo.find_by_qname("technical/app/second").is_ok());
     }
 
     /// A repository written by an older version converges to the cacheable

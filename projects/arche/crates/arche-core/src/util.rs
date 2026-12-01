@@ -59,6 +59,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
 /// reaped by age or by a cleanup pass on open. Two handles that open the file
 /// separately get separate open file descriptions, so the lock excludes them
 /// even when both live in one process.
+#[derive(Debug)]
 pub struct FileLock {
     file: fs::File,
 }

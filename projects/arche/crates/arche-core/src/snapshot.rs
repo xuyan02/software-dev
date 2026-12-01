@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::codec::{Reader, Writer};
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
-use crate::util::{lock_file, lock_path, try_lock_file, write_atomic};
+use crate::util::{FileLock, lock_file, lock_path, try_lock_file, write_atomic};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IDX3";
 /// Magic of the format written before snapshots carried a generation stamp.
@@ -122,55 +122,53 @@ impl Snapshot {
     }
 }
 
-/// A snapshot copied for editing, together with the table it was copied from.
+/// A snapshot table being edited, with the file's publish lock held until the
+/// edit is published or dropped.
 ///
-/// A snapshot table is a whole file that every writer rewrites, so publishing a
-/// copy as it stands silently rolls back whatever another writer inserted
-/// between the copy and the publish. Carrying the table the copy was taken from
-/// lets [`SnapshotCache::update`] publish only what this editor changed, on top
-/// of the table that is on disk when the publish happens.
+/// A snapshot table is one file that a writer republishes as a whole, while one
+/// repository operation changes several entries at once: the object it creates,
+/// the container that lists it and the owner that points at that container.
+/// Unless a writer's whole read-modify-write is one critical section, two
+/// operations on the same table interleave into a half-applied result - the
+/// later publish overwrites the earlier one's container, the earlier one's new
+/// entry stays behind unreferenced and `gc` collects the objects it points at.
 ///
-/// Reads and edits go through [`Deref`]/[`DerefMut`] to the edited table, so an
-/// editor keeps using it like a [`Snapshot`]; the base is only read by the
-/// cache.
-#[derive(Debug, Clone)]
+/// [`SnapshotCache::edit`] therefore takes the lock and reads the table inside
+/// it, so the table an edit starts from is still the table it publishes on top
+/// of, and a writer that starts later reads the earlier writer's entries instead
+/// of replacing them. The critical section is one repository operation, not one
+/// file system call: writers of one table queue for the duration of an operation,
+/// which is what a table that only whole-file rewrites can support, and readers
+/// never queue at all.
+///
+/// Reads and edits go through [`Deref`]/[`DerefMut`] to the editable table, so an
+/// editor keeps using it like a [`Snapshot`]; the table the edit read is only
+/// compared against, to skip a publish that would change nothing.
+///
+/// The lock lives as long as the edit, so a caller publishes or drops an edit
+/// before it opens another one of the same file: waiting for a lock the same call
+/// stack already holds would not return.
+#[derive(Debug)]
 pub struct SnapshotEdit {
-    base: Snapshot,
+    /// The file the lock covers, and the one [`SnapshotCache::update`] writes.
+    path: PathBuf,
+    /// The table as it was on disk when the edit started, read under the lock.
+    read: Snapshot,
+    /// The table this editor builds; the one [`SnapshotCache::update`] publishes.
     edited: Snapshot,
+    /// Held until the edit is published or dropped.
+    _lock: FileLock,
 }
 
 impl SnapshotEdit {
-    /// An editable copy of `base`.
-    pub fn of(base: Snapshot) -> Self {
+    /// An edit of the table stored at `path`, which the caller has locked.
+    fn new(path: &Path, table: Snapshot, lock: FileLock) -> Self {
         Self {
-            edited: base.clone(),
-            base,
+            path: path.to_path_buf(),
+            edited: table.clone(),
+            read: table,
+            _lock: lock,
         }
-    }
-
-    /// `current` with the entries this editor added, changed or dropped applied
-    /// to it.
-    ///
-    /// Only the entries this editor touched move: an entry it never edited keeps
-    /// whatever another writer published for it, so two writers that each insert
-    /// a different object both survive, and a removal the editor made does not
-    /// discard a version another writer published afterwards.
-    fn apply_to(&self, current: &Snapshot) -> Snapshot {
-        if current == &self.base {
-            return self.edited.clone();
-        }
-        let mut merged = current.clone();
-        for (qname, hash) in self.base.entries() {
-            if self.edited.get(*qname) != Some(*hash) && merged.get(*qname) == Some(*hash) {
-                merged.remove(*qname);
-            }
-        }
-        for (qname, hash) in self.edited.entries() {
-            if self.base.get(*qname) != Some(*hash) {
-                merged.insert(*qname, *hash);
-            }
-        }
-        merged
     }
 }
 
@@ -359,8 +357,8 @@ fn fill(handle: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
 
 /// The table currently stored at `path`; a missing file is an empty table.
 ///
-/// A writer reads the table through this instead of the cache, so the merge runs
-/// on the bytes that are on disk while it holds the publish lock.
+/// An editor reads the table through this instead of the cache, so the table an
+/// edit starts from is the one on disk at the moment it takes the publish lock.
 fn read_snapshot(path: &Path) -> Result<Snapshot> {
     let Some(file) = SnapshotFile::open(path)? else {
         return Ok(Snapshot::default());
@@ -384,20 +382,20 @@ fn read_snapshot(path: &Path) -> Result<Snapshot> {
 /// republishes what it decoded when the file still predates the generation
 /// header, so a handle that never writes also stops decoding.
 ///
-/// Both publishes are serialised by a lock next to the file, so the read side
-/// only ever republishes bytes that are still on disk while it holds that lock:
-/// a write that lands in between makes the read drop the upgrade instead of
-/// replacing the write's content.
-///
-/// Among writers the lock alone is not enough, because a snapshot table is
-/// shared state that every writer rewrites as a whole: two writers that each
-/// copy the table, insert an entry and publish would drop each other's entry.
-/// [`SnapshotCache::update`] therefore publishes an edit against the table that
-/// is on disk inside the same lock, and only [`SnapshotCache::write`] - used by
-/// the writers that mean to replace the table as a whole, like adopting a
-/// commit - keeps last-publisher-wins semantics. The lock is an operating-system
-/// lock, so it ends with the handle that holds it even when that handle's
-/// process is killed, and a leftover lock file never keeps a later publish out.
+/// Every publish runs under a lock next to the file, and that lock is what a
+/// writer holds for its whole read-modify-write: [`SnapshotCache::edit`] takes it
+/// before reading the table and [`SnapshotCache::update`] publishes under it, so
+/// two operations on the same table cannot interleave at all. That is the unit
+/// the repository needs, because one operation changes several entries at once -
+/// a new object, the container that lists it, the owner that points at that
+/// container - and an interleaved publish would apply half of it. The read side
+/// only republishes bytes that are still on disk while it holds the lock, so a
+/// write that lands in between makes the read drop the upgrade instead of
+/// replacing the write's content. [`SnapshotCache::write`] replaces the whole
+/// table, for the writers that own it, like adopting a commit, and takes the
+/// same lock. The lock is an operating-system lock, so it ends with the handle
+/// that holds it even when that handle's process is killed, and a leftover lock
+/// file never keeps a later publish out.
 ///
 /// Caching is an accelerator: a miss, a failed upgrade, a lock held elsewhere or
 /// a poisoned cache mutex all fall back to decoding the file, never to an error.
@@ -493,9 +491,9 @@ impl SnapshotCache {
     /// write supersedes.
     ///
     /// This is for writers that mean to replace the whole table, like adopting a
-    /// commit that already lists every object; writers that edit the table they
-    /// read publish through [`SnapshotCache::update`] instead, or they would roll
-    /// back entries another writer inserted.
+    /// commit that already lists every object; writers that read the table and
+    /// change parts of it publish through [`SnapshotCache::update`] instead, or
+    /// they would replace the entries another writer published in between.
     pub fn write(
         &self,
         name: SnapshotName,
@@ -505,9 +503,9 @@ impl SnapshotCache {
     ) -> Result<()> {
         // The lock is what keeps a concurrent read's upgrade from replacing this
         // content with the older table that read decoded. A publish waits for the
-        // holder instead of failing: the critical section is only as long as the
-        // other handle's file system work, and the kernel frees it when that
-        // handle's process ends.
+        // holder instead of failing: the critical section is one other handle's
+        // operation, and the kernel frees the lock when that handle's process
+        // ends.
         let published = lock_file(&lock_path(path))
             .and_then(|_lock| write_atomic(path, &snapshot.encode(), tmp));
         // Never serve a decode that predates this write.
@@ -515,41 +513,48 @@ impl SnapshotCache {
         published
     }
 
-    /// Publish the change `edit` describes on top of the table currently at
-    /// `path`.
+    /// The table at `path` copied for editing, with the file's publish lock held
+    /// until the returned edit is published or dropped.
     ///
-    /// The whole read-modify-write runs under the file's lock: the table is read
-    /// again there, only the entries the editor added, changed or dropped are
-    /// applied to it, and the result is published. Two handles that each copy the
-    /// table, edit their copy and publish therefore both keep their entries
-    /// instead of the later publish dropping the earlier one - the entries are
-    /// not rebuilt by any later write, and `gc` deletes objects no snapshot
-    /// points at, so a dropped entry loses its objects for good.
+    /// The lock and the read happen before the caller changes anything, so the
+    /// entries an operation writes together are published as one unit and no
+    /// other writer can insert, change or drop an entry in between: a second
+    /// writer reads the table with the first one's entries already in it. That
+    /// is what the table needs, because entries are not rebuilt by later writes
+    /// and `gc` deletes objects no snapshot points at.
+    pub fn edit(&self, path: &Path) -> Result<SnapshotEdit> {
+        let lock = lock_file(&lock_path(path))?;
+        // Read inside the lock: the table this edit publishes on top of has to be
+        // the table that is on disk, not a copy another writer can move.
+        Ok(SnapshotEdit::new(path, read_snapshot(path)?, lock))
+    }
+
+    /// Publish the table `edit` built, into the file the edit has locked since it
+    /// read the table.
     ///
-    /// `prepare` sees the merged table before it is encoded, for the writer's own
+    /// Because the lock covered the edit, the file still holds the table the edit
+    /// read: publishing the edited table replaces exactly the entries the
+    /// operation changed and leaves every other entry as it is. An edit that
+    /// changed nothing is not written at all. The edit and the publish cannot
+    /// disagree about the file, so a table is never written under another table's
+    /// lock.
+    ///
+    /// `prepare` sees the edited table before it is encoded, for the writer's own
     /// invariants (the repository normalises worktree references), because those
-    /// have to hold for the table that is actually published - including the
-    /// entries another writer contributed.
+    /// have to hold for the table that is actually published.
     pub fn update(
         &self,
         name: SnapshotName,
-        path: &Path,
         tmp: &Path,
         edit: &SnapshotEdit,
         prepare: impl FnOnce(&Snapshot) -> Result<Snapshot>,
     ) -> Result<()> {
-        let published = lock_file(&lock_path(path)).and_then(|_lock| {
-            // The table has to be read inside the lock: reading it outside would
-            // let a publish land in between and be overwritten by the merge.
-            let current = read_snapshot(path)?;
-            let merged = edit.apply_to(&current);
-            let prepared = prepare(&merged)?;
-            if prepared == current {
-                // Everything this edit changed is already in the file, so there
-                // is nothing to publish.
+        let published = prepare(&edit.edited).and_then(|prepared| {
+            if prepared == edit.read {
+                // The file already holds what this edit would publish.
                 return Ok(());
             }
-            write_atomic(path, &prepared.encode(), tmp)
+            write_atomic(&edit.path, &prepared.encode(), tmp)
         });
         // Never serve a decode that predates this update.
         self.invalidate(name);
@@ -591,6 +596,12 @@ impl FromIterator<(SymbolHash, ObjectHash)> for Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -862,10 +873,10 @@ mod tests {
         );
     }
 
-    /// Publish the merged table unchanged, for the tests that have no invariant
+    /// Publish the edited table unchanged, for the tests that have no invariant
     /// of their own to enforce.
-    fn keep(merged: &Snapshot) -> Result<Snapshot> {
-        Ok(merged.clone())
+    fn keep(edited: &Snapshot) -> Result<Snapshot> {
+        Ok(edited.clone())
     }
 
     /// Entry of a table under construction, with content nobody else uses.
@@ -876,11 +887,11 @@ mod tests {
         )
     }
 
-    /// Two writers that each copy the table, insert an entry of their own and
-    /// publish must both keep their entry: the second publish is merged onto the
-    /// table that is on disk instead of replacing it.
+    /// An edit reads the table that is on disk when it takes the publish lock, so
+    /// a writer that starts after another one published starts from that writer's
+    /// table and publishes on top of it instead of replacing its entries.
     #[test]
-    fn update_keeps_the_entry_another_editor_published() {
+    fn an_edit_starts_from_the_table_that_is_on_disk() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("worktree");
         let cache = SnapshotCache::new();
@@ -888,144 +899,131 @@ mod tests {
         fs::write(&path, base.encode()).unwrap();
         let (mine, mine_hash) = entry("requirement/story/mine", "mine");
         let (theirs, theirs_hash) = entry("requirement/story/theirs", "theirs");
+        let technical = SymbolHash::of("technical");
 
-        // Both handles copy the same table before either of them publishes.
-        let mut first = SnapshotEdit::of(base.clone());
-        let mut second = SnapshotEdit::of(base.clone());
+        let mut first = cache.edit(&path).unwrap();
         first.insert(mine, mine_hash);
+        cache
+            .update(SnapshotName::Worktree, temp.path(), &first, keep)
+            .unwrap();
+        drop(first);
+
+        let mut second = cache.edit(&path).unwrap();
+        assert_eq!(
+            second.get(mine),
+            Some(mine_hash),
+            "the edit started from a table that is no longer on disk"
+        );
         second.insert(theirs, theirs_hash);
         cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &first, keep)
+            .update(SnapshotName::Worktree, temp.path(), &second, keep)
             .unwrap();
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &second, keep)
-            .unwrap();
+        drop(second);
 
         let published = read_snapshot(&path).unwrap();
         assert_eq!(published.get(mine), Some(mine_hash));
         assert_eq!(published.get(theirs), Some(theirs_hash));
-        assert_eq!(
-            published.get(SymbolHash::of("technical")),
-            base.get(SymbolHash::of("technical"))
-        );
+        assert_eq!(published.get(technical), base.get(technical));
     }
 
-    /// A removal publishes only the entries the editor dropped: a version another
-    /// writer published for one of them while the edit was in progress stays,
-    /// because dropping it would leave that writer's objects unreferenced.
+    /// The edit holds the file's publish lock for its whole read-modify-write, so
+    /// another writer waits for it and then reads the table with its entries,
+    /// instead of reading the table while it is being changed.
     #[test]
-    fn update_keeps_a_concurrent_version_of_a_dropped_entry() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("worktree");
-        let cache = SnapshotCache::new();
-        let base = snapshot_of(&["technical", "requirement", "concept"]);
-        fs::write(&path, base.encode()).unwrap();
-        let requirement = SymbolHash::of("requirement");
-        let concept = SymbolHash::of("concept");
-        let newer = ObjectHash(Hash32::sha256(b"newer requirement"));
-
-        let mut editor = SnapshotEdit::of(base.clone());
-        editor.remove(requirement);
-        editor.remove(concept);
-
-        // Another writer republishes the requirement while the edit is in
-        // progress; the concept is left untouched by both.
-        let mut other = SnapshotEdit::of(base.clone());
-        other.insert(requirement, newer);
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &other, keep)
-            .unwrap();
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &editor, keep)
-            .unwrap();
-
-        let published = read_snapshot(&path).unwrap();
-        assert_eq!(published.get(requirement), Some(newer));
-        assert_eq!(published.get(concept), None, "the dropped entry is gone");
-    }
-
-    /// An entry the editor changed wins over whatever another writer published
-    /// for the same entry, because the edit is the later publish.
-    #[test]
-    fn update_publishes_the_entry_the_editor_changed() {
+    fn an_edit_waits_for_the_writer_that_holds_the_table() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("worktree");
         let cache = SnapshotCache::new();
         let base = snapshot_of(&["technical"]);
         fs::write(&path, base.encode()).unwrap();
-        let technical = SymbolHash::of("technical");
-        let (_, mine) = entry("technical", "mine");
-        let (_, theirs) = entry("technical", "theirs");
-
-        let mut other = SnapshotEdit::of(base.clone());
-        other.insert(technical, theirs);
-        let mut editor = SnapshotEdit::of(base.clone());
-        editor.insert(technical, mine);
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &other, keep)
-            .unwrap();
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &editor, keep)
-            .unwrap();
-
-        assert_eq!(read_snapshot(&path).unwrap().get(technical), Some(mine));
-    }
-
-    /// The writer's own preparation step runs on the merged table, so an
-    /// invariant it enforces (the repository normalises references) also covers
-    /// the entries another writer contributed.
-    #[test]
-    fn update_prepares_the_merged_table() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("worktree");
-        let cache = SnapshotCache::new();
-        let base = snapshot_of(&["technical"]);
-        fs::write(&path, base.encode()).unwrap();
+        let (mine, mine_hash) = entry("requirement/story/mine", "mine");
         let (theirs, theirs_hash) = entry("requirement/story/theirs", "theirs");
 
-        let mut other = SnapshotEdit::of(base.clone());
-        other.insert(theirs, theirs_hash);
-        cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &other, keep)
-            .unwrap();
+        let mut first = cache.edit(&path).unwrap();
+        first.insert(mine, mine_hash);
 
-        let mut editor = SnapshotEdit::of(base.clone());
-        let (mine, mine_hash) = entry("requirement/story/mine", "mine");
-        editor.insert(mine, mine_hash);
-        let prepared = std::cell::RefCell::new(None);
+        let acquired = Arc::new(AtomicBool::new(false));
+        let (started, attempted) = mpsc::channel();
+        let second = {
+            let path = path.clone();
+            let tmp = temp.path().to_path_buf();
+            let acquired = Arc::clone(&acquired);
+            thread::spawn(move || {
+                let cache = SnapshotCache::new();
+                started.send(()).unwrap();
+                let mut edit = cache.edit(&path).unwrap();
+                acquired.store(true, Ordering::SeqCst);
+                let seen = edit.get(mine);
+                edit.insert(theirs, theirs_hash);
+                cache
+                    .update(SnapshotName::Worktree, &tmp, &edit, keep)
+                    .unwrap();
+                seen
+            })
+        };
+        attempted.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "an edit was handed out while another writer held the table"
+        );
+
         cache
-            .update(
-                SnapshotName::Worktree,
-                &path,
-                temp.path(),
-                &editor,
-                |merged| {
-                    *prepared.borrow_mut() = Some(merged.clone());
-                    Ok(merged.clone())
-                },
-            )
+            .update(SnapshotName::Worktree, temp.path(), &first, keep)
+            .unwrap();
+        drop(first);
+
+        assert_eq!(
+            second.join().unwrap(),
+            Some(mine_hash),
+            "the waiting edit did not see the entry the earlier writer published"
+        );
+        let published = read_snapshot(&path).unwrap();
+        assert_eq!(published.get(mine), Some(mine_hash));
+        assert_eq!(published.get(theirs), Some(theirs_hash));
+    }
+
+    /// The writer's own preparation step runs on the table the edit built, so the
+    /// invariant it enforces (the repository normalises references) holds for the
+    /// table that is published.
+    #[test]
+    fn update_prepares_the_edited_table() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let cache = SnapshotCache::new();
+        let base = snapshot_of(&["technical"]);
+        fs::write(&path, base.encode()).unwrap();
+        let (mine, mine_hash) = entry("requirement/story/mine", "mine");
+        let technical = SymbolHash::of("technical");
+
+        let mut edit = cache.edit(&path).unwrap();
+        edit.insert(mine, mine_hash);
+        let prepared = RefCell::new(None);
+        cache
+            .update(SnapshotName::Worktree, temp.path(), &edit, |edited| {
+                *prepared.borrow_mut() = Some(edited.clone());
+                Ok(edited.clone())
+            })
             .unwrap();
 
         let prepared = prepared.into_inner().expect("prepared once");
-        assert_eq!(prepared.get(theirs), Some(theirs_hash));
         assert_eq!(prepared.get(mine), Some(mine_hash));
+        assert_eq!(prepared.get(technical), base.get(technical));
     }
 
-    /// A publish that adds nothing the file is missing leaves the file alone.
+    /// An edit that changed nothing leaves the file alone.
     #[test]
     fn update_leaves_a_file_that_already_holds_the_edit_alone() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("worktree");
         let cache = SnapshotCache::new();
-        let base = snapshot_of(&["technical"]);
         let published = snapshot_of(&["technical", "requirement"]);
         fs::write(&path, published.encode()).unwrap();
         let before = fs::read(&path).unwrap();
 
-        // Both writers started from the older table and inserted the same entry.
-        let edit = SnapshotEdit::of(base);
+        let edit = cache.edit(&path).unwrap();
         cache
-            .update(SnapshotName::Worktree, &path, temp.path(), &edit, keep)
+            .update(SnapshotName::Worktree, temp.path(), &edit, keep)
             .unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), before);
