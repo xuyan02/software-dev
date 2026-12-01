@@ -917,11 +917,6 @@ impl Repository {
         refs_under(&self.dir, "refs/remotes/origin")
     }
 
-    /// Atomically write one record file. Used by client fetch and the server.
-    pub fn write_record(&self, relative: &str, bytes: &[u8]) -> Result<()> {
-        write_atomic(&self.dir.join(relative), bytes, &self.tmp)
-    }
-
     /// Whether a packed record already contains this kind/hash.
     pub fn has_packed_record(&self, kind: PackKind, hash: Hash32) -> Result<bool> {
         crate::pack::contains(&self.dir, kind, hash)
@@ -1153,11 +1148,11 @@ impl Repository {
     /// Path of the lock that separates writing records from collecting them.
     ///
     /// An operation in this crate writes before it points: it saves the objects,
-    /// commits and records it produces and publishes the entries and refs that
-    /// make them reachable afterwards. [`Self::gc`] deletes every object no
-    /// table, commit or ref mentions, and the bytes it deletes cannot be
-    /// recovered, so a pass that runs inside that window breaks the repository -
-    /// the entry or ref that lands afterwards points at nothing.
+    /// commits and records it produces and publishes the entries that make them
+    /// reachable afterwards. [`Self::gc`] deletes every object no table or commit
+    /// mentions, and the bytes it deletes cannot be recovered, so a pass that runs
+    /// inside that window breaks the repository - the entry that lands afterwards
+    /// points at nothing.
     ///
     /// One lock covers the whole window for every producer: an operation holds it
     /// shared ([`Self::write_guard`]) from the moment it starts changing things
@@ -1173,12 +1168,14 @@ impl Repository {
     /// published a reference to yet.
     ///
     /// Every entry point that can leave records behind unreferenced takes this:
-    /// a table edit ([`RepositoryEdit`]), a rebase or a skeleton bootstrap that
-    /// writes objects before its commit, [`Self::publish_incoming`] while it
-    /// moves a bundle into place, [`Self::repack`] while it rewrites where the
-    /// records live, and the transports while they copy record trees and only
-    /// then move a ref (`arche-client`). The lock is shared, so operations still
-    /// run in parallel with each other and only a collection pass queues.
+    /// a table edit ([`RepositoryEdit`]) and the whole-table publish that
+    /// normalises the worktree ([`Self::write_snapshot`]), a rebase or a
+    /// skeleton bootstrap that writes objects before its commit,
+    /// [`Self::publish_incoming`] while it moves a bundle into place,
+    /// [`Self::repack`] while it rewrites where the records live, and the
+    /// transports while they copy record trees and only then move a ref
+    /// (`arche-client`). The lock is shared, so operations still run in
+    /// parallel with each other and only a collection pass queues.
     ///
     /// The wait is unbounded, like every lock in this crate: a collection pass
     /// queues behind an in-flight operation instead of failing, because the
@@ -1199,7 +1196,15 @@ impl Repository {
     /// A [`RepositoryEdit`] is the table one operation built while holding both
     /// the file's publish lock and the maintenance lock, so publishing it is the
     /// last step of that operation; a plain [`Snapshot`] replaces the file, for
-    /// the callers that own the whole table and publish no new records with it.
+    /// the callers that own the whole table (adopting a commit, a reset, a
+    /// checkout).
+    ///
+    /// Both publish a worktree table that may point at records the publish
+    /// itself creates: [`Self::prepare_snapshot`] normalises worktree references
+    /// and saves the rewritten objects before the table that points at them
+    /// lands. That is why the replacing side takes the maintenance lock too,
+    /// even though it owns the whole table - it is a producer inside the window
+    /// [`Self::write_guard`] describes.
     fn write_snapshot<'a>(
         &self,
         name: SnapshotName,
@@ -1208,6 +1213,9 @@ impl Repository {
         let path = self.dir.join(name.file_name());
         match snapshot.into() {
             SnapshotPublish::Replace(snapshot) => {
+                // Held over the normalisation: the objects it saves are
+                // unreferenced until the table below is published.
+                let _write = self.write_guard()?;
                 let snapshot = self.prepare_snapshot(name, snapshot)?;
                 self.snapshots.write(name, &path, &self.tmp, &snapshot)
             }
@@ -7469,6 +7477,54 @@ mod tests {
         );
         repo.read(saved)
             .expect("the object the operation published is still on disk");
+    }
+
+    /// Replacing the whole worktree table is a producer as well: the publish
+    /// normalises the references in it and saves the objects it rewrote *before*
+    /// the table that points at them lands, so a collection pass must not run
+    /// inside that window either.
+    #[test]
+    fn replacing_the_worktree_table_waits_for_a_collection_pass() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_requirement_story("order-story").unwrap();
+        drop(repo);
+        let root = temp.path().to_path_buf();
+
+        let (held_tx, held) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let collector = {
+            let root = root.clone();
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                // What `gc` takes first.
+                let _collection = repo.collection_guard().unwrap();
+                held_tx.send(()).unwrap();
+                release.recv().unwrap();
+            })
+        };
+        held.recv().unwrap();
+
+        let (published_tx, published) = mpsc::channel();
+        let publisher = {
+            let root = root.clone();
+            thread::spawn(move || {
+                let repo = Repository::open(&root).unwrap();
+                let snapshot = repo.worktree_snapshot().unwrap();
+                repo.write_snapshot(SnapshotName::Worktree, snapshot.as_ref())
+                    .unwrap();
+                published_tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            published.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the replace published while a collection pass held the lock"
+        );
+
+        release_tx.send(()).unwrap();
+        published.recv_timeout(Duration::from_secs(10)).unwrap();
+        publisher.join().unwrap();
+        collector.join().unwrap();
     }
 
     /// The other side of the same lock: an object nothing points at is still

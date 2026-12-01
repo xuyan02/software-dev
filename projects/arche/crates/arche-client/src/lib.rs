@@ -144,6 +144,65 @@ struct FetchTransfer {
     downloaded: bool,
 }
 
+/// Where a transfer puts the records it downloaded until it publishes them.
+///
+/// A transfer may not hold [`Repository::write_guard`] while it waits on the
+/// remote: the guard is what a collection pass queues on, and how long a transfer
+/// takes is decided by the other end, not by this repository. The records still
+/// have to be in place before the refs that make them reachable, so they are
+/// written into the repository's `incoming/` area during the transfer - where a
+/// collection pass does not look - and moved into the record trees under the
+/// guard, in one critical section with the refs.
+struct FetchStaging<'a> {
+    repo: &'a Repository,
+    id: String,
+}
+
+impl<'a> FetchStaging<'a> {
+    /// A staging area of its own, so two concurrent transfers do not publish each
+    /// other's records.
+    fn new(repo: &'a Repository) -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let id = format!("fetch-{}-{nanos}", std::process::id());
+        // A killed transfer leaves its records behind unpublished; they are
+        // never referenced, but nothing else would remove them.
+        repo.discard_incoming(&id)?;
+        Ok(Self { repo, id })
+    }
+
+    fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.repo.incoming_path(&self.id)?.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// Move the staged records into the record trees and point the remote-tracking
+    /// refs at them, as one critical section: a collection pass must not run with
+    /// the records in place and the refs still pointing elsewhere.
+    fn publish_and_point_at(&self, refs: &[(String, CommitHash)]) -> Result<()> {
+        let _records = self.repo.write_guard()?;
+        self.repo.publish_incoming(&self.id)?;
+        for (branch, hash) in refs {
+            self.repo
+                .set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FetchStaging<'_> {
+    fn drop(&mut self) {
+        // A failed or skipped transfer leaves unpublished records behind.
+        let _ = self.repo.discard_incoming(&self.id);
+    }
+}
+
 pub fn push(repo: &Repository, force: bool) -> Result<()> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     if is_http(remote_url) {
@@ -562,41 +621,48 @@ fn collect_packed_records(
     Ok(())
 }
 
+/// Whether the records of the remote branch tip are already in this repository,
+/// so the transfer can skip them.
+fn branch_records_present(
+    repo: &Repository,
+    branch: Option<&str>,
+    refs: &[(String, CommitHash)],
+) -> Result<bool> {
+    let Some(branch) = branch else {
+        return Ok(false);
+    };
+    match refs.iter().find(|(name, _)| name == branch) {
+        Some((_, head)) => branch_snapshot_is_local(repo, *head),
+        None => Ok(false),
+    }
+}
+
 fn http_fetch(
     repo: &Repository,
     url: &str,
     preserve_local_comments: bool,
     current_branch_only: bool,
 ) -> Result<FetchTransfer> {
-    // A fetch (or a clone, which calls this directly) writes records into the
-    // repository before it publishes the refs that make them reachable; see
-    // `Repository::write_guard`.
-    let _records = repo.write_guard()?;
     let client = http_client();
     let base = url.trim_end_matches('/');
+    // Everything that waits on the remote runs before the write guard is taken:
+    // the guard is what a collection pass queues on, so it may only cover the
+    // local work that has to stay together, never a transfer whose duration the
+    // remote decides (see `Repository::write_guard`).
     let refs = remote_refs(url)?;
-    for (branch, hash) in refs {
-        repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
-    }
-    let skip_records = if current_branch_only {
-        let branch = repo.current_branch()?;
-        match repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? {
-            Some(head) => branch_snapshot_is_local(repo, head)?,
-            None => false,
-        }
-    } else {
-        false
-    };
+    let branch = current_branch_only
+        .then(|| repo.current_branch())
+        .transpose()?;
+    let skip_records = branch_records_present(repo, branch.as_deref(), &refs)?;
+    let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     if !skip_records {
-        let url = if current_branch_only {
-            let branch = repo.current_branch()?;
-            format!("{base}/files?branch={branch}")
-        } else {
-            format!("{base}/files")
+        let url = match &branch {
+            Some(branch) => format!("{base}/files?branch={branch}"),
+            None => format!("{base}/files"),
         };
         let response = client.get(&url).send()?;
-        let response = if !response.status().is_success() && current_branch_only {
+        let response = if !response.status().is_success() && branch.is_some() {
             // Older server: retry the unscoped listing.
             client.get(format!("{base}/files")).send()?
         } else {
@@ -614,20 +680,25 @@ fn http_fetch(
                 bail!("fetch {relative}: HTTP {}", response.status());
             }
             let bytes = response.bytes()?;
-            repo.write_record(relative, &bytes)?;
+            staging.stage(relative, &bytes)?;
             downloaded = true;
         }
     }
     let comments = client.get(format!("{base}/comments")).send()?;
-    if comments.status().is_success() {
-        let bytes = comments.bytes()?;
+    let comments = if comments.status().is_success() {
+        Some(comments.bytes()?)
+    } else if comments.status() == reqwest::StatusCode::NOT_FOUND {
+        None
+    } else {
+        bail!("fetch comments: HTTP {}", comments.status());
+    };
+    staging.publish_and_point_at(&refs)?;
+    if let Some(bytes) = comments {
         if preserve_local_comments {
             repo.import_comments_preserving_local(&bytes)?;
         } else {
             repo.import_comments(&bytes, true)?;
         }
-    } else if comments.status() != reqwest::StatusCode::NOT_FOUND {
-        bail!("fetch comments: HTTP {}", comments.status());
     }
     Ok(FetchTransfer {
         source: http_source(url)?,
@@ -746,13 +817,10 @@ fn ssh_fetch(
     preserve_local_comments: bool,
     current_branch_only: bool,
 ) -> Result<FetchTransfer> {
-    // A fetch (or a clone, which calls this directly) writes records into the
-    // repository before it publishes the refs that make them reachable; see
-    // `Repository::write_guard`.
-    let _records = repo.write_guard()?;
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
     stdin.flush()?;
+    let mut refs = Vec::new();
     loop {
         let mut line = String::new();
         if stdout.read_line(&mut line)? == 0 {
@@ -763,25 +831,19 @@ fn ssh_fetch(
             break;
         }
         if let Some((branch, hash)) = line.split_once('\t') {
-            repo.set_ref(
-                &format!("refs/remotes/origin/{branch}"),
-                CommitHash::from_hex(hash)?,
-            )?;
+            refs.push((branch.to_owned(), CommitHash::from_hex(hash)?));
         }
     }
-    let skip_records = if current_branch_only {
-        let branch = repo.current_branch()?;
-        match repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? {
-            Some(head) => branch_snapshot_is_local(repo, head)?,
-            None => false,
-        }
-    } else {
-        false
-    };
+    // The remote-tracking refs are set after the records land, not while the
+    // session runs: see [`FetchStaging`].
+    let branch = current_branch_only
+        .then(|| repo.current_branch())
+        .transpose()?;
+    let skip_records = branch_records_present(repo, branch.as_deref(), &refs)?;
+    let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     if !skip_records {
-        let files = if current_branch_only {
-            let branch = repo.current_branch()?;
+        let files = if let Some(branch) = &branch {
             writeln!(stdin, "LIST {branch}")?;
             stdin.flush()?;
             let mut first = String::new();
@@ -819,7 +881,7 @@ fn ssh_fetch(
             let len: usize = len.parse()?;
             let mut bytes = vec![0u8; len];
             stdout.read_exact(&mut bytes)?;
-            repo.write_record(&relative, &bytes)?;
+            staging.stage(&relative, &bytes)?;
             downloaded = true;
         }
     }
@@ -852,15 +914,18 @@ fn ssh_fetch(
         .strip_prefix("OK ")
         .with_context(|| format!("ssh fetch comments: {header}"))?;
     let len: usize = len.parse()?;
-    let mut bytes = vec![0u8; len];
-    stdout.read_exact(&mut bytes)?;
-    if preserve_local_comments {
-        repo.import_comments_preserving_local(&bytes)?;
-    } else {
-        repo.import_comments(&bytes, true)?;
-    }
+    let mut comments = vec![0u8; len];
+    stdout.read_exact(&mut comments)?;
+    // The session is done before the guard is taken: waiting on the remote must
+    // not be part of the critical section a collection pass queues on.
     drop(stdin);
     let _ = child.wait();
+    staging.publish_and_point_at(&refs)?;
+    if preserve_local_comments {
+        repo.import_comments_preserving_local(&comments)?;
+    } else {
+        repo.import_comments(&comments, true)?;
+    }
     Ok(FetchTransfer { source, downloaded })
 }
 

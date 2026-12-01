@@ -263,6 +263,10 @@ fn route(
                     repo.source_url().unwrap_or_default().as_bytes().to_vec(),
                 )),
                 ("PUT", "refs") => {
+                    // The records a push published become reachable only when the
+                    // refs move, so the two steps are one critical section: see
+                    // `Repository::write_guard`.
+                    let _records = repo.write_guard()?;
                     if let Some(id) = push_id(&request.path)
                         && let Err(error) = repo.publish_incoming(id)
                     {
@@ -308,6 +312,10 @@ fn route(
                             .as_nanos()
                     );
                     write_bundle_records(&repo, &id, &bundle.records)?;
+                    // Publishing the bundle and moving the refs is one critical
+                    // section for collection: the refs are satisfied by these very
+                    // records only after both steps.
+                    let _records = repo.write_guard()?;
                     repo.publish_incoming(&id)?;
                     let mut updates = Vec::new();
                     for command in &bundle.refs {
@@ -363,15 +371,23 @@ fn route(
                     match method {
                         "GET" => Ok(("200 OK", fs::read(path)?)),
                         "PUT" => {
-                            if let Some(id) = push_id(&request.path) {
-                                let path = repo.incoming_path(id)?.join(relative);
-                                if let Some(parent) = path.parent() {
-                                    fs::create_dir_all(parent)?;
-                                }
-                                fs::write(path, &request.body)?;
-                            } else {
-                                repo.write_record(relative, &request.body)?;
+                            // A record written on its own is made reachable by a
+                            // later, separate refs request, so no guard can cover
+                            // the window between the two and a collection pass
+                            // would delete the record inside it. Records therefore
+                            // only arrive in a push session, which publishes them
+                            // and moves the refs under one guard.
+                            let Some(id) = push_id(&request.path) else {
+                                return Ok((
+                                    "400 Bad Request",
+                                    b"record writes require a push session (?push=)".to_vec(),
+                                ));
+                            };
+                            let path = repo.incoming_path(id)?.join(relative);
+                            if let Some(parent) = path.parent() {
+                                fs::create_dir_all(parent)?;
                             }
+                            fs::write(path, &request.body)?;
                             Ok(("200 OK", Vec::new()))
                         }
                         _ => Ok(("405 Method Not Allowed", Vec::new())),
@@ -461,6 +477,9 @@ fn run_stdio(root: &Path) -> Result<()> {
                         .as_nanos()
                 );
                 write_bundle_records(&repo, &id, &bundle.records)?;
+                // Publishing the bundle and moving the refs is one critical
+                // section for collection: see `Repository::write_guard`.
+                let _records = repo.write_guard()?;
                 repo.publish_incoming(&id)?;
                 let updates = bundle
                     .refs
@@ -568,10 +587,16 @@ fn run_stdio(root: &Path) -> Result<()> {
             let len: usize = len.parse()?;
             let mut bytes = vec![0u8; len];
             input.read_exact(&mut bytes)?;
-            let path = match &push {
-                Some(id) => repo.incoming_path(id)?.join(relative),
-                None => repo.dir().join(relative),
+            // Same as the HTTP write path: a record written outside a push
+            // session is made reachable by a later refs command, and no guard
+            // covers the window between the two. The body is consumed first so
+            // the stream stays in step with the client.
+            let Some(id) = &push else {
+                writeln!(output, "ERR record writes require a push session")?;
+                output.flush()?;
+                continue;
             };
+            let path = repo.incoming_path(id)?.join(relative);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -579,6 +604,9 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(b"OK\n")?;
             output.flush()?;
         } else if line == "REFSET" {
+            // The published records become reachable with the refs below, so the
+            // two steps share one critical section: see `Repository::write_guard`.
+            let _records = repo.write_guard()?;
             let mut result = match &push {
                 Some(id) => repo.publish_incoming(id).map(|_| ()),
                 None => Ok(()),

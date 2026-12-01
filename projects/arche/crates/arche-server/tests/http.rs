@@ -1,7 +1,10 @@
-use std::net::TcpListener;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
 use arche_core::Repository;
+use arche_core::protocol::record_files;
 use arche_server::{ServerOptions, serve_with_listener};
 use tempfile::TempDir;
 
@@ -57,4 +60,133 @@ fn clones_pushes_and_fetches_over_http() {
     assert_eq!(comments.len(), 1);
     assert!(comments[0].resolved);
     assert_eq!(comments[0].conclusion, "已补充");
+}
+
+/// Start a server over `root` and return its address.
+fn serve(root: &TempDir) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let options = ServerOptions::new(root.path()).protected(Vec::new());
+    thread::spawn(move || {
+        let _ = serve_with_listener(&options, listener);
+    });
+    address
+}
+
+/// One request, one connection: the status code the server answered with.
+fn request(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> u16 {
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A record written on its own becomes reachable only through a later, separate
+/// refs request. No lock can cover the window between the two, so a collection
+/// pass would delete the record inside it; the server therefore refuses to take
+/// records outside a push session.
+#[test]
+fn refuses_a_record_written_outside_a_push_session() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    let relative = format!("objects/ab/cd/{}", "ab".repeat(32));
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{relative}"),
+        b"record",
+    );
+
+    assert_eq!(status, 400, "the server took a record outside a session");
+    assert!(
+        !repo.dir().join(&relative).exists(),
+        "the refused record landed in the record tree"
+    );
+}
+
+/// The per-file half of a push: the records wait in the session's staging area
+/// until the refs request publishes them, so nothing is in the record trees that
+/// a collection pass could collect while the client is still uploading.
+#[test]
+fn a_push_session_publishes_its_records_with_the_refs() {
+    let source_dir = TempDir::new().unwrap();
+    let source = Repository::init(source_dir.path()).unwrap();
+    source.create_technical_system("app").unwrap();
+    source.add_all().unwrap();
+    source.commit_index("init", true).unwrap();
+    let head = source.head_commit().unwrap();
+    let records = record_files(source.dir())
+        .unwrap()
+        .into_iter()
+        .map(|relative| {
+            let bytes = fs::read(source.dir().join(&relative)).unwrap();
+            (relative, bytes)
+        })
+        .collect::<Vec<_>>();
+    assert!(!records.is_empty());
+    drop(source);
+
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let server = Repository::open(&server_repo).unwrap();
+    let address = serve(&root);
+
+    // What a client sends: the records the server does not have yet.
+    let records = records
+        .into_iter()
+        .filter(|(relative, _)| !server.dir().join(relative).exists())
+        .collect::<Vec<_>>();
+    assert!(!records.is_empty());
+
+    for (relative, bytes) in &records {
+        let status = request(
+            address,
+            "PUT",
+            &format!("/project/files/{relative}?push=session-1"),
+            bytes,
+        );
+        assert_eq!(status, 200, "{relative}");
+    }
+    let staged = Repository::open(&server_repo).unwrap();
+    for (relative, _) in &records {
+        assert!(
+            !staged.dir().join(relative).exists(),
+            "{relative} was published before the refs arrived"
+        );
+    }
+
+    let expected = server.ref_hash("refs/heads/main").unwrap().unwrap();
+    let body = format!("main\t{}\t{}\t1", expected.to_hex(), head.to_hex());
+    let status = request(
+        address,
+        "PUT",
+        "/project/refs?push=session-1",
+        body.as_bytes(),
+    );
+    assert_eq!(status, 200, "the refs request failed");
+
+    let pushed = Repository::open(&server_repo).unwrap();
+    assert_eq!(pushed.ref_hash("refs/heads/main").unwrap(), Some(head));
+    // The objects the client uploaded are referenced by the commit the ref
+    // points at, so a collection pass keeps them even after the records moved
+    // into a pack.
+    pushed.gc().unwrap();
+    let commit = pushed.read_commit(head).unwrap();
+    for (_, object) in &commit.objects {
+        pushed.read(*object).unwrap();
+    }
+    assert_eq!(pushed.head_commit().unwrap(), head);
 }
