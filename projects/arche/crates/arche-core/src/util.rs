@@ -61,6 +61,20 @@ where
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
+    let temp = write_temporary(tmp_dir, fill)?;
+    publish_temporary(&temp, path)
+}
+
+/// Build a file under `tmp_dir` and leave it there, unpublished.
+///
+/// The caller publishes it under the name its content earns - a pack is named
+/// after the record set it holds, which is only known once the file is written -
+/// so the write and the naming are two steps. A failed `fill` removes the
+/// temporary file here: an unpublished file under `tmp/` is one nothing collects.
+pub fn write_temporary<F>(tmp_dir: &Path, fill: F) -> Result<PathBuf>
+where
+    F: FnOnce(&mut fs::File) -> Result<()>,
+{
     fs::create_dir_all(tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
     let temp = unique_tmp_path(tmp_dir, "write");
     let filled = fs::File::create(&temp)
@@ -74,14 +88,26 @@ where
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    match fs::rename(&temp, path) {
+    Ok(temp)
+}
+
+/// Move a file written by [`write_temporary`] onto `path`.
+///
+/// The rename is what makes the file appear whole: a reader sees either what was
+/// under `path` or the new content, never a half-written file.
+pub fn publish_temporary(temp: &Path, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    match fs::rename(temp, path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&temp);
+            let _ = fs::remove_file(temp);
             Ok(())
         }
         Err(error) => {
-            let _ = fs::remove_file(&temp);
+            let _ = fs::remove_file(temp);
             Err(error).with_context(|| format!("publish {}", path.display()))
         }
     }

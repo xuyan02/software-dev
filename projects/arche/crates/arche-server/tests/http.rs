@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
@@ -342,5 +342,118 @@ fn a_branch_listing_names_the_symbols_that_moved_into_a_pack() {
     assert!(
         clone.resolve(SymbolHash::of("technical/second")).is_ok(),
         "the pull landed the objects of the new system without its symbols"
+    );
+}
+
+/// One request, one connection: the status code and the body of the answer.
+fn request_with_body(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0);
+    let mut length = 0usize;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = header
+            .to_ascii_lowercase()
+            .strip_prefix("content-length:")
+            .map(str::trim)
+            .and_then(|value| value.parse().ok())
+        {
+            length = value;
+        }
+    }
+    let mut bytes = vec![0u8; length];
+    reader.read_exact(&mut bytes).unwrap();
+    (status, bytes)
+}
+
+/// A branch the repository does not have is an answer about the branch, not a
+/// server failure. A `500` there is indistinguishable from a real fault, and a
+/// client that reads a failed scoped listing as "an older server, ask for
+/// everything" would transfer the whole repository for a pull of a branch that was
+/// never pushed.
+#[test]
+fn a_branch_listing_for_a_missing_branch_answers_not_found() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    let (status, body) =
+        request_with_body(address, "GET", "/project/files?branch=never-pushed", b"");
+    assert_eq!(
+        status, 404,
+        "a branch the repository does not have was answered as a server failure"
+    );
+    assert_eq!(
+        body,
+        arche_core::protocol::BRANCH_NOT_FOUND.as_bytes(),
+        "the answer does not say which \"not found\" it is"
+    );
+
+    let (status, _) = request_with_body(address, "GET", "/project/files?branch=main", b"");
+    assert_eq!(status, 200, "a branch the repository has was not listed");
+}
+
+/// A pack is named after the record set it holds, so the server's pack gets a new
+/// name whenever a push adds records to it. A client that cloned before must not
+/// decide, from a file it holds under the old name, that the records of the new tip
+/// are already here: a fetch after a push has to bring the new commit and move
+/// `refs/remotes/origin/main`. Otherwise `arche pull --discard` resets the branch to
+/// the **old** remote tip and reports success.
+#[test]
+fn a_fetch_after_a_push_brings_the_new_tip() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let address = serve(&root);
+    let url = format!("http://{address}/project");
+
+    let first = TempDir::new().unwrap();
+    let fetcher = arche_client::clone_from(&url, first.path(), Some("main")).unwrap();
+    let before = fetcher.head_commit().unwrap();
+
+    // Another client pushes a commit to the same server.
+    let second = TempDir::new().unwrap();
+    let pusher = arche_client::clone_from(&url, second.path(), Some("main")).unwrap();
+    pusher.create_technical_system("pushed").unwrap();
+    pusher.add_all().unwrap();
+    let pushed = pusher.commit_index("a new tip", false).unwrap();
+    arche_client::push(&pusher, false).unwrap();
+
+    // The first client fetches the branch, as every `pull` does.
+    arche_client::fetch(&fetcher).unwrap();
+
+    assert_eq!(
+        fetcher.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(pushed),
+        "the fetch left the remote-tracking ref at the old tip"
+    );
+    assert_eq!(
+        fetcher.head_commit().unwrap(),
+        before,
+        "a fetch moved the local branch"
+    );
+    assert!(
+        fetcher
+            .has_record(arche_core::pack::PackKind::Commit, pushed.0)
+            .unwrap(),
+        "the records of the new tip never arrived"
     );
 }

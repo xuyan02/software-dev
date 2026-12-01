@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -546,7 +547,7 @@ fn a_fetch_follows_a_pack_that_a_repack_replaced() {
     let packs = arche_core::util::list_files(&origin.dir().join("packs")).unwrap();
     assert_eq!(packs.len(), 1, "repack left {packs:?}");
     let pack = std::fs::read(&packs[0]).unwrap();
-    let fresh = Hash32::sha256(&pack).to_hex();
+    let fresh = arche_core::pack::stored_name(&packs[0]).unwrap().to_hex();
     let stale = Hash32::sha256(b"the pack the listing named before the repack").to_hex();
 
     let address = repacking_remote(stale, fresh, pack);
@@ -729,4 +730,297 @@ fn a_declared_body_beyond_the_limit_is_refused_before_it_is_allocated() {
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(staged, 0, "the refused transfer left a staging area");
+}
+
+/// A remote that answers `/refs` with `refs`, the branch-scoped listing with
+/// `scoped` (status and body), and the unscoped one with `unscoped`; the flag it
+/// returns says whether the unscoped listing was asked for at all.
+fn listing_remote(
+    refs: String,
+    scoped: (&'static str, Vec<u8>),
+    unscoped: Vec<u8>,
+) -> (SocketAddr, Arc<AtomicBool>) {
+    let unscoped_asked = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let flag = Arc::clone(&unscoped_asked);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let flag = Arc::clone(&flag);
+            let refs = refs.clone();
+            let (scoped_status, scoped_body) = (scoped.0, scoped.1.clone());
+            let unscoped = unscoped.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if path.ends_with("/refs") {
+                    ("200 OK", refs.into_bytes())
+                } else if path.contains("/files?branch=") {
+                    (scoped_status, scoped_body)
+                } else if path.ends_with("/files") {
+                    flag.store(true, Ordering::SeqCst);
+                    ("200 OK", unscoped)
+                } else if path.contains("/files/") {
+                    ("200 OK", SERVED_TEXT.as_bytes().to_vec())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, unscoped_asked)
+}
+
+fn open_pulling(root: &std::path::Path, url: &str) -> Repository {
+    let repo = Repository::init(root).unwrap();
+    repo.set_remote(url).unwrap();
+    Repository::open(root).unwrap()
+}
+
+/// `pull` asks for one branch, and a branch the remote's ref listing does not name
+/// at all - one that was created locally and never pushed - has no records to
+/// carry. Asking for its listing turned such a pull into a transfer of the whole
+/// repository, with every origin ref written under it.
+#[test]
+fn a_pull_of_a_branch_the_remote_does_not_have_carries_nothing() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let elsewhere = CommitHash(Hash32::sha256(b"a branch this pull does not touch"));
+    let (address, unscoped_asked) = listing_remote(
+        format!("other\t{}\n", elsewhere.to_hex()),
+        ("404 Not Found", b"branch not found".to_vec()),
+        format!("{}\n", served_record()).into_bytes(),
+    );
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    assert_eq!(
+        arche_client::pull(&repo, false, false).unwrap(),
+        arche_client::PullOutcome::Normal
+    );
+
+    assert!(
+        !unscoped_asked.load(Ordering::SeqCst),
+        "a pull of a branch the remote does not have listed every record"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        None,
+        "a pull of a branch the remote does not have wrote a remote-tracking ref"
+    );
+    assert_eq!(repo.head_commit().unwrap(), head);
+}
+
+/// "This repository has no such branch" is an answer, not a failed request: the
+/// client may not read it as "an older server, ask for everything", which would
+/// transfer the whole repository and point every origin ref.
+#[test]
+fn a_branch_the_remote_says_it_does_not_have_is_not_a_full_transfer() {
+    let temp = TempDir::new().unwrap();
+    let remote_tip = CommitHash(Hash32::sha256(b"a tip this repository does not have"));
+    let (address, unscoped_asked) = listing_remote(
+        format!("main\t{}\n", remote_tip.to_hex()),
+        ("404 Not Found", b"branch not found".to_vec()),
+        format!("{}\n", served_record()).into_bytes(),
+    );
+    let url = format!("http://{address}/repo");
+    let repo = open_pulling(temp.path(), &url);
+
+    arche_client::pull(&repo, false, false).unwrap();
+
+    assert!(
+        !unscoped_asked.load(Ordering::SeqCst),
+        "a branch the server answered as absent fell back to the whole repository"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        None,
+        "a branch the server answered as absent was pointed at its old tip"
+    );
+}
+
+/// The one failure that does mean "older server" is an unknown request: a server
+/// without branch-scoped listing answers the path as unknown, without the body that
+/// says the branch is absent, and the transfer still gets its records from the
+/// unscoped listing.
+#[test]
+fn an_older_server_without_a_branch_scoped_listing_still_serves_the_records() {
+    let temp = TempDir::new().unwrap();
+    let remote_tip = CommitHash(Hash32::sha256(b"a tip this repository does not have"));
+    let (address, unscoped_asked) = listing_remote(
+        format!("main\t{}\n", remote_tip.to_hex()),
+        ("404 Not Found", Vec::new()),
+        format!("{}\n", served_record()).into_bytes(),
+    );
+    let url = format!("http://{address}/repo");
+    let repo = open_pulling(temp.path(), &url);
+
+    arche_client::pull(&repo, false, false).unwrap();
+
+    assert!(
+        unscoped_asked.load(Ordering::SeqCst),
+        "a server without branch-scoped listing was not asked for the records"
+    );
+    let relative = served_record();
+    let hash = Hash32::from_hex(relative.rsplit('/').next().unwrap()).unwrap();
+    assert!(
+        repo.has_record(arche_core::pack::PackKind::Symbol, hash)
+            .unwrap(),
+        "the fallback listing's records never arrived"
+    );
+}
+
+/// A listing name is the other end's text: one line may not be longer than the
+/// client accepts, or a peer that never ends a name decides how much this process
+/// holds.
+#[test]
+fn a_listing_name_longer_than_the_limit_is_refused() {
+    let temp = TempDir::new().unwrap();
+    let huge = format!("objects/{}", "a".repeat(8 * 1024));
+    let (address, _) = listing_remote(
+        String::new(),
+        ("404 Not Found", Vec::new()),
+        format!("{huge}\n").into_bytes(),
+    );
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::fetch(&repo).expect_err("an unbounded listing line was accepted");
+
+    assert!(
+        format!("{error:#}").contains("longer than"),
+        "the transfer trusted the length of a listing line: {error:#}"
+    );
+}
+
+/// A remote whose listing names one pack, and that serves that pack.
+fn single_pack_remote(name: String, pack: Vec<u8>) -> SocketAddr {
+    let listing = format!("packs/{name}.pack\n");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let name = name.clone();
+            let pack = pack.clone();
+            let listing = listing.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) =
+                    if path.ends_with(&format!("/files/packs/{name}.pack")) {
+                        ("200 OK", pack)
+                    } else if path.ends_with("/files") {
+                        ("200 OK", listing.into_bytes())
+                    } else if path.ends_with("/refs") {
+                        ("200 OK", Vec::new())
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    address
+}
+
+/// A pack file's name is the name of the record set it holds, so "a file with that
+/// name exists" only means "these records are here" if the name describes what is
+/// inside. A pack left under a name its records do not earn - what a version that
+/// appended without renaming produced - is not evidence: the transfer carries the
+/// pack the listing names, and its records become readable.
+#[test]
+fn a_fetch_does_not_trust_a_pack_name_its_records_do_not_earn() {
+    let source = TempDir::new().unwrap();
+    let origin = Repository::init(source.path()).unwrap();
+    origin.create_technical_system("stale-name").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("main", false).unwrap();
+    origin.repack().unwrap();
+    let packs = arche_core::util::list_files(&origin.dir().join("packs")).unwrap();
+    assert_eq!(packs.len(), 1, "repack left {packs:?}");
+    let pack = std::fs::read(&packs[0]).unwrap();
+    let name = arche_core::pack::stored_name(&packs[0]).unwrap().to_hex();
+    let carried = arche_core::pack::decode(&pack).unwrap();
+    assert!(
+        carried
+            .iter()
+            .any(|record| record.kind == arche_core::pack::PackKind::Symbol),
+        "the pack carries no symbol to check for"
+    );
+    let address = single_pack_remote(name.clone(), pack);
+
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    // A pack stored under that name that holds other records: the name says
+    // nothing about what is under it.
+    let other = TempDir::new().unwrap();
+    let other_repo = Repository::init(other.path()).unwrap();
+    other_repo
+        .create_technical_system("something-else")
+        .unwrap();
+    other_repo.add_all().unwrap();
+    other_repo.commit_index("main", false).unwrap();
+    other_repo.repack().unwrap();
+    let other_packs = arche_core::util::list_files(&other_repo.dir().join("packs")).unwrap();
+    assert_ne!(
+        arche_core::pack::stored_name(&other_packs[0])
+            .unwrap()
+            .to_hex(),
+        name,
+        "the test built the same record set twice"
+    );
+
+    arche_client::fetch(&repo).unwrap();
+
+    for record in carried
+        .iter()
+        .filter(|record| record.kind == arche_core::pack::PackKind::Symbol)
+    {
+        assert!(
+            repo.has_packed_record(record.kind, record.hash).unwrap(),
+            "the fetch skipped the pack the listing named because a file had its name"
+        );
+    }
 }

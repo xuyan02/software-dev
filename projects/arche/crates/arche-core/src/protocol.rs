@@ -56,6 +56,16 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Body of the `404` a branch-scoped record listing answers when the repository
+/// has no such branch.
+///
+/// "The branch is not here" is an answer, not a server failure, and it has to be
+/// told apart from a server that does not know the branch-scoped request at all:
+/// treating any failed listing as "an older server, ask for everything" turns a
+/// `pull` of a branch that was never pushed into a transfer of the whole
+/// repository. A protocol-level string is what both ends can agree on.
+pub const BRANCH_NOT_FOUND: &str = "branch not found";
+
 /// Whether `name` is a path inside the refs tree.
 ///
 /// A ref name is built out of a name the other end sent -

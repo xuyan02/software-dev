@@ -1141,7 +1141,7 @@ impl Repository {
             .strip_prefix("packs/")
             .and_then(|rest| rest.strip_suffix(".pack"))
         {
-            // A pack is named after the hash of its content, so its name is the
+            // A pack is named after the record set it holds, so its name is the
             // whole of what a request for it asks for: a pack that is not a file of
             // its own - one a bundle carried as a record - is looked up under that
             // same address. Anything else answers "not here": the bytes of another
@@ -1674,8 +1674,8 @@ impl Repository {
     /// Move a staging area's records into the record trees.
     ///
     /// A record tree is content addressed: objects, symbols and commits are stored
-    /// under the hash of their content, a pack under the hash of the bytes it was
-    /// written from, and the name is the only thing that points at a record. A
+    /// under the hash of their content, and a pack under the hash of the record
+    /// set it holds, and the name is the only thing that points at a record. A
     /// staged record therefore has to be the record its name spells before it is
     /// stored ([`check_record_content`]), and a record already stored under that
     /// name is never swapped for different bytes: one push - or one fetch from a
@@ -1701,22 +1701,36 @@ impl Repository {
         let _write = self.write_guard()?;
         let mut plan = Vec::new();
         for path in list_files(&incoming)? {
-            let relative = path
+            let mut relative = path
                 .strip_prefix(&incoming)?
                 .to_string_lossy()
                 .replace('\\', "/");
             if !valid_record_path(&relative) {
                 bail!("invalid incoming record {relative}");
             }
-            let (kind, hash) = record_path_name(&relative)?;
+            let (kind, mut hash) = record_path_name(&relative)?;
             // A record of a snapshot is small enough to be read and checked as it
             // is. A pack is a container - far too large to hold in memory for a
-            // check - so its shape is checked, and it is compared with the pack
-            // already stored under that name when there is one.
+            // check - so its shape is checked, and the name it earns is read from
+            // the record set inside it.
             let bytes = if kind == PackKind::Pack {
                 crate::pack::check_file(&path).with_context(|| {
                     format!("incoming record {relative} is not a pack this build can read")
                 })?;
+                // A pack, like every other record, is stored under the hash of what
+                // it holds - here the record set inside it. A pack that arrived
+                // under another name is stored under the name its records earn: a
+                // version that appended to a pack without renaming, or a sender
+                // that picked the name, cannot make this repository serve a name
+                // that describes other records, and the records themselves are not
+                // lost over it.
+                let named = crate::pack::stored_name(&path).with_context(|| {
+                    format!("incoming record {relative}: read the records it holds")
+                })?;
+                if named != hash {
+                    relative = format!("packs/{}.pack", named.to_hex());
+                    hash = named;
+                }
                 None
             } else {
                 let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -1754,10 +1768,20 @@ impl Repository {
                         true
                     } else if crate::util::files_equal(&path, &target)? {
                         false
+                    } else if crate::pack::stored_name(&target).is_ok_and(|stored| stored == hash) {
+                        // The pack stored under the name holds exactly the records
+                        // the name stands for; how its bytes are laid out - what the
+                        // pack was appended to, in which order - is not what a pack
+                        // name says.
+                        false
                     } else if crate::pack::check_file(&target).is_ok() {
-                        bail!(
-                            "incoming record {relative} would replace a record this repository serves with different bytes"
-                        );
+                        // The file under this name does not hold the records the
+                        // name spells - a pack written by a version that appended to
+                        // it without renaming. It keeps what it holds under the name
+                        // that content earns, and this name is left free for the pack
+                        // that arrived with the right one.
+                        self.name_pack(&target)?;
+                        !target.is_file()
                     } else {
                         true
                     }
@@ -1892,6 +1916,11 @@ impl Repository {
                 return Ok(loose_records.len());
             }
             if loose_files.is_empty() {
+                // Nothing to append. What a transfer still depends on is the pack's
+                // name: a pack written by a version that appended without renaming
+                // carries the name of the records it started with, and a fetch
+                // decides "these records are already here" from that name.
+                self.name_pack(&pack_files[0])?;
                 return Ok(0);
             }
         }
@@ -2002,7 +2031,11 @@ impl Repository {
         } else {
             crate::pack::encode_indexed(&records)
         };
-        let pack = Hash32::sha256(&bytes);
+        // The name is the record set, not the bytes written from it: a pack that
+        // was appended to holds the same records as one that was rewritten, and
+        // both have to be stored under the same name for "this pack is already
+        // here" to mean "these records are".
+        let pack = crate::pack::record_set_name(&records);
         let path = packs_dir.join(format!("{}.pack", pack.to_hex()));
         fs::create_dir_all(&packs_dir)?;
         write_atomic(&path, &bytes, &self.tmp)?;
@@ -2015,6 +2048,41 @@ impl Repository {
             fs::remove_file(path)?;
         }
         Ok(records.len())
+    }
+
+    /// Store a pack under the name the record set it holds earns.
+    ///
+    /// A pack is named after its records, not after the bytes it was written from
+    /// ([`crate::pack::record_set_name`]), and a fetch decides that a listing has
+    /// nothing to carry from that name. A pack written by a version that appended
+    /// to it without renaming therefore keeps a name its content no longer
+    /// describes, and the name is repaired here, under the locks a repack already
+    /// holds because the file moves.
+    ///
+    /// A pack that another writer moved first is not an error: the name it was
+    /// under is what this call has to free, and it already is.
+    fn name_pack(&self, path: &Path) -> Result<()> {
+        let name = crate::pack::stored_name(path)?;
+        let named = path.with_file_name(format!("{}.pack", name.to_hex()));
+        if named == path {
+            return Ok(());
+        }
+        if named.is_file() {
+            // Both files hold this record set; the one whose name does not
+            // describe its content is the redundant copy.
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            match fs::rename(path, &named) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     pub fn gc(&self) -> Result<usize> {
@@ -9114,11 +9182,12 @@ mod tests {
         drop(lease);
     }
 
-    /// Two packs under one name would mean two different contents behind one name.
-    /// Whichever of them is here is kept, and the transfer that brought the other
-    /// one is refused - replacing a pack drops every record only it holds.
+    /// A pack that arrives under a name its own records do not earn is stored under
+    /// the name they do earn, and the pack this repository serves under the name it
+    /// was offered is left alone: no bytes are published under a name that describes
+    /// other records, and the records that arrived are not dropped over it either.
     #[test]
-    fn a_transfer_does_not_replace_a_pack_it_brings_a_different_copy_of() {
+    fn a_pack_is_stored_under_the_name_its_records_earn() {
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
         repo.intern("technical/one").unwrap();
@@ -9140,18 +9209,138 @@ mod tests {
         let other_packs = crate::util::list_files(&other_repo.dir().join("packs")).unwrap();
         let other_pack = fs::read(&other_packs[0]).unwrap();
         assert_ne!(other_pack, good);
+        let other_name = crate::pack::stored_name(&other_packs[0]).unwrap().to_hex();
+        assert_ne!(format!("{other_name}.pack"), name);
 
         let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
         repo.stage_incoming(&id, &format!("packs/{name}"), &other_pack)
             .unwrap();
 
-        let error = repo.publish_incoming(&id).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("would replace a record this repository serves"),
-            "{error:#}"
+        assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+        assert_eq!(
+            fs::read(&stored[0]).unwrap(),
+            good,
+            "a pack replaced the one this repository serves under the name it was offered"
         );
-        assert_eq!(fs::read(&stored[0]).unwrap(), good);
+        let repaired = repo.dir().join("packs").join(format!("{other_name}.pack"));
+        assert_eq!(
+            fs::read(&repaired).unwrap(),
+            other_pack,
+            "the pack that arrived under another name was not stored where its records earn"
+        );
         drop(lease);
+    }
+
+    /// A pack stored under a name its records do not earn - what a version that
+    /// appended to a pack without renaming left behind - is moved to the name its
+    /// content earns when the pack that name belongs to arrives: the records it
+    /// holds stay readable, and nothing is replaced.
+    #[test]
+    fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let first = PackRecord {
+            kind: PackKind::Object,
+            hash: Hash32::sha256(b"stale-pack-one"),
+            payload: b"one".to_vec(),
+        };
+        let second = PackRecord {
+            kind: PackKind::Object,
+            hash: Hash32::sha256(b"stale-pack-two"),
+            payload: b"two".to_vec(),
+        };
+        let stale = crate::pack::encode_indexed(std::slice::from_ref(&first));
+        let wanted = crate::pack::record_set_name(&[first.clone(), second.clone()]).to_hex();
+        let slot = repo.dir().join("packs").join(format!("{wanted}.pack"));
+        fs::create_dir_all(repo.dir().join("packs")).unwrap();
+        fs::write(&slot, &stale).unwrap();
+
+        let arriving = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &format!("packs/{wanted}.pack"), &arriving)
+            .unwrap();
+        assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+
+        assert_eq!(fs::read(&slot).unwrap(), arriving);
+        let earned = crate::pack::record_set_name(std::slice::from_ref(&first)).to_hex();
+        assert_eq!(
+            fs::read(repo.dir().join("packs").join(format!("{earned}.pack"))).unwrap(),
+            stale,
+            "the records the stale pack holds were dropped"
+        );
+        assert!(
+            repo.has_packed_record(PackKind::Object, first.hash)
+                .unwrap()
+        );
+        assert!(
+            repo.has_packed_record(PackKind::Object, second.hash)
+                .unwrap()
+        );
+        drop(lease);
+    }
+
+    /// A pack's name is the record set it holds, so the same records arranged in a
+    /// different file are the same pack: what is already stored holds them, and the
+    /// copy that arrived - appended to rather than rewritten - is not published
+    /// again.
+    #[test]
+    fn a_pack_that_holds_the_same_records_is_not_published_again() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let first = PackRecord {
+            kind: PackKind::Object,
+            hash: Hash32::sha256(b"same-set-one"),
+            payload: b"one".to_vec(),
+        };
+        let second = PackRecord {
+            kind: PackKind::Object,
+            hash: Hash32::sha256(b"same-set-two"),
+            payload: b"two".to_vec(),
+        };
+        let whole = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
+
+        // The same record set built the way an append builds it: the file held one
+        // record, and the other was appended to it - twice, so the physical records
+        // are not laid out the way a rewrite lays them out, while the set the name
+        // spells is the same.
+        let source = TempDir::new().unwrap();
+        let partial = source.path().join("partial.pack");
+        fs::write(
+            &partial,
+            crate::pack::encode_indexed(std::slice::from_ref(&first)),
+        )
+        .unwrap();
+        crate::pack::append(&partial, &[second.clone(), first.clone()], source.path()).unwrap();
+        let name = crate::pack::record_set_name(&[first, second]).to_hex();
+        let appended_path = source.path().join(format!("{name}.pack"));
+        assert!(
+            appended_path.is_file(),
+            "the append did not publish the pack under the name its records earn"
+        );
+        let appended = fs::read(&appended_path).unwrap();
+        assert_ne!(
+            appended, whole,
+            "the test did not build a differently laid out pack"
+        );
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &format!("packs/{name}.pack"), &whole)
+            .unwrap();
+        assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+        let stored = repo.dir().join("packs").join(format!("{name}.pack"));
+        assert_eq!(fs::read(&stored).unwrap(), whole);
+
+        let (id, second_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &format!("packs/{name}.pack"), &appended)
+            .unwrap();
+        assert_eq!(
+            repo.publish_incoming(&id).unwrap(),
+            0,
+            "a pack holding records this repository already stores was published again"
+        );
+        assert_eq!(fs::read(&stored).unwrap(), whole);
+        drop(lease);
+        drop(second_lease);
     }
 
     /// A name another session already holds is answered with another name, not by

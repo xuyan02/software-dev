@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
-use arche_core::protocol::{record_files, valid_record_path, validate_branch_name};
+use arche_core::protocol::{
+    BRANCH_NOT_FOUND, record_files, valid_record_path, validate_branch_name,
+};
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Repository};
@@ -646,7 +648,22 @@ fn route(
                             .find_map(|pair| pair.strip_prefix("branch="))
                     });
                     let files = match branch {
-                        Some(branch) if !branch.is_empty() => repo.branch_record_files(branch)?,
+                        Some(branch) if !branch.is_empty() => {
+                            // The branch name becomes `refs/heads/{branch}` on the
+                            // way to the ref it names.
+                            if let Err(error) = validate_branch_name(branch) {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            }
+                            // A branch the repository does not have is an answer -
+                            // there is nothing of it to list - and not the `500` a
+                            // failed request gets. The body says which "not found"
+                            // this is, so a client can tell it apart from a server
+                            // that does not know `?branch=` at all.
+                            if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
+                                return Ok(("404 Not Found", BRANCH_NOT_FOUND.as_bytes().to_vec()));
+                            }
+                            repo.branch_record_files(branch)?
+                        }
                         _ => record_files(repo.dir())?,
                     };
                     let mut body = String::new();
@@ -1006,7 +1023,21 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(body.as_bytes())?;
             output.flush()?;
         } else if let Some(branch) = line.strip_prefix("LIST ") {
-            match repo.branch_record_files(branch.trim()) {
+            let branch = branch.trim();
+            if let Err(error) = validate_branch_name(branch) {
+                write_error(&mut output, &error)?;
+                output.flush()?;
+                continue;
+            }
+            if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
+                // The answer HTTP gives as well: no such branch is not a failure,
+                // and the client has to be able to tell it from a server that does
+                // not know `LIST <branch>`.
+                writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
+                output.flush()?;
+                continue;
+            }
+            match repo.branch_record_files(branch) {
                 Ok(files) => {
                     let mut body = String::new();
                     for relative in files {
