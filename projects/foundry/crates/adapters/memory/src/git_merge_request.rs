@@ -4,8 +4,9 @@ use crate::InMemoryStore;
 use async_trait::async_trait;
 use foundry_app::{GitMergeRequestRepository, RepoError};
 use foundry_domain::{
-    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
-    GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+    GitMergeRequestRevisionDAO, GitMergeRequestStatus, GitReviewCommentDAO, GitReviewThreadDAO,
+    GitReviewThreadStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -75,6 +76,146 @@ impl GitMergeRequestRepository for InMemoryStore {
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
         Ok(requests)
+    }
+
+    async fn delete(&self, project_id: Uuid, id: Uuid) -> Result<bool, RepoError> {
+        let removed = {
+            let mut requests = self.git_merge_requests.write().expect("lock poisoned");
+            if requests
+                .get(&id)
+                .is_some_and(|request| request.project_id == project_id)
+            {
+                requests.remove(&id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.git_review_threads
+                .write()
+                .expect("lock poisoned")
+                .retain(|_, thread| {
+                    !(thread.project_id == project_id && thread.merge_request_id == id)
+                });
+            self.git_review_comments
+                .write()
+                .expect("lock poisoned")
+                .retain(|_, comment| {
+                    !(comment.project_id == project_id && comment.merge_request_id == id)
+                });
+            self.git_merge_request_checks
+                .write()
+                .expect("lock poisoned")
+                .retain(|_, check| {
+                    !(check.project_id == project_id && check.merge_request_id == id)
+                });
+            self.git_merge_request_diffs
+                .write()
+                .expect("lock poisoned")
+                .retain(|_, diff| !(diff.project_id == project_id && diff.merge_request_id == id));
+            self.git_merge_request_revisions
+                .write()
+                .expect("lock poisoned")
+                .retain(|revision| {
+                    !(revision.project_id == project_id && revision.merge_request_id == id)
+                });
+        }
+        Ok(removed)
+    }
+
+    async fn append_revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        base_commit: &str,
+        head_commit: &str,
+        patch: &str,
+        now: OffsetDateTime,
+    ) -> Result<GitMergeRequestRevisionDAO, RepoError> {
+        let mut revisions = self
+            .git_merge_request_revisions
+            .write()
+            .expect("lock poisoned");
+        let next = revisions
+            .iter()
+            .filter(|revision| revision.project_id == project_id && revision.merge_request_id == id)
+            .map(|revision| revision.revision)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let revision = GitMergeRequestRevisionDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            merge_request_id: id,
+            revision: next,
+            base_commit: base_commit.to_string(),
+            head_commit: head_commit.to_string(),
+            patch: patch.to_string(),
+            created_at: now,
+        };
+        revisions.push(revision.clone());
+        Ok(revision)
+    }
+
+    async fn list_revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, RepoError> {
+        let mut revisions: Vec<GitMergeRequestRevisionDAO> = self
+            .git_merge_request_revisions
+            .read()
+            .expect("lock poisoned")
+            .iter()
+            .filter(|revision| revision.project_id == project_id && revision.merge_request_id == id)
+            .cloned()
+            .collect();
+        revisions.sort_by_key(|revision| revision.revision);
+        Ok(revisions)
+    }
+
+    async fn revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, RepoError> {
+        Ok(self
+            .git_merge_request_revisions
+            .read()
+            .expect("lock poisoned")
+            .iter()
+            .find(|candidate| {
+                candidate.project_id == project_id
+                    && candidate.merge_request_id == id
+                    && candidate.revision == revision
+            })
+            .cloned())
+    }
+
+    async fn set_revision_patch(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        head_commit: &str,
+        patch: &str,
+    ) -> Result<bool, RepoError> {
+        let mut revisions = self
+            .git_merge_request_revisions
+            .write()
+            .expect("lock poisoned");
+        let mut updated = false;
+        for revision in revisions.iter_mut() {
+            if revision.project_id == project_id
+                && revision.merge_request_id == id
+                && revision.head_commit == head_commit
+            {
+                revision.patch = patch.to_string();
+                updated = true;
+            }
+        }
+        Ok(updated)
     }
 
     async fn update_head(

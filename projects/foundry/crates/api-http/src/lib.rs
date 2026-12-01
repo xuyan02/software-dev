@@ -1,13 +1,17 @@
 pub mod arche;
 pub mod auth;
+pub mod code;
 pub mod dto;
 pub mod error;
 #[allow(dead_code)]
 mod routes;
 
 pub use arche::ArcheAccess;
+pub use code::CodeAccess;
 pub use error::ApiError;
-pub use routes::{AppState, EditorAssets, ProjectPurger, SetupState};
+pub use routes::{
+    AppState, EditorAssets, ProjectGitImport, ProjectGitImportStatus, ProjectPurger, SetupState,
+};
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -17,6 +21,7 @@ use tower_http::trace::TraceLayer;
 
 pub fn router(state: AppState) -> Router {
     let setup_state = state.clone();
+    let guard_state = state.clone();
     let editor_index = state.editor.dir.join("index.html");
     let editor = Router::new()
         .nest_service(
@@ -66,6 +71,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/projects/select", post(routes::select_project_form))
         .route("/projects/{id}", get(routes::project_page))
+        .route(
+            "/projects/{id}/git-import/retry",
+            post(routes::retry_project_git_import),
+        )
         .route(
             "/projects/{id}/arche",
             get(routes::arche_page),
@@ -224,6 +233,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::delete_project),
         )
         .route(
+            "/api/v1/projects/{id}/git-import",
+            get(routes::get_project_git_import).post(routes::retry_project_git_import_api),
+        )
+        .route(
             "/api/v1/projects/{id}/quality",
             get(routes::get_project_quality).post(routes::raise_project_quality),
         )
@@ -295,11 +308,19 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}",
-            get(routes::get_git_merge_request),
+            get(routes::get_git_merge_request).delete(routes::delete_git_merge_request),
         )
         .route(
             "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/head",
             post(routes::update_git_merge_request_head),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/revisions",
+            get(routes::list_git_merge_request_revisions),
+        )
+        .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/diff-between",
+            get(routes::get_git_merge_request_revision_diff),
         )
         .route(
             "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/checks",
@@ -390,6 +411,25 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/tasks", get(routes::list_tasks))
         .route("/api/v1/tasks/{id}", get(routes::get_task))
+        .route("/api/v1/tasks/{id}/code/tree", get(routes::code_tree))
+        .route("/api/v1/tasks/{id}/code/file", get(routes::code_file))
+        .route("/api/v1/tasks/{id}/code/diff", get(routes::code_diff))
+        .route(
+            "/api/v1/tasks/{id}/code/comments",
+            get(routes::list_code_comments).post(routes::create_code_comment),
+        )
+        .route(
+            "/api/v1/tasks/{id}/code/comments/{comment_id}/replies",
+            post(routes::reply_code_comment),
+        )
+        .route(
+            "/api/v1/tasks/{id}/code/comments/{comment_id}/resolve",
+            post(routes::resolve_code_comment),
+        )
+        .route(
+            "/api/v1/tasks/{id}/code/comments/{comment_id}/close",
+            post(routes::close_code_comment),
+        )
         .route(
             "/api/v1/tasks/{id}/operations",
             post(routes::send_task_operation),
@@ -438,5 +478,9 @@ pub fn router(state: AppState) -> Router {
             routes::setup_guard,
         ))
         .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn_with_state(
+            guard_state,
+            routes::project_ready_guard,
+        ))
         .with_state(state)
 }

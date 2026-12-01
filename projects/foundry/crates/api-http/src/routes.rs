@@ -19,8 +19,9 @@ use crate::dto::{
 use crate::error::workflow_error;
 use axum::Form;
 use axum::Json;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::extract::{Path, Query, Request as HttpRequest, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use foundry_app::{
     AccountFilter, AccountUseCases, AddTaskLink, AgentAdminUseCases, AuthUseCases, CreateTrigger,
@@ -184,10 +185,102 @@ pub struct AppState {
     pub editor: Arc<EditorAssets>,
     /// Local arche console reader.
     pub arche: Arc<crate::arche::ArcheAccess>,
+    /// Read-only source access for the `code` tool.
+    pub code: Arc<crate::code::CodeAccess>,
+    /// Review comments attached to code paths and lines.
+    pub code_comments: Arc<dyn foundry_app::CodeCommentUseCases>,
     pub merge_requests: Arc<foundry_app::MergeRequestService>,
     pub git_merge_requests: Arc<foundry_app::GitMergeRequestService>,
     /// Deletes a project and its agent/arche resources.
     pub project_purger: Option<Arc<dyn ProjectPurger>>,
+    /// Reports the initial import of a project's Git repository.
+    pub git_import: Option<Arc<dyn ProjectGitImport>>,
+}
+
+/// Progress of the initial import from the project's upstream repository.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProjectGitImportStatus {
+    pub state: String,
+    pub progress: u8,
+    pub detail: String,
+    pub error: String,
+}
+
+impl ProjectGitImportStatus {
+    pub fn ready(&self) -> bool {
+        self.state == "ready"
+    }
+}
+
+#[async_trait::async_trait]
+pub trait ProjectGitImport: Send + Sync {
+    async fn status(&self, project_id: Uuid) -> Result<Option<ProjectGitImportStatus>, String>;
+    async fn retry(&self, project_id: Uuid) -> Result<(), String>;
+}
+
+/// Refuse project work while the initial upstream import is still running.
+pub async fn project_ready_guard(
+    State(state): State<AppState>,
+    request: HttpRequest,
+    next: Next,
+) -> Response {
+    let Some((project_id, is_api)) = project_path(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let Some(import) = state.git_import.as_ref() else {
+        return next.run(request).await;
+    };
+    let blocked = match import.status(project_id).await {
+        Ok(Some(status)) => !status.ready(),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if !blocked || allowed_while_importing(request.uri().path(), request.method(), is_api) {
+        return next.run(request).await;
+    }
+    if is_api {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "git_import_running",
+                "message": "项目代码仍在拉取中，完成前不能操作。",
+            })),
+        )
+            .into_response()
+    } else {
+        Redirect::to(&format!("/projects/{project_id}")).into_response()
+    }
+}
+
+fn project_path(path: &str) -> Option<(Uuid, bool)> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.first() == Some(&"projects") {
+        return segments
+            .get(1)
+            .and_then(|id| id.parse().ok())
+            .map(|id| (id, false));
+    }
+    if segments.len() >= 4
+        && segments[0] == "api"
+        && segments[1] == "v1"
+        && segments[2] == "projects"
+    {
+        return segments[3].parse().ok().map(|id| (id, true));
+    }
+    None
+}
+
+fn allowed_while_importing(path: &str, method: &Method, is_api: bool) -> bool {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let root = if is_api { 4 } else { 2 };
+    let is_root = segments.len() == root;
+    if method == Method::GET && is_root {
+        return true;
+    }
+    if method == Method::DELETE && is_api && is_root {
+        return true;
+    }
+    segments.get(root) == Some(&"git-import")
 }
 
 #[async_trait::async_trait]
@@ -1041,8 +1134,10 @@ pub async fn create_project_form(
         .await
     {
         Ok(project) => {
-            ensure_default_triggers(&state, project.id).await;
-            state.agents.ensure_project_dispatcher(project.id).await;
+            if project_git_ready(&state, project.id).await {
+                ensure_default_triggers(&state, project.id).await;
+                state.agents.ensure_project_dispatcher(project.id).await;
+            }
             Redirect::to(&format!("/projects/{}", project.id)).into_response()
         }
         Err(error) => project_form_error(&state, &session, error).await,
@@ -1112,6 +1207,20 @@ pub async fn project_page(
     };
     match state.projects.detail(session.account.actor(), id).await {
         Ok(detail) => {
+            if let Some(import) = state.git_import.as_ref()
+                && let Ok(Some(status)) = import.status(id).await
+                && !status.ready()
+            {
+                return Html(foundry_web::project_git_import_page(
+                    &session.context,
+                    &detail.project,
+                    &status.state,
+                    status.progress,
+                    &status.detail,
+                    &status.error,
+                ))
+                .into_response();
+            }
             let members = member_infos(&detail);
             let triggers = state
                 .triggers
@@ -1132,6 +1241,62 @@ pub async fn project_page(
         }
         Err(error) => auth::web_error(error),
     }
+}
+
+pub async fn retry_project_git_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.projects.detail(session.account.actor(), id).await {
+        return auth::web_error(error);
+    }
+    if let Some(import) = state.git_import.as_ref()
+        && let Err(error) = import.retry(id).await
+    {
+        tracing::warn!(project_id = %id, %error, "cannot retry the Git import");
+    }
+    Redirect::to(&format!("/projects/{id}")).into_response()
+}
+
+pub async fn get_project_git_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectGitImportStatus>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    state.projects.detail(session.actor(), id).await?;
+    let status = match state.git_import.as_ref() {
+        Some(import) => import.status(id).await.map_err(|error| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "git_import", error)
+        })?,
+        None => None,
+    };
+    Ok(Json(status.unwrap_or(ProjectGitImportStatus {
+        state: "ready".to_string(),
+        progress: 100,
+        detail: String::new(),
+        error: String::new(),
+    })))
+}
+
+pub async fn retry_project_git_import_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    state.projects.detail(session.actor(), id).await?;
+    if let Some(import) = state.git_import.as_ref() {
+        import.retry(id).await.map_err(|error| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "git_import", error)
+        })?;
+    }
+    Ok(StatusCode::ACCEPTED)
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -2088,14 +2253,27 @@ pub async fn create_project(
         .projects
         .create(session.actor(), body.into_command())
         .await?;
-    ensure_default_triggers(&state, project.id).await;
-    state.agents.ensure_project_dispatcher(project.id).await;
+    if project_git_ready(&state, project.id).await {
+        ensure_default_triggers(&state, project.id).await;
+        state.agents.ensure_project_dispatcher(project.id).await;
+    }
     Ok((StatusCode::CREATED, Json(project)))
 }
 
+async fn project_git_ready(state: &AppState, project_id: Uuid) -> bool {
+    let Some(import) = state.git_import.as_ref() else {
+        return true;
+    };
+    match import.status(project_id).await {
+        Ok(Some(status)) => status.ready(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 async fn ensure_default_triggers(state: &AppState, project_id: Uuid) {
-    if let Err(error) = state.triggers.ensure_daily_check(project_id).await {
-        tracing::warn!(project_id = %project_id, %error, "cannot create default daily-check trigger");
+    if let Err(error) = state.triggers.ensure_code_optimization(project_id).await {
+        tracing::warn!(project_id = %project_id, %error, "cannot create the code-optimization trigger");
     }
 }
 
@@ -3452,6 +3630,403 @@ pub async fn get_task(
     ))
 }
 
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeTreeQuery {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CodeFileQuery {
+    pub path: String,
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeCommentsQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    /// `all` (default), `mine` or `related`.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateCodeCommentRequest {
+    pub path: String,
+    pub line: u32,
+    pub body: String,
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ReplyCodeCommentRequest {
+    pub body: String,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeDiffQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RevisionDiffView {
+    pub from_commit: String,
+    pub to_commit: String,
+    pub patch: String,
+}
+
+/// Resolve `base`, `head`, a revision number, or a commit/ref for one MR.
+async fn resolve_revision_commit(
+    state: &AppState,
+    merge_request: &foundry_domain::GitMergeRequestDAO,
+    value: Option<&str>,
+    fallback: &str,
+) -> Result<String, ApiError> {
+    let value = value.map(str::trim).filter(|value| !value.is_empty());
+    let Some(value) = value else {
+        return Ok(fallback.to_string());
+    };
+    match value {
+        "base" => Ok(merge_request.base_commit.clone()),
+        "head" => Ok(merge_request.head_commit.clone()),
+        number if number.chars().all(|char| char.is_ascii_digit()) => {
+            let revision: u32 = number.parse().map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "revision",
+                    format!("invalid revision {number}"),
+                )
+            })?;
+            let revision = state
+                .git_merge_requests
+                .revision(merge_request.project_id, merge_request.id, revision)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("revision {revision} does not exist"),
+                    )
+                })?;
+            Ok(revision.head_commit)
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CodeDiffView {
+    pub merge_request_id: Option<Uuid>,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub patch: String,
+}
+
+fn code_error(error: String) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "code", error)
+}
+
+async fn task_code_reference(
+    state: &AppState,
+    session: &ApiSession,
+    task_id: Uuid,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(reference) = requested.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok(reference.to_string());
+    }
+    if let Ok(Some(merge_request)) = state
+        .git_merge_requests
+        .find_for_task(session.project.id, task_id)
+        .await
+        && merge_request.status == foundry_domain::GitMergeRequestStatus::Open
+    {
+        return Ok(merge_request.head_commit);
+    }
+    Ok(session.project.git_branch.clone())
+}
+
+pub async fn code_tree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeTreeQuery>,
+) -> Result<Json<crate::code::CodeTree>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, query.reference.as_deref()).await?;
+    let tree = state
+        .code
+        .tree(session.project.id, &reference, &query.path)
+        .await
+        .map_err(code_error)?;
+    Ok(Json(tree))
+}
+
+pub async fn code_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeFileQuery>,
+) -> Result<Json<crate::code::CodeFile>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, query.reference.as_deref()).await?;
+    let file = state
+        .code
+        .file(
+            session.project.id,
+            &reference,
+            &query.path,
+            query.offset,
+            query.limit,
+        )
+        .await
+        .map_err(code_error)?;
+    Ok(Json(file))
+}
+
+pub async fn code_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeDiffQuery>,
+) -> Result<Json<CodeDiffView>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    let merge_request = state
+        .git_merge_requests
+        .find_for_task(session.project.id, task_id)
+        .await?;
+    if let Some(merge_request) = merge_request {
+        if query.from.is_none() && query.to.is_none() {
+            let detail = state
+                .git_merge_requests
+                .detail(session.project.id, merge_request.id)
+                .await?;
+            return Ok(Json(match detail.diff {
+                Some(diff) => CodeDiffView {
+                    merge_request_id: Some(merge_request.id),
+                    base_commit: diff.base_commit,
+                    head_commit: diff.head_commit,
+                    patch: diff.patch,
+                },
+                None => CodeDiffView {
+                    merge_request_id: Some(merge_request.id),
+                    base_commit: merge_request.base_commit.clone(),
+                    head_commit: merge_request.head_commit.clone(),
+                    patch: String::new(),
+                },
+            }));
+        }
+        let from = resolve_revision_commit(
+            &state,
+            &merge_request,
+            query.from.as_deref(),
+            &merge_request.base_commit,
+        )
+        .await?;
+        let to = resolve_revision_commit(
+            &state,
+            &merge_request,
+            query.to.as_deref(),
+            &merge_request.head_commit,
+        )
+        .await?;
+        let patch = state
+            .code
+            .diff_commits(session.project.id, &from, &to)
+            .await
+            .map_err(code_error)?;
+        return Ok(Json(CodeDiffView {
+            merge_request_id: Some(merge_request.id),
+            base_commit: from,
+            head_commit: to,
+            patch,
+        }));
+    }
+    Ok(Json(CodeDiffView {
+        merge_request_id: None,
+        base_commit: String::new(),
+        head_commit: String::new(),
+        patch: String::new(),
+    }))
+}
+
+pub async fn list_code_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeCommentsQuery>,
+) -> Result<Json<Vec<foundry_domain::CodeComment>>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let state_filter = match query.state.as_deref() {
+        Some(value) => Some(
+            foundry_domain::CodeCommentState::parse(value).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "code_comment_state",
+                    format!("unknown code comment state {value}"),
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let scope = match query.scope.as_deref() {
+        Some(value) => foundry_domain::CodeCommentScope::parse(value).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "code_comment_scope",
+                format!("unknown code comment scope {value}"),
+            )
+        })?,
+        None => foundry_domain::CodeCommentScope::All,
+    };
+    Ok(Json(
+        state
+            .code_comments
+            .list(task_id, session.account.id, query.path, state_filter, scope)
+            .await?,
+    ))
+}
+
+pub async fn create_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<CreateCodeCommentRequest>,
+) -> Result<(StatusCode, Json<foundry_domain::CodeComment>), ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, body.reference.as_deref()).await?;
+    let commit = state
+        .code
+        .resolve_commit(session.project.id, &reference)
+        .await
+        .map_err(code_error)?;
+    let comment = state
+        .code_comments
+        .create(
+            session.account.id,
+            session.account.kind.as_str(),
+            session.project.id,
+            task_id,
+            body.path,
+            body.line,
+            commit,
+            body.body,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(comment)))
+}
+
+pub async fn reply_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ReplyCodeCommentRequest>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .reply(
+                session.account.id,
+                session.account.kind.as_str(),
+                comment_id,
+                body.body,
+            )
+            .await?,
+    ))
+}
+
+pub async fn resolve_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .resolve(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+pub async fn close_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .close(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+async fn ensure_code_comment(
+    state: &AppState,
+    task_id: Uuid,
+    comment_id: Uuid,
+    viewer_id: Uuid,
+) -> Result<(), ApiError> {
+    let comments = state
+        .code_comments
+        .list(
+            task_id,
+            viewer_id,
+            None,
+            None,
+            foundry_domain::CodeCommentScope::All,
+        )
+        .await?;
+    if comments.iter().any(|comment| comment.id == comment_id) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "code comment not found",
+        ))
+    }
+}
+
 pub async fn bind_task_actor(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4361,9 +4936,17 @@ pub struct CreateGitMergeRequestRequest {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    /// Optional for code-optimization tasks: the server derives
+    /// `code/<task-id>` and the project branch.
+    #[serde(default)]
     pub source_branch: String,
+    #[serde(default)]
     pub target_branch: String,
+    /// Optional. When omitted the source branch is created at the target
+    /// branch head and that commit is used for both sides.
+    #[serde(default)]
     pub base_commit: String,
+    #[serde(default)]
     pub head_commit: String,
 }
 
@@ -4405,7 +4988,61 @@ pub async fn create_git_merge_request(
     Json(body): Json<CreateGitMergeRequestRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let detail = state.projects.detail(session.actor(), project_id).await?;
+    let mut source_branch = body.source_branch.trim().to_string();
+    let mut target_branch = body.target_branch.trim().to_string();
+    // One code-optimization task owns exactly one branch and one MR. The name
+    // is a platform contract, not an agent choice.
+    if let Some(task_id) = body.task_id {
+        let owner = state.tasks.project_id(task_id).await?;
+        if owner != project_id {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_task",
+                "task belongs to another project",
+            ));
+        }
+        let task = state
+            .tasks
+            .get(project_id, task_id, TaskViewer::system())
+            .await?;
+        if task.workflow.as_str() == "code_optimization" {
+            source_branch = format!("code/{task_id}");
+            target_branch = detail.project.git_branch.clone();
+        }
+    }
+    if source_branch.is_empty() {
+        match body.task_id {
+            Some(task_id) => source_branch = format!("code/{task_id}"),
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation_failed",
+                    "source_branch is required when the merge request has no task",
+                ));
+            }
+        }
+    }
+    if target_branch.is_empty() {
+        target_branch = detail.project.git_branch.clone();
+    }
+    let mut base_commit = body.base_commit.trim().to_string();
+    let mut head_commit = body.head_commit.trim().to_string();
+    // A merge request created without commits creates its source branch at the
+    // target branch head, so no clone is needed to open it.
+    if base_commit.is_empty() || head_commit.is_empty() {
+        let branch = state
+            .code
+            .ensure_branch(project_id, &source_branch, &target_branch)
+            .await
+            .map_err(code_error)?;
+        if base_commit.is_empty() {
+            base_commit = branch.base_commit;
+        }
+        if head_commit.is_empty() {
+            head_commit = branch.head_commit;
+        }
+    }
     let request = state
         .git_merge_requests
         .create(
@@ -4415,10 +5052,10 @@ pub async fn create_git_merge_request(
                 task_id: body.task_id,
                 title: body.title,
                 description: body.description,
-                source_branch: body.source_branch,
-                target_branch: body.target_branch,
-                base_commit: body.base_commit,
-                head_commit: body.head_commit,
+                source_branch,
+                target_branch,
+                base_commit,
+                head_commit,
             },
         )
         .await?;
@@ -4438,6 +5075,20 @@ pub async fn get_git_merge_request(
             .detail(project_id, merge_request_id)
             .await?,
     ))
+}
+
+pub async fn delete_git_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    state
+        .git_merge_requests
+        .delete(project_id, merge_request_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list_git_review_threads(
@@ -4641,10 +5292,19 @@ pub async fn create_git_merge_request_form(
     .into_response()
 }
 
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct GitMergeRequestPageQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
 pub async fn git_merge_request_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<GitMergeRequestPageQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -4657,7 +5317,7 @@ pub async fn git_merge_request_page(
         )
             .into_response();
     };
-    let detail = match state
+    let mut detail = match state
         .git_merge_requests
         .detail(project.id, merge_request_id)
         .await
@@ -4665,10 +5325,59 @@ pub async fn git_merge_request_page(
         Ok(detail) => detail,
         Err(error) => return auth::web_error(error),
     };
+    let revisions = state
+        .git_merge_requests
+        .revisions(project.id, merge_request_id)
+        .await
+        .unwrap_or_default();
+    if query.from.is_some() || query.to.is_some() {
+        let merge_request = match state
+            .git_merge_requests
+            .get(project.id, merge_request_id)
+            .await
+        {
+            Ok(merge_request) => merge_request,
+            Err(error) => return auth::web_error(error),
+        };
+        let from = match resolve_revision_commit(
+            &state,
+            &merge_request,
+            query.from.as_deref(),
+            &merge_request.base_commit,
+        )
+        .await
+        {
+            Ok(commit) => commit,
+            Err(error) => return error.into_response(),
+        };
+        let to = match resolve_revision_commit(
+            &state,
+            &merge_request,
+            query.to.as_deref(),
+            &merge_request.head_commit,
+        )
+        .await
+        {
+            Ok(commit) => commit,
+            Err(error) => return error.into_response(),
+        };
+        if let Ok(patch) = state.code.diff_commits(project.id, &from, &to).await {
+            detail.diff = Some(foundry_domain::GitMergeRequestDiffDAO {
+                id: Uuid::nil(),
+                project_id: project.id,
+                merge_request_id,
+                base_commit: from,
+                head_commit: to,
+                patch,
+                created_at: OffsetDateTime::now_utc(),
+            });
+        }
+    }
     Html(foundry_web::git_merge_request_page(
         &session.context,
         &project,
         &detail,
+        &revisions,
         None,
     ))
     .into_response()
@@ -4869,18 +5578,96 @@ pub async fn update_git_merge_request_head(
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
     let _ = state.projects.detail(session.actor(), project_id).await?;
-    Ok(Json(
-        state
-            .git_merge_requests
-            .update_head(
+    let previous = state
+        .git_merge_requests
+        .get(project_id, merge_request_id)
+        .await?;
+    let updated = state
+        .git_merge_requests
+        .update_head(
+            project_id,
+            merge_request_id,
+            body.base_commit,
+            body.head_commit,
+        )
+        .await?;
+    if previous.head_commit != updated.head_commit
+        && let Some(task_id) = updated.task_id
+    {
+        reanchor_code_comments(
+            &state,
+            project_id,
+            task_id,
+            session.id,
+            &updated.head_commit,
+        )
+        .await;
+    }
+    Ok(Json(updated.view()))
+}
+
+/// Move code comments to the new head where their lines still exist; comments
+/// whose line was deleted are marked outdated.
+async fn reanchor_code_comments(
+    state: &AppState,
+    project_id: Uuid,
+    task_id: Uuid,
+    viewer_id: Uuid,
+    new_head: &str,
+) {
+    let comments = match state
+        .code_comments
+        .list(
+            task_id,
+            viewer_id,
+            None,
+            None,
+            foundry_domain::CodeCommentScope::All,
+        )
+        .await
+    {
+        Ok(comments) => comments,
+        Err(error) => {
+            tracing::warn!(%task_id, %error, "cannot list code comments for re-anchoring");
+            return;
+        }
+    };
+    for comment in comments {
+        if comment.state == foundry_domain::CodeCommentState::Closed || comment.commit == new_head {
+            continue;
+        }
+        match state
+            .code
+            .map_line(
                 project_id,
-                merge_request_id,
-                body.base_commit,
-                body.head_commit,
+                &comment.commit,
+                new_head,
+                &comment.path,
+                comment.line,
             )
-            .await?
-            .view(),
-    ))
+            .await
+        {
+            Ok(Some((path, line))) => {
+                if let Err(error) = state
+                    .code_comments
+                    .reanchor(comment.id, Some((path, line, new_head.to_string())))
+                    .await
+                {
+                    tracing::warn!(comment_id = %comment.id, %error, "cannot re-anchor code comment");
+                }
+            }
+            Ok(None) => {
+                if !comment.outdated
+                    && let Err(error) = state.code_comments.reanchor(comment.id, None).await
+                {
+                    tracing::warn!(comment_id = %comment.id, %error, "cannot mark code comment outdated");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(comment_id = %comment.id, %error, "cannot map code comment line");
+            }
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4968,6 +5755,67 @@ pub async fn get_git_merge_request_diff(
     ))
 }
 
+pub async fn list_git_merge_request_revisions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<foundry_domain::GitMergeRequestRevisionDAO>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .revisions(project_id, merge_request_id)
+            .await?,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct RevisionDiffQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+pub async fn get_git_merge_request_revision_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<RevisionDiffQuery>,
+) -> Result<Json<RevisionDiffView>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let merge_request = state
+        .git_merge_requests
+        .get(project_id, merge_request_id)
+        .await?;
+    let from = resolve_revision_commit(
+        &state,
+        &merge_request,
+        query.from.as_deref(),
+        &merge_request.base_commit,
+    )
+    .await?;
+    let to = resolve_revision_commit(
+        &state,
+        &merge_request,
+        query.to.as_deref(),
+        &merge_request.head_commit,
+    )
+    .await?;
+    let patch = state
+        .code
+        .diff_commits(project_id, &from, &to)
+        .await
+        .map_err(code_error)?;
+    Ok(Json(RevisionDiffView {
+        from_commit: from,
+        to_commit: to,
+        patch,
+    }))
+}
+
 pub async fn approve_git_merge_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5007,11 +5855,7 @@ pub async fn merge_git_merge_request(
         None => {
             state
                 .git_merge_requests
-                .deliver_merge(
-                    project_id,
-                    merge_request_id,
-                    &project.project.git_repository,
-                )
+                .deliver_merge(project_id, merge_request_id, &project.project.git_upstream)
                 .await?
         }
     };
@@ -5108,7 +5952,7 @@ pub async fn merge_git_merge_request_form(
     }
     if let Err(error) = state
         .git_merge_requests
-        .deliver_merge(project.id, merge_request_id, &project.git_repository)
+        .deliver_merge(project.id, merge_request_id, &project.git_upstream)
         .await
     {
         return auth::web_error(error);

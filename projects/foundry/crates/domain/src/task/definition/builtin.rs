@@ -35,6 +35,7 @@ const DESIGN_CHANGE: &str = include_str!("../definitions/design_change.json");
 const DESIGN_CORRECTION: &str = include_str!("../definitions/design_correction.json");
 const DESIGN: &str = include_str!("../definitions/design.json");
 const CODE_DEVELOP: &str = include_str!("../definitions/code_develop.json");
+const CODE_OPTIMIZATION: &str = include_str!("../definitions/code_optimization.json");
 const STYLE_INSPECTION: &str = include_str!("../definitions/style_inspection.json");
 const LOGIC_INSPECTION: &str = include_str!("../definitions/logic_inspection.json");
 const COHESION_INSPECTION: &str = include_str!("../definitions/cohesion_inspection.json");
@@ -178,6 +179,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("design_correction", "Design correction", DESIGN_CORRECTION),
     ("design", "Design", DESIGN),
     ("code_develop", "Code development", CODE_DEVELOP),
+    ("code_optimization", "代码优化", CODE_OPTIMIZATION),
     (
         "style_inspection",
         "Code style inspection",

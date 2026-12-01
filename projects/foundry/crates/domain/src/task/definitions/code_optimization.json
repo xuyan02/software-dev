@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "roles": [
+    {"name": "merge_request_creator", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "developer", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "l2_reviewer", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "l3_reviewer", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "l4_reviewer", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "l5_reviewer", "kind": "agent", "assignment": "code_optimization"},
+    {"name": "acceptor", "kind": "human", "assignment": "code_reviewer"},
+    {"name": "merger", "kind": "agent", "assignment": "code_optimization"}
+  ],
+  "initial_stage": "merge_request",
+  "stages": [
+    {
+      "name": "merge_request",
+      "active_roles": ["merge_request_creator"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "created", "display_name": "MR 已创建", "description": "任务分支和空 MR 已创建。", "roles": ["merge_request_creator"], "action": "decision = 'created'"},
+        {"name": "creation_failed", "display_name": "MR 创建失败", "description": "无法创建任务分支或 MR，任务失败。", "roles": ["merge_request_creator"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'created'", "to": "l2_review"},
+        {"on": "decision == 'failed'", "action": "result = 'failed'", "to": "ended"}
+      ]
+    },
+    {
+      "name": "l2_review",
+      "active_roles": ["l2_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "通过", "description": "L2 审查通过。", "roles": ["l2_reviewer"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "打回", "description": "发现需要修改的问题，退回开发。", "roles": ["l2_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "l3_review"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "l3_review",
+      "active_roles": ["l3_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "通过", "description": "L3 审查通过。", "roles": ["l3_reviewer"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "打回", "description": "发现需要修改的问题，退回开发。", "roles": ["l3_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "l4_review"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "l4_review",
+      "active_roles": ["l4_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "通过", "description": "L4 审查通过。", "roles": ["l4_reviewer"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "打回", "description": "发现需要修改的问题，退回开发。", "roles": ["l4_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "l5_review"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "l5_review",
+      "active_roles": ["l5_reviewer"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "通过", "description": "L5 审查通过。", "roles": ["l5_reviewer"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "打回", "description": "发现需要修改的问题，退回开发。", "roles": ["l5_reviewer"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "human_review"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "develop",
+      "active_roles": ["developer"],
+      "vars": {
+        "completed": {"type": "bool", "display_name": "Completed"}
+      },
+      "operations": [
+        {"name": "completed", "display_name": "提交修改", "description": "修复评论并推送分支、刷新 MR。", "roles": ["developer"], "action": "completed = true"}
+      ],
+      "transitions": [
+        {"on": "completed", "to": "l2_review"}
+      ]
+    },
+    {
+      "name": "human_review",
+      "active_roles": ["acceptor"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "approved", "display_name": "通过", "description": "人工审查通过，进入合入。", "roles": ["acceptor"], "action": "decision = 'approved'"},
+        {"name": "rejected", "display_name": "打回", "description": "人工审查不通过，退回开发。", "roles": ["acceptor"], "action": "decision = 'rejected'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'approved'", "to": "merge"},
+        {"on": "decision == 'rejected'", "to": "develop"}
+      ]
+    },
+    {
+      "name": "merge",
+      "active_roles": ["merger"],
+      "vars": {
+        "decision": {"type": "string", "display_name": "Decision"}
+      },
+      "operations": [
+        {"name": "merged", "display_name": "已合入", "description": "代码已合入主分支。", "roles": ["merger"], "action": "decision = 'merged'"},
+        {"name": "failed", "display_name": "合入失败", "description": "合入失败，退回开发处理。", "roles": ["merger"], "action": "decision = 'failed'"}
+      ],
+      "transitions": [
+        {"on": "decision == 'merged'", "action": "result = 'completed'", "to": "ended"},
+        {"on": "decision == 'failed'", "to": "develop"}
+      ]
+    }
+  ]
+}

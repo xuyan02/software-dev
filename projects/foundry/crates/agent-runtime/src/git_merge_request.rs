@@ -34,7 +34,7 @@ impl Tool for GitMergeRequestTool {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["create", "get", "get_for_task", "list", "update_head", "check", "set_diff", "threads", "comment", "reply", "resolve", "approve", "merge"]
+                        "enum": ["create", "get", "get_for_task", "list", "revisions", "diff", "update_head", "check", "set_diff", "threads", "comment", "reply", "resolve", "approve", "merge", "delete"]
                     },
                     "merge_request_id": { "type": "string", "format": "uuid" },
                     "thread_id": { "type": "string", "format": "uuid" },
@@ -65,7 +65,15 @@ impl Tool for GitMergeRequestTool {
                     "commit": { "type": "string" },
                     "merge_commit": { "type": "string" },
                     "blocking": { "type": "boolean" },
-                    "resolution": { "type": "string" }
+                    "resolution": { "type": "string" },
+                    "from": {
+                        "type": "string",
+                        "description": "For diff: base, head, a revision number, or a commit/ref."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "For diff: base, head, a revision number, or a commit/ref."
+                    }
                 }
             }),
         }
@@ -85,10 +93,14 @@ impl Tool for GitMergeRequestTool {
                         "task_id": task_id,
                         "title": required(&arguments, "title")?,
                         "description": arguments.get("description").and_then(Value::as_str).unwrap_or(""),
-                        "source_branch": required(&arguments, "source_branch")?,
-                        "target_branch": required(&arguments, "target_branch")?,
-                        "base_commit": required(&arguments, "base_commit")?,
-                        "head_commit": required(&arguments, "head_commit")?,
+                        // Omitted branches make Foundry use the platform
+                        // contract for code-optimization tasks.
+                        "source_branch": arguments.get("source_branch").and_then(Value::as_str).unwrap_or(""),
+                        "target_branch": arguments.get("target_branch").and_then(Value::as_str).unwrap_or(""),
+                        // Omitted commits make Foundry create the source branch
+                        // at the target branch head.
+                        "base_commit": arguments.get("base_commit").and_then(Value::as_str).unwrap_or(""),
+                        "head_commit": arguments.get("head_commit").and_then(Value::as_str).unwrap_or(""),
                     }))
                     .await
             }
@@ -119,6 +131,20 @@ impl Tool for GitMergeRequestTool {
                 return pretty(request.clone());
             }
             "list" => self.client.list_git_merge_requests().await,
+            "revisions" => {
+                let id = merge_request_id(&self.client, &arguments, context).await?;
+                self.client.git_merge_request_revisions(id).await
+            }
+            "diff" => {
+                let id = merge_request_id(&self.client, &arguments, context).await?;
+                self.client
+                    .git_merge_request_revision_diff(
+                        id,
+                        arguments.get("from").and_then(Value::as_str),
+                        arguments.get("to").and_then(Value::as_str),
+                    )
+                    .await
+            }
             "update_head" => {
                 self.client
                     .update_git_merge_request_head(
@@ -162,10 +188,12 @@ impl Tool for GitMergeRequestTool {
                     .await
             }
             "comment" => {
+                // A merge-request comment defaults to a general conversation;
+                // file_line anchors are optional.
                 let anchor = arguments
                     .get("anchor")
                     .cloned()
-                    .ok_or_else(|| ToolError::InvalidArguments("missing anchor".to_string()))?;
+                    .unwrap_or_else(|| json!({ "kind": "general" }));
                 self.client
                     .create_git_review_thread(
                         parse_uuid(&arguments, "merge_request_id")?,
@@ -211,6 +239,11 @@ impl Tool for GitMergeRequestTool {
                     .merge_git_merge_request(parse_uuid(&arguments, "merge_request_id")?, body)
                     .await
             }
+            "delete" => {
+                self.client
+                    .delete_git_merge_request(parse_uuid(&arguments, "merge_request_id")?)
+                    .await
+            }
             other => {
                 return Err(ToolError::InvalidArguments(format!(
                     "unknown git_merge_request action: {other}"
@@ -220,6 +253,39 @@ impl Tool for GitMergeRequestTool {
         let value = result.map_err(|error| ToolError::Failed(error.to_string()))?;
         pretty(value)
     }
+}
+
+async fn merge_request_id(
+    client: &FoundryClient,
+    arguments: &Value,
+    context: &ToolContext,
+) -> Result<Uuid, ToolError> {
+    if let Some(id) = arguments
+        .get("merge_request_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return id
+            .parse()
+            .map_err(|_| ToolError::InvalidArguments("invalid merge_request_id".to_string()));
+    }
+    let task_id = context
+        .task_id
+        .as_deref()
+        .ok_or_else(|| ToolError::InvalidArguments("missing task context".to_string()))?;
+    let list = client
+        .list_git_merge_requests()
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?;
+    list.as_array()
+        .and_then(|requests| {
+            requests
+                .iter()
+                .find(|request| request.get("task_id").and_then(Value::as_str) == Some(task_id))
+        })
+        .and_then(|request| request.get("id").and_then(Value::as_str))
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| ToolError::Failed(format!("task {task_id} has no git merge request")))
 }
 
 fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {

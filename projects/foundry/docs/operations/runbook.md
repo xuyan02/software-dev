@@ -55,20 +55,24 @@ git -C /home/xuyan/work/software-dev push /home/xuyan/git/software-dev.git --all
 
 ## 胶囊凭据布局
 
-所有运行时凭据都在 `/run/foundry`（目录 0700，文件 0600）。智能体和任务都不传
-凭据参数，工具直接读这些固定路径。
+所有运行时凭据都在 `/run/foundry`（目录 0700；私钥和 known_hosts 为 0600，
+公钥和 Git URL 为 0644）。智能体和任务都不传凭据参数，工具直接读这些固定路径。
 
 | 路径 | 作用域 | 注入/清理 |
 |---|---|---|
 | `/run/foundry/arche_key` | agent 账户，shell 生命周期 | 创建 shell 时由 agentd 从 `/api/v1/agent/arche-credential` 注入 |
 | `/run/foundry/arche_known_hosts` | 同上 | 同上 |
+| `/run/foundry/git_key` | agent 账户，shell 生命周期 | 创建 shell 时由 agentd 从 `/api/v1/agent/git-credential` 注入 |
+| `/run/foundry/git_key.pub` | 同上 | 同上 |
+| `/run/foundry/git_known_hosts` | 同上 | 同上 |
+| `/run/foundry/git_url` | 同上 | Fornax Git 仓库 URL |
 | `/run/foundry/git-credentials` | 任务 | 任务开始时注入，每 30 分钟刷新，任务结束删除 |
 
 - 镜像里的 `/etc/gitconfig` 固定配置
   `credential.helper = store --file=/run/foundry/git-credentials`；
 - agentd 在 `~/.ssh/config` 写入 `Match host <host> user <user>` 块，把 Arche
   host 的 `IdentityFile` 和 `UserKnownHostsFile` 指向上面两个文件；
-- 任务清理只删除 `git-credentials`，不会删除 Arche key；
+- 任务清理只删除 `git-credentials`，不会删除 Arche key 或 Git key；
 - 设计空间不再使用 HTTP token，也没有 `ds_token`。
 
 ## 设计空间 SSH 端点
@@ -110,18 +114,66 @@ agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential`
 `authorized_keys` 后即吊销该 agent 的访问。
 
 `~/.foundry/arche-key-master` 是数据库私钥的 AES-GCM master key，必须和数据库备份分开保存。
-丢失它会导致 `agent_arche_keys` 里的私钥无法解密，只能重新生成并轮换所有 agent key。
+丢失它会导致 `agent_arche_keys` 和 `agent_git_keys` 里的私钥无法解密，只能重新生成并轮换所有 agent key。
+
+## Fornax Git SSH 端点
+
+控制平面为每个项目维护一个 bare Git 仓库，固定在 `~/.foundry/git`。
+每个 agent 账户有独立的 Git key，公钥、加密私钥和吊销状态保存在
+`agent_git_keys`。
+
+- agentd 创建 shell 时调用 `/api/v1/agent/git-credential`；
+- 写入 `/run/foundry/git_key`、`git_key.pub`、`git_known_hosts`、`git_url`；
+- 在 `~/.ssh/config` 写入 `# >>> fornax-git` 块；
+- 仓库地址：`fornax@<host>:<project-id>.git`；
+- SSH 认证由 `fornax-git-authorized-key` 实时查 Postgres，不生成
+  `authorized_keys` 文件；
+- SSH 推送只允许 `refs/heads/*`；HTTP 网关继续使用 `refs/for/*` 和 MR。
+
+安装（需要 root，幂等）：
+
+```bash
+cargo build -p foundry-control-plane --bin fornax-git-authorized-key
+cd projects/foundry
+sudo ./deploy/git-ssh/install.sh /home/<operator>/.foundry/git
+```
+
+SSH 地址固定为 `fornax@<宿主 IP>`。安装脚本会给 `fornax` 服务账户授予
+仓库根 ACL，并写入 `/etc/fornax/git-db-url` 供
+`fornax-git-authorized-key` 查询数据库。
+
+## 项目创建与初始导入
+
+创建项目时控制平面会立即建立该项目的 Fornax 仓库：
+
+- `projects.git_repository` 保存托管仓库地址 `fornax@<host>:<project-id>.git`；
+- 创建表单里填写的地址保存在 `projects.git_upstream`，并设置为托管仓库的
+  `origin`；
+- 如果填写了上游仓库，后台执行
+  `git fetch --progress --prune origin +refs/heads/<branch>:refs/heads/<branch>`，
+  只拉取 `git_branch` 指定的分支；
+- 进度写入 `project_git_import`，可通过
+  `GET /api/v1/projects/{id}/git-import` 查询，项目页面每 2 秒自动刷新；
+- 导入完成前项目不可操作：Dispatcher、默认 trigger 和常驻分诊任务都不会启动，
+  其他项目路由会跳回项目页面（API 返回 409）；只有查看项目、查看进度、重试和
+  删除项目可用；
+- 控制平面重启后会继续执行 `pending`/`fetching` 状态的导入；
+- 失败后可在项目页面或 `POST /api/v1/projects/{id}/git-import` 重试。
+
+上游仓库的认证使用控制平面所在机器上的 Git 凭据（SSH agent、SSH key 或
+credential helper）；拉取在独立进程中执行，不会交互式询问密码。
 
 ## 项目删除
 
 删除项目是不可恢复的操作。控制平面会：
 
-1. 停止该项目所有 agentd 进程；
+1. 停止该项目所有 agentd 进程，超时未退出的直接 SIGKILL；
 2. 删除带 `foundry.agent_id` 标签的胶囊；
-3. 删除每个 agent 的 `<workspace>/<project-id>` 工作区；
+3. 删除每个 agent 的整个工作区 `~/.foundry/workspaces/<agent-id>`；
 4. 删除 agent 日志文件和 `source-cache/<project-id>-*`；
 5. 删除 `~/.foundry/arche/<project-id>` 设计空间仓库（包括 `arche init` 创建的骨架对象、所有提交和分支）；
-6. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户、SSH key、allowlist，刷新 `authorized_keys`。
+6. 删除 `~/.foundry/git/<project-id>.git` Git 裸仓库；
+7. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户和 SSH key。
 
 删除前确认没有仍需保留的设计空间或工作区数据。
 
@@ -261,7 +313,12 @@ cargo xtask check
 
 迭代不使用触发器。控制平面监听 Issue 变化：对应池首次出现 pooled Issue 时创建迭代任务；已有任务在 `waiting` 时发送 `waiting:work_arrived` 唤醒。另有 30 秒对账兜底通知丢失。旧 `triage_check` 和两级分诊已移除。
 
-触发器只用于日常检查等显式计划任务；上一轮任务未 `Completed` 时不会重叠创建。`daily_check` 每天并行运行需求设计检查、技术设计检查、代码检查、日常测试四个子任务，结束后统一汇总并分流到七个 Issue 池。
+旧软件开发流暂时废弃，项目不再自动创建迭代和日常检查。项目就绪时只创建一个手工触发器
+`code_optimization`（`schedule = manual`）；人工运行后创建一个代码优化任务，执行
+`merge_request → l2_review → l3_review → l4_review → l5_review → human_review → merge`。
+`merge_request` 阶段由一个确定性 Agent（`code_optimization:merge_request_creator`）创建任务分支
+`code/<task-id>` 和一个空 MR；reviewer 和 develop 都只操作这个 MR 的分支。任一审查打回都会进入
+`develop`，开发完成后再从 L2 开始。上一轮任务未 `Completed` 时不会重叠创建。
 
 当前自动处理范围是架构设计、详细设计、设计基线和设计缺陷：`design_baseline`、`design_correction`、`design`。旧 `issue_triage` 任务已停用。
 

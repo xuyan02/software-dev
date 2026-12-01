@@ -2,9 +2,11 @@
 
 use foundry_app::{GitMergeRequestRepository, RepoError};
 use foundry_domain::{
-    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
-    GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+    GitMergeRequestRevisionDAO, GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO,
+    GitReviewThreadDAO, GitReviewThreadStatus,
 };
+use sqlx::Row;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -265,6 +267,142 @@ impl GitMergeRequestRepository for PostgresStore {
         .await
         .map_err(backend)?;
         rows.into_iter().map(merge_request).collect()
+    }
+
+    async fn delete(&self, project_id: Uuid, id: Uuid) -> Result<bool, RepoError> {
+        let result =
+            sqlx::query("delete from git_merge_requests where project_id = $1 and id = $2")
+                .bind(project_id)
+                .bind(id)
+                .execute(self.pool())
+                .await
+                .map_err(map_write_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn append_revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        base_commit: &str,
+        head_commit: &str,
+        patch: &str,
+        now: OffsetDateTime,
+    ) -> Result<GitMergeRequestRevisionDAO, RepoError> {
+        let revision_id = Uuid::now_v7();
+        let revision: i32 = sqlx::query_scalar(
+            "insert into git_merge_request_revisions \
+             (id, project_id, merge_request_id, revision, base_commit, head_commit, patch, created_at) \
+             values ($1, $2, $3, \
+               (select coalesce(max(revision), 0) + 1 from git_merge_request_revisions \
+                where merge_request_id = $3), \
+               $4, $5, $6, $7) \
+             returning revision",
+        )
+        .bind(revision_id)
+        .bind(project_id)
+        .bind(id)
+        .bind(base_commit)
+        .bind(head_commit)
+        .bind(patch)
+        .bind(now)
+        .fetch_one(self.pool())
+        .await
+        .map_err(map_write_error)?;
+        Ok(GitMergeRequestRevisionDAO {
+            id: revision_id,
+            project_id,
+            merge_request_id: id,
+            revision: revision.max(1) as u32,
+            base_commit: base_commit.to_string(),
+            head_commit: head_commit.to_string(),
+            patch: patch.to_string(),
+            created_at: now,
+        })
+    }
+
+    async fn list_revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, RepoError> {
+        let rows = sqlx::query(
+            "select id, revision, base_commit, head_commit, patch, created_at \
+             from git_merge_request_revisions \
+             where project_id = $1 and merge_request_id = $2 order by revision",
+        )
+        .bind(project_id)
+        .bind(id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                Ok(GitMergeRequestRevisionDAO {
+                    id: row.try_get("id").map_err(backend)?,
+                    project_id,
+                    merge_request_id: id,
+                    revision: row.try_get::<i32, _>("revision").map_err(backend)?.max(1) as u32,
+                    base_commit: row.try_get("base_commit").map_err(backend)?,
+                    head_commit: row.try_get("head_commit").map_err(backend)?,
+                    patch: row.try_get("patch").map_err(backend)?,
+                    created_at: row.try_get("created_at").map_err(backend)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, RepoError> {
+        let row = sqlx::query(
+            "select id, base_commit, head_commit, patch, created_at \
+             from git_merge_request_revisions \
+             where project_id = $1 and merge_request_id = $2 and revision = $3",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(revision as i32)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(backend)?;
+        row.map(|row| {
+            Ok(GitMergeRequestRevisionDAO {
+                id: row.try_get("id").map_err(backend)?,
+                project_id,
+                merge_request_id: id,
+                revision,
+                base_commit: row.try_get("base_commit").map_err(backend)?,
+                head_commit: row.try_get("head_commit").map_err(backend)?,
+                patch: row.try_get("patch").map_err(backend)?,
+                created_at: row.try_get("created_at").map_err(backend)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_revision_patch(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        head_commit: &str,
+        patch: &str,
+    ) -> Result<bool, RepoError> {
+        let result = sqlx::query(
+            "update git_merge_request_revisions set patch = $4 \
+             where project_id = $1 and merge_request_id = $2 and head_commit = $3",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(head_commit)
+        .bind(patch)
+        .execute(self.pool())
+        .await
+        .map_err(map_write_error)?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn update_head(

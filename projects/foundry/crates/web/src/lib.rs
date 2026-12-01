@@ -7,12 +7,12 @@
 use foundry_domain::{
     Account, AccountKind, AccountRole, AccountStatus, AgentDefinition, AgentOverview,
     CapsuleProfile, GitMergeRequest, GitMergeRequestDetail, GitMergeRequestDiffDAO,
-    GitMergeRequestStatus, GitReviewAnchor, GitReviewThread, GitReviewThreadStatus, Issue,
-    IssueClassification, IssueConfidence, IssueKind, IssueSeverity, IssueSourceKind, IssueStatus,
-    MergeRequestChangeStatus, MergeRequestDetail, MergeRequestReview, MergeRequestStatus, Project,
-    ProjectQuality, ProjectRole, ProjectStatus, QualityStage, RoleKind, Task, TaskDispatchState,
-    TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, Trigger, WorkflowDefinition,
-    WorkflowOption, WorkflowOwner,
+    GitMergeRequestRevisionDAO, GitMergeRequestStatus, GitReviewAnchor, GitReviewSide,
+    GitReviewThread, GitReviewThreadStatus, Issue, IssueClassification, IssueConfidence, IssueKind,
+    IssueSeverity, IssueSourceKind, IssueStatus, MergeRequestChangeStatus, MergeRequestDetail,
+    MergeRequestReview, MergeRequestStatus, Project, ProjectQuality, ProjectRole, ProjectStatus,
+    QualityStage, RoleKind, Task, TaskDispatchState, TaskLink, TaskLinkKind, TaskLinkRelation,
+    TaskState, Trigger, WorkflowDefinition, WorkflowOption, WorkflowOwner,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -220,6 +220,51 @@ table.field-diff td { font-family:ui-monospace, SFMono-Regular, Menlo, monospace
                       white-space:pre-wrap; word-break:break-word; }
 table.field-diff td.diff-before { background:rgba(248,81,73,.08); }
 table.field-diff td.diff-after { background:rgba(46,160,67,.10); }
+ul.revisions { list-style:none; margin:8px 0; padding:0; display:flex; flex-direction:column; gap:4px; font-size:13px; }
+ul.revisions li { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+.diff-view { margin-top:10px; border:1px solid var(--line); border-radius:8px;
+             overflow:auto; max-height:70vh; background:var(--bg);
+             font-family:ui-monospace, SFMono-Regular, Menlo, monospace;
+             font-size:12.5px; line-height:1.5; }
+.diff-file-header { position:sticky; top:0; z-index:1; padding:6px 10px;
+                    background:var(--panel); border-bottom:1px solid var(--line);
+                    font-weight:600; }
+.diff-row { display:flex; min-height:1.5em; }
+.diff-row .diff-n { flex:none; width:4.3em; padding:0 6px; text-align:right;
+                    color:var(--muted); user-select:none; border-right:1px solid var(--line); }
+.diff-row .diff-sign { flex:none; width:1.5em; text-align:center; user-select:none; }
+.diff-row .diff-code { flex:1; padding:0 8px; white-space:pre; }
+.diff-row.added { background:rgba(46,160,67,.14); }
+.diff-row.removed { background:rgba(248,81,73,.14); }
+.diff-row.added .diff-sign { color:#1a7f37; }
+.diff-row.removed .diff-sign { color:#b42318; }
+.diff-row.context { color:inherit; }
+.diff-row.hunk { background:rgba(56,139,253,.08); color:#57606a; }
+.diff-row.hunk .diff-code { padding:2px 8px; }
+.tok-keyword { color:#cf222e; font-weight:600; }
+.tok-type { color:#8250df; }
+.tok-string { color:#0a3069; }
+.tok-comment { color:#6e7781; font-style:italic; }
+.tok-number { color:#0550ae; }
+.diff-thread { margin:4px 8px 6px 5.8em; border-left:3px solid #d0d7de;
+               background:var(--panel); border-radius:0 6px 6px 0; padding:6px 10px;
+               font-size:13px; }
+@media (prefers-color-scheme: dark) {
+  .tok-keyword { color:#ff7b72; }
+  .tok-type { color:#d2a8ff; }
+  .tok-string { color:#a5d6ff; }
+  .tok-comment { color:#8b949e; }
+  .tok-number { color:#79c0ff; }
+  .diff-row.added { background:rgba(46,160,67,.22); }
+  .diff-row.removed { background:rgba(248,81,73,.22); }
+  .diff-row.hunk { color:#8b949e; }
+  .diff-thread { border-left-color:#30363d; }
+}
+.diff-thread .comment-card { margin:4px 0; padding:6px 8px; border:1px solid var(--line);
+                             border-radius:6px; background:var(--bg); }
+.diff-add-comment { margin:2px 8px 6px 5.8em; font-size:12px; color:var(--muted); }
+.diff-add-comment > summary { cursor:pointer; }
+.diff-add-comment textarea { width:100%; min-height:60px; }
 .markdown > :first-child { margin-top:0; }
 .markdown > :last-child { margin-bottom:0; }
 .markdown p { margin:8px 0; }
@@ -1477,11 +1522,11 @@ fn bare_layout(title: &str, body: &str) -> String {
 }
 
 fn layout(ctx: &ConsoleContext, active: Section, title: &str, body: &str) -> String {
-    layout_page(ctx, active, title, body, false)
+    layout_page(ctx, active, title, body, false, "")
 }
 
 fn layout_wide(ctx: &ConsoleContext, active: Section, title: &str, body: &str) -> String {
-    layout_page(ctx, active, title, body, true)
+    layout_page(ctx, active, title, body, true, "")
 }
 
 fn layout_page(
@@ -1490,6 +1535,7 @@ fn layout_page(
     title: &str,
     body: &str,
     wide: bool,
+    head_extra: &str,
 ) -> String {
     let project_switch = if ctx.projects.is_empty() {
         String::new()
@@ -1661,6 +1707,7 @@ fn layout_page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Foundry</title>
 <style>{STYLE}</style>
+{head_extra}
 </head>
 <body>
 <div class="app">
@@ -2996,8 +3043,9 @@ pub fn projects_page(
     let root_field = format!(
         r#"<div class="field"><label for="root_workflow_id">根流程 *</label><select id="root_workflow_id" name="root_workflow_id" required>{root_options}</select><p class="hint">项目创建时固定根 Task 的已发布版本；之后流程的修改不会影响这个项目。</p></div>"#
     );
-    let git_field = input_field("git_repository", "Git 仓库 *", "", true);
-    let git_branch_field = input_field("git_branch", "Git 分支 *", "main", true);
+    let git_field = input_field("git_repository", "上游仓库", "", false);
+    let git_branch_field = input_field("git_branch", "上游分支", "main", false);
+    let git_hint = r#"<p class="hint">项目会创建自己的 Fornax Git 仓库。如果填写了上游仓库，创建时会只拉取指定分支；拉取完成前项目不可操作。留空则创建一个空仓库。</p>"#;
 
     let body = format!(
         r#"<h1>项目</h1>
@@ -3013,6 +3061,7 @@ pub fn projects_page(
   {description}
   {git_field}
   {git_branch_field}
+  {git_hint}
   {root_field}
   <p class="hint">创建者成为项目 Owner。项目名称可以修改。</p>
   <div class="actions"><button type="submit">创建项目</button></div>
@@ -3022,6 +3071,83 @@ pub fn projects_page(
         description = textarea_field("description", "描述", "", None),
     );
     layout(ctx, Section::Projects, "项目", &body)
+}
+
+/// Shown while the project's upstream repository is being imported.
+///
+/// Other project routes redirect here until the import finishes, so the page
+/// only offers the retry action when the import failed.
+pub fn project_git_import_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    state: &str,
+    progress: u8,
+    detail: &str,
+    error: &str,
+) -> String {
+    let failed = state == "failed";
+    let label = if failed {
+        "拉取失败"
+    } else {
+        "正在拉取代码"
+    };
+    let detail_html = if detail.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r#"<p class="sub">{}</p>"#, escape(detail.trim()))
+    };
+    let error_html = if error.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="error"><pre style="white-space: pre-wrap; margin: 0">{}</pre></div>"#,
+            escape(error.trim())
+        )
+    };
+    let retry = if failed {
+        format!(
+            r#"<form method="post" action="/projects/{id}/git-import/retry">
+<div class="actions"><button type="submit">重试拉取</button></div>
+</form>"#,
+            id = project.id,
+        )
+    } else {
+        String::new()
+    };
+    let head = if failed {
+        ""
+    } else {
+        r#"<meta http-equiv="refresh" content="2">"#
+    };
+    let body = format!(
+        r#"<h1>{name}</h1>
+<div class="field">
+  <span class="badge">{label}</span>
+  <div style="margin: 12px 0; height: 12px; border-radius: 6px; background: #e5e7eb; overflow: hidden">
+    <div style="height: 100%; width: {progress}%; background: #2563eb; transition: width 0.3s"></div>
+  </div>
+  <p class="hint">{progress}%</p>
+</div>
+{detail_html}
+{error_html}
+<p class="sub">代码拉取完成前项目不可操作。{refresh_hint}</p>
+{retry}"#,
+        name = escape(&project.name),
+        progress = progress,
+        refresh_hint = if failed {
+            "修正上游地址后重试，或删除项目。"
+        } else {
+            "此页面会自动刷新。"
+        },
+    );
+    layout_page(
+        ctx,
+        Section::Projects,
+        &format!("{} · 准备中", project.name),
+        &body,
+        false,
+        head,
+    )
 }
 
 pub fn project_page(
@@ -3342,7 +3468,8 @@ pub fn project_page(
 {error_html}
 <dl class="details">
   <dt>项目 ID</dt><dd><code title="{id}">{short_id}</code></dd>
-  <dt>Git 仓库</dt><dd>{git_repository}</dd>
+  <dt>Fornax 仓库</dt><dd>{git_repository}</dd>
+  <dt>上游仓库</dt><dd>{git_upstream}</dd>
   <dt>Git 分支</dt><dd><code>{git_branch}</code></dd>
   <dt>设计空间</dt><dd>{arche_display}</dd>
   <dt>设计空间分支</dt><dd><code>{arche_branch}</code></dd>
@@ -3366,6 +3493,11 @@ pub fn project_page(
         error_html = error_html,
         id = project.id,
         git_repository = escape(&project.git_repository),
+        git_upstream = if project.git_upstream.trim().is_empty() {
+            "（无）".to_string()
+        } else {
+            escape(&project.git_upstream)
+        },
         git_branch = escape(&project.git_branch),
         arche_display = arche_display,
         arche_branch = escape(&project.arche_branch),
@@ -6632,9 +6764,46 @@ pub fn git_merge_request_page(
     ctx: &ConsoleContext,
     project: &Project,
     detail: &GitMergeRequestDetail,
+    revisions: &[GitMergeRequestRevisionDAO],
     error: Option<&str>,
 ) -> String {
     let request = &detail.merge_request;
+    let revisions_html = if revisions.is_empty() {
+        r#"<p class="hint">还没有版本记录。</p>"#.to_string()
+    } else {
+        let items = revisions
+            .iter()
+            .map(|revision| {
+                let previous = revision.revision.saturating_sub(1);
+                let previous_link = if previous == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        r#" · <a href="?from={previous}&to={revision}">与上一版</a>"#,
+                        revision = revision.revision,
+                    )
+                };
+                format!(
+                    r#"<li><a href="?to={revision}">版本 {revision}</a> <code>{head}</code> <span class="muted">{at}</span> · <a href="?to={revision}">与 base</a>{previous_link}</li>"#,
+                    revision = revision.revision,
+                    head = escape(short_id(&revision.head_commit)),
+                    at = revision
+                        .created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            r#"<ul class="revisions">{items}</ul>
+<form class="inline-form" method="get">
+  <label>从 <input name="from" type="number" min="1" placeholder="base"></label>
+  <label>到 <input name="to" type="number" min="1" placeholder="head"></label>
+  <button type="submit">对比版本</button>
+</form>"#
+        )
+    };
     let error = error
         .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
         .unwrap_or_default();
@@ -6645,16 +6814,6 @@ pub fn git_merge_request_page(
             r#"<div class="card markdown">{}</div>"#,
             markdown_to_html(&request.description)
         )
-    };
-    let threads = if detail.threads.is_empty() {
-        r#"<p class="hint">还没有评论。</p>"#.to_string()
-    } else {
-        detail
-            .threads
-            .iter()
-            .map(|thread| render_git_review_thread(project, request, thread))
-            .collect::<Vec<_>>()
-            .join("\n")
     };
     let checks = if detail.checks.is_empty() {
         r#"<p class="hint">还没有检查结果。</p>"#.to_string()
@@ -6678,18 +6837,49 @@ pub fn git_merge_request_page(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let diff = detail
+    let (diff, rendered_threads) = detail
         .diff
         .as_ref()
         .map(|diff| {
-            format!(
-                r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
-                base = escape(&diff.base_commit),
-                head = escape(&diff.head_commit),
-                lines = render_git_diff(project, request, diff, ctx.can_contribute()),
+            let (lines, rendered) = render_git_diff(
+                project,
+                request,
+                diff,
+                ctx.can_contribute(),
+                &detail.threads,
+            );
+            (
+                format!(
+                    r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
+                    base = escape(&diff.base_commit),
+                    head = escape(&diff.head_commit),
+                    lines = lines,
+                ),
+                rendered,
             )
         })
-        .unwrap_or_else(|| r#"<p class="hint">还没有 diff。</p>"#.to_string());
+        .unwrap_or_else(|| {
+            (
+                r#"<p class="hint">还没有 diff。</p>"#.to_string(),
+                BTreeSet::new(),
+            )
+        });
+    // File/line threads are rendered inside the diff; everything else stays in
+    // this list.
+    let threads = {
+        let remaining = detail
+            .threads
+            .iter()
+            .filter(|thread| !rendered_threads.contains(&thread.thread.id))
+            .map(|thread| render_git_review_thread(project, request, thread))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if remaining.is_empty() {
+            r#"<p class="hint">还没有评论。</p>"#.to_string()
+        } else {
+            remaining
+        }
+    };
     let actions = if ctx.can_contribute() && request.status == GitMergeRequestStatus::Open {
         if request.approved_by.is_some() {
             format!(
@@ -6750,11 +6940,13 @@ pub fn git_merge_request_page(
 {error}
 {description}
 {actions}
+<h2>版本</h2>
+{revisions_html}
 <h2>变更</h2>
 {diff}
 <h2>检查</h2>
 {checks}
-<h2>评审线程</h2>
+<h2>其他评论</h2>
 {threads}
 {comment_form}"#,
         project = project.id,
@@ -6776,6 +6968,7 @@ pub fn git_merge_request_page(
         checks = checks,
         threads = threads,
         comment_form = comment_form,
+        revisions_html = revisions_html,
     );
     layout(ctx, Section::MergeRequests, &request.title, &body)
 }
@@ -6785,12 +6978,30 @@ fn render_git_review_thread(
     request: &GitMergeRequest,
     thread: &GitReviewThread,
 ) -> String {
+    render_git_review_thread_with(project, request, thread, false)
+}
+
+fn render_git_review_thread_compact(
+    project: &Project,
+    request: &GitMergeRequest,
+    thread: &GitReviewThread,
+) -> String {
+    render_git_review_thread_with(project, request, thread, true)
+}
+
+fn render_git_review_thread_with(
+    project: &Project,
+    request: &GitMergeRequest,
+    thread: &GitReviewThread,
+    compact: bool,
+) -> String {
+    let comment_class = if compact { "comment-card" } else { "card" };
     let comments = thread
         .comments
         .iter()
         .map(|comment| {
             format!(
-                r#"<div class="card"><div class="meta"><strong>{author}</strong><span>{at}</span></div><div class="markdown">{body}</div></div>"#,
+                r#"<div class="{comment_class}"><div class="meta"><strong>{author}</strong><span>{at}</span></div><div class="markdown">{body}</div></div>"#,
                 author = escape(&comment.author_kind),
                 at = comment
                     .created_at
@@ -6823,17 +7034,23 @@ fn render_git_review_thread(
             .map(|resolution| format!(r#"<p class="hint">已解决：{}</p>"#, escape(resolution)))
             .unwrap_or_default()
     };
-    format!(
-        r#"<section class="card">
-<div class="meta"><strong>{anchor}</strong><span class="badge">{status}</span></div>
-{comments}
-{reply}
-</section>"#,
-        anchor = escape(&git_review_anchor_label(&thread.thread.anchor)),
-        status = git_review_thread_status_label(thread.thread.status),
-        comments = comments,
-        reply = reply,
-    )
+    let meta = if compact {
+        format!(
+            r#"<div class="meta"><span class="badge">{}</span></div>"#,
+            git_review_thread_status_label(thread.thread.status)
+        )
+    } else {
+        format!(
+            r#"<div class="meta"><strong>{anchor}</strong><span class="badge">{status}</span></div>"#,
+            anchor = escape(&git_review_anchor_label(&thread.thread.anchor)),
+            status = git_review_thread_status_label(thread.thread.status),
+        )
+    };
+    if compact {
+        format!(r#"<div class="diff-thread">{meta}{comments}{reply}</div>"#)
+    } else {
+        format!(r#"<section class="card">{meta}{comments}{reply}</section>"#)
+    }
 }
 
 fn render_git_diff(
@@ -6841,19 +7058,60 @@ fn render_git_diff(
     request: &GitMergeRequest,
     diff: &GitMergeRequestDiffDAO,
     can_comment: bool,
-) -> String {
+    threads: &[GitReviewThread],
+) -> (String, BTreeSet<uuid::Uuid>) {
+    let mut anchored: std::collections::BTreeMap<(String, u32, String), Vec<&GitReviewThread>> =
+        std::collections::BTreeMap::new();
+    for thread in threads {
+        if let GitReviewAnchor::FileLine {
+            path, line, side, ..
+        } = &thread.thread.anchor
+        {
+            anchored
+                .entry((path.clone(), *line, git_review_side_name(*side).to_string()))
+                .or_default()
+                .push(thread);
+        }
+    }
+    let mut rendered = BTreeSet::new();
     let mut path: Option<String> = None;
+    let mut old_path: Option<String> = None;
     let mut old_line = 0u32;
     let mut new_line = 0u32;
     let mut in_hunk = false;
-    let mut rows = Vec::new();
+    let mut language = Lang::Plain;
+    let mut block_comment = false;
+    let mut body = String::new();
     for line in diff.patch.lines() {
+        if let Some(value) = line.strip_prefix("--- a/") {
+            old_path = Some(value.to_string());
+            continue;
+        }
         if let Some(value) = line.strip_prefix("+++ b/") {
             path = Some(value.to_string());
+            language = language_for(value);
+            block_comment = false;
             in_hunk = false;
+            body.push_str(&format!(
+                r#"<div class="diff-file-header"><code>{}</code></div>"#,
+                escape(value)
+            ));
             continue;
         }
         if line.starts_with("+++ ") || line.starts_with("--- ") {
+            // Deleted file: `+++ /dev/null`; keep the previous path.
+            if line.starts_with("+++ ")
+                && let Some(old) = old_path.clone()
+            {
+                language = language_for(&old);
+                block_comment = false;
+                in_hunk = false;
+                body.push_str(&format!(
+                    r#"<div class="diff-file-header"><code>{}</code></div>"#,
+                    escape(&old)
+                ));
+                path = Some(old);
+            }
             continue;
         }
         if let Some(header) = line.strip_prefix("@@ ") {
@@ -6869,8 +7127,8 @@ fn render_git_diff(
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(new_line);
             in_hunk = true;
-            rows.push(format!(
-                r#"<tr class="diff-hunk"><td colspan="3"><code>{}</code></td></tr>"#,
+            body.push_str(&format!(
+                r#"<div class="diff-row hunk"><span class="diff-n"></span><span class="diff-n"></span><span class="diff-sign"></span><span class="diff-code"><code>{}</code></span></div>"#,
                 escape(line)
             ));
             continue;
@@ -6878,33 +7136,54 @@ fn render_git_diff(
         if !in_hunk || line.starts_with("diff --git") || line.starts_with("index ") {
             continue;
         }
-        let (side, number, class, text) = if let Some(text) = line.strip_prefix('+') {
-            let number = new_line;
-            new_line += 1;
-            ("head", number, "added", text)
-        } else if let Some(text) = line.strip_prefix('-') {
-            let number = old_line;
-            old_line += 1;
-            ("base", number, "removed", text)
-        } else if let Some(text) = line.strip_prefix(' ') {
-            let number = new_line;
-            old_line += 1;
-            new_line += 1;
-            ("head", number, "context", text)
-        } else {
-            continue;
-        };
+        let (side, number, class, text, old_number, new_number) =
+            if let Some(text) = line.strip_prefix('+') {
+                let number = new_line;
+                new_line += 1;
+                ("head", number, "added", text, None, Some(number))
+            } else if let Some(text) = line.strip_prefix('-') {
+                let number = old_line;
+                old_line += 1;
+                ("base", number, "removed", text, Some(number), None)
+            } else if let Some(text) = line.strip_prefix(' ') {
+                let number = new_line;
+                old_line += 1;
+                new_line += 1;
+                ("head", number, "context", text, Some(number), Some(number))
+            } else {
+                continue;
+            };
         let Some(path) = path.as_deref() else {
             continue;
         };
-        let comment = if can_comment {
+        let sign = match class {
+            "added" => "+",
+            "removed" => "-",
+            _ => " ",
+        };
+        let code = highlight_line(text, language, &mut block_comment);
+        body.push_str(&format!(
+            r#"<div class="diff-row {class}"><span class="diff-n">{old}</span><span class="diff-n">{new}</span><span class="diff-sign">{sign}</span><span class="diff-code">{code}</span></div>"#,
+            class = class,
+            old = old_number.map(|value| value.to_string()).unwrap_or_default(),
+            new = new_number.map(|value| value.to_string()).unwrap_or_default(),
+            sign = sign,
+            code = code,
+        ));
+        if let Some(list) = anchored.get(&(path.to_string(), number, side.to_string())) {
+            for thread in list {
+                body.push_str(&render_git_review_thread_compact(project, request, thread));
+                rendered.insert(thread.thread.id);
+            }
+        }
+        if can_comment {
             let blob = if side == "base" {
                 &diff.base_commit
             } else {
                 &diff.head_commit
             };
-            format!(
-                r#"<details class="diff-comment"><summary>评论</summary>
+            body.push_str(&format!(
+                r#"<details class="diff-add-comment"><summary>评论这一行</summary>
 <form method="post" action="/projects/{project}/git-merge-requests/{request}/threads">
 <input type="hidden" name="path" value="{path}">
 <input type="hidden" name="line" value="{number}">
@@ -6920,25 +7199,371 @@ fn render_git_diff(
                 number = number,
                 side = side,
                 blob = escape(blob),
-            )
-        } else {
-            String::new()
-        };
-        rows.push(format!(
-            r#"<tr class="diff-{class}"><td class="diff-line-no">{number}</td><td class="diff-code"><pre>{text}</pre></td><td>{comment}</td></tr>"#,
-            class = class,
-            number = number,
-            text = escape(text),
-            comment = comment,
-        ));
+            ));
+        }
     }
-    if rows.is_empty() {
-        return format!(r#"<pre class="diff">{}</pre>"#, escape(&diff.patch));
+    if body.is_empty() {
+        return (
+            format!(r#"<pre class="diff">{}</pre>"#, escape(&diff.patch)),
+            rendered,
+        );
     }
-    format!(
-        r#"<table class="diff-table"><tbody>{}</tbody></table>"#,
-        rows.join("\n")
+    (format!(r#"<div class="diff-view">{body}</div>"#), rendered)
+}
+
+fn git_review_side_name(side: GitReviewSide) -> &'static str {
+    match side {
+        GitReviewSide::Base => "base",
+        GitReviewSide::Head => "head",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Plain,
+    Rust,
+    C,
+    Go,
+    Java,
+    JavaScript,
+    Python,
+    Shell,
+    Json,
+    Toml,
+    Yaml,
+    Sql,
+}
+
+fn language_for(path: &str) -> Lang {
+    let extension = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => Lang::Rust,
+        "c" | "h" | "cc" | "cpp" | "hpp" | "cxx" => Lang::C,
+        "go" => Lang::Go,
+        "java" => Lang::Java,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => Lang::JavaScript,
+        "py" => Lang::Python,
+        "sh" | "bash" | "zsh" => Lang::Shell,
+        "json" => Lang::Json,
+        "toml" => Lang::Toml,
+        "yaml" | "yml" => Lang::Yaml,
+        "sql" => Lang::Sql,
+        _ => Lang::Plain,
+    }
+}
+
+fn language_keywords(language: Lang) -> &'static [&'static str] {
+    match language {
+        Lang::Plain | Lang::Json | Lang::Toml | Lang::Yaml => &["true", "false", "null"],
+        Lang::Rust => &[
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+            "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+            "type", "unsafe", "use", "where", "while",
+        ],
+        Lang::C => &[
+            "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+            "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+            "register", "return", "short", "signed", "sizeof", "static", "struct", "switch",
+            "typedef", "union", "unsigned", "void", "volatile", "while",
+        ],
+        Lang::Go => &[
+            "break",
+            "case",
+            "chan",
+            "const",
+            "continue",
+            "default",
+            "defer",
+            "else",
+            "fallthrough",
+            "for",
+            "func",
+            "go",
+            "goto",
+            "if",
+            "import",
+            "interface",
+            "map",
+            "package",
+            "range",
+            "return",
+            "select",
+            "struct",
+            "switch",
+            "type",
+            "var",
+        ],
+        Lang::Java => &[
+            "abstract",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "do",
+            "else",
+            "enum",
+            "extends",
+            "final",
+            "finally",
+            "for",
+            "if",
+            "implements",
+            "import",
+            "instanceof",
+            "interface",
+            "native",
+            "new",
+            "package",
+            "private",
+            "protected",
+            "public",
+            "return",
+            "static",
+            "super",
+            "switch",
+            "synchronized",
+            "this",
+            "throw",
+            "throws",
+            "try",
+            "void",
+            "volatile",
+            "while",
+        ],
+        Lang::JavaScript => &[
+            "async",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "debugger",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "export",
+            "extends",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "let",
+            "new",
+            "return",
+            "static",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "yield",
+        ],
+        Lang::Python => &[
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+            "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+            "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+            "with", "yield",
+        ],
+        Lang::Shell => &[
+            "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if",
+            "in", "local", "readonly", "return", "then", "while",
+        ],
+        Lang::Sql => &[
+            "ADD",
+            "ALTER",
+            "AND",
+            "AS",
+            "ASC",
+            "BY",
+            "CREATE",
+            "DELETE",
+            "DESC",
+            "DISTINCT",
+            "DROP",
+            "EXISTS",
+            "FROM",
+            "GROUP",
+            "HAVING",
+            "IN",
+            "INDEX",
+            "INSERT",
+            "INTO",
+            "IS",
+            "JOIN",
+            "LEFT",
+            "LIMIT",
+            "NOT",
+            "NULL",
+            "ON",
+            "OR",
+            "ORDER",
+            "PRIMARY",
+            "REFERENCES",
+            "RIGHT",
+            "SELECT",
+            "SET",
+            "TABLE",
+            "UNION",
+            "UPDATE",
+            "VALUES",
+            "WHERE",
+        ],
+    }
+}
+
+fn line_comment_marker(language: Lang) -> Option<&'static str> {
+    match language {
+        Lang::Rust | Lang::C | Lang::Go | Lang::Java | Lang::JavaScript => Some("//"),
+        Lang::Python | Lang::Shell | Lang::Toml | Lang::Yaml => Some("#"),
+        Lang::Sql => Some("--"),
+        Lang::Plain | Lang::Json => None,
+    }
+}
+
+fn supports_block_comments(language: Lang) -> bool {
+    matches!(
+        language,
+        Lang::Rust | Lang::C | Lang::Go | Lang::Java | Lang::JavaScript | Lang::Sql
     )
+}
+
+/// Lightweight, line-oriented syntax highlighting for the languages that
+/// appear in project diffs. It tracks `/* ... */` state across lines; it does
+/// not attempt full parsing.
+fn highlight_line(text: &str, language: Lang, in_block: &mut bool) -> String {
+    if language == Lang::Plain {
+        return escape(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    let line_marker = line_comment_marker(language);
+    let keywords = language_keywords(language);
+    while index < chars.len() {
+        if *in_block {
+            let rest: String = chars[index..].iter().collect();
+            if let Some(end) = rest.find("*/") {
+                let len = end + 2;
+                let token: String = chars[index..index + len].iter().collect();
+                out.push_str(&syntax_span("comment", &token));
+                index += len;
+                *in_block = false;
+            } else {
+                out.push_str(&syntax_span("comment", &rest));
+                index = chars.len();
+            }
+            continue;
+        }
+        let rest: String = chars[index..].iter().collect();
+        if supports_block_comments(language) && rest.starts_with("/*") {
+            if let Some(end) = rest[2..].find("*/") {
+                let len = end + 4;
+                let token: String = chars[index..index + len].iter().collect();
+                out.push_str(&syntax_span("comment", &token));
+                index += len;
+            } else {
+                out.push_str(&syntax_span("comment", &rest));
+                index = chars.len();
+                *in_block = true;
+            }
+            continue;
+        }
+        if let Some(marker) = line_marker
+            && rest.starts_with(marker)
+        {
+            out.push_str(&syntax_span("comment", &rest));
+            break;
+        }
+        let current = chars[index];
+        // Rust lifetimes (`'a`) are not string literals.
+        if language == Lang::Rust && current == '\'' {
+            let char_literal =
+                chars.get(index + 1) == Some(&'\\') || chars.get(index + 2) == Some(&'\'');
+            if !char_literal {
+                out.push_str(&escape("'"));
+                index += 1;
+                continue;
+            }
+        }
+        if current == '"' || current == '\'' || (language == Lang::JavaScript && current == '`') {
+            let quote = current;
+            let start = index;
+            index += 1;
+            while index < chars.len() {
+                let char = chars[index];
+                index += 1;
+                if char == '\\' {
+                    index += 1;
+                    continue;
+                }
+                if char == quote {
+                    break;
+                }
+            }
+            let token: String = chars[start..index.min(chars.len())].iter().collect();
+            out.push_str(&syntax_span("string", &token));
+            continue;
+        }
+        if current.is_ascii_digit() {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || chars[index] == '_'
+                    || chars[index] == '.')
+            {
+                index += 1;
+            }
+            let token: String = chars[start..index].iter().collect();
+            out.push_str(&syntax_span("number", &token));
+            continue;
+        }
+        if current.is_alphabetic() || current == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len() && (chars[index].is_alphanumeric() || chars[index] == '_') {
+                index += 1;
+            }
+            let token: String = chars[start..index].iter().collect();
+            let class = if keywords.contains(&token.as_str()) {
+                "keyword"
+            } else if token.chars().next().is_some_and(char::is_uppercase)
+                && !matches!(language, Lang::Shell | Lang::Sql)
+            {
+                "type"
+            } else {
+                ""
+            };
+            out.push_str(&syntax_span(class, &token));
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        out.push_str(&escape(current.encode_utf8(&mut buffer)));
+        index += 1;
+    }
+    out
+}
+
+fn syntax_span(class: &str, text: &str) -> String {
+    if class.is_empty() {
+        escape(text)
+    } else {
+        format!(r#"<span class="tok-{class}">{}</span>"#, escape(text))
+    }
 }
 
 fn git_review_anchor_label(anchor: &GitReviewAnchor) -> String {
@@ -7047,9 +7672,18 @@ mod git_merge_request_web_tests {
                 created_at: now,
             }],
         };
+        let mut inline = thread.clone();
+        inline.thread.id = Uuid::now_v7();
+        inline.thread.anchor = GitReviewAnchor::FileLine {
+            path: "src/login.rs".to_string(),
+            line: 1,
+            side: GitReviewSide::Head,
+            blob_sha: "cccccccc".to_string(),
+        };
+        inline.comments[0].body = "Inline please".to_string();
         let detail = GitMergeRequestDetail {
             merge_request: request.view(),
-            threads: vec![thread],
+            threads: vec![thread, inline],
             checks: vec![GitMergeRequestCheckDAO {
                 id: Uuid::now_v7(),
                 project_id: project.id,
@@ -7068,12 +7702,12 @@ mod git_merge_request_web_tests {
                 merge_request_id: request.id,
                 base_commit: request.base_commit.clone(),
                 head_commit: request.head_commit.clone(),
-                patch: "diff --git a/src/login.rs b/src/login.rs\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1 @@\n-old\n+fixed\n".to_string(),
+                patch: "diff --git a/src/login.rs b/src/login.rs\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1,2 @@\n-old\n+fixed\n+fn main() {\n".to_string(),
                 created_at: now,
             }),
         };
 
-        let html = git_merge_request_page(&ctx, &project, &detail, None);
+        let html = git_merge_request_page(&ctx, &project, &detail, &[], None);
         assert!(html.contains("src/login.rs:12 (head)"));
         assert!(html.contains("Please keep the error path."));
         assert!(html.contains("Fix &lt;login&gt;"));
@@ -7082,5 +7716,27 @@ mod git_merge_request_web_tests {
         assert!(html.contains(r#"name="path" value="src/login.rs""#));
         assert!(html.contains(r#"name="line" value="1""#));
         assert!(html.contains("未解决"));
+        // The matching file/line thread is embedded in the diff itself, and
+        // the Rust line is syntax highlighted.
+        assert!(html.contains("diff-thread"));
+        assert!(html.contains("Inline please"));
+        assert!(html.contains("tok-keyword"));
+        assert!(html.contains("diff-file-header"));
+    }
+
+    #[test]
+    fn highlights_keywords_strings_and_comments() {
+        let mut block = false;
+        let html = highlight_line("let name = \"value\"; // note", Lang::Rust, &mut block);
+        assert!(html.contains("tok-keyword"), "{html}");
+        assert!(html.contains("tok-string"), "{html}");
+        assert!(html.contains("tok-comment"), "{html}");
+        assert!(!block);
+        let mut block = false;
+        let first = highlight_line("/* start", Lang::Rust, &mut block);
+        assert!(block, "{first}");
+        let second = highlight_line("end */ let x = 1;", Lang::Rust, &mut block);
+        assert!(!block);
+        assert!(second.contains("tok-number"), "{second}");
     }
 }

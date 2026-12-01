@@ -1568,6 +1568,76 @@ const TEMPLATES: &[PlatformTemplate] = &[
         skills: &["issue-loop"],
     },
     PlatformTemplate {
+        id: "code-optimization-mr-creator",
+        name: "Code Optimization MR Creator",
+        role: "code_optimization:merge_request_creator",
+        description: "Creates the task branch and an empty merge request before reviews",
+        system_prompt: CODE_OPTIMIZATION_MR_CREATOR_PROMPT,
+        tools: CODE_OPTIMIZATION_MR_CREATOR_TOOLS,
+        shell: false,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-developer",
+        name: "Code Optimization Developer",
+        role: "code_optimization:developer",
+        description: "Fixes review comments, pushes the branch and refreshes the merge request",
+        system_prompt: CODE_OPTIMIZATION_DEVELOPER_PROMPT,
+        tools: CODE_OPTIMIZATION_DEVELOPER_TOOLS,
+        shell: true,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-l2-reviewer",
+        name: "Code Optimization L2 Reviewer",
+        role: "code_optimization:l2_reviewer",
+        description: "Reviews buildability and basic usability without cloning",
+        system_prompt: CODE_OPTIMIZATION_L2_PROMPT,
+        tools: CODE_OPTIMIZATION_REVIEW_TOOLS,
+        shell: false,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-l3-reviewer",
+        name: "Code Optimization L3 Reviewer",
+        role: "code_optimization:l3_reviewer",
+        description: "Reviews main-path correctness without cloning",
+        system_prompt: CODE_OPTIMIZATION_L3_PROMPT,
+        tools: CODE_OPTIMIZATION_REVIEW_TOOLS,
+        shell: false,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-l4-reviewer",
+        name: "Code Optimization L4 Reviewer",
+        role: "code_optimization:l4_reviewer",
+        description: "Reviews completeness and implementation quality without cloning",
+        system_prompt: CODE_OPTIMIZATION_L4_PROMPT,
+        tools: CODE_OPTIMIZATION_REVIEW_TOOLS,
+        shell: false,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-l5-reviewer",
+        name: "Code Optimization L5 Reviewer",
+        role: "code_optimization:l5_reviewer",
+        description: "Reviews style and consistency without cloning",
+        system_prompt: CODE_OPTIMIZATION_L5_PROMPT,
+        tools: CODE_OPTIMIZATION_REVIEW_TOOLS,
+        shell: false,
+        skills: &["code-optimization"],
+    },
+    PlatformTemplate {
+        id: "code-optimization-merger",
+        name: "Code Optimization Merger",
+        role: "code_optimization:merger",
+        description: "Merges the human-approved merge request without an LLM",
+        system_prompt: CODE_OPTIMIZATION_MERGER_PROMPT,
+        tools: CODE_OPTIMIZATION_MERGER_TOOLS,
+        shell: false,
+        skills: &[],
+    },
+    PlatformTemplate {
         id: "code-develop-finalizer",
         name: "Code Finalizer",
         role: "code_develop:finalizer",
@@ -2464,6 +2534,42 @@ const ISSUE_REVIEW_TOOLS: &[&str] = &[
     "task_comment",
     "task_history",
 ];
+/// Creates the task branch and the empty merge request before reviews start.
+const CODE_OPTIMIZATION_MR_CREATOR_TOOLS: &[&str] = &[
+    "git_merge_request",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
+/// Code optimization: the developer edits code and manages the MR.
+const CODE_OPTIMIZATION_DEVELOPER_TOOLS: &[&str] = &[
+    "shell",
+    "code",
+    "git_merge_request",
+    "project",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+];
+/// Reviewers never clone: they only read code and discuss comments.
+const CODE_OPTIMIZATION_REVIEW_TOOLS: &[&str] = &[
+    "code",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_history",
+];
+const CODE_OPTIMIZATION_MERGER_TOOLS: &[&str] = &[
+    "git_merge_request",
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+];
 const DESIGN_CHANGE_REVIEW_TOOLS: &[&str] = &[
     "shell",
     "issue_get",
@@ -2524,6 +2630,21 @@ const CODE_L2_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l2-reviewer/
 const CODE_L3_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l3-reviewer/system.md");
 const CODE_L4_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l4-reviewer/system.md");
 const CODE_L5_REVIEWER_PROMPT: &str = include_str!("../prompts/code-l5-reviewer/system.md");
+
+const CODE_OPTIMIZATION_MR_CREATOR_PROMPT: &str =
+    include_str!("../prompts/code-optimization/merge-request-creator/system.md");
+const CODE_OPTIMIZATION_DEVELOPER_PROMPT: &str =
+    include_str!("../prompts/code-optimization/developer/system.md");
+const CODE_OPTIMIZATION_L2_PROMPT: &str =
+    include_str!("../prompts/code-optimization/l2-reviewer/system.md");
+const CODE_OPTIMIZATION_L3_PROMPT: &str =
+    include_str!("../prompts/code-optimization/l3-reviewer/system.md");
+const CODE_OPTIMIZATION_L4_PROMPT: &str =
+    include_str!("../prompts/code-optimization/l4-reviewer/system.md");
+const CODE_OPTIMIZATION_L5_PROMPT: &str =
+    include_str!("../prompts/code-optimization/l5-reviewer/system.md");
+const CODE_OPTIMIZATION_MERGER_PROMPT: &str =
+    include_str!("../prompts/code-optimization/merger/system.md");
 
 const CODE_DEVELOP_DEVELOPER_PROMPT: &str = "你是 Foundry 的代码修复智能体。根据 Issue、分诊计划和设计空间实现代码修复和测试，推送到 code/<issue-id> 分支。完成实现后读取当前任务的 Git MR open 评论并逐条修复。";
 const CODE_DEVELOP_REVIEWER_PROMPT: &str = "你是 Foundry 的代码评审智能体。评审 code_develop 任务的分支；只处理本次范围，超范围问题创建 Issue。一次看完本分支全部改动，一次性提出所有必须修复的问题，不要分批提出。";
@@ -2726,6 +2847,9 @@ pub async fn ensure_project_agents(
     match ProjectRepository::list(store.as_ref(), ProjectFilter::default()).await {
         Ok(projects) => {
             for project in projects {
+                if !store.git_import_ready(project.id).await.unwrap_or(false) {
+                    continue;
+                }
                 if let Err(error) = ensure_project_dispatcher(
                     store.as_ref(),
                     &supervisor,

@@ -105,6 +105,13 @@ pub trait TriggerUseCases: Send + Sync {
     /// if it is missing. Safe to call repeatedly.
     async fn ensure_daily_check(&self, project_id: Uuid) -> Result<Option<Trigger>, ServiceError>;
 
+    /// Deterministically create the project's single manual code-optimization
+    /// trigger if it is missing. Safe to call repeatedly.
+    async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError>;
+
     /// Deterministically create the default design-iteration trigger for a
     /// project if it is missing. Safe to call repeatedly.
     async fn ensure_design_iteration(
@@ -409,6 +416,54 @@ where
             "daily@09:00",
             "日常检查",
             "运行全面日常检查。",
+            owner.actor(),
+            owner.id,
+        )
+        .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        self.triggers.insert(&trigger).await?;
+        Ok(Some(trigger))
+    }
+
+    /// The new software-development workflow only adds one trigger: a manual
+    /// code-optimization trigger. It never fires on a schedule.
+    pub async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError> {
+        let project = self
+            .projects
+            .get(project_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
+        let owner_id = project
+            .members
+            .iter()
+            .find(|member| member.role == ProjectRole::Owner)
+            .map(|member| member.account_id)
+            .ok_or_else(|| {
+                ServiceError::Validation("project has no owner for default trigger".to_string())
+            })?;
+        let owner = self
+            .accounts
+            .get(owner_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
+        let existing = self.triggers.list(project_id).await?;
+        if let Some(trigger) = existing
+            .iter()
+            .find(|trigger| trigger.workflow_id == "code_optimization")
+        {
+            return Ok(Some(trigger.clone()));
+        }
+        let trigger = Trigger::new(
+            project_id,
+            "代码优化",
+            "手动触发一次代码优化：L2-L5 审查、开发和人工合入。",
+            "code_optimization",
+            json!({}),
+            "manual",
+            "代码优化",
+            "手动触发代码优化任务。",
             owner.actor(),
             owner.id,
         )
@@ -898,6 +953,13 @@ where
 
     async fn ensure_daily_check(&self, project_id: Uuid) -> Result<Option<Trigger>, ServiceError> {
         TriggerService::ensure_daily_check(self, project_id).await
+    }
+
+    async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError> {
+        TriggerService::ensure_code_optimization(self, project_id).await
     }
 
     async fn ensure_design_iteration(

@@ -28,9 +28,10 @@ pub struct UpdateAccount {
 pub struct CreateProject {
     pub name: String,
     pub description: Option<String>,
-    /// Git repository this project works on. Required.
+    /// Upstream repository to import into the project's Fornax-hosted Git
+    /// repository. Empty creates an empty hosted repository.
     pub git_repository: String,
-    /// Branch of the git repository. Defaults to `main`.
+    /// Upstream branch to import. Defaults to `main`.
     pub git_branch: Option<String>,
     pub root_workflow_id: WorkflowId,
 }

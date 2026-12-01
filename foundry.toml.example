@@ -45,6 +45,12 @@ openai_model = "deepseek-chat"
 # arche_root = "/home/me/.foundry/arche"
 # arche_ssh_url = "ssh://foundry-arche@192.0.2.10"
 
+# Fornax-hosted Git repositories. The control plane stores one bare repository
+# per project under the fixed path `~/.foundry/git` and gives every agent
+# account its own SSH key. Agents clone/push through:
+#   fornax@<host>:<project-id>.git
+# Install the sshd drop-in from projects/foundry/deploy/git-ssh/.
+
 # Image used for an agent's persistent shell (CLI/API/Web artifact tests).
 # shell_image = "localhost/openergasterion-shell:1"
 # Desktop capsule image used when a project's test capsule is `desktop`.

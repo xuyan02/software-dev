@@ -252,11 +252,14 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         )),
         editor: Arc::new(foundry_api_http::EditorAssets::new(editor_dir)),
         arche: Arc::new(foundry_api_http::ArcheAccess::new(std::env::temp_dir())),
+        code: Arc::new(foundry_api_http::CodeAccess::new(std::env::temp_dir())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(Arc::clone(&store))),
         merge_requests: merge_requests.clone(),
         git_merge_requests: Arc::new(GitMergeRequestService::new(
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: Some(project_purger),
+        git_import: None,
     });
 
     let token = login(&router, "admin", "admin-password").await;
@@ -1330,13 +1333,17 @@ async fn project_creation_creates_the_default_triggers() {
     .await;
     let triggers = triggers.as_array().unwrap();
     assert_eq!(triggers.len(), 1);
-    assert_eq!(triggers[0]["workflow_id"], "daily_check");
+    assert_eq!(triggers[0]["workflow_id"], "code_optimization");
+    assert_eq!(triggers[0]["name"], "代码优化");
     assert_eq!(
         triggers[0]["description"],
-        "按计划运行需求设计、技术设计、代码和日常测试检查。"
+        "手动触发一次代码优化：L2-L5 审查、开发和人工合入。"
     );
-    assert_eq!(triggers[0]["description_template"], "运行全面日常检查。");
-    assert_eq!(triggers[0]["schedule"], "daily@09:00");
+    assert_eq!(
+        triggers[0]["description_template"],
+        "手动触发代码优化任务。"
+    );
+    assert_eq!(triggers[0]["schedule"], "manual");
 }
 
 #[tokio::test]
@@ -1713,7 +1720,7 @@ async fn mcp_requires_auth_and_uses_the_authenticated_project() {
             .as_array()
             .unwrap()
             .len(),
-        40
+        41
     );
 
     let created = body_json(
@@ -1822,11 +1829,14 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         setup: Arc::clone(&setup),
         editor: Arc::new(foundry_api_http::EditorAssets::new(missing_editor_dir())),
         arche: Arc::new(foundry_api_http::ArcheAccess::new(std::env::temp_dir())),
+        code: Arc::new(foundry_api_http::CodeAccess::new(std::env::temp_dir())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(Arc::clone(&store))),
         merge_requests,
         git_merge_requests: Arc::new(GitMergeRequestService::new(
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: None,
+        git_import: None,
     });
 
     // Every route is blocked and API calls get a 503.
@@ -2591,7 +2601,7 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
     )
     .await;
     let platform = platform.as_array().unwrap();
-    assert_eq!(platform.len(), 40);
+    assert_eq!(platform.len(), 41);
     assert!(
         platform
             .iter()
@@ -2759,7 +2769,7 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
         json_request("GET", "/api/v1/workflows", Some(&author), None, json!({})),
     )
     .await;
-    assert_eq!(own.as_array().unwrap().len(), 41);
+    assert_eq!(own.as_array().unwrap().len(), 42);
 }
 
 #[tokio::test]
@@ -4235,4 +4245,296 @@ async fn git_merge_request_marks_old_line_anchors_outdated() {
         .unwrap();
     assert_eq!(line["status"], "outdated", "{line}");
     assert_eq!(general["status"], "open", "{general}");
+}
+
+#[tokio::test]
+async fn code_endpoints_read_source_and_thread_review_comments() {
+    let harness = harness().await;
+    let project = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/projects",
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "git_repository": "git@example.com:test/repo.git",
+                "name": "Code comments",
+                "root_workflow_id": "software_development"
+            }),
+        ),
+    )
+    .await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let task_id = project["root_task_id"].as_str().unwrap().to_string();
+
+    // Build the hosted repository the same way production does.
+    let work = std::env::temp_dir().join(format!("code-work-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&work).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new("timeout")
+            .current_dir(dir)
+            .args(["20", "git"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test"]);
+    std::fs::write(work.join("README.md"), "hello\nworld\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "initial"]);
+    let base = String::from_utf8_lossy(&git(&work, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let repo = std::env::temp_dir().join(format!("{project_id}.git"));
+    git(&work, &["init", "--bare", repo.to_string_lossy().as_ref()]);
+    git(
+        &work,
+        &[
+            "push",
+            repo.to_string_lossy().as_ref(),
+            "main:refs/heads/main",
+        ],
+    );
+
+    // Creating a merge request without commits creates its source branch at
+    // the target branch head; no clone is involved.
+    let branch_name = format!("code/{task_id}");
+    let merge_request = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/projects/{project_id}/git-merge-requests"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({
+                "task_id": task_id,
+                "title": "Code optimization",
+                "source_branch": branch_name,
+                "target_branch": "main"
+            }),
+        ),
+    )
+    .await;
+    let merge_request_id = merge_request["id"].as_str().unwrap().to_string();
+    assert_eq!(merge_request["source_branch"], branch_name);
+    assert_eq!(
+        merge_request["base_commit"], merge_request["head_commit"],
+        "{merge_request}"
+    );
+    git(&repo, &["rev-parse", &format!("refs/heads/{branch_name}")]);
+
+    let tree = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/tasks/{task_id}/code/tree"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(tree["entries"][0]["name"], "README.md", "{tree}");
+
+    let file = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/tasks/{task_id}/code/file?path=README.md"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(file["lines"][0]["text"], "hello", "{file}");
+
+    let created = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({ "path": "README.md", "line": 2, "body": "please explain" }),
+        ),
+    )
+    .await;
+    let comment_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["state"], "open");
+    assert_eq!(created["author"]["handle"], "admin");
+
+    // A second revision inserts a line above the comment. The comment follows
+    // its line to the new commit, and the revision diff compares both heads.
+    std::fs::write(work.join("README.md"), "header\nhello\nworld\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "insert header"]);
+    git(
+        &work,
+        &[
+            "push",
+            repo.to_string_lossy().as_ref(),
+            &format!("HEAD:refs/heads/{branch_name}"),
+        ],
+    );
+    let head = String::from_utf8_lossy(&git(&work, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let updated = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/projects/{project_id}/git-merge-requests/{merge_request_id}/head"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({ "base_commit": base.clone(), "head_commit": head.clone() }),
+        ),
+    )
+    .await;
+    assert_eq!(updated["head_commit"], head, "{updated}");
+
+    let revisions = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!(
+                "/api/v1/projects/{project_id}/git-merge-requests/{merge_request_id}/revisions"
+            ),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    let revisions = revisions.as_array().unwrap();
+    assert_eq!(revisions.len(), 2, "{revisions:?}");
+    assert_eq!(revisions[1]["revision"], 2);
+    assert_eq!(revisions[1]["head_commit"], head);
+
+    let mapped = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/tasks/{task_id}/code/comments"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    let mapped = mapped
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|comment| comment["id"] == comment_id)
+        .unwrap();
+    assert_eq!(mapped["line"], 3, "{mapped}");
+    assert_eq!(mapped["commit"], head, "{mapped}");
+    assert_eq!(mapped["outdated"], false, "{mapped}");
+
+    let revision_diff = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/projects/{project_id}/git-merge-requests/{merge_request_id}/diff-between?from=1&to=2"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert!(
+        revision_diff["patch"].as_str().unwrap().contains("+header"),
+        "{revision_diff}"
+    );
+
+    let replied = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments/{comment_id}/replies"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({ "body": "it is a greeting" }),
+        ),
+    )
+    .await;
+    assert_eq!(replied["replies"][0]["body"], "it is a greeting");
+    assert_eq!(replied["replies"][0]["author"]["handle"], "admin");
+
+    let resolved = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments/{comment_id}/resolve"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(resolved["state"], "resolved");
+
+    let closed = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            &format!("/api/v1/tasks/{task_id}/code/comments/{comment_id}/close"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(closed["state"], "closed");
+    assert!(closed["created_at"].is_string());
+
+    for scope in ["all", "mine", "related"] {
+        let comments = body_json(
+            &harness.router,
+            json_request(
+                "GET",
+                &format!("/api/v1/tasks/{task_id}/code/comments?scope={scope}"),
+                Some(&harness.admin_token),
+                Some(&project_id),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(comments.as_array().unwrap().len(), 1, "{scope}: {comments}");
+    }
+
+    let (status, _, _) = send(
+        &harness.router,
+        json_request(
+            "DELETE",
+            &format!("/api/v1/projects/{project_id}/git-merge-requests/{merge_request_id}"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/projects/{project_id}/git-merge-requests/{merge_request_id}"),
+            Some(&harness.admin_token),
+            Some(&project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

@@ -81,8 +81,10 @@ pub enum DeterministicMode {
     ArchitectureDesignDispatcher,
     ArchitectureDesignVerifier,
     CodeMergeRequestCreator,
+    CodeOptimizationMergeRequestCreator,
     CodeTester,
     CodeMerger,
+    CodeOptimizationMerger,
     CodeSummaryMerger,
     DesignConsistencyIntegrator,
     DesignConsistencyScanner,
@@ -143,11 +145,17 @@ pub async fn run(
         DeterministicMode::CodeMergeRequestCreator => {
             code_merge_request_creator(tools, shell, &context, &request, task_id).await
         }
+        DeterministicMode::CodeOptimizationMergeRequestCreator => {
+            code_optimization_merge_request_creator(tools, &context, &request, task_id).await
+        }
         DeterministicMode::CodeTester => {
             code_tester(tools, shell, &context, &request, task_id).await
         }
         DeterministicMode::CodeMerger => {
             code_merger(tools, shell, &context, &request, task_id).await
+        }
+        DeterministicMode::CodeOptimizationMerger => {
+            code_optimization_merger(tools, &context, task_id).await
         }
         DeterministicMode::CodeSummaryMerger => {
             code_summary_merger(tools, &context, &request, task_id).await
@@ -435,6 +443,75 @@ async fn code_merge_request_creator(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Create the task's work branch and an empty merge request as the first
+/// workflow stage. Reviews and development then share one branch; an existing
+/// branch is never reset.
+async fn code_optimization_merge_request_creator(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    request: &AgentRunRequest,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    // The server derives both branches from the task id and project:
+    // source = code/<task-id>, target = project.git_branch. The agent never
+    // chooses or invents a branch name.
+    let task = tool_json(tools, context, "task_get", json!({ "task_id": task_id })).await?;
+    let title = task
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("代码优化");
+    let merge_request = tool_json(
+        tools,
+        context,
+        "git_merge_request",
+        json!({
+            "action": "create",
+            "task_id": task_id.to_string(),
+            "title": format!("代码优化：{title}"),
+            "description": format!("代码优化任务 {}：审查和开发共用这个合并请求。", request.task_id),
+        }),
+    )
+    .await;
+    let (evidence, created) = match merge_request {
+        Ok(merge_request) => {
+            let merge_request_id = merge_request
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let source = merge_request
+                .get("source_branch")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let base = merge_request
+                .get("base_commit")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let head = merge_request
+                .get("head_commit")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (
+                format!(
+                    "已创建任务分支和 MR {merge_request_id}\nsource={source}\nbase={base}\nhead={head}"
+                ),
+                true,
+            )
+        }
+        Err(error) => (
+            format!("创建 MR 和任务分支（code/{task_id}）失败：{error}"),
+            false,
+        ),
+    };
+    comment(tools, context, task_id, &evidence).await?;
+    if created {
+        send(tools, context, task_id, "merge_request:created").await?;
+    } else {
+        send(tools, context, task_id, "merge_request:creation_failed").await?;
+    }
+    Ok(evidence)
+}
+
 async fn store_merge_request_diff(
     tools: &ToolRegistry,
     shell: &Arc<dyn Shell>,
@@ -1561,6 +1638,56 @@ async fn close_issue(
 ) -> Result<(), RunError> {
     transition_issue(tools, context, issue_id, "resolved", Some(resolution)).await?;
     transition_issue(tools, context, issue_id, "closed", None).await
+}
+
+/// Merge the approved merge request of a code-optimization task.
+///
+/// The human already approved it through the merge-request UI, so this role
+/// only performs the mechanical delivery and completes the task.
+async fn code_optimization_merger(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    task_id: Uuid,
+) -> Result<String, RunError> {
+    let merge_request = tool_json(
+        tools,
+        context,
+        "git_merge_request",
+        json!({ "action": "get_for_task" }),
+    )
+    .await;
+    let Ok(merge_request) = merge_request else {
+        let message = "没有找到本任务的 Git MR，项目没有可合入的修改。";
+        comment(tools, context, task_id, message).await?;
+        send(tools, context, task_id, "merge:merged").await?;
+        return Ok(message.to_string());
+    };
+    let merge_request_id = merge_request
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RunError::Graph("git merge request has no id".to_string()))?;
+    let merged = tool_json(
+        tools,
+        context,
+        "git_merge_request",
+        json!({ "action": "merge", "merge_request_id": merge_request_id }),
+    )
+    .await;
+    let message = match merged {
+        Ok(_) => {
+            let message = format!("已合入 Git 合并请求 {merge_request_id}");
+            comment(tools, context, task_id, &message).await?;
+            send(tools, context, task_id, "merge:merged").await?;
+            message
+        }
+        Err(error) => {
+            let message = format!("合入 Git 合并请求 {merge_request_id} 失败：{error}");
+            comment(tools, context, task_id, &message).await?;
+            send(tools, context, task_id, "merge:failed").await?;
+            message
+        }
+    };
+    Ok(message)
 }
 
 async fn code_merger(

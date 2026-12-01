@@ -40,6 +40,7 @@ mod arche;
 mod arche_ssh;
 mod git_delivery;
 mod git_gateway;
+mod git_ssh;
 mod github_app;
 mod platform_agents;
 mod project_purge;
@@ -106,14 +107,36 @@ async fn main() -> anyhow::Result<()> {
     let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> = Arc::new(
         arche::ArcheRepositoryProvisioner::new(config.arche_root.clone(), &arche_ssh_base),
     );
-    let projects = Arc::new(ProjectService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-        Arc::clone(&workflows),
-        Arc::clone(&task_dispatcher),
-        arche_repos,
-    ));
+    let git_gateway_root = foundry_shared::default_foundry_dir().join("git");
+    let git_ssh_base = format!("fornax@{}", arche::host_ip());
+    tracing::info!(
+        ssh = %git_ssh_base,
+        root = %git_gateway_root.display(),
+        "using Fornax Git repositories"
+    );
+    let git_ssh = Arc::new(
+        git_ssh::GitSsh::new(
+            &foundry_shared::default_foundry_dir(),
+            git_ssh_base,
+            git_gateway_root.clone(),
+            store.pool().clone(),
+        )
+        .map_err(|error| anyhow::anyhow!(error))?,
+    );
+    git_ssh.resume_pending().await;
+    let git_projects = Arc::new(git_ssh::GitProjects::new(Arc::clone(&git_ssh)));
+    let git_provisioner: Arc<dyn foundry_app::GitProvisioner> = git_projects.clone();
+    let projects = Arc::new(
+        ProjectService::new(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            Arc::clone(&events),
+            Arc::clone(&workflows),
+            Arc::clone(&task_dispatcher),
+            arche_repos,
+        )
+        .with_git_provisioner(git_provisioner),
+    );
     let task_repository: Arc<dyn TaskRepository> = store.clone();
     let tasks = Arc::new(TaskService::new(
         task_repository,
@@ -212,9 +235,10 @@ async fn main() -> anyhow::Result<()> {
             .clone()
             .unwrap_or_else(|| "qwen2.5-coder".to_string()),
     ));
-    let arche_access = Arc::new(foundry_api_http::ArcheAccess::new(
-        config.arche_root.clone(),
-    ));
+    let arche_access = Arc::new(
+        foundry_api_http::ArcheAccess::new(config.arche_root.clone())
+            .with_git_root(git_gateway_root.clone()),
+    );
     let arche_gateway: Arc<dyn ArcheGateway> = arche_access.clone();
     let task_use_cases: Arc<dyn TaskUseCases> = tasks.clone();
     let merge_requests = Arc::new(MergeRequestService::new(
@@ -225,9 +249,6 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store) as Arc<dyn foundry_app::AccountRepository>,
         arche_gateway,
     ));
-    let git_gateway_root = std::env::var("FOUNDRY_GIT_GATEWAY_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| config.arche_root.join("git"));
     let git_delivery = Arc::new(git_delivery::GitDeliveryService::new(
         git_gateway_root.clone(),
         github.clone(),
@@ -244,62 +265,24 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&tasks),
     ));
     let triggers: Arc<dyn TriggerUseCases> = trigger_service.clone();
+    let mut bootstrapped: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
     match ProjectRepository::list(store.as_ref(), ProjectFilter::default()).await {
         Ok(projects) => {
             for project in projects {
-                if let Err(error) = triggers.ensure_daily_check(project.id).await {
-                    tracing::warn!(
-                        project_id = %project.id,
-                        %error,
-                        "cannot ensure default daily-check trigger"
-                    );
-                }
-                if let Some(root_id) = project.root_task_id {
-                    match task_use_cases
-                        .list(project.id, TaskFilter::default(), TaskViewer::system())
-                        .await
-                    {
-                        Ok(tasks) => {
-                            let has_triage = tasks.iter().any(|task| {
-                                task.workflow.as_str() == "triage"
-                                    && !matches!(
-                                        task.state,
-                                        TaskState::Completed | TaskState::Failed
-                                    )
-                            });
-                            if !has_triage
-                                && let Some(owner) = project.members.iter().find(|member| {
-                                    member.role == foundry_domain::ProjectRole::Owner
-                                })
-                                && let Err(error) = task_use_cases
-                                    .create_task(
-                                        project.id,
-                                        NewTask {
-                                            parent_id: root_id,
-                                            workflow: "triage".to_string(),
-                                            title: "分诊".to_string(),
-                                            description: "常驻分诊任务。".to_string(),
-                                            input: serde_json::json!({}),
-                                        },
-                                        owner.account_id,
-                                    )
-                                    .await
-                            {
-                                tracing::warn!(
-                                    project_id = %project.id,
-                                    %error,
-                                    "cannot ensure the persistent triage task"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                project_id = %project.id,
-                                %error,
-                                "cannot list tasks to ensure the triage task"
-                            );
-                        }
+                match store.git_import_ready(project.id).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            project_id = %project.id,
+                            %error,
+                            "cannot read the Git import state; skipping project bootstrap"
+                        );
+                        continue;
                     }
+                }
+                if bootstrap_project(&triggers, &agents, store.as_ref(), project.id).await {
+                    bootstrapped.insert(project.id);
                 }
             }
         }
@@ -365,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
             config.arche_root.clone(),
             Arc::clone(&agent_logs),
             Arc::clone(&arche_ssh),
+            Arc::clone(&git_ssh),
         ));
     let quality: Arc<dyn foundry_app::QualityUseCases> =
         Arc::new(foundry_app::QualityService::new(Arc::clone(&store)));
@@ -381,8 +365,8 @@ async fn main() -> anyhow::Result<()> {
         accounts,
         projects,
         tasks,
-        triggers,
-        agents,
+        triggers: Arc::clone(&triggers),
+        agents: Arc::clone(&agents),
         quality,
         agent_logs,
         workflows: workflows_admin,
@@ -393,15 +377,19 @@ async fn main() -> anyhow::Result<()> {
             &config.editor_dir,
         ))),
         arche: arche_access,
+        code: Arc::new(foundry_api_http::CodeAccess::new(git_gateway_root.clone())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(Arc::clone(&store))),
         merge_requests: Arc::clone(&merge_requests),
         git_merge_requests: Arc::clone(&git_merge_requests),
         project_purger: Some(project_purger),
+        git_import: Some(git_projects.clone()),
     };
     let credentials = agent_credentials::CredentialState {
         auth: credential_auth,
         store: Arc::clone(&store),
         github,
         ssh: arche_ssh,
+        git_ssh: Arc::clone(&git_ssh),
     };
     let app = foundry_api_http::router(state)
         .merge(agent_credentials::router(credentials))
@@ -431,6 +419,33 @@ async fn main() -> anyhow::Result<()> {
             platform_has_key,
         )
         .await;
+    });
+    // Projects become usable as soon as their initial Git import finishes, even
+    // though they were created before this loop started.
+    let import_store = Arc::clone(&store);
+    let import_triggers = Arc::clone(&triggers);
+    let import_agents = Arc::clone(&agents);
+    tokio::spawn(async move {
+        loop {
+            if let Ok(projects) = import_store.ready_git_imports().await {
+                for project_id in projects {
+                    if bootstrapped.contains(&project_id) {
+                        continue;
+                    }
+                    if bootstrap_project(
+                        &import_triggers,
+                        &import_agents,
+                        import_store.as_ref(),
+                        project_id,
+                    )
+                    .await
+                    {
+                        bootstrapped.insert(project_id);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -538,6 +553,36 @@ const ITERATIONS: &[IterationSpec] = &[
     },
 ];
 
+/// Start the background work for a project whose Git import is ready.
+async fn bootstrap_project(
+    triggers: &Arc<dyn TriggerUseCases>,
+    agents: &Arc<dyn AgentAdminUseCases>,
+    store: &PostgresStore,
+    project_id: uuid::Uuid,
+) -> bool {
+    if let Err(error) = triggers.ensure_code_optimization(project_id).await {
+        tracing::warn!(
+            project_id = %project_id,
+            %error,
+            "cannot ensure the code-optimization trigger"
+        );
+    }
+    match ProjectRepository::get(store, project_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::warn!(
+                project_id = %project_id,
+                %error,
+                "cannot load project for bootstrap"
+            );
+            return false;
+        }
+    }
+    agents.ensure_project_dispatcher(project_id).await;
+    true
+}
+
 async fn reconcile_iterations(
     store: &PostgresStore,
     tasks: &dyn TaskUseCases,
@@ -575,23 +620,10 @@ async fn reconcile_iterations(
                 continue;
             }
         };
-        let root = match tasks.get(project.id, root_id, TaskViewer::system()).await {
-            Ok(root) => Some(root),
-            Err(error) => {
-                tracing::warn!(project_id = %project.id, %error, "cannot read project root task");
-                None
-            }
-        };
-        // Projects started before the iteration split keep an old root task.
-        // Its `created` block does not run again, so backfill the current
-        // iterations here. Only active `software_development` roots get the
-        // full set; other roots create an iteration when its pool has work.
-        let backfill = root.as_ref().is_some_and(|root| {
-            root.workflow.as_str() == "software_development"
-                && !matches!(root.state, TaskState::Completed | TaskState::Failed)
-        });
+        // The old software-development iterations are retired with the old
+        // workflow. Only create an iteration when its issue pool has work.
         for spec in ITERATIONS {
-            if !backfill && !pooled.contains(spec.pool) {
+            if !pooled.contains(spec.pool) {
                 continue;
             }
             ensure_iteration_task(

@@ -4,7 +4,7 @@
 //! ordinary tools; the transport can later be replaced by MCP without changing
 //! the agent loop.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -376,6 +376,20 @@ impl FoundryClient {
         .await
     }
 
+    /// The agent account's Git SSH key for Foundry-hosted repositories.
+    pub async fn agent_git_credential(&self, definition_id: Uuid) -> Result<Value, FoundryError> {
+        self.post_scoped(
+            &format!(
+                "{}/api/v1/agent/git-credential",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "definition_id": definition_id }),
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn send_task_operation(
         &self,
         task_id: Uuid,
@@ -538,6 +552,18 @@ impl FoundryClient {
             self.base_url.trim_end_matches('/'),
             self.project_id
         ))
+        .await
+    }
+
+    pub async fn delete_git_merge_request(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.delete_scoped(
+            &format!(
+                "{}/api/v1/projects/{}/git-merge-requests/{id}",
+                self.base_url.trim_end_matches('/'),
+                self.project_id
+            ),
+            None,
+        )
         .await
     }
 
@@ -745,6 +771,195 @@ impl FoundryClient {
         .await
     }
 
+    pub async fn code_tree(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        reference: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/tree?path={}",
+            self.base_url.trim_end_matches('/'),
+            encode_component(path)
+        );
+        if let Some(reference) = reference.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&ref={}", encode_component(reference)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_file(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        reference: Option<&str>,
+        offset: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/file?path={}",
+            self.base_url.trim_end_matches('/'),
+            encode_component(path)
+        );
+        if let Some(reference) = reference.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&ref={}", encode_component(reference)));
+        }
+        if let Some(offset) = offset {
+            url.push_str(&format!("&offset={offset}"));
+        }
+        if let Some(limit) = limit {
+            url.push_str(&format!("&limit={limit}"));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_diff(
+        &self,
+        task_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/diff",
+            self.base_url.trim_end_matches('/')
+        );
+        let mut separator = '?';
+        if let Some(from) = from.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}from={}", encode_component(from)));
+            separator = '&';
+        }
+        if let Some(to) = to.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}to={}", encode_component(to)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn git_merge_request_revisions(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests/{id}/revisions",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    pub async fn git_merge_request_revision_diff(
+        &self,
+        id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/projects/{}/git-merge-requests/{id}/diff-between",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        );
+        let mut separator = '?';
+        if let Some(from) = from.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}from={}", encode_component(from)));
+            separator = '&';
+        }
+        if let Some(to) = to.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}to={}", encode_component(to)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_comments(
+        &self,
+        task_id: Uuid,
+        path: Option<&str>,
+        state: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/comments",
+            self.base_url.trim_end_matches('/')
+        );
+        let mut separator = '?';
+        if let Some(path) = path.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}path={}", encode_component(path)));
+            separator = '&';
+        }
+        if let Some(state) = state.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}state={}", encode_component(state)));
+            separator = '&';
+        }
+        if let Some(scope) = scope.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}scope={}", encode_component(scope)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_comment(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        line: u32,
+        body: &str,
+        reference: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments",
+                self.base_url.trim_end_matches('/')
+            ),
+            json!({
+                "path": path,
+                "line": line,
+                "body": body,
+                "ref": reference,
+            }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_reply(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+        body: &str,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/replies",
+                self.base_url.trim_end_matches('/')
+            ),
+            json!({ "body": body }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_resolve(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/resolve",
+                self.base_url.trim_end_matches('/')
+            ),
+            json!({}),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_close(&self, task_id: Uuid, comment_id: Uuid) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/close",
+                self.base_url.trim_end_matches('/')
+            ),
+            json!({}),
+            None,
+        )
+        .await
+    }
+
     async fn get(&self, url: &str) -> Result<Value, FoundryError> {
         self.get_scoped(url, None).await
     }
@@ -805,6 +1020,19 @@ impl FoundryClient {
             .map_err(|error| FoundryError::Http(error.to_string()))?;
         parse_response(response).await
     }
+}
+
+fn encode_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 async fn parse_response(response: reqwest::Response) -> Result<Value, FoundryError> {

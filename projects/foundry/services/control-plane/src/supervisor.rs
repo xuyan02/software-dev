@@ -410,6 +410,8 @@ fn role_can_start_without_model(role: &str) -> bool {
             | "code_develop:merge_request_creator"
             | "code_develop:tester"
             | "code_develop:merger"
+            | "code_optimization:merger"
+            | "code_optimization:merge_request_creator"
             | "code_develop:finalizer"
             | "integration_test:finalizer"
             | "code_summary_group:merger"

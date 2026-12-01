@@ -4,7 +4,8 @@ use crate::commands::{
 };
 use crate::error::ServiceError;
 use crate::ports::{
-    AccountRepository, ArcheProvisioner, EventSink, ProjectFilter, ProjectRepository,
+    AccountRepository, ArcheProvisioner, EventSink, GitProvisioner, ProjectFilter,
+    ProjectRepository,
 };
 use crate::task::TaskDispatcher;
 use crate::workflow::{WorkflowCatalog, WorkflowLookup};
@@ -40,6 +41,7 @@ pub struct ProjectService<P, A, E> {
     workflows: Arc<dyn WorkflowCatalog>,
     tasks: Arc<dyn TaskDispatcher>,
     arche_repos: Arc<dyn ArcheProvisioner>,
+    git_repos: Option<Arc<dyn GitProvisioner>>,
 }
 
 impl<P, A, E> ProjectService<P, A, E>
@@ -63,7 +65,14 @@ where
             workflows,
             tasks,
             arche_repos,
+            git_repos: None,
         }
+    }
+
+    /// Provision the project's Fornax-hosted Git repository on creation.
+    pub fn with_git_provisioner(mut self, git_repos: Arc<dyn GitProvisioner>) -> Self {
+        self.git_repos = Some(git_repos);
+        self
     }
 
     pub async fn create(
@@ -99,7 +108,8 @@ where
             }
         };
 
-        if command.git_repository.trim().is_empty() {
+        let upstream = command.git_repository.trim().to_string();
+        if upstream.is_empty() && self.git_repos.is_none() {
             return Err(ServiceError::Validation(
                 "git_repository is required".to_string(),
             ));
@@ -107,7 +117,7 @@ where
         let mut project = Project::new(
             command.name,
             command.description,
-            command.git_repository,
+            upstream.clone(),
             account.id,
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
@@ -118,9 +128,27 @@ where
             .filter(|branch| !branch.is_empty())
             .unwrap_or(DEFAULT_BRANCH)
             .to_owned();
+        project.git_upstream = upstream;
         project
             .validate()
             .map_err(|error| ServiceError::Validation(error.to_string()))?;
+
+        // The project works on the Fornax-hosted repository. When an upstream
+        // URL was supplied it is imported in the background; the project stays
+        // unusable until the import finishes.
+        if let Some(git_repos) = &self.git_repos {
+            let url = git_repos
+                .create_repository(project.id, &project.git_upstream, &project.git_branch)
+                .await
+                .map_err(ServiceError::Internal)?;
+            if url.trim().is_empty() {
+                self.remove_provisioned_repository(project.id).await;
+                return Err(ServiceError::Internal(
+                    "Git repository provisioner returned an empty address".to_string(),
+                ));
+            }
+            project.git_repository = url;
+        }
 
         let arche_url = self
             .arche_repos
@@ -129,13 +157,20 @@ where
                 &project.arche_branch,
                 &project.git_repository,
             )
-            .await
-            .map_err(ServiceError::Internal)?;
-        if arche_url.trim().is_empty() {
-            return Err(ServiceError::Internal(
-                "Arche repository provisioner returned an empty address".to_string(),
-            ));
-        }
+            .await;
+        let arche_url = match arche_url {
+            Ok(url) if !url.trim().is_empty() => url,
+            Ok(_) => {
+                self.remove_provisioned_repository(project.id).await;
+                return Err(ServiceError::Internal(
+                    "Arche repository provisioner returned an empty address".to_string(),
+                ));
+            }
+            Err(error) => {
+                self.remove_provisioned_repository(project.id).await;
+                return Err(ServiceError::Internal(error));
+            }
+        };
         project.arche_url = arche_url;
         let now = time::OffsetDateTime::now_utc();
         let mut root = TaskDAO::new(
@@ -171,9 +206,14 @@ where
                 }),
             ),
         ];
-        self.projects
+        if let Err(error) = self
+            .projects
             .insert_with_root(&project, &root, &events)
-            .await?;
+            .await
+        {
+            self.remove_provisioned_repository(project.id).await;
+            return Err(error.into());
+        }
 
         // The project and root Task are committed. Initialization is best
         // effort: the event is durable, so the dispatcher retries it without
@@ -186,6 +226,21 @@ where
             );
         }
         Ok(project)
+    }
+
+    /// Best-effort rollback when project creation fails after the hosted Git
+    /// repository was provisioned.
+    async fn remove_provisioned_repository(&self, project_id: Uuid) {
+        let Some(git_repos) = &self.git_repos else {
+            return;
+        };
+        if let Err(error) = git_repos.remove_repository(project_id).await {
+            tracing::warn!(
+                project_id = %project_id,
+                error = %error,
+                "cannot remove the provisioned Git repository"
+            );
+        }
     }
 
     pub async fn root_workflow_candidates(

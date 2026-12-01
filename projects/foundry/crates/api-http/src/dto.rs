@@ -278,7 +278,9 @@ pub struct CreateProjectRequest {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// Git repository this project works on. Required.
+    /// Upstream repository to import into the project's Fornax-hosted Git
+    /// repository. Empty creates an empty hosted repository.
+    #[serde(default)]
     pub git_repository: String,
     #[serde(default)]
     pub git_branch: Option<String>,

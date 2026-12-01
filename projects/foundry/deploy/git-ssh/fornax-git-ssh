@@ -1,0 +1,72 @@
+#!/bin/sh
+# Forced command for Fornax-hosted Git repositories.
+#
+# The database-backed AuthorizedKeysCommand embeds the repository root and the
+# agent account:
+#   command="/usr/local/bin/fornax-git-ssh '/repos' 'account-id'" ...
+#
+# The client sends one of:
+#   git-upload-pack '/repos/project.git'
+#   git-receive-pack '/repos/project.git'
+
+set -eu
+
+repos_root=${1:-}
+account_id=${2:-}
+if [ -z "$repos_root" ] || [ -z "$account_id" ]; then
+    echo "fornax-git-ssh: missing repository root or account" >&2
+    exit 64
+fi
+
+original=${SSH_ORIGINAL_COMMAND:-}
+case "$original" in
+    "git-upload-pack "*|"git-receive-pack "*) ;;
+    *)
+        echo "fornax-git-ssh: unsupported command" >&2
+        exit 64
+        ;;
+esac
+
+verb=${original%% *}
+rest=${original#* }
+case "$rest" in
+    \'*\' )
+        repo=${rest#\'}
+        repo=${repo%\'}
+        ;;
+    *)
+        repo=$rest
+        ;;
+esac
+
+repo=${repo#/}
+case "$repo" in
+    ""|/*|*..*|*"'"*|*'"'*|*\\*)
+        echo "fornax-git-ssh: invalid repository path" >&2
+        exit 77
+        ;;
+esac
+case "$repo" in
+    *[!A-Za-z0-9._-]*)
+        echo "fornax-git-ssh: invalid repository name" >&2
+        exit 77
+        ;;
+esac
+
+export FORNAX_GIT_SSH=1
+export PATH="/usr/local/bin:/usr/bin:/bin"
+path="$repos_root/$repo"
+# The repositories belong to the operator, not to the service account, so the
+# service account must mark the repository safe for this invocation. The
+# environment is inherited by the repository hooks.
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0="$path"
+case "$verb" in
+    git-upload-pack)
+        exec git upload-pack --strict "$path"
+        ;;
+    git-receive-pack)
+        exec git receive-pack "$path"
+        ;;
+esac

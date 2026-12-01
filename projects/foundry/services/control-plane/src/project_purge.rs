@@ -1,12 +1,13 @@
 //! Permanent project deletion.
 //!
 //! Deleting a project removes its agents, workspaces, logs, capsules, SSH
-//! access, Arche repository and source cache. The database delete is
+//! access, Arche repository, Git repository and source cache. The database delete is
 //! synchronous so the project disappears from the UI immediately; stopping the
 //! remaining processes and removing the filesystem resources run in the
 //! background.
 
 use crate::arche_ssh::ArcheSsh;
+use crate::git_ssh::GitSsh;
 use crate::supervisor::AgentSupervisor;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_api_http::ProjectPurger as ProjectPurgerPort;
@@ -14,7 +15,7 @@ use foundry_app::{ProjectUseCases, ServiceError};
 use foundry_domain::{Actor, AgentDefinition};
 use foundry_shared::AgentLogFiles;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +28,7 @@ pub struct ProjectPurger {
     design_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
+    git_ssh: Arc<GitSsh>,
     foundry_dir: PathBuf,
 }
 
@@ -38,6 +40,7 @@ impl ProjectPurger {
         design_root: PathBuf,
         agent_logs: Arc<AgentLogFiles>,
         arche_ssh: Arc<ArcheSsh>,
+        git_ssh: Arc<GitSsh>,
     ) -> Self {
         Self {
             projects,
@@ -46,6 +49,7 @@ impl ProjectPurger {
             design_root,
             agent_logs,
             arche_ssh,
+            git_ssh,
             foundry_dir: foundry_shared::default_foundry_dir(),
         }
     }
@@ -77,6 +81,7 @@ impl ProjectPurger {
             design_root: self.design_root.clone(),
             agent_logs: Arc::clone(&self.agent_logs),
             arche_ssh: Arc::clone(&self.arche_ssh),
+            git_ssh: Arc::clone(&self.git_ssh),
             foundry_dir: self.foundry_dir.clone(),
             project_id,
             definitions,
@@ -119,6 +124,7 @@ struct PurgeCleanup {
     design_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
+    git_ssh: Arc<GitSsh>,
     foundry_dir: PathBuf,
     project_id: Uuid,
     definitions: Vec<AgentDefinition>,
@@ -129,6 +135,7 @@ impl PurgeCleanup {
     async fn run(self) {
         self.wait_for_agents().await;
         self.remove_arche();
+        self.remove_git_repository().await;
         self.remove_source_cache();
         for definition in &self.definitions {
             self.remove_workspace(definition);
@@ -140,14 +147,14 @@ impl PurgeCleanup {
 
     async fn wait_for_agents(&self) {
         for (id, pid) in &self.pids {
-            for _ in 0..50 {
-                if !process_alive(*pid) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_until_stopped(*pid).await;
+            if process_alive(*pid) {
+                tracing::warn!(agent_id = %id, pid, "agent did not stop during project cleanup; killing");
+                kill_force(*pid);
+                wait_until_stopped(*pid).await;
             }
             if process_alive(*pid) {
-                tracing::warn!(agent_id = %id, pid, "agent did not stop during project cleanup");
+                tracing::warn!(agent_id = %id, pid, "agent survived SIGKILL during project cleanup");
             }
         }
     }
@@ -164,6 +171,16 @@ impl PurgeCleanup {
             Err(error) => {
                 tracing::warn!(path = %repo.display(), %error, "cannot remove Arche repository")
             }
+        }
+    }
+
+    async fn remove_git_repository(&self) {
+        if let Err(error) = self.git_ssh.remove_project(self.project_id).await {
+            tracing::warn!(
+                project_id = %self.project_id,
+                %error,
+                "cannot remove Git repository"
+            );
         }
     }
 
@@ -191,8 +208,16 @@ impl PurgeCleanup {
     }
 
     fn remove_workspace(&self, definition: &AgentDefinition) {
-        let workspace = foundry_shared::default_agent_workspace_dir(&definition.id.to_string())
-            .join(self.project_id.to_string());
+        let workspace = foundry_shared::default_agent_workspace_dir(&definition.id.to_string());
+        let root = self.foundry_dir.join("workspaces");
+        if !workspace.starts_with(&root) {
+            tracing::warn!(
+                path = %workspace.display(),
+                root = %root.display(),
+                "refusing to remove agent workspace outside root"
+            );
+            return;
+        }
         match std::fs::remove_dir_all(&workspace) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -284,11 +309,40 @@ impl PurgeCleanup {
                 "cannot revoke agent SSH access"
             );
         }
+        if let Err(error) = self.git_ssh.revoke_account(definition.account_id).await {
+            tracing::warn!(
+                account_id = %definition.account_id,
+                %error,
+                "cannot revoke agent Git SSH access"
+            );
+        }
     }
 }
 
+async fn wait_until_stopped(pid: i32) {
+    for _ in 0..50 {
+        if !process_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn kill_force(pid: i32) {
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status();
+}
+
 fn process_alive(pid: i32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map(|status| {
+            !status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains('Z'))
+        })
+        .unwrap_or(false)
 }
 
 #[async_trait::async_trait]

@@ -504,6 +504,10 @@ impl PostgresStore {
                    join tasks dep on dep.id = d.depends_on_task_id \
                    where d.task_id = t.id and dep.state <> 'completed' \
                ) \
+               and not exists ( \
+                   select 1 from project_git_import i \
+                   where i.project_id = t.project_id and i.state <> 'ready' \
+               ) \
              order by t.created_at",
         )
         .bind(project_id)

@@ -49,9 +49,11 @@ git -c http.extraHeader="Authorization: Bearer <token>" \
 
 ## 存储
 
-- 网关根目录默认是 `<arche_root>/git`；
-- 可用环境变量 `FOUNDRY_GIT_GATEWAY_ROOT` 覆盖；
-- 每个项目一个 bare repository：`<root>/<project-id>.git`。
+- 网关根目录固定为 `~/.foundry/git`；
+- 每个项目一个 bare repository：`<root>/<project-id>.git`；
+- 创建项目时立即创建该仓库。表单填写的上游地址保存在 `git_upstream` 并
+  配置为 `origin`；后台只拉取 `git_branch` 指定的分支，进度写入
+  `project_git_import`，完成前项目不对外提供工作流程能力。
 
 ## 批准后的上游交付
 

@@ -14,15 +14,15 @@ use foundry_adapter_postgres::{
 use foundry_agent_runtime::{
     AgentCreateForRoleTool, AgentRunRequest, AgentRuntime, AgentTemplatesListTool, AgentsListTool,
     ArchitectureDesignPoolBatchTool, ArtifactLogsTool, ArtifactStartTool, ArtifactStatusTool,
-    ArtifactStopTool, BrowserTool, DesignPoolBatchTool, DesktopInputTool, DesktopScreenshotTool,
-    DetailedDesignPoolBatchTool, DeterministicMode, DevelopmentPoolBatchTool, EditFileTool,
-    FoundryClient, GitMergeRequestTool, InteractionPoolBatchTool, IssueCommentTool,
-    IssueCreateTool, IssueGetTool, IssueListTool, IssueTransitionTool, IssueTriageBatchTool,
-    IssueTriageResultTool, MergeRequestTool, ProjectTool, ReadFileTool, ReadImageTool,
-    RequirementsPoolBatchTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
-    TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool, TaskChildrenTool,
-    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskLinksListTool,
-    TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
+    ArtifactStopTool, BrowserTool, CodeTool, DesignPoolBatchTool, DesktopInputTool,
+    DesktopScreenshotTool, DetailedDesignPoolBatchTool, DeterministicMode,
+    DevelopmentPoolBatchTool, EditFileTool, FoundryClient, GitMergeRequestTool,
+    InteractionPoolBatchTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
+    IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, MergeRequestTool,
+    ProjectTool, ReadFileTool, ReadImageTool, RequirementsPoolBatchTool, Shell, ShellOutput,
+    ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool,
+    TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool,
+    TaskLinksListTool, TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
     TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool,
     TriggerListTool, VisualPoolBatchTool, WriteFileTool, compose_system_prompt,
 };
@@ -155,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
     let shell = if definition.shell {
         let shell = create_shell(&config, capsule_profile).await?;
         install_arche_credential(&config, &definition, &shell).await?;
+        install_git_credential(&config, &definition, &shell).await?;
         Some(shell)
     } else {
         None
@@ -207,6 +208,10 @@ async fn create_shell(
 const RUNTIME_DIR: &str = "/run/foundry";
 const ARCHE_KEY_PATH: &str = "/run/foundry/arche_key";
 const ARCHE_KNOWN_HOSTS_PATH: &str = "/run/foundry/arche_known_hosts";
+const GIT_KEY_PATH: &str = "/run/foundry/git_key";
+const GIT_PUBLIC_KEY_PATH: &str = "/run/foundry/git_key.pub";
+const GIT_KNOWN_HOSTS_PATH: &str = "/run/foundry/git_known_hosts";
+const GIT_URL_PATH: &str = "/run/foundry/git_url";
 const GIT_CREDENTIALS_PATH: &str = "/run/foundry/git-credentials";
 
 /// Install the account's Arche SSH key once, for the shell's lifetime.
@@ -305,17 +310,118 @@ async fn install_arche_credential(
     Ok(())
 }
 
+/// Install the agent's Git SSH key for Fornax-hosted repositories.
+async fn install_git_credential(
+    config: &Config,
+    definition: &AgentDefinition,
+    shell: &Arc<dyn Shell>,
+) -> anyhow::Result<()> {
+    let client = FoundryClient::new(
+        &config.foundry_url,
+        &config.foundry_token,
+        definition.project_id.to_string(),
+    );
+    let credential = client
+        .agent_git_credential(definition.id)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot fetch Git credential: {error}"))?;
+    let private_key = credential
+        .get("private_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no private key"))?;
+    let public_key = credential
+        .get("public_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no public key"))?;
+    let known_hosts = credential
+        .get("known_hosts")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no known_hosts"))?;
+    let url = credential
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    shell_ok(
+        shell,
+        format!("mkdir -p {RUNTIME_DIR} && chmod 700 {RUNTIME_DIR}"),
+    )
+    .await?;
+    upload_text(
+        shell,
+        GIT_KEY_PATH,
+        &format!("{}\n", private_key.trim_end()),
+    )
+    .await?;
+    upload_text(
+        shell,
+        GIT_PUBLIC_KEY_PATH,
+        &format!("{}\n", public_key.trim_end()),
+    )
+    .await?;
+    upload_text(shell, GIT_KNOWN_HOSTS_PATH, known_hosts).await?;
+    shell_ok(
+        shell,
+        format!(
+            "chmod 600 {} {} && chmod 644 {}",
+            shell_quote(GIT_KEY_PATH),
+            shell_quote(GIT_KNOWN_HOSTS_PATH),
+            shell_quote(GIT_PUBLIC_KEY_PATH),
+        ),
+    )
+    .await?;
+    if let Some(url) = url {
+        upload_text(shell, GIT_URL_PATH, &format!("{url}\n")).await?;
+        shell_ok(shell, format!("chmod 644 {}", shell_quote(GIT_URL_PATH))).await?;
+    }
+
+    if let Some((host, user, port)) = url.and_then(ssh_target) {
+        let mut block = format!(
+            "# >>> fornax-git\nMatch host {host} user {user}\n  IdentityFile {key}\n  UserKnownHostsFile {known}\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n",
+            key = GIT_KEY_PATH,
+            known = GIT_KNOWN_HOSTS_PATH,
+        );
+        if port != 22 {
+            block.push_str(&format!("  Port {port}\n"));
+        }
+        block.push_str("# <<< fornax-git\n");
+        shell_ok(
+            shell,
+            format!(
+                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/config && chmod 600 ~/.ssh/config && \
+                 sed -i '/^# >>> fornax-git$/,/^# <<< fornax-git$/d' ~/.ssh/config && \
+                 printf '%s' {} >> ~/.ssh/config",
+                shell_quote(&block)
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn ssh_target(url: &str) -> Option<(String, String, u16)> {
-    let rest = url.strip_prefix("ssh://")?;
-    let (authority, _) = rest.split_once('/')?;
-    let (user, host_port) = authority
-        .rsplit_once('@')
-        .unwrap_or(("foundry-arche", authority));
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().ok()?),
-        None => (host_port, 22),
-    };
-    Some((host.to_owned(), user.to_owned(), port))
+    if let Some(rest) = url.strip_prefix("ssh://") {
+        let (authority, _) = rest.split_once('/')?;
+        let (user, host_port) = authority
+            .rsplit_once('@')
+            .unwrap_or(("foundry-arche", authority));
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (host_port, 22),
+        };
+        return Some((host.to_owned(), user.to_owned(), port));
+    }
+
+    let (user_host, _) = url.split_once(':')?;
+    let (user, host) = user_host.rsplit_once('@')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_owned(), user.to_owned(), 22))
 }
 
 const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -1731,6 +1837,10 @@ fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
         "code_develop:merge_request_creator" => Some(DeterministicMode::CodeMergeRequestCreator),
         "code_develop:tester" => Some(DeterministicMode::CodeTester),
         "code_develop:merger" => Some(DeterministicMode::CodeMerger),
+        "code_optimization:merger" => Some(DeterministicMode::CodeOptimizationMerger),
+        "code_optimization:merge_request_creator" => {
+            Some(DeterministicMode::CodeOptimizationMergeRequestCreator)
+        }
         "code_summary_group:merger" => Some(DeterministicMode::CodeSummaryMerger),
         "design_consistency_maintenance:scanner" => {
             Some(DeterministicMode::DesignConsistencyScanner)
@@ -1898,6 +2008,9 @@ fn build_tools(
             "git_merge_request" => {
                 let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
             }
+            "code" => {
+                let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
+            }
             "artifact_start" => {
                 let shell = shell
                     .clone()
@@ -1982,6 +2095,8 @@ mod tests {
             "code_develop:merge_request_creator",
             "code_develop:tester",
             "code_develop:merger",
+            "code_optimization:merger",
+            "code_optimization:merge_request_creator",
             "code_summary_group:merger",
             "design_consistency_maintenance:scanner",
             "design_iteration:dispatcher",

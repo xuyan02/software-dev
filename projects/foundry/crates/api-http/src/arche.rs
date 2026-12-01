@@ -26,6 +26,7 @@ const SOURCE_MAX_LINES: u32 = 600;
 pub struct ArcheAccess {
     root: PathBuf,
     cache_root: Option<PathBuf>,
+    git_root: Option<PathBuf>,
     git_lock: Arc<Mutex<()>>,
 }
 
@@ -36,8 +37,15 @@ impl ArcheAccess {
         Self {
             root: root.into(),
             cache_root,
+            git_root: None,
             git_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Where Fornax keeps the project's hosted Git repositories.
+    pub fn with_git_root(mut self, git_root: impl Into<PathBuf>) -> Self {
+        self.git_root = Some(git_root.into());
+        self
     }
 
     pub async fn branches(&self, project: &Project) -> Result<Vec<String>, String> {
@@ -175,7 +183,17 @@ impl ArcheAccess {
     }
 
     fn ensure_source(&self, project: &Project, commit: &str) -> Result<PathBuf, String> {
-        if project.git_repository.trim().is_empty() {
+        // The project works on the Fornax-hosted repository. Clone it straight
+        // from disk; only projects without a hosted repository fall back to the
+        // upstream URL.
+        let source = self
+            .git_root
+            .as_ref()
+            .map(|root| root.join(format!("{}.git", project.id)))
+            .filter(|path| path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| project.git_repository.trim().to_string());
+        if source.is_empty() {
             return Err("项目没有配置 Git 仓库".to_string());
         }
         let cache_root = self
@@ -203,7 +221,7 @@ impl ArcheAccess {
                     "--bare",
                     "--quiet",
                     "--",
-                    project.git_repository.trim(),
+                    &source,
                     &dir.to_string_lossy(),
                 ],
             )?;

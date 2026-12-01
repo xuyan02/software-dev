@@ -21,6 +21,7 @@ use std::sync::RwLock;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod code_comment;
 mod git_merge_request;
 mod merge_request;
 mod task;
@@ -49,8 +50,11 @@ pub struct InMemoryStore {
         RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestCheckDAO>>,
     pub(crate) git_merge_request_diffs:
         RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestDiffDAO>>,
+    pub(crate) git_merge_request_revisions: RwLock<Vec<foundry_domain::GitMergeRequestRevisionDAO>>,
     pub(crate) triggers: RwLock<Vec<foundry_domain::Trigger>>,
     pub(crate) trigger_runs: RwLock<Vec<foundry_domain::TriggerRun>>,
+    pub(crate) code_comments: RwLock<HashMap<Uuid, foundry_domain::CodeCommentDAO>>,
+    pub(crate) code_comment_replies: RwLock<HashMap<Uuid, foundry_domain::CodeCommentReplyDAO>>,
     quality: RwLock<HashMap<Uuid, ProjectQuality>>,
     quality_history: RwLock<Vec<ProjectQualityHistory>>,
 }
@@ -66,6 +70,14 @@ impl InMemoryStore {
 
     pub fn account_count(&self) -> usize {
         self.accounts.read().expect("lock poisoned").len()
+    }
+
+    pub(crate) fn account_by_id(&self, id: Uuid) -> Option<Account> {
+        self.accounts
+            .read()
+            .expect("lock poisoned")
+            .get(&id)
+            .cloned()
     }
 
     pub fn project_count(&self) -> usize {

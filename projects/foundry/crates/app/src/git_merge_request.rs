@@ -8,8 +8,8 @@ use crate::{RepoError, ServiceError};
 use async_trait::async_trait;
 use foundry_domain::{
     GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDetail, GitMergeRequestDiffDAO,
-    GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO, GitReviewThread,
-    GitReviewThreadDAO, GitReviewThreadStatus,
+    GitMergeRequestRevisionDAO, GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO,
+    GitReviewThread, GitReviewThreadDAO, GitReviewThreadStatus,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +33,42 @@ pub trait GitMergeRequestRepository: Send + Sync {
     ) -> Result<Option<GitMergeRequestDAO>, RepoError>;
 
     async fn list(&self, project_id: Uuid) -> Result<Vec<GitMergeRequestDAO>, RepoError>;
+
+    /// Delete the merge request and its threads/checks/diff.
+    async fn delete(&self, project_id: Uuid, id: Uuid) -> Result<bool, RepoError>;
+
+    /// Append the next revision for a merge request.
+    async fn append_revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        base_commit: &str,
+        head_commit: &str,
+        patch: &str,
+        now: OffsetDateTime,
+    ) -> Result<GitMergeRequestRevisionDAO, RepoError>;
+
+    async fn list_revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, RepoError>;
+
+    async fn revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, RepoError>;
+
+    /// Fill the patch of the revision whose head matches, if one exists.
+    async fn set_revision_patch(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        head_commit: &str,
+        patch: &str,
+    ) -> Result<bool, RepoError>;
 
     async fn update_head(
         &self,
@@ -216,6 +252,19 @@ impl GitMergeRequestService {
                     self.repository
                         .outdate_threads(project_id, existing.id, command.head_commit.trim())
                         .await?;
+                    if existing.head_commit != command.head_commit.trim() {
+                        let _ = self
+                            .repository
+                            .append_revision(
+                                project_id,
+                                existing.id,
+                                command.base_commit.trim(),
+                                command.head_commit.trim(),
+                                "",
+                                now,
+                            )
+                            .await;
+                    }
                     return self.get(project_id, existing.id).await;
                 }
             }
@@ -240,7 +289,35 @@ impl GitMergeRequestService {
         };
         merge_request.validate().map_err(ServiceError::Validation)?;
         self.repository.insert(&merge_request).await?;
+        let _ = self
+            .repository
+            .append_revision(
+                project_id,
+                merge_request.id,
+                &merge_request.base_commit,
+                &merge_request.head_commit,
+                "",
+                now,
+            )
+            .await;
         Ok(merge_request)
+    }
+
+    pub async fn revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, ServiceError> {
+        Ok(self.repository.list_revisions(project_id, id).await?)
+    }
+
+    pub async fn revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, ServiceError> {
+        Ok(self.repository.revision(project_id, id, revision).await?)
     }
 
     pub async fn get(
@@ -264,6 +341,14 @@ impl GitMergeRequestService {
 
     pub async fn list(&self, project_id: Uuid) -> Result<Vec<GitMergeRequestDAO>, ServiceError> {
         Ok(self.repository.list(project_id).await?)
+    }
+
+    /// Delete a merge request and everything attached to it.
+    pub async fn delete(&self, project_id: Uuid, id: Uuid) -> Result<(), ServiceError> {
+        if !self.repository.delete(project_id, id).await? {
+            return Err(ServiceError::not_found("git merge request", id));
+        }
+        Ok(())
     }
 
     /// Refresh the base/head commits after a rebase or new push. File/line
@@ -305,6 +390,19 @@ impl GitMergeRequestService {
         self.repository
             .outdate_threads(project_id, id, &head_commit)
             .await?;
+        if merge_request.head_commit != head_commit {
+            let _ = self
+                .repository
+                .append_revision(
+                    project_id,
+                    id,
+                    &base_commit,
+                    &head_commit,
+                    "",
+                    OffsetDateTime::now_utc(),
+                )
+                .await;
+        }
         self.get(project_id, id).await
     }
 
@@ -550,6 +648,23 @@ impl GitMergeRequestService {
             created_at: OffsetDateTime::now_utc(),
         };
         self.repository.save_diff(&diff).await?;
+        if !self
+            .repository
+            .set_revision_patch(project_id, id, &diff.head_commit, &diff.patch)
+            .await?
+        {
+            let _ = self
+                .repository
+                .append_revision(
+                    project_id,
+                    id,
+                    &diff.base_commit,
+                    &diff.head_commit,
+                    &diff.patch,
+                    diff.created_at,
+                )
+                .await;
+        }
         Ok(diff)
     }
 

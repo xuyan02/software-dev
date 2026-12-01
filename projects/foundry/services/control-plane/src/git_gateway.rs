@@ -272,8 +272,12 @@ async fn handle(
     cgi_response(&output.stdout)
 }
 
-async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String> {
-    let repo = root.join(format!("{project_id}.git"));
+pub(crate) fn repo_path(root: &FsPath, project_id: Uuid) -> PathBuf {
+    root.join(format!("{project_id}.git"))
+}
+
+pub(crate) async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String> {
+    let repo = repo_path(root, project_id);
     if !repo.exists() {
         tokio::fs::create_dir_all(root)
             .await
@@ -291,7 +295,7 @@ async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String>
     write_hook(
         &repo,
         "pre-receive",
-        "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/for/*) ;;\n    *) echo \"only refs/for/* pushes are allowed\" >&2; exit 1 ;;\n  esac\ndone\n",
+        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$FORNAX_GIT_SSH\" = \"1\" ]; then\n    case \"$ref\" in\n      refs/heads/*) ;;\n      *) echo \"SSH pushes may only update branches\" >&2; exit 1 ;;\n    esac\n  else\n    case \"$ref\" in\n      refs/for/*) ;;\n      *) echo \"only refs/for/* pushes are allowed\" >&2; exit 1 ;;\n    esac\n  fi\ndone\n",
     )
     .await?;
     write_hook(

@@ -451,6 +451,7 @@ fn builtin_definitions_parse_validate_and_round_trip() {
             "autonomous_software_development",
             "code_audit",
             "code_develop",
+            "code_optimization",
             "code_summary_group",
             "cohesion_inspection",
             "consistency_inspection",
@@ -2222,35 +2223,73 @@ fn maintenance_development_starts_in_running() {
 }
 
 #[test]
-fn software_development_creates_direct_children() {
+fn software_development_is_a_passive_root() {
+    // The old software-development flow is retired. The root task only holds
+    // the project; a manual trigger creates code-optimization tasks.
     let workflow = builtin("software_development");
     let parent = task("software_development", TaskState::Pending, None);
     let state = aggregate(parent, vec![], vec![], vec![]);
     let created = apply(&workflow, state, TaskEvent::Created, now()).unwrap();
     assert_eq!(created.task.stage.as_deref(), Some("running"));
     assert_eq!(created.task.state, TaskState::InProgress);
-    assert_eq!(created.issues.len(), 1);
-    let children = created
-        .children
-        .iter()
-        .map(|child| child.task.workflow.as_str())
-        .collect::<Vec<_>>();
-    for workflow in [
-        "goal_clarification",
-        "requirements_iteration",
-        "interaction_design_iteration",
-        "visual_design_iteration",
-        "architecture_design_iteration",
-        "detailed_design_iteration",
-        "development_iteration",
-        "test_iteration",
-        "triage",
-    ] {
-        assert!(
-            children.contains(&workflow),
-            "missing direct child {workflow}: {children:?}"
-        );
-    }
+    assert!(created.issues.is_empty());
+    assert!(created.children.is_empty());
+}
+
+#[test]
+fn code_optimization_reviews_route_back_to_development() {
+    let workflow = builtin("code_optimization");
+    let leaf = task("code_optimization", TaskState::Pending, None);
+    let task_id = leaf.id;
+    let mr_creator = Uuid::now_v7();
+    let developer = Uuid::now_v7();
+    let l2 = Uuid::now_v7();
+    let l3 = Uuid::now_v7();
+    let l4 = Uuid::now_v7();
+    let l5 = Uuid::now_v7();
+    let acceptor = Uuid::now_v7();
+    let merger = Uuid::now_v7();
+    let state = aggregate(
+        leaf,
+        vec![
+            actor(task_id, "merge_request_creator", mr_creator, false),
+            actor(task_id, "developer", developer, false),
+            actor(task_id, "l2_reviewer", l2, false),
+            actor(task_id, "l3_reviewer", l3, false),
+            actor(task_id, "l4_reviewer", l4, false),
+            actor(task_id, "l5_reviewer", l5, false),
+            actor(task_id, "acceptor", acceptor, false),
+            actor(task_id, "merger", merger, false),
+        ],
+        vec![],
+        vec![],
+    );
+    let created = apply(&workflow, state, TaskEvent::Created, now()).unwrap();
+    assert_eq!(created.task.stage.as_deref(), Some("merge_request"));
+    let created = operation(&workflow, aggregate_of(created), "created", mr_creator);
+    assert_eq!(created.task.stage.as_deref(), Some("l2_review"));
+
+    // A failed L2 review sends the task back to development. The reviewer is
+    // not the only authorized role; the engine checks the operation roles.
+    let rejected = operation(&workflow, aggregate_of(created), "rejected", l2);
+    assert_eq!(rejected.task.stage.as_deref(), Some("develop"));
+
+    let state = operation(&workflow, aggregate_of(rejected), "completed", developer);
+    assert_eq!(state.task.stage.as_deref(), Some("l2_review"));
+
+    let state = operation(&workflow, aggregate_of(state), "approved", l2);
+    assert_eq!(state.task.stage.as_deref(), Some("l3_review"));
+    let state = operation(&workflow, aggregate_of(state), "approved", l3);
+    assert_eq!(state.task.stage.as_deref(), Some("l4_review"));
+    let state = operation(&workflow, aggregate_of(state), "approved", l4);
+    assert_eq!(state.task.stage.as_deref(), Some("l5_review"));
+    let state = operation(&workflow, aggregate_of(state), "approved", l5);
+    assert_eq!(state.task.stage.as_deref(), Some("human_review"));
+    let state = operation(&workflow, aggregate_of(state), "approved", acceptor);
+    assert_eq!(state.task.stage.as_deref(), Some("merge"));
+    let merged = operation(&workflow, aggregate_of(state), "merged", merger);
+    assert_eq!(merged.task.state, TaskState::Completed);
+    assert_eq!(merged.task.result, Some(TaskResult::new("completed")));
 }
 
 #[test]

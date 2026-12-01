@@ -46,6 +46,20 @@ impl GitDelivery for GitDeliveryService {
                 repo.display()
             ));
         }
+        // No upstream: the hosted repository is the only copy, so move the
+        // target branch directly.
+        if repository.trim().is_empty() {
+            update_target_branch(
+                &repo,
+                &merge_request.target_branch,
+                &merge_request.head_commit,
+            )
+            .await?;
+            return Ok(DeliveryOutcome {
+                merge_commit: merge_request.head_commit.clone(),
+                url: None,
+            });
+        }
         let branch = format!("foundry/mr/{}", merge_request.id);
         match provider(repository) {
             Provider::GitHub { owner, repo: name } => {
@@ -294,6 +308,29 @@ impl GitDeliveryService {
     }
 }
 
+async fn update_target_branch(repo: &Path, branch: &str, head: &str) -> Result<(), String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            repo.to_string_lossy().as_ref(),
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            head,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git update-ref failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 async fn push(repo: &Path, url: &str, head: &str, branch: &str) -> Result<(), String> {
     let output = Command::new("git")
         .args([
@@ -495,6 +532,71 @@ mod delivery_tests {
         )
         .trim()
         .to_string();
+        assert_eq!(actual, head);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delivery_without_upstream_updates_the_hosted_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+
+        git(source.path(), &["init", "-b", "main"]);
+        git(source.path(), &["config", "user.email", "test@example.com"]);
+        git(source.path(), &["config", "user.name", "Test"]);
+        std::fs::write(source.path().join("README.md"), "hello\n").unwrap();
+        git(source.path(), &["add", "README.md"]);
+        git(source.path(), &["commit", "-m", "initial"]);
+        let head = String::from_utf8_lossy(&git(source.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let project_id = Uuid::now_v7();
+        let gateway = root.path().join(format!("{project_id}.git"));
+        git(
+            root.path(),
+            &["init", "--bare", gateway.to_string_lossy().as_ref()],
+        );
+        let pushed = git(
+            source.path(),
+            &[
+                "push",
+                gateway.to_string_lossy().as_ref(),
+                "HEAD:refs/for/main",
+            ],
+        );
+        assert!(
+            pushed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pushed.stderr)
+        );
+
+        let now = OffsetDateTime::now_utc();
+        let merge_request = GitMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            task_id: None,
+            title: "Deliver".to_string(),
+            description: String::new(),
+            source_branch: "refs/for/main".to_string(),
+            target_branch: "main".to_string(),
+            base_commit: head.clone(),
+            head_commit: head.clone(),
+            status: GitMergeRequestStatus::Open,
+            created_by: Uuid::now_v7(),
+            created_at: now,
+            updated_at: now,
+            approved_by: Some(Uuid::now_v7()),
+            approved_at: Some(now),
+            merge_commit: None,
+        };
+        let delivery = GitDeliveryService::new(root.path().to_path_buf(), None, None);
+        let outcome = delivery.deliver("", &merge_request).await.unwrap();
+        assert_eq!(outcome.merge_commit, head);
+        assert!(outcome.url.is_none());
+        let actual =
+            String::from_utf8_lossy(&git(&gateway, &["rev-parse", "refs/heads/main"]).stdout)
+                .trim()
+                .to_string();
         assert_eq!(actual, head);
     }
 }

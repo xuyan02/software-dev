@@ -33,6 +33,10 @@ const SKILLS: &[Skill] = &[
         prompt: include_str!("../skills/code-summary.md"),
     },
     Skill {
+        id: "code-optimization",
+        prompt: include_str!("../skills/code-optimization.md"),
+    },
+    Skill {
         id: "design-consistency",
         prompt: include_str!("../skills/design-consistency.md"),
     },

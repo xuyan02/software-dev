@@ -10,7 +10,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 |---|---|---|---|
 | `empty` | Empty (no-op) | 不声明阶段和角色；用于测试和空 Task | 已实现 |
 | `project` | Project lifecycle | 旧项目生命周期模板（不再是根流程） | 已实现 |
-| `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
+| `software_development` | Software development | 暂时废弃的旧根流程：现在只保留一个被动的根任务；项目唯一的触发器是手工执行的代码优化触发器 | 已简化 |
 | `feedback_cycle` | Continuous feedback cycle | 并行审计需求、技术设计、代码、测试和产品试用，去重后转成后续 Issue | 已实现 |
 | `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirement_design` 任务；任务 finalizer 向下游交互池交 Issue | 已实现 |
 | `requirement_design` | Requirement design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；每个 reviewer 只守自己的等级 | 已实现 |
@@ -47,6 +47,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `issue_triage` | Issue triage | 分诊 Issue、判断根因、创建设计/开发任务 | 已实现 |
 | `design_change` | Design change | 分析设计影响、修改设计空间、设计审查 | 已实现 |
 | `code_develop` | Code development | Develop → test → Git MR → L2/L3/L4/L5 reviewers → human review → merge → finalize → cleanup | 已实现 |
+| `code_optimization` | 代码优化 | 确定性 MR Creator 先建任务分支和空 MR；L2 → L3 → L4 → L5 审查，打回回到 develop；reviewer 只用 `code` 工具在线读代码和评论，人工批准 MR 后由确定性 merger 合入 | 已实现 |
 | `style_inspection` | Code style inspection | 检查现有代码风格并上报 Issue | 已实现 |
 | `logic_inspection` | Code logic inspection | 检查现有代码逻辑并上报 Issue | 已实现 |
 | `cohesion_inspection` | Code cohesion inspection | 检查内聚/耦合并上报 Issue | 已实现 |
@@ -61,7 +62,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 ## 自主生产线与人工角色
 
 - 项目只能由人类账户创建；智能体不能创建项目。
-- `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊。澄清、需求设计、交互设计、视觉设计、架构设计、详细设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
+- `software_development` 现在是被动的根流程：只保留根任务，不再自动创建需求/设计/开发/测试迭代。项目就绪时只增加一个手工触发的 `code_optimization` 触发器；人工运行后创建代码优化任务，执行 L2-L5 审查、开发、人工审批和合入。
 - `autonomous_software_development` 保留为早期完整生命周期实现；`maintenance_development` 用于只需长期维护的项目。
 - 人类只承担三类工作：创建项目、回答澄清、审批。其他撰写、实现、评审、测试、合入、发布均由平台 Agent 执行。
 - 项目设置中的“跳过所有人工审批”开启后，所有人类审批阶段自动通过，包括设计空间合并请求：
