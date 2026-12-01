@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -179,22 +180,26 @@ impl CommentStore {
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
         let mut comments = self.load()?;
+        let mut alive = vec![true; comments.len()];
+        let mut index = MergeIndex::new(&comments);
         for mut remote in incoming {
-            if let Some(index) = comments
-                .iter()
-                .position(|comment| same_comment(comment, &remote))
-            {
-                comments.remove(index);
+            if let Some(position) = index.find_same(&comments, &alive, &remote) {
+                alive[position] = false;
+                index.forget(position, &comments[position]);
             }
-            if let Some(index) = comments.iter().position(|comment| comment.id == remote.id) {
+            if let Some(position) = index.find_id(&comments, &alive, remote.id) {
                 if remote_authoritative {
-                    comments[index].id = next_id(&comments);
+                    let new_id = index.next_id();
+                    index.renumber(&mut comments, position, new_id);
                 } else {
-                    remote.id = next_id(&comments);
+                    remote.id = index.next_id();
                 }
             }
+            index.add(comments.len(), &remote);
             comments.push(remote);
+            alive.push(true);
         }
+        let comments = compact(comments, alive);
         self.save(&comments)?;
         Ok(encode_comments(&comments))
     }
@@ -205,18 +210,20 @@ impl CommentStore {
     pub fn merge_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
         let mut comments = self.load()?;
+        let mut alive = vec![true; comments.len()];
+        let mut index = MergeIndex::new(&comments);
         for mut remote in incoming {
-            if comments
-                .iter()
-                .any(|comment| same_comment(comment, &remote))
-            {
+            if index.find_same(&comments, &alive, &remote).is_some() {
                 continue;
             }
-            if comments.iter().any(|comment| comment.id == remote.id) {
-                remote.id = next_id(&comments);
+            if index.find_id(&comments, &alive, remote.id).is_some() {
+                remote.id = index.next_id();
             }
+            index.add(comments.len(), &remote);
             comments.push(remote);
+            alive.push(true);
         }
+        let comments = compact(comments, alive);
         self.save(&comments)?;
         Ok(encode_comments(&comments))
     }
@@ -235,6 +242,129 @@ impl CommentStore {
     fn save(&self, comments: &[Comment]) -> Result<()> {
         write_atomic(&self.path, &encode_comments(comments), &self.tmp)
     }
+}
+
+/// Position index used while merging a remote comment snapshot.
+///
+/// Both merges used to scan the whole local store for every incoming comment
+/// (`position(..)` for a duplicate and another `position(..)` plus a full
+/// `next_id` recount for an ID collision). Review-heavy stores hold thousands of
+/// comments, which made a merge quadratic in the store size. The index keeps the
+/// same results with hash lookups: identity hashes and IDs point at live
+/// positions, and the live IDs stay in a tree so `next_id` is still the maximum
+/// assigned ID plus one.
+struct MergeIndex {
+    /// Positions keyed by [`identity_hash`], in insertion order.
+    identities: HashMap<u64, Vec<usize>>,
+    /// Positions keyed by comment ID.
+    ids: HashMap<u64, Vec<usize>>,
+    /// Number of live comments per ID; the largest key drives `next_id`.
+    live_ids: BTreeMap<u64, usize>,
+}
+
+impl MergeIndex {
+    fn new(comments: &[Comment]) -> Self {
+        let mut index = Self {
+            identities: HashMap::new(),
+            ids: HashMap::new(),
+            live_ids: BTreeMap::new(),
+        };
+        for (position, comment) in comments.iter().enumerate() {
+            index.add(position, comment);
+        }
+        index
+    }
+
+    fn add(&mut self, position: usize, comment: &Comment) {
+        self.identities
+            .entry(identity_hash(comment))
+            .or_default()
+            .push(position);
+        self.ids.entry(comment.id).or_default().push(position);
+        *self.live_ids.entry(comment.id).or_default() += 1;
+    }
+
+    /// Drop the comment at `position` from the index without moving positions.
+    fn forget(&mut self, position: usize, comment: &Comment) {
+        remove_position(&mut self.identities, identity_hash(comment), position);
+        remove_position(&mut self.ids, comment.id, position);
+        if let Some(count) = self.live_ids.get_mut(&comment.id) {
+            *count -= 1;
+            if *count == 0 {
+                self.live_ids.remove(&comment.id);
+            }
+        }
+    }
+
+    /// First live comment that is the same as `remote` (matching
+    /// [`same_comment`]).
+    fn find_same(&self, comments: &[Comment], alive: &[bool], remote: &Comment) -> Option<usize> {
+        self.identities
+            .get(&identity_hash(remote))?
+            .iter()
+            .copied()
+            .find(|position| alive[*position] && same_comment(&comments[*position], remote))
+    }
+
+    /// First live comment that already uses `id`.
+    fn find_id(&self, comments: &[Comment], alive: &[bool], id: u64) -> Option<usize> {
+        self.ids
+            .get(&id)?
+            .iter()
+            .copied()
+            .find(|position| alive[*position] && comments[*position].id == id)
+    }
+
+    /// Next free ID: the maximum live ID plus one, like [`next_id`].
+    fn next_id(&self) -> u64 {
+        self.live_ids.keys().next_back().copied().unwrap_or(0) + 1
+    }
+
+    fn renumber(&mut self, comments: &mut [Comment], position: usize, id: u64) {
+        let comment = &mut comments[position];
+        remove_position(&mut self.ids, comment.id, position);
+        if let Some(count) = self.live_ids.get_mut(&comment.id) {
+            *count -= 1;
+            if *count == 0 {
+                self.live_ids.remove(&comment.id);
+            }
+        }
+        comment.id = id;
+        self.ids.entry(id).or_default().push(position);
+        *self.live_ids.entry(id).or_default() += 1;
+    }
+}
+
+fn remove_position(index: &mut HashMap<u64, Vec<usize>>, key: u64, position: usize) {
+    if let Some(positions) = index.get_mut(&key) {
+        positions.retain(|candidate| *candidate != position);
+        if positions.is_empty() {
+            index.remove(&key);
+        }
+    }
+}
+
+/// Hash of the fields compared by [`same_comment`], so duplicate detection does
+/// not have to compare every comment body against every incoming comment.
+fn identity_hash(comment: &Comment) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    comment.branch.hash(&mut hasher);
+    comment.target.hash(&mut hasher);
+    comment.body.hash(&mut hasher);
+    comment.created_by.hash(&mut hasher);
+    comment.created_at.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Drop removed comments while keeping the original order.
+fn compact(comments: Vec<Comment>, alive: Vec<bool>) -> Vec<Comment> {
+    comments
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(comment, alive)| alive.then_some(comment))
+        .collect()
 }
 
 fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
@@ -372,6 +502,132 @@ mod tests {
         assert!(kept.resolved);
         assert_eq!(kept.conclusion, "已处理");
         assert!(merged.iter().any(|comment| comment.body == "remote-only"));
+    }
+
+    /// Pre-index merge implementation, kept as the reference for the indexed
+    /// merge.
+    fn merge_reference(
+        local: &[Comment],
+        incoming: &[Comment],
+        remote_authoritative: bool,
+    ) -> Vec<Comment> {
+        let mut comments = local.to_vec();
+        for mut remote in incoming.iter().cloned() {
+            if let Some(index) = comments
+                .iter()
+                .position(|comment| same_comment(comment, &remote))
+            {
+                comments.remove(index);
+            }
+            if let Some(index) = comments.iter().position(|comment| comment.id == remote.id) {
+                if remote_authoritative {
+                    comments[index].id = next_id(&comments);
+                } else {
+                    remote.id = next_id(&comments);
+                }
+            }
+            comments.push(remote);
+        }
+        comments
+    }
+
+    fn merge_preserving_local_reference(local: &[Comment], incoming: &[Comment]) -> Vec<Comment> {
+        let mut comments = local.to_vec();
+        for mut remote in incoming.iter().cloned() {
+            if comments
+                .iter()
+                .any(|comment| same_comment(comment, &remote))
+            {
+                continue;
+            }
+            if comments.iter().any(|comment| comment.id == remote.id) {
+                remote.id = next_id(&comments);
+            }
+            comments.push(remote);
+        }
+        comments
+    }
+
+    /// Small deterministic generator so the comparison covers duplicate bodies,
+    /// duplicate IDs and repeated incoming snapshots without a test dependency.
+    struct Generator(u64);
+
+    impl Generator {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(0x2545_f491_4f6c_dd1d)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            self.0 >> 33
+        }
+
+        fn comment(&mut self) -> Comment {
+            let mut comment = comment(
+                self.next() % 4 + 1,
+                ["local", "remote", "shared"][(self.next() % 3) as usize],
+                self.next().is_multiple_of(2),
+            );
+            comment.branch = ["main", "topic"][(self.next() % 2) as usize].to_owned();
+            comment.created_at = (self.next() % 2) as i64 + 1;
+            comment.deleted = self.next().is_multiple_of(5);
+            comment
+        }
+    }
+
+    #[test]
+    fn indexed_merge_matches_reference_merge() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut generator = Generator(1);
+        for _ in 0..200 {
+            let local = (0..generator.next() % 6)
+                .map(|_| generator.comment())
+                .collect::<Vec<_>>();
+            let incoming = (0..generator.next() % 6)
+                .map(|_| generator.comment())
+                .collect::<Vec<_>>();
+            for remote_authoritative in [true, false] {
+                store.save(&local).unwrap();
+                let merged = decode_comments(
+                    &store
+                        .merge(&encode_comments(&incoming), remote_authoritative)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    merged,
+                    merge_reference(&local, &incoming, remote_authoritative),
+                    "local {local:?} incoming {incoming:?} authoritative {remote_authoritative}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_merge_preserving_local_matches_reference() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut generator = Generator(7);
+        for _ in 0..200 {
+            let local = (0..generator.next() % 6)
+                .map(|_| generator.comment())
+                .collect::<Vec<_>>();
+            let incoming = (0..generator.next() % 6)
+                .map(|_| generator.comment())
+                .collect::<Vec<_>>();
+            store.save(&local).unwrap();
+            let merged = decode_comments(
+                &store
+                    .merge_preserving_local(&encode_comments(&incoming))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                merged,
+                merge_preserving_local_reference(&local, &incoming),
+                "local {local:?} incoming {incoming:?}"
+            );
+        }
     }
 
     #[test]

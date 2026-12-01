@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,6 +106,49 @@ pub struct Repository {
     objects: LooseObjectStore,
     commits: CommitStore,
     comments: CommentStore,
+    /// Decoded `index` / `worktree` snapshots, keyed by name.
+    ///
+    /// Every qname lookup, listing and validation pass used to read and decode
+    /// the snapshot file again, so resolving `n` references in a repository
+    /// with `n` objects cost quadratic I/O and decoding. Entries are valid only
+    /// while the on-disk file keeps the recorded [`SnapshotStamp`]; `write_snapshot`
+    /// drops the entry on every write and other processes that replace the file
+    /// change the stamp.
+    snapshots: SnapshotCache,
+}
+
+/// On-disk identity of a snapshot file used to validate a cached decode.
+///
+/// The length, modification time and (on Unix) inode change whenever a snapshot
+/// is rewritten. `write_snapshot` replaces the file through `write_atomic`, so a
+/// rewrite always yields a new inode even if length and mtime were identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl SnapshotStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+        })
+    }
+}
+
+type SnapshotCache = Arc<Mutex<HashMap<String, (SnapshotStamp, Arc<Snapshot>)>>>;
+
+fn new_snapshot_cache() -> SnapshotCache {
+    Arc::new(Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,6 +793,7 @@ impl Repository {
             objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
             commits: CommitStore::new(dir.join("commits"), tmp.clone()),
             comments: CommentStore::new(&dir, tmp.clone()),
+            snapshots: new_snapshot_cache(),
             root,
             dir,
             tmp,
@@ -778,6 +823,7 @@ impl Repository {
             objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
             commits: CommitStore::new(dir.join("commits"), tmp.clone()),
             comments: CommentStore::new(&dir, tmp.clone()),
+            snapshots: new_snapshot_cache(),
             root,
             dir,
             tmp,
@@ -1008,8 +1054,9 @@ impl Repository {
     }
 
     pub fn list_objects(&self) -> Result<Vec<(ObjectHash, Object)>> {
-        let mut result = Vec::new();
-        for (_, hash) in self.worktree_snapshot()?.entries() {
+        let snapshot = self.shared_snapshot("worktree")?;
+        let mut result = Vec::with_capacity(snapshot.entries().len());
+        for (_, hash) in snapshot.entries() {
             result.push((*hash, self.read(*hash)?));
         }
         Ok(result)
@@ -1017,7 +1064,7 @@ impl Repository {
 
     pub fn find_by_qname(&self, qname: &str) -> Result<ObjectHash> {
         let target = SymbolHash::of(qname);
-        self.worktree_snapshot()?
+        self.shared_snapshot("worktree")?
             .get(target)
             .ok_or_else(|| anyhow::anyhow!("object {qname} not found"))
     }
@@ -1027,20 +1074,47 @@ impl Repository {
     }
 
     pub fn index_snapshot(&self) -> Result<Snapshot> {
-        self.read_snapshot("index")
+        Ok(self.shared_snapshot("index")?.as_ref().clone())
     }
 
     pub fn worktree_snapshot(&self) -> Result<Snapshot> {
-        self.read_snapshot("worktree")
+        Ok(self.shared_snapshot("worktree")?.as_ref().clone())
     }
 
-    fn read_snapshot(&self, name: &str) -> Result<Snapshot> {
+    /// Read a snapshot without copying it for every caller.
+    ///
+    /// Read-only callers (qname lookup, listing, validation) share the decoded
+    /// snapshot; only callers that mutate it clone the entries.
+    fn shared_snapshot(&self, name: &str) -> Result<Arc<Snapshot>> {
         let path = self.dir.join(name);
-        if !path.exists() {
-            return Ok(Snapshot::default());
+        let stamp = match SnapshotStamp::read(&path) {
+            Ok(stamp) => stamp,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Arc::new(Snapshot::default()));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat snapshot {}", path.display()));
+            }
+        };
+        if let Some((cached, snapshot)) = self
+            .snapshots
+            .lock()
+            .expect("snapshot cache poisoned")
+            .get(name)
+            && *cached == stamp
+        {
+            return Ok(Arc::clone(snapshot));
         }
         let bytes = fs::read(&path).with_context(|| format!("read snapshot {}", path.display()))?;
-        Snapshot::decode(&bytes).with_context(|| format!("decode snapshot {}", path.display()))
+        let snapshot = Arc::new(
+            Snapshot::decode(&bytes)
+                .with_context(|| format!("decode snapshot {}", path.display()))?,
+        );
+        self.snapshots
+            .lock()
+            .expect("snapshot cache poisoned")
+            .insert(name.to_owned(), (stamp, Arc::clone(&snapshot)));
+        Ok(snapshot)
     }
 
     fn write_snapshot(&self, name: &str, snapshot: &Snapshot) -> Result<()> {
@@ -1050,7 +1124,13 @@ impl Repository {
             snapshot.clone()
         };
         let path = self.dir.join(name);
-        write_atomic(&path, &snapshot.encode(), &self.tmp)
+        let written = write_atomic(&path, &snapshot.encode(), &self.tmp);
+        // Never serve a decoded snapshot that predates this write.
+        self.snapshots
+            .lock()
+            .expect("snapshot cache poisoned")
+            .remove(name);
+        written
     }
 
     fn normalize_snapshot(&self, snapshot: &Snapshot) -> Result<Snapshot> {
@@ -7030,6 +7110,22 @@ mod tests {
         assert!(repo.find_by_qname("technical").is_ok());
         assert!(repo.find_by_qname("requirement").is_ok());
         assert!(repo.find_by_qname("concept").is_ok());
+    }
+
+    #[test]
+    fn snapshot_cache_sees_writes_from_other_handles() {
+        let temp = TempDir::new().unwrap();
+        let reader = Repository::init(temp.path()).unwrap();
+        let technical = reader.find_by_qname("technical").unwrap();
+
+        // A second handle stands in for another process that rewrites the
+        // worktree snapshot; the reader must not keep serving its cached copy.
+        let writer = Repository::open(temp.path()).unwrap();
+        writer.create_requirement_story("cached").unwrap();
+        drop(writer);
+
+        assert!(reader.find_by_qname("requirement/story/cached").is_ok());
+        assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
     }
 
     #[test]
