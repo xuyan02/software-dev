@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +32,7 @@ use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{read_ref_file, refs_under, valid_record_path, write_ref_file};
 use crate::refs::StringRefList;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{self, SNAPSHOT_HEADER_LEN, Snapshot, SnapshotGeneration};
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
@@ -106,49 +107,147 @@ pub struct Repository {
     objects: LooseObjectStore,
     commits: CommitStore,
     comments: CommentStore,
-    /// Decoded `index` / `worktree` snapshots, keyed by name.
+    /// Decoded snapshot files, keyed by the file they came from.
     ///
     /// Every qname lookup, listing and validation pass used to read and decode
     /// the snapshot file again, so resolving `n` references in a repository
-    /// with `n` objects cost quadratic I/O and decoding. Entries are valid only
-    /// while the on-disk file keeps the recorded [`SnapshotStamp`]; `write_snapshot`
-    /// drops the entry on every write and other processes that replace the file
-    /// change the stamp.
+    /// with `n` objects cost quadratic I/O and decoding.
     snapshots: SnapshotCache,
 }
 
-/// On-disk identity of a snapshot file used to validate a cached decode.
+/// The snapshot files a repository keeps.
 ///
-/// The length, modification time and (on Unix) inode change whenever a snapshot
-/// is rewritten. `write_snapshot` replaces the file through `write_atomic`, so a
-/// rewrite always yields a new inode even if length and mtime were identical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SnapshotStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    inode: u64,
+/// The set is closed, so the cache cannot be asked for a file that does not
+/// exist and a misspelt name is a compile error instead of a silent empty
+/// snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SnapshotName {
+    Index,
+    Worktree,
 }
 
-impl SnapshotStamp {
-    fn read(path: &Path) -> std::io::Result<Self> {
-        let metadata = fs::metadata(path)?;
-        Ok(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                metadata.ino()
-            },
-        })
+impl SnapshotName {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Worktree => "worktree",
+        }
     }
 }
 
-type SnapshotCache = Arc<Mutex<HashMap<String, (SnapshotStamp, Arc<Snapshot>)>>>;
+/// Content identity of a snapshot file, used to validate a cached decode.
+///
+/// The stamp is the [`SnapshotGeneration`] taken from the file header, not file
+/// system metadata: it changes exactly when the encoded content changes, no
+/// matter which handle or process wrote the file and regardless of modification
+/// time granularity or inode reuse. A cached decode therefore cannot go stale
+/// silently, and the check costs one fixed-size read instead of a full read plus
+/// decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotStamp {
+    /// Written with a generation header.
+    Stamped(SnapshotGeneration),
+    /// Written before the header carried a generation. Its content cannot be
+    /// identified without decoding it, so it is never cached.
+    Unstamped,
+}
 
-fn new_snapshot_cache() -> SnapshotCache {
-    Arc::new(Mutex::new(HashMap::new()))
+impl SnapshotStamp {
+    /// Stamp of the snapshot at `path`; `None` when the file does not exist.
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("open snapshot {}", path.display()));
+            }
+        };
+        let mut header = [0u8; SNAPSHOT_HEADER_LEN];
+        let mut filled = 0;
+        while filled < header.len() {
+            match file.read(&mut header[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read snapshot {}", path.display()));
+                }
+            }
+        }
+        snapshot::generation(&header[..filled])
+            .with_context(|| format!("read snapshot header {}", path.display()))
+            .map(|generation| Some(generation.map_or(Self::Unstamped, Self::Stamped)))
+    }
+
+    /// Whether a decode cached under `cached` still describes this content.
+    fn matches(self, cached: Self) -> bool {
+        match (self, cached) {
+            (Self::Stamped(current), Self::Stamped(cached)) => current == cached,
+            _ => false,
+        }
+    }
+
+    fn cacheable(self) -> bool {
+        matches!(self, Self::Stamped(_))
+    }
+}
+
+/// Decoded snapshots, so read-only lookups share one decode.
+///
+/// The cache owns the pairing the hot paths depend on: the stamp stored next to
+/// an entry always describes that entry's snapshot content, because an entry is
+/// only inserted together with the stamp it was read under and a lookup
+/// validates the stamp before handing the decode out. Writing a snapshot goes
+/// through [`SnapshotCache::invalidate`], so invalidation is an operation of the
+/// cache rather than a step each writer has to remember.
+///
+/// It is a pure accelerator: a miss, an unstamped legacy file or a poisoned lock
+/// all fall back to decoding the file, never to an error.
+///
+/// Clones of a [`Repository`] share the entries, so a rewrite through one handle
+/// also drops what the others would otherwise keep serving.
+#[derive(Debug, Clone, Default)]
+struct SnapshotCache {
+    entries: SharedSnapshotEntries,
+}
+
+/// One cached decode together with the stamp it was read under.
+type SnapshotEntry = (SnapshotStamp, Arc<Snapshot>);
+
+/// Cached decodes, shared by every clone of a [`Repository`].
+type SharedSnapshotEntries = Arc<Mutex<HashMap<SnapshotName, SnapshotEntry>>>;
+
+impl SnapshotCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cached decode of `name` that is still valid for `stamp`.
+    fn get(&self, name: SnapshotName, stamp: SnapshotStamp) -> Option<Arc<Snapshot>> {
+        self.entries()
+            .get(&name)
+            .filter(|(cached, _)| stamp.matches(*cached))
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+    }
+
+    fn put(&self, name: SnapshotName, stamp: SnapshotStamp, snapshot: Arc<Snapshot>) {
+        if stamp.cacheable() {
+            self.entries().insert(name, (stamp, snapshot));
+        }
+    }
+
+    /// Drop the cached decode of `name`; every write of that file calls this.
+    fn invalidate(&self, name: SnapshotName) {
+        self.entries().remove(&name);
+    }
+
+    /// A poisoned lock only means some thread panicked while holding it; the map
+    /// is still usable and the cache must not turn a read into a failure.
+    fn entries(&self) -> MutexGuard<'_, HashMap<SnapshotName, SnapshotEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,7 +892,7 @@ impl Repository {
             objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
             commits: CommitStore::new(dir.join("commits"), tmp.clone()),
             comments: CommentStore::new(&dir, tmp.clone()),
-            snapshots: new_snapshot_cache(),
+            snapshots: SnapshotCache::new(),
             root,
             dir,
             tmp,
@@ -823,7 +922,7 @@ impl Repository {
             objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
             commits: CommitStore::new(dir.join("commits"), tmp.clone()),
             comments: CommentStore::new(&dir, tmp.clone()),
-            snapshots: new_snapshot_cache(),
+            snapshots: SnapshotCache::new(),
             root,
             dir,
             tmp,
@@ -891,8 +990,8 @@ impl Repository {
     pub fn adopt_commit(&self, hash: CommitHash) -> Result<()> {
         let commit = self.commits.read(hash)?;
         let snapshot = Snapshot::from_entries(commit.objects);
-        self.write_snapshot("index", &snapshot)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Index, &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -1054,7 +1153,7 @@ impl Repository {
     }
 
     pub fn list_objects(&self) -> Result<Vec<(ObjectHash, Object)>> {
-        let snapshot = self.shared_snapshot("worktree")?;
+        let snapshot = self.worktree_snapshot()?;
         let mut result = Vec::with_capacity(snapshot.entries().len());
         for (_, hash) in snapshot.entries() {
             result.push((*hash, self.read(*hash)?));
@@ -1064,7 +1163,7 @@ impl Repository {
 
     pub fn find_by_qname(&self, qname: &str) -> Result<ObjectHash> {
         let target = SymbolHash::of(qname);
-        self.shared_snapshot("worktree")?
+        self.worktree_snapshot()?
             .get(target)
             .ok_or_else(|| anyhow::anyhow!("object {qname} not found"))
     }
@@ -1073,63 +1172,61 @@ impl Repository {
         Ok(Snapshot::from_entries(self.head()?.objects))
     }
 
-    pub fn index_snapshot(&self) -> Result<Snapshot> {
-        Ok(self.shared_snapshot("index")?.as_ref().clone())
-    }
-
-    pub fn worktree_snapshot(&self) -> Result<Snapshot> {
-        Ok(self.shared_snapshot("worktree")?.as_ref().clone())
-    }
-
-    /// Read a snapshot without copying it for every caller.
+    /// Decoded `index` snapshot, shared with every other read-only caller.
     ///
-    /// Read-only callers (qname lookup, listing, validation) share the decoded
-    /// snapshot; only callers that mutate it clone the entries.
-    fn shared_snapshot(&self, name: &str) -> Result<Arc<Snapshot>> {
-        let path = self.dir.join(name);
-        let stamp = match SnapshotStamp::read(&path) {
-            Ok(stamp) => stamp,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Arc::new(Snapshot::default()));
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("stat snapshot {}", path.display()));
-            }
+    /// The decode is cached and handed out behind an [`Arc`], so reads cost a
+    /// clone of the [`Arc`]; use [`Self::editable_index_snapshot`] when the
+    /// caller needs its own copy to modify.
+    pub fn index_snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.snapshot(SnapshotName::Index)
+    }
+
+    /// Decoded `worktree` snapshot, shared with every other read-only caller.
+    pub fn worktree_snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.snapshot(SnapshotName::Worktree)
+    }
+
+    /// Private copy of the `index` snapshot for a caller that edits it.
+    ///
+    /// The copy is explicit in the name so the cost stays visible at the call
+    /// site; read-only callers use [`Self::index_snapshot`] instead.
+    fn editable_index_snapshot(&self) -> Result<Snapshot> {
+        Ok(self.index_snapshot()?.as_ref().clone())
+    }
+
+    /// Private copy of the `worktree` snapshot for a caller that edits it.
+    fn editable_worktree_snapshot(&self) -> Result<Snapshot> {
+        Ok(self.worktree_snapshot()?.as_ref().clone())
+    }
+
+    /// Decoded snapshot shared with every other read-only caller.
+    fn snapshot(&self, name: SnapshotName) -> Result<Arc<Snapshot>> {
+        let path = self.dir.join(name.file_name());
+        let Some(stamp) = SnapshotStamp::read(&path)? else {
+            return Ok(Arc::new(Snapshot::default()));
         };
-        if let Some((cached, snapshot)) = self
-            .snapshots
-            .lock()
-            .expect("snapshot cache poisoned")
-            .get(name)
-            && *cached == stamp
-        {
-            return Ok(Arc::clone(snapshot));
+        if let Some(snapshot) = self.snapshots.get(name, stamp) {
+            return Ok(snapshot);
         }
         let bytes = fs::read(&path).with_context(|| format!("read snapshot {}", path.display()))?;
         let snapshot = Arc::new(
             Snapshot::decode(&bytes)
                 .with_context(|| format!("decode snapshot {}", path.display()))?,
         );
-        self.snapshots
-            .lock()
-            .expect("snapshot cache poisoned")
-            .insert(name.to_owned(), (stamp, Arc::clone(&snapshot)));
+        self.snapshots.put(name, stamp, Arc::clone(&snapshot));
         Ok(snapshot)
     }
 
-    fn write_snapshot(&self, name: &str, snapshot: &Snapshot) -> Result<()> {
-        let snapshot = if name == "worktree" {
+    fn write_snapshot(&self, name: SnapshotName, snapshot: &Snapshot) -> Result<()> {
+        let snapshot = if name == SnapshotName::Worktree {
             self.normalize_snapshot(snapshot)?
         } else {
             snapshot.clone()
         };
-        let path = self.dir.join(name);
+        let path = self.dir.join(name.file_name());
         let written = write_atomic(&path, &snapshot.encode(), &self.tmp);
-        // Never serve a decoded snapshot that predates this write.
-        self.snapshots
-            .lock()
-            .expect("snapshot cache poisoned")
-            .remove(name);
+        // Never serve a decode that predates this write.
+        self.snapshots.invalidate(name);
         written
     }
 
@@ -1452,11 +1549,10 @@ impl Repository {
 
     pub fn gc(&self) -> Result<usize> {
         let mut reachable = HashSet::new();
-        for snapshot in [
-            self.head_snapshot()?,
-            self.index_snapshot()?,
-            self.worktree_snapshot()?,
-        ] {
+        let head = self.head_snapshot()?;
+        let index = self.index_snapshot()?;
+        let worktree = self.worktree_snapshot()?;
+        for snapshot in [&head, index.as_ref(), worktree.as_ref()] {
             for (_, hash) in snapshot.entries() {
                 reachable.insert(*hash);
             }
@@ -1773,15 +1869,15 @@ impl Repository {
             write_ref_file(&self.dir, &format!("refs/heads/{branch}"), remote)?;
         }
         let head = self.head_snapshot()?;
-        if self.index_snapshot()? != head || self.worktree_snapshot()? != head {
+        if self.index_snapshot()?.as_ref() != &head || self.worktree_snapshot()?.as_ref() != &head {
             bail!("index or worktree has local changes; commit or reset first");
         }
         let target = read_ref_file(&self.dir, &format!("refs/heads/{branch}"))?;
         let commit = self.commits.read(target)?;
         fs::write(self.dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
         let snapshot = Snapshot::from_entries(commit.objects);
-        self.write_snapshot("index", &snapshot)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Index, &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -2213,7 +2309,7 @@ impl Repository {
     pub fn source_sync(&self) -> Result<usize> {
         let _ = self.source_worktree()?;
         let output = self.source_git_bytes(&self.root, ["ls-files", "-z"])?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let files_qname = self.intern("technical/file")?;
         let files_hash = snapshot
             .get(files_qname)
@@ -2332,7 +2428,7 @@ impl Repository {
                 snapshot.insert(root_symbol, root_hash);
             }
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         let _ = removed;
         Ok(count)
     }
@@ -2704,7 +2800,7 @@ impl Repository {
         validate_local_name(name)?;
         let technical_name = self.intern("technical")?;
         let qname_text = format!("technical/{name}");
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -2764,7 +2860,7 @@ impl Repository {
         snapshot.insert(qname, system_hash);
         snapshot.insert(systems_qname, systems_hash);
         snapshot.insert(technical_name, technical_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, system_hash))
     }
 
@@ -2775,7 +2871,7 @@ impl Repository {
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
         let parent_symbol = self.intern(parent_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let parent_hash = snapshot
             .get(parent_symbol)
             .with_context(|| format!("{parent_qname} not found"))?;
@@ -2843,7 +2939,7 @@ impl Repository {
             Object::TechnicalModule(_) => {}
             other => bail!("{} cannot contain a module", other.kind().name()),
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, module_hash))
     }
 
@@ -2888,7 +2984,7 @@ impl Repository {
         let document = Object::new_document_text(self, owner_qname, Some(field), text.to_owned())?;
         let document_hash =
             self.replace_doc_container(&mut snapshot, owner_qname, field, document)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((field_qname, document_hash))
     }
 
@@ -2901,7 +2997,7 @@ impl Repository {
         }
         let (snapshot, field_qname, field_hash, _) =
             self.ensure_doc_container(owner_qname, field, &[DocFieldKind::List])?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((field_qname, field_hash))
     }
 
@@ -2917,7 +3013,7 @@ impl Repository {
         let field = normalize_doc_field(&owner, field).to_owned();
         if owner.get_property(&field).map(|value| value.kind()) == Ok(ValueKind::StringList) {
             let owner_symbol = self.intern(owner_qname)?;
-            let mut snapshot = self.worktree_snapshot()?;
+            let mut snapshot = self.editable_worktree_snapshot()?;
             let owner_hash = snapshot
                 .get(owner_symbol)
                 .with_context(|| format!("{owner_qname} not found"))?;
@@ -2935,7 +3031,7 @@ impl Repository {
                 .map_err(|error| anyhow::anyhow!("{owner_qname}.{field}: {error}"))?;
             let hash = self.save_object(&owner)?;
             snapshot.insert(owner_symbol, hash);
-            self.write_snapshot("worktree", &snapshot)?;
+            self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
             return Ok((self.intern(&field)?, hash));
         }
         let field = field.as_str();
@@ -2964,7 +3060,7 @@ impl Repository {
             Object::DocumentList(list),
         )?;
         snapshot.insert(item_qname, item_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((item_qname, item_hash))
     }
 
@@ -3010,7 +3106,7 @@ impl Repository {
         )?;
         snapshot.insert(body_qname, body_hash);
         snapshot.insert(topic_qname, topic_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((topic_qname, topic_hash))
     }
 
@@ -3029,7 +3125,7 @@ impl Repository {
             source: source.to_owned(),
         });
         let hash = self.replace_doc_container(&mut snapshot, owner_qname, field, document)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((field_qname, hash))
     }
 
@@ -3063,7 +3159,7 @@ impl Repository {
             Object::DocumentParagraphList(list),
         )?;
         snapshot.insert(code_qname, code_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((code_qname, code_hash))
     }
 
@@ -3090,7 +3186,7 @@ impl Repository {
             Object::DocumentParagraphList(list),
         )?;
         snapshot.insert(html_qname, html_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((html_qname, html_hash))
     }
 
@@ -3125,7 +3221,7 @@ impl Repository {
             Object::DocumentParagraphList(list),
         )?;
         snapshot.insert(image_qname, image_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((image_qname, image_hash))
     }
 
@@ -3146,7 +3242,7 @@ impl Repository {
         }
         validate_paragraph(title, "topic title")?;
         let owner_symbol = self.intern(owner_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let owner_hash = snapshot
             .get(owner_symbol)
             .with_context(|| format!("{owner_qname} not found"))?;
@@ -3178,7 +3274,7 @@ impl Repository {
         let owner_hash = self.save_object(&owner)?;
         snapshot.insert(owner_symbol, owner_hash);
         snapshot.insert(image_name, image_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((format!("{owner_qname}/{field}"), image_qname))
     }
 
@@ -3189,7 +3285,7 @@ impl Repository {
         allowed: &[DocFieldKind],
     ) -> Result<(Snapshot, SymbolHash, ObjectHash, DocFieldKind)> {
         let owner_symbol = self.intern(owner_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let owner_hash = snapshot
             .get(owner_symbol)
             .with_context(|| format!("{owner_qname} not found"))?;
@@ -3315,7 +3411,7 @@ impl Repository {
     pub fn concept_mkdir(&self, qname_text: &str) -> Result<(SymbolHash, ObjectHash)> {
         validate_concept_path(qname_text, true)?;
         let qname = self.intern(qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3364,7 +3460,7 @@ impl Repository {
             let parent_hash = self.save_object(&parent_object)?;
             snapshot.insert(parent, parent_hash);
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3376,7 +3472,7 @@ impl Repository {
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_concept_path(qname_text, false)?;
         let qname = self.intern(qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3423,7 +3519,7 @@ impl Repository {
             let parent_hash = self.save_object(&parent_object)?;
             snapshot.insert(parent, parent_hash);
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, concept_hash))
     }
 
@@ -3446,7 +3542,7 @@ impl Repository {
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
         let parent = self.intern(parent_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let parent_hash = snapshot
             .get(parent)
             .with_context(|| format!("{parent_qname} not found"))?;
@@ -3472,7 +3568,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, parent_qname, "layers", hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3483,7 +3579,7 @@ impl Repository {
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
         let parent = self.intern(parent_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let parent_hash = snapshot
             .get(parent)
             .with_context(|| format!("{parent_qname} not found"))?;
@@ -3509,7 +3605,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, parent_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3522,7 +3618,7 @@ impl Repository {
         validate_local_name(name)?;
         let (owner_qname, field, parent, namespace, qname_text) =
             self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3560,7 +3656,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, &owner_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3603,7 +3699,7 @@ impl Repository {
         validate_local_name(name)?;
         let (owner_qname, field, parent, namespace, qname_text) =
             self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3627,7 +3723,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, &owner_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3640,7 +3736,7 @@ impl Repository {
         validate_local_name(name)?;
         let (owner_qname, field, parent, namespace, qname_text) =
             self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3660,7 +3756,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, &owner_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3673,7 +3769,7 @@ impl Repository {
         validate_local_name(name)?;
         let (owner_qname, field, parent, namespace, qname_text) =
             self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3701,7 +3797,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, &owner_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3714,7 +3810,7 @@ impl Repository {
         validate_local_name(name)?;
         let (owner_qname, field, parent, namespace, qname_text) =
             self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3747,7 +3843,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, &owner_qname, field, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3759,7 +3855,7 @@ impl Repository {
         validate_local_name(name)?;
         let namespace = self.intern(namespace_qname)?;
         let qname_text = format!("{namespace_qname}/{name}");
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3784,7 +3880,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, namespace_qname, "children", hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3808,7 +3904,7 @@ impl Repository {
         let parent = self.intern(parent_qname)?;
         let name = self.intern(prototype)?;
         let qname_text = format!("{parent_qname}/{prototype}");
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3834,7 +3930,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, parent_qname, "method", hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3878,14 +3974,14 @@ impl Repository {
             ObjectHash::ZERO,
         )?;
         let qname = object.qname();
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {} already exists", self.resolve(qname)?);
         }
         let hash = self.save_object(&object)?;
         self.append_to_list(&mut snapshot, parent_qname, "parts", hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3902,7 +3998,7 @@ impl Repository {
         let qname = self.intern(&qname_text)?;
         let name = self.intern(name_text)?;
         let parent = self.intern("requirement")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3922,7 +4018,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Users, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3931,7 +4027,7 @@ impl Repository {
         let parent = self.intern("requirement")?;
         let qname_text = format!("requirement/story/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3951,7 +4047,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Stories, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3960,7 +4056,7 @@ impl Repository {
         let parent = self.intern("requirement")?;
         let qname_text = format!("requirement/system/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -3977,7 +4073,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Systems, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -3990,7 +4086,7 @@ impl Repository {
         let parent = self.intern(parent_qname)?;
         let qname_text = format!("{parent_qname}/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4011,7 +4107,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Modules, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4024,7 +4120,7 @@ impl Repository {
         let parent = self.intern(parent_qname)?;
         let qname_text = format!("{parent_qname}/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4049,7 +4145,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_child(&mut snapshot, parent, ListField::Functions, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4066,7 +4162,7 @@ impl Repository {
         let qname_text = format!("interaction/system/{name}");
         let qname = self.intern(&qname_text)?;
         let parent = self.intern("interaction/system")?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4098,7 +4194,7 @@ impl Repository {
         let root_hash = self.save_object(&root)?;
         snapshot.insert(parent, root_hash);
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4132,7 +4228,7 @@ impl Repository {
         let host = self.intern(host_qname)?;
         let qname_text = format!("{host_qname}/{segment}/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4185,7 +4281,7 @@ impl Repository {
             self.append_interaction_child(&mut snapshot, host, hash)?;
         }
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4200,7 +4296,7 @@ impl Repository {
         let parent = self.intern(system_qname)?;
         let qname_text = format!("{system_qname}/dialog/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4227,7 +4323,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_interaction_child(&mut snapshot, parent, hash)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4257,7 +4353,7 @@ impl Repository {
         let parent = self.intern(host_qname)?;
         let qname_text = format!("{host_qname}/{segment}/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4297,7 +4393,7 @@ impl Repository {
         ));
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4312,7 +4408,7 @@ impl Repository {
         let anchor = self.intern(anchor_qname)?;
         let qname_text = format!("{host_qname}/tooltip/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4340,7 +4436,7 @@ impl Repository {
         ));
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4384,7 +4480,7 @@ impl Repository {
             _ => bail!("{parent_qname} cannot contain an interaction object"),
         };
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4418,7 +4514,7 @@ impl Repository {
             }
         }
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4451,7 +4547,7 @@ impl Repository {
         let parent = self.intern(parent_qname)?;
         let qname_text = format!("{parent_qname}/{name}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4474,7 +4570,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_flow_member(&mut snapshot, parent, hash, true)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4490,7 +4586,7 @@ impl Repository {
         let parent = self.intern(parent_qname)?;
         let qname_text = format!("{parent_qname}/{function_text}");
         let qname = self.intern(&qname_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(qname).is_some() {
             bail!("object {qname_text} already exists");
         }
@@ -4517,7 +4613,7 @@ impl Repository {
         let hash = self.save_object(&object)?;
         self.append_flow_member(&mut snapshot, parent, hash, false)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
     }
 
@@ -4610,7 +4706,7 @@ impl Repository {
         child_qname: &str,
         anchor_qname: &str,
     ) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let parent_name = self.intern(parent_qname)?;
         let parent_hash = snapshot
             .get(parent_name)
@@ -4661,7 +4757,7 @@ impl Repository {
                     parent.set_property(&spec.name, PropertyValue::ObjectRef(list_hash))?;
                     let parent_hash = self.save_object(&parent)?;
                     snapshot.insert(parent_name, parent_hash);
-                    self.write_snapshot("worktree", &snapshot)?;
+                    self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
                     return Ok(());
                 }
                 Ok(PropertyValue::ObjectRefList(values)) => {
@@ -4696,7 +4792,7 @@ impl Repository {
                     )?;
                     let parent_hash = self.save_object(&parent)?;
                     snapshot.insert(parent_name, parent_hash);
-                    self.write_snapshot("worktree", &snapshot)?;
+                    self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
                     return Ok(());
                 }
                 _ => {}
@@ -4719,7 +4815,7 @@ impl Repository {
                 parent.set_property(&spec.name, PropertyValue::ObjectRef(child_hash))?;
                 let parent_hash = self.save_object(&parent)?;
                 snapshot.insert(parent_name, parent_hash);
-                self.write_snapshot("worktree", &snapshot)?;
+                self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
                 return Ok(());
             }
         }
@@ -4785,7 +4881,7 @@ impl Repository {
     #[allow(clippy::collapsible_if)]
     /// Set one scalar property (String, bool or integer) from a CLI string.
     pub fn set_scalar(&self, qname_text: &str, field: &str, text: &str) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -4813,12 +4909,12 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
     pub fn set_object_refs(&self, qname_text: &str, field: &str, targets: &[String]) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -4847,12 +4943,12 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
     pub fn set_strings(&self, qname_text: &str, field: &str, values: &[String]) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -4871,7 +4967,7 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -4907,7 +5003,7 @@ impl Repository {
             bail!("document JSON must contain an object of fields");
         };
         let owner_symbol = self.intern(owner_qname)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let owner_hash = snapshot
             .get(owner_symbol)
             .with_context(|| format!("{owner_qname} not found"))?;
@@ -5016,7 +5112,7 @@ impl Repository {
             }
             count += 1;
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(count)
     }
 
@@ -5733,7 +5829,7 @@ impl Repository {
     /// re-save the object. References to the old object are rewritten by the
     /// worktree snapshot normalizer.
     pub fn set_string_ref(&self, qname_text: &str, field: &str, target_qname: &str) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -5745,7 +5841,7 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -5799,7 +5895,7 @@ impl Repository {
     /// references accept at most one target; list references accept any
     /// number, including zero to clear the list.
     pub fn set_refs(&self, qname_text: &str, field: &str, targets: &[String]) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -5842,14 +5938,14 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.{field}: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
     /// Set the source span of a code object from `path:start-end`.
     pub fn set_source(&self, qname_text: &str, source_text: &str) -> Result<()> {
         let span = self.parse_source_span(source_text)?;
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let qname = self.intern(qname_text)?;
         let hash = snapshot
             .get(qname)
@@ -5860,13 +5956,13 @@ impl Repository {
             .map_err(|error| anyhow::anyhow!("{qname_text}.source: {error}"))?;
         let hash = self.save_object(&object)?;
         snapshot.insert(qname, hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
     /// Assign a top-level code element to exactly one system, module, or layer.
     pub fn assign_member(&self, member_qname: &str, parent_qname: &str) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let member_symbol = self.intern(member_qname)?;
         let member_hash = snapshot
             .get(member_symbol)
@@ -5888,7 +5984,7 @@ impl Repository {
         }
         self.remove_member(&mut snapshot, member_hash, parent_qname)?;
         self.append_to_list(&mut snapshot, parent_qname, "members", member_hash)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -6087,7 +6183,7 @@ impl Repository {
     }
 
     fn ensure_interaction_root(&self) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let root_qname = self.intern("root")?;
         let Some(root_hash) = snapshot.get(root_qname) else {
             return Ok(());
@@ -6105,7 +6201,7 @@ impl Repository {
         snapshot.insert(skeleton.flow_qname, skeleton.flow_hash);
         snapshot.insert(skeleton.interaction_qname, skeleton.interaction_hash);
         snapshot.insert(root_qname, root_hash);
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -6359,8 +6455,8 @@ impl Repository {
         let root_hash = self.save_object(&root)?;
         let snapshot = self.snapshot_from_store()?;
         self.commit(None, root_hash, "init".to_owned(), "arche", &snapshot)?;
-        self.write_snapshot("index", &snapshot)?;
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Index, &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
@@ -6568,7 +6664,7 @@ impl Repository {
 
     pub fn add_all(&self) -> Result<()> {
         let snapshot = self.worktree_snapshot()?;
-        self.write_snapshot("index", &snapshot)
+        self.write_snapshot(SnapshotName::Index, &snapshot)
     }
 
     pub fn add(&self, qnames: &[String]) -> Result<()> {
@@ -6576,7 +6672,7 @@ impl Repository {
             return self.add_all();
         }
         let worktree = self.worktree_snapshot()?;
-        let mut index = self.index_snapshot()?;
+        let mut index = self.editable_index_snapshot()?;
         for qname in qnames {
             let qname = SymbolHash::of(qname);
             match worktree.get(qname) {
@@ -6586,15 +6682,15 @@ impl Repository {
                 }
             }
         }
-        self.write_snapshot("index", &index)
+        self.write_snapshot(SnapshotName::Index, &index)
     }
 
     pub fn unstage(&self, qnames: &[String]) -> Result<()> {
         let head = self.head_snapshot()?;
         if qnames.is_empty() {
-            return self.write_snapshot("index", &head);
+            return self.write_snapshot(SnapshotName::Index, &head);
         }
-        let mut index = self.index_snapshot()?;
+        let mut index = self.editable_index_snapshot()?;
         for qname in qnames {
             let qname = SymbolHash::of(qname);
             match head.get(qname) {
@@ -6604,7 +6700,7 @@ impl Repository {
                 }
             }
         }
-        self.write_snapshot("index", &index)
+        self.write_snapshot(SnapshotName::Index, &index)
     }
 
     pub fn reset_paths(&self, qnames: &[String]) -> Result<()> {
@@ -6612,7 +6708,7 @@ impl Repository {
     }
 
     pub fn remove_objects(&self, qnames: &[String], force: bool, recursive: bool) -> Result<()> {
-        let mut snapshot = self.worktree_snapshot()?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
         let mut targets = BTreeSet::new();
         for qname in qnames {
             if matches!(
@@ -6699,15 +6795,15 @@ impl Repository {
         for qname in targets {
             snapshot.remove(qname);
         }
-        self.write_snapshot("worktree", &snapshot)?;
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok(())
     }
 
     pub fn reset(&self, hard: bool) -> Result<()> {
         let head = self.head_snapshot()?;
-        self.write_snapshot("index", &head)?;
+        self.write_snapshot(SnapshotName::Index, &head)?;
         if hard {
-            self.write_snapshot("worktree", &head)?;
+            self.write_snapshot(SnapshotName::Worktree, &head)?;
         }
         Ok(())
     }
@@ -6724,7 +6820,7 @@ impl Repository {
     ) -> Result<CommitHash> {
         let head = self.head()?;
         let head_snapshot = Snapshot::from_entries(head.objects.clone());
-        let mut index = self.index_snapshot()?;
+        let mut index = self.editable_index_snapshot()?;
         if index == head_snapshot && !allow_empty {
             bail!("nothing to commit");
         }
@@ -6770,10 +6866,10 @@ impl Repository {
             author,
             &index,
         )?;
-        self.write_snapshot("index", &index)?;
-        let mut worktree = self.worktree_snapshot()?;
+        self.write_snapshot(SnapshotName::Index, &index)?;
+        let mut worktree = self.editable_worktree_snapshot()?;
         worktree.insert(qname("root"), root_hash);
-        self.write_snapshot("worktree", &worktree)?;
+        self.write_snapshot(SnapshotName::Worktree, &worktree)?;
         Ok(commit)
     }
 
@@ -7113,6 +7209,23 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reads_share_one_decode_until_the_file_changes() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let first = repo.worktree_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&first, &repo.worktree_snapshot().unwrap()));
+
+        repo.create_requirement_story("shared").unwrap();
+        let rewritten = repo.worktree_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&first, &rewritten));
+        assert!(
+            rewritten
+                .get(SymbolHash::of("requirement/story/shared"))
+                .is_some()
+        );
+    }
+
+    #[test]
     fn snapshot_cache_sees_writes_from_other_handles() {
         let temp = TempDir::new().unwrap();
         let reader = Repository::init(temp.path()).unwrap();
@@ -7126,6 +7239,46 @@ mod tests {
 
         assert!(reader.find_by_qname("requirement/story/cached").is_ok());
         assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
+    }
+
+    /// The stamp is the content generation, so it identifies equal content even
+    /// when the files differ in everything the file system reports.
+    #[test]
+    fn snapshot_stamp_tracks_the_content() {
+        let temp = TempDir::new().unwrap();
+        let snapshot = Snapshot::from_entries(vec![(
+            SymbolHash::of("root"),
+            ObjectHash(Hash32::sha256(b"root")),
+        )]);
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::write(&first, snapshot.encode()).unwrap();
+        fs::write(&second, snapshot.encode()).unwrap();
+        let stamp = SnapshotStamp::read(&first).unwrap();
+        assert_eq!(stamp, SnapshotStamp::read(&second).unwrap());
+
+        let other = Snapshot::from_entries(vec![(
+            SymbolHash::of("technical"),
+            ObjectHash(Hash32::sha256(b"technical")),
+        )]);
+        fs::write(&first, other.encode()).unwrap();
+        assert_ne!(stamp, SnapshotStamp::read(&first).unwrap());
+    }
+
+    /// A snapshot written before the header carried a generation cannot be
+    /// identified cheaply, so it never enters the cache.
+    #[test]
+    fn snapshot_stamp_does_not_cache_legacy_files() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy");
+        let mut bytes = b"IDX2".to_vec();
+        bytes.push(2);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let stamp = SnapshotStamp::read(&path).unwrap().unwrap();
+        assert_eq!(stamp, SnapshotStamp::Unstamped);
+        assert!(!stamp.cacheable());
     }
 
     #[test]

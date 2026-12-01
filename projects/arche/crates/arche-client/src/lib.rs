@@ -260,7 +260,7 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
         bail!("--manual requires --rebase");
     }
     let head = repo.head_snapshot()?;
-    if repo.index_snapshot()? != head || repo.worktree_snapshot()? != head {
+    if repo.index_snapshot()?.as_ref() != &head || repo.worktree_snapshot()?.as_ref() != &head {
         bail!("index or worktree has local changes; commit or reset first");
     }
     let progress = Progress::new("pull (fetch)");

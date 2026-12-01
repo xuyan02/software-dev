@@ -178,52 +178,49 @@ impl CommentStore {
     /// (fetch); false when an incoming writer must be renumbered around ids
     /// already assigned by the server (push).
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
-        let incoming = decode_comments(bytes)?;
-        let mut comments = self.load()?;
-        let mut alive = vec![true; comments.len()];
-        let mut index = MergeIndex::new(&comments);
-        for mut remote in incoming {
-            if let Some(position) = index.find_same(&comments, &alive, &remote) {
-                alive[position] = false;
-                index.forget(position, &comments[position]);
-            }
-            if let Some(position) = index.find_id(&comments, &alive, remote.id) {
-                if remote_authoritative {
-                    let new_id = index.next_id();
-                    index.renumber(&mut comments, position, new_id);
-                } else {
-                    remote.id = index.next_id();
-                }
-            }
-            index.add(comments.len(), &remote);
-            comments.push(remote);
-            alive.push(true);
-        }
-        let comments = compact(comments, alive);
-        self.save(&comments)?;
-        Ok(encode_comments(&comments))
+        self.merge_with(bytes, Duplicate::Replace, remote_authoritative)
     }
 
     /// Merge a remote snapshot without letting it overwrite any comment that
     /// already exists locally. Remote-only comments are still added; ID
     /// collisions renumber the incoming comment.
     pub fn merge_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.merge_with(bytes, Duplicate::KeepLocal, false)
+    }
+
+    /// Merge a remote snapshot into the local store and save the result.
+    ///
+    /// `duplicates` decides which copy of a comment that both sides already have
+    /// survives, `remote_authoritative` whether a colliding ID belongs to the
+    /// server or has to be renumbered for the incoming comment. Both public
+    /// merges share this implementation, so the store invariants are maintained
+    /// in one place instead of in two sequences that had to be kept in step by
+    /// hand.
+    fn merge_with(
+        &self,
+        bytes: &[u8],
+        duplicates: Duplicate,
+        remote_authoritative: bool,
+    ) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
-        let mut comments = self.load()?;
-        let mut alive = vec![true; comments.len()];
-        let mut index = MergeIndex::new(&comments);
+        let mut store = MergeStore::new(self.load()?);
         for mut remote in incoming {
-            if index.find_same(&comments, &alive, &remote).is_some() {
-                continue;
+            match store.find_same(&remote) {
+                Some(position) if duplicates == Duplicate::KeepLocal => continue,
+                Some(position) => store.remove(position),
+                None => {}
             }
-            if index.find_id(&comments, &alive, remote.id).is_some() {
-                remote.id = index.next_id();
+            if let Some(position) = store.find_id(remote.id) {
+                if remote_authoritative {
+                    let id = store.next_id();
+                    store.renumber(position, id);
+                } else {
+                    remote.id = store.next_id();
+                }
             }
-            index.add(comments.len(), &remote);
-            comments.push(remote);
-            alive.push(true);
+            store.push(remote);
         }
-        let comments = compact(comments, alive);
+        let comments = store.into_comments();
         self.save(&comments)?;
         Ok(encode_comments(&comments))
     }
@@ -244,75 +241,98 @@ impl CommentStore {
     }
 }
 
-/// Position index used while merging a remote comment snapshot.
+/// What to do with an incoming comment that is already in the local store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Duplicate {
+    /// The incoming copy replaces the local one (the server is the source of
+    /// truth, as on fetch).
+    Replace,
+    /// The local copy wins and the incoming copy is dropped (push).
+    KeepLocal,
+}
+
+/// Local comments being merged with a remote snapshot.
+///
+/// Owns the comments together with the index over them: removal has exactly one
+/// representation (`None` in `comments`) and only methods that change the
+/// comments may touch the index, so a position can neither stay indexed after it
+/// was dropped nor be dropped without leaving the index.
 ///
 /// Both merges used to scan the whole local store for every incoming comment
 /// (`position(..)` for a duplicate and another `position(..)` plus a full
 /// `next_id` recount for an ID collision). Review-heavy stores hold thousands of
 /// comments, which made a merge quadratic in the store size. The index keeps the
-/// same results with hash lookups: identity hashes and IDs point at live
-/// positions, and the live IDs stay in a tree so `next_id` is still the maximum
-/// assigned ID plus one.
-struct MergeIndex {
-    /// Positions keyed by [`identity_hash`], in insertion order.
+/// same results with hash lookups: identities and IDs point at live positions,
+/// and the live IDs stay in a tree so `next_id` is still the maximum assigned ID
+/// plus one.
+struct MergeStore {
+    /// Comments in store order; `None` marks a comment this merge removed.
+    comments: Vec<Option<Comment>>,
+    /// Live positions keyed by [`CommentIdentity`] hash, in store order.
     identities: HashMap<u64, Vec<usize>>,
-    /// Positions keyed by comment ID.
+    /// Live positions keyed by comment ID.
     ids: HashMap<u64, Vec<usize>>,
     /// Number of live comments per ID; the largest key drives `next_id`.
     live_ids: BTreeMap<u64, usize>,
 }
 
-impl MergeIndex {
-    fn new(comments: &[Comment]) -> Self {
-        let mut index = Self {
+impl MergeStore {
+    fn new(comments: Vec<Comment>) -> Self {
+        let mut store = Self {
+            comments: Vec::with_capacity(comments.len()),
             identities: HashMap::new(),
             ids: HashMap::new(),
             live_ids: BTreeMap::new(),
         };
-        for (position, comment) in comments.iter().enumerate() {
-            index.add(position, comment);
+        for comment in comments {
+            store.push(comment);
         }
-        index
+        store
     }
 
-    fn add(&mut self, position: usize, comment: &Comment) {
+    /// Append `comment` to the store.
+    fn push(&mut self, comment: Comment) {
+        let position = self.comments.len();
         self.identities
-            .entry(identity_hash(comment))
+            .entry(identity_hash(&comment))
             .or_default()
             .push(position);
         self.ids.entry(comment.id).or_default().push(position);
         *self.live_ids.entry(comment.id).or_default() += 1;
+        self.comments.push(Some(comment));
     }
 
-    /// Drop the comment at `position` from the index without moving positions.
-    fn forget(&mut self, position: usize, comment: &Comment) {
-        remove_position(&mut self.identities, identity_hash(comment), position);
+    /// Remove the comment at `position`.
+    fn remove(&mut self, position: usize) {
+        let Some(comment) = self.comments[position].take() else {
+            return;
+        };
+        remove_position(&mut self.identities, identity_hash(&comment), position);
         remove_position(&mut self.ids, comment.id, position);
-        if let Some(count) = self.live_ids.get_mut(&comment.id) {
-            *count -= 1;
-            if *count == 0 {
-                self.live_ids.remove(&comment.id);
-            }
-        }
+        self.release_id(comment.id);
     }
 
     /// First live comment that is the same as `remote` (matching
     /// [`same_comment`]).
-    fn find_same(&self, comments: &[Comment], alive: &[bool], remote: &Comment) -> Option<usize> {
+    fn find_same(&self, remote: &Comment) -> Option<usize> {
         self.identities
             .get(&identity_hash(remote))?
             .iter()
             .copied()
-            .find(|position| alive[*position] && same_comment(&comments[*position], remote))
+            .find(|position| {
+                self.comments[*position]
+                    .as_ref()
+                    .is_some_and(|comment| same_comment(comment, remote))
+            })
     }
 
     /// First live comment that already uses `id`.
-    fn find_id(&self, comments: &[Comment], alive: &[bool], id: u64) -> Option<usize> {
+    fn find_id(&self, id: u64) -> Option<usize> {
         self.ids
             .get(&id)?
             .iter()
             .copied()
-            .find(|position| alive[*position] && comments[*position].id == id)
+            .find(|position| self.comments[*position].is_some())
     }
 
     /// Next free ID: the maximum live ID plus one, like [`next_id`].
@@ -320,18 +340,32 @@ impl MergeIndex {
         self.live_ids.keys().next_back().copied().unwrap_or(0) + 1
     }
 
-    fn renumber(&mut self, comments: &mut [Comment], position: usize, id: u64) {
-        let comment = &mut comments[position];
-        remove_position(&mut self.ids, comment.id, position);
-        if let Some(count) = self.live_ids.get_mut(&comment.id) {
-            *count -= 1;
-            if *count == 0 {
-                self.live_ids.remove(&comment.id);
-            }
-        }
+    /// Give the comment at `position` the ID `id`.
+    fn renumber(&mut self, position: usize, id: u64) {
+        let Some(comment) = self.comments[position].as_mut() else {
+            return;
+        };
+        let previous = comment.id;
         comment.id = id;
+        remove_position(&mut self.ids, previous, position);
+        self.release_id(previous);
         self.ids.entry(id).or_default().push(position);
         *self.live_ids.entry(id).or_default() += 1;
+    }
+
+    /// The live comments in store order.
+    fn into_comments(self) -> Vec<Comment> {
+        self.comments.into_iter().flatten().collect()
+    }
+
+    /// Drop one live use of `id` from the ID index.
+    fn release_id(&mut self, id: u64) {
+        if let Some(count) = self.live_ids.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                self.live_ids.remove(&id);
+            }
+        }
     }
 }
 
@@ -344,27 +378,43 @@ fn remove_position(index: &mut HashMap<u64, Vec<usize>>, key: u64, position: usi
     }
 }
 
-/// Hash of the fields compared by [`same_comment`], so duplicate detection does
-/// not have to compare every comment body against every incoming comment.
+/// Identity of a comment for duplicate detection during merges.
+///
+/// The same comment travelling through two paths (a comment pushed and then
+/// fetched back, a repeated exchange) is written on the same branch, about the
+/// same target, with the same body by the same author at the same second.
+/// This is the only definition of comment identity: [`same_comment`] compares
+/// identities and [`identity_hash`] hashes one, so a field can never be added to
+/// one and forgotten in the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CommentIdentity<'a> {
+    branch: &'a str,
+    target: &'a str,
+    body: &'a str,
+    created_by: &'a str,
+    created_at: i64,
+}
+
+impl Comment {
+    fn identity(&self) -> CommentIdentity<'_> {
+        CommentIdentity {
+            branch: &self.branch,
+            target: &self.target,
+            body: &self.body,
+            created_by: &self.created_by,
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Hash of [`CommentIdentity`], so duplicate detection does not have to compare
+/// every comment body against every incoming comment.
 fn identity_hash(comment: &Comment) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-    comment.branch.hash(&mut hasher);
-    comment.target.hash(&mut hasher);
-    comment.body.hash(&mut hasher);
-    comment.created_by.hash(&mut hasher);
-    comment.created_at.hash(&mut hasher);
+    comment.identity().hash(&mut hasher);
     hasher.finish()
-}
-
-/// Drop removed comments while keeping the original order.
-fn compact(comments: Vec<Comment>, alive: Vec<bool>) -> Vec<Comment> {
-    comments
-        .into_iter()
-        .zip(alive)
-        .filter_map(|(comment, alive)| alive.then_some(comment))
-        .collect()
 }
 
 fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
@@ -372,11 +422,7 @@ fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
 }
 
 fn same_comment(left: &Comment, right: &Comment) -> bool {
-    left.branch == right.branch
-        && left.target == right.target
-        && left.body == right.body
-        && left.created_by == right.created_by
-        && left.created_at == right.created_at
+    left.identity() == right.identity()
 }
 
 fn next_id(comments: &[Comment]) -> u64 {

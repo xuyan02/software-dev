@@ -4369,13 +4369,19 @@ fn diff(repo: &Repository, staged: bool, reference: Option<&str>) -> Result<()> 
             Ok::<_, anyhow::Error>(Snapshot::from_entries(repo.read_commit(commit)?.objects))
         })
         .transpose()?;
-    let (old, new, old_label, new_label) = if let Some(snapshot) = reference_snapshot.as_ref() {
-        (snapshot, &worktree, reference.unwrap_or("ref"), "worktree")
-    } else if staged {
-        (&head, &index, "HEAD", "index")
-    } else {
-        (&index, &worktree, "index", "worktree")
-    };
+    let (old, new, old_label, new_label): (&Snapshot, &Snapshot, &str, &str) =
+        if let Some(snapshot) = reference_snapshot.as_ref() {
+            (
+                snapshot,
+                worktree.as_ref(),
+                reference.unwrap_or("ref"),
+                "worktree",
+            )
+        } else if staged {
+            (&head, index.as_ref(), "HEAD", "index")
+        } else {
+            (index.as_ref(), worktree.as_ref(), "index", "worktree")
+        };
     println!("--- {old_label}");
     println!("+++ {new_label}");
     let mut qnames = BTreeSet::new();
