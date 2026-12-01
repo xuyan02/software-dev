@@ -6,24 +6,32 @@
 //! - HTTP: every repository under `root` is reachable at `/<repo>/...`.
 //! - Stdio: one repository, used by the SSH transport.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
 use arche_core::protocol::{record_files, valid_record_path, validate_branch_name};
+use arche_core::repo::PUSH_SESSION_PREFIX;
+use arche_core::util::FileLock;
 use arche_core::{CommitHash, Repository};
 
-/// One ref update line of a push: `branch<TAB>expected<TAB>new[<TAB>force]`.
+/// One ref update of a push, as `REFSET` and `PUT refs` carry it.
+type RefUpdate = (String, Option<CommitHash>, CommitHash, bool);
+
+/// Parse one ref line of a push: `branch<TAB>expected<TAB>new[<TAB>force]`.
 ///
 /// The branch becomes `refs/heads/{branch}` under `.arche`, and both the line and
 /// the bundle commands it stands next to come from the client. `Path::join` keeps
 /// `..`, so a name holding one is refused here, where the line is parsed, rather
 /// than when it has already become a path out of the refs tree.
-fn ref_update(fields: &[&str]) -> Result<(String, Option<CommitHash>, CommitHash, bool)> {
+fn ref_update(fields: &[&str]) -> Result<RefUpdate> {
     let branch = fields[0];
     validate_branch_name(branch).with_context(|| format!("invalid branch name {branch}"))?;
     let expected = CommitHash::from_hex(fields[1])?;
@@ -35,6 +43,148 @@ fn ref_update(fields: &[&str]) -> Result<(String, Option<CommitHash>, CommitHash
         new,
         force,
     ))
+}
+
+/// One push session: the staging area a client uploads records into before it
+/// sends the refs that make them reachable.
+///
+/// The area is named here, never after the name the client used, and it is leased
+/// for as long as the session lives. Both follow from what the area is: it is the
+/// place where the records of one upload wait, so two uploads that happen to use
+/// the same client-side name must not read or publish each other's files, and
+/// [`Repository::sweep_incoming`] has to be able to tell an area whose owner is
+/// gone from one that is still being written.
+struct PushSession {
+    repo: Repository,
+    /// Name of the staging area under `.arche/incoming`.
+    area: String,
+    /// Held while the session exists; the kernel drops it with the process, which
+    /// is what makes the area of a killed server collectable.
+    _lease: FileLock,
+    /// When the client last addressed the session.
+    touched: Instant,
+}
+
+impl PushSession {
+    /// Open a session with a staging area of its own.
+    fn open(repo: &Repository) -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let area = format!("{PUSH_SESSION_PREFIX}{}-{nanos}", std::process::id());
+        let lease = repo.lease_incoming(&area)?;
+        Ok(Self {
+            repo: repo.clone(),
+            area,
+            _lease: lease,
+            touched: Instant::now(),
+        })
+    }
+
+    /// Put one record into the area this session publishes.
+    fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        self.repo.stage_incoming(&self.area, relative, bytes)
+    }
+}
+
+impl Drop for PushSession {
+    fn drop(&mut self) {
+        // The session gives its area up itself, lease included. A session the
+        // process did not get to drop - a killed server - leaves the area and the
+        // lease behind, and that pair is what `sweep_incoming` collects.
+        let _ = self.repo.discard_incoming(&self.area);
+    }
+}
+
+/// How many push sessions one server process keeps open at the same time.
+const MAX_PUSH_SESSIONS: usize = 256;
+
+/// How long a push session may stay idle before the server gives it up.
+///
+/// A client that stops sending without ever publishing leaves its records in the
+/// area it opened; without an upper bound one inactive client at a time could hold
+/// a copy of them for the life of the process. The session is dropped when it has
+/// not been addressed for this long, and the area goes with it, so the sweep sees
+/// the same garbage it collects after a kill.
+const PUSH_SESSION_IDLE: Duration = Duration::from_secs(600);
+
+/// Longest name a client may give a push session.
+const MAX_SESSION_NAME: usize = 200;
+
+/// The push sessions of one server process, by the name the client addresses one
+/// with.
+///
+/// An HTTP push spans requests, so the lease that keeps a sweep off an area has to
+/// outlive the request that opened it: the session lives here until the refs
+/// request publishes it, a later upload with the same name replaces it, or it has
+/// been idle for [`PUSH_SESSION_IDLE`].
+#[derive(Default)]
+struct PushSessions {
+    sessions: Mutex<HashMap<SessionKey, PushSession>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    /// The repository of the root the session stages for.
+    repo: PathBuf,
+    /// The name the client chose for its upload; only a key, never a path.
+    name: String,
+}
+
+impl SessionKey {
+    fn new(repo: &Repository, name: &str) -> Result<Self> {
+        if name.is_empty() || name.len() > MAX_SESSION_NAME || name.chars().any(char::is_control) {
+            bail!("invalid push session name {name:?}");
+        }
+        Ok(Self {
+            repo: repo.dir().to_path_buf(),
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl PushSessions {
+    /// The area of the session `name` stages into, opened when this is its first
+    /// request.
+    fn area(&self, repo: &Repository, name: &str) -> Result<String> {
+        let key = SessionKey::new(repo, name)?;
+        let mut sessions = self.lock();
+        Self::expire(&mut sessions);
+        if let Some(session) = sessions.get_mut(&key) {
+            session.touched = Instant::now();
+            return Ok(session.area.clone());
+        }
+        if sessions.len() >= MAX_PUSH_SESSIONS {
+            bail!("too many push sessions");
+        }
+        let session = PushSession::open(repo)?;
+        let area = session.area.clone();
+        sessions.insert(key, session);
+        Ok(area)
+    }
+
+    /// Take the session `name` out, so the caller can publish what it staged.
+    ///
+    /// Dropping the session is what gives the area up: a publish has already moved
+    /// every record, and a caller that fails before publishing leaves the records
+    /// for the sweep instead of making them reachable.
+    fn take(&self, repo: &Repository, name: &str) -> Result<Option<PushSession>> {
+        let key = SessionKey::new(repo, name)?;
+        Ok(self.lock().remove(&key))
+    }
+
+    fn expire(sessions: &mut HashMap<SessionKey, PushSession>) {
+        sessions.retain(|_, session| session.touched.elapsed() < PUSH_SESSION_IDLE);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+        // A panic in a request thread must not take the sessions with it: the map
+        // holds no invariant that a poisoned mutex would leave broken.
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
@@ -117,12 +267,16 @@ pub fn serve(options: &ServerOptions) -> Result<()> {
 pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Result<()> {
     fs::create_dir_all(&options.root)?;
     eprintln!("arche listening on {}", listener.local_addr()?);
+    // One registry for the whole root: a push session spans requests, and the
+    // threads below are only the concurrency of the transport.
+    let sessions = Arc::new(PushSessions::default());
     for stream in listener.incoming() {
         let stream = stream?;
         let root = options.root.clone();
         let token = options.token.clone();
         let admin_token = options.admin_token.clone();
         let protected = options.protected.clone();
+        let sessions = Arc::clone(&sessions);
         thread::spawn(move || {
             if let Err(error) = handle(
                 stream,
@@ -130,6 +284,7 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
                 token.as_deref(),
                 admin_token.as_deref(),
                 &protected,
+                &sessions,
             ) {
                 eprintln!("{error:#}");
             }
@@ -149,8 +304,21 @@ fn handle(
     token: Option<&str>,
     admin_token: Option<&str>,
     protected: &[String],
+    sessions: &PushSessions,
 ) -> Result<()> {
-    let request = read_request(&mut stream)?;
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            // The request never became one - the connection ended, a declared
+            // length was over the limit, the headers were malformed - so there is
+            // no route to run and the answer can only name the request itself.
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                format!("{error:#}").as_bytes(),
+            );
+        }
+    };
     let authorization = request.authorization.as_deref();
     let admin = admin_token.is_some_and(|token| authorization == Some(&format!("Bearer {token}")));
     if let Some(token) = token
@@ -160,7 +328,7 @@ fn handle(
         write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
         return Ok(());
     }
-    let response = route(root, &request, admin, protected);
+    let response = route(root, &request, admin, protected, sessions);
     match response {
         Ok((status, body)) => write_response(&mut stream, status, &body),
         Err(error) => write_response(
@@ -171,50 +339,79 @@ fn handle(
     }
 }
 
+/// Most a request's header block may occupy.
+///
+/// The end of the headers is only known once it has been read, so the block
+/// itself needs a bound: the process serves every repository under the root.
+const MAX_REQUEST_HEADERS: usize = 64 * 1024;
+
+/// Most a request body may declare as its `Content-Length`.
+///
+/// A body is read into memory before it is routed, and its length is the client's
+/// statement: without this cap one request could ask the server - and Foundry,
+/// which embeds it - to hold as much as it likes.
+const MAX_REQUEST_BODY: usize = 128 * 1024 * 1024;
+
 fn read_request(stream: &mut TcpStream) -> Result<Request> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let (header_end, headers) = loop {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             bail!("connection closed");
         }
         buffer.extend_from_slice(&chunk[..read]);
         if let Some(end) = find_header_end(&buffer) {
-            let headers = String::from_utf8_lossy(&buffer[..end]).to_string();
-            let mut lines = headers.lines();
-            let first = lines.next().context("missing request line")?;
-            let mut first_parts = first.split_whitespace();
-            let method = first_parts.next().context("missing method")?.to_owned();
-            let path = first_parts.next().context("missing path")?.to_owned();
-            let mut content_length = 0usize;
-            let mut authorization = None;
-            for line in lines {
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        authorization = Some(value.trim().to_owned());
-                    }
-                }
+            break (end, String::from_utf8_lossy(&buffer[..end]).to_string());
+        }
+        if buffer.len() > MAX_REQUEST_HEADERS {
+            bail!("request headers exceed {MAX_REQUEST_HEADERS} bytes");
+        }
+    };
+    let mut lines = headers.lines();
+    let first = lines.next().context("missing request line")?;
+    let mut first_parts = first.split_whitespace();
+    let method = first_parts.next().context("missing method")?.to_owned();
+    let path = first_parts.next().context("missing path")?.to_owned();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid Content-Length {:?}", value.trim()))?;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
             }
-            let body_start = end + 4;
-            while buffer.len() < body_start + content_length {
-                let read = stream.read(&mut chunk)?;
-                if read == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&chunk[..read]);
-            }
-            let body = buffer[body_start..body_start + content_length].to_vec();
-            return Ok(Request {
-                method,
-                path,
-                authorization,
-                body,
-            });
         }
     }
+    if content_length > MAX_REQUEST_BODY {
+        bail!("request body of {content_length} bytes exceeds {MAX_REQUEST_BODY}");
+    }
+    let body_start = header_end + 4;
+    let body_end = body_start + content_length;
+    while buffer.len() < body_end {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            // The client declared more than it sent - it was killed, the network
+            // went away, a proxy cut the connection. There is no body to route, and
+            // the declared length must not be used to index a buffer that short.
+            bail!(
+                "request body ended after {} of {content_length} bytes",
+                buffer.len() - body_start
+            );
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer[body_start..body_end].to_vec();
+    Ok(Request {
+        method,
+        path,
+        authorization,
+        body,
+    })
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -226,6 +423,7 @@ fn route(
     request: &Request,
     admin: bool,
     protected: &[String],
+    sessions: &PushSessions,
 ) -> Result<(&'static str, Vec<u8>)> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let path = path.trim_start_matches('/');
@@ -283,16 +481,18 @@ fn route(
                     repo.source_url().unwrap_or_default().as_bytes().to_vec(),
                 )),
                 ("PUT", "refs") => {
-                    // The records a push published become reachable only when the
-                    // refs move, so the two steps are one critical section: see
-                    // `Repository::write_guard`.
-                    let _records = repo.write_guard()?;
-                    if let Some(id) = push_id(&request.path)
-                        && let Err(error) = repo.publish_incoming(id)
-                    {
-                        let _ = repo.discard_incoming(id);
-                        return Err(error);
-                    }
+                    // The session is taken out of the registry before anything is
+                    // decided about the request, so the area it staged into is
+                    // given up whether this request publishes it or refuses it.
+                    let session = match push_id(&request.path) {
+                        Some(name) => match sessions.take(&repo, name) {
+                            Ok(session) => session,
+                            Err(error) => {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            }
+                        },
+                        None => None,
+                    };
                     let mut updates = Vec::new();
                     for line in String::from_utf8(request.body.clone())?.lines() {
                         let fields = line.split('\t').collect::<Vec<_>>();
@@ -313,7 +513,18 @@ fn route(
                         }
                         updates.push(update);
                     }
-                    if let Err(error) = repo.update_refs_transaction(&updates) {
+                    // The records a push published become reachable only when the
+                    // refs move, so the two steps are one critical section: see
+                    // `Repository::write_guard`.
+                    let result = {
+                        let _records = repo.write_guard()?;
+                        if let Some(session) = &session {
+                            repo.publish_incoming(&session.area)?;
+                        }
+                        repo.update_refs_transaction(&updates)
+                    };
+                    drop(session);
+                    if let Err(error) = result {
                         return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
                     }
                     repack_quiet(&repo, "HTTP push");
@@ -321,19 +532,6 @@ fn route(
                 }
                 ("POST", "push") => {
                     let bundle = decode_bundle(&request.body)?;
-                    let id = format!(
-                        "{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)?
-                            .as_nanos()
-                    );
-                    write_bundle_records(&repo, &id, &bundle.records)?;
-                    // Publishing the bundle and moving the refs is one critical
-                    // section for collection: the refs are satisfied by these very
-                    // records only after both steps.
-                    let _records = repo.write_guard()?;
-                    repo.publish_incoming(&id)?;
                     let mut updates = Vec::new();
                     for command in &bundle.refs {
                         if !admin && protected.iter().any(|branch| branch == &command.branch) {
@@ -349,7 +547,24 @@ fn route(
                             command.force,
                         ));
                     }
-                    if let Err(error) = repo.update_refs_transaction(&updates) {
+                    // The bundle lands in a session of its own, so a bundle that
+                    // fails half-way - and leaves the records it wrote behind -
+                    // gives its area up instead of leaving it in `incoming/`.
+                    let session = PushSession::open(&repo)?;
+                    for record in &bundle.records {
+                        let (relative, bytes) = bundle_record(record)?;
+                        session.stage(&relative, &bytes)?;
+                    }
+                    // Publishing the bundle and moving the refs is one critical
+                    // section for collection: the refs are satisfied by these very
+                    // records only after both steps.
+                    let result = {
+                        let _records = repo.write_guard()?;
+                        repo.publish_incoming(&session.area)?;
+                        repo.update_refs_transaction(&updates)
+                    };
+                    drop(session);
+                    if let Err(error) = result {
                         return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
                     }
                     repack_quiet(&repo, "HTTP push");
@@ -394,17 +609,29 @@ fn route(
                             // would delete the record inside it. Records therefore
                             // only arrive in a push session, which publishes them
                             // and moves the refs under one guard.
-                            let Some(id) = push_id(&request.path) else {
+                            let Some(name) = push_id(&request.path) else {
                                 return Ok((
                                     "400 Bad Request",
                                     b"record writes require a push session (?push=)".to_vec(),
                                 ));
                             };
-                            let path = repo.incoming_path(id)?.join(relative);
-                            if let Some(parent) = path.parent() {
-                                fs::create_dir_all(parent)?;
+                            // The area is the session's, not the client's: a name
+                            // two uploads share must not put them in the same
+                            // directory, or one would publish what the other is
+                            // still writing.
+                            let area = match sessions.area(&repo, name) {
+                                Ok(area) => area,
+                                Err(error) => {
+                                    return Ok((
+                                        "400 Bad Request",
+                                        format!("{error:#}").into_bytes(),
+                                    ));
+                                }
+                            };
+                            if let Err(error) = repo.stage_incoming(&area, relative, &request.body)
+                            {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                             }
-                            fs::write(path, &request.body)?;
                             Ok(("200 OK", Vec::new()))
                         }
                         _ => Ok(("405 Method Not Allowed", Vec::new())),
@@ -426,36 +653,33 @@ fn push_id(path: &str) -> Option<&str> {
     None
 }
 
-fn write_bundle_records(repo: &Repository, id: &str, records: &[PackRecord]) -> Result<()> {
-    if records.iter().any(|record| record.hash.is_zero()) {
+/// Relative record path, and the bytes stored under it, of one bundle record.
+///
+/// A bundle comes from a client, so both are checked before they become a path
+/// under the repository: the hash names the file, and an object payload carries
+/// the prefix its loose record is stored with.
+fn bundle_record(record: &PackRecord) -> Result<(String, Vec<u8>)> {
+    if record.hash.is_zero() {
         bail!("bundle contains a zero hash");
     }
-    let incoming = repo.incoming_path(id)?;
-    for record in records {
-        if record.kind == PackKind::Object && record.payload.len() < 2 {
+    let hex = record.hash.to_hex();
+    let relative = match record.kind {
+        PackKind::Object => format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Symbol => format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Commit => format!("commits/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Pack => format!("packs/{hex}.pack"),
+    };
+    let bytes = if record.kind == PackKind::Object {
+        if record.payload.len() < 2 {
             bail!("object bundle record is too short");
         }
-        let hex = record.hash.to_hex();
-        let relative = match record.kind {
-            PackKind::Object => format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex),
-            PackKind::Symbol => format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex),
-            PackKind::Commit => format!("commits/{}/{}/{}", &hex[..2], &hex[2..4], hex),
-            PackKind::Pack => format!("packs/{hex}.pack"),
-        };
-        let path = incoming.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let bytes = if record.kind == PackKind::Object {
-            let mut bytes = b"DSO2".to_vec();
-            bytes.extend_from_slice(&record.payload);
-            bytes
-        } else {
-            record.payload.clone()
-        };
-        fs::write(path, bytes)?;
-    }
-    Ok(())
+        let mut bytes = b"DSO2".to_vec();
+        bytes.extend_from_slice(&record.payload);
+        bytes
+    } else {
+        record.payload.clone()
+    };
+    Ok((relative, bytes))
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
@@ -468,36 +692,183 @@ fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Most bytes one stdio command line may occupy.
+const MAX_COMMAND_LINE: usize = 4096;
+
+/// Most bytes a single ref line inside `REFSET` may occupy.
+const MAX_REF_LINE: usize = 4096;
+
+/// Most ref updates one `REFSET` block may carry.
+const MAX_REF_UPDATES: usize = 4096;
+
+/// One line of stdio input.
+enum StdioLine {
+    /// The line, without its terminator.
+    Line(String),
+    /// A line longer than the limit; it was read to its newline and dropped so the
+    /// next command still starts where the client put it.
+    TooLong,
+    /// The stream ended.
+    End,
+}
+
+/// Read one line without letting the client decide how much memory the server
+/// holds.
+///
+/// `read_line` grows its buffer until it finds a newline, so a client that never
+/// sends one has the process - which serves every repository under the root - to
+/// itself. The bytes of a line that is over the limit are read and dropped for the
+/// same reason the line has to be read at all: the next command starts after it.
+fn read_line_bounded(input: &mut impl BufRead, limit: usize) -> Result<StdioLine> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                StdioLine::TooLong
+            } else if line.is_empty() {
+                StdioLine::End
+            } else {
+                StdioLine::Line(String::from_utf8_lossy(&line).into_owned())
+            });
+        }
+        let (take, terminated) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if line.len() + take > limit {
+                too_long = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        input.consume(take);
+        if terminated {
+            return Ok(if too_long {
+                StdioLine::TooLong
+            } else {
+                // The terminator is not part of the command.
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                StdioLine::Line(String::from_utf8_lossy(&line).into_owned())
+            });
+        }
+    }
+}
+
+/// Read the bytes a stdio command declared, up to `limit`.
+///
+/// The length comes from the client, so it is bounded before anything is
+/// allocated; the payload then has to arrive in full, because the declared length
+/// is what frames every command after it.
+fn read_declared(input: &mut impl Read, declared: &str, limit: usize) -> Result<Vec<u8>> {
+    let len: usize = declared
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid byte count {declared:?}"))?;
+    if len > limit {
+        bail!("declared {len} bytes, more than {limit}");
+    }
+    let mut bytes = vec![0u8; len];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read one `REFSET` block, up to its `END`.
+///
+/// The block comes from the client and is held in memory until the refs are
+/// checked, so its line count and its line length are bounded: a client that keeps
+/// sending ref lines without an `END` would otherwise grow the process until it is
+/// killed. A refusal does not end the connection by itself - the rest of the block
+/// is read and dropped, so the stream stays in step with the client - and is
+/// returned once the block ends. `None` means the client closed the session before
+/// `END`.
+fn read_refset(input: &mut impl BufRead) -> Result<Option<Vec<RefUpdate>>> {
+    let mut updates = Vec::new();
+    let mut refusal: Option<anyhow::Error> = None;
+    loop {
+        let line = match read_line_bounded(input, MAX_REF_LINE)? {
+            StdioLine::End => return Ok(None),
+            StdioLine::TooLong => {
+                refusal
+                    .get_or_insert_with(|| anyhow!("ref line is longer than {MAX_REF_LINE} bytes"));
+                continue;
+            }
+            StdioLine::Line(line) => line,
+        };
+        let line = line.trim_end_matches('\r');
+        if line == "END" {
+            return match refusal {
+                Some(error) => Err(error),
+                None => Ok(Some(updates)),
+            };
+        }
+        if refusal.is_some() {
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() < 3 {
+            continue;
+        }
+        match ref_update(&fields) {
+            Ok(update) if updates.len() < MAX_REF_UPDATES => updates.push(update),
+            Ok(_) => {
+                refusal = Some(anyhow!(
+                    "REFSET carries more than {MAX_REF_UPDATES} updates"
+                ))
+            }
+            Err(error) => refusal = Some(error),
+        }
+    }
+}
+
 fn run_stdio(root: &Path) -> Result<()> {
     let repo = Repository::open(root)?;
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let mut output = std::io::stdout();
-    let mut push: Option<String> = None;
+    // The staging area of the push session this connection has open, if any. It is
+    // dropped with the connection, so a session that ends without `REFSET` gives
+    // its records up instead of leaving them in `incoming/`.
+    let mut session: Option<PushSession> = None;
     loop {
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if let Some(len) = line.strip_prefix("BUNDLE ") {
-            let len: usize = len.parse()?;
-            let mut bytes = vec![0u8; len];
-            input.read_exact(&mut bytes)?;
+        let line = match read_line_bounded(&mut input, MAX_COMMAND_LINE)? {
+            StdioLine::End => return Ok(()),
+            StdioLine::TooLong => {
+                writeln!(
+                    output,
+                    "ERR command line is longer than {MAX_COMMAND_LINE} bytes"
+                )?;
+                output.flush()?;
+                continue;
+            }
+            StdioLine::Line(line) => line,
+        };
+        let line = line.trim_end_matches('\r');
+        if let Some(declared) = line.strip_prefix("BUNDLE ") {
+            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    // The declared length frames the rest of the stream, so a
+                    // session that got it wrong cannot be resynchronised.
+                    write_error(&mut output, &error)?;
+                    return Ok(());
+                }
+            };
             let result = (|| -> Result<()> {
                 let bundle = decode_bundle(&bytes)?;
-                let id = format!(
-                    "{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                );
-                write_bundle_records(&repo, &id, &bundle.records)?;
-                // Publishing the bundle and moving the refs is one critical
-                // section for collection: see `Repository::write_guard`.
-                let _records = repo.write_guard()?;
-                repo.publish_incoming(&id)?;
+                // The bundle lands in a session of its own, so a bundle that fails
+                // half-way gives the records it wrote up instead of leaving them
+                // in `incoming/`.
+                let session = PushSession::open(&repo)?;
+                for record in &bundle.records {
+                    let (relative, bytes) = bundle_record(record)?;
+                    session.stage(&relative, &bytes)?;
+                }
                 let updates = bundle
                     .refs
                     .iter()
@@ -510,6 +881,10 @@ fn run_stdio(root: &Path) -> Result<()> {
                         )
                     })
                     .collect::<Vec<_>>();
+                // Publishing the bundle and moving the refs is one critical
+                // section for collection: see `Repository::write_guard`.
+                let _records = repo.write_guard()?;
+                repo.publish_incoming(&session.area)?;
                 repo.update_refs_transaction(&updates)
             })();
             match result {
@@ -523,17 +898,24 @@ fn run_stdio(root: &Path) -> Result<()> {
                 }
             }
             output.flush()?;
-        } else if let Some(id) = line.strip_prefix("PUSH ") {
-            push = Some(id.to_owned());
+        } else if line.starts_with("PUSH ") {
+            // The name the client gives its session is not a path: the area is
+            // named here, so a second client cannot stage into it. A session that
+            // is still open is given up, records and all.
+            session = Some(PushSession::open(&repo)?);
         } else if line == "COMMENTS" {
             let bytes = repo.export_comments()?;
             writeln!(output, "OK {}", bytes.len())?;
             output.write_all(&bytes)?;
             output.flush()?;
-        } else if let Some(len) = line.strip_prefix("COMMENTS ") {
-            let len: usize = len.parse()?;
-            let mut bytes = vec![0u8; len];
-            input.read_exact(&mut bytes)?;
+        } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
+            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    write_error(&mut output, &error)?;
+                    return Ok(());
+                }
+            };
             let merged = repo.import_comments(&bytes, false)?;
             writeln!(output, "OK {}", merged.len())?;
             output.write_all(&merged)?;
@@ -591,34 +973,32 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(&bytes)?;
             output.flush()?;
         } else if let Some(rest) = line.strip_prefix("PUT ") {
-            let Some((relative, len)) = rest.rsplit_once(' ') else {
+            let Some((relative, declared)) = rest.rsplit_once(' ') else {
                 writeln!(output, "ERR invalid PUT command")?;
                 output.flush()?;
                 continue;
             };
-            if !valid_record_path(relative) {
-                writeln!(output, "ERR invalid record path")?;
-                output.flush()?;
-                continue;
-            }
-            let len: usize = len.parse()?;
-            let mut bytes = vec![0u8; len];
-            input.read_exact(&mut bytes)?;
+            // The payload is read before anything else is decided about it, so the
+            // stream stays in step with the client whatever the answer is.
+            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    write_error(&mut output, &error)?;
+                    return Ok(());
+                }
+            };
             // Same as the HTTP write path: a record written outside a push
             // session is made reachable by a later refs command, and no guard
-            // covers the window between the two. The body is consumed first so
-            // the stream stays in step with the client.
-            let Some(id) = &push else {
+            // covers the window between the two.
+            let Some(session) = &session else {
                 writeln!(output, "ERR record writes require a push session")?;
                 output.flush()?;
                 continue;
             };
-            let path = repo.incoming_path(id)?.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            match session.stage(relative, &bytes) {
+                Ok(()) => output.write_all(b"OK\n")?,
+                Err(error) => write_error(&mut output, &error)?,
             }
-            fs::write(path, bytes)?;
-            output.write_all(b"OK\n")?;
             output.flush()?;
         } else if line == "REFSET" {
             // The refs are read to `END` before the maintenance lock is taken: how
@@ -627,29 +1007,25 @@ fn run_stdio(root: &Path) -> Result<()> {
             // of the critical section. Only publishing the records and moving the
             // refs - the local work that has to stay together - is: see
             // `Repository::write_guard`.
-            let mut updates = Vec::new();
-            loop {
-                let mut ref_line = String::new();
-                if input.read_line(&mut ref_line)? == 0 {
-                    // The client ended the session before `END`, so its records
-                    // were never published and there is nothing to make
-                    // reachable.
-                    return Ok(());
-                }
-                let ref_line = ref_line.trim_end_matches(['\r', '\n']);
-                if ref_line == "END" {
-                    break;
-                }
-                let fields = ref_line.split('\t').collect::<Vec<_>>();
-                if fields.len() < 3 {
+            let updates = match read_refset(&mut input) {
+                Ok(Some(updates)) => updates,
+                // The client ended the session before `END`, so its records were
+                // never published and there is nothing to make reachable.
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    // The block was read to its end, so the stream is back in step;
+                    // the session is not, and its staging area goes with the
+                    // records that will never be published.
+                    session = None;
+                    write_error(&mut output, &error)?;
                     continue;
                 }
-                updates.push(ref_update(&fields)?);
-            }
+            };
+            let area = session.as_ref().map(|session| session.area.clone());
             let result = {
                 let _records = repo.write_guard()?;
-                let mut result = match &push {
-                    Some(id) => repo.publish_incoming(id).map(|_| ()),
+                let mut result = match &area {
+                    Some(area) => repo.publish_incoming(area).map(|_| ()),
                     None => Ok(()),
                 };
                 for (name, expected, new, force) in &updates {
@@ -661,10 +1037,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             };
             // The staging area is done with either way: published on success,
             // dropped on failure.
-            if let Some(id) = &push {
-                let _ = repo.discard_incoming(id);
-            }
-            push = None;
+            session = None;
             match result {
                 Ok(()) => {
                     repack_quiet(&repo, "SSH ref push");

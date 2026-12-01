@@ -2784,3 +2784,117 @@ fn a_refset_that_never_ends_does_not_stop_a_collection_pass() {
     drop(stdin);
     let _ = server.wait();
 }
+
+#[test]
+fn a_ref_line_the_server_cannot_read_leaves_the_session_usable() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let head = fs::read_to_string(temp.path().join(".arche/refs/heads/main")).unwrap();
+    let head = head.trim().to_owned();
+
+    let mut server = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+
+    // A ref line that is not a ref path: the block is read to its `END` and the
+    // line is refused, instead of the server going away in the middle of it.
+    writeln!(stdin, "REFSET").unwrap();
+    writeln!(stdin, "../outside\t{head}\t{head}").unwrap();
+    writeln!(stdin, "END").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.starts_with("ERR"), "{line}");
+    assert!(
+        fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
+            .unwrap()
+            .trim()
+            == head,
+        "a refused block moved a ref"
+    );
+
+    // The session is still there after the refusal.
+    writeln!(stdin, "REFS").unwrap();
+    stdin.flush().unwrap();
+    let mut body = String::new();
+    loop {
+        let mut listed = String::new();
+        stdout.read_line(&mut listed).unwrap();
+        if listed.trim() == "END" {
+            break;
+        }
+        body.push_str(&listed);
+    }
+    assert!(body.contains("main"), "{body}");
+
+    // A line longer than the server takes is refused as well: the client does not
+    // decide how much memory the block occupies.
+    writeln!(stdin, "REFSET").unwrap();
+    writeln!(stdin, "{}", "x".repeat(8192)).unwrap();
+    writeln!(stdin, "END").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.starts_with("ERR"), "{line}");
+
+    // And the session is still usable after that too.
+    writeln!(stdin, "SOURCE").unwrap();
+    stdin.flush().unwrap();
+    let mut header = String::new();
+    stdout.read_line(&mut header).unwrap();
+    assert!(header.starts_with("OK"), "{header}");
+
+    drop(stdin);
+    let _ = server.wait();
+}
+
+#[test]
+fn a_push_session_that_ends_before_its_refs_leaves_no_staging_area() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let mut server = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+
+    let relative = format!("symbols/ab/cd/{}", "ab".repeat(32));
+    let payload = b"a symbol";
+    writeln!(stdin, "PUSH session-1").unwrap();
+    writeln!(stdin, "PUT {relative} {}", payload.len()).unwrap();
+    stdin.write_all(payload).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "OK", "{line}");
+
+    let incoming = temp.path().join(".arche/incoming");
+    // The session's area and its lease: the area is what the records wait in and
+    // the lease is what says the session still owns it.
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 2);
+
+    // The client goes away without sending its refs: nothing makes the records
+    // reachable, so the staging area has to go with the session.
+    drop(stdin);
+    let _ = server.wait();
+    let left = fs::read_dir(&incoming)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        left, 0,
+        "the abandoned push session left its records behind"
+    );
+}

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
 use arche_core::Repository;
@@ -189,4 +189,68 @@ fn a_push_session_publishes_its_records_with_the_refs() {
         pushed.read(*object).unwrap();
     }
     assert_eq!(pushed.head_commit().unwrap(), head);
+}
+
+/// A ref only moves to a commit the server can serve: a push that stopped
+/// half-way leaves the commit or its snapshot records missing, and a ref written
+/// to it anyway makes the branch unusable for every later clone.
+#[test]
+fn a_ref_naming_an_upload_that_never_arrived_is_refused() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let server = Repository::open(&server_repo).unwrap();
+    let address = serve(&root);
+
+    // A session that uploaded one record and then named a commit it never sent.
+    let relative = format!("symbols/ab/cd/{}", "ab".repeat(32));
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{relative}?push=session-1"),
+        b"a symbol",
+    );
+    assert_eq!(status, 200);
+
+    let expected = server.ref_hash("refs/heads/main").unwrap().unwrap();
+    let missing = "ab".repeat(32);
+    let body = format!("main\t{}\t{missing}\t1", expected.to_hex());
+    let status = request(
+        address,
+        "PUT",
+        "/project/refs?push=session-1",
+        body.as_bytes(),
+    );
+    assert_eq!(status, 409, "the server moved a ref to a missing commit");
+
+    let after = Repository::open(&server_repo).unwrap();
+    assert_eq!(after.ref_hash("refs/heads/main").unwrap(), Some(expected));
+    let left = fs::read_dir(after.dir().join("incoming"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "the refused push left its staging area behind");
+}
+
+/// A body is read by the `Content-Length` the client declared, so a request that
+/// sends less has to be answered rather than indexed.
+#[test]
+fn a_body_shorter_than_its_content_length_is_a_bad_request() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "PUT /project/comments HTTP/1.1\r\nHost: test\r\nContent-Length: 40\r\n\r\n"
+    )
+    .unwrap();
+    stream.write_all(b"not enough").unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("HTTP/1.1 400"),
+        "the server answered {line:?} instead of refusing the request"
+    );
 }

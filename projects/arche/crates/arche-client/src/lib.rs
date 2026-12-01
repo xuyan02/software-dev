@@ -188,19 +188,10 @@ impl<'a> FetchStaging<'a> {
 
     fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
         // The name came from the remote listing, and this is the last place before
-        // it becomes a path under the repository: the staging area is inside
-        // `.arche`, so a name holding `..` would reach `refs/`, the tables or
-        // `config` instead of a record tree. The listing is filtered when it is
-        // read; this is the boundary itself, so it does not rely on that.
-        if !valid_record_path(relative) {
-            bail!("refusing to stage {relative}: not a record path");
-        }
-        let path = self.repo.incoming_path(&self.id)?.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, bytes)?;
-        Ok(())
+        // it becomes a path under the repository: the repository refuses a name
+        // that is not a record path, and writes the bytes through a temporary file
+        // and a rename so a half-written record is never visible under its name.
+        self.repo.stage_incoming(&self.id, relative, bytes)
     }
 
     /// Move the staged records into the record trees and point the remote-tracking

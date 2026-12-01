@@ -40,15 +40,29 @@ use crate::util::{
     write_atomic,
 };
 
-/// Name prefix of the staging areas a client transfer creates under `incoming/`.
+/// Name prefix of the staging areas a client fetch creates under `incoming/`.
 ///
 /// A transfer names its area after itself (`fetch-<pid>-<nanos>`) and leases it,
 /// which is what lets [`Repository::sweep_incoming`] tell an abandoned transfer
-/// from the other sessions in that directory (`arche serve` push bundles, whose
-/// ids come from the client that pushes and hold no lease).
+/// from one that is still writing.
 pub const TRANSFER_SESSION_PREFIX: &str = "fetch-";
 
-/// Suffix of the lease file that sits next to a transfer's staging area.
+/// Name prefix of the staging areas a server push session creates under
+/// `incoming/`.
+///
+/// A push session names its area here - never after the name the client used -
+/// and leases it exactly like a fetch does, so both kinds of session are the same
+/// thing to [`Repository::sweep_incoming`]: an area whose lease is free has lost
+/// its owner.
+pub const PUSH_SESSION_PREFIX: &str = "push-";
+
+/// Every prefix a staging area in `incoming/` is named with.
+///
+/// Only these are sessions: the directory is otherwise a plain place under
+/// `.arche`, and a sweep deletes what it finds there.
+const SESSION_PREFIXES: [&str; 2] = [TRANSFER_SESSION_PREFIX, PUSH_SESSION_PREFIX];
+
+/// Suffix of the lease file that sits next to a session's staging area.
 const LEASE_SUFFIX: &str = ".lock";
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
@@ -1337,7 +1351,7 @@ impl Repository {
 
     /// Take the staging area `id` and create it.
     ///
-    /// An area is written by a transfer that may be killed at any moment, and
+    /// An area is written by a session that may be killed at any moment, and
     /// [`Self::gc`] only walks the record trees, so nothing but the area itself
     /// says whether its owner is still there. The lease is an operating-system
     /// lock on a file next to it: the kernel releases it when the owning process
@@ -1347,23 +1361,23 @@ impl Repository {
         // The lease is taken before the area is created, so an area never exists
         // without an owner: a sweep that finds one can rely on its lease. The other
         // order would let a sweep take the lease between the two steps and then
-        // remove a live transfer's area.
+        // remove a live session's area.
         let lease = lock_file(&self.incoming_lease_path(id)?)?;
         fs::create_dir_all(self.incoming_path(id)?)?;
         Ok(lease)
     }
 
     /// Remove the staging areas, and the leases left over from them, that a
-    /// killed client transfer left behind.
+    /// session with no owner left behind.
     ///
     /// A transfer that does not finish - `SIGKILL`, an out-of-memory kill, a
-    /// stopped container - never gets to discard its own area, and no other path
-    /// looks inside `incoming/`, so without this the records it downloaded stay
-    /// for the life of the repository. Every transfer names its area after itself
-    /// ([`TRANSFER_SESSION_PREFIX`]) and leases it ([`Self::lease_incoming`]), so
-    /// an area of that kind whose lease is free has no owner left and is garbage.
-    /// Areas that are still leased are skipped, and so are the sessions of other
-    /// kinds, which do not name theirs with that prefix.
+    /// stopped container, a client that never sends the refs - never gets to
+    /// discard its own area, and no other path looks inside `incoming/`, so
+    /// without this the records it staged stay for the life of the repository.
+    /// Every session names its area after itself ([`TRANSFER_SESSION_PREFIX`] for
+    /// a fetch, [`PUSH_SESSION_PREFIX`] for a server push session) and leases it
+    /// ([`Self::lease_incoming`]), so an area of that kind whose lease is free has
+    /// no owner left and is garbage.
     ///
     /// Both the area and its lease are collected, by the same rule: the two are
     /// ordered - the lease is taken before the area is created, and the area is
@@ -1377,6 +1391,9 @@ impl Repository {
             return Ok(0);
         }
         let mut removed = 0;
+        // An area and its lease are two entries of the directory, so the pair is
+        // handled once: whichever of the two is met first collects both.
+        let mut seen = HashSet::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let file_type = entry.file_type()?;
@@ -1384,7 +1401,10 @@ impl Repository {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !name.starts_with(TRANSFER_SESSION_PREFIX) {
+            if !SESSION_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
                 continue;
             }
             // An area is a directory named after its session, its lease the same
@@ -1404,6 +1424,9 @@ impl Repository {
                 // better than failing a collection pass over it.
                 continue;
             };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
             let lease = self.incoming_lease_path(id)?;
             // A free lease means the process that took it is gone. Taking it also
             // keeps a second sweep out of what this one is removing.
@@ -1430,6 +1453,24 @@ impl Repository {
             removed += 1;
         }
         Ok(removed)
+    }
+
+    /// Write one record into the staging area `id`.
+    ///
+    /// The bytes go through the temporary file and rename that every other record
+    /// write in this crate uses: [`Self::publish_incoming`] moves whatever it
+    /// finds under the record name, so a half-written file must never be visible
+    /// there - not to the publisher, which would copy it into the record trees,
+    /// and not to the sweep, which would collect it.
+    pub fn stage_incoming(&self, id: &str, relative: &str, bytes: &[u8]) -> Result<()> {
+        // The name came from another end, and this is the last place before it
+        // becomes a path under `.arche`: the staging area is inside the
+        // repository, so a name holding `..` would reach `refs/`, the tables or
+        // `config` instead of a record tree.
+        if !valid_record_path(relative) {
+            bail!("refusing to stage {relative}: not a record path");
+        }
+        write_atomic(&self.incoming_path(id)?.join(relative), bytes, &self.tmp)
     }
 
     pub fn publish_incoming(&self, id: &str) -> Result<usize> {
@@ -1903,6 +1944,73 @@ impl Repository {
         Ok(commit)
     }
 
+    /// Refuse to point a ref at a commit this repository cannot serve.
+    ///
+    /// The commit a push names comes from the other end, and a push that stopped
+    /// half-way - a killed client, a dropped connection, a bundle whose records
+    /// failed to land - leaves the commit record, or the objects its snapshot is
+    /// made of, missing. Moving the ref anyway makes the branch unusable: the
+    /// commit cannot be read, its objects cannot be shown, and [`Self::gc`] keeps
+    /// the commit as a reachable root, so nothing ever repairs it.
+    ///
+    /// The records therefore have to be here, and decodable, before the ref that
+    /// makes them part of this repository moves. The commits before the target one
+    /// are checked as records only: their snapshots were checked when this
+    /// repository first reached them.
+    fn check_ref_target(&self, name: &str, new: CommitHash) -> Result<()> {
+        let commit = self.read_commit(new).with_context(|| {
+            format!(
+                "ref {name} names commit {} which is not in this repository",
+                new.to_hex()
+            )
+        })?;
+        // The commit and the objects of its snapshot are what a branch is made of;
+        // a record missing here makes every read of the branch fail.
+        if !self.has_record(PackKind::Object, commit.root.0)? {
+            bail!(
+                "ref {name} names commit {} whose root object {} is missing",
+                new.to_hex(),
+                commit.root.to_hex()
+            );
+        }
+        for (qname, object) in &commit.objects {
+            if !self.has_record(PackKind::Object, object.0)? {
+                bail!(
+                    "ref {name} names commit {} whose object {} is missing",
+                    new.to_hex(),
+                    object.to_hex()
+                );
+            }
+            if !self.has_record(PackKind::Symbol, qname.0)? {
+                bail!(
+                    "ref {name} names commit {} whose symbol {} is missing",
+                    new.to_hex(),
+                    qname.to_hex()
+                );
+            }
+        }
+        let mut cursor = commit.parent;
+        while let Some(hash) = cursor {
+            let commit = self.read_commit(hash).with_context(|| {
+                format!(
+                    "ref {name} names commit {} whose parent {} is not in this repository",
+                    new.to_hex(),
+                    hash.to_hex()
+                )
+            })?;
+            cursor = commit.parent;
+        }
+        Ok(())
+    }
+
+    /// Move one ref after checking what the other end said about it.
+    ///
+    /// The two checks the target has to pass are covered here: the expected value
+    /// names the commit the other end saw (or that it expects none), and
+    /// [`Self::check_ref_target`] says the new commit is actually here. Neither
+    /// depends on the other, so a force push or a new branch - which skip the
+    /// fast-forward test - still cannot point a ref at a commit this repository
+    /// does not hold.
     pub fn update_ref_checked(
         &self,
         name: &str,
@@ -1925,9 +2033,15 @@ impl Repository {
         {
             bail!("ref {name} update is not a fast-forward");
         }
+        self.check_ref_target(name, new)?;
         write_ref_file(&self.dir, name, new)
     }
 
+    /// Move a set of refs as one step, after checking every one of them.
+    ///
+    /// Nothing is written unless all the updates pass: the expected value, the
+    /// fast-forward test where it applies, and the presence of the commit and its
+    /// snapshot records ([`Self::check_ref_target`]).
     pub fn update_refs_transaction(
         &self,
         updates: &[(String, Option<CommitHash>, CommitHash, bool)],
@@ -1944,6 +2058,10 @@ impl Repository {
             {
                 bail!("ref {name} update is not a fast-forward");
             }
+            // The comparison above says what the other end expected; this says
+            // that the commit it moves the ref to is actually here, so a push
+            // that stopped half-way cannot leave a ref pointing at nothing.
+            self.check_ref_target(name, *new)?;
         }
         let journal = self.dir.join("refs.transaction");
         let mut text = String::new();
@@ -8361,5 +8479,79 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_staging_area_of_a_push_session_is_collected_when_its_owner_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let relative = format!("symbols/ab/cd/{}", "ab".repeat(32));
+
+        // What a server push session leaves behind when it is killed: the area and
+        // its lease, with nobody holding the lease any more.
+        let abandoned = format!("{PUSH_SESSION_PREFIX}{}-1", std::process::id());
+        repo.stage_incoming(&abandoned, &relative, b"symbol")
+            .unwrap();
+        drop(repo.lease_incoming(&abandoned).unwrap());
+
+        // A session that is still running keeps its area.
+        let running = format!("{PUSH_SESSION_PREFIX}{}-2", std::process::id());
+        let lease = repo.lease_incoming(&running).unwrap();
+        repo.stage_incoming(&running, &relative, b"symbol").unwrap();
+
+        assert_eq!(repo.sweep_incoming().unwrap(), 1);
+        assert!(!repo.incoming_path(&abandoned).unwrap().exists());
+        assert!(
+            !repo
+                .incoming_path(&abandoned)
+                .unwrap()
+                .with_extension("lock")
+                .exists()
+        );
+        assert!(repo.incoming_path(&running).unwrap().exists());
+        drop(lease);
+    }
+
+    #[test]
+    fn a_ref_is_not_moved_to_a_commit_that_is_not_here() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        let missing = CommitHash(Hash32::sha256(b"a commit that was never pushed"));
+
+        let error = repo
+            .update_ref_checked("refs/heads/other", None, missing, true)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not in this repository"),
+            "{error:#}"
+        );
+        assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), None);
+
+        // The commit of a push that landed is accepted.
+        repo.update_ref_checked("refs/heads/other", None, head, true)
+            .unwrap();
+        assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(head));
+
+        // A commit record whose snapshot objects never arrived is refused too.
+        let absent = ObjectHash(Hash32::sha256(b"an object that was never pushed"));
+        let commit = Commit {
+            parent: Some(head),
+            root: absent,
+            message: "half a push".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: vec![(SymbolHash::of("technical/app"), absent)],
+        };
+        let partial = commit.hash();
+        let commit_path = crate::util::fanout_path(&repo.dir().join("commits"), partial.0);
+        fs::create_dir_all(commit_path.parent().unwrap()).unwrap();
+        fs::write(&commit_path, commit.encode()).unwrap();
+
+        let error = repo
+            .update_ref_checked("refs/heads/partial", None, partial, true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+        assert_eq!(repo.ref_hash("refs/heads/partial").unwrap(), None);
     }
 }
