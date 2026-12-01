@@ -28,13 +28,36 @@ use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{read_ref_file, refs_under, valid_record_path, write_ref_file};
 use crate::refs::StringRefList;
-use crate::snapshot::{Snapshot, SnapshotCache, SnapshotName};
+use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
 use crate::util::{FileLock, fanout_path, list_files, lock_file, write_atomic};
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
+
+/// What a caller hands to [`Repository::write_snapshot`].
+///
+/// A snapshot file is one table that every writer rewrites as a whole, so the two
+/// ways of producing a new one have to stay distinguishable at the call site: an
+/// [`SnapshotEdit`] is merged into whatever is on disk, while a plain
+/// [`Snapshot`] replaces the file.
+enum SnapshotPublish<'a> {
+    Replace(&'a Snapshot),
+    Update(&'a SnapshotEdit),
+}
+
+impl<'a> From<&'a Snapshot> for SnapshotPublish<'a> {
+    fn from(snapshot: &'a Snapshot) -> Self {
+        Self::Replace(snapshot)
+    }
+}
+
+impl<'a> From<&'a SnapshotEdit> for SnapshotPublish<'a> {
+    fn from(edit: &'a SnapshotEdit) -> Self {
+        Self::Update(edit)
+    }
+}
 
 fn is_assignable(object: &Object) -> bool {
     matches!(
@@ -1040,14 +1063,16 @@ impl Repository {
     /// Private copy of the `index` snapshot for a caller that edits it.
     ///
     /// The copy is explicit in the name so the cost stays visible at the call
-    /// site; read-only callers use [`Self::index_snapshot`] instead.
-    fn editable_index_snapshot(&self) -> Result<Snapshot> {
-        Ok(self.index_snapshot()?.as_ref().clone())
+    /// site; read-only callers use [`Self::index_snapshot`] instead. The copy
+    /// carries the table it came from, so publishing it only adds the entries
+    /// this caller touched instead of replacing everything with the copy.
+    fn editable_index_snapshot(&self) -> Result<SnapshotEdit> {
+        Ok(SnapshotEdit::of(self.index_snapshot()?.as_ref().clone()))
     }
 
     /// Private copy of the `worktree` snapshot for a caller that edits it.
-    fn editable_worktree_snapshot(&self) -> Result<Snapshot> {
-        Ok(self.worktree_snapshot()?.as_ref().clone())
+    fn editable_worktree_snapshot(&self) -> Result<SnapshotEdit> {
+        Ok(SnapshotEdit::of(self.worktree_snapshot()?.as_ref().clone()))
     }
 
     /// Decoded snapshot shared with every other read-only caller.
@@ -1056,14 +1081,38 @@ impl Repository {
         self.snapshots.read(name, &path, &self.tmp)
     }
 
-    fn write_snapshot(&self, name: SnapshotName, snapshot: &Snapshot) -> Result<()> {
-        let snapshot = if name == SnapshotName::Worktree {
-            self.normalize_snapshot(snapshot)?
-        } else {
-            snapshot.clone()
-        };
+    /// Publish a table into one of the snapshot files.
+    ///
+    /// A [`SnapshotEdit`] is merged into the table that is on disk when the
+    /// publish happens, so a writer only adds what it changed; a plain
+    /// [`Snapshot`] replaces the file, for the callers that own the whole table.
+    fn write_snapshot<'a>(
+        &self,
+        name: SnapshotName,
+        snapshot: impl Into<SnapshotPublish<'a>>,
+    ) -> Result<()> {
         let path = self.dir.join(name.file_name());
-        self.snapshots.write(name, &path, &self.tmp, &snapshot)
+        match snapshot.into() {
+            SnapshotPublish::Replace(snapshot) => {
+                let snapshot = self.prepare_snapshot(name, snapshot)?;
+                self.snapshots.write(name, &path, &self.tmp, &snapshot)
+            }
+            SnapshotPublish::Update(edit) => {
+                self.snapshots
+                    .update(name, &path, &self.tmp, edit, |merged| {
+                        self.prepare_snapshot(name, merged)
+                    })
+            }
+        }
+    }
+
+    /// The table as it is published: worktree references are normalised to point
+    /// at the current version of each object.
+    fn prepare_snapshot(&self, name: SnapshotName, snapshot: &Snapshot) -> Result<Snapshot> {
+        match name {
+            SnapshotName::Worktree => self.normalize_snapshot(snapshot),
+            SnapshotName::Index => Ok(snapshot.clone()),
+        }
     }
 
     fn normalize_snapshot(&self, snapshot: &Snapshot) -> Result<Snapshot> {
@@ -3112,7 +3161,7 @@ impl Repository {
         owner_qname: &str,
         field: &str,
         allowed: &[DocFieldKind],
-    ) -> Result<(Snapshot, SymbolHash, ObjectHash, DocFieldKind)> {
+    ) -> Result<(SnapshotEdit, SymbolHash, ObjectHash, DocFieldKind)> {
         let owner_symbol = self.intern(owner_qname)?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         let owner_hash = snapshot
@@ -6493,7 +6542,8 @@ impl Repository {
 
     pub fn add_all(&self) -> Result<()> {
         let snapshot = self.worktree_snapshot()?;
-        self.write_snapshot(SnapshotName::Index, &snapshot)
+        // The index is replaced by the worktree table as a whole, not edited.
+        self.write_snapshot(SnapshotName::Index, snapshot.as_ref())
     }
 
     pub fn add(&self, qnames: &[String]) -> Result<()> {
@@ -6650,7 +6700,7 @@ impl Repository {
         let head = self.head()?;
         let head_snapshot = Snapshot::from_entries(head.objects.clone());
         let mut index = self.editable_index_snapshot()?;
-        if index == head_snapshot && !allow_empty {
+        if *index == head_snapshot && !allow_empty {
             bail!("nothing to commit");
         }
         let qname = SymbolHash::of;
@@ -7068,6 +7118,40 @@ mod tests {
 
         assert!(reader.find_by_qname("requirement/story/cached").is_ok());
         assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
+    }
+
+    /// Two handles that each copy the worktree, insert an object of their own and
+    /// publish must both keep their entry: the later publish is merged into the
+    /// table that is on disk, instead of replacing it with the copy that does not
+    /// know about the earlier writer's object (which `gc` would then delete).
+    #[test]
+    fn worktree_edits_from_two_handles_keep_both_entries() {
+        let temp = TempDir::new().unwrap();
+        let first = Repository::init(temp.path()).unwrap();
+        let second = Repository::open(temp.path()).unwrap();
+
+        // Two requests that both read the table before either of them publishes.
+        let mut mine = first.editable_worktree_snapshot().unwrap();
+        let mut theirs = second.editable_worktree_snapshot().unwrap();
+        let mine_qname = SymbolHash::of("requirement/story/mine");
+        let theirs_qname = SymbolHash::of("requirement/story/theirs");
+        let mine_hash = ObjectHash(Hash32::sha256(b"mine"));
+        let theirs_hash = ObjectHash(Hash32::sha256(b"theirs"));
+        mine.insert(mine_qname, mine_hash);
+        theirs.insert(theirs_qname, theirs_hash);
+
+        first.write_snapshot(SnapshotName::Worktree, &mine).unwrap();
+        second
+            .write_snapshot(SnapshotName::Worktree, &theirs)
+            .unwrap();
+
+        let worktree = first.worktree_snapshot().unwrap();
+        assert_eq!(worktree.get(mine_qname), Some(mine_hash));
+        assert_eq!(
+            worktree.get(theirs_qname),
+            Some(theirs_hash),
+            "the later writer dropped the entry the earlier one published"
+        );
     }
 
     /// A repository written by an older version converges to the cacheable
