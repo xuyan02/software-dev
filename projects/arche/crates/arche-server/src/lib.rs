@@ -599,9 +599,17 @@ fn route(
                     {
                         bail!("invalid record path");
                     }
-                    let path = repo.dir().join(relative);
                     match method {
-                        "GET" => Ok(("200 OK", fs::read(path)?)),
+                        // A listing names the path a record is stored under, and a
+                        // repack moves loose records into a pack and removes them -
+                        // which is what happens after every push. `record_bytes`
+                        // serves a packed record through that same path; reading
+                        // the loose file alone answers 500 for every record the
+                        // branch listing just named.
+                        "GET" => match repo.record_bytes(relative)? {
+                            Some(bytes) => Ok(("200 OK", bytes)),
+                            None => Ok(("404 Not Found", Vec::new())),
+                        },
                         "PUT" => {
                             // A record written on its own is made reachable by a
                             // later, separate refs request, so no guard can cover

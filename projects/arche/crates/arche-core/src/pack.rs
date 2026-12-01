@@ -521,6 +521,32 @@ fn invalidate_pack(path: &Path) {
     }
 }
 
+/// The hashes of every record of `kind` the packs of `dir` hold.
+///
+/// Records move into packs: a repack collects the loose files and removes them,
+/// so a caller that lists what a repository can serve - or asks whether a record
+/// is there - cannot stop at the loose files next to the packs.
+pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
+    let packs = dir.join("packs");
+    if !packs.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut hashes = Vec::new();
+    for entry in fs::read_dir(&packs)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let index = pack_index(&entry.path())?;
+        for record in &index.entries {
+            if record.kind == kind {
+                hashes.push(record.hash);
+            }
+        }
+    }
+    Ok(hashes)
+}
+
 pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     let packs = dir.join("packs");
     if !packs.is_dir() {

@@ -65,6 +65,16 @@ const SESSION_PREFIXES: [&str; 2] = [TRANSFER_SESSION_PREFIX, PUSH_SESSION_PREFI
 /// Suffix of the lease file that sits next to a session's staging area.
 const LEASE_SUFFIX: &str = ".lock";
 
+/// How many commits one walk of a history may visit.
+///
+/// A parent chain is a straight line, so the commits a single push can make a
+/// server read is bounded by how deep its history is - and a client that uploads
+/// records controls that. The limit makes every walk bounded regardless of what
+/// the other end sent; [`Repository::is_ancestor`] and
+/// [`Repository::check_ref_target`] share it, so "too deep" means the same thing
+/// whichever of the two a request reaches.
+const MAX_ANCESTRY_DEPTH: usize = 100_000;
+
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
 /// What a caller hands to [`Repository::write_snapshot`].
@@ -1015,6 +1025,13 @@ impl Repository {
     /// Only the branch commit chain, its snapshot objects and the symbol store
     /// are listed. Pack files are intentionally omitted: objects that live in a
     /// pack are served through their virtual loose path by `record_bytes`.
+    ///
+    /// All three kinds are therefore listed by hash, not by scanning the directory
+    /// they are stored in: a repack moves loose records into a pack and removes
+    /// them - every push repacks - so a scan of `symbols/` only sees the records
+    /// that happen to still be loose. `record_bytes` serves a packed record
+    /// through the same virtual path, which is what makes the listing usable by a
+    /// fetch.
     pub fn branch_record_files(&self, branch: &str) -> Result<Vec<String>> {
         let head = self
             .ref_hash(&format!("refs/heads/{branch}"))?
@@ -1039,15 +1056,31 @@ impl Repository {
         for hash in objects {
             files.push(relative_record("objects", hash.0));
         }
-        for path in list_files(&self.dir.join("symbols"))? {
-            let relative = path
-                .strip_prefix(&self.dir)
-                .context("symbol path is outside repository")?;
-            files.push(relative.to_string_lossy().replace('\\', "/"));
+        for hash in self.symbol_hashes()? {
+            files.push(relative_record("symbols", hash));
         }
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// Every symbol record this repository holds, loose or packed.
+    ///
+    /// The symbol store is content-addressed like the object and commit stores,
+    /// so the set is the hashes of the files under `symbols/` plus the hashes the
+    /// packs hold.
+    fn symbol_hashes(&self) -> Result<Vec<Hash32>> {
+        let mut hashes = HashSet::new();
+        for path in list_files(&self.dir.join("symbols"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Ok(hash) = SymbolHash::from_hex(name) {
+                hashes.insert(hash.0);
+            }
+        }
+        hashes.extend(crate::pack::hashes(&self.dir, PackKind::Symbol)?);
+        Ok(hashes.into_iter().collect())
     }
 
     pub fn root(&self) -> &Path {
@@ -1819,7 +1852,7 @@ impl Repository {
 
     pub fn is_ancestor(&self, ancestor: CommitHash, descendant: CommitHash) -> Result<bool> {
         let mut current = descendant;
-        for _ in 0..100_000 {
+        for _ in 0..MAX_ANCESTRY_DEPTH {
             if current == ancestor {
                 return Ok(true);
             }
@@ -1844,12 +1877,26 @@ impl Repository {
             if hash.is_zero() || !seen.insert(hash) {
                 break;
             }
+            if seen.len() > MAX_ANCESTRY_DEPTH {
+                bail!("commit ancestry is too deep");
+            }
             current = self.read_commit(hash)?.parent;
         }
+        // The right side is a chain of records too, so it gets the same bound as
+        // the left one: a commit whose `parent` leads back into itself would
+        // otherwise keep this loop - and the rebase that holds the write guard
+        // around it - going for ever.
+        let mut walked = HashSet::new();
         let mut current = Some(right);
         while let Some(hash) = current {
             if seen.contains(&hash) {
                 return Ok(Some(hash));
+            }
+            if hash.is_zero() || !walked.insert(hash) {
+                break;
+            }
+            if walked.len() > MAX_ANCESTRY_DEPTH {
+                bail!("commit ancestry is too deep");
             }
             current = self.read_commit(hash)?.parent;
         }
@@ -1953,10 +2000,19 @@ impl Repository {
     /// commit cannot be read, its objects cannot be shown, and [`Self::gc`] keeps
     /// the commit as a reachable root, so nothing ever repairs it.
     ///
-    /// The records therefore have to be here, and decodable, before the ref that
-    /// makes them part of this repository moves. The commits before the target one
-    /// are checked as records only: their snapshots were checked when this
-    /// repository first reached them.
+    /// The records therefore have to be here, and readable, before the ref that
+    /// makes them part of this repository moves; "a file is there" is not enough
+    /// for that, which is what [`Self::verify_record`] is for. The commits before
+    /// the target one are checked as records only: their snapshots were checked
+    /// when this repository first reached them.
+    ///
+    /// The walk down the history is bounded twice, because what it walks is a
+    /// chain of records the other end uploaded and a record's name need not match
+    /// its content. A hash seen twice means the chain loops - a commit whose
+    /// `parent` leads back into itself - and [`MAX_ANCESTRY_DEPTH`] caps how much
+    /// one request may read. Without either, one push would hold `refs.lock` and
+    /// the maintenance lock for ever, and take every ref update and every
+    /// collection pass of the repository down with it.
     fn check_ref_target(&self, name: &str, new: CommitHash) -> Result<()> {
         let commit = self.read_commit(new).with_context(|| {
             format!(
@@ -1965,40 +2021,103 @@ impl Repository {
             )
         })?;
         // The commit and the objects of its snapshot are what a branch is made of;
-        // a record missing here makes every read of the branch fail.
-        if !self.has_record(PackKind::Object, commit.root.0)? {
-            bail!(
-                "ref {name} names commit {} whose root object {} is missing",
-                new.to_hex(),
-                commit.root.to_hex()
-            );
-        }
+        // a record that cannot be served here makes every read of the branch fail.
+        self.verify_record(PackKind::Object, commit.root.0)
+            .with_context(|| {
+                format!(
+                    "ref {name} names commit {} whose root object {} cannot be served",
+                    new.to_hex(),
+                    commit.root.to_hex()
+                )
+            })?;
         for (qname, object) in &commit.objects {
-            if !self.has_record(PackKind::Object, object.0)? {
-                bail!(
-                    "ref {name} names commit {} whose object {} is missing",
-                    new.to_hex(),
-                    object.to_hex()
-                );
-            }
-            if !self.has_record(PackKind::Symbol, qname.0)? {
-                bail!(
-                    "ref {name} names commit {} whose symbol {} is missing",
-                    new.to_hex(),
-                    qname.to_hex()
-                );
-            }
+            self.verify_record(PackKind::Object, object.0)
+                .with_context(|| {
+                    format!(
+                        "ref {name} names commit {} whose object {} cannot be served",
+                        new.to_hex(),
+                        object.to_hex()
+                    )
+                })?;
+            self.verify_record(PackKind::Symbol, qname.0)
+                .with_context(|| {
+                    format!(
+                        "ref {name} names commit {} whose symbol {} cannot be served",
+                        new.to_hex(),
+                        qname.to_hex()
+                    )
+                })?;
         }
+        let mut seen = HashSet::new();
+        seen.insert(new);
         let mut cursor = commit.parent;
         while let Some(hash) = cursor {
-            let commit = self.read_commit(hash).with_context(|| {
+            if !seen.insert(hash) {
+                bail!(
+                    "ref {name} names commit {} whose history loops back to {}",
+                    new.to_hex(),
+                    hash.to_hex()
+                );
+            }
+            if seen.len() > MAX_ANCESTRY_DEPTH {
+                bail!(
+                    "ref {name} names commit {} whose history is too deep",
+                    new.to_hex()
+                );
+            }
+            let parent = self.read_commit(hash).with_context(|| {
                 format!(
-                    "ref {name} names commit {} whose parent {} is not in this repository",
+                    "ref {name} names commit {} whose parent {} cannot be read",
                     new.to_hex(),
                     hash.to_hex()
                 )
             })?;
-            cursor = commit.parent;
+            cursor = parent.parent;
+        }
+        Ok(())
+    }
+
+    /// Check that this repository can serve the record `hash` of `kind`.
+    ///
+    /// [`Self::has_record`] only says a file is there, and that is not the same
+    /// thing: a record that arrives from another end can exist and be unreadable -
+    /// an object payload a client cut short, a symbol file whose two halves
+    /// disagree. A ref moved onto such a record leaves a branch that no read can
+    /// open and that [`Self::gc`] keeps alive, because everything a commit reaches
+    /// is a reachable root. So the record is read back and decoded, and a symbol is
+    /// also checked against the text its name is the hash of.
+    fn verify_record(&self, kind: PackKind, hash: Hash32) -> Result<()> {
+        let noun = match kind {
+            PackKind::Object => "object",
+            PackKind::Symbol => "symbol",
+            PackKind::Commit => "commit",
+            PackKind::Pack => bail!("a pack file is not a record of a snapshot"),
+        };
+        if !self.has_record(kind, hash)? {
+            bail!("{noun} {} is missing", hash.to_hex());
+        }
+        match kind {
+            PackKind::Object => {
+                Object::load(self, ObjectHash(hash))
+                    .with_context(|| format!("object {} cannot be decoded", hash.to_hex()))?;
+            }
+            PackKind::Symbol => {
+                let text = self
+                    .symbols
+                    .resolve(SymbolHash(hash))
+                    .with_context(|| format!("symbol {} cannot be read", hash.to_hex()))?;
+                if SymbolStore::hash(&text) != SymbolHash(hash) {
+                    bail!(
+                        "symbol {} is not the text its name is the hash of",
+                        hash.to_hex()
+                    );
+                }
+            }
+            PackKind::Commit => {
+                self.read_commit(CommitHash(hash))
+                    .with_context(|| format!("commit {} cannot be decoded", hash.to_hex()))?;
+            }
+            PackKind::Pack => {}
         }
         Ok(())
     }
@@ -2175,8 +2294,18 @@ impl Repository {
 
     pub fn log(&self) -> Result<Vec<(CommitHash, Commit)>> {
         let mut result = Vec::new();
+        // A history is a chain of records, and a record's name need not match its
+        // content, so the chain is bounded the same way a ref update bounds it: a
+        // hash seen twice is a loop, and the depth has a ceiling.
+        let mut seen = HashSet::new();
         let mut current = Some(self.head_commit()?);
         while let Some(hash) = current {
+            if !seen.insert(hash) {
+                bail!("commit {} history loops back to it", hash.to_hex());
+            }
+            if seen.len() > MAX_ANCESTRY_DEPTH {
+                bail!("commit ancestry is too deep");
+            }
             let commit = self.commits.read(hash)?;
             current = commit.parent;
             result.push((hash, commit));
@@ -8553,5 +8682,154 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("is missing"), "{error:#}");
         assert_eq!(repo.ref_hash("refs/heads/partial").unwrap(), None);
+    }
+
+    /// A record is filed under a name, and a push decides both. So a commit can
+    /// arrive whose `parent` is the name it is filed under: following that chain
+    /// never ends, and the request walking it holds `refs.lock` and the
+    /// maintenance lock, which stops every ref update and every collection pass of
+    /// the repository. The walk has to notice the loop instead of following it.
+    #[test]
+    fn a_ref_is_not_moved_to_a_commit_whose_history_loops() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head_hash = repo.head_commit().unwrap();
+        let head = repo.read_commit(head_hash).unwrap();
+
+        let looped = CommitHash(Hash32::sha256(b"a commit filed under its own name"));
+        let commit = Commit {
+            parent: Some(looped),
+            root: head.root,
+            message: "loop".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: head.objects,
+        };
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), looped.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, commit.encode()).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let worker = repo.clone();
+        thread::spawn(move || {
+            let _ = tx.send(worker.update_ref_checked("refs/heads/looped", None, looped, true));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the ref update did not finish");
+        let error = result.expect_err("a looped history was accepted");
+        assert!(format!("{error:#}").contains("loops back"), "{error:#}");
+        assert_eq!(repo.ref_hash("refs/heads/looped").unwrap(), None);
+    }
+
+    /// A record can be here and still be unreadable: a push that stopped in the
+    /// middle leaves a file, and a file is what an existence check looks at. The
+    /// branch would then be unopenable for every read, and `gc` keeps everything a
+    /// commit reaches, so nothing repairs it.
+    #[test]
+    fn a_ref_is_not_moved_to_a_record_that_cannot_be_read() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head_hash = repo.head_commit().unwrap();
+
+        // An object record with the right magic and kind and nothing else: what an
+        // upload that stopped after the header leaves behind.
+        let broken = ObjectHash(Hash32::sha256(b"an object whose fields never arrived"));
+        let record = [b"DSO2".as_slice(), &[1], &[ObjectKind::Root.tag()]].concat();
+        let path = crate::util::fanout_path(&repo.dir().join("objects"), broken.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &record).unwrap();
+
+        let commit = Commit {
+            parent: Some(head_hash),
+            root: broken,
+            message: "half an object".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: vec![(SymbolHash::of("root"), broken)],
+        };
+        let hash = commit.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, commit.encode()).unwrap();
+
+        let error = repo
+            .update_ref_checked("refs/heads/broken", None, hash, true)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be decoded"),
+            "{error:#}"
+        );
+        assert_eq!(repo.ref_hash("refs/heads/broken").unwrap(), None);
+    }
+
+    /// A symbol record is the text its name is the hash of, so a pair of halves
+    /// that disagree is a record this repository cannot serve.
+    #[test]
+    fn a_ref_is_not_moved_to_a_symbol_that_is_not_its_name() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head_hash = repo.head_commit().unwrap();
+        let head = repo.read_commit(head_hash).unwrap();
+
+        let qname = SymbolHash(Hash32::sha256(b"a qname no record names"));
+        let path = crate::util::fanout_path(&repo.dir().join("symbols"), qname.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"some other text").unwrap();
+
+        let commit = Commit {
+            parent: Some(head_hash),
+            root: head.root,
+            message: "a symbol that is not its name".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: vec![(qname, head.root)],
+        };
+        let hash = commit.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, commit.encode()).unwrap();
+
+        let error = repo
+            .update_ref_checked("refs/heads/broken-symbol", None, hash, true)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not the text its name is the hash of"),
+            "{error:#}"
+        );
+        assert_eq!(repo.ref_hash("refs/heads/broken-symbol").unwrap(), None);
+    }
+
+    /// A branch listing is what a fetch asks for, and a push repacks: afterwards
+    /// the symbol records are inside a pack and `symbols/` is empty, so a listing
+    /// built by scanning that directory leaves the fetching side without the
+    /// symbols its new objects name.
+    #[test]
+    fn a_branch_listing_names_symbols_that_live_in_a_pack() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let qname = repo.intern("technical/packed-symbol").unwrap();
+        let relative = relative_record("symbols", qname.0);
+        assert!(
+            repo.branch_record_files("main")
+                .unwrap()
+                .contains(&relative)
+        );
+
+        repo.repack().unwrap();
+        assert!(
+            list_files(&repo.dir().join("symbols")).unwrap().is_empty(),
+            "repack left loose symbols behind"
+        );
+        assert!(
+            repo.branch_record_files("main")
+                .unwrap()
+                .contains(&relative),
+            "the listing lost a symbol that moved into a pack"
+        );
+        assert!(
+            repo.record_bytes(&relative).unwrap().is_some(),
+            "the listed path cannot be served"
+        );
     }
 }

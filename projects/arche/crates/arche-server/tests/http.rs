@@ -3,8 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
-use arche_core::Repository;
 use arche_core::protocol::record_files;
+use arche_core::{Repository, SymbolHash};
 use arche_server::{ServerOptions, serve_with_listener};
 use tempfile::TempDir;
 
@@ -252,5 +252,47 @@ fn a_body_shorter_than_its_content_length_is_a_bad_request() {
     assert!(
         line.starts_with("HTTP/1.1 400"),
         "the server answered {line:?} instead of refusing the request"
+    );
+}
+
+/// `pull` asks a server for the files of one branch, and a server repacks after
+/// every push: the symbol records are inside a pack by then. A branch listing
+/// built from the `symbols/` directory alone therefore lands the new objects on
+/// the fetching side without the symbols they name, and `pull` reports success
+/// while the branch cannot be read.
+#[test]
+fn a_branch_listing_names_the_symbols_that_moved_into_a_pack() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    let repo = Repository::init(&server_repo).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    drop(repo);
+
+    let address = serve(&root);
+    let url = format!("http://{address}/project");
+    let first = TempDir::new().unwrap();
+    let clone = arche_client::clone_from(&url, first.path(), Some("main")).unwrap();
+
+    // The server moves the branch on and repacks, the way it does after a push.
+    let repo = Repository::open(&server_repo).unwrap();
+    repo.create_technical_system("second").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("second", true).unwrap();
+    repo.repack().unwrap();
+    assert!(
+        arche_core::util::list_files(&repo.dir().join("symbols"))
+            .unwrap()
+            .is_empty(),
+        "the symbols are still loose; the test would not cover the pack"
+    );
+    drop(repo);
+
+    arche_client::pull(&clone, false, false).unwrap();
+    assert!(clone.find_by_qname("technical/second").is_ok());
+    assert!(
+        clone.resolve(SymbolHash::of("technical/second")).is_ok(),
+        "the pull landed the objects of the new system without its symbols"
     );
 }
