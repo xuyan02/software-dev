@@ -12,8 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
-use arche_core::protocol::{read_ref_file, record_files};
+use arche_core::protocol::{read_ref_file, record_files, valid_record_path};
+use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::snapshot::Snapshot;
+use arche_core::util::FileLock;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
 
 /// Emit a heartbeat line while a long fetch/pull is running.
@@ -156,24 +158,43 @@ struct FetchTransfer {
 struct FetchStaging<'a> {
     repo: &'a Repository,
     id: String,
+    /// Held for as long as the transfer runs: it is what tells a sweep that this
+    /// area still has an owner. Dropping it hands the area over to
+    /// [`Repository::sweep_incoming`], the way a killed process does.
+    lease: Option<FileLock>,
 }
 
 impl<'a> FetchStaging<'a> {
     /// A staging area of its own, so two concurrent transfers do not publish each
     /// other's records.
     fn new(repo: &'a Repository) -> Result<Self> {
+        // A killed transfer leaves its records behind unpublished and cannot
+        // remove them itself, so every transfer first reclaims the areas of the
+        // transfers that are gone. A transfer still running keeps its lease, so
+        // its area is not touched.
+        repo.sweep_incoming()?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
-        let id = format!("fetch-{}-{nanos}", std::process::id());
-        // A killed transfer leaves its records behind unpublished; they are
-        // never referenced, but nothing else would remove them.
-        repo.discard_incoming(&id)?;
-        Ok(Self { repo, id })
+        let id = format!("{TRANSFER_SESSION_PREFIX}{}-{nanos}", std::process::id());
+        let lease = repo.lease_incoming(&id)?;
+        Ok(Self {
+            repo,
+            id,
+            lease: Some(lease),
+        })
     }
 
     fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        // The name came from the remote listing, and this is the last place before
+        // it becomes a path under the repository: the staging area is inside
+        // `.arche`, so a name holding `..` would reach `refs/`, the tables or
+        // `config` instead of a record tree. The listing is filtered when it is
+        // read; this is the boundary itself, so it does not rely on that.
+        if !valid_record_path(relative) {
+            bail!("refusing to stage {relative}: not a record path");
+        }
         let path = self.repo.incoming_path(&self.id)?.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -198,6 +219,9 @@ impl<'a> FetchStaging<'a> {
 
 impl Drop for FetchStaging<'_> {
     fn drop(&mut self) {
+        // The lease goes first: it is the only thing that says the area still has
+        // an owner, so the area is given up before it is removed.
+        self.lease.take();
         // A failed or skipped transfer leaves unpublished records behind.
         let _ = self.repo.discard_incoming(&self.id);
     }
@@ -637,6 +661,20 @@ fn branch_records_present(
     }
 }
 
+/// The record paths a listing names, in the order the remote listed them.
+///
+/// Every name in a listing is both the URL of a record and the path that record
+/// is written to, so a name that does not reach into one of the record trees is
+/// dropped rather than fetched or written: a transfer stages inside `.arche`, and
+/// a `..` in a name would otherwise let the other end choose the file a fetch
+/// overwrites - a ref, a table, `config`, or anything outside the repository.
+fn listed_record_paths(listing: &str) -> impl Iterator<Item = &str> {
+    listing
+        .lines()
+        .map(str::trim)
+        .filter(|relative| valid_record_path(relative))
+}
+
 fn http_fetch(
     repo: &Repository,
     url: &str,
@@ -671,8 +709,9 @@ fn http_fetch(
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
-        for relative in response.text()?.lines() {
-            if relative.trim().is_empty() || local_record_exists(repo, relative)? {
+        let listing = response.text()?;
+        for relative in listed_record_paths(&listing) {
+            if local_record_exists(repo, relative)? {
                 continue;
             }
             let response = client.get(format!("{base}/files/{relative}")).send()?;
@@ -864,7 +903,12 @@ fn ssh_fetch(
             stdin.flush()?;
             read_ssh_file_list(&mut stdout)?
         };
-        for relative in files {
+        // A name from the remote is only used when it names a record: see
+        // `listed_record_paths`.
+        for relative in files
+            .into_iter()
+            .filter(|relative| valid_record_path(relative))
+        {
             if local_record_exists(repo, &relative)? {
                 continue;
             }

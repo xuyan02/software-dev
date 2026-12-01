@@ -34,8 +34,17 @@ use crate::source::{SourcePath, SourceSpan};
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
 use crate::util::{
-    FileLock, fanout_path, list_files, lock_file, lock_file_shared, lock_path, write_atomic,
+    FileLock, fanout_path, list_files, lock_file, lock_file_shared, lock_path, try_lock_file,
+    write_atomic,
 };
+
+/// Name prefix of the staging areas a client transfer creates under `incoming/`.
+///
+/// A transfer names its area after itself (`fetch-<pid>-<nanos>`) and leases it,
+/// which is what lets [`Repository::sweep_incoming`] tell an abandoned transfer
+/// from the other sessions in that directory (`arche serve` push bundles, whose
+/// ids come from the client that pushes and hold no lease).
+pub const TRANSFER_SESSION_PREFIX: &str = "fetch-";
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
 
@@ -1305,6 +1314,87 @@ impl Repository {
         Ok(self.dir.join("incoming").join(id))
     }
 
+    /// Path of the lease that tells whether the staging area `id` still has an
+    /// owner.
+    ///
+    /// The lease sits next to the area, never inside it: every file an area holds
+    /// is a record path, because publishing the area moves all of them into the
+    /// record trees.
+    fn incoming_lease_path(&self, id: &str) -> Result<PathBuf> {
+        // `incoming_path` is where an id is checked; the lease is named from the
+        // same checked id.
+        self.incoming_path(id)?;
+        Ok(self.dir.join("incoming").join(format!("{id}.lock")))
+    }
+
+    /// Take the staging area `id` and create it.
+    ///
+    /// An area is written by a transfer that may be killed at any moment, and
+    /// [`Self::gc`] only walks the record trees, so nothing but the area itself
+    /// says whether its owner is still there. The lease is an operating-system
+    /// lock on a file next to it: the kernel releases it when the owning process
+    /// ends, however it ends, so [`Self::sweep_incoming`] can tell an abandoned
+    /// area from one that is still being written.
+    pub fn lease_incoming(&self, id: &str) -> Result<FileLock> {
+        // The lease is taken before the area is created, so an area never exists
+        // without an owner: a sweep that finds one can rely on its lease. The other
+        // order would let a sweep take the lease between the two steps and then
+        // remove a live transfer's area.
+        let lease = lock_file(&self.incoming_lease_path(id)?)?;
+        fs::create_dir_all(self.incoming_path(id)?)?;
+        Ok(lease)
+    }
+
+    /// Remove the staging areas that a killed client transfer left behind.
+    ///
+    /// A transfer that does not finish - `SIGKILL`, an out-of-memory kill, a
+    /// stopped container - never gets to discard its own area, and no other path
+    /// looks inside `incoming/`, so without this the records it downloaded stay
+    /// for the life of the repository. Every transfer names its area after itself
+    /// ([`TRANSFER_SESSION_PREFIX`]) and leases it ([`Self::lease_incoming`]), so
+    /// an area of that kind whose lease is free has no owner left and is garbage.
+    /// Areas that are still leased are skipped, and so are the sessions of other
+    /// kinds, which do not name theirs with that prefix.
+    pub fn sweep_incoming(&self) -> Result<usize> {
+        let root = self.dir.join("incoming");
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(TRANSFER_SESSION_PREFIX) {
+                continue;
+            }
+            // A free lease means the process that took it is gone. Taking it also
+            // keeps a second sweep out of the area this one is removing.
+            let lease = self.incoming_lease_path(name)?;
+            let Some(_lease) = try_lock_file(&lease)? else {
+                continue;
+            };
+            // An area is given up by its transfer only after it has released the
+            // lease, so one that disappears from here was already being removed.
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("remove {}", entry.path().display()));
+                }
+            }
+            let _ = fs::remove_file(&lease);
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
     pub fn publish_incoming(&self, id: &str) -> Result<usize> {
         let incoming = self.incoming_path(id)?;
         if !incoming.is_dir() {
@@ -1337,8 +1427,18 @@ impl Repository {
 
     pub fn discard_incoming(&self, id: &str) -> Result<()> {
         let incoming = self.incoming_path(id)?;
+        let lease = self.incoming_lease_path(id)?;
         if incoming.exists() {
             fs::remove_dir_all(incoming)?;
+        }
+        // The lease goes with the area it belongs to; a file left behind would
+        // look like an owner that no sweep can reach.
+        match fs::remove_file(&lease) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("remove {}", lease.display()));
+            }
         }
         Ok(())
     }
@@ -1622,6 +1722,11 @@ impl Repository {
                 removed += 1;
             }
         }
+        // Staging areas left by killed transfers are garbage of the same kind and
+        // no other path looks at them; a live transfer keeps its lease, so it is
+        // not touched here even though it holds no maintenance lock while it waits
+        // on the remote.
+        self.sweep_incoming()?;
         Ok(removed)
     }
 
