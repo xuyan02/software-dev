@@ -120,8 +120,27 @@ impl<'a> Reader<'a> {
         Ok(ObjectHash(self.hash()?))
     }
 
-    pub fn hash_list(&mut self) -> Result<Vec<ObjectHash>> {
+    /// Element count of a list, validated against the bytes that are left.
+    ///
+    /// Record contents reach the repository from other repositories, so a count
+    /// is never trusted as a capacity: `count` elements of `element_len` bytes
+    /// each have to fit in what remains of the record. A corrupted or hostile
+    /// count therefore fails the read instead of reserving memory for elements
+    /// that cannot exist.
+    pub fn bounded_count(&mut self, element_len: usize) -> Result<usize> {
         let count = self.u32()? as usize;
+        let capacity = self.remaining() / element_len.max(1);
+        if count > capacity {
+            bail!(
+                "list length {count} exceeds the {} bytes that are left",
+                self.remaining()
+            );
+        }
+        Ok(count)
+    }
+
+    pub fn hash_list(&mut self) -> Result<Vec<ObjectHash>> {
+        let count = self.bounded_count(32)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(ObjectHash(self.hash()?));
@@ -136,7 +155,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn symbol_list(&mut self) -> Result<Vec<SymbolHash>> {
-        let count = self.u32()? as usize;
+        let count = self.bounded_count(32)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(self.symbol()?);
@@ -162,5 +181,46 @@ impl<'a> Reader<'a> {
             .context("unexpected end of record")?;
         self.position = end;
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_round_trip() {
+        let symbols = [
+            SymbolHash(Hash32::sha256(b"a")),
+            SymbolHash(Hash32::sha256(b"b")),
+        ];
+        let objects = [ObjectHash(Hash32::sha256(b"a"))];
+        let mut writer = Writer::new();
+        writer.symbol_list(&symbols);
+        writer.hash_list(&objects);
+        let bytes = writer.finish();
+
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.symbol_list().unwrap(), symbols);
+        assert_eq!(reader.hash_list().unwrap(), objects);
+        reader.finish().unwrap();
+    }
+
+    /// A count that the remaining bytes cannot hold must fail the read before it
+    /// becomes a capacity: records reach the repository from other repositories.
+    #[test]
+    fn lists_reject_a_count_beyond_the_remaining_bytes() {
+        let mut writer = Writer::new();
+        writer.u32(u32::MAX);
+        writer.hash(Hash32::sha256(b"only"));
+        let bytes = writer.finish();
+
+        for result in [
+            Reader::new(&bytes).hash_list().map(|values| values.len()),
+            Reader::new(&bytes).symbol_list().map(|values| values.len()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("exceeds"), "{error}");
+        }
     }
 }

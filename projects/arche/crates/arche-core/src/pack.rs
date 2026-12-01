@@ -187,6 +187,14 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<PackRecord>> {
         other => bail!("unsupported pack version {other}"),
     };
     let count = u32::from_le_bytes(bytes[5..9].try_into().expect("four bytes")) as usize;
+    // A record occupies at least its 37-byte header, so a count the record
+    // section cannot hold is rejected before it becomes a capacity.
+    if count > (record_end - 9) / 37 {
+        bail!(
+            "pack record count {count} exceeds the {} record bytes",
+            record_end - 9
+        );
+    }
     let mut position = 9;
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {
@@ -260,6 +268,15 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<PushBundle> {
     let records = decode(bytes.get(9..pack_end).context("push bundle is truncated")?)?;
     let mut position = pack_end;
     let refs_len = read_u32(bytes, &mut position)? as usize;
+    // A ref command carries a length prefix, two hashes and the force flag, so a
+    // count the remaining bytes cannot hold is rejected before it becomes a
+    // capacity; the bundle arrives from a client.
+    if refs_len > bytes.len().saturating_sub(position) / 69 {
+        bail!(
+            "push bundle ref count {refs_len} exceeds the {} bytes that are left",
+            bytes.len().saturating_sub(position)
+        );
+    }
     let mut refs = Vec::with_capacity(refs_len);
     for _ in 0..refs_len {
         let len = read_u32(bytes, &mut position)? as usize;
@@ -358,6 +375,15 @@ static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PackStamp, Arc<PackIndex>)>>
 
 /// Scan a legacy pack once, recording record offsets but not payloads.
 fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
+    let len = file.metadata()?.len();
+    // A record occupies at least its 37-byte header, so a count the file cannot
+    // hold fails here instead of reserving memory for entries that cannot exist.
+    if count as u64 > len.saturating_sub(9) / 37 {
+        bail!(
+            "pack record count {count} exceeds the {} record bytes",
+            len.saturating_sub(9)
+        );
+    }
     let mut entries = Vec::with_capacity(count);
     let mut offset = 9u64;
     for _ in 0..count {

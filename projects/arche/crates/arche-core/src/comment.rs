@@ -459,7 +459,11 @@ fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     if !matches!(version, 3 | 4 | COMMENT_VERSION) {
         bail!("unsupported comment store version {version}");
     }
-    let count = reader.u32()? as usize;
+    // Smallest possible encoded comment: the fixed-size fields alone (id,
+    // resolved, both timestamps, deleted). The comment store file is local, but
+    // a damaged file must still fail the read instead of reserving memory for a
+    // count the remaining bytes cannot hold.
+    let count = reader.bounded_count(26)?;
     let mut comments = Vec::with_capacity(count);
     for _ in 0..count {
         let id = reader.u64()?;

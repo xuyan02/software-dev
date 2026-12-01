@@ -53,7 +53,7 @@ impl Commit {
         let message = reader.text()?;
         let author = reader.text()?;
         let timestamp = reader.u64()? as i64;
-        let count = reader.u32()? as usize;
+        let count = reader.bounded_count(64)?;
         let mut objects = Vec::with_capacity(count);
         for _ in 0..count {
             objects.push((reader.symbol()?, ObjectHash(reader.hash()?)));

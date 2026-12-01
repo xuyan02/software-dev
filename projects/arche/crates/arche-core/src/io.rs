@@ -128,7 +128,10 @@ fn read_paragraphs(input: &mut dyn InputObject) -> Result<ParagraphList> {
 }
 
 fn read_topics(input: &mut dyn InputObject) -> Result<TopicList> {
-    let len = input.u32()? as usize;
+    // A topic carries at least its title length, its body count and the image
+    // flag, so a count the record cannot hold is rejected before it becomes a
+    // capacity.
+    let len = input.bounded_count(9)?;
     let mut topics = Vec::with_capacity(len);
     for _ in 0..len {
         let title = input.text()?;
@@ -3921,7 +3924,9 @@ fn write_texts(output: &mut dyn OutputObject, values: &[String]) {
 }
 
 fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
-    let len = input.u32()? as usize;
+    // Every text carries at least its four-byte length prefix, so a count the
+    // record cannot hold is rejected before it becomes a capacity.
+    let len = input.bounded_count(4)?;
     let mut values = Vec::with_capacity(len);
     for _ in 0..len {
         values.push(input.text()?);

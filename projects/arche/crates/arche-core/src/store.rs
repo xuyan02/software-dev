@@ -181,7 +181,7 @@ impl InputObject for LooseInputObject {
     }
 
     fn objects(&mut self) -> Result<Vec<ObjectHash>> {
-        let count = self.u32()? as usize;
+        let count = self.bounded_count(32)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(self.object()?);
@@ -190,7 +190,7 @@ impl InputObject for LooseInputObject {
     }
 
     fn symbols(&mut self) -> Result<Vec<SymbolHash>> {
-        let count = self.u32()? as usize;
+        let count = self.bounded_count(32)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(self.symbol()?);
@@ -408,5 +408,45 @@ impl CommitStore {
         let commit =
             Commit::decode(&bytes).with_context(|| format!("decode commit {}", hash.to_hex()))?;
         Ok(commit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record_with_count(count: u32) -> LooseInputObject {
+        let mut record = LOOSE_MAGIC.to_vec();
+        record.push(1);
+        record.push(ObjectKind::Root.tag());
+        record.extend_from_slice(&count.to_le_bytes());
+        record.extend_from_slice(Hash32::sha256(b"only").as_bytes());
+        LooseInputObject::from_record(record).unwrap()
+    }
+
+    /// A record is content that arrives from other repositories, so a count it
+    /// cannot hold has to fail the read instead of reserving memory for
+    /// elements that cannot exist.
+    #[test]
+    fn object_list_rejects_a_count_beyond_the_remaining_bytes() {
+        let mut input = record_with_count(u32::MAX);
+        let error = input.objects().unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn symbol_list_rejects_a_count_beyond_the_remaining_bytes() {
+        let mut input = record_with_count(u32::MAX);
+        let error = input.symbols().unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn object_list_reads_a_count_that_fits() {
+        let mut input = record_with_count(1);
+        assert_eq!(
+            input.objects().unwrap(),
+            vec![ObjectHash(Hash32::sha256(b"only"))]
+        );
     }
 }

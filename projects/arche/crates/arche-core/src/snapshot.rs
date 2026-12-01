@@ -1,7 +1,14 @@
-use anyhow::{Result, bail};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::{Context, Result, bail};
 
 use crate::codec::{Reader, Writer};
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
+use crate::util::write_atomic;
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IDX3";
 /// Magic of the format written before snapshots carried a generation stamp.
@@ -12,6 +19,8 @@ const LEGACY_SNAPSHOT_VERSION: u8 = 2;
 /// [`SnapshotGeneration`]. Readers that cache a decode only need these bytes to
 /// find out whether their decode is still current.
 pub const SNAPSHOT_HEADER_LEN: usize = 4 + 1 + 8;
+/// Bytes one entry of the encoded table occupies.
+const SNAPSHOT_ENTRY_LEN: usize = 32 + 32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -100,7 +109,9 @@ impl Snapshot {
 
     /// Decode the entry table that follows the header of either format.
     fn decode_entries(reader: &mut Reader<'_>) -> Result<Self> {
-        let count = reader.u32()? as usize;
+        // The snapshot file is repository content, so the count is checked
+        // against the bytes that are left before it becomes a capacity.
+        let count = reader.bounded_count(SNAPSHOT_ENTRY_LEN)?;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push((reader.symbol()?, ObjectHash(reader.hash()?)));
@@ -154,6 +165,255 @@ fn matches_legacy(bytes: &[u8]) -> bool {
         && bytes.get(4) == Some(&LEGACY_SNAPSHOT_VERSION)
 }
 
+/// The snapshot files a repository keeps.
+///
+/// The set is closed, so the cache cannot be asked for a file that does not
+/// exist and a misspelt name is a compile error instead of a silent empty
+/// snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SnapshotName {
+    Index,
+    Worktree,
+}
+
+impl SnapshotName {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Worktree => "worktree",
+        }
+    }
+}
+
+/// Content identity of a snapshot file, used to validate a cached decode.
+///
+/// The stamp is the [`SnapshotGeneration`] taken from the file header, not file
+/// system metadata: it changes exactly when the encoded content changes, no
+/// matter which handle or process wrote the file and regardless of modification
+/// time granularity or inode reuse. A cached decode therefore cannot go stale
+/// silently, and the check costs one fixed-size read instead of a full read plus
+/// decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotStamp {
+    /// Written with a generation header.
+    Stamped(SnapshotGeneration),
+    /// Written before the header carried a generation. Its content cannot be
+    /// identified without decoding it, so it is never cached; [`SnapshotCache::read`]
+    /// republishes such a file in the current format, so the stamp is only
+    /// needed until that first read.
+    Unstamped,
+}
+
+impl SnapshotStamp {
+    /// Stamp of the header `bytes` starts with.
+    fn of(bytes: &[u8]) -> Result<Self> {
+        let header = &bytes[..bytes.len().min(SNAPSHOT_HEADER_LEN)];
+        generation(header).map(|generation| generation.map_or(Self::Unstamped, Self::Stamped))
+    }
+
+    /// Whether a decode cached under `cached` still describes this content.
+    fn matches(self, cached: Self) -> bool {
+        match (self, cached) {
+            (Self::Stamped(current), Self::Stamped(cached)) => current == cached,
+            _ => false,
+        }
+    }
+
+    fn cacheable(self) -> bool {
+        matches!(self, Self::Stamped(_))
+    }
+}
+
+/// Snapshot file held open across the cache check.
+///
+/// The stamp that validates a cache entry and the bytes that get decoded come
+/// from the same open file, so a rewrite that lands between the two reads cannot
+/// pair one version's stamp with another version's entries. [`write_atomic`]
+/// publishes through `rename`, so a rewrite replaces the directory entry while
+/// this handle keeps reading the version it was opened on.
+struct SnapshotFile {
+    path: PathBuf,
+    handle: fs::File,
+    header: [u8; SNAPSHOT_HEADER_LEN],
+    header_len: usize,
+}
+
+impl SnapshotFile {
+    /// Open `path` and read the fixed-size header the stamp is taken from;
+    /// `None` when the file does not exist.
+    fn open(path: &Path) -> Result<Option<Self>> {
+        let mut handle = match fs::File::open(path) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("open snapshot {}", path.display()));
+            }
+        };
+        let mut header = [0u8; SNAPSHOT_HEADER_LEN];
+        let header_len = fill(&mut handle, &mut header)
+            .with_context(|| format!("read snapshot header {}", path.display()))?;
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            handle,
+            header,
+            header_len,
+        }))
+    }
+
+    fn stamp(&self) -> Result<SnapshotStamp> {
+        SnapshotStamp::of(&self.header[..self.header_len])
+            .with_context(|| format!("read snapshot header {}", self.path.display()))
+    }
+
+    /// Whole file content, continuing from the header already read.
+    fn read_all(mut self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(self.header_len);
+        bytes.extend_from_slice(&self.header[..self.header_len]);
+        self.handle
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read snapshot {}", self.path.display()))?;
+        Ok(bytes)
+    }
+}
+
+/// Read into `buffer` until it is full or the file ends; returns the length.
+fn fill(handle: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match handle.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// The snapshot files of one repository, with one shared decode per file.
+///
+/// The cache owns the pairing the hot paths depend on: the stamp stored next to
+/// an entry always describes that entry's snapshot content, because both are
+/// taken from one open [`SnapshotFile`] and a lookup validates the stamp before
+/// handing the decode out. A writer that lands between two reads can therefore
+/// only cause a later re-decode (its generation no longer matches the entry),
+/// never a decode served under the wrong stamp.
+///
+/// It is also the only writer: [`SnapshotCache::write`] publishes the file and
+/// drops the decode it superseded, so invalidation is an operation of the cache
+/// rather than a step each writer has to remember. [`SnapshotCache::read`]
+/// republishes what it decoded when the file still predates the generation
+/// header, so a handle that never writes also stops decoding.
+///
+/// Caching is an accelerator: a miss, a failed upgrade or a poisoned lock all
+/// fall back to decoding the file, never to an error.
+///
+/// Clones of a [`Repository`](crate::repo::Repository) share the entries, so a
+/// rewrite through one handle also drops what the others would otherwise keep
+/// serving.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotCache {
+    entries: SharedSnapshotEntries,
+}
+
+/// One cached decode together with the stamp it was read under.
+type SnapshotEntry = (SnapshotStamp, Arc<Snapshot>);
+
+/// Cached decodes, shared by every clone of a [`SnapshotCache`].
+type SharedSnapshotEntries = Arc<Mutex<HashMap<SnapshotName, SnapshotEntry>>>;
+
+impl SnapshotCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decoded snapshot at `path`, shared with every other read-only caller.
+    ///
+    /// A missing file is an empty snapshot. A file written before the header
+    /// carried a generation is republished in the current format after being
+    /// decoded, so a repository that is only ever read converges to a cacheable
+    /// file instead of decoding the same table on every lookup; failing to
+    /// republish (read-only checkout, full disk) only costs that optimisation.
+    pub fn read(&self, name: SnapshotName, path: &Path, tmp: &Path) -> Result<Arc<Snapshot>> {
+        let Some(file) = SnapshotFile::open(path)? else {
+            return Ok(Arc::new(Snapshot::default()));
+        };
+        // Validate the cache against the header of the very file the body is
+        // read from, so the stamp and the decoded entries always belong
+        // together even when another handle rewrites the file right now.
+        let stamp = file.stamp()?;
+        if let Some(snapshot) = self.get(name, stamp) {
+            return Ok(snapshot);
+        }
+        let bytes = file.read_all()?;
+        let snapshot = Arc::new(
+            Snapshot::decode(&bytes)
+                .with_context(|| format!("decode snapshot {}", path.display()))?,
+        );
+        let stamp = if stamp.cacheable() {
+            stamp
+        } else {
+            self.upgrade(path, tmp, &snapshot)
+        };
+        self.put(name, stamp, Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    /// Publish `snapshot` in the current format and return the stamp of the
+    /// content that was published; `Unstamped` when publishing failed, which
+    /// leaves the file as it was and the cache empty for it.
+    fn upgrade(&self, path: &Path, tmp: &Path, snapshot: &Snapshot) -> SnapshotStamp {
+        let encoded = snapshot.encode();
+        // The decoded entries are already the whole content, so republishing
+        // them is idempotent with respect to the file's meaning: the snapshot
+        // only moves to a format whose content a reader can identify.
+        if write_atomic(path, &encoded, tmp).is_err() {
+            return SnapshotStamp::Unstamped;
+        }
+        SnapshotStamp::of(&encoded).expect("an encoded snapshot carries a generation")
+    }
+
+    /// Publish `snapshot` at `path` and drop the decode this write supersedes.
+    pub fn write(
+        &self,
+        name: SnapshotName,
+        path: &Path,
+        tmp: &Path,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        let written = write_atomic(path, &snapshot.encode(), tmp);
+        // Never serve a decode that predates this write.
+        self.invalidate(name);
+        written
+    }
+
+    /// Cached decode of `name` that is still valid for `stamp`.
+    fn get(&self, name: SnapshotName, stamp: SnapshotStamp) -> Option<Arc<Snapshot>> {
+        self.entries()
+            .get(&name)
+            .filter(|(cached, _)| stamp.matches(*cached))
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+    }
+
+    fn put(&self, name: SnapshotName, stamp: SnapshotStamp, snapshot: Arc<Snapshot>) {
+        if stamp.cacheable() {
+            self.entries().insert(name, (stamp, snapshot));
+        }
+    }
+
+    fn invalidate(&self, name: SnapshotName) {
+        self.entries().remove(&name);
+    }
+
+    /// A poisoned lock only means some thread panicked while holding it; the map
+    /// is still usable and the cache must not turn a read into a failure.
+    fn entries(&self) -> MutexGuard<'_, HashMap<SnapshotName, SnapshotEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 impl FromIterator<(SymbolHash, ObjectHash)> for Snapshot {
     fn from_iter<T: IntoIterator<Item = (SymbolHash, ObjectHash)>>(iter: T) -> Self {
         Self::from_entries(iter.into_iter().collect())
@@ -162,9 +422,11 @@ impl FromIterator<(SymbolHash, ObjectHash)> for Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
 
-    fn snapshot(bodies: &[&str]) -> Snapshot {
+    fn snapshot_of(bodies: &[&str]) -> Snapshot {
         Snapshot::from_entries(
             bodies
                 .iter()
@@ -178,15 +440,34 @@ mod tests {
         )
     }
 
+    /// Stamp of an existing snapshot file, read through the same path the cache
+    /// uses.
+    fn stamp_of(path: &Path) -> SnapshotStamp {
+        SnapshotFile::open(path)
+            .unwrap()
+            .expect("snapshot file exists")
+            .stamp()
+            .unwrap()
+    }
+
+    /// Bytes of a snapshot in the format written before the header carried a
+    /// generation.
+    fn legacy_bytes(snapshot: &Snapshot) -> Vec<u8> {
+        let mut bytes = LEGACY_SNAPSHOT_MAGIC.to_vec();
+        bytes.push(LEGACY_SNAPSHOT_VERSION);
+        bytes.extend_from_slice(&snapshot.encode_entries());
+        bytes
+    }
+
     #[test]
     fn snapshot_round_trip() {
-        let snapshot = snapshot(&["technical", "requirement"]);
+        let snapshot = snapshot_of(&["technical", "requirement"]);
         assert_eq!(Snapshot::decode(&snapshot.encode()).unwrap(), snapshot);
     }
 
     #[test]
     fn generation_matches_the_encoded_content() {
-        let encoded = snapshot(&["technical", "requirement"]).encode();
+        let encoded = snapshot_of(&["technical", "requirement"]).encode();
         let stamped = generation(&encoded[..SNAPSHOT_HEADER_LEN]).unwrap();
         assert!(stamped.is_some());
         assert_eq!(stamped, generation(&encoded).unwrap());
@@ -194,8 +475,8 @@ mod tests {
 
     #[test]
     fn generation_changes_with_the_content() {
-        let first = snapshot(&["technical"]).encode();
-        let second = snapshot(&["requirement"]).encode();
+        let first = snapshot_of(&["technical"]).encode();
+        let second = snapshot_of(&["requirement"]).encode();
         assert_ne!(
             generation(&first[..SNAPSHOT_HEADER_LEN]).unwrap(),
             generation(&second[..SNAPSHOT_HEADER_LEN]).unwrap()
@@ -204,15 +485,147 @@ mod tests {
 
     #[test]
     fn legacy_snapshot_decodes_without_a_generation() {
-        let mut writer = Writer::new();
-        writer.raw(LEGACY_SNAPSHOT_MAGIC);
-        writer.u8(LEGACY_SNAPSHOT_VERSION);
-        writer.u32(1);
-        writer.symbol(SymbolHash::of("technical"));
-        writer.hash(Hash32::sha256(b"technical"));
-        let legacy = writer.finish();
+        let legacy = legacy_bytes(&snapshot_of(&["technical"]));
 
-        assert_eq!(Snapshot::decode(&legacy).unwrap(), snapshot(&["technical"]));
+        assert_eq!(
+            Snapshot::decode(&legacy).unwrap(),
+            snapshot_of(&["technical"])
+        );
         assert_eq!(generation(&legacy[..SNAPSHOT_HEADER_LEN]).unwrap(), None);
+    }
+
+    /// A count that the remaining bytes cannot hold is rejected before it
+    /// becomes a capacity, so a corrupted file fails the read instead of
+    /// reserving memory for entries that cannot exist.
+    #[test]
+    fn snapshot_decode_rejects_a_count_beyond_the_remaining_bytes() {
+        let mut bytes = SNAPSHOT_MAGIC.to_vec();
+        bytes.push(SNAPSHOT_VERSION);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; SNAPSHOT_ENTRY_LEN]);
+
+        let error = Snapshot::decode(&bytes).unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    /// The stamp is the content generation, so it identifies equal content even
+    /// when the files differ in everything the file system reports.
+    #[test]
+    fn snapshot_stamp_tracks_the_content() {
+        let temp = TempDir::new().unwrap();
+        let snapshot = snapshot_of(&["root"]);
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::write(&first, snapshot.encode()).unwrap();
+        fs::write(&second, snapshot.encode()).unwrap();
+        let stamp = stamp_of(&first);
+        assert_eq!(stamp, stamp_of(&second));
+
+        fs::write(&first, snapshot_of(&["technical"]).encode()).unwrap();
+        assert_ne!(stamp, stamp_of(&first));
+    }
+
+    /// A snapshot written before the header carried a generation cannot be
+    /// identified cheaply, so it never enters the cache.
+    #[test]
+    fn snapshot_stamp_does_not_cache_legacy_files() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("legacy");
+        fs::write(&path, legacy_bytes(&Snapshot::default())).unwrap();
+
+        let stamp = stamp_of(&path);
+        assert_eq!(stamp, SnapshotStamp::Unstamped);
+        assert!(!stamp.cacheable());
+    }
+
+    /// A rewrite that lands between the header read and the body read must not
+    /// pair one version's stamp with another version's entries.
+    #[test]
+    fn snapshot_stamp_and_body_come_from_the_same_open_file() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let original = snapshot_of(&["technical"]);
+        let replacement = snapshot_of(&["requirement"]);
+        fs::write(&path, original.encode()).unwrap();
+
+        let file = SnapshotFile::open(&path).unwrap().unwrap();
+        // Another handle publishes new content after this one read its header,
+        // exactly like `SnapshotCache::write` does while a reader is in
+        // progress.
+        write_atomic(&path, &replacement.encode(), temp.path()).unwrap();
+
+        let stamp = file.stamp().unwrap();
+        let bytes = file.read_all().unwrap();
+        assert_eq!(Snapshot::decode(&bytes).unwrap(), original);
+        assert_eq!(stamp, SnapshotStamp::of(&original.encode()).unwrap());
+        assert_ne!(stamp, SnapshotStamp::of(&replacement.encode()).unwrap());
+    }
+
+    /// A read-only workload has to converge too: the first read of a legacy
+    /// file republishes it in the current format, so the next read is a cache
+    /// hit instead of another decode.
+    #[test]
+    fn snapshot_read_upgrades_a_legacy_file() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("index");
+        let snapshot = snapshot_of(&["technical", "requirement"]);
+        fs::write(&path, legacy_bytes(&snapshot)).unwrap();
+        let cache = SnapshotCache::new();
+
+        let first = cache.read(SnapshotName::Index, &path, temp.path()).unwrap();
+        assert_eq!(first.as_ref(), &snapshot);
+        assert_eq!(
+            stamp_of(&path),
+            SnapshotStamp::of(&snapshot.encode()).unwrap()
+        );
+        assert_eq!(
+            Snapshot::decode(&fs::read(&path).unwrap()).unwrap(),
+            snapshot
+        );
+
+        let second = cache.read(SnapshotName::Index, &path, temp.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// Rolling the file back to earlier content must serve the entries of that
+    /// content, not the decode the cache still holds for the newer one.
+    #[test]
+    fn snapshot_cache_serves_the_content_it_reads() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let cache = SnapshotCache::new();
+        let original = snapshot_of(&["technical"]);
+        fs::write(&path, original.encode()).unwrap();
+        assert_eq!(
+            cache
+                .read(SnapshotName::Worktree, &path, temp.path())
+                .unwrap()
+                .as_ref(),
+            &original
+        );
+
+        let newer = snapshot_of(&["technical", "requirement"]);
+        cache
+            .write(SnapshotName::Worktree, &path, temp.path(), &newer)
+            .unwrap();
+        assert_eq!(
+            cache
+                .read(SnapshotName::Worktree, &path, temp.path())
+                .unwrap()
+                .as_ref(),
+            &newer
+        );
+
+        // The generation of the earlier content reappears, but the cache entry
+        // is the newer decode.
+        write_atomic(&path, &original.encode(), temp.path()).unwrap();
+        assert_eq!(
+            cache
+                .read(SnapshotName::Worktree, &path, temp.path())
+                .unwrap()
+                .as_ref(),
+            &original
+        );
     }
 }

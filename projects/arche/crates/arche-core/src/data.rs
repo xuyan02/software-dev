@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
 use crate::object::ObjectKind;
@@ -37,6 +37,25 @@ pub trait InputObject {
     fn text(&mut self) -> Result<String>;
     fn objects(&mut self) -> Result<Vec<ObjectHash>>;
     fn symbols(&mut self) -> Result<Vec<SymbolHash>>;
+
+    /// Element count of a list, validated against the bytes that are left.
+    ///
+    /// Records reach the repository from other repositories, so a count is
+    /// never trusted as a capacity: `count` elements of `element_len` bytes
+    /// each have to fit in what remains of the record. A corrupted or hostile
+    /// count therefore fails the read instead of reserving memory for elements
+    /// that cannot exist.
+    fn bounded_count(&mut self, element_len: usize) -> Result<usize> {
+        let count = self.u32()? as usize;
+        let capacity = self.remaining() / element_len.max(1);
+        if count > capacity {
+            bail!(
+                "list length {count} exceeds the {} bytes that are left",
+                self.remaining()
+            );
+        }
+        Ok(count)
+    }
 
     fn source_path(&mut self) -> Result<SourcePath> {
         Ok(SourcePath {
