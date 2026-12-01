@@ -42,9 +42,11 @@ use crate::util::{
 
 /// Name prefix of the staging areas a client fetch creates under `incoming/`.
 ///
-/// A transfer names its area after itself (`fetch-<pid>-<nanos>`) and leases it,
-/// which is what lets [`Repository::sweep_incoming`] tell an abandoned transfer
-/// from one that is still writing.
+/// A transfer names its area after itself (`fetch-<pid>-<nanos>-<counter>`) and
+/// leases it, which is what lets [`Repository::sweep_incoming`] tell an abandoned
+/// transfer from one that is still writing. The name comes from
+/// [`Repository::lease_incoming_session`], which is also what checks that no other
+/// session holds it.
 pub const TRANSFER_SESSION_PREFIX: &str = "fetch-";
 
 /// Name prefix of the staging areas a server push session creates under
@@ -64,6 +66,14 @@ const SESSION_PREFIXES: [&str; 2] = [TRANSFER_SESSION_PREFIX, PUSH_SESSION_PREFI
 
 /// Suffix of the lease file that sits next to a session's staging area.
 const LEASE_SUFFIX: &str = ".lock";
+
+/// How many names one session tries before giving up on finding a free area.
+///
+/// [`Repository::lease_incoming_session`] generates a name that no other session
+/// in the process shares, so a collision means the name is held by a session in
+/// another process with the same pid - or a leftover whose owner is gone. Either
+/// way the answer is another name, never a wait.
+const INCOMING_NAME_ATTEMPTS: usize = 16;
 
 /// How many commits one walk of a history may visit.
 ///
@@ -1398,7 +1408,7 @@ impl Repository {
             .join(format!("{id}{LEASE_SUFFIX}")))
     }
 
-    /// Take the staging area `id` and create it.
+    /// Take a staging area of its own for a session named by `prefix`.
     ///
     /// An area is written by a session that may be killed at any moment, and
     /// [`Self::gc`] only walks the record trees, so nothing but the area itself
@@ -1406,14 +1416,41 @@ impl Repository {
     /// lock on a file next to it: the kernel releases it when the owning process
     /// ends, however it ends, so [`Self::sweep_incoming`] can tell an abandoned
     /// area from one that is still being written.
-    pub fn lease_incoming(&self, id: &str) -> Result<FileLock> {
-        // The lease is taken before the area is created, so an area never exists
-        // without an owner: a sweep that finds one can rely on its lease. The other
-        // order would let a sweep take the lease between the two steps and then
-        // remove a live session's area.
-        let lease = lock_file(&self.incoming_lease_path(id)?)?;
+    ///
+    /// The lease is also what says the name is free: a session that took a name
+    /// another session already holds would block on that session's lease - for the
+    /// whole transfer, or for the idle deadline of a push session - and a caller
+    /// that opens sessions while holding a lock of its own (the push session
+    /// registry does) would hold that lock for as long. So a taken name is skipped
+    /// instead of waited for, and a fresh name is generated.
+    ///
+    /// `prefix` is one of [`SESSION_PREFIXES`], because that is what
+    /// [`Self::sweep_incoming`] looks for when a session leaves an area behind.
+    pub fn lease_incoming_session(&self, prefix: &str) -> Result<(String, FileLock)> {
+        for _ in 0..INCOMING_NAME_ATTEMPTS {
+            let id = crate::util::unique_session_id(prefix);
+            if let Some(lease) = self.try_lease_incoming(&id)? {
+                return Ok((id, lease));
+            }
+        }
+        bail!(
+            "could not lease a free staging area under {}",
+            self.dir.join("incoming").display()
+        )
+    }
+
+    /// Take the lease of `id` and create its area, if no other session holds it.
+    ///
+    /// The lease is taken before the area is created, so an area never exists
+    /// without an owner: a sweep that finds one can rely on its lease. The other
+    /// order would let a sweep take the lease between the two steps and then
+    /// remove a live session's area.
+    fn try_lease_incoming(&self, id: &str) -> Result<Option<FileLock>> {
+        let Some(lease) = try_lock_file(&self.incoming_lease_path(id)?)? else {
+            return Ok(None);
+        };
         fs::create_dir_all(self.incoming_path(id)?)?;
-        Ok(lease)
+        Ok(Some(lease))
     }
 
     /// Remove the staging areas, and the leases left over from them, that a
@@ -1425,8 +1462,8 @@ impl Repository {
     /// without this the records it staged stay for the life of the repository.
     /// Every session names its area after itself ([`TRANSFER_SESSION_PREFIX`] for
     /// a fetch, [`PUSH_SESSION_PREFIX`] for a server push session) and leases it
-    /// ([`Self::lease_incoming`]), so an area of that kind whose lease is free has
-    /// no owner left and is garbage.
+    /// ([`Self::lease_incoming_session`]), so an area of that kind whose lease is
+    /// free has no owner left and is garbage.
     ///
     /// Both the area and its lease are collected, by the same rule: the two are
     /// ordered - the lease is taken before the area is created, and the area is
@@ -8660,14 +8697,13 @@ mod tests {
 
         // What a server push session leaves behind when it is killed: the area and
         // its lease, with nobody holding the lease any more.
-        let abandoned = format!("{PUSH_SESSION_PREFIX}{}-1", std::process::id());
+        let (abandoned, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
         repo.stage_incoming(&abandoned, &relative, b"symbol")
             .unwrap();
-        drop(repo.lease_incoming(&abandoned).unwrap());
+        drop(lease);
 
         // A session that is still running keeps its area.
-        let running = format!("{PUSH_SESSION_PREFIX}{}-2", std::process::id());
-        let lease = repo.lease_incoming(&running).unwrap();
+        let (running, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
         repo.stage_incoming(&running, &relative, b"symbol").unwrap();
 
         assert_eq!(repo.sweep_incoming().unwrap(), 1);
@@ -8681,6 +8717,39 @@ mod tests {
         );
         assert!(repo.incoming_path(&running).unwrap().exists());
         drop(lease);
+    }
+
+    /// A name another session already holds is answered with another name, not by
+    /// waiting for that session to finish: the push session registry opens areas
+    /// while holding its own lock, and a wait there would stop every push to the
+    /// repository for as long as the other session - a whole transfer, or an idle
+    /// deadline - lives.
+    #[test]
+    fn a_staging_area_name_another_session_holds_is_skipped() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+
+        let name = crate::util::unique_session_id(PUSH_SESSION_PREFIX);
+        let held = repo.try_lease_incoming(&name).unwrap();
+        assert!(held.is_some(), "a free name was not leased");
+        assert!(
+            repo.try_lease_incoming(&name).unwrap().is_none(),
+            "a name another session holds was handed out again"
+        );
+        drop(held);
+        assert!(
+            repo.try_lease_incoming(&name).unwrap().is_some(),
+            "a name whose session is gone was not given out again"
+        );
+
+        // The generator itself hands out a different name every time, so two
+        // sessions opened in one clock tick never meet.
+        let (first, first_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        let (second, second_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        assert_ne!(first, second);
+        assert!(repo.incoming_path(&first).unwrap().is_dir());
+        assert!(repo.incoming_path(&second).unwrap().is_dir());
+        drop([first_lease, second_lease]);
     }
 
     #[test]

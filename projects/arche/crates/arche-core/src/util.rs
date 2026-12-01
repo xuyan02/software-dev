@@ -23,6 +23,22 @@ pub fn unique_tmp_path(tmp_dir: &Path, prefix: &str) -> PathBuf {
     ))
 }
 
+/// A name that one session in this process can use for itself.
+///
+/// The pid separates processes and the counter separates concurrent sessions
+/// inside one process. The clock alone does not: `as_nanos()` only expands the
+/// granularity of the clock it reads, so two calls in the same tick - common on
+/// virtualised and container clocks, whose real granularity is microseconds -
+/// return the same number, and two sessions would then be handed the same name.
+pub fn unique_session_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}-{nanos}-{counter}", std::process::id())
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -261,5 +277,17 @@ mod tests {
         drop(exclusive);
         writer.join().unwrap();
         assert!(acquired.load(Ordering::SeqCst));
+    }
+
+    /// Two names of one process differ even when the clock does not move: the
+    /// nanosecond part only expands the granularity of the clock it reads, so two
+    /// calls in one tick return the same number.
+    #[test]
+    fn session_names_do_not_repeat_within_a_process() {
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let name = unique_session_id("fetch-");
+            assert!(names.insert(name.clone()), "{name} was handed out twice");
+        }
     }
 }

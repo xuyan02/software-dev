@@ -1,6 +1,6 @@
 //! Arche remote client: local, HTTP and SSH transports.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -173,12 +173,10 @@ impl<'a> FetchStaging<'a> {
         // transfers that are gone. A transfer still running keeps its lease, so
         // its area is not touched.
         repo.sweep_incoming()?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let id = format!("{TRANSFER_SESSION_PREFIX}{}-{nanos}", std::process::id());
-        let lease = repo.lease_incoming(&id)?;
+        // The name is leased, not chosen: two transfers in one process can read
+        // the same clock tick, and one of them waiting on the other's lease would
+        // hold the lock the caller took to get here for the whole transfer.
+        let (id, lease) = repo.lease_incoming_session(TRANSFER_SESSION_PREFIX)?;
         Ok(Self {
             repo,
             id,
@@ -197,10 +195,33 @@ impl<'a> FetchStaging<'a> {
     /// Move the staged records into the record trees and point the remote-tracking
     /// refs at them, as one critical section: a collection pass must not run with
     /// the records in place and the refs still pointing elsewhere.
-    fn publish_and_point_at(&self, refs: &[(String, CommitHash)]) -> Result<()> {
+    ///
+    /// `scope` is the branch the record listing was scoped to, or `None` when the
+    /// transfer asked for every record. The ref listing names every branch either
+    /// way, so a transfer that carried one branch must not point the refs of the
+    /// others: their tips are not here, and `refs/remotes/origin/<branch>` would
+    /// then name a commit nothing can read. A later `checkout` of such a branch
+    /// creates `refs/heads/<branch>` from the remote-tracking ref and only then
+    /// fails to read it, leaving a branch that no command can use.
+    ///
+    /// A ref whose commit is missing is left where it is rather than pointed at a
+    /// commit that is not here: the listing can be older or newer than the
+    /// record listing, and the next transfer brings the records and the ref
+    /// together.
+    fn publish_and_point_at(
+        &self,
+        refs: &[(String, CommitHash)],
+        scope: Option<&str>,
+    ) -> Result<()> {
         let _records = self.repo.write_guard()?;
         self.repo.publish_incoming(&self.id)?;
         for (branch, hash) in refs {
+            if scope.is_some_and(|scope| scope != branch) {
+                continue;
+            }
+            if !self.repo.has_record(PackKind::Commit, hash.0)? {
+                continue;
+            }
             self.repo
                 .set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
         }
@@ -655,6 +676,15 @@ fn branch_records_present(
     }
 }
 
+/// How often one transfer may ask for the record listing again after a pack name
+/// it was given has been replaced by a repack.
+///
+/// A repack writes a new pack and removes the old one, so the names of one
+/// listing can be gone by the time they are asked for. Each fresh listing names
+/// the pack that holds those records now; the budget only exists so a server that
+/// repacks continuously cannot turn a fetch into a loop.
+const MAX_RELISTS: usize = 4;
+
 /// The record paths a listing names, in the order the remote listed them.
 ///
 /// Every name in a listing is both the URL of a record and the path that record
@@ -667,6 +697,36 @@ fn listed_record_paths(listing: &str) -> impl Iterator<Item = &str> {
         .lines()
         .map(str::trim)
         .filter(|relative| valid_record_path(relative))
+}
+
+/// The record listing of `branch`, or of every record when it is `None`.
+///
+/// The second value says whether the listing that came back was the scoped one. A
+/// server that does not know `?branch=` answers the unscoped listing as a
+/// fallback, and then the transfer has every record the repository holds, not just
+/// one branch's.
+fn http_record_listing(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    branch: Option<&str>,
+) -> Result<(String, bool)> {
+    let Some(branch) = branch else {
+        let response = client.get(format!("{base}/files")).send()?;
+        if !response.status().is_success() {
+            bail!("fetch files: HTTP {}", response.status());
+        }
+        return Ok((response.text()?, false));
+    };
+    let response = client.get(format!("{base}/files?branch={branch}")).send()?;
+    if response.status().is_success() {
+        return Ok((response.text()?, true));
+    }
+    // Older server: it answers the unscoped listing instead.
+    let response = client.get(format!("{base}/files")).send()?;
+    if !response.status().is_success() {
+        bail!("fetch files: HTTP {}", response.status());
+    }
+    Ok((response.text()?, false))
 }
 
 fn http_fetch(
@@ -688,32 +748,48 @@ fn http_fetch(
     let skip_records = branch_records_present(repo, branch.as_deref(), &refs)?;
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
+    // What the reference pointing may cover: only a branch-scoped listing keeps
+    // the transfer to one branch, and a server that answered the unscoped listing
+    // as a fallback handed over every record instead.
+    let mut scoped = true;
     if !skip_records {
-        let url = match &branch {
-            Some(branch) => format!("{base}/files?branch={branch}"),
-            None => format!("{base}/files"),
-        };
-        let response = client.get(&url).send()?;
-        let response = if !response.status().is_success() && branch.is_some() {
-            // Older server: retry the unscoped listing.
-            client.get(format!("{base}/files")).send()?
-        } else {
-            response
-        };
-        if !response.status().is_success() {
-            bail!("fetch files: HTTP {}", response.status());
-        }
-        let listing = response.text()?;
-        for relative in listed_record_paths(&listing) {
-            if local_record_exists(repo, relative)? {
+        let (listing, listing_scoped) = http_record_listing(&client, base, branch.as_deref())?;
+        scoped = listing_scoped;
+        let mut pending: VecDeque<String> =
+            listed_record_paths(&listing).map(str::to_owned).collect();
+        let mut seen: HashSet<String> = pending.iter().cloned().collect();
+        let mut relists = 0;
+        while let Some(relative) = pending.pop_front() {
+            if local_record_exists(repo, &relative)? {
                 continue;
             }
             let response = client.get(format!("{base}/files/{relative}")).send()?;
             if !response.status().is_success() {
+                if relative.starts_with("packs/") {
+                    // A pack is where records were stored when the listing was
+                    // made, not a record of its own: every push repacks, and a
+                    // repack writes a new pack and removes the old file. Asking
+                    // for the listing again names the pack that holds those
+                    // records now, so a name that is gone costs the pack, not the
+                    // transfer. The budget bounds a server that repacks faster
+                    // than the listing can be followed.
+                    if relists < MAX_RELISTS {
+                        relists += 1;
+                        let (listing, listing_scoped) =
+                            http_record_listing(&client, base, branch.as_deref())?;
+                        scoped = listing_scoped;
+                        for name in listed_record_paths(&listing) {
+                            if seen.insert(name.to_owned()) {
+                                pending.push_back(name.to_owned());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 bail!("fetch {relative}: HTTP {}", response.status());
             }
             let bytes = response.bytes()?;
-            staging.stage(relative, &bytes)?;
+            staging.stage(&relative, &bytes)?;
             downloaded = true;
         }
     }
@@ -725,7 +801,9 @@ fn http_fetch(
     } else {
         bail!("fetch comments: HTTP {}", comments.status());
     };
-    staging.publish_and_point_at(&refs)?;
+    // Only what this transfer carried may move a ref: see `publish_and_point_at`.
+    let scope = if scoped { branch.as_deref() } else { None };
+    staging.publish_and_point_at(&refs, scope)?;
     if let Some(bytes) = comments {
         if preserve_local_comments {
             repo.import_comments_preserving_local(&bytes)?;
@@ -822,6 +900,37 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// The record listing of `branch`, or of every record when it is `None`.
+///
+/// The second value says whether the listing that came back was the scoped one: a
+/// server without branch-scoped listing answers `ERR`, and the transfer falls back
+/// to the listing of every record.
+fn ssh_record_listing(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    branch: Option<&str>,
+) -> Result<(Vec<String>, bool)> {
+    let Some(branch) = branch else {
+        writeln!(stdin, "LIST")?;
+        stdin.flush()?;
+        return Ok((read_ssh_file_list(stdout)?, false));
+    };
+    writeln!(stdin, "LIST {branch}")?;
+    stdin.flush()?;
+    let mut first = String::new();
+    if stdout.read_line(&mut first)? == 0 {
+        bail!("ssh fetch: connection closed while reading file list");
+    }
+    let first = first.trim_end();
+    if first.starts_with("ERR") {
+        // Older server without branch-scoped listing.
+        writeln!(stdin, "LIST")?;
+        stdin.flush()?;
+        return Ok((read_ssh_file_list(stdout)?, false));
+    }
+    Ok((read_ssh_file_list_after(stdout, first)?, true))
+}
+
 fn read_ssh_file_list(stdout: &mut impl BufRead) -> Result<Vec<String>> {
     let mut files = Vec::new();
     loop {
@@ -888,34 +997,22 @@ fn ssh_fetch(
     let skip_records = branch_records_present(repo, branch.as_deref(), &refs)?;
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
+    // What the reference pointing may cover, as over HTTP: only a branch-scoped
+    // listing keeps the transfer to one branch.
+    let mut scoped = true;
     if !skip_records {
-        let files = if let Some(branch) = &branch {
-            writeln!(stdin, "LIST {branch}")?;
-            stdin.flush()?;
-            let mut first = String::new();
-            if stdout.read_line(&mut first)? == 0 {
-                bail!("ssh fetch: connection closed while reading file list");
-            }
-            let first = first.trim_end();
-            if first.starts_with("ERR") {
-                // Older server without branch-scoped listing.
-                writeln!(stdin, "LIST")?;
-                stdin.flush()?;
-                read_ssh_file_list(&mut stdout)?
-            } else {
-                read_ssh_file_list_after(&mut stdout, first)?
-            }
-        } else {
-            writeln!(stdin, "LIST")?;
-            stdin.flush()?;
-            read_ssh_file_list(&mut stdout)?
-        };
+        let (files, listing_scoped) =
+            ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())?;
+        scoped = listing_scoped;
         // A name from the remote is only used when it names a record: see
         // `listed_record_paths`.
-        for relative in files
+        let mut pending: VecDeque<String> = files
             .into_iter()
             .filter(|relative| valid_record_path(relative))
-        {
+            .collect();
+        let mut seen: HashSet<String> = pending.iter().cloned().collect();
+        let mut relists = 0;
+        while let Some(relative) = pending.pop_front() {
             if local_record_exists(repo, &relative)? {
                 continue;
             }
@@ -925,10 +1022,28 @@ fn ssh_fetch(
             if stdout.read_line(&mut header)? == 0 {
                 bail!("ssh fetch {relative}: connection closed before response");
             }
-            let len = header
-                .trim()
-                .strip_prefix("OK ")
-                .with_context(|| format!("ssh fetch {relative}: {header}"))?;
+            let header = header.trim_end();
+            let Some(len) = header.strip_prefix("OK ") else {
+                if relative.starts_with("packs/") {
+                    // The same rule as over HTTP: a pack name is where records
+                    // were stored when the listing was made, and every push
+                    // repacks, so a name that is gone is answered by asking for
+                    // the listing again rather than by failing the transfer.
+                    if relists < MAX_RELISTS {
+                        relists += 1;
+                        let (files, listing_scoped) =
+                            ssh_record_listing(&mut stdin, &mut stdout, branch.as_deref())?;
+                        scoped = listing_scoped;
+                        for name in files.into_iter().filter(|name| valid_record_path(name)) {
+                            if seen.insert(name.clone()) {
+                                pending.push_back(name);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                bail!("ssh fetch {relative}: {header}");
+            };
             let len: usize = len.parse()?;
             let mut bytes = vec![0u8; len];
             stdout.read_exact(&mut bytes)?;
@@ -971,7 +1086,9 @@ fn ssh_fetch(
     // not be part of the critical section a collection pass queues on.
     drop(stdin);
     let _ = child.wait();
-    staging.publish_and_point_at(&refs)?;
+    // Only what this transfer carried may move a ref: see `publish_and_point_at`.
+    let scope = if scoped { branch.as_deref() } else { None };
+    staging.publish_and_point_at(&refs, scope)?;
     if preserve_local_comments {
         repo.import_comments_preserving_local(&comments)?;
     } else {

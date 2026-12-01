@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
@@ -68,12 +68,11 @@ struct PushSession {
 impl PushSession {
     /// Open a session with a staging area of its own.
     fn open(repo: &Repository) -> Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let area = format!("{PUSH_SESSION_PREFIX}{}-{nanos}", std::process::id());
-        let lease = repo.lease_incoming(&area)?;
+        // The area is named and checked free here, not by the caller: the registry
+        // below opens sessions while holding its own lock, so a name that another
+        // session already holds must be another name rather than a wait on that
+        // session's lease.
+        let (area, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX)?;
         Ok(Self {
             repo: repo.clone(),
             area,
