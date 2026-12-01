@@ -67,12 +67,13 @@ const LEASE_SUFFIX: &str = ".lock";
 
 /// How many commits one walk of a history may visit.
 ///
-/// A parent chain is a straight line, so the commits a single push can make a
-/// server read is bounded by how deep its history is - and a client that uploads
-/// records controls that. The limit makes every walk bounded regardless of what
-/// the other end sent; [`Repository::is_ancestor`] and
-/// [`Repository::check_ref_target`] share it, so "too deep" means the same thing
-/// whichever of the two a request reaches.
+/// A parent chain is a straight line, so the commits a single request can make a
+/// server read is bounded by how deep the history it walks is - and the other end
+/// controls what it uploads. The limit keeps every walk bounded regardless of what
+/// that other end sent. [`Repository::is_ancestor`] and
+/// [`Repository::common_ancestor`] refuse a walk that reaches it, because what they
+/// answer is a statement about the whole chain; [`Repository::check_ref_target`]
+/// stops at it, because what it checks is the segment one update brought.
 const MAX_ANCESTRY_DEPTH: usize = 100_000;
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
@@ -977,7 +978,11 @@ impl Repository {
     /// Read a transferable record, falling back to packed records.
     ///
     /// Auto-repack can remove a loose file between `LIST` and `GET`. The
-    /// fallback keeps an in-flight fetch working when that happens.
+    /// fallback keeps an in-flight fetch working when that happens, and it is
+    /// always a lookup by the name the request came in with - object, symbol,
+    /// commit and pack are all addressed by their hash - never "some record of
+    /// that kind": a name nothing is stored under is answered as absent, so a
+    /// fetch cannot take another record's bytes under this one's name.
     pub fn record_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>> {
         match fs::read(self.dir.join(relative)) {
             Ok(bytes) => return Ok(Some(bytes)),
@@ -1010,11 +1015,22 @@ impl Repository {
             if let Some(payload) = crate::pack::find(&self.dir, PackKind::Commit, hash.0)? {
                 return Ok(Some(payload));
             }
-        } else if relative.starts_with("packs/") {
-            for path in list_files(&self.dir.join("packs"))? {
-                if path.extension().and_then(|value| value.to_str()) == Some("pack") {
-                    return Ok(Some(fs::read(path)?));
-                }
+        } else if let Some(hex) = relative
+            .strip_prefix("packs/")
+            .and_then(|rest| rest.strip_suffix(".pack"))
+        {
+            // A pack is named after the hash of its content, so its name is the
+            // whole of what a request for it asks for: a pack that is not a file of
+            // its own - one a bundle carried as a record - is looked up under that
+            // same address. Anything else answers "not here": the bytes of another
+            // pack are not the bytes this name stands for, and a fetch that took
+            // them would store one pack under another's name and lose what only the
+            // missing one holds.
+            let Ok(hash) = Hash32::from_hex(hex) else {
+                return Ok(None);
+            };
+            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Pack, hash)? {
+                return Ok(Some(payload));
             }
         }
         Ok(None)
@@ -2006,14 +2022,32 @@ impl Repository {
     /// the target one are checked as records only: their snapshots were checked
     /// when this repository first reached them.
     ///
-    /// The walk down the history is bounded twice, because what it walks is a
-    /// chain of records the other end uploaded and a record's name need not match
-    /// its content. A hash seen twice means the chain loops - a commit whose
-    /// `parent` leads back into itself - and [`MAX_ANCESTRY_DEPTH`] caps how much
-    /// one request may read. Without either, one push would hold `refs.lock` and
-    /// the maintenance lock for ever, and take every ref update and every
-    /// collection pass of the repository down with it.
-    fn check_ref_target(&self, name: &str, new: CommitHash) -> Result<()> {
+    /// The walk down the history stops at `since`, the value the other end said
+    /// the ref had, because that is where this update's history ends: a push
+    /// uploads the commits down to that value and no further, so what is left to
+    /// check is exactly what it brought. Everything at or below `since` is this
+    /// repository's own past and was checked when the ref first reached it; walking
+    /// through it would make every ref update read the whole repository history -
+    /// under `refs.lock`, on the path every `PUT refs`, `POST push`, stdio
+    /// `REFSET`/`BUNDLE`, local push and `pull --rebase` takes - and would turn a
+    /// deep history into a reason to refuse a legitimate update.
+    ///
+    /// What it walks is still a chain of records the other end uploaded, and a
+    /// record's name need not match its content, so the walk is bounded: a hash
+    /// seen twice means the chain loops - a commit whose `parent` leads back into
+    /// itself - and [`MAX_ANCESTRY_DEPTH`] caps how much one request may read when
+    /// the chain does not pass through `since` (a force push onto a history of its
+    /// own). Hitting that cap ends the walk instead of refusing the update: it is
+    /// there to bound one request, not to make the length of the repository history
+    /// a verdict on an update, and the commit the branch is read through - `new`
+    /// itself, with its snapshot records - has been checked in full above. The loop
+    /// check stays an error, because a chain that comes back to itself never ends.
+    fn check_ref_target(
+        &self,
+        name: &str,
+        new: CommitHash,
+        since: Option<CommitHash>,
+    ) -> Result<()> {
         let commit = self.read_commit(new).with_context(|| {
             format!(
                 "ref {name} names commit {} which is not in this repository",
@@ -2048,10 +2082,18 @@ impl Repository {
                     )
                 })?;
         }
+        // `new` is already what this ref points at, so there is nothing this
+        // update brought to walk through.
+        if since == Some(new) {
+            return Ok(());
+        }
         let mut seen = HashSet::new();
         seen.insert(new);
         let mut cursor = commit.parent;
         while let Some(hash) = cursor {
+            if Some(hash) == since {
+                break;
+            }
             if !seen.insert(hash) {
                 bail!(
                     "ref {name} names commit {} whose history loops back to {}",
@@ -2060,10 +2102,10 @@ impl Repository {
                 );
             }
             if seen.len() > MAX_ANCESTRY_DEPTH {
-                bail!(
-                    "ref {name} names commit {} whose history is too deep",
-                    new.to_hex()
-                );
+                // Only the commits this request brought are left, and the chain
+                // does not reach `since`; the bound ends the walk rather than the
+                // update, see this function's documentation.
+                break;
             }
             let parent = self.read_commit(hash).with_context(|| {
                 format!(
@@ -2152,7 +2194,7 @@ impl Repository {
         {
             bail!("ref {name} update is not a fast-forward");
         }
-        self.check_ref_target(name, new)?;
+        self.check_ref_target(name, new, current)?;
         write_ref_file(&self.dir, name, new)
     }
 
@@ -2180,7 +2222,7 @@ impl Repository {
             // The comparison above says what the other end expected; this says
             // that the commit it moves the ref to is actually here, so a push
             // that stopped half-way cannot leave a ref pointing at nothing.
-            self.check_ref_target(name, *new)?;
+            self.check_ref_target(name, *new, current)?;
         }
         let journal = self.dir.join("refs.transaction");
         let mut text = String::new();
@@ -8830,6 +8872,116 @@ mod tests {
         assert!(
             repo.record_bytes(&relative).unwrap().is_some(),
             "the listed path cannot be served"
+        );
+    }
+
+    /// The walk over a commit chain is there to check what one update brought, not
+    /// what the repository already holds: a push uploads the commits down to the
+    /// value it expected the ref to have and no further, so that value is where
+    /// the walk ends. Walking through the history below it would make every ref
+    /// update read the whole repository - under `refs.lock`, on the path a push, a
+    /// `PUT refs`, a `REFSET` and a `pull --rebase` all take.
+    #[test]
+    fn a_ref_update_walks_no_further_than_the_value_it_expected() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let base_commit = repo.read_commit(base).unwrap();
+
+        let next = Commit {
+            parent: Some(base),
+            root: base_commit.root,
+            message: "one commit on top".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: base_commit.objects.clone(),
+        };
+        let next_hash = next.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), next_hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, next.encode()).unwrap();
+
+        // A ref of its own, so the update below has a value to expect.
+        repo.update_ref_checked("refs/heads/other", None, base, true)
+            .unwrap();
+
+        // The history under the value the update expects is this repository's own,
+        // checked when the ref first reached it: a record missing there says
+        // nothing about what this update brought, and must not refuse it.
+        fs::remove_file(crate::util::fanout_path(
+            &repo.dir().join("commits"),
+            base.0,
+        ))
+        .unwrap();
+        repo.update_ref_checked("refs/heads/other", Some(base), next_hash, true)
+            .unwrap();
+        assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(next_hash));
+
+        // A commit above that value is what the update brought, and a chain that
+        // does not lead back to it has to be readable all the way down.
+        let missing = CommitHash(Hash32::sha256(b"a parent that was never pushed"));
+        let orphan = Commit {
+            parent: Some(missing),
+            root: base_commit.root,
+            message: "a parent that never arrived".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 0,
+            objects: base_commit.objects,
+        };
+        let orphan_hash = orphan.hash();
+        let path = crate::util::fanout_path(&repo.dir().join("commits"), orphan_hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, orphan.encode()).unwrap();
+
+        let error = repo
+            .update_ref_checked("refs/heads/orphan", None, orphan_hash, true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+        assert_eq!(repo.ref_hash("refs/heads/orphan").unwrap(), None);
+    }
+
+    /// A pack is stored under the hash of its content, so its name is the whole of
+    /// what a request for it asks for. A name nothing is stored under answers
+    /// "not here"; handing back the bytes of another pack would store one pack
+    /// under the other's name on the fetching side and lose what only the missing
+    /// one holds - silently, because a clone adopts what it can read.
+    #[test]
+    fn a_pack_that_is_not_stored_is_not_answered_with_another_pack() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("technical/a-record-to-pack").unwrap();
+        repo.repack().unwrap();
+
+        let packs = list_files(&repo.dir().join("packs")).unwrap();
+        assert_eq!(packs.len(), 1, "repack left {packs:?}");
+        let stored = packs[0].file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            repo.record_bytes(&format!("packs/{stored}"))
+                .unwrap()
+                .is_some(),
+            "the pack cannot be served by its own name"
+        );
+
+        // A second pack in the directory - what a repack that was killed between
+        // writing the new file and removing the old one leaves - must not answer
+        // for a name of its own.
+        let second = Hash32::sha256(b"a pack left behind by a killed repack").to_hex();
+        fs::copy(
+            &packs[0],
+            repo.dir().join("packs").join(format!("{second}.pack")),
+        )
+        .unwrap();
+        let absent = Hash32::sha256(b"a pack that was never pushed").to_hex();
+        assert_eq!(
+            repo.record_bytes(&format!("packs/{absent}.pack")).unwrap(),
+            None,
+            "a name nothing is stored under was answered with another pack"
+        );
+        assert!(
+            repo.record_bytes(&format!("packs/{second}.pack"))
+                .unwrap()
+                .is_some(),
+            "a pack that is a file of its own cannot be served"
         );
     }
 }

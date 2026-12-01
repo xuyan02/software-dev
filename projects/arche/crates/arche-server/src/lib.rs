@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -109,6 +109,16 @@ const MAX_PUSH_SESSIONS: usize = 256;
 /// the same garbage it collects after a kill.
 const PUSH_SESSION_IDLE: Duration = Duration::from_secs(600);
 
+/// How often a server looks for sessions past [`PUSH_SESSION_IDLE`].
+///
+/// The timeout is a promise about time, so it cannot be kept by the next request:
+/// a client that stops sending never makes one, and a server that hosts a
+/// repository nobody pushes to would keep the abandoned area - and the lease that
+/// makes `sweep_incoming` skip it - until it restarts. The registry therefore
+/// reaps on a timer of its own, and every request also expires on the way through
+/// so a session is never served after its deadline.
+const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Longest name a client may give a push session.
 const MAX_SESSION_NAME: usize = 200;
 
@@ -118,10 +128,30 @@ const MAX_SESSION_NAME: usize = 200;
 /// An HTTP push spans requests, so the lease that keeps a sweep off an area has to
 /// outlive the request that opened it: the session lives here until the refs
 /// request publishes it, a later upload with the same name replaces it, or it has
-/// been idle for [`PUSH_SESSION_IDLE`].
-#[derive(Default)]
+/// been idle for [`PUSH_SESSION_IDLE`]. The last of those is kept by this type on
+/// its own: the map is shared with a reaper thread, so an area a client abandoned
+/// is given up after its deadline whether or not another request ever arrives.
 struct PushSessions {
-    sessions: Mutex<HashMap<SessionKey, PushSession>>,
+    sessions: SharedSessions,
+    /// How long a session may go unaddressed.
+    ///
+    /// A field only so a test can observe the reaping; every server holds
+    /// [`PUSH_SESSION_IDLE`].
+    idle: Duration,
+}
+
+/// The session map, shared with the reaper thread that opens it up.
+type SharedSessions = Arc<Mutex<HashMap<SessionKey, PushSession>>>;
+
+/// The map itself, with a poisoned lock treated as a usable one.
+///
+/// The map holds no invariant a panic would leave broken, and a session is only a
+/// staging area plus a lease: a request thread that panicked must not take every
+/// later push with it.
+fn sessions_guard(
+    sessions: &Mutex<HashMap<SessionKey, PushSession>>,
+) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+    sessions.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -144,13 +174,46 @@ impl SessionKey {
     }
 }
 
+impl Default for PushSessions {
+    fn default() -> Self {
+        Self::with_idle(PUSH_SESSION_IDLE)
+    }
+}
+
 impl PushSessions {
+    /// A registry that gives a session up once it has been idle for `idle`.
+    fn with_idle(idle: Duration) -> Self {
+        let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
+        Self::spawn_reaper(Arc::downgrade(&sessions), idle);
+        Self { sessions, idle }
+    }
+
+    /// Give up idle sessions on a timer, not on the next request.
+    ///
+    /// The reaper holds a [`Weak`] reference and ends with the registry: a server
+    /// that is dropped - or a test that made one - leaves nothing running.
+    fn spawn_reaper(sessions: Weak<Mutex<HashMap<SessionKey, PushSession>>>, idle: Duration) {
+        let interval = (idle / 10).clamp(Duration::from_millis(1), PUSH_SESSION_REAP_INTERVAL);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(interval);
+                // Upgrading lasts for one pass: once every owner is gone the map
+                // is dropped and this returns `None` on the next turn.
+                let Some(sessions) = sessions.upgrade() else {
+                    return;
+                };
+                let mut sessions = sessions_guard(&sessions);
+                Self::expire(&mut sessions, idle);
+            }
+        });
+    }
+
     /// The area of the session `name` stages into, opened when this is its first
     /// request.
     fn area(&self, repo: &Repository, name: &str) -> Result<String> {
         let key = SessionKey::new(repo, name)?;
         let mut sessions = self.lock();
-        Self::expire(&mut sessions);
+        Self::expire(&mut sessions, self.idle);
         if let Some(session) = sessions.get_mut(&key) {
             session.touched = Instant::now();
             return Ok(session.area.clone());
@@ -168,22 +231,22 @@ impl PushSessions {
     ///
     /// Dropping the session is what gives the area up: a publish has already moved
     /// every record, and a caller that fails before publishing leaves the records
-    /// for the sweep instead of making them reachable.
+    /// for the sweep instead of making them reachable. Sessions past their deadline
+    /// are given up here too, so a request that only carries the refs of an
+    /// abandoned upload still collects it instead of publishing it.
     fn take(&self, repo: &Repository, name: &str) -> Result<Option<PushSession>> {
         let key = SessionKey::new(repo, name)?;
-        Ok(self.lock().remove(&key))
+        let mut sessions = self.lock();
+        Self::expire(&mut sessions, self.idle);
+        Ok(sessions.remove(&key))
     }
 
-    fn expire(sessions: &mut HashMap<SessionKey, PushSession>) {
-        sessions.retain(|_, session| session.touched.elapsed() < PUSH_SESSION_IDLE);
+    fn expire(sessions: &mut HashMap<SessionKey, PushSession>, idle: Duration) {
+        sessions.retain(|_, session| session.touched.elapsed() < idle);
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
-        // A panic in a request thread must not take the sessions with it: the map
-        // holds no invariant that a poisoned mutex would leave broken.
-        self.sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        sessions_guard(&self.sessions)
     }
 }
 
@@ -1061,5 +1124,55 @@ fn run_stdio(root: &Path) -> Result<()> {
             writeln!(output, "ERR unknown command: {line}")?;
             output.flush()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A session a client stopped addressing has to be given up by the server on
+    /// its own: the client that abandoned it never makes another request, so an
+    /// expiry that only runs when a request arrives keeps the area - and the lease
+    /// that tells a sweep its owner is still there - for the life of the process.
+    #[test]
+    fn a_session_past_its_deadline_is_given_up_without_another_request() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+
+        let area = sessions.area(&repo, "abandoned").unwrap();
+        repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
+            .unwrap();
+        let path = repo.incoming_path(&area).unwrap();
+        let lease = path.with_extension("lock");
+        assert!(path.is_dir());
+        assert!(lease.is_file());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (path.exists() || lease.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists(), "the abandoned area was kept");
+        assert!(!lease.exists(), "the abandoned lease was kept");
+        assert!(sessions.lock().is_empty(), "the session was kept");
+    }
+
+    /// The area a live session stages into is not reaped: the deadline is about
+    /// being unaddressed, not about existing.
+    #[test]
+    fn a_session_that_is_still_addressed_keeps_its_area() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+
+        let area = sessions.area(&repo, "running").unwrap();
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(sessions.area(&repo, "running").unwrap(), area);
+        }
+        assert_eq!(sessions.lock().len(), 1);
     }
 }
