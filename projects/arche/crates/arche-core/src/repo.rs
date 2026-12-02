@@ -2127,6 +2127,13 @@ impl Repository {
     /// half-written or overwritten file a killed writer leaves - is repaired by the checked
     /// copy instead.
     ///
+    /// The write is the caller's to guard: this takes no lock of its own, because a
+    /// transfer takes the guard once for the whole move rather than once per record. A
+    /// caller therefore holds [`Self::write_guard`] across the call, as
+    /// [`Self::publish_incoming`] does, so that the record lands inside an operation whose
+    /// change is recorded - the window a collection pass leaves alone. A record written
+    /// outside one can be collected before the reference that names it is published.
+    ///
     /// Returns whether the record had to be written.
     pub fn adopt_record(&self, kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<bool> {
         if kind == PackKind::Pack {
