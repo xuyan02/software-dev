@@ -43,6 +43,20 @@
 # Foundry manages keys in a ready-made authorized_keys file. Pass it as the
 # fourth argument to serve that file directly:
 #   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k /home/<operator>/.foundry/arche-sshd/authorized_keys
+#
+# Both key sources belong to the service account, so the account sshd asks about
+# is judged before either source is read: an AuthorizedKeysCommand placed outside
+# "Match User foundry-arche" is legal sshd configuration, and every line this
+# script prints is an authorized key for the account that is logging in - serving
+# the fourth-argument file to whatever local account a login names would run that
+# account's forced command as that account (a login as root would open the
+# repository as root, which docs/design.md §14.4 relies on not happening).
+#
+# Only one of the two sources is live on a host: sshd keeps the first value it
+# obtains for AuthorizedKeysCommand inside a Match block. The fourth-argument
+# form therefore says so in the auth log when $config_dir/keys has entries - a
+# key added there on such a host would otherwise never be read, and the login it
+# was added for would fail with nothing in the log pointing at the two sources.
 
 set -eu
 
@@ -94,16 +108,32 @@ command_argument() {
     printf "'%s'" "$1"
 }
 
+# sshd asks this command for the account that is logging in, and every line
+# printed below becomes an authorized key of THAT account: the forced command in
+# it then runs as that account. Both key sources are the service account's, so
+# the account is judged here - before either source is read - and both sources
+# get the same answer instead of only the mapping mode checking it.
+if [ "$user" != "foundry-arche" ]; then
+    warn "refusing to serve keys for account '$user': AuthorizedKeysCommand must be inside a 'Match User foundry-arche' block"
+    exit 0
+fi
+
 if [ -n "$authorized_keys" ]; then
     if [ ! -r "$authorized_keys" ]; then
         warn "cannot read authorized keys file $authorized_keys"
         exit 0
     fi
+    # This form serves a ready-made file and never reads the mapping file. Say
+    # so when somebody put entries there: sshd keeps the first
+    # AuthorizedKeysCommand it obtains for a Match block, so on a host
+    # configured this way those entries are never consulted - an entry that
+    # looks configured would fail the login it was added for with nothing in
+    # the log naming the two sources.
+    if [ -r "$mapping" ] && [ -s "$mapping" ] \
+        && grep -qv -e '^[[:space:]]*$' -e '^[[:space:]]*#' "$mapping" 2>/dev/null; then
+        warn "$mapping has entries, but this sshd configuration is handed $authorized_keys as its fourth argument: those entries are not read on this host; remove them, or install the configuration without the fourth argument instead"
+    fi
     exec /bin/cat "$authorized_keys"
-fi
-
-if [ "$user" != "foundry-arche" ]; then
-    exit 0
 fi
 
 # Both halves must arrive: a configuration still written as "%u %k" hands over

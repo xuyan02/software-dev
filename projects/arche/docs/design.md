@@ -1843,7 +1843,18 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   对普通 key 启动 `arche serve --stdio --root ...`（`StdioIdentity::Client`，受保护分支只读），
   对 admin key 再加上 `--admin`（`StdioIdentity::Admin`）。客户端发来的 `SSH_ORIGINAL_COMMAND`
   只用来选仓库，不能给自己加 `--admin`——能自名的 admin 等于没有保护；
-- 智能体通过 `AuthorizedKeysCommand` 读取授权 key；
+- 智能体通过 `AuthorizedKeysCommand` 读取授权 key；授权来源有两种，**一条宿主上只有一种是活的**：
+  映射模式（`/etc/arche/keys`，`deploy/sshd_config.example`）和 Foundry 模式（控制平面那份
+  `authorized_keys` 作为第四个参数，`deploy/install-sshd.sh`）。`sshd` 对 `Match` 块里的每个
+  参数只取读到的第一份，所以两份配置都在时只有字典序靠前的那份生效——`install-sshd.sh` 因此在
+  已有别的配置点名该命令时拒绝安装（退出码 65），`install.sh` 结束时报告生效的是哪一份；
+  第四个参数那条出口不读 `/etc/arche/keys`，文件里留有条目时在 auth 日志里点明「不被读取」，
+  而不是让运维加了一把永远不会被读的 key；
+- 两条出口都只服务服务账户：`%u` 是正在登录的账户，脚本打印的每一行都是**该账户**的授权 key，
+  forced command 也以该账户身份执行。所以账户判断放在读任何来源之前（不是只有映射模式判），
+  指令被写在 `Match User foundry-arche` 之外时，控制平面那份 key 不会成为别的本地账户（含 `root`）
+  的登录 key——`root` 登录会让 forced command 以 root 打开仓库，绕开「仓库只由服务账户写」的
+  隔离；
 - forced command 的签名是 `<repos-root> <repo> [mode]`（`deploy/foundry-arche-stdio` 的前三个参数，
   §14.2 的 `arche serve --stdio --root "$repos_root/$allowed_repo"` 就由它们决定）：
 

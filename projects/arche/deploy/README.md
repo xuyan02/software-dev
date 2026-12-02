@@ -14,16 +14,42 @@ install-sshd.sh                 安装 sshd drop-in 并 reload
 
 ## 安装
 
-Foundry 默认把设计空间放在 `~/.foundry/arche`，并自动生成
-`~/.foundry/arche-sshd/authorized_keys`。仓库根应指向同一目录：
+先装服务文件（两种部署都要）：
 
 ```bash
 cargo build --release -p arche
 sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
-sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
 ```
 
-安装脚本会：
+（仓库根按部署选：Foundry 用它的 `arche_root`，通常是 `~/.foundry/arche`；standalone 通常是
+`/srv/arche`。）
+
+然后按 key 从哪里来选**一种**，只装一份 sshd 配置：
+
+- **Foundry 部署**（控制平面写 key；`arche_root` 默认就是 `~/.foundry/arche`）：
+
+  ```bash
+  sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
+  ```
+
+  它写出的 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 把控制平面那份
+  `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
+  原样交给 sshd。这条形式**不读** `/etc/arche/keys`：往里面加 key 不会有任何效果（这个文件在
+  那种宿主上留有条目时，脚本会在 auth 日志里点名「那些条目不被读取」）。key 由控制平面按项目
+  写，管理员由 `~/.foundry/arche-sshd/admins` 决定（见「Foundry 集成」）。
+- **standalone 部署**（宿主自己维护 key 列表）：往 `/etc/arche/keys` 加 key（格式见「授权公钥」
+  一节），再把 `sshd_config.example` 装成 `/etc/ssh/sshd_config.d/arche.conf`（**不带**第四个
+  参数）并 reload sshd；不要跑 `install-sshd.sh`。
+
+不能两份都装：`sshd` 对同一个 `Match` 块里的每个参数只取它读到的第一份，
+`/etc/ssh/sshd_config.d/*.conf` 按文件名字典序读入，`20-foundry-arche.conf` 排在 `arche.conf`
+前面——两份都在时 Foundry 那份生效、映射文件里的 key 永远不被读取（反过来改名成 `10-arche.conf`
+就是控制平面发的 key 全部失效）。因此 `install-sshd.sh` 发现已经有别的 sshd 配置点名
+`foundry-arche-authorized-keys` 时会拒绝安装（退出码 65，并指出要删哪份）；`install.sh` 结束时
+会把当前配置里那几条 `AuthorizedKeysCommand` 打印出来，逐条说明它在服务哪份 key 来源，多于一条
+时明确警告「只有第一份会被读」。
+
+安装脚本还会：
 
 - 创建 `foundry-arche` 服务账户（shell 为 `/bin/sh`，forced command 仍受限）；
 - 安装 `arche` 和两个包装脚本到 `/usr/local/bin`；
@@ -66,6 +92,10 @@ directory); create it with: arche init /srv/arche/project-a`。这个进程是**
 
 ## 授权公钥
 
+这一节只适用于 standalone 部署（sshd 配置里那一条 `AuthorizedKeysCommand` **不带**第四个参数）。
+Foundry 部署用的是控制平面生成的 `authorized_keys`：`/etc/arche/keys` 在那种宿主上不被任何配置
+读取，往里面加 key 不会生效（脚本发现这个文件里有条目时会在 auth 日志里点明这一点）。
+
 编辑 `/etc/arche/keys`：
 
 ```text
@@ -106,8 +136,11 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 
 ## sshd
 
-`install-sshd.sh` 会写入 `/etc/ssh/sshd_config.d/20-foundry-arche.conf`，
-校验配置并 reload。也可以手工参考 `sshd_config.example`。
+`install-sshd.sh` 会写入 `/etc/ssh/sshd_config.d/20-foundry-arche.conf`（Foundry 部署：把第四个
+参数交给 key 脚本），校验配置并 reload；它发现已经有别的 sshd 配置点名
+`foundry-arche-authorized-keys` 时会拒绝（退出码 65），因为 `sshd` 只用它为 `Match` 块读到的
+第一条 `AuthorizedKeysCommand`，再装一份只会让其中一份空转。standalone 部署不跑它，而是把
+`sshd_config.example`（不带第四个参数）装成 `/etc/ssh/sshd_config.d/arche.conf`。
 
 `AuthorizedKeysCommand` 必须用 `%u %t %k` 传参（用户、公钥算法、公钥 blob），
 公钥的两半都要传：脚本按 `算法 + blob` 和映射行比对，也按同样的两半输出授权行。
@@ -175,6 +208,12 @@ SSH 公钥。接入宿主 sshd 时：
        PasswordAuthentication no
    ```
 
+   `install-sshd.sh` 写出的就是这一形式。一条宿主上只能有一份这样的配置：映射模式那份
+   （`arche.conf`，不带第四个参数）不能同时存在，否则其中一份永远不会被 sshd 读到。脚本虽然
+   只服务 `foundry-arche`，账户判断仍在脚本里（`%u` 不是 `foundry-arche` 时不输出任何行并记一条
+   auth 警告），所以即使这条指令被写在 `Match` 块之外，控制平面那份 key 也不会成为别的本地账户
+   （包括 `root`）的登录 key。
+
 4. 在 `~/.foundry/foundry.toml` 中设置
    `arche_ssh_url = "ssh://foundry-arche@<host>"`。
 
@@ -185,9 +224,10 @@ restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/
 ```
 
 forced command 的参数顺序是 `<repos-root> <repo> [mode]`：仓库根在前、被授权的仓库名在后，
-可选的第三个参数是模式。这条形式用自己的 `authorized_keys`，不读 `/etc/arche/repos-root`：
-根已经写在每一行 forced command 里（上面的 `/home/<operator>/.foundry/arche`），所以那个记录
-文件在这类宿主上损坏或过时都不会影响登录（它只被映射模式消费）。
+可选的第三个参数是模式。这条形式用自己的 `authorized_keys`，既不读 `/etc/arche/repos-root`
+（根已经写在每一行 forced command 里，上面的 `/home/<operator>/.foundry/arche`，所以那个记录
+文件在这类宿主上损坏或过时都不会影响登录），也不读 `/etc/arche/keys`（映射模式才读它；这个文件
+在 Foundry 宿主上留有条目时脚本会在 auth 日志里点明「不被读取」）。
 
 管理员 key（可以移动受保护分支）就是同一行多一个 `admin`：
 

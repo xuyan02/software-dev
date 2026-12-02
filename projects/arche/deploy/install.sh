@@ -12,8 +12,12 @@
 # directory to build the forced command, so the root install.sh names is the root
 # agent logins get.
 #
-# The script does not modify sshd_config. Review and install
-# sshd_config.example yourself.
+# The script does not modify sshd_config. Install exactly one of the two
+# documented configurations: deploy/sshd_config.example (serves
+# /etc/arche/keys) or the drop-in install-sshd.sh writes (serves a
+# control-plane authorized_keys handed over as the fourth argument). sshd keeps
+# the first AuthorizedKeysCommand it obtains for a Match block, so the second
+# one is never used; the message printed below reports which one is installed.
 
 set -eu
 
@@ -150,19 +154,40 @@ if command -v setfacl >/dev/null 2>&1; then
     find "$repos_root" -type d -exec setfacl -d -m "u:$service_user:rwX" {} +
 fi
 
+# Which key source this host has is decided by sshd's configuration, not by this
+# script: the fourth-argument form serves a ready-made authorized_keys file and
+# never reads $config_dir/keys, the mapping form reads only that file. sshd keeps
+# the first AuthorizedKeysCommand it obtains for a Match block, so two drop-ins
+# that name the command mean one of the two key sources is dead while looking
+# configured - which is why this reports what is installed instead of telling
+# every host to use the same one.
+named_configs=$(for candidate in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    if [ -r "$candidate" ] && grep -Eq '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys' "$candidate" 2>/dev/null; then
+        printf '%s\n' "$candidate"
+    fi
+done)
+named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
+
 cat <<EOF
 Installed Arche SSH service.
 
-1. Add public keys and repositories to $config_dir/keys:
-     ssh-ed25519 AAAA... project
-     ssh-ed25519 AAAA... project admin
-   Append "admin" after the repository name to make that key an admin (it may
-   move a protected branch); leave it out for a normal client key.
+1. Exactly one sshd configuration decides where keys come from - install one of:
+   - Foundry (the control plane writes the keys):
+       sudo ./install-sshd.sh /home/<operator>/.foundry/arche-sshd/authorized_keys "\$USER"
+     That drop-in hands sshd that file as the fourth argument; $config_dir/keys
+     is NOT read on such a host.
+   - standalone (this host keeps its own key list): add lines such as
+       ssh-ed25519 AAAA... project
+       ssh-ed25519 AAAA... project admin
+     to $config_dir/keys (append "admin" after the repository name to make that
+     key an admin, which may move a protected branch), then install
+     deploy/sshd_config.example (no fourth argument) under
+     /etc/ssh/sshd_config.d/ and reload sshd; do not run install-sshd.sh.
+   sshd keeps the first AuthorizedKeysCommand it obtains for
+   "Match User foundry-arche", and 20-foundry-arche.conf sorts before
+   arche.conf, so installing both leaves one key source silently unread.
 
-2. Review deploy/sshd_config.example, install it under
-   /etc/ssh/sshd_config.d/, and reload sshd.
-
-3. Repositories live under $repos_root, which is recorded in
+2. Repositories live under $repos_root, which is recorded in
    $config_dir/repos-root: foundry-arche-authorized-keys reads it there because
    sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
    initialised (arche init $repos_root/project) before a key can use it:
@@ -170,3 +195,20 @@ Installed Arche SSH service.
    client and in the auth log (journalctl -t foundry-arche-stdio); a session
    whose arche serve exits non-zero leaves its status there too.
 EOF
+
+if [ -n "$named_configs" ]; then
+    echo
+    echo 'sshd configuration naming foundry-arche-authorized-keys:'
+    printf '%s\n' "$named_configs" | while IFS= read -r candidate; do
+        if grep -Eq '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys[[:space:]]+%u[[:space:]]+%t[[:space:]]+%k[[:space:]]+[^[:space:]]' "$candidate"; then
+            echo "  $candidate: fourth argument - serves a ready-made authorized_keys, $config_dir/keys is not read"
+        else
+            echo "  $candidate: no fourth argument - serves $config_dir/keys"
+        fi
+    done
+    if [ "$named_count" -gt 1 ]; then
+        echo 'warning: they all name the command, and sshd uses only the first AuthorizedKeysCommand'
+        echo "it obtains for 'Match User foundry-arche': all but one key source above is never read."
+        echo 'Keep exactly one of these files.'
+    fi
+fi
