@@ -11,6 +11,7 @@ use crate::lifecycle::{
     CLONE_FINISHED, CLONE_LEASE, CloneLease, INITIALISATION_LEASE, Initialisation, clone_leftover,
     forget_clone_leftover,
 };
+use crate::util::fanout_path;
 
 #[test]
 fn init_creates_roots_and_commit() {

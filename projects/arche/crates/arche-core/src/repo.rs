@@ -47,7 +47,7 @@ use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::SourceSpan;
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{FileLock, fanout_path, list_files, lock_file, lock_path, write_atomic};
+use crate::util::{FileLock, list_files, lock_file, lock_path, write_atomic};
 
 /// The kind of session a staging area in `incoming/` belongs to.
 ///
@@ -1396,17 +1396,19 @@ impl Repository {
     }
 
     /// Whether a loose or packed record for this kind/hash exists locally.
+    ///
+    /// The judgement is [`crate::store::stored_record`]'s, the one the writing side asks
+    /// before it publishes a record; keeping one implementation is what makes "already
+    /// here" mean the same thing to a reader and to a writer.
     pub fn has_record(&self, kind: PackKind, hash: Hash32) -> Result<bool> {
         let root = match kind {
             PackKind::Object => self.dir.join("objects"),
             PackKind::Symbol => self.dir.join("symbols"),
             PackKind::Commit => self.dir.join("commits"),
+            // A pack is not a record under one of the three trees.
             PackKind::Pack => return Ok(false),
         };
-        if fanout_path(&root, hash).is_file() {
-            return Ok(true);
-        }
-        self.has_packed_record(kind, hash)
+        crate::store::stored_record(&root, kind, hash)
     }
 
     /// Read a transferable record, falling back to packed records.
