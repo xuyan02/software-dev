@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use arche_core::protocol::record_files;
-use arche_core::{Repository, SymbolHash};
+use arche_core::{CommentFilter, Repository, SymbolHash};
 use arche_server::{ServerOptions, serve_with_listener};
 use tempfile::TempDir;
 
@@ -42,7 +42,10 @@ fn clones_pushes_and_fetches_over_http() {
     let server_head = pushed.ref_hash("refs/heads/main").unwrap().unwrap();
     assert_eq!(server_head, clone.head_commit().unwrap());
     assert_eq!(
-        pushed.comment_list_on("main", None, false).unwrap()[0].body,
+        pushed
+            .comment_list_on("main", None, CommentFilter::default())
+            .unwrap()[0]
+            .body,
         "补充错误码"
     );
 
@@ -57,7 +60,9 @@ fn clones_pushes_and_fetches_over_http() {
 
     let refreshed = TempDir::new().unwrap();
     let fetched_again = arche_client::clone_from(&url, refreshed.path(), Some("main")).unwrap();
-    let comments = fetched_again.comment_list(None, false).unwrap();
+    let comments = fetched_again
+        .comment_list(None, CommentFilter::default())
+        .unwrap();
     assert_eq!(comments.len(), 1);
     assert!(comments[0].resolved);
     assert_eq!(comments[0].conclusion, "已补充");

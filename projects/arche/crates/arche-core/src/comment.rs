@@ -54,6 +54,23 @@ pub struct Comment {
     pub deleted: bool,
 }
 
+/// Which comments a listing answers with.
+///
+/// A comment is *resolved* when its reviewer wrote a conclusion, and *cleared* when a
+/// workspace removed it - the tombstone that travels so the removal reaches the other
+/// copies ([`CommentStore::clear`]), and the id [`CommentStore::restore`] takes. A
+/// listing leaves the tombstones out, because a cleared comment is a state of the
+/// record rather than something to read; a caller that needs the tombstones - the one
+/// that has to name an id for `restore`, also when the clear arrived from another
+/// workspace - asks for them with `cleared` set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommentFilter {
+    /// Only the comments that still need an answer: open, and not cleared.
+    pub open_only: bool,
+    /// Include the cleared comments, as the tombstones they are.
+    pub cleared: bool,
+}
+
 /// The comment store of one repository.
 ///
 /// `.arche/comments` is published whole (`write_atomic`), so a reader always sees
@@ -108,9 +125,9 @@ impl CommentStore {
         &self,
         branch: &str,
         target: Option<&str>,
-        open_only: bool,
+        filter: CommentFilter,
     ) -> Result<Vec<Comment>> {
-        self.list_filtered(branch, open_only, |comment| {
+        self.list_filtered(branch, filter, |comment| {
             target.is_none_or(|target| comment.target == target)
         })
     }
@@ -121,10 +138,10 @@ impl CommentStore {
         &self,
         branch: &str,
         target: &str,
-        open_only: bool,
+        filter: CommentFilter,
     ) -> Result<Vec<Comment>> {
         let root = target.trim_end_matches('/');
-        self.list_filtered(branch, open_only, |comment| {
+        self.list_filtered(branch, filter, |comment| {
             comment.target == root
                 || comment
                     .target
@@ -136,15 +153,19 @@ impl CommentStore {
     fn list_filtered(
         &self,
         branch: &str,
-        open_only: bool,
+        filter: CommentFilter,
         matches_target: impl Fn(&Comment) -> bool,
     ) -> Result<Vec<Comment>> {
         Ok(self
             .load()?
             .into_iter()
-            .filter(|comment| !comment.deleted)
+            // A cleared comment is a state of the record, not a comment to read: it is
+            // listed only by a caller that asks for the tombstones - which is what
+            // `restore` needs an id from, also when the tombstone arrived from another
+            // workspace and this one never printed the comment.
+            .filter(|comment| filter.cleared || !comment.deleted)
             .filter(|comment| comment_on_branch(comment, branch))
-            .filter(|comment| !open_only || !comment.resolved)
+            .filter(|comment| !filter.open_only || !(comment.resolved || comment.deleted))
             .filter(|comment| matches_target(comment))
             .collect())
     }

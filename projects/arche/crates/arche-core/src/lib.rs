@@ -13,6 +13,7 @@ pub mod object;
 pub mod pack;
 pub mod priority;
 pub mod protocol;
+pub mod records;
 pub mod refs;
 pub mod requirement_check;
 
@@ -23,7 +24,7 @@ pub mod store;
 pub mod symbol;
 pub mod util;
 
-pub use comment::{Comment, CommentStore};
+pub use comment::{Comment, CommentFilter, CommentStore};
 pub use commit::Commit;
 pub use data::{InputObject, OutputObject};
 pub use frequency::{

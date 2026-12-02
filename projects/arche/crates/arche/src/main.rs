@@ -6,9 +6,10 @@ use std::io::Read;
 use anyhow::{Context, Result, bail};
 use arche_core::snapshot::Snapshot;
 use arche_core::{
-    CommitHash, DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue, Repository,
-    SymbolHash, frequency_display, frequency_slug, function_type_display, function_type_slug,
-    parse_frequency, parse_function_type, parse_priority, priority_display, priority_slug,
+    CommentFilter, CommitHash, DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue,
+    Repository, SymbolHash, frequency_display, frequency_slug, function_type_display,
+    function_type_slug, parse_frequency, parse_function_type, parse_priority, priority_display,
+    priority_slug,
 };
 use arche_server::{ServerOptions, serve, serve_stdio};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -599,9 +600,13 @@ enum CommentCommand {
         /// Include the target's descendants, fields and anchored positions.
         #[arg(long)]
         subtree: bool,
-        /// Only open comments.
+        /// Only comments that still need an answer.
         #[arg(long)]
         open: bool,
+        /// Include the comments another writer cleared, which `comment restore`
+        /// takes an id from.
+        #[arg(long)]
+        cleared: bool,
     },
     /// Resolve a comment.
     Resolve {
@@ -624,7 +629,7 @@ enum CommentCommand {
     },
     /// Bring a cleared comment back.
     Restore {
-        /// Comment id.
+        /// Comment id, as `comment list --cleared` shows it.
         id: u64,
         /// Agent that wrote the restore.
         #[arg(long, default_value = "arche")]
@@ -1062,18 +1067,39 @@ fn main() -> Result<()> {
                     target,
                     subtree,
                     open,
+                    cleared,
                 } => {
+                    let filter = CommentFilter {
+                        open_only: open,
+                        cleared,
+                    };
                     let comments = match (subtree, target.as_deref()) {
-                        (true, Some(target)) => repo.comment_list_subtree(target, open)?,
-                        (true, None) => repo.comment_list(None, open)?,
-                        (false, target) => repo.comment_list(target, open)?,
+                        (true, Some(target)) => repo.comment_list_subtree(target, filter)?,
+                        (true, None) => repo.comment_list(None, filter)?,
+                        (false, target) => repo.comment_list(target, filter)?,
                     };
                     for comment in comments {
-                        let state = if comment.resolved { "resolved" } else { "open" };
+                        let state = if comment.deleted {
+                            "cleared"
+                        } else if comment.resolved {
+                            "resolved"
+                        } else {
+                            "open"
+                        };
                         println!(
                             "{}\t{}\t{}\t{}",
                             comment.id, state, comment.target, comment.body
                         );
+                        // Who wrote the state that is shown: a cleared comment is
+                        // attributed to the workspace that cleared it (also when the
+                        // tombstone arrived from another one), and a state written
+                        // later than the comment - a resolve, a restore - to whoever
+                        // wrote it.
+                        if comment.deleted {
+                            println!("  cleared by {}", comment.updated_by);
+                        } else if comment.updated_by != comment.created_by {
+                            println!("  last written by {}", comment.updated_by);
+                        }
                         if !comment.conclusion.is_empty() {
                             println!(
                                 "  conclusion (by {}): {}",

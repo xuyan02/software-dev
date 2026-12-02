@@ -709,12 +709,14 @@ fn comments_are_stored_outside_object_graph() {
     assert_eq!(comment.id, 1);
     assert_eq!(comment.target, "technical/app");
     assert_eq!(repo.find_by_qname("technical/app").unwrap(), before);
-    let comments = repo.comment_list(Some("technical/app"), false).unwrap();
+    let comments = repo
+        .comment_list(Some("technical/app"), CommentFilter::default())
+        .unwrap();
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].body, "补充错误码");
     repo.comment_resolve(comment.id, "已补充错误码", "reviewer-agent")
         .unwrap();
-    let comments = repo.comment_list(None, false).unwrap();
+    let comments = repo.comment_list(None, CommentFilter::default()).unwrap();
     assert!(comments[0].resolved);
     assert_eq!(comments[0].conclusion, "已补充错误码");
     assert_eq!(comments[0].resolved_by, "reviewer-agent");
@@ -736,13 +738,13 @@ fn comments_can_be_listed_for_a_subtree() {
         .unwrap();
 
     assert_eq!(
-        repo.comment_list(Some("technical/namespace/ns"), false)
+        repo.comment_list(Some("technical/namespace/ns"), CommentFilter::default())
             .unwrap()
             .len(),
         1
     );
     let subtree = repo
-        .comment_list_subtree("technical/namespace/ns", false)
+        .comment_list_subtree("technical/namespace/ns", CommentFilter::default())
         .unwrap();
     assert_eq!(subtree.len(), 2);
     assert!(
@@ -754,9 +756,15 @@ fn comments_can_be_listed_for_a_subtree() {
     repo.comment_resolve(class.id, "已处理", "reviewer")
         .unwrap();
     assert_eq!(
-        repo.comment_list_subtree("technical/namespace/ns", true)
-            .unwrap()
-            .len(),
+        repo.comment_list_subtree(
+            "technical/namespace/ns",
+            CommentFilter {
+                open_only: true,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .len(),
         1
     );
 }
@@ -773,12 +781,18 @@ fn comments_are_branch_scoped_and_merge_across_workspaces() {
     source.checkout("feature", false).unwrap();
     source.comment_add("technical/app", "功能分支评论").unwrap();
     assert_eq!(
-        source.comment_list(None, false).unwrap().len(),
+        source
+            .comment_list(None, CommentFilter::default())
+            .unwrap()
+            .len(),
         1,
         "comment list must be scoped to the current branch"
     );
     assert_eq!(
-        source.comment_list_on("main", None, false).unwrap().len(),
+        source
+            .comment_list_on("main", None, CommentFilter::default())
+            .unwrap()
+            .len(),
         1
     );
     let exported = source.export_comments().unwrap();
@@ -791,11 +805,16 @@ fn comments_are_branch_scoped_and_merge_across_workspaces() {
     target.comment_add("technical/app", "本地评论").unwrap();
     target.import_comments(&exported, false).unwrap();
 
-    let main = target.comment_list_on("main", None, false).unwrap();
+    let main = target
+        .comment_list_on("main", None, CommentFilter::default())
+        .unwrap();
     assert_eq!(main.len(), 2);
     assert_ne!(main[0].id, main[1].id);
     assert_eq!(
-        target.comment_list_on("feature", None, false).unwrap()[0].body,
+        target
+            .comment_list_on("feature", None, CommentFilter::default())
+            .unwrap()[0]
+            .body,
         "功能分支评论"
     );
 }

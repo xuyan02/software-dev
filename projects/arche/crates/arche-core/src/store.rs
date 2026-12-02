@@ -295,7 +295,21 @@ impl LooseObjectStore {
 
     fn write_record(&self, hash: ObjectHash, bytes: &[u8]) -> Result<()> {
         let path = fanout_path(&self.root, hash.0);
-        write_atomic(&path, bytes, &self.tmp)
+        write_atomic(&path, bytes, &self.tmp)?;
+        // A record the store gained is a change of the record set a listing is
+        // computed from ([`crate::records`]): the directory it landed in already
+        // existed in most cases, so nothing else about the repository says so.
+        self.record_set_changed()
+    }
+
+    /// Record that the record set this store writes into changed.
+    ///
+    /// The store is the directory a record lives in, so the record set - and the
+    /// version that describes it - is the one of the directory above it; the pack
+    /// lookup of [`Self::open`] already reads it the same way.
+    fn record_set_changed(&self) -> Result<()> {
+        let base = self.root.parent().context("object store has no parent")?;
+        crate::records::changed(base)
     }
 }
 
@@ -420,6 +434,10 @@ impl CommitStore {
         let hash = CommitHash(Hash32::sha256(&bytes));
         let path = fanout_path(&self.root, hash.0);
         write_atomic(&path, &bytes, &self.tmp)?;
+        // A commit the store gained is a change of the record set, and the leaf
+        // directory it landed in usually already existed: see [`crate::records`].
+        let base = self.root.parent().context("commit store has no parent")?;
+        crate::records::changed(base)?;
         Ok(hash)
     }
 

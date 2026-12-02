@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use arche_core::{
-    Commit, CommitHash, Object, ObjectHash, PropertyAccess, PropertyValue, Repository, SymbolHash,
-    frequency_display, function_type_display, priority_display,
+    CommentFilter, Commit, CommitHash, Object, ObjectHash, PropertyAccess, PropertyValue,
+    Repository, SymbolHash, frequency_display, function_type_display, priority_display,
 };
 use foundry_domain::{
     MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff, MergeRequestFieldChange,
@@ -481,7 +481,7 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
     let object = repo.read(found.hash).map_err(|error| error.to_string())?;
     let design = design_markdown(&repo, &object, &elements)?;
     let comments = repo
-        .comment_list_on(branch, Some(&found.qname), false)
+        .comment_list_on(branch, Some(&found.qname), CommentFilter::default())
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|comment| ArcheComment {
@@ -646,7 +646,7 @@ pub(super) fn comment_count(path: &Path, branch: &str, commit: &str) -> Result<u
         .map(|(qname, _)| symbol(&repo, *qname))
         .collect::<BTreeSet<_>>();
     let comments = repo
-        .comment_list_on(branch, None, false)
+        .comment_list_on(branch, None, CommentFilter::default())
         .map_err(|error| error.to_string())?;
     Ok(comments
         .into_iter()

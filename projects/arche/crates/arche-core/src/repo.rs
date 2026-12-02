@@ -20,7 +20,7 @@ use serde_json::Value;
 mod source_git;
 
 use crate::ancestry::{Ancestry, ChainError, Repeat};
-use crate::comment::{Comment, CommentStore};
+use crate::comment::{Comment, CommentFilter, CommentStore};
 use crate::commit::Commit;
 use crate::data::{InputObject, OutputObject};
 use crate::hash::{CommitHash, GitCommit, Hash32, ObjectHash, SymbolHash};
@@ -1192,6 +1192,43 @@ impl Repository {
         write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))
     }
 
+    /// Serialise the transfers that read and write the remote-tracking refs.
+    ///
+    /// `refs/remotes/origin/*` is not a set of refs one transfer edits one by one: it
+    /// is one answer read from one listing of the remote, and a branch that listing
+    /// does not name is one the remote no longer has, so its ref is removed
+    /// ([`Self::delete_ref`]). Reading that listing and writing the refs it implies
+    /// is therefore one step, and this lock is what makes it one. Without it a
+    /// transfer applies a listing older than a ref another transfer already wrote
+    /// from a newer one - removing the remote-tracking ref of a branch the remote
+    /// has just gained - and nothing restores it: every reader of these refs reads
+    /// that answer as the remote's, which is what a push sends as the value its
+    /// remote branch must still have, what `arche checkout <branch>` starts from,
+    /// and what decides whether a branch exists on the remote at all.
+    ///
+    /// Only a transfer takes it, and only for that step: the remote-tracking refs are
+    /// a client's copy of another repository's branch set, so a local ref edit
+    /// ([`Self::update_ref_checked`], [`Self::branch_create`]) has nothing to do with
+    /// it and does not queue on it.
+    pub fn lock_remote_refs(&self) -> Result<FileLock> {
+        lock_file(&self.dir.join("remotes.lock"))
+    }
+
+    /// Record that the record set changed, so a listing computed earlier is
+    /// recomputed.
+    ///
+    /// Every path that writes, moves or removes a record calls this: the loose
+    /// stores when they write one ([`crate::store`], [`crate::symbol`]), and the
+    /// passes here that move records between the trees and the packs
+    /// ([`Self::publish_incoming`], [`Self::repack`], [`Self::gc`],
+    /// [`Self::name_pack`]). A transport that copies record trees into a local
+    /// repository calls it as well (`arche-client`). What the version is, and why
+    /// the record trees cannot answer it themselves, is the subject of
+    /// [`crate::records`].
+    pub fn records_changed(&self) -> Result<()> {
+        crate::records::changed(&self.dir)
+    }
+
     /// Read a commit by hash. Used by the remote client.
     pub fn read_commit(&self, hash: CommitHash) -> Result<Commit> {
         self.commits.read(hash)
@@ -1734,6 +1771,11 @@ impl Repository {
                 fs::create_dir_all(parent)?;
             }
             fs::rename(&path, &target)?;
+            // Each record that lands is one a listing has to name from now on, and
+            // the directory it landed in already existed in most cases: the record
+            // set's version is what says a listing computed before it is stale
+            // ([`crate::records`]).
+            self.records_changed()?;
             count += 1;
         }
         let _ = fs::remove_dir_all(&incoming);
@@ -1868,6 +1910,10 @@ impl Repository {
         fs::create_dir_all(&dir)?;
         write_atomic(&path, &bytes, &self.tmp)?;
         crate::pack::invalidate_pack(&path);
+        // The record set can only be read from a pack by reading the pack: the
+        // files that named those records in the trees are gone (or were never
+        // there), so this is a change a listing has to see.
+        self.records_changed()?;
         Ok(path)
     }
 
@@ -1899,8 +1945,12 @@ impl Repository {
             let (loose_records, loose_files) = self.collect_loose_records()?;
             if !loose_records.is_empty() {
                 crate::pack::append(&pack_files[0], &loose_records, &self.tmp)?;
+                // The pack holds more records under the name of the set it started
+                // with, and the files that named the appended ones are about to go:
+                // both are a change of the record set a listing has to see.
+                self.records_changed()?;
                 for path in loose_files {
-                    fs::remove_file(path)?;
+                    self.remove_record_file(&path)?;
                 }
                 return Ok(loose_records.len());
             }
@@ -1944,16 +1994,27 @@ impl Repository {
             if old == published {
                 continue;
             }
-            fs::remove_file(&old)?;
+            self.remove_record_file(&old)?;
             // The packs this one replaces are gone; an index cached under one of
             // their paths holds the removed file open and can never be asked for
             // again.
             crate::pack::invalidate_pack(&old);
         }
         for path in loose {
-            fs::remove_file(path)?;
+            self.remove_record_file(&path)?;
         }
         Ok(count)
+    }
+
+    /// Remove the file that named a record, and record the change.
+    ///
+    /// A listing names records by the files and pack entries that hold them, so a
+    /// removal inside a fanout directory - or inside a pack - is invisible to the
+    /// directories above it. The record set's own version is what says otherwise
+    /// ([`crate::records`]).
+    fn remove_record_file(&self, path: &Path) -> Result<()> {
+        fs::remove_file(path)?;
+        self.records_changed()
     }
 
     /// Store a pack under the name the record set it holds earns.
@@ -1977,13 +2038,16 @@ impl Repository {
             // Both files hold this record set; the one whose name does not
             // describe its content is the redundant copy.
             match fs::remove_file(path) {
-                Ok(()) => {}
+                Ok(()) => self.records_changed()?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         } else {
             match fs::rename(path, &named) {
-                Ok(()) => {}
+                // The records are under their own name now, which is a change of the
+                // record set a listing reads: a pack the name no longer describes is
+                // not one a fetch can use.
+                Ok(()) => self.records_changed()?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2192,7 +2256,7 @@ impl Repository {
                     continue;
                 };
                 if garbage.contains(&(kind, hash)) {
-                    fs::remove_file(&path)?;
+                    self.remove_record_file(&path)?;
                 }
             }
         }
@@ -2233,7 +2297,7 @@ impl Repository {
                 if published.as_deref() == Some(path.as_path()) {
                     continue;
                 }
-                fs::remove_file(&path)?;
+                self.remove_record_file(&path)?;
                 crate::pack::invalidate_pack(&path);
             }
         }
@@ -3464,25 +3528,33 @@ impl Repository {
         self.comments.add(&branch, target_qname, text, "arche")
     }
 
-    pub fn comment_list(&self, target: Option<&str>, open_only: bool) -> Result<Vec<Comment>> {
+    pub fn comment_list(
+        &self,
+        target: Option<&str>,
+        filter: CommentFilter,
+    ) -> Result<Vec<Comment>> {
         let branch = self.current_branch()?;
-        self.comments.list(&branch, target, open_only)
+        self.comments.list(&branch, target, filter)
     }
 
     pub fn comment_list_on(
         &self,
         branch: &str,
         target: Option<&str>,
-        open_only: bool,
+        filter: CommentFilter,
     ) -> Result<Vec<Comment>> {
-        self.comments.list(branch, target, open_only)
+        self.comments.list(branch, target, filter)
     }
 
     /// List comments for the current branch on `target` and every qname below
     /// it, including field and anchored-position comments.
-    pub fn comment_list_subtree(&self, target: &str, open_only: bool) -> Result<Vec<Comment>> {
+    pub fn comment_list_subtree(
+        &self,
+        target: &str,
+        filter: CommentFilter,
+    ) -> Result<Vec<Comment>> {
         let branch = self.current_branch()?;
-        self.comments.list_subtree(&branch, target, open_only)
+        self.comments.list_subtree(&branch, target, filter)
     }
 
     /// Clear comments for one target on the current branch, or every comment on

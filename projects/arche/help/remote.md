@@ -46,7 +46,10 @@ pull：
   - 评论只在 `updated_at` 上判新旧：两边都有的评论取后写入的那份，所以尚未 push 的
     resolve/clear 不会被 fetch/pull 换回旧状态，别的 workspace 已经写下的 resolve/clear 也会
     随 fetch/pull 进来；`resolved` 是单向的（不能被更旧的副本撤销），`deleted` 则和后写入的
-    那份一致：`arche comment restore` 写一份更新的状态，可以撤销一次误 `clear`；
+    那份一致：`arche comment restore` 写一份更新的状态，可以撤销一次误 `clear`——被清空的
+    评论以 tombstone 的形式保留，`arche comment list --cleared` 列出它（连同清空它的那个
+    智能体），restore 需要的 id 就来自那里，别的 workspace 清空、经 fetch/pull 合并进来的评论
+    也一样；
   - 时间戳来自另一端，超前本地时钟超过 5 分钟的值按 5 分钟计，所以写坏时钟或手拼载荷的副本
     不能凭一个不可能的时间戳永久赢过后续写入；每条记录还带 `updated_by`，合并结果可以归因到
     写下那份状态的智能体；
@@ -99,7 +102,9 @@ fetch：
   服务端不再列出 pack 文件，pack 内对象通过虚拟 loose 路径按需读取；
   本地已存在 loose 或 packed record 时跳过下载；
   当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。
-  记录清单按页返回，每页都由对端按当时的仓库现算。分支清单的依据是该分支 tip：
+  记录清单按页返回，对端按记录集的版本缓存一次计算：每页是同一份清单的切片，
+  记录增删（含 repack 原地追加、gc 回收）都会让版本前进，所以缓存清单不会漏掉
+  新增的名字、也不会继续列出已被回收的名字。分支清单的依据是该分支 tip：
   分支在传输过程中被别的客户端 `arche push --force` 改写到另一条历史时，旧游标
   之后的页来自另一份清单，这次分支清单作废、按新 tip 重取（上限 `MAX_RELISTS`，
   用尽后不再失败，而是不指向任何 ref 并正常结束）。
@@ -118,6 +123,9 @@ fetch：
   取不到就报错而不是按旧值决定。`clone` 之所以也要补全部：新目录里「没有这条 ref」
   与「远端没有这个分支」分不开，`arche checkout` 会把远端确实有的分支说成不存在，
   而 clone 已经结束，没有别的传输会纠正它。
+  远端不再列出的分支，其 `refs/remotes/origin/<branch>` 会被删掉；「读这一份
+  ref 清单」和「按它写这些 ref」是一步（`.arche/remotes.lock`），所以并发传输
+  不会用一份旧清单删掉另一个传输刚按新清单写下的分支 ref。
   对端若没有按分支的清单（更老的版本，只会回全量清单），它就没有「某个分支」的
   答案，补的是全量清单再走一遍（一次回答所有留在原处的分支，同样按 `MAX_RELISTS`
   计）；`fetch` 与 `pull` / `pull --discard` 在这一支上走同一条路。走完仍然对不上

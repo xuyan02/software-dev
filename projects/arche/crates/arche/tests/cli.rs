@@ -3219,11 +3219,31 @@ fn a_cleared_comment_is_restored() {
         !run(&["comment", "list"]).contains("补充错误码"),
         "a cleared comment is still listed"
     );
+    // The tombstone is what a restore names, and an id is only useful if it can be
+    // read after the clear - also when the clear arrived from another workspace and
+    // this one never printed the comment. It also says who wrote it.
+    let cleared = run(&["comment", "list", "--cleared"]);
+    assert!(cleared.contains("补充错误码"), "{cleared}");
+    assert!(cleared.contains("cleared\t"), "{cleared}");
+    assert!(cleared.contains("cleared by reviewer-agent"), "{cleared}");
+    assert!(
+        !run(&["comment", "list", "--open", "--cleared"]).contains("补充错误码"),
+        "a cleared comment was listed as one that still needs an answer"
+    );
 
     let restored = run(&["comment", "restore", "1", "--agent", "developer-agent"]);
     assert!(restored.contains("restored 1"), "{restored}");
+    let listed = run(&["comment", "list"]);
     assert!(
-        run(&["comment", "list"]).contains("补充错误码"),
+        listed.contains("补充错误码"),
         "a restored comment is not listed"
+    );
+    assert!(
+        listed.contains("last written by developer-agent"),
+        "{listed}"
+    );
+    assert!(
+        !run(&["comment", "list", "--cleared"]).contains("cleared by reviewer-agent"),
+        "a restored comment is still a tombstone"
     );
 }

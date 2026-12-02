@@ -12,20 +12,19 @@
 //! it reads - and that walk is the expensive half, not the memory of one answer.
 //!
 //! The listing of one repository content is therefore computed once and kept, keyed
-//! by a version of the repository that is cheap to read: the record trees and the
-//! pack directory (their directory stamps change whenever a record is added,
-//! removed or renamed into place, which is the only way a record tree changes) and,
-//! for a branch, the commit the branch names. A page of a listing is a slice of
-//! that answer, so reading `n` pages costs one walk and `n` slices, and the total
-//! cost of a transfer is back to O(records). A writer that changes the repository
-//! changes one of those stamps, so the next listing is computed from what is there;
-//! the cache can only ever be older than the repository, never disagree with a
-//! version it says it was computed for.
+//! by a version of the repository that is cheap to read: the record set's own
+//! version ([`crate::records`], one small read - the trees a record lives in cannot
+//! answer it, because a record is added inside a fanout leaf directory and a repack
+//! changes a pack file in place) and, for a branch, the commit the branch names. A
+//! page of a listing is a slice of that answer, so reading `n` pages costs one walk
+//! and `n` slices, and the total cost of a transfer is back to O(records). A writer
+//! that changes the repository records the change, so the next listing is computed
+//! from what is there; the cache can only ever be older than the repository, never
+//! disagree with a version it says it was computed for.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use anyhow::Result;
 
@@ -33,6 +32,7 @@ use crate::ancestry::{Ancestry, Repeat};
 use crate::hash::{CommitHash, Hash32};
 use crate::object::repo::Repository;
 use crate::pack::PackKind;
+use crate::records;
 use crate::util::list_files;
 
 /// What one listing covers: every record a repository holds, or the records one
@@ -55,20 +55,24 @@ impl ListingScope {
 
 /// The state of a repository a listing is valid for.
 ///
-/// The record trees are content addressed and are only ever changed by adding,
-/// removing or renaming a file into them, and every one of those changes the
-/// directory's stamp. The pack directory is part of the same version because a
-/// repack moves records between the two without changing their names. For a branch
-/// the tip is part of it as well: the chain a branch listing names is the one that
-/// tip reaches, and a ref update is a rename over a file, which leaves the
-/// directory stamp alone.
+/// The record set is content addressed and never changes in place - a record is
+/// written once under its own name - but the *set* of them changes with every
+/// publication, repack and collection pass, and none of the directories they live
+/// under says so: a record is added or removed inside a three-level fanout
+/// directory, and a repack appends to a pack and republishes it under the same or a
+/// new name, which leaves the pack directory's stamp alone. The record set
+/// therefore carries its own version, which every producer records ([`records`]),
+/// and reading it is one read of that file. For a branch the tip is part of it as well: the
+/// chain a branch listing names is the one that tip reaches, and a ref update is a
+/// rename over a file, which is not a change of the record set.
 ///
-/// Nothing here reads a record: one `stat` per tree says whether the names under
-/// it can have changed, which is what makes it affordable to check on every request.
+/// Nothing here reads a record: one read of the version file and one ref read say
+/// whether the names can have changed, which is what makes it affordable to check on
+/// every request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
     tip: Option<CommitHash>,
-    stamps: [Option<SystemTime>; 4],
+    records: records::Version,
 }
 
 impl Version {
@@ -77,21 +81,11 @@ impl Version {
             ListingScope::All => None,
             ListingScope::Branch(branch) => repo.ref_hash(&format!("refs/heads/{branch}"))?,
         };
-        let mut stamps = [None; 4];
-        for (slot, directory) in stamps
-            .iter_mut()
-            .zip(["objects", "symbols", "commits", "packs"])
-        {
-            *slot = directory_stamp(&repo.dir().join(directory));
-        }
-        Ok(Self { tip, stamps })
+        Ok(Self {
+            tip,
+            records: records::version(repo.dir()),
+        })
     }
-}
-
-/// The stamp of one record tree, or `None` when it is not there (a repository that
-/// has not written that kind of record yet).
-fn directory_stamp(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
 }
 
 /// One repository's listing, as it was computed from one version.
@@ -291,6 +285,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::hash::SymbolHash;
 
     /// The point of the cache: the pages of one listing come from one computation.
     /// Two listings of a repository that has not changed are the same answer - the
@@ -339,5 +334,56 @@ mod tests {
         repo.set_ref("refs/heads/later", repo.head_commit().unwrap())
             .unwrap();
         assert!(repo.branch_record_listing("later").unwrap().is_some());
+    }
+
+    /// A record added to a leaf directory that already holds one is a change of the
+    /// listing, although nothing above the leaf moves: records live under
+    /// `<tree>/<aa>/<bb>/<hash>`, so the tree root only changes when a new `<aa>`
+    /// appears, and a listing that keyed on it would answer with what it computed
+    /// before the record was written.
+    #[test]
+    fn a_record_added_to_a_leaf_directory_is_listed() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (first, second) = symbols_sharing_a_leaf_directory();
+        repo.intern(&first).unwrap();
+        let before = repo.all_record_listing().unwrap();
+        assert!(
+            !before.contains(&symbol_record(&second)),
+            "the second symbol is not there yet"
+        );
+        // The directory `symbols/<aa>/<bb>` of the second symbol already exists: the
+        // first one made it. Only the record set itself changed.
+        repo.intern(&second).unwrap();
+        let after = repo.all_record_listing().unwrap();
+        assert!(
+            after.contains(&symbol_record(&second)),
+            "a listing did not see a record added to a directory that was already there"
+        );
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "a listing was answered from a version that does not describe the records"
+        );
+    }
+
+    /// Two symbol texts whose record paths share the leaf directory
+    /// `symbols/<aa>/<bb>`: writing the second one changes no directory above it, so
+    /// a version built from directory stamps cannot see it.
+    fn symbols_sharing_a_leaf_directory() -> (String, String) {
+        let mut seen = std::collections::HashMap::new();
+        // A leaf is named by four hex digits, so a repeat is expected within a few
+        // hundred tries; the bound only keeps a broken hash from looping.
+        for index in 0..20_000u32 {
+            let text = format!("shared-leaf-{index}");
+            let hex = SymbolHash::of(&text).to_hex();
+            if let Some(first) = seen.insert(hex[..4].to_owned(), text.clone()) {
+                return (first, text);
+            }
+        }
+        panic!("no two symbols shared a leaf directory");
+    }
+
+    fn symbol_record(text: &str) -> String {
+        relative_record("symbols", SymbolHash::of(text).0)
     }
 }

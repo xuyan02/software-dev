@@ -341,8 +341,16 @@ impl<'a> FetchStaging<'a> {
     /// branch it no longer lists is one it deleted (Foundry deletes a branch after
     /// every merge), so its remote-tracking ref goes with it instead of staying
     /// here for ever ([`prune_remote_refs`]).
+    ///
+    /// `_remotes` is the guard of [`Repository::lock_remote_refs`], held since before
+    /// `refs` was read: the listing is applied as one step with the read, so no
+    /// branch this listing does not name can be a ref another transfer wrote from a
+    /// newer listing. It is held for as long as this call is, which is why it is a
+    /// parameter and not something this function takes itself - the read it has to
+    /// cover happened in the caller.
     fn publish_and_point_at(
         &self,
+        _remotes: &FileLock,
         refs: &[(String, CommitHash)],
         anchored: &[(String, CommitHash)],
         scope: Option<&str>,
@@ -402,6 +410,10 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&repo.dir().join(name), &remote.dir().join(name))?;
         }
+        // The trees were copied by hand: no store of the remote saw these records
+        // arrive, so the remote says so itself, or a listing computed before the push
+        // stays the answer for it (`Repository::records_changed`).
+        remote.records_changed()?;
         let branch = repo.current_branch()?;
         let name = format!("refs/heads/{branch}");
         let head = repo.head_commit()?;
@@ -682,6 +694,10 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
         }
+        // The trees were copied by hand, so no store saw the records arrive: a
+        // listing computed before this transfer would otherwise stay the answer for
+        // this repository (`Repository::records_changed`).
+        repo.records_changed()?;
         // A local remote is copied tree by tree, so every branch it names has all of
         // its records here either way - also the branch a caller asked for with
         // `branch`: what a checkout of any branch starts from is the ref, so the refs of
@@ -689,6 +705,11 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // One read of the branch set, not one per name: a listing of a repository being
         // written is read as the branches it has ([`Repository::branch_refs`]), and the
         // refs below are pointed from the same read.
+        //
+        // Read under the lock that also covers writing them, so a transfer that reads a
+        // newer branch set is applied after this one and not under it
+        // (`Repository::lock_remote_refs`).
+        let held = repo.lock_remote_refs()?;
         let listing = remote.branch_refs()?;
         for (name, hash) in &listing {
             repo.set_ref(&format!("refs/remotes/origin/{name}"), *hash)?;
@@ -697,6 +718,7 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // one this repository must stop naming, or no push of that branch can ever
         // match the value it sends as the branch it expects ([`prune_remote_refs`]).
         prune_remote_refs(repo, listing.iter().map(|(name, _)| name.as_str()))?;
+        drop(held);
         // One merge rule for every transport: a comment both sides have keeps the
         // state written last, so a local resolve/clear that has not been pushed yet
         // is not reverted by the fetch, and a resolution another workspace wrote is
@@ -1092,6 +1114,9 @@ pub fn clone_from(
     for name in ["objects", "symbols", "commits", "packs"] {
         copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
     }
+    // Copied by hand, so the record set of this repository changed without a store
+    // writing anything: see [`Repository::records_changed`].
+    repo.records_changed()?;
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
     repo.import_comments(&remote.export_comments()?, true)?;
@@ -1871,6 +1896,12 @@ fn fetch_over(
     let carry_records = branch_named_by_the_remote(branch, &refs);
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
+    // What this transfer reads from the remote besides its records is read here:
+    // the refs it applies are read last, under the lock that also covers writing
+    // them ([`Repository::lock_remote_refs`]), and what waits on the remote should
+    // not sit inside that step.
+    let source = transport.source()?;
+    let comments = transport.comments()?;
     // What the reference pointing may cover: only a branch-scoped listing keeps
     // the transfer to one branch, and a server that answered the unscoped listing
     // as a fallback handed over every record instead.
@@ -1883,6 +1914,11 @@ fn fetch_over(
     // ref is pointed only at the tip this listing named for it, so a branch that
     // moved under the walk stays where it was (see `publish_and_point_at`).
     let mut anchored = refs.clone();
+    // The lock the last ref listing is read under, kept until the refs it implies
+    // are written: a listing and the refs written from it are one step
+    // ([`Repository::lock_remote_refs`]). It is taken for the last read only, so a
+    // walk taken again releases it before it starts.
+    let mut remotes: Option<FileLock> = None;
     if carry_records {
         // How many fresh listings this transfer has taken after names it was given
         // turned out to be gone: one collection pass can remove a batch of records
@@ -1992,7 +2028,13 @@ fn fetch_over(
                     None => break,
                 }
             }
-            // What the remote's refs say now. The pages of a branch-scoped listing
+            // What the remote's refs say now, read under the lock that also covers
+            // writing them: the branches this transfer prunes are the ones this
+            // listing does not name, and a listing read before another transfer wrote
+            // the ref of a branch the remote gained would delete that branch's ref
+            // (`Repository::lock_remote_refs`).
+            //
+            // The pages of a branch-scoped listing
             // are computed from the branch's tip, so a branch that moved under the
             // walk gave it two listings: the walk is taken again from the tip the
             // branch has now, while the budget lasts, and ends without pointing
@@ -2006,6 +2048,7 @@ fn fetch_over(
             // (`publish_and_point_at` reads each tip against the listing they were
             // computed under), so the walk is never taken again because another
             // client pushed.
+            let held = repo.lock_remote_refs()?;
             refs = transport.refs()?;
             if complete
                 && scoped
@@ -2019,12 +2062,16 @@ fn fetch_over(
                     // worth having: the transfer ends, says which branches it left, and
                     // the next one carries what is missing.
                     complete = false;
+                    remotes = Some(held);
                     break;
                 }
+                // A walk taken again reads the remote's refs again, so this listing
+                // is not the one that gets written: the lock goes with it.
                 after = None;
                 continue;
             }
             if awaiting.is_empty() {
+                remotes = Some(held);
                 break;
             }
             relists += 1;
@@ -2037,15 +2084,29 @@ fn fetch_over(
             after = None;
         }
     }
-    let source = transport.source()?;
-    let comments = transport.comments()?;
-    // The session is done before the guard is taken: waiting on the remote must not
-    // be part of the critical section a collection pass queues on. Over HTTP the
-    // session has nothing to close; a stdio child is waited for here.
+    if remotes.is_none() {
+        // Nothing was carried, so no ref listing was read after a walk: read it here,
+        // under the same lock, because the refs written from it are one step with it
+        // (`Repository::lock_remote_refs`).
+        let held = repo.lock_remote_refs()?;
+        refs = transport.refs()?;
+        remotes = Some(held);
+    }
+    // The session is done before the maintenance guard is taken: waiting on the
+    // remote must not be part of the critical section a collection pass queues on.
+    // It is inside the ref lock, which only another transfer queues on and which
+    // covers the ref listing being written. Over HTTP the session has nothing to
+    // close; a stdio child is waited for here.
     transport.finish()?;
+    let Some(held) = remotes.as_ref() else {
+        bail!("fetch: the refs were not read under the lock that writes them");
+    };
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch } else { None };
-    let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
+    let stale = staging.publish_and_point_at(held, &refs, &anchored, scope, complete)?;
+    // The refs the remote's branch set implies are written: another transfer may read
+    // that branch set and apply it now.
+    drop(remotes);
     if let Some(bytes) = comments {
         repo.import_comments(&bytes, true)?;
     }
@@ -2828,8 +2889,12 @@ mod tests {
         repo.set_ref("refs/remotes/origin/main", head).unwrap();
 
         let staging = FetchStaging::new(&repo).unwrap();
+        // The listing is applied under the lock it is read under; a test takes it the
+        // same way the transfer does.
+        let remotes = repo.lock_remote_refs().unwrap();
         let stale = staging
             .publish_and_point_at(
+                &remotes,
                 &[("main".to_owned(), head)],
                 &[("main".to_owned(), head)],
                 None,
@@ -2851,6 +2916,78 @@ mod tests {
             repo.ref_hash("refs/remotes/origin/main").unwrap(),
             Some(head),
             "a branch the remote still lists lost its remote-tracking ref"
+        );
+    }
+
+    /// A transfer reads the ref listing it applies under the lock that also covers
+    /// writing the refs: that is what keeps a listing older than another transfer's
+    /// write from pruning the branch ref that transfer just wrote.
+    #[test]
+    fn a_transfer_reads_the_refs_under_the_lock_that_writes_them() {
+        struct LockedTransport {
+            head: CommitHash,
+            lock: PathBuf,
+            reads: usize,
+        }
+
+        impl Transport for LockedTransport {
+            fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+                self.reads += 1;
+                // The refs this transfer applies are the last ones it reads, and that
+                // read is the step with writing them.
+                if self.reads > 1 {
+                    assert!(
+                        arche_core::util::try_lock_file(&self.lock)?.is_none(),
+                        "the refs were read without the lock that writes them"
+                    );
+                }
+                Ok(vec![("main".to_owned(), self.head)])
+            }
+
+            fn listing(
+                &mut self,
+                _branch: Option<&str>,
+                _after: Option<&str>,
+            ) -> Result<RecordListing> {
+                Ok(RecordListing::Names {
+                    listing: String::new(),
+                    next: None,
+                    scoped: true,
+                })
+            }
+
+            fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
+                bail!("a listing with no names asked for {relative}")
+            }
+
+            fn source(&mut self) -> Result<Option<String>> {
+                Ok(None)
+            }
+
+            fn comments(&mut self) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        let mut transport = LockedTransport {
+            head,
+            lock: repo.dir().join("remotes.lock"),
+            reads: 0,
+        };
+        fetch_over(&repo, None, &mut transport).unwrap();
+        assert_eq!(
+            transport.reads, 2,
+            "the transfer did not read the refs twice"
+        );
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/main").unwrap(),
+            Some(head),
+            "the branch the remote names was not pointed"
         );
     }
 

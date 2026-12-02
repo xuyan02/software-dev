@@ -39,6 +39,10 @@ impl SymbolStore {
         let hash = Self::hash(text);
         let path = fanout_path(&self.root, hash.0);
         write_atomic(&path, text.as_bytes(), &self.tmp)?;
+        // The record set gained a name, and the fanout directory it landed in
+        // already existed in most cases: see [`crate::records`].
+        let base = self.root.parent().context("symbol store has no parent")?;
+        crate::records::changed(base)?;
         Ok(hash)
     }
 

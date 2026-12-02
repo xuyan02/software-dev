@@ -1171,7 +1171,11 @@ record:
 - 合并同时用于 push 回答的回写：回答是客户端导出那一刻的服务端快照，在这之后本地写下的
   resolve/clear 不在里面，整表替换会让它同时从服务端和本地消失；合并则把本地更新的状态留在
   本地，随下一次 push 上传；
-- `clear` 把评论标记为 deleted 而不是物理删除，删除标记随 push/fetch 同步，合并请求门禁看到的是未删除评论数；`restore` 是它的反向命令，写一份更新的状态，随下一次 push 同步。
+- `clear` 把评论标记为 deleted 而不是物理删除，删除标记随 push/fetch 同步，合并请求门禁看到的是未删除评论数；`restore` 是它的反向命令，写一份更新的状态，随下一次 push 同步；
+- 被清空的评论（tombstone）只在 `comment list --cleared` 里出现，不再出现在普通 `list` 里，
+  这样 `restore` 需要的 id 有来源：别的 workspace 清空、经 fetch/pull 合并进来的评论，本工作区
+  从未打印过它，只有从 tombstone 本身才能读到 id。列表还打印写当前状态的人（`cleared by <agent>`
+  或 `last written by <agent>`），所以「这条评论是谁清的/谁改的」不再是只能从合并规则推断的信息。
 
 ### 11.2 规则
 
@@ -1212,6 +1216,8 @@ TechnicalClass/usage#e5f60718
   packs/<pack-sha256>.pack
   comments                  # 独立评论存储，按分支记录并随 push/fetch 同步
   comments.lock             # 评论存储「读 → 改 → 写」的写者锁
+  records.version           # 记录集版本：首 8 字节是这份记录集的标识，之后每次记录增删追加一个字节
+  remotes.lock              # 远端分支集「读清单 → 写 refs/remotes」这一步的传输锁
   incoming/                 # 服务端 quarantine
   tmp/
   init.lock                 # 初始化认领的租约，只在建立过程中存在
@@ -1450,13 +1456,24 @@ POST /<repo>/push
 （HTTP `404` + `branch not found`，stdio `ERR branch not found`），与 ref 清单
 把这种分支当作不存在一致，两者都不是一次失败的 pull。
 
-清单由对端按「仓库内容版本」缓存：三个记录树（`objects/`、`symbols/`、`commits/`）和
-`packs/` 的目录时间戳（记录只以新增、删除、rename 进目录的方式变化，都会改这个戳），
+清单由对端按「仓库内容版本」缓存：记录集自身的版本（`.arche/records.version`，见下）加，
 分支清单再加上该分支的 tip。第一页算一次整份清单，后续页是同一份结果的切片，所以一次传输的
 代价是 O(记录数) + O(页数)，而不是页数乘以记录数——否则页数随仓库规模增长，同一次 clone 会让
-服务端把整条历史与所有 pack 索引重算页数次，这正是分页要避免的。仓库变了（记录树或 tip 的
-版本变了）才重算；版本在计算前后不一致时这次结果不缓存，下次请求按新版本重算。缓存条目按
+服务端把整条历史与所有 pack 索引重算页数次，这正是分页要避免的。仓库变了（记录集的版本或 tip
+变了）才重算；版本在计算前后不一致时这次结果不缓存，下次请求按新版本重算。缓存条目按
 仓库数有界（`crate::listing`）。
+
+记录集的版本是一个只追加的文件（`.arche/records.version`：首 8 字节是这份记录集的标识，
+之后每条记录变更追加一个字节，版本 = 标识 + 变更数，`crate::records`），
+不能从目录时间戳读出来：记录存放在三层 fanout 路径下（`objects/<aa>/<bb>/<hash>`），
+在已有叶子目录里新增、删除或 rename 一条记录只改最里层目录的戳，`objects/` 自身的戳不变
+（256 个 `<aa>` 铺满之后就再也不变）；`packs/` 同样不行——repack 会往已有 pack 里追加并
+按新名字或同名重新发布，改的是文件而不是目录。目录戳读错方向的后果是持久的：被删掉的名字仍留在
+缓存清单里，客户端取它得到 `404`，重取清单仍是同一份（版本没变），fetch 直接以
+「gone, and a fresh listing still names it」失败，直到无关写入改了某个戳。所以每条写记录、
+移动记录、删除记录的路径都自己记一次变更（`Repository::records_changed`：三个 loose store、
+`publish_incoming`、`repack`、`name_pack`、`gc`，以及把记录树复制进本地远端的传输），读版本
+只要一次 `stat`。追加不落盘：这样丢掉的变更只随进程一起丢，而版本只被进程内缓存读取。
 
 游标只是「对端清单里的一个位置」，所以若干页只在对端清单的依据没变时才算同一份清单。
 分支清单的依据是这个分支的 tip
@@ -1589,6 +1606,18 @@ ref 删掉（`prune_remote_refs`，HTTP、SSH、本地传输同一规则）；�
 准备阶段把一份 pull 不下来的工作区交给 agent）。（「ref 存在，但这次传输没有把它指向远端
 tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下 `pull --discard` 同样失败，
 而不是重置到旧值。）
+
+
+删除也是「用一份清单写一批 ref」的操作，所以「读 ref 清单 + 按它写 `refs/remotes/origin/*`
+（指向与删除）」是一次传输里的同一步（`.arche/remotes.lock`，`Repository::lock_remote_refs`）。
+不加这一步的话，两个并发传输会按时间交错：A 读完清单（此时远端还没有 `feature`）→ 别的客户端
+创建 `feature`，B 读到含 `feature` 的清单并把 `refs/remotes/origin/feature` 写出来 → A 用自己
+那份旧清单 prune，把 B 刚写的 ref 删掉；A 的 `complete_refs` 也按同一份旧清单判断，不会把它补
+回来。后果正是上面说的那种：`agent-runtime` 的准备阶段用 `test -f
+.arche/refs/remotes/origin/<branch>` 判断远端有没有这个分支，会认为远端没有（`create_branch`
+为假时报「remote branch ... does not exist」，为真时以 expected 为空 push 被服务端拒绝）；
+`arche checkout <branch>` 报分支不存在。锁只覆盖这一步（一次 ref 清单请求 + 本地几次 ref 写），
+本地 ref 的编辑（`update_ref_checked`、`branch_create`）与远端分支集无关，不排在它后面。
 
 查询串里的值按百分号编码传输：分支名里 `&`、`=`、`#`、`%` 都是合法字符（
 `validate_branch_name` 不拒绝它们），直接拼进 `?branch=` 会让请求问到另一个分支、
@@ -1807,7 +1836,7 @@ arche concept check
 ```bash
 arche comment add <target> <text>
 arche comment resolve <id> --conclusion <text> --agent <agent>
-arche comment list [<target>] [--subtree] [--open] [--format text|json]
+arche comment list [<target>] [--subtree] [--open] [--cleared] [--format text|json]
 arche comment clear [<target>] [--agent <agent>]
 arche comment restore <id> [--agent <agent>]
 arche comment check
