@@ -28,8 +28,8 @@ use crate::object::{
 use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{
-    read_ref_file, read_ref_file_if_present, refs_under, valid_record_path, validate_branch_name,
-    write_head_file, write_ref_file,
+    read_ref_file, read_ref_file_if_present, refs_under, valid_record_path, valid_ref_name,
+    validate_branch_name, write_head_file, write_ref_file,
 };
 use crate::refs::StringRefList;
 use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
@@ -86,8 +86,14 @@ const INCOMING_NAME_ATTEMPTS: usize = 16;
 /// [`Repository::is_ancestor`], [`Repository::common_ancestor`] and
 /// [`Repository::log`] refuse it, and so does [`Repository::check_ref_target`] - an
 /// update that would leave part of its history unchecked is refused rather than
-/// accepted, since a ref may only move onto what this repository can serve.
-const MAX_ANCESTRY_DEPTH: usize = 100_000;
+/// accepted, since a ref may only move onto what this repository can serve. The
+/// client's own chain check, which decides whether a branch needs a transfer,
+/// answers the same way and is bounded by the same number.
+///
+/// The number counts one chain, never the commits a repository holds: a repository
+/// with many branches has as many commits as their histories add up to, and a bound
+/// over that total refuses a pass in a repository that is simply long-lived.
+pub const MAX_ANCESTRY_DEPTH: usize = 100_000;
 
 /// The records one ref check has already read back.
 ///
@@ -1111,6 +1117,25 @@ impl Repository {
     /// Point a ref at a commit. Used by the remote client.
     pub fn set_ref(&self, name: &str, hash: CommitHash) -> Result<()> {
         write_ref_file(&self.dir, name, hash)
+    }
+
+    /// Remove a ref this repository must no longer name. Used by the remote client.
+    ///
+    /// The counterpart of [`Self::set_ref`] for the refs a remote owns: a
+    /// `refs/remotes/origin/<branch>` names a branch another repository holds, so a
+    /// branch it deleted is one this repository has to stop naming. A ref that is
+    /// not there is not an error - the caller works from a listing other clients
+    /// change as well, and two of them removing the same ref is the answer "it is
+    /// gone", the same judgement [`Self::ref_hash`] makes for a ref that goes away.
+    pub fn delete_ref(&self, name: &str) -> Result<()> {
+        if !valid_ref_name(name) {
+            bail!("refusing to delete ref {name}: not a ref path");
+        }
+        match fs::remove_file(self.dir.join(name)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("delete ref {name}")),
+        }
     }
 
     /// Make `branch` the current branch without changing its commit.
@@ -2254,22 +2279,38 @@ impl Repository {
         }
 
         // A commit is reached through a ref, and then through its history: a
-        // branch is its commit and every parent that commit was built on.
+        // branch is its commit and every parent that commit was built on. Each
+        // entry carries how far down the chain it was reached from, because the
+        // bound [`MAX_ANCESTRY_DEPTH`] puts on one walk counts the commits of one
+        // chain - not the commits the repository holds: a repository with four
+        // branches of thirty thousand commits each is a normal history, and a bound
+        // over the whole reachable set would refuse to collect it for ever, leaving
+        // this the one pass that deletes anything unreachable unable to run.
         let mut commits = refs_under(&self.dir, "refs")?
             .into_iter()
-            .map(|(_, hash)| hash)
-            .filter(|hash| !hash.is_zero())
+            .map(|(_, hash)| (hash, 1usize))
+            .filter(|(hash, _)| !hash.is_zero())
             .collect::<Vec<_>>();
-        while let Some(hash) = commits.pop() {
+        while let Some((hash, depth)) = commits.pop() {
+            // The set is also what ends this walk: a commit already accounted for is
+            // skipped rather than walked again, so branches that share a history cost
+            // one walk over the part they share, and a chain whose `parent` leads back
+            // into itself terminates instead of growing the work list for ever.
             if !reachable.commits.insert(hash.0) {
                 continue;
             }
             // The chain is records uploaded by another end, so it is walked with
             // the same bound a ref update uses: a commit whose parent leads back
-            // into itself would otherwise keep this pass - and the maintenance
-            // lock it holds - going for ever.
-            if reachable.commits.len() > MAX_ANCESTRY_DEPTH {
-                bail!("commit history is too deep");
+            // into itself, or a chain longer than any history this build will read,
+            // would otherwise keep this pass - and the maintenance lock it holds -
+            // going. Reaching the bound is a refusal here for the same reason it is
+            // one there: a reachable set that was cut short would collect records a
+            // branch still needs.
+            if depth > MAX_ANCESTRY_DEPTH {
+                bail!(
+                    "commit history is deeper than {MAX_ANCESTRY_DEPTH} commits, so what it \
+                     reaches cannot be collected in one pass"
+                );
             }
             let commit = self
                 .commits
@@ -2281,7 +2322,7 @@ impl Repository {
                 reachable.objects.insert(*object);
             }
             if let Some(parent) = commit.parent {
-                commits.push(parent);
+                commits.push((parent, depth + 1));
             }
         }
 
@@ -9459,6 +9500,50 @@ mod tests {
         assert!(repo.read_commit(head).is_ok());
         assert!(repo.read_commit(side).is_ok());
         assert_eq!(repo.log().unwrap().len(), 2);
+    }
+
+    /// The pass walks every ref's parent chain, and a chain is made of records
+    /// another end uploaded: a commit whose `parent` leads back into it must not keep
+    /// the pass - and the maintenance lock it holds - going. What ends that walk is
+    /// the set of commits already accounted for, not the bound on a chain: that is
+    /// also why a repository holding many branches is not refused, since the set
+    /// dedupes what the branches share instead of counting their histories together.
+    #[test]
+    fn gc_walks_a_history_that_loops_once() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        let first = repo.commit_index("first", false).unwrap();
+        repo.create_technical_system("second").unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("second", false).unwrap();
+        repo.set_ref("refs/heads/main", head).unwrap();
+
+        // A record stored under the ancestor's name whose content names the commit
+        // after it as its parent: a chain another end uploaded, and no read path
+        // refuses a record whose name does not describe its content.
+        let ancestor = repo.read_commit(first).unwrap();
+        let looping = Commit {
+            parent: Some(head),
+            ..ancestor
+        };
+        fs::write(
+            fanout_path(&repo.dir.join("commits"), first.0),
+            looping.encode(),
+        )
+        .unwrap();
+
+        let removed = repo.gc().unwrap();
+        assert!(
+            repo.read_commit(head).is_ok(),
+            "the pass collected a commit a ref names"
+        );
+        assert!(
+            repo.read_commit(first).is_ok(),
+            "the pass collected a commit on the looped chain: {} commits",
+            removed.commits
+        );
     }
 
     /// A name no record carries is not collected on its own: [`Repository::intern`]

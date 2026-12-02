@@ -16,7 +16,7 @@ use arche_core::protocol::{
     BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, record_files,
     valid_record_path, validate_branch_name,
 };
-use arche_core::repo::TRANSFER_SESSION_PREFIX;
+use arche_core::repo::{MAX_ANCESTRY_DEPTH, TRANSFER_SESSION_PREFIX};
 use arche_core::snapshot::Snapshot;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
@@ -157,6 +157,19 @@ fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
 fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool> {
     // History must be present too: pull may need ancestors for ff/rebase, and a
     // commit record is what makes an ancestor reachable at all.
+    //
+    // The chain is a set of records another end uploaded, and [`Repository::read_commit`]
+    // reads a record by name and decodes it without checking that the name
+    // describes the content (only writing and moving a ref does that), so a commit
+    // whose `parent` leads back into the chain makes this walk loop: it is the
+    // first step of `pull`, and `publish_and_point_at` calls it while holding the
+    // maintenance lock, so a loop would never return and would keep `gc` queued
+    // for ever. The walk is therefore bounded the way every other walk in the core
+    // is - [`arche_core::repo::MAX_ANCESTRY_DEPTH`] commits of one chain, and a hash
+    // seen twice - and both are a refusal rather than an early answer, because a
+    // walk that stops before the end of the chain knows nothing about the part it
+    // did not check.
+    let mut seen = HashSet::new();
     let mut cursor = Some(head);
     loop {
         let Some(hash) = cursor else {
@@ -164,6 +177,21 @@ fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool>
         };
         if hash.is_zero() {
             return Ok(true);
+        }
+        if !seen.insert(hash) {
+            bail!(
+                "the history of commit {} loops back to {}, so what a transfer must carry \
+                 cannot be decided",
+                head.to_hex(),
+                hash.to_hex()
+            );
+        }
+        if seen.len() > MAX_ANCESTRY_DEPTH {
+            bail!(
+                "the history of commit {} is deeper than {MAX_ANCESTRY_DEPTH} commits, so what a \
+                 transfer must carry cannot be decided",
+                head.to_hex()
+            );
         }
         if !repo.has_record(PackKind::Commit, hash.0)? {
             return Ok(false);
@@ -186,6 +214,34 @@ fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool>
 struct FetchTransfer {
     source: Option<String>,
     downloaded: bool,
+}
+
+/// Drop the remote-tracking refs of branches a remote's listing no longer names.
+///
+/// `refs/remotes/origin/<branch>` is not only what a `checkout` of a branch the
+/// repository has not worked on starts from; it is also what a push sends as the
+/// value the remote branch must still have ([`build_push_bundle`] gives it as the
+/// update's `expected`), and the remote compares that value strictly
+/// (`update_ref_checked`): a branch the remote deleted leaves a ref here that no
+/// push can satisfy, and `force` does not skip the comparison either. The error a
+/// push reports for it asks for `arche pull`, and a pull that does not carry the
+/// branch's records cannot change it - so the ref is dropped by the transfer that
+/// reads the ref listing, which is the only place the remote's branch set is known.
+///
+/// The listing is the whole remote, never a slice of it: a filtered listing passed
+/// here would turn every branch it left out into "the remote deleted this".
+fn prune_remote_refs<'a>(
+    repo: &Repository,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let listed: HashSet<&str> = listed.into_iter().collect();
+    for (branch, _) in repo.remote_branches()? {
+        if listed.contains(branch.as_str()) {
+            continue;
+        }
+        repo.delete_ref(&format!("refs/remotes/origin/{branch}"))?;
+    }
+    Ok(())
 }
 
 /// Where a transfer puts the records it downloaded until it publishes them.
@@ -264,6 +320,11 @@ impl<'a> FetchStaging<'a> {
     /// ref listing, so nothing points the ref again. The ref is therefore left
     /// where it is, and the judgement is the one a pull uses to decide it needs no
     /// transfer ([`branch_snapshot_is_local`]).
+    ///
+    /// The same ref listing is what says which branches the remote still has: a
+    /// branch it no longer lists is one it deleted (Foundry deletes a branch after
+    /// every merge), so its remote-tracking ref goes with it instead of staying
+    /// here for ever ([`prune_remote_refs`]).
     fn publish_and_point_at(
         &self,
         refs: &[(String, CommitHash)],
@@ -287,6 +348,9 @@ impl<'a> FetchStaging<'a> {
             self.repo
                 .set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
         }
+        // The ref listing is the whole remote, also for a branch-scoped transfer:
+        // what it no longer names is what the remote no longer has.
+        prune_remote_refs(self.repo, refs.iter().map(|(branch, _)| branch.as_str()))?;
         Ok(())
     }
 }
@@ -367,6 +431,10 @@ fn fetch_with_comment_policy(
         if let Some(remote_head) = remote.ref_hash(&format!("refs/heads/{branch}"))? {
             repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
         }
+        // The same rule as over HTTP and SSH: a branch the remote no longer has is
+        // one this repository must stop naming, or no push of that branch can ever
+        // match the value it sends as the branch it expects ([`prune_remote_refs`]).
+        prune_remote_refs(repo, remote.branch_list()?.iter().map(String::as_str))?;
         let comments = remote.export_comments()?;
         if preserve_local_comments {
             repo.import_comments_preserving_local(&comments)?;
@@ -2065,6 +2133,80 @@ mod tests {
         assert!(
             !branch_snapshot_is_local(&repo, head).unwrap(),
             "a branch whose history lost an object was called complete"
+        );
+    }
+
+    /// The history this check walks is a chain of records another end uploaded, and a
+    /// record's name need not describe its content - [`Repository::read_commit`] reads
+    /// a record by name and decodes it - so a commit whose `parent` leads back into the
+    /// chain used to make the walk run for ever. That walk is the first step of `pull`,
+    /// and `publish_and_point_at` calls it while holding the maintenance lock, where it
+    /// also keeps `gc` queued for ever. It is bounded like every other walk of a chain,
+    /// and the bound is a refusal, not an early answer.
+    #[test]
+    fn a_history_that_loops_is_a_refused_check_and_not_a_walk_for_ever() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        let first = repo.commit_index("first", false).unwrap();
+        repo.create_technical_system("second").unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("second", false).unwrap();
+
+        // A record stored under the ancestor's name whose content names the commit
+        // after it as its parent: exactly the state a repository written by a version
+        // that did not check a record against its name can hold, and which no read
+        // path refuses.
+        let ancestor = repo.read_commit(first).unwrap();
+        let looping = arche_core::Commit {
+            parent: Some(head),
+            ..ancestor
+        };
+        std::fs::write(
+            arche_core::util::fanout_path(&repo.dir().join("commits"), first.0),
+            looping.encode(),
+        )
+        .unwrap();
+
+        let error = branch_snapshot_is_local(&repo, head)
+            .expect_err("a history that loops was walked as a whole chain");
+        assert!(format!("{error:#}").contains("loops"), "{error:#}");
+    }
+
+    /// A branch the remote deleted - Foundry deletes one after every merge - used to
+    /// leave `refs/remotes/origin/<branch>` behind, and that ref is the value a push
+    /// sends as the one the remote branch must still have: every later push of the
+    /// branch failed with "ref changed", and the `arche pull` that error asks for
+    /// touched nothing, because a pull only moves the refs its listing names. What the
+    /// listing no longer names goes with the branch.
+    #[test]
+    fn a_branch_the_remote_no_longer_lists_loses_its_remote_tracking_ref() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        repo.set_ref("refs/remotes/origin/merged", head).unwrap();
+        repo.set_ref("refs/remotes/origin/main", head).unwrap();
+
+        let staging = FetchStaging::new(&repo).unwrap();
+        staging
+            .publish_and_point_at(&[("main".to_owned(), head)], None, true)
+            .unwrap();
+        drop(staging);
+
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/merged").unwrap(),
+            None,
+            "a branch the remote no longer has kept its remote-tracking ref"
+        );
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/main").unwrap(),
+            Some(head),
+            "a branch the remote still lists lost its remote-tracking ref"
         );
     }
 

@@ -1285,6 +1285,10 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
  重写的 pack 保持被替换 pack 的格式（全部是 v1 时仍写 v1），否则 `repack --legacy` 的产物会
  在下一次回收后变回 v2，服务端读不了 v2 时整个仓库不可用，而命令仍报成功；
 - 评论不在对象图中，不参与 GC；
+- 历史遍历的深度上限（`MAX_ANCESTRY_DEPTH`）限的是「一次遍历的一条父链」，不是仓库里的
+  提交总数：可达集按提交去重，工作列表因此收敛，跨分支的总量不会让遍历停不下来，也不该
+  让一个只是活得久的仓库永远回收不了（否则被拒绝的 push、被删除的分支、rebase 丢掉的提交
+  再没有删除入口）；
 - repack 把 loose records 和已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose
   records；已经只有一个 pack、没有 loose records、且格式就是本次要求的格式时不重写
   （`repack --legacy` 遇到 v2 pack 会重写成 v1，`repack` 遇到 v1 pack 会重写成 v2）；
@@ -1416,6 +1420,18 @@ GC 删除没有 ref 和表指向的记录（loose 记录与 pack 内的记录同
 这条历史里每个提交快照的 object 与 qname 都在本地」时才移动（`branch_snapshot_is_local`），
 否则 ref 会指向一个读不到的提交：`pull` 的「无需传输」判定用的是同一判据（覆盖整条历史
 而不只是 tip 的快照），因此缺口会在下一次传输里补上，而不是被同一条判据一直判成已完成。
+这条判据遍历的是对端上传的记录链，而记录名不保证与内容一致（`read_commit` 按名字读并解码，
+不校验名字），所以它和 core 里其它历史遍历一样有界：一条链最多 `MAX_ANCESTRY_DEPTH` 个
+提交，哈希重复即视为成环，两者都是失败而不是提前给出答案（它是 `pull` 的第一步，也在持锁
+发布路径上，停不下来的遍历会让 `gc` 一直排队）。
+
+ref 清单同时也是「远端还有哪些分支」的唯一来源：远端删掉的分支（Foundry 每次合并后都会删）
+意味着本地不能再保留 `refs/remotes/origin/<branch>`——push 把这条 ref 当作「远端分支必须
+还是这个值」的 expected 发给服务端（`build_push_bundle`），服务端严格比较，`force` 也不跳过，
+所以过期的 ref 会让这个分支之后每次 push 都失败，而错误提示的 `arche pull` 只移动清单里
+仍然存在的分支，永远修不上。因此读取 ref 清单的传输会把清单不再列出的分支的 remote-tracking
+ref 删掉（`prune_remote_refs`，HTTP、SSH、本地传输同一规则）；之后下一次 `pull` 把该分支
+当作「远端没有」，`push` 以 expected 为空重新创建它。
 
 查询串里的值按百分号编码传输：分支名里 `&`、`=`、`#`、`%` 都是合法字符（
 `validate_branch_name` 不拒绝它们），直接拼进 `?branch=` 会让请求问到另一个分支、
