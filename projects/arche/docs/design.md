@@ -1183,6 +1183,7 @@ TechnicalClass/usage#e5f60718
   comments                  # 独立评论存储，按分支记录并随 push/fetch 同步
   incoming/                 # 服务端 quarantine
   tmp/
+  init.lock                 # 初始化认领的租约，只在建立过程中存在
 ```
 
 - 不设 `docs/`：文档内容全部是对象；
@@ -1192,8 +1193,17 @@ TechnicalClass/usage#e5f60718
 - `packs/` 存 PAK2 pack；
 - `tmp/` 只用于临时写入和原子 rename；写入者持有该临时文件的 OS 锁直到发布或放弃，
   所以打开仓库和 `arche gc` 都会回收被 kill 的写者留下的临时文件（没有持有者的文件），
-  与 `incoming/` 的租约是同一个判据；
-- `incoming/` 只用于服务端上传隔离。
+  与 `incoming/` 的租约是同一个判据；打开仓库时的这次回收是尽力而为（只读检出、
+  只读挂载的镜像也要能打开），失败由 `arche gc` 报出；
+- `incoming/` 只用于服务端上传隔离；
+- `init.lock` 是初始化认领的租约：`.arche` 建立期间由建立它的进程持有 OS 锁，建成后删除。
+  「租约空闲（内核随进程释放）」且「目录里没有建成后才有的东西（head ref、`index`、`worktree`
+  一个都没有）」的 `.arche` 因此可以判定为被 kill 的初始化留下的半成品，而不是任何人的仓库：
+  `arche init` / `arche clone` 会把它填完，`Repository::open` 把它报成「未完成的初始化」而不是
+  在从未写出的 head 上报错。
+- 判据要求「三个信号一个都没有」而不是只看 head，是为了让**损坏的**仓库不被当成残留：丢了
+  head ref 的仓库还有 `index` / `worktree`，丢了表的还有 head，两者都按仓库处理，初始化不会
+  去填（填了就是拿它的历史做代价）。
 
 ### 12.2 DSO2
 
@@ -1460,7 +1470,12 @@ index 和 worktree，否则失败并说明是这次传输没带回来——把�
 命令都不会被这次回收删掉它正在写的仓库——`exists()` 之后到建目录之间是没有任何互斥的一段，
 `arche clone <url>` 默认目标目录还是 `.`。认领同时拥有整个建立过程：认领成功之后任一步失败
 （骨架目录或 bootstrap 提交写不出去）由 `init_claiming` 自己把刚建的 `.arche` 收回去，
-所以失败不会留下一个 `Repository::open` 打得开、却让重跑撞上 `already exists` 的半成品仓库。
+所以失败不会留下一个让重跑撞上 `already exists` 的半成品仓库。进程被 kill 时走不到那条回收，
+因此认领在 `.arche` 里留下一个租约（`init.lock`）：租约是 OS 锁，随进程结束由内核释放，而
+「租约空闲且目录里没有 head ref / `index` / `worktree` 中的任何一个」正是「认领了却填不满」的
+判据。这样的残留不属于任何人，重跑同一个命令会把它填完（`Initialisation::claim`），
+`Repository::open` 则把它报成未完成的初始化——不需要人工 `rm -rf .arche`；已被填过的残留
+（kill 在 bootstrap 提交之后）有 head，按仓库处理，任何初始化都不会碰它。
 本地路径的 clone 还先把分支从远端仓库读出来再建
 目录：一个写错的 `--branch` 因此什么都不用撤销。
 

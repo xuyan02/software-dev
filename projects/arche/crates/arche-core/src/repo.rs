@@ -1002,6 +1002,34 @@ impl Reachable {
     }
 }
 
+/// Name of the lease an initialisation holds on the `.arche` directory it claimed.
+///
+/// Its presence marks the directory as a claim rather than a repository; the lock
+/// on it says whether the claim still has an owner. See [`Initialisation`].
+const INITIALISATION_LEASE: &str = "init.lock";
+
+/// Whether `dir` holds what a finished initialisation leaves.
+///
+/// A completed initialisation ends with the bootstrap commit - the head ref that
+/// names it - and the two snapshot tables published after it, so every filled
+/// `.arche` has at least one of the three. A claim killed before that commit has
+/// none, which is what makes the two apart. All three are looked at so that a
+/// damaged repository is never mistaken for a claim: a repository that lost its
+/// head ref still has its tables, and one that lost a table still has its head,
+/// and neither is something an initialisation may take over.
+fn holds_a_repository(dir: &Path) -> bool {
+    if dir.join("index").is_file() || dir.join("worktree").is_file() {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(dir.join("HEAD")) else {
+        return false;
+    };
+    let Some(branch) = text.trim().strip_prefix("ref: refs/heads/") else {
+        return false;
+    };
+    dir.join("refs/heads").join(branch).is_file()
+}
+
 /// The `.arche` directory an initialisation made, while that initialisation may
 /// still fail.
 ///
@@ -1013,26 +1041,85 @@ impl Reachable {
 /// a failed initialisation apart from a finished one - the directory can only be
 /// cleaned by hand.
 ///
-/// The claim is the one atomic `create_dir` that makes the directory, so the
-/// initialisation that removes it is the one that made it: a second initialiser -
-/// another clone, an `arche init`, a retry started next to a hand-run clone - is
-/// answered `Ok(None)` and removes nothing. And the guard owns the whole build:
-/// every step after the claim happens inside [`Self::fill`], so a step that fails
-/// returns the error and drops the guard, and only a finished build gives it up.
+/// The claim is the atomic `create_dir` that makes the directory together with the
+/// lease taken inside it ([`INITIALISATION_LEASE`]), so the initialisation that
+/// removes it is the one that made it: a second initialiser - another clone, an
+/// `arche init`, a retry started next to a hand-run clone - finds the lease held
+/// and is answered `Ok(None)` and removes nothing. And the guard owns the whole
+/// build: every step after the claim happens inside [`Self::fill`], so a step that
+/// fails returns the error and drops the guard, and only a finished build gives it
+/// up.
+///
+/// The lease is also what makes a claim its process never came back for
+/// recognisable: it is an operating-system lock, so the kernel releases it when the
+/// process ends, however it ends. A `.arche` whose lease is free and which holds
+/// nothing a finished build leaves ([`holds_a_repository`]) is therefore a claim
+/// that was never filled - an initialisation killed (`SIGKILL`, an out-of-memory
+/// kill, a stopped container) between its claim and its bootstrap commit - and
+/// [`Self::claim`] fills it again, which is the rerun the caller is asked for.
+/// [`Repository::open`] reports the same directory as an unfinished initialisation
+/// instead of failing on a head that was never written.
 struct Initialisation {
     /// The `.arche` directory this initialisation claimed.
     dir: PathBuf,
+    /// The lease, held until the build finishes and released by the kernel if the
+    /// process ends first.
+    lease: Option<FileLock>,
+    /// Whether the build gave the directory up as a repository.
+    finished: bool,
 }
 
 impl Initialisation {
-    /// Claim `root/.arche`, unless it is already there.
+    /// Claim `root/.arche`, unless a repository or another initialisation is there.
+    ///
+    /// A directory that is already there is taken over only as the one thing that
+    /// is nobody's: a claim whose lease is free - the process that held it is gone -
+    /// and which holds nothing a finished initialisation leaves
+    /// ([`holds_a_repository`]), which is what a killed initialisation leaves. A
+    /// repository is answered `Ok(None)` and not touched, and so is a claim another
+    /// initialisation is still holding.
     fn claim(root: &Path) -> Result<Option<Self>> {
         let dir = root.join(ARCHE_DIR);
-        match fs::create_dir(&dir) {
-            Ok(()) => Ok(Some(Self { dir })),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("create {}", dir.display())),
+        let lease_path = dir.join(INITIALISATION_LEASE);
+        let made = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error).with_context(|| format!("create {}", dir.display())),
+        };
+        if !made && !dir.is_dir() {
+            // The name is taken by something that is not a directory at all: not a
+            // claim an initialisation may fill, and not a repository either.
+            return Ok(None);
         }
+        let leased = lease_path.is_file();
+        let lease = match try_lock_file(&lease_path) {
+            Ok(Some(lease)) => lease,
+            // Another initialisation holds the claim right now.
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                // A claim that cannot take its lease cannot fill the directory
+                // either, and what it made is exactly what a rerun would be blocked
+                // by.
+                if made {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(error);
+            }
+        };
+        if !made && holds_a_repository(&dir) {
+            drop(lease);
+            if !leased {
+                // The lease file is this attempt's; it does not belong in a
+                // repository this claim never made.
+                let _ = fs::remove_file(&lease_path);
+            }
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            dir,
+            lease: Some(lease),
+            finished: false,
+        }))
     }
 
     fn dir(&self) -> &Path {
@@ -1043,8 +1130,8 @@ impl Initialisation {
     ///
     /// Anything this returns as an error takes the claim back with it; the
     /// repository it returns keeps the directory, because a finished build gives the
-    /// guard up.
-    fn fill(self, root: &Path, source_url: Option<&str>) -> Result<Repository> {
+    /// guard up - and with it the lease that marked the directory as a claim.
+    fn fill(mut self, root: &Path, source_url: Option<&str>) -> Result<Repository> {
         let dir = self.dir().to_path_buf();
         let tmp = dir.join("tmp");
         for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
@@ -1058,14 +1145,17 @@ impl Initialisation {
             comments: CommentStore::new(&dir, tmp.clone()),
             snapshots: SnapshotCache::new(),
             root: root.to_path_buf(),
-            dir,
+            dir: dir.clone(),
             tmp,
             source_url: source_url.map(str::to_owned),
             remote_url: None,
         };
         repo.bootstrap()?;
-        // The directory is a repository now, not a claim on one.
-        std::mem::forget(self);
+        // The directory is a repository now, not a claim on one: the lease goes, and
+        // a claim that holds what a finished build leaves is a repository to every
+        // later initialisation even if this removal fails.
+        self.finished = true;
+        let _ = fs::remove_file(dir.join(INITIALISATION_LEASE));
         Ok(repo)
     }
 }
@@ -1074,8 +1164,15 @@ impl Drop for Initialisation {
     fn drop(&mut self) {
         // The error the caller reads is the one that made this initialisation fail:
         // a directory that cannot be removed leaves what a failed initialisation left
-        // before this guard existed.
-        let _ = fs::remove_dir_all(&self.dir);
+        // before this guard existed. The lease outlives the removal, so no other
+        // initialisation takes over the directory while it is being taken back. A
+        // claim the process is killed under never reaches this point at all: the
+        // kernel releases the lease, and `claim` fills the directory again.
+        if !self.finished {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+        // The lease is given up last, once the directory it protects is gone.
+        self.lease = None;
     }
 }
 
@@ -1106,7 +1203,13 @@ impl Repository {
     /// The claim also owns the build: an initialisation that fails after it made
     /// `.arche` - a skeleton directory or the bootstrap commit cannot be written -
     /// takes that `.arche` back before it returns, so the failure never leaves a
-    /// directory that `Repository::open` accepts and a rerun cannot get past.
+    /// directory that a rerun cannot get past.
+    ///
+    /// The one `.arche` an initialisation does take over is the leftover of an
+    /// initialisation that was killed before its bootstrap commit: its lease is free
+    /// (the kernel released it with the process) and it holds nothing a finished
+    /// build leaves, so it is nobody's repository. Filling it again is the rerun the
+    /// killed command's caller is asked for; see [`Initialisation`].
     pub fn init_claiming(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Option<Self>> {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)
@@ -1122,6 +1225,16 @@ impl Repository {
         let dir = root.join(ARCHE_DIR);
         if !dir.is_dir() {
             bail!("{} is not an Arche repository", root.display());
+        }
+        // An initialisation that was killed leaves the `.arche` it claimed but never
+        // filled, and opening that as a repository reports a head that was never
+        // written from every command. Say what the directory is once, here: rerunning
+        // the initialisation fills it (`Initialisation::claim`).
+        if !holds_a_repository(&dir) {
+            bail!(
+                "{} holds an initialisation that never finished; run arche init or arche clone there again",
+                root.display()
+            );
         }
         let tmp = dir.join("tmp");
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();
@@ -1150,7 +1263,13 @@ impl Repository {
         // under `tmp/` - a pack rewrite is the largest thing one operation writes -
         // and nothing else looks there. A file that still has a writer is held, so
         // only what has no writer left is removed: see `util::sweep_temporary`.
-        crate::util::sweep_temporary(&repo.tmp)?;
+        //
+        // Sweeping is maintenance, not part of opening, so it is best effort here: a
+        // repository mounted or checked out read-only - the source of a local
+        // `arche clone`, a shared mirror - cannot take the sweep lock or remove what
+        // it finds, and neither may make the repository unreadable. `gc` runs the
+        // same sweep and is where a sweep that fails is reported.
+        let _ = crate::util::sweep_temporary(&repo.tmp);
         Ok(repo)
     }
 
@@ -8616,6 +8735,123 @@ mod tests {
             "a failed initialisation left the repository directory it made behind"
         );
         assert!(Repository::init(temp.path()).is_ok());
+    }
+
+    /// The failure path above is the one the guard sees. An initialisation killed
+    /// between its claim and its bootstrap commit never reaches that path: the
+    /// `.arche` it made stays, its lease is released by the kernel, and no head is
+    /// ever written. That leftover is nobody's repository, so the rerun fills it
+    /// instead of answering `already exists` - and opening it says what it is
+    /// instead of failing on a head that was never there.
+    #[test]
+    fn an_initialisation_that_was_killed_is_filled_by_the_rerun() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(ARCHE_DIR);
+        // What a killed `arche init` leaves after its claim: the directory with the
+        // skeleton it was building, the lease file it held (free again), and no head.
+        for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
+            fs::create_dir_all(dir.join(child)).unwrap();
+        }
+        fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+
+        let error = Repository::open(temp.path()).expect_err("a claim was opened as a repository");
+        assert!(
+            format!("{error:#}").contains("never finished"),
+            "an unfinished initialisation was reported as something else: {error:#}"
+        );
+
+        let repo = Repository::init(temp.path()).expect("the rerun the leftover asks for");
+        assert!(repo.head_commit().is_ok(), "the rerun left no head");
+        assert!(
+            !dir.join(INITIALISATION_LEASE).exists(),
+            "a finished initialisation left its lease behind"
+        );
+        assert!(Repository::open(temp.path()).is_ok());
+
+        // The same leftover as an initialisation killed between `create_dir` and its
+        // lease: no lease file, still no head. It is filled the same way.
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join(ARCHE_DIR)).unwrap();
+        assert!(Repository::init(temp.path()).is_ok());
+    }
+
+    /// A claim another initialisation still holds is not taken over: the lease says
+    /// the directory has an owner, and that owner is filling it right now.
+    #[test]
+    fn a_claim_another_initialisation_holds_is_not_taken_over() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(ARCHE_DIR);
+        fs::create_dir(&dir).unwrap();
+        let held = lock_file(&dir.join(INITIALISATION_LEASE)).unwrap();
+        assert!(
+            Repository::init_claiming(temp.path(), None)
+                .unwrap()
+                .is_none(),
+            "a claim took over a directory another initialisation is filling"
+        );
+        drop(held);
+        assert!(
+            Repository::init_claiming(temp.path(), None)
+                .unwrap()
+                .is_some(),
+            "a claim did not take over the directory its owner gave up"
+        );
+    }
+
+    /// A repository is not a claim, even when its head cannot be read: the tables
+    /// the build published are enough to tell the two apart, and an initialisation
+    /// that filled a repository whose head ref is gone would take its history with
+    /// it.
+    #[test]
+    fn a_repository_whose_head_ref_is_gone_is_not_taken_over() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let branch = repo.current_branch().unwrap();
+        drop(repo);
+        fs::remove_file(temp.path().join(ARCHE_DIR).join("refs/heads").join(branch)).unwrap();
+
+        assert!(
+            Repository::init_claiming(temp.path(), None)
+                .unwrap()
+                .is_none(),
+            "an initialisation took over a repository whose head ref is gone"
+        );
+        let error = Repository::init(temp.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists"),
+            "a second init failed for another reason: {error:#}"
+        );
+        assert!(
+            Repository::open(temp.path()).is_ok(),
+            "a repository that lost its head ref was reported as an unfinished initialisation"
+        );
+    }
+
+    /// Opening a repository is a read, and the sweep it runs is maintenance: a
+    /// `tmp/` that cannot be swept - a read-only checkout, a shared mirror - must not
+    /// make every command fail. `gc` runs the same sweep and is where its failure is
+    /// reported.
+    #[test]
+    fn opening_a_repository_that_cannot_be_swept_still_opens_it() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let tmp = temp.path().join(ARCHE_DIR).join("tmp");
+        drop(repo);
+        // What a `tmp/` the sweep cannot lock looks like: `sweep.lock` is not a file
+        // it can open.
+        fs::remove_file(tmp.join("sweep.lock")).unwrap();
+        fs::create_dir(tmp.join("sweep.lock")).unwrap();
+
+        let reopened = Repository::open(temp.path())
+            .expect("a repository whose tmp cannot be swept became unreadable");
+        assert!(reopened.head_commit().is_ok());
+        let error = reopened
+            .gc()
+            .expect_err("a sweep that cannot run was reported");
+        assert!(
+            format!("{error:#}").contains("sweep.lock"),
+            "gc failed for another reason: {error:#}"
+        );
     }
 
     #[test]

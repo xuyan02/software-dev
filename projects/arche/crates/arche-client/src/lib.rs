@@ -961,7 +961,10 @@ impl CloneCleanup {
     ///
     /// Reaching this is the answer "the claim this clone made is a finished
     /// repository": a claim `init_claiming` could not fill was taken back before it
-    /// returned.
+    /// returned. A claim the clone filled may have been the `.arche` a killed
+    /// initialisation left - `init_claiming` takes that leftover over rather than
+    /// answering `already exists` - and it is the clone's to remove for the same
+    /// reason: nobody else owns it.
     fn claimed(&mut self, path: &Path) {
         self.dir = Some(path.join(ARCHE_DIR));
     }
@@ -1005,7 +1008,9 @@ pub fn clone_from(
         created.claim_root(&path)?;
         // The clone's claim on the directory it makes, and nothing less: a `.arche`
         // that is already there is somebody else's (another clone, an `arche init`),
-        // and this clone has nothing to build it around.
+        // and this clone has nothing to build it around - except the leftover of an
+        // initialisation that was killed before its bootstrap commit, which
+        // `init_claiming` fills again because its lease is free and it has no head.
         let Some(repo) = Repository::init_claiming(&path, None)? else {
             bail!("{} already exists", path.join(ARCHE_DIR).display());
         };
@@ -1086,7 +1091,8 @@ pub fn clone_from(
     let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
     created.claim_root(&path)?;
     // The same claim as in the transport branch: the `.arche` this clone removes if it
-    // fails is the one its own `create_dir` made.
+    // fails is the one its own claim made - a filled leftover of a killed
+    // initialisation included, which is nobody else's.
     let Some(repo) = Repository::init_claiming(&path, remote.source_url())? else {
         bail!("{} already exists", path.join(ARCHE_DIR).display());
     };
