@@ -638,12 +638,11 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // concurrent collection pass has to wait: see `Repository::write_guard`.
         let _records = repo.write_guard()?;
         // The record trees are copied, and a pack is published in this repository's own
-        // format rather than copied: see [`copy_record_trees`].
+        // format rather than copied: see [`copy_record_trees`]. Each record is taken
+        // through `Repository::adopt_record`, which records this operation's change the
+        // way a network arrival does, so a listing computed before this transfer does not
+        // stay the answer for it.
         copy_record_trees(&remote, repo)?;
-        // The trees were copied by hand, so no store saw the records arrive: a
-        // listing computed before this transfer would otherwise stay the answer for
-        // this repository (`Repository::records_changed`).
-        repo.records_changed()?;
         // A local remote is copied tree by tree, so every branch it names has all of
         // its records here either way - also the branch a caller asked for with
         // `branch`: what a checkout of any branch starts from is the ref, so the refs of

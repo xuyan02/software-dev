@@ -1105,9 +1105,11 @@ impl Reachable {
 /// kept ([`crate::listing`]), so a transfer that reads a listing mid-edit walks the record
 /// set again instead of being served names of a set halfway through it.
 ///
-/// The guard is also what a producer that copies records itself reports through
-/// ([`Self::note`]): a transport that moves record trees between repositories does not go
-/// through a store of the receiving side, so no store records its change.
+/// A transfer that moves record trees between repositories takes this guard for the whole
+/// move, and every record it carries is one it asks the receiving side to take
+/// ([`Repository::adopt_record`], [`Repository::publish_packs_of`]): the writes record the
+/// change themselves, the way a record that arrived over a network does, so the transfer has
+/// nothing to report after it.
 #[derive(Debug)]
 pub struct WriteGuard {
     /// Held until the operation ends: see [`crate::maintenance::write_guard`].
@@ -1122,15 +1124,6 @@ impl WriteGuard {
             _collection: collection,
             records: Arc::clone(records),
         }
-    }
-
-    /// Record that the record set changed, for a producer that moved records itself.
-    ///
-    /// Inside an operation this is the operation's one change - recorded once, however
-    /// often it is asked for - and every record the operation writes afterwards is covered
-    /// by it.
-    pub fn note(&self) -> Result<()> {
-        self.records.note()
     }
 }
 
@@ -1428,25 +1421,6 @@ impl Repository {
     /// the push records to prevent.
     pub fn lock_remote_refs(&self) -> Result<FileLock> {
         lock_file(&self.dir.join("remotes.lock"))
-    }
-
-    /// Record that the record set changed, so a listing computed earlier is
-    /// recomputed.
-    ///
-    /// The records of this repository are written by the operations that carry a
-    /// [`WriteGuard`], and the stores that write them record their change through it
-    /// ([`crate::store`], [`crate::symbol`]). This is the call for a producer the stores do
-    /// not see: a transport that copies record trees into a local repository by hand
-    /// (`arche-client`), which holds the guard of the receiving repository while it does.
-    /// What the version is, and why the record trees cannot answer it themselves, is the
-    /// subject of [`crate::records`].
-    ///
-    /// One call is one change, however many records the operation behind it moved, and an
-    /// operation records one change for all of them ([`records::Operation`]): the second
-    /// call of the same operation records nothing, because the version that names its first
-    /// record already names this one.
-    pub fn records_changed(&self) -> Result<()> {
-        self.records.note()
     }
 
     /// Read a commit by hash. Used by the remote client.

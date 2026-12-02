@@ -98,6 +98,11 @@ pub(crate) fn local_record_exists(repo: &Repository, relative: &str) -> Result<b
 /// transfer reports success. Packs therefore go through the publication a transport's
 /// arrival goes through ([`Repository::publish_packs_of`]), which stores each record set
 /// under the name it earns and writes it in the format `to` holds.
+///
+/// Both halves write through the record set's operation ([`arche_core::records`]), so the
+/// change this copy makes is recorded by the writes themselves, once for the whole copy:
+/// the caller holds `to`'s [`Repository::write_guard`] across it, and it has nothing to
+/// announce afterwards - as a transport's arrival does not.
 pub(crate) fn copy_record_trees(from: &Repository, to: &Repository) -> Result<()> {
     for (tree, kind) in [
         ("objects", PackKind::Object),

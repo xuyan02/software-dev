@@ -223,11 +223,10 @@ pub fn clone_from(
     // index/worktree that make the records reachable are published.
     let _records = repo.write_guard()?;
     // The record trees are copied, and the remote's packs are published in this
-    // repository's own format rather than copied: see [`copy_record_trees`].
+    // repository's own format rather than copied: see [`copy_record_trees`]. Each record
+    // is taken through `Repository::adopt_record`, which records this operation's change
+    // the way a network arrival does, so the guard held above covers one recorded change.
     copy_record_trees(&remote, &repo)?;
-    // Copied by hand, so the record set of this repository changed without a store
-    // writing anything: see [`Repository::records_changed`].
-    repo.records_changed()?;
     // Every branch of the remote repository, as the transport branch gets them from a
     // transfer that carried every name: `copy_tree` carried every record tree, so a branch
     // left out here is one this repository has the commits of but does not name - no

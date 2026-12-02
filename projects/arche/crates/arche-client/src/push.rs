@@ -21,12 +21,12 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         // until the whole push is done: see `Repository::write_guard`.
         let _records = remote.write_guard()?;
         // The record trees are copied, and a pack is published in the remote's own format
-        // rather than copied: see [`copy_record_trees`].
+        // rather than copied: see [`copy_record_trees`]. Every record is taken through
+        // `Repository::adopt_record`, which records this operation's change the way a
+        // network transfer's arrival does - the guard is held across the copy, so all of
+        // them land in one recorded change and no listing computed before the push stays
+        // the answer for the remote.
         copy_record_trees(repo, &remote)?;
-        // The trees were copied by hand: no store of the remote saw these records
-        // arrive, so the remote says so itself, or a listing computed before the push
-        // stays the answer for it (`Repository::records_changed`).
-        remote.records_changed()?;
         let branch = repo.current_branch()?;
         let name = format!("refs/heads/{branch}");
         let head = repo.head_commit()?;

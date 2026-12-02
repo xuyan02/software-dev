@@ -2422,6 +2422,70 @@ fn a_taken_record_is_not_rewritten_or_one_its_name_disagrees_with() {
     assert!(repo.read(hash).is_ok());
 }
 
+/// The change a taken record makes is recorded by its write, not announced by the transfer
+/// afterwards: a same-machine transport takes every record of a copy through `adopt_record`
+/// while it holds the guard of the receiving repository, so all of them land inside one
+/// operation whose change is recorded - the reason it has nothing to report once the copy is
+/// done, and what keeps a listing computed before the copy from staying the answer for the
+/// record set it produced.
+#[test]
+fn a_taken_record_records_the_change_of_the_operation_it_lands_in() {
+    let temp = TempDir::new().unwrap();
+    let source_dir = temp.path().join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    let source = Repository::init(&source_dir).unwrap();
+    source.create_technical_system("only-in-source").unwrap();
+    source.add_all().unwrap();
+    let hash = source.find_by_qname("technical/only-in-source").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = source.record_bytes(&relative).unwrap().unwrap();
+    let symbol = crate::SymbolHash::of("technical/only-in-source");
+    let symbol_relative = relative_record("symbols", symbol.0);
+    let symbol_bytes = source.record_bytes(&symbol_relative).unwrap().unwrap();
+
+    let target_dir = temp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let target = Repository::init(&target_dir).unwrap();
+    let before = target.all_record_listing().unwrap();
+    assert!(
+        !before.iter().any(|name| name == relative),
+        "the record is here before it was taken"
+    );
+    let version = crate::records::version(target.dir()).changes();
+
+    let write = target.write_guard().unwrap();
+    assert!(
+        target
+            .adopt_record(PackKind::Object, hash.0, &good)
+            .unwrap()
+    );
+    let recorded = crate::records::version(target.dir()).changes();
+    assert!(
+        recorded > version,
+        "the taken record did not record the change of its operation"
+    );
+    // The operation is the unit: the second record of the same copy is covered by the change
+    // the first one recorded, and does not move the version again.
+    assert!(
+        target
+            .adopt_record(PackKind::Symbol, symbol.0, &symbol_bytes)
+            .unwrap()
+    );
+    assert_eq!(
+        crate::records::version(target.dir()).changes(),
+        recorded,
+        "the copy recorded one change per record"
+    );
+    drop(write);
+
+    let after = target.all_record_listing().unwrap();
+    assert!(
+        after.iter().any(|name| name == relative),
+        "the listing computed before the write is still the answer for this repository"
+    );
+    assert!(after.iter().any(|name| name == symbol_relative));
+}
+
 /// A pack that arrives under a name its own records do not earn is stored under
 /// the name they do earn, and the pack this repository serves under the name it
 /// was offered is left alone: no bytes are published under a name that describes

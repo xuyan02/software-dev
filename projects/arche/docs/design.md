@@ -1650,7 +1650,9 @@ POST /<repo>/push
 「gone, and a fresh listing still names it」失败，直到无关写入改了某个戳。所以每条写记录、
 移动记录、删除记录的路径都在它所属的操作里记这次变更：三个 loose store 与 `publish_incoming`、
 `repack`、`name_pack`、`gc` 经 `records::Operation::writing` 记账；把记录树复制进本地远端的
-传输自己不经过 store，所以由它持有的 `write_guard` 用 `Repository::records_changed` 报一次。
+传输也不需要自己报告——它把每条记录按名字交给 `Repository::adopt_record`、把 pack 交给
+`Repository::publish_packs_of`，两者都经同一个 `records::Operation::writing` 记账，于是它持有的
+`write_guard` 覆盖的仍是同一次变更，与网络传输的到达一致。
 读版本只要一次 16 字节的读。
 
 游标只是「对端清单里的一个位置」，所以若干页只在对端清单的依据没变时才算同一份清单。

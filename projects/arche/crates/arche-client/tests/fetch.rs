@@ -7,7 +7,7 @@
 mod common;
 
 use arche_core::{CommitHash, Hash32, Repository};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -1322,5 +1322,55 @@ fn a_local_fetch_refuses_a_record_whose_content_its_name_does_not_describe() {
     assert!(
         !repo.dir().join(&relative).exists(),
         "the record was stored under a name it does not describe"
+    );
+}
+
+/// A same-machine fetch is a transfer like any other: what it carries has to make a listing
+/// computed before it out of date. It takes each record through the call a network arrival goes
+/// through (`Repository::adopt_record`), so the change to the record set is recorded by the
+/// write itself - which is what the walk a fetch repeats after a name it read turns out to be
+/// gone depends on.
+#[test]
+fn a_local_fetch_is_seen_by_the_listing_computed_before_it() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("on main", false).unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.set_remote(origin_dir.path().to_str().unwrap())
+        .unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+    arche_client::fetch(&repo).unwrap();
+
+    let before: BTreeSet<String> = repo
+        .all_record_listing()
+        .unwrap()
+        .iter()
+        .map(str::to_owned)
+        .collect();
+
+    // A commit the remote gains after this repository has listed what it had.
+    origin.create_technical_system("later").unwrap();
+    origin.add_all().unwrap();
+    let later = origin.commit_index("later on main", false).unwrap();
+    arche_client::fetch(&repo).unwrap();
+
+    let after: BTreeSet<String> = repo
+        .all_record_listing()
+        .unwrap()
+        .iter()
+        .map(str::to_owned)
+        .collect();
+    let commit = arche_core::listing::relative_record("commits", later.0);
+    assert!(
+        after.contains(&commit),
+        "the listing computed before the transfer is still the answer for this repository"
+    );
+    assert!(
+        before.is_subset(&after),
+        "the transfer dropped a name the repository holds"
     );
 }

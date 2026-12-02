@@ -56,11 +56,14 @@
 //! operation - an edit, a commit, a publication of a staging area, a repack, a collection
 //! pass, a transfer that copies record trees into a local remote - holds for as long as it
 //! writes: the loose stores record their writes through it ([`Operation::writing`]), the
-//! passes do the same for the files they move, and a transport that copies trees itself says
-//! so once ([`Repository::records_changed`](crate::object::repo::Repository::records_changed)).
-//! A producer that forgets it leaves the version standing at a change that did not
-//! happen: nothing fails, and a listing computed before the change stays the answer for
-//! it - so this is where a new way of writing records has to look.
+//! passes do the same for the files they move, and a same-machine transfer takes every
+//! record it carries through those same calls
+//! ([`Repository::adopt_record`](crate::object::repo::Repository::adopt_record),
+//! [`Repository::publish_packs_of`](crate::object::repo::Repository::publish_packs_of)), so
+//! it has nothing of its own to report. A producer that forgets it leaves the version
+//! standing at a change that did not happen: nothing fails, and a listing computed before
+//! the change stays the answer for it - so this is where a new way of writing records has
+//! to look.
 //!
 //! Writing the version is a read and a write of the same slot, so it is one step: two
 //! writers that read the same count and both wrote it back would hand the same
@@ -278,20 +281,6 @@ impl Operation {
         if !state.running() {
             state.end();
         }
-    }
-
-    /// Record that a record was written into this record set by its writer itself.
-    ///
-    /// This is the call for a producer that copies records without a store seeing them
-    /// (`Repository::records_changed`): inside an operation it is the operation's one
-    /// change, and outside one the write is a change of its own.
-    pub fn note(&self) -> Result<()> {
-        let mut state = self.lock();
-        if !state.running() {
-            drop(state);
-            return changed(&self.dir);
-        }
-        self.record(&mut state)
     }
 
     /// Write one record - or move one - with the change it makes accounted for.
