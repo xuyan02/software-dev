@@ -1125,6 +1125,55 @@ impl Repository {
         Ok(Some(claim.fill(&root, source_url)?))
     }
 
+    /// Initialise the repository a clone fills in `path`, holding the clone's lease on
+    /// it until the clone ends.
+    ///
+    /// `Ok(None)` is the answer "this directory already has a repository", the same one
+    /// [`Self::init_claiming`] gives: a clone does not build in a directory somebody
+    /// else's repository is in.
+    ///
+    /// What a clone does is longer than an initialisation, and it is answered as one
+    /// command. Its transfer, the branches it completes and the refs it points happen
+    /// after [`Self::bootstrap`] published a repository, and they are the part of a
+    /// clone that is most likely to be killed; the directory a kill leaves there is a
+    /// repository ([`crate::lifecycle::Occupancy::Repository`]) with no `init.lock`, so
+    /// nothing in it tells the leftover apart from a clone that finished - a rerun would
+    /// answer `already exists` about a repository that is missing every branch the
+    /// remote has, and the caller has no other command to repair it with.
+    ///
+    /// So the clone is covered by its own lease ([`crate::lifecycle::CloneLease`]): it
+    /// is taken here, while the directory is still a claim, and taken down by the clone
+    /// when it finishes. A rerun finds it free, reads the directory as its own leftover
+    /// ([`crate::lifecycle::clone_leftover`]), takes the directory back and builds the
+    /// clone again - the transfer a killed run did not finish is worth less than the one
+    /// clean clone the caller asked for - and a directory whose clone finished is never
+    /// touched, whatever lease file outlived the clone that wrote it.
+    pub fn clone_claiming(
+        path: impl AsRef<Path>,
+        source_url: Option<&str>,
+    ) -> Result<Option<(Self, crate::lifecycle::CloneLease)>> {
+        let root = path.as_ref().to_path_buf();
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create repository root {}", root.display()))?;
+        let dir = root.join(ARCHE_DIR);
+        if let Some(leftover) = crate::lifecycle::clone_leftover(&dir)? {
+            // Held until the directory is gone: the lease is what says this directory
+            // has an owner, so no clone reads it as a repository to leave alone while
+            // it is being taken back.
+            fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+            drop(leftover);
+        }
+        let Some(claim) = crate::lifecycle::Initialisation::claim(&root)? else {
+            return Ok(None);
+        };
+        // Taken before the build publishes anything: from then on the directory is a
+        // repository, and a kill at any point of the clone is its own leftover.
+        let Some(lease) = crate::lifecycle::CloneLease::take(&dir)? else {
+            bail!("{} is being cloned right now", root.display());
+        };
+        Ok(Some((claim.fill(&root, source_url)?, lease)))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         let dir = root.join(ARCHE_DIR);

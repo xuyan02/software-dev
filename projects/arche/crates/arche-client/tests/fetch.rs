@@ -3044,6 +3044,58 @@ fn a_clone_that_fails_leaves_no_repository_a_rerun_cannot_get_past() {
     );
 }
 
+/// A clone holds its own lease on the `.arche` it fills for the whole clone
+/// (`CloneLease`), so a rerun reads the directory a killed clone left as that clone's
+/// leftover and builds the clone again - not as a repository to be answered
+/// `already exists` about.
+///
+/// The directory here is what a kill in the middle of the transfer leaves: the
+/// repository the clone's build published (bootstrap commit, head ref, both tables),
+/// no remote-tracking refs at all, and the clone's lease free - an operating-system
+/// lock the kernel released with the process. A rerun that read it as a clone that
+/// finished would hand back a repository with none of the remote's branches, and the
+/// only command that fills it - another `arche clone` - is answered `already exists`.
+#[test]
+fn a_clone_takes_back_the_leftover_of_a_clone_that_was_killed() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+
+    let killed = Repository::init(&dir).unwrap();
+    assert_ne!(
+        killed.head_commit().unwrap(),
+        main,
+        "the test's leftover already holds the remote's branch tip"
+    );
+    // The lease a killed clone leaves: the file is there, nobody holds the lock.
+    std::fs::write(dir.join(".arche/clone.lock"), b"").unwrap();
+
+    let repo = arche_client::clone_from(&remote, &dir, None).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), main);
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(main),
+        "the clone that took its leftover back did not point the remote-tracking ref"
+    );
+
+    // A clone that finished says so before it takes the lease down, so a lease file
+    // that outlived the clone (a removal that failed) does not make the directory a
+    // leftover either: the repository stays as the clone left it.
+    std::fs::write(dir.join(".arche/clone.lock"), b"finished").unwrap();
+    let again = arche_client::clone_from(&remote, &dir, None).unwrap_err();
+    assert!(
+        format!("{again:#}").contains("already exists"),
+        "a finished clone was taken apart by a rerun: {again:#}"
+    );
+    assert_eq!(Repository::open(&dir).unwrap().head_commit().unwrap(), main);
+    assert!(dir.join(".arche/clone.lock").is_file());
+}
+
 /// The same, for a clone from a local repository: the branch is read from the other
 /// repository before the directory is made, so a branch it does not have costs nothing
 /// to undo.

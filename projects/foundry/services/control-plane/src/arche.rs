@@ -99,19 +99,47 @@ impl ArcheProvisioner for ArcheRepositoryProvisioner {
         let url = format!("{}/{}", self.ssh_base, repo);
         tokio::task::spawn_blocking(move || {
             let path = root.join(&name);
-            if path.join(".arche").is_dir() {
-                return Ok(url);
-            }
-            if path.exists() {
+            // "`.arche` is there" is not "this project is provisioned": `arche-core`
+            // tells a finished repository apart from an initialisation that was killed
+            // before it published one (`lifecycle::Occupancy`), and `Repository::open`
+            // refuses the latter - the state a SIGKILL, an OOM kill or a stopped
+            // container leaves between the claim and the bootstrap commit. This
+            // provisioner is the retry the caller has for this project, so a claim
+            // nobody owns is filled again here (`init_with_source` takes it over)
+            // instead of being answered as an existing project: a leftover left in
+            // that state opens on no path (every reader, `api-http` and the migrate_*
+            // steps included, starts with `Repository::open`) and the retry is what
+            // the lease was added for.
+            let repo = if path.join(".arche").is_dir() {
+                match arche_core::Repository::open(&path) {
+                    Ok(repo) => repo,
+                    // Not a repository: either a claim that never finished, whose free
+                    // lease the initialisation fills again, or damage to a repository,
+                    // which no initialisation may fill and the initialiser refuses.
+                    Err(open_error) => {
+                        match arche_core::Repository::init_with_source(&path, Some(&source_url)) {
+                            Ok(repo) => repo,
+                            Err(error) => {
+                                return Err(format!(
+                                    "create Arche repository {}: {error}; it was left as: {open_error}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if path.exists() {
                 return Err(format!(
                     "{} already exists and is not an Arche repository",
                     path.display()
                 ));
-            }
-            std::fs::create_dir_all(&root)
-                .map_err(|error| format!("create {}: {error}", root.display()))?;
-            let repo = arche_core::Repository::init_with_source(&path, Some(&source_url))
-                .map_err(|error| format!("create Arche repository {}: {error}", path.display()))?;
+            } else {
+                std::fs::create_dir_all(&root)
+                    .map_err(|error| format!("create {}: {error}", root.display()))?;
+                arche_core::Repository::init_with_source(&path, Some(&source_url)).map_err(
+                    |error| format!("create Arche repository {}: {error}", path.display()),
+                )?
+            };
             let current = repo
                 .current_branch()
                 .map_err(|error| format!("read Arche branch {}: {error}", path.display()))?;
@@ -161,6 +189,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again, url);
+    }
+
+    /// A provisioning that was killed between claiming `.arche` and publishing the
+    /// bootstrap commit is filled again, not answered as an existing project.
+    ///
+    /// That leftover is `Occupancy::Unfinished`: `.arche` is there, its `init.lock` is
+    /// free because the kernel released it with the process, and there is no head ref,
+    /// index or worktree. `Repository::open` refuses it, so a provisioner that only
+    /// looked at the directory would return `Ok` for a project no reader can open -
+    /// `api-http` and the migrate_* steps both start with `open` - and the retry the
+    /// caller has would never run.
+    #[tokio::test]
+    async fn fills_an_initialisation_that_never_finished() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let provisioner = ArcheRepositoryProvisioner::new(
+            temp.path().to_path_buf(),
+            "ssh://foundry-arche@example.test",
+        );
+        let id = "01900000-0000-7000-8000-000000000002";
+        let path = temp.path().join(id);
+        std::fs::create_dir_all(path.join(".arche")).unwrap();
+        std::fs::write(path.join(".arche/init.lock"), b"").unwrap();
+        assert!(
+            arche_core::Repository::open(&path).is_err(),
+            "the test's leftover opens as a repository, so it is not the one under test"
+        );
+
+        let url = provisioner
+            .create_arche(id, "main", "https://example.test/repo.git")
+            .await
+            .unwrap();
+        assert_eq!(url, format!("ssh://foundry-arche@example.test/{id}"));
+        let repo = arche_core::Repository::open(&path).unwrap();
+        assert!(repo.branch_list().unwrap().contains(&"main".to_owned()));
+        assert!(repo.head_commit().is_ok());
     }
 
     #[test]

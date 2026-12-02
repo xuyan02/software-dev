@@ -29,6 +29,22 @@ use crate::util::{FileLock, try_lock_file};
 /// on it says whether the claim still has an owner. See [`Initialisation`].
 pub(crate) const INITIALISATION_LEASE: &str = "init.lock";
 
+/// Name of the lease a clone holds on the repository it fills, for the whole clone.
+///
+/// [`Initialisation`]'s lease covers the build alone: a clone does its transfer, the
+/// branches it completes and the refs it points after it, in a directory that already
+/// holds a repository ([`Occupancy::Repository`]) and carries no `init.lock`, which is
+/// the longest and most killable part of a clone. This lease is what tells that window
+/// apart from a finished clone. See [`CloneLease`].
+pub(crate) const CLONE_LEASE: &str = "clone.lock";
+
+/// What a clone writes into its lease once its repository is published, before taking
+/// the lease down.
+///
+/// It is the clone's answer to the one question a repository directory cannot answer on
+/// its own: whether the clone that built it finished. See [`CloneLease::finish`].
+const CLONE_FINISHED: &[u8] = b"finished";
+
 /// What a `.arche` that is already there holds for an initialisation.
 ///
 /// A finished build ends with the bootstrap commit - the head ref that names what
@@ -238,4 +254,95 @@ impl Drop for Initialisation {
         // The lease is given up last, once the directory it protects is gone.
         self.lease = None;
     }
+}
+
+/// The lease a clone holds on the `.arche` it fills, until the clone ends.
+///
+/// A clone builds its repository with [`Initialisation`] and then keeps working in it:
+/// the transfer, the branches it completes and the refs it points come after the build
+/// published the head ref, the index and the worktree, and they are the longest and
+/// most killable part of a clone. What a kill there leaves is a directory
+/// [`occupancy`] reads as a repository with no `init.lock`, which is exactly what a
+/// finished clone looks like - and a rerun that read it as one would answer
+/// `already exists` about a clone that never finished, leaving a directory that has no
+/// remote-tracking refs for the branches the remote has.
+///
+/// This lease is the clone's own evidence, held from before its build publishes
+/// anything until the clone ends:
+///
+/// * a clone that is still running holds it, so a rerun running next to it is answered
+///   `already exists` and removes nothing;
+/// * a clone that was killed leaves it free - an operating-system lock is released by
+///   the kernel however the process ends - and [`clone_leftover`] is that answer;
+/// * a clone that finished writes [`CLONE_FINISHED`] into it before taking it down, so
+///   a removal that fails leaves a lease that still says the clone finished.
+///
+/// Both answers are about the clone, not about the repository: the repository a clone
+/// published is complete enough to open in every one of them, which is why the
+/// directory cannot say this on its own.
+pub struct CloneLease {
+    /// The lease file inside the `.arche` this clone is filling.
+    path: PathBuf,
+    /// The lease itself, held until the clone finishes.
+    lease: Option<FileLock>,
+}
+
+impl CloneLease {
+    /// Take the clone's lease in `dir`, unless a clone is still holding it.
+    ///
+    /// Only a clone that claimed `dir` first calls this: the file is created here, so a
+    /// directory nobody is cloning is not written to at all ([`clone_leftover`] looks
+    /// for the file before it opens it).
+    pub(crate) fn take(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(CLONE_LEASE);
+        match try_lock_file(&path)? {
+            Some(lease) => Ok(Some(Self {
+                path,
+                lease: Some(lease),
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the clone that held this lease finished before it was taken down.
+    fn finished(&self) -> bool {
+        fs::read(&self.path).is_ok_and(|content| content == CLONE_FINISHED)
+    }
+
+    /// End the clone: the repository it published is the one that stays.
+    ///
+    /// The lease says the clone finished before it is taken down, in the same order
+    /// [`Initialisation::fill`] takes its own lease down after publishing: a removal
+    /// that fails then leaves a lease that names a finished clone, and no rerun reads
+    /// it as the leftover of one that was killed.
+    pub fn finish(mut self) {
+        let _ = fs::write(&self.path, CLONE_FINISHED);
+        let _ = fs::remove_file(&self.path);
+        self.lease = None;
+    }
+}
+
+/// The lease a killed clone left in `dir`, when `dir` holds that leftover.
+///
+/// `Ok(None)` is every other answer there is: no `.arche`, a directory nobody is
+/// cloning (no lease to take, and nothing written to find that out), a lease a clone is
+/// still holding, and the lease of a clone that finished - which is a clone, not
+/// something a rerun may take back.
+///
+/// The lease returned here is the caller's claim on the directory: it is free, so the
+/// clone that left it is gone, and the rerun is the one asked for. Holding it keeps the
+/// next clone out while the directory is taken back.
+pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLease>> {
+    if !dir.is_dir() || !dir.join(CLONE_LEASE).is_file() {
+        return Ok(None);
+    }
+    let Some(lease) = CloneLease::take(dir)? else {
+        // The clone that took this lease is running right now.
+        return Ok(None);
+    };
+    if lease.finished() {
+        drop(lease);
+        return Ok(None);
+    }
+    Ok(Some(lease))
 }

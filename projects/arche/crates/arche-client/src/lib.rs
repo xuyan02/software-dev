@@ -1029,14 +1029,16 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
 
 /// The directory a clone creates, while the clone may still fail.
 ///
-/// A clone's first action is [`Repository::init_claiming`], which makes `.arche` and
-/// says whether its `create_dir` is the one that made it; the transfer, the branches it
-/// completes and the branches it points all follow it and can fail. Every one of those
-/// errors asks the caller to run the clone again, and a rerun only works in a directory
-/// that holds no repository: `init` answers `.arche already exists`, and the leftover
-/// opens as a repository ([`Repository::open`]), so nothing tells it apart from a clone
-/// that finished and the directory can only be cleaned by hand. What a failed clone
-/// created is therefore taken back.
+/// A clone's first action is [`Repository::clone_claiming`], which makes `.arche` under
+/// an initialisation's claim and takes the clone's own lease on it
+/// ([`CloneLease`]); the transfer, the branches it completes and the branches it points
+/// all follow that call and can fail. Every one of those errors asks the caller to run
+/// the clone again, and a rerun only works in a directory that holds no repository:
+/// `init` answers `.arche already exists`, and the leftover opens as a repository
+/// ([`Repository::open`]), so nothing but the clone's lease tells it apart from a clone
+/// that finished. What a clone that returns an error created is therefore taken back -
+/// and what a clone that was killed created is taken back by the rerun, which finds the
+/// lease free and reads the directory as that clone's leftover ([`CloneLease`]).
 ///
 /// What it created is what it made itself, told by the two steps that make it: the
 /// root ([`Self::claim_root`]) and the claim on `.arche` ([`Self::claimed`]), each of
@@ -1047,10 +1049,10 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
 /// cleanup of the one that failed would remove the directory the one that is still
 /// running is writing into.
 ///
-/// An initialisation that fails *inside* `init_claiming` - the skeleton or the
-/// bootstrap commit cannot be written - is taken back by that call's own claim, so
-/// there is nothing here to record for it: this guard only holds what a *finished*
-/// initialisation left behind when a later step of the clone failed.
+/// A build that fails *inside* `clone_claiming` - the skeleton or the bootstrap commit
+/// cannot be written - is taken back by that call's own claim, so there is nothing here
+/// to record for it: this guard only holds what a *finished* build left behind when a
+/// later step of the clone failed.
 struct CloneCleanup {
     /// The `.arche` directory, once this clone is the one that made it.
     dir: Option<PathBuf>,
@@ -1091,11 +1093,11 @@ impl CloneCleanup {
     /// The `.arche` directory the clone's own claim made.
     ///
     /// Reaching this is the answer "the claim this clone made is a finished
-    /// repository": a claim `init_claiming` could not fill was taken back before it
+    /// repository": a claim `clone_claiming` could not fill was taken back before it
     /// returned. A claim the clone filled may have been the `.arche` a killed
-    /// initialisation left - `init_claiming` takes that leftover over rather than
-    /// answering `already exists` - and it is the clone's to remove for the same
-    /// reason: nobody else owns it.
+    /// initialisation or a killed clone left - `clone_claiming` takes that leftover
+    /// over rather than answering `already exists` - and it is the clone's to remove
+    /// for the same reason: nobody else owns it.
     fn claimed(&mut self, path: &Path) {
         self.dir = Some(path.join(ARCHE_DIR));
     }
@@ -1139,10 +1141,10 @@ pub fn clone_from(
         created.claim_root(&path)?;
         // The clone's claim on the directory it makes, and nothing less: a `.arche`
         // that is already there is somebody else's (another clone, an `arche init`),
-        // and this clone has nothing to build it around - except the leftover of an
-        // initialisation that was killed before its bootstrap commit, which
-        // `init_claiming` fills again because its lease is free and it has no head.
-        let Some(repo) = Repository::init_claiming(&path, None)? else {
+        // and this clone has nothing to build it around - except the leftovers of an
+        // initialisation or a clone that was killed, which `clone_claiming` fills (a
+        // free claim) or takes back (a clone lease no clone holds any more).
+        let Some((repo, lease)) = Repository::clone_claiming(&path, None)? else {
             bail!("{} already exists", path.join(ARCHE_DIR).display());
         };
         created.claimed(&path);
@@ -1207,6 +1209,10 @@ pub fn clone_from(
         repo.adopt_commit(hash)?;
         repack_quiet(&repo, "clone");
         let cloned = Repository::open(&path)?;
+        // The repository it published is the one that stays: the lease says the clone
+        // finished before it is taken down, so no rerun reads this directory as the
+        // leftover of a clone that was killed ([`CloneLease::finish`]).
+        lease.finish();
         created.keep();
         return Ok(cloned);
     }
@@ -1223,8 +1229,10 @@ pub fn clone_from(
     created.claim_root(&path)?;
     // The same claim as in the transport branch: the `.arche` this clone removes if it
     // fails is the one its own claim made - a filled leftover of a killed
-    // initialisation included, which is nobody else's.
-    let Some(repo) = Repository::init_claiming(&path, remote.source_url())? else {
+    // initialisation included, which is nobody else's - and the clone's lease covers
+    // the copy below, the longest step here and the one a kill leaves a repository
+    // without the remote's refs in.
+    let Some((repo, lease)) = Repository::clone_claiming(&path, remote.source_url())? else {
         bail!("{} already exists", path.join(ARCHE_DIR).display());
     };
     created.claimed(&path);
@@ -1247,6 +1255,8 @@ pub fn clone_from(
     repo.set_remote(remote_path)?;
     repack_quiet(&repo, "clone");
     let cloned = Repository::open(&path)?;
+    // The repository it published is the one that stays, as in the transport branch.
+    lease.finish();
     created.keep();
     Ok(cloned)
 }

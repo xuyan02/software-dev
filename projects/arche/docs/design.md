@@ -1238,6 +1238,7 @@ TechnicalClass/usage#e5f60718
   incoming/                 # 服务端 quarantine
   tmp/
   init.lock                 # 初始化认领的租约，只在建立过程中存在
+  clone.lock                # clone 的租约，覆盖整个 clone（传输、补齐、指向、导入）
 ```
 
 - 不设 `docs/`：文档内容全部是对象；
@@ -1266,6 +1267,16 @@ TechnicalClass/usage#e5f60718
   又没有租约时没有历史可丢，仍然允许重跑填完。
 - 认领在写任何东西之前先只看目录：已经存在的仓库回 `already exists`，即使它不可写（只读检出、
   只读挂载的镜像）也不会去开 `init.lock`。
+- `clone.lock` 是 clone 自己的租约（`CloneLease`），从建立过程发布任何东西之前取到，到整个
+  clone 结束才取下：`init.lock` 只覆盖「建立」，而 clone 的传输、分支补齐、ref 指向、评论导入
+  都发生在 `bootstrap` 已经发布仓库之后，那一段才是 clone 里最长、最容易被 kill 的部分，而它
+  留下的目录是 `Occupancy::Repository`（head ref、`index`、`worktree` 俱全）且没有 `init.lock`，
+  与一个建成的 clone 在磁盘上完全一样。所以 clone 用这份租约回答那个目录自己回答不了的问题：
+  仍持有它的 clone 还在跑（并发的重跑回 `already exists`、什么都不删）；它空闲而租约文件里没有
+  `finished` 就是被 kill 的 clone 的残留，重跑把它连同目录一起收回再重建；clone 成功时先把
+  `finished` 写进租约再删除，所以「删除失败留下的租约」也不会被读成残留。两种答案都是关于
+  clone 的，而不是关于仓库的：不论哪一种，那个仓库都能正常 `open`，这正是目录本身说不出答案的
+  原因。
 
 ### 12.2 DSO2
 
@@ -1614,11 +1625,11 @@ index 和 worktree，否则失败并说明是这次传输没带回来——把�
 （`CloneCleanup`：失败时删掉它自己建的那个目录，只有成功才保留）——留下的仓库会让重跑撞上
 `.arche already exists`，而它用 `Repository::open` 能正常打开，用户看不出它是失败的 clone
 的残留。「它自己建的那个」由建目录的那一步回答，而不是 clone 开始前看一眼目录：`.arche` 与目标
-目录各由一次原子的 `create_dir` 认领（`Repository::init_claiming`），失败回收只删认领成功的
+目录各由一次原子的 `create_dir` 认领（`Repository::clone_claiming`），失败回收只删认领成功的
 目录，所以同一目录里并发的另一个 clone、`arche init`、或准备阶段与人工各跑一次的同一条
 命令都不会被这次回收删掉它正在写的仓库——`exists()` 之后到建目录之间是没有任何互斥的一段，
 `arche clone <url>` 默认目标目录还是 `.`。认领同时拥有整个建立过程：认领成功之后任一步失败
-（骨架目录或 bootstrap 提交写不出去）由 `init_claiming` 自己把刚建的 `.arche` 收回去，
+（骨架目录或 bootstrap 提交写不出去）由 `clone_claiming` 自己把刚建的 `.arche` 收回去，
 所以失败不会留下一个让重跑撞上 `already exists` 的半成品仓库。进程被 kill 时走不到那条回收，
 因此认领在 `.arche` 里留下一个租约（`init.lock`）：租约是 OS 锁，随进程结束由内核释放，而
 「租约空闲且目录不是建成的仓库（head ref / `index` / `worktree` 三者不全）」正是「认领了却填不满」
@@ -1627,6 +1638,14 @@ index 和 worktree，否则失败并说明是这次传输没带回来——把�
 把它填完（`Initialisation::claim`），`Repository::open` 则把它报成未完成的初始化——不需要人工
 `rm -rf .arche`；已经建成过的仓库取下了租约，之后即使丢了 head ref 或丢了表也只按（损坏的）仓库
 处理，任何初始化都不会碰它。
+`init.lock` 只覆盖「建立」这一段：clone 的传输、分支补齐、ref 指向和评论导入都发生在
+`bootstrap` 已经发布仓库之后，那一段留下的目录是 `Occupancy::Repository` 且没有 `init.lock`，
+与一个建成的 clone 在磁盘上无法区分——重跑会回 `.arche already exists`，交出一个「远端每个分支
+都没有对应 remote-tracking ref」的仓库，而唯一能修它的命令正是被拒掉的那条。所以 clone 另持
+自己的租约（`clone.lock`，`CloneLease`），在建立过程发布任何东西之前取到、到整个 clone 结束
+才取下：仍持有它的 clone 还在跑（并发重跑回 `already exists`、什么都不删）；它空闲而文件里没有
+`finished` 就是被 kill 的 clone 的残留，重跑（`Repository::clone_claiming`）把目录收回再重建；
+clone 成功时先把 `finished` 写进租约再删除，所以删除失败留下的租约也不会被读成残留。
 本地路径的 clone 还先把分支从远端仓库读出来再建
 目录：一个写错的 `--branch` 因此什么都不用撤销。
 
