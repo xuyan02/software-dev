@@ -295,6 +295,43 @@ pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+/// Take the exclusive lock at `path`, whose name appears only once the lock is held.
+///
+/// A holder whose file is itself the answer to "is anybody holding this" - a lease another
+/// process may find and probe instead of locking - cannot create the file and then lock
+/// it: between the two steps the name is there and nobody holds it, and a reader asking in
+/// that window is told the holder is gone. Building the file under `tmp_dir` and renaming
+/// it onto `path` closes the window, because the rename is what publishes both the name and
+/// the lock at once. The file is built under the same lock a sweep takes, so a holder that
+/// is killed in between leaves a temporary file [`sweep_temporary`] collects, not a name
+/// that looks held.
+pub fn lock_new_file(path: &Path, tmp_dir: &Path) -> Result<FileLock> {
+    fs::create_dir_all(tmp_dir)
+        .with_context(|| format!("create directory {}", tmp_dir.display()))?;
+    let temporary = unique_tmp_path(tmp_dir, "write");
+    let file = {
+        // Held only while the name is created and locked, so a sweep never sees an
+        // unlocked temporary file that someone is about to take.
+        let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
+        let file = fs::File::create(&temporary)
+            .with_context(|| format!("create temporary file {}", temporary.display()))?;
+        if let Err(error) = file.lock() {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("lock {}", temporary.display()));
+        }
+        file
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok(FileLock { file })
+}
+
 /// Open the lock file at `path`, creating it and its directory if needed.
 ///
 /// The file is never removed, not even when the last holder drops it: swapping
@@ -378,6 +415,23 @@ mod tests {
             try_lock_file(&path).unwrap().is_some(),
             "dropping the guard released the lock"
         );
+    }
+
+    /// A lock published with its name appears already held: a reader that finds the name
+    /// never meets a holder that has not taken its lock yet, which is what makes the name of
+    /// such a file an answer to "is anybody holding this".
+    #[test]
+    fn a_name_published_with_its_lock_is_held_from_the_start() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("leases").join("pass-1");
+        let held = lock_new_file(&path, &temp.path().join("tmp")).unwrap();
+        assert!(path.is_file(), "the name was not published");
+        assert!(
+            try_lock_file(&path).unwrap().is_none(),
+            "the name was published without its lock"
+        );
+        drop(held);
+        assert!(try_lock_file(&path).unwrap().is_some());
     }
 
     /// Two locks taken through separate handles exclude each other, so handles

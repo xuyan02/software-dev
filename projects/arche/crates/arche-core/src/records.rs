@@ -55,13 +55,19 @@
 //! ([`settle`]). Nothing has to be reaped, and no reader queues: the lease is only
 //! *probed*, and only when the count says an operation is running.
 //!
-//! That probe is not how an operation is *detected* - the count is - and it must not be:
-//! taking the exclusive side of the lease to answer "is anybody there" makes the reader a
-//! writer for the moment of the answer, so two readers exclude each other and one of them
-//! loses its answer, and a request that only reads pays for a lock the writers hold.
+//! That probe is not how an operation is *detected* - the count is - and it is asked with
+//! the side that excludes nobody: each operation has a lease file of its own and holds it
+//! exclusively, so a reader asks "is anybody there" with the *shared* side, which any
+//! number of readers take at the same time. Two readers probing together get the same
+//! answer, and neither of them is taken for an operation by the other - which is what the
+//! exclusive side would make of them, on the very lock the writers hold. A lease file also
+//! only gets its name once the lock is there ([`crate::util::lock_new_file`]), so a lease
+//! file is never found half-made.
 //!
-//! The lease is held *shared*, because several operations run at the same time (they
-//! hold the maintenance lock shared as well).
+//! Several operations run at the same time and each has its own lease, which is why no
+//! operation waits for a reader's probe: the file a reader looks at belongs to one
+//! operation that already holds it, and the one an operation is about to take does not
+//! exist yet.
 //!
 //! Every producer of records records its change through [`Operation`], which is what an
 //! operation - an edit, a commit, a publication of a staging area, a repack, a collection
@@ -90,7 +96,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use crate::util::{FileLock, lock_file, lock_file_shared, write_atomic};
+use crate::util::{FileLock, lock_file, lock_new_file, unique_session_id, write_atomic};
 
 /// The file that counts the changes to the record set of the same directory.
 const VERSION_FILE: &str = "records.version";
@@ -98,8 +104,9 @@ const VERSION_FILE: &str = "records.version";
 /// The lock that makes one change out of two writers of that file.
 const VERSION_LOCK: &str = "records.lock";
 
-/// The lease a pass holds while it changes the record set.
-const PASS_LOCK: &str = "records.pass";
+/// The directory of the leases operations hold while they change the record set: one file
+/// per operation, named after the operation and held exclusively by it.
+const LEASES_DIR: &str = "records.leases";
 
 /// One number of a record set file: its identity, its change count or its operation count.
 const NUMBER_BYTES: usize = 8;
@@ -115,8 +122,8 @@ fn version_path(dir: &Path) -> PathBuf {
     dir.join(VERSION_FILE)
 }
 
-fn pass_path(dir: &Path) -> PathBuf {
-    dir.join(PASS_LOCK)
+fn leases_dir(dir: &Path) -> PathBuf {
+    dir.join(LEASES_DIR)
 }
 
 /// The version of a repository's record set.
@@ -463,26 +470,52 @@ impl Drop for InFlight<'_> {
 /// The lease an operation holds while it changes the record set of `dir`.
 ///
 /// The count in the version ([`Version::settled`]) says an operation is changing the set;
-/// this lock is what says that operation is still there. It is held *shared*, because
-/// several operations run at the same time (they hold the maintenance lock shared as
-/// well), and for as long as the operation writes - past its last guard while one of the
-/// writes it covers is still landing ([`Operation::writing`], [`InFlight`]).
+/// this lock is what says that operation is still there. It is one file per operation
+/// ([`LEASES_DIR`]), held *exclusively* by the operation that made it and for as long as the
+/// operation writes - past its last guard while one of the writes it covers is still landing
+/// ([`Operation::writing`], [`InFlight`]). Several operations run at the same time, and each
+/// has a file of its own, so they never queue behind each other or behind a reader's probe.
+///
+/// The exclusive side is also what makes the question a reader asks answerable without
+/// locking anything: "does anybody hold this" is the *shared* side, which a live operation's
+/// lease refuses and a lease nobody holds grants ([`probe`]).
 ///
 /// It lives with the process, so a killed operation leaves nothing to reclaim: the kernel
 /// releases the lock, and the count left behind is one no operation holds the lease for,
-/// which is what [`settle`] clears on the way to its answer. Nothing outside this module
-/// takes it, because the count and the lease are only sound together.
+/// which is what [`settle`] clears on the way to its answer, and what [`sweep_leases`]
+/// removes from the directory. Nothing outside this module takes one, because the count and
+/// the leases are only sound together.
 #[derive(Debug)]
 struct Pass {
+    path: PathBuf,
+    /// The lease itself; dropping it releases the lock the name stands for.
     _lease: FileLock,
 }
 
 impl Pass {
     /// Take the lease of an operation that is about to change the record set of `dir`.
+    ///
+    /// The name carries the operation - pid, clock and a counter, so no two operations of
+    /// this process share one - and appears only once the lock is held
+    /// ([`lock_new_file`]), so a reader that finds a lease file is looking at a file whose
+    /// operation holds it, or at one whose operation is gone, never at one in between.
+    /// Leases an operation killed before it counted itself left behind are collected here:
+    /// no count names them, so no [`clear`] would ever reach them.
     fn begin(dir: &Path) -> Result<Self> {
+        sweep_leases(dir);
+        let path = leases_dir(dir).join(unique_session_id("pass-"));
         Ok(Self {
-            _lease: lock_file_shared(&pass_path(dir))?,
+            _lease: lock_new_file(&path, &dir.join("tmp"))?,
+            path,
         })
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        // The name goes while the lock is still held - the field after this one - so no
+        // reader is handed a lease whose operation has just released it.
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -498,20 +531,20 @@ pub fn settled(dir: &Path) -> bool {
     version(dir).settled(dir)
 }
 
-/// Whether a live operation holds the lease of the record set of `dir`, and clear the
-/// count of one that does not.
+/// Whether a live operation holds a lease of the record set of `dir`, and clear the count of
+/// one that does not.
 ///
 /// Reaching this means the version names operations, so there are two possibilities: one of
-/// them holds the lease and is running, or the count was left behind by a killed operation.
+/// them holds its lease and is running, or the count was left behind by a killed operation.
 /// The second is cleared here - it is the only thing that would keep this repository's
 /// listing cache shut until its next write - and the record set is settled again.
 ///
-/// The lease is probed first and without a lock, because "an operation is running" is the
+/// The leases are probed first and without a lock, because "an operation is running" is the
 /// whole answer and needs nothing else: only the count a dead operation left behind has to be
-/// written, and that happens under [`VERSION_LOCK`], with the lease probed again while it is
-/// held. An operation takes the lease before it counts itself ([`Operation::record`]), so a
+/// written, and that happens under [`VERSION_LOCK`], with the leases probed again while it is
+/// held. An operation takes its lease before it counts itself ([`Operation::record`]), so a
 /// count cleared here is never one a live operation made - and one that starts in between is
-/// seen, because it holds the lease the second probe asks for.
+/// seen, because the lease it takes is one the second probe asks for.
 fn settle(dir: &Path) -> bool {
     match probe(dir) {
         // An operation is here, or the count cannot be told from one that is: either way the
@@ -538,7 +571,7 @@ fn clear(dir: &Path) -> bool {
         return false;
     }
     // Best effort: a count that cannot be cleared is cleared by the next reader that finds
-    // the lease free, and this answer is sound either way.
+    // the leases free, and this answer is sound either way.
     let _ = publish(
         dir,
         Version {
@@ -546,36 +579,109 @@ fn clear(dir: &Path) -> bool {
             ..current
         },
     );
+    // The leases this count named are those of operations that are gone, and the name of one
+    // is what every later reader would probe for as long as it lasts: they go with the count.
+    // An operation that starts from here has a lease of its own and holds it, so it is not
+    // one of these.
+    sweep_leases(dir);
     true
 }
 
-/// What the lease of the record set of `dir` says about the operations the version counts.
+/// What the leases of the record set of `dir` say about the operations the version counts.
 enum Lease {
-    /// An operation holds it: the record set is changing.
+    /// An operation holds one: the record set is changing.
     Held,
-    /// Nothing holds it: the count names an operation that is gone.
+    /// Nobody holds one: the count names an operation that is gone.
     Gone,
-    /// It cannot be probed, so the count cannot be told from a live one.
+    /// One cannot be probed, so the count cannot be told from a live one.
     Unknown,
 }
 
-/// Probe the lease without taking it.
+/// What one lease file says about the operation that made it.
+enum Held {
+    /// Its operation holds it: that operation is running.
+    Held,
+    /// Nobody holds it: the operation that made it is gone.
+    Free,
+    /// It cannot be probed, so it says neither.
+    Unknown,
+}
+
+/// Probe the leases of the record set of `dir`, without keeping anybody out.
 ///
-/// The question is "is anybody there", so the answer must not keep anybody out: the
-/// exclusive side is taken for the moment it takes to read the answer, and the file is
-/// dropped right after. Two readers may probe at the same time, and one of them finding the
-/// lease taken is not a fact about the other.
+/// The question is "is anybody there", so the answer must not be taken with the side the
+/// operations hold: a lease is held *exclusively* by the operation that made it, and the
+/// *shared* side is what a reader takes - any number of readers take it on the same lease at
+/// the same time, so two of them never read each other's probe as an operation, and a probe
+/// is refused at once by a live operation's lock instead of waiting for it.
 fn probe(dir: &Path) -> Lease {
-    let file = match std::fs::File::open(pass_path(dir)) {
-        Ok(file) => file,
-        // No lease file means no operation ever took one here, and certainly none holds one.
+    let entries = match std::fs::read_dir(leases_dir(dir)) {
+        Ok(entries) => entries,
+        // No lease directory means no operation ever took a lease here, and certainly none
+        // holds one now.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Lease::Gone,
         Err(_) => return Lease::Unknown,
     };
-    match file.try_lock() {
-        Ok(()) => Lease::Gone,
-        Err(TryLockError::WouldBlock) => Lease::Held,
-        Err(TryLockError::Error(_)) => Lease::Unknown,
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Lease::Unknown;
+        };
+        match entry.file_type() {
+            // A lease is a file; anything else in the directory is not one this version made,
+            // and says nothing about the operations the count names.
+            Ok(file_type) if !file_type.is_file() => continue,
+            Ok(_) => {}
+            Err(_) => return Lease::Unknown,
+        }
+        match hold(&entry.path()) {
+            Held::Held => return Lease::Held,
+            Held::Free => {}
+            Held::Unknown => return Lease::Unknown,
+        }
+    }
+    Lease::Gone
+}
+
+/// Ask one lease file whether its operation still holds it.
+fn hold(path: &Path) -> Held {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // The operation ended between the directory read and this open: its lease is gone
+        // with it, which is the answer this would have got anyway.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Held::Free,
+        Err(_) => return Held::Unknown,
+    };
+    match file.try_lock_shared() {
+        // Nobody holds it exclusively: the operation that made this lease is gone. The shared
+        // lock is given back on the way out, and kept nobody out while it was held.
+        Ok(()) => Held::Free,
+        Err(TryLockError::WouldBlock) => Held::Held,
+        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Held::Free
+        }
+        Err(TryLockError::Error(_)) => Held::Unknown,
+    }
+}
+
+/// Remove the leases of operations that are gone.
+///
+/// An operation removes its own name when it ends ([`Pass`]), and [`clear`] removes the ones
+/// its count named, so this is what collects the lease of an operation that was killed
+/// before it counted itself: no count names it, so no reader's [`clear`] would ever reach
+/// it, and without this a repository would keep one file per such kill for its life. A
+/// lease's name appears only under its holder's exclusive lock ([`lock_new_file`]), so one
+/// this finds free has nobody behind it.
+fn sweep_leases(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(leases_dir(dir)) else {
+        return;
+    };
+    // Best effort: a lease that is held is an operation running, and one that cannot be
+    // probed or removed is left for the next sweep, which costs a reader only one probe.
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if matches!(hold(&path), Held::Free) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -594,11 +700,26 @@ fn identity() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Barrier, mpsc};
 
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The leases one record set holds: the files of the operations changing it.
+    fn leases(dir: &Path) -> Vec<PathBuf> {
+        match std::fs::read_dir(leases_dir(dir)) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The lease a killed operation leaves behind: its name is there and the kernel gave the
+    /// lock back with the process, so nothing holds it.
+    fn killed_lease(dir: &Path) {
+        let path = leases_dir(dir).join(unique_session_id("pass-"));
+        drop(lock_new_file(&path, &dir.join("tmp")).unwrap());
+    }
 
     /// The version counts changes and never goes back: a listing cached for one
     /// version cannot be handed the content of another.
@@ -755,6 +876,100 @@ mod tests {
             1,
             "clearing the count moved the version"
         );
+    }
+
+    /// Two readers ask the same question at the same time, and one of them asking is not an
+    /// operation the other one sees: the leases are probed with the shared side, which
+    /// excludes nobody. With the exclusive side - the side the operations hold - the readers
+    /// exclude each other, the one that loses reads the other's probe as "an operation is
+    /// changing the record set", and the answer it computed for a settled record set is
+    /// dropped by `listing::store`.
+    #[test]
+    fn readers_probe_the_leases_together_without_excluding_each_other() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        let readers = 8;
+        let barrier = Barrier::new(readers);
+        for _ in 0..64 {
+            // The count a killed operation left behind, with the lease it left with it: the
+            // readers probing together are then the only thing that can be taken for an
+            // operation that is running.
+            killed_lease(&dir);
+            amend(&dir, after_begin).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..readers {
+                    let (dir, barrier) = (&dir, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        assert!(
+                            settled(dir),
+                            "a reader was answered with another reader's probe"
+                        );
+                    });
+                }
+            });
+        }
+        assert_eq!(
+            version(temp.path()).moving,
+            0,
+            "the count a killed operation left was not cleared"
+        );
+    }
+
+    /// An operation's lease is its own file, and it goes with the operation: a reader that
+    /// probes it does not take the name away from the operation that holds it, and the next
+    /// operation of the same repository takes a lease of its own.
+    #[test]
+    fn an_operation_takes_its_lease_with_it() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.open();
+        operation.writing(|| Ok(())).unwrap();
+        assert_eq!(leases(temp.path()).len(), 1, "the operation holds no lease");
+        assert!(
+            !settled(temp.path()),
+            "the lease did not answer for the operation"
+        );
+        assert_eq!(
+            leases(temp.path()).len(),
+            1,
+            "a reader collected the lease of a running operation"
+        );
+        operation.close();
+        assert!(
+            leases(temp.path()).is_empty(),
+            "the lease outlived the operation that made it"
+        );
+        assert!(settled(temp.path()), "the record set stayed unsettled");
+    }
+
+    /// A lease no count names - one whose operation was killed between taking its lease and
+    /// counting itself - is still collected, by the next operation to start: no reader's
+    /// repair reaches it, because a count of zero says the record set is settled.
+    #[test]
+    fn the_lease_of_an_operation_killed_before_it_counted_itself_is_collected() {
+        let temp = TempDir::new().unwrap();
+        killed_lease(temp.path());
+        assert_eq!(leases(temp.path()).len(), 1);
+        assert!(
+            settled(temp.path()),
+            "a lease nobody holds closed the record set"
+        );
+        assert_eq!(
+            leases(temp.path()).len(),
+            1,
+            "the count of a settled record set was rewritten to collect a lease"
+        );
+        let operation = Operation::new(temp.path());
+        operation.open();
+        operation.writing(|| Ok(())).unwrap();
+        assert_eq!(
+            leases(temp.path()).len(),
+            1,
+            "the lease a killed operation left was not collected"
+        );
+        operation.close();
+        assert!(leases(temp.path()).is_empty());
     }
 
     /// An operation records one change for all the records it writes: what a listing has to
