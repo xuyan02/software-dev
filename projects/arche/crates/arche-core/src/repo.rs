@@ -70,6 +70,26 @@ pub use crate::maintenance::{PUSH_SESSION_PREFIX, TRANSFER_SESSION_PREFIX};
 /// stays a handful of binary searches.
 pub const MAX_PACKS: usize = 32;
 
+/// Which format a repacking pass writes its pack in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// The indexed v2 pack, which a current server and client read: what
+    /// `arche repack` asks for.
+    Indexed,
+    /// The legacy v1 pack, which a server binary that cannot read the indexed one
+    /// still reads: what `arche repack --legacy` asks for.
+    Legacy,
+    /// The format the packs already there are in. What a transport asks for, because
+    /// the format belongs to the repository and not to the pass: `arche repack
+    /// --legacy` prepares a whole repository for a server that cannot read the
+    /// indexed pack, and a push or fetch that wrote the arrival in the current format
+    /// would take that preparation away again - while the peer is told the transfer
+    /// succeeded and nothing says the repository is no longer one that server can
+    /// read ([`Repository::gc`] keeps the format of the packs it rewrites for the
+    /// same reason).
+    Unchanged,
+}
+
 /// What a repacking pass is asked to do with the packs it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Packing {
@@ -2111,13 +2131,13 @@ impl Repository {
     /// idempotent - a repository that already holds one pack in the format asked for,
     /// with no loose records, is left untouched.
     pub fn repack(&self) -> Result<usize> {
-        self.repack_with(false, Packing::OnePack)
+        self.repack_with(Format::Indexed, Packing::OnePack)
     }
 
     /// Repack using the legacy v1 format, for a server binary that cannot read
     /// the indexed v2 pack.
     pub fn repack_legacy(&self) -> Result<usize> {
-        self.repack_with(true, Packing::OnePack)
+        self.repack_with(Format::Legacy, Packing::OnePack)
     }
 
     /// Publish the records that are loose in this repository, and nothing else.
@@ -2130,12 +2150,18 @@ impl Repository {
     /// as a pack of their own (`Packing::Arrivals`) instead of being merged into the
     /// packs already there.
     ///
+    /// Nor may it change what the repository is prepared for: the pack is written in
+    /// the format the packs already there are in ([`Format::Unchanged`]), so a
+    /// repository prepared with [`Self::repack_legacy`] for a server that cannot read
+    /// the indexed pack stays readable for that server. Only the two `repack` forms
+    /// convert a record set.
+    ///
     /// Returns how many records were published.
     pub fn pack_arrivals(&self) -> Result<usize> {
-        self.repack_with(false, Packing::Arrivals)
+        self.repack_with(Format::Unchanged, Packing::Arrivals)
     }
 
-    fn repack_with(&self, legacy: bool, packing: Packing) -> Result<usize> {
+    fn repack_with(&self, format: Format, packing: Packing) -> Result<usize> {
         // Repacking moves records between files (a loose object becomes a pack
         // entry and is removed), so a collection pass must not read the tree while
         // it runs.
@@ -2145,10 +2171,32 @@ impl Repository {
         // it is one change of the record set: what a listing has to see is that the
         // pack set is a different one now, and the guard this pass holds records it
         // for the first file that moves.
-        self.repack_records(legacy, packing)
+        self.repack_records(format, packing)
     }
 
-    fn repack_records(&self, legacy: bool, packing: Packing) -> Result<usize> {
+    /// Whether a pass writing in `format` writes the legacy v1 pack.
+    ///
+    /// The set is one format - both `arche repack` forms fold every pack and every
+    /// loose record into one - so a set that holds both is what a crash between the
+    /// two halves of that fold left behind, and it answers the current format, which
+    /// is what the collection pass writes when it rewrites a pack. A repository that
+    /// has never held a pack has nothing to keep and writes the current format too.
+    fn writes_legacy(&self, format: Format, packs: &[PathBuf]) -> Result<bool> {
+        match format {
+            Format::Indexed => Ok(false),
+            Format::Legacy => Ok(true),
+            Format::Unchanged => {
+                for path in packs {
+                    if crate::pack::is_indexed(path)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(!packs.is_empty())
+            }
+        }
+    }
+
+    fn repack_records(&self, format: Format, packing: Packing) -> Result<usize> {
         let packs = self.pack_files()?;
         let (loose_records, loose_files) = self.collect_loose_records()?;
 
@@ -2177,25 +2225,18 @@ impl Repository {
                 }
                 return Ok(0);
             }
-            // The repository is in the indexed format, which is the format a new
-            // pack of its own may be written in. A legacy pack means the records are
-            // being carried to a server that cannot read the indexed one, so the
-            // whole set is converted rather than a v2 pack being added next to it.
-            let mut indexed = true;
-            for path in &packs {
-                if !crate::pack::is_indexed(path)? {
-                    indexed = false;
-                    break;
-                }
+            // The records that arrived are published as a pack of their own, in the
+            // format the packs already here are in: the format is the repository's,
+            // not the pass's, so a repository prepared with `arche repack --legacy`
+            // for a server that cannot read the indexed pack is not converted by the
+            // next push or fetch - a pass the peer is not told about.
+            let legacy = self.writes_legacy(format, &packs)?;
+            let count = loose_records.len();
+            self.publish_pack(loose_records, legacy)?;
+            for path in loose_files {
+                self.remove_record_file(&path)?;
             }
-            if indexed {
-                let count = loose_records.len();
-                self.publish_pack(loose_records, false)?;
-                for path in loose_files {
-                    self.remove_record_file(&path)?;
-                }
-                return Ok(count);
-            }
+            return Ok(count);
         }
 
         let (mut records, old_packs) = self.stored_packs()?;
@@ -2206,6 +2247,7 @@ impl Repository {
         if records.is_empty() {
             return Ok(0);
         }
+        let legacy = self.writes_legacy(format, &old_packs)?;
         if loose_files.is_empty() && old_packs.len() <= 1 {
             // Nothing has to move when the one pack already holds the records in
             // the format this call asks for. The test is the format, not "is it
@@ -2523,18 +2565,10 @@ impl Repository {
             // cannot read the indexed v2 pack would become unreadable for that
             // server if a collection wrote the remaining records in the current
             // format - and the command would still report success. The records are
-            // therefore written back in the format the packs being replaced hold:
-            // legacy only while every pack is a v1 one, which is the state
-            // `repack --legacy` leaves behind (it collapses the packs into one).
-            // A repository with an indexed pack, or with packs of both formats,
-            // keeps the indexed format, as `repack` would give it.
-            let mut legacy = true;
-            for path in &packs {
-                if crate::pack::is_indexed(path)? {
-                    legacy = false;
-                    break;
-                }
-            }
+            // therefore written back in the format the packs being replaced hold,
+            // which is the same rule a transfer follows when it publishes what
+            // arrived ([`Self::writes_legacy`]).
+            let legacy = self.writes_legacy(Format::Unchanged, &packs)?;
             let published = if kept.is_empty() {
                 None
             } else {

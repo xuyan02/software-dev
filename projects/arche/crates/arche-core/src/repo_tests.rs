@@ -1398,11 +1398,13 @@ fn pack_arrivals_publishes_what_arrived_without_rewriting_the_packs_there() {
     );
 }
 
-/// A repository prepared for a server that cannot read the indexed pack is all v1: adding
-/// a v2 pack next to it would leave that server unreadable, so what arrived goes through the
-/// conversion instead - the whole set in one pack, in the format the pass asks for.
+/// A repository prepared for a server that cannot read the indexed pack is all v1, and a
+/// transfer leaves it that way: what arrived is published as a v1 pack of its own. Writing
+/// the arrival in the current format would leave that server unable to read the repository,
+/// while the push or the fetch that did it reports success - the conversion is the
+/// maintenance form's job, and it is what `arche repack` says it does.
 #[test]
-fn pack_arrivals_converts_a_repository_of_legacy_packs() {
+fn pack_arrivals_keeps_a_repository_of_legacy_packs_legacy() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     repo.create_technical_system("one").unwrap();
@@ -1416,13 +1418,60 @@ fn pack_arrivals_converts_a_repository_of_legacy_packs() {
     assert!(repo.pack_arrivals().unwrap() > 0);
 
     let packs = repo.pack_files().unwrap();
-    assert_eq!(packs.len(), 1, "a v2 pack was added next to the v1 one");
+    assert_eq!(packs.len(), 2, "the arrival did not get a pack of its own");
     assert!(
-        crate::pack::is_indexed(&packs[0]).unwrap(),
-        "the pack is still one a legacy server cannot read"
+        packs
+            .iter()
+            .all(|path| !crate::pack::is_indexed(path).unwrap()),
+        "a transfer wrote the current format into a repository prepared for a legacy server"
     );
     assert!(repo.find_by_qname("technical/one").is_ok());
     assert!(repo.find_by_qname("technical/two").is_ok());
+
+    // The other direction: the explicit maintenance form converts the set.
+    assert!(repo.repack().unwrap() > 0);
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert!(
+        crate::pack::is_indexed(&packs[0]).unwrap(),
+        "repack did not write the format it asks for"
+    );
+    assert!(repo.find_by_qname("technical/one").is_ok());
+}
+
+/// The fold is part of the same rule: a set that grows past `MAX_PACKS` is folded into one
+/// pack in the format the set was in, so a repository prepared for a server that cannot read
+/// the indexed pack stays one that server can read however long it is pushed to.
+#[test]
+fn a_legacy_pack_set_that_is_folded_stays_legacy() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("first").unwrap();
+    assert!(repo.repack_legacy().unwrap() > 0);
+
+    let mut folded = false;
+    for index in 0..MAX_PACKS {
+        repo.create_technical_system(&format!("system-{index}"))
+            .unwrap();
+        repo.pack_arrivals().unwrap();
+        let packs = repo.pack_files().unwrap();
+        assert!(
+            packs
+                .iter()
+                .all(|path| !crate::pack::is_indexed(path).unwrap()),
+            "a transfer wrote the current format into a repository prepared for a legacy server"
+        );
+        folded |= packs.len() == 1;
+    }
+    assert!(folded, "the pack set was never folded into one");
+    assert!(repo.find_by_qname("technical/first").is_ok());
+    for index in 0..MAX_PACKS {
+        assert!(
+            repo.find_by_qname(&format!("technical/system-{index}"))
+                .is_ok(),
+            "system-{index} was lost by the fold"
+        );
+    }
 }
 
 /// A pass with nothing to publish still repairs the name of the one pack there is: a pack

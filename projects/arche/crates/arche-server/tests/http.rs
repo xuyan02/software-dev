@@ -1141,6 +1141,35 @@ fn a_repository_name_that_is_not_one_path_segment_is_refused() {
     assert!(root.path().join("project").join(".arche").is_dir());
 }
 
+/// A repository name in the request path is a path segment and one line of the listing, so
+/// a name this server would not create is not one it addresses: the request is refused
+/// before it becomes a path, and it is refused as the request's fault. A `500` there is
+/// indistinguishable from a real fault - a client reads only `404` as an answer about a
+/// name - so a remote configured with such a name would look like a failing server.
+#[test]
+fn a_repository_name_in_the_path_that_is_not_one_segment_is_refused() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    for path in ["/", "/.", "/../project/refs", "/a\u{1}b/refs"] {
+        let (status, body) = request_with_body(address, "GET", path, b"");
+        assert_eq!(
+            status,
+            400,
+            "GET {path} was not refused as a bad request: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(
+        !root.path().join(".arche").exists(),
+        "a refused name named the serve root"
+    );
+
+    let (status, _) = request_with_body(address, "GET", "/project/refs", b"");
+    assert_eq!(status, 200, "a name this server would create was refused");
+}
+
 /// The list is one name per line, so a directory under the root that does not name one
 /// repository is left out of it: a name written by a version that took anything would
 /// otherwise be read as two repositories, one of which does not exist, by every client that

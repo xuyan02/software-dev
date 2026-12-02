@@ -1386,11 +1386,14 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 - repack 有两种形态，写代价因此跟着「这次移动了什么」走，而不是跟着仓库规模走：
   - 传输结束后（push、clone、fetch、pull）走 `Repository::pack_arrivals`：把本次新增的 loose
     records 发布成一个**独立的 pack**，已有 pack 既不读也不重写。push 的收尾因此只写它带进来的
-    那部分记录，而不是整个仓库的 pack；
-  - 显式 `arche repack`（以及 pack 数超过 `MAX_PACKS`、或格式需要转换时）走合并：把 loose records
-    和所有已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose records。已经只有一个 pack、没有
-    loose records、且格式就是本次要求的格式时不重写（`repack --legacy` 遇到 v2 pack 会重写成 v1，
-    `repack` 遇到 v1 pack 会重写成 v2）；
+    那部分记录，而不是整个仓库的 pack；这个 pack 写在**仓库已有的格式**里（已有 pack 全是 v1 时
+    写 v1），所以用 `arche repack --legacy` 为读不了 v2 的服务端准备好的仓库不会被下一次 push /
+    fetch 换成 v2——那次传输本身仍然成功，转换掉之后只有对端读不了；
+  - 显式 `arche repack` / `arche repack --legacy`（以及 pack 数超过 `MAX_PACKS` 时的合并）走合并：
+    把 loose records 和所有已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose records。已经只有
+    一个 pack、没有 loose records、且格式就是本次要求的格式时不重写（`repack --legacy` 遇到 v2 pack
+    会重写成 v1，`repack` 遇到 v1 pack 会重写成 v2）；pack 数超过上限的合并沿用已有格式，
+    格式只由这两条显式命令改变；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，

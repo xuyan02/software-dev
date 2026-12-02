@@ -127,9 +127,12 @@ pack：
 
   push、clone、fetch 成功后自动把新到的 loose records 发布成一个独立的 pack；
   已有 pack 不会被重写，所以一次 push 的写代价是它带的差量，不是仓库规模；
-  一个仓库最多保留 32 个 pack，超过时合并成一个（去重后删除旧 pack）；
+  新 pack 写在仓库已有的格式里（已有 pack 全是 v1 时写 v1），所以为老服务端准备好的
+  仓库不会被下一次传输换成 v2；
+  一个仓库最多保留 32 个 pack，超过时合并成一个（去重后删除旧 pack，格式沿用已有 pack）；
   `arche repack` 主动把 loose records 和所有 pack 合并成一个；
   `arche repack --legacy` 写出旧版 v1 pack，供无法读取 v2 的服务端使用。
+  格式只由这两条命令改变。
 
 fetch：
 

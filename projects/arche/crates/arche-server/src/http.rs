@@ -498,8 +498,12 @@ pub(crate) fn route(
     // The first segment names the repository directory under the root, so it is held to
     // the same rule a client's `?name=` is: a name this server would not create is not one
     // it addresses either, and a request that tries is refused before it becomes a path.
+    // The refusal is the request's, not this server's: `POST /repos` answers the same name
+    // with `400`, and a client reads a `500` as "the server is broken" rather than as
+    // "this name is not one a repository can have" - a remote configured with such a name
+    // would look like a failing server.
     if let Err(error) = validate_repository_name(repo) {
-        return Err(error).context("invalid repository");
+        return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
     }
     match (request.method.as_str(), repo, rest) {
         ("GET", "repos", "") => {
