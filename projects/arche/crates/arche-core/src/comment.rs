@@ -9,7 +9,18 @@ use crate::codec::{Reader, Writer};
 use crate::util::{lock_file, lock_path, write_atomic};
 
 const COMMENT_MAGIC: &[u8; 4] = b"CMT1";
-const COMMENT_VERSION: u8 = 5;
+const COMMENT_VERSION: u8 = 6;
+
+/// How far ahead of this machine's clock a comment's timestamps may be.
+///
+/// A comment arrives from another end - a fetch, a push answer, a workspace whose
+/// clock is wrong - and its `updated_at` is what decides which copy of a comment
+/// wins a merge. Taken as it comes, a stamp of `i64::MAX` wins every merge for
+/// ever, and no later write here can repair it. The stamp is therefore read as a
+/// claim about a time, not as a number that decides the future: a time this far
+/// ahead of the local clock is clamped to it, so a peer can win a merge by being
+/// early by minutes, never by writing a time that has not happened.
+pub const MAX_CLOCK_SKEW: i64 = 300;
 
 /// A comment attached to a design object by qname.
 ///
@@ -30,6 +41,14 @@ pub struct Comment {
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Who wrote the state `updated_at` names.
+    ///
+    /// A merge keeps the state written last, so this is what says whose state that
+    /// is - the clearer of a tombstone, the resolver of a conclusion, the author of
+    /// a comment nobody has changed yet. Without it a merge result could not be
+    /// attributed to anyone, and an overwritten state could not be told from one
+    /// this workspace wrote.
+    pub updated_by: String,
     /// Cleared comments stay as tombstones so the deletion is pushed and
     /// merged like any other comment state change.
     pub deleted: bool,
@@ -77,6 +96,7 @@ impl CommentStore {
                 created_by: created_by.to_owned(),
                 created_at: now,
                 updated_at: now,
+                updated_by: created_by.to_owned(),
                 deleted: false,
             };
             comments.push(comment.clone());
@@ -131,8 +151,12 @@ impl CommentStore {
 
     /// Remove comments for one target on a branch, or every comment on the
     /// branch when `target` is `None`.
-    pub fn clear(&self, branch: &str, target: Option<&str>) -> Result<usize> {
-        let now = now();
+    ///
+    /// `by` is recorded as the writer of the new state ([`Comment::updated_by`]):
+    /// a tombstone travels, and a merge that brings one in has to be attributable to
+    /// the workspace or agent that cleared it. It is also what [`Self::restore`]
+    /// overrides - a later, attributable write.
+    pub fn clear(&self, branch: &str, target: Option<&str>, by: &str) -> Result<usize> {
         self.update(|comments| {
             let mut cleared = 0;
             for comment in comments.iter_mut() {
@@ -143,10 +167,34 @@ impl CommentStore {
                     continue;
                 }
                 comment.deleted = true;
-                comment.updated_at = now;
+                comment.updated_at = next_stamp(comment.updated_at);
+                comment.updated_by = by.to_owned();
                 cleared += 1;
             }
             Ok(cleared)
+        })
+    }
+
+    /// Bring a cleared comment back.
+    ///
+    /// `deleted` is the state written last, like every other field
+    /// ([`reconcile`]), so a tombstone is not permanent: it is what one workspace
+    /// wrote, and a newer write overrides it. That is what this is - a change of the
+    /// record with a stamp strictly newer than the tombstone
+    /// ([`next_stamp`], so a restore in the same second still wins), which the next
+    /// push carries to the other side - and it is why an accidental or hostile
+    /// `clear` no longer erases a review comment from every copy of the store with
+    /// no way back.
+    pub fn restore(&self, id: u64, by: &str) -> Result<Comment> {
+        self.update(|comments| {
+            let comment = comments
+                .iter_mut()
+                .find(|comment| comment.id == id)
+                .with_context(|| format!("comment {id} not found"))?;
+            comment.deleted = false;
+            comment.updated_at = next_stamp(comment.updated_at);
+            comment.updated_by = by.to_owned();
+            Ok(comment.clone())
         })
     }
 
@@ -159,7 +207,6 @@ impl CommentStore {
         if agent.is_empty() {
             bail!("comment resolver agent must not be empty");
         }
-        let now = now();
         self.update(|comments| {
             let comment = comments
                 .iter_mut()
@@ -168,7 +215,8 @@ impl CommentStore {
             comment.resolved = true;
             comment.conclusion = conclusion.to_owned();
             comment.resolved_by = agent.to_owned();
-            comment.updated_at = now;
+            comment.updated_at = next_stamp(comment.updated_at);
+            comment.updated_by = agent.to_owned();
             Ok(comment.clone())
         })
     }
@@ -190,39 +238,28 @@ impl CommentStore {
     /// `resolve`/`clear` that has not been pushed yet, and a `pull` after another
     /// workspace closed a comment would never carry that resolution here. The
     /// store's `updated_at` is what both commands write on every change and what
-    /// travels with the record, so it is the judgement the merge was missing.
+    /// travels with the record, so it is the judgement the merge was missing; the
+    /// stamps themselves are bounded by [`MAX_CLOCK_SKEW`], so a peer cannot win
+    /// that judgement for ever.
+    ///
+    /// A merge that changes nothing is a read: it takes no writer lock and writes
+    /// no file. That is the common case on a shared repository - `arche fetch`
+    /// imports a store that already matches, every time a stage is prepared - and a
+    /// whole-table publish for it would cost a lock, an encode, an fsync and a
+    /// rename for a zero-byte change, and would fail outright on a read-only
+    /// checkout.
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
+        let (current, _) = self.load_bytes()?;
+        let (merged, changed) = merge_comments(current, &incoming, remote_authoritative);
+        let encoded = encode_comments(&merged);
+        if !changed {
+            return Ok(encoded);
+        }
         self.update(|comments| {
-            let mut store = MergeStore::new(std::mem::take(comments));
-            for mut remote in incoming {
-                if let Some(position) = store.find_same(&remote) {
-                    // Same comment on both sides: one record has to come out of
-                    // the merge, carrying the state written last.
-                    let local = store
-                        .get(position)
-                        .expect("find_same only names live comments");
-                    let merged = reconcile(local, &remote, remote_authoritative);
-                    if merged == *local {
-                        // Nothing newer on the other side: leave the comment
-                        // where it is, so a merge that changes nothing does not
-                        // reorder the store.
-                        continue;
-                    }
-                    store.take(position);
-                    remote = merged;
-                }
-                if let Some(position) = store.find_id(remote.id) {
-                    if remote_authoritative {
-                        let id = store.next_id();
-                        store.renumber(position, id);
-                    } else {
-                        remote.id = store.next_id();
-                    }
-                }
-                store.push(remote);
-            }
-            *comments = store.into_comments();
+            let (merged, _) =
+                merge_comments(std::mem::take(comments), &incoming, remote_authoritative);
+            *comments = merged;
             Ok(encode_comments(comments))
         })
     }
@@ -234,36 +271,105 @@ impl CommentStore {
     /// computed from a table another change has already replaced, and `next_id`
     /// cannot be handed to two comments. Reads (`load`) skip the lock: a published
     /// table is complete, and a missing writer lock is not a reason to refuse a read.
+    ///
+    /// A change that produces the table that is already there is not published
+    /// either: `clear` on a target that has no open comment changes nothing, and the
+    /// encode that would have been written is the one the file already holds. The
+    /// comparison is against the bytes read under the lock, so it is the published
+    /// table that decides - not what the change believes it did.
     fn update<T>(&self, change: impl FnOnce(&mut Vec<Comment>) -> Result<T>) -> Result<T> {
         let _writing = lock_file(&self.lock)?;
-        let mut comments = self.load()?;
+        let (mut comments, before) = self.load_bytes()?;
         let outcome = change(&mut comments)?;
-        self.save(&comments)?;
+        let after = encode_comments(&comments);
+        if before.as_deref() != Some(after.as_slice()) {
+            write_atomic(&self.path, &after, &self.tmp)?;
+        }
         Ok(outcome)
     }
 
-    fn load(&self) -> Result<Vec<Comment>> {
+    /// The table, and the bytes it was read from (`None` when there is no file).
+    ///
+    /// The bytes are what [`Self::update`] compares a change against, so a change
+    /// that changes nothing costs no write. They are the bytes the table was decoded
+    /// from, so the comparison is about the published state and not about a
+    /// re-encoding of it.
+    fn load_bytes(&self) -> Result<(Vec<Comment>, Option<Vec<u8>>)> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), None));
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        decode_comments(&bytes)
+        Ok((decode_comments(&bytes)?, Some(bytes)))
     }
 
+    fn load(&self) -> Result<Vec<Comment>> {
+        Ok(self.load_bytes()?.0)
+    }
+
+    #[cfg(test)]
     fn save(&self, comments: &[Comment]) -> Result<()> {
         write_atomic(&self.path, &encode_comments(comments), &self.tmp)
     }
 }
 
+/// Merge one incoming snapshot into a local table.
+///
+/// The indexed form of the rule [`reconcile`] states: a comment both sides have
+/// becomes one record, a comment only the incoming snapshot has is added, and a
+/// collision on an id is settled by the side that assigns ids. The table is consumed
+/// rather than copied, because a merge that changes nothing does not need the old one
+/// afterwards - [`CommentStore::merge`] compares the encoded result with the bytes it
+/// read.
+fn merge_comments(
+    local: Vec<Comment>,
+    incoming: &[Comment],
+    remote_authoritative: bool,
+) -> (Vec<Comment>, bool) {
+    let mut store = MergeStore::new(local);
+    let mut changed = false;
+    for remote in incoming.iter().cloned() {
+        let mut remote = remote;
+        if let Some(position) = store.find_same(&remote) {
+            // Same comment on both sides: one record has to come out of the
+            // merge, carrying the state written last.
+            let local = store
+                .get(position)
+                .expect("find_same only names live comments");
+            let merged = reconcile(local, &remote, remote_authoritative);
+            if merged == *local {
+                // Nothing newer on the other side: leave the comment where it
+                // is, so a merge that changes nothing does not reorder the store.
+                continue;
+            }
+            store.take(position);
+            remote = merged;
+        }
+        if let Some(position) = store.find_id(remote.id) {
+            if remote_authoritative {
+                let id = store.next_id();
+                store.renumber(position, id);
+            } else {
+                remote.id = store.next_id();
+            }
+        }
+        store.push(remote);
+        changed = true;
+    }
+    (store.into_comments(), changed)
+}
+
 /// Reconcile the two copies of one comment.
 ///
 /// A comment is one record on both sides ([`CommentIdentity`]), and every command
-/// that changes it - [`CommentStore::add`], `resolve`, `clear` - writes a newer
-/// `updated_at`. Which state was written last is therefore what the merge has to
-/// answer; it cannot be answered by letting one whole copy win:
+/// that changes it - [`CommentStore::add`], `resolve`, `clear`, `restore` - writes a
+/// newer `updated_at` and records who wrote it ([`Comment::updated_by`]). Which
+/// state was written last is therefore what the merge has to answer; it cannot be
+/// answered by letting one whole copy win:
 ///
 /// - keeping the remote copy reverts a local `resolve`/`clear` that has not been
 ///   pushed yet, which is what a `fetch` (or a `pull` without `--rebase`) does
@@ -272,21 +378,27 @@ impl CommentStore {
 ///   already wrote, so the same comment is reviewed twice and the second
 ///   resolution overwrites the first conclusion on the server.
 ///
-/// The copy written last decides the fields the two sides disagree about; the
-/// conclusion of a `resolve` is taken from that copy, and a tie (the stamps have
-/// second resolution) keeps the local one. `resolved` and `deleted` are one-way -
-/// no command un-resolves or un-clears a comment - so the merged record keeps them
-/// when *either* copy has them, even when the other copy is newer as a whole: a
-/// `resolve` that has not been pushed is not undone by a newer unresolved copy, and
-/// a tombstone is not resurrected by one.
+/// The copy written last decides the fields the two sides disagree about, and the
+/// merged record carries that copy's `updated_by`: the state that won the merge can
+/// be attributed to the agent or workspace that wrote it. A tie (the stamps have
+/// second resolution) keeps the local one.
+///
+/// `resolved` is one-way: no command un-resolves a comment, so a resolution either
+/// side wrote is kept even when the other copy is newer as a whole. `deleted` is
+/// not one-way - [`CommentStore::restore`] writes the live state - so it follows the
+/// copy written last, and a tombstone is overridden by a newer write instead of
+/// surviving every merge for ever. The one exception is a tie: two workspaces can
+/// clear and restore in the same second, and the tombstone is the state whose loss is
+/// invisible (a cleared comment would simply be listed again), so an equal stamp
+/// keeps it.
 ///
 /// `remote_id_wins` is the id half of the same question and has its own answer:
-/// the server assigns ids (`CommentStore`'s push answer), so its copy carries the
-/// id the two sides converge on when it is the authoritative one.
+/// the server assigns ids (`CommentStore`'s push answer), so its copy carries the id
+/// the two sides converge on when it is the authoritative one.
 fn reconcile(local: &Comment, remote: &Comment, remote_id_wins: bool) -> Comment {
     let id = if remote_id_wins { remote.id } else { local.id };
     // Timestamps have second resolution, so equal stamps are not "no news": a tie
-    // keeps the local copy, and the one-way states below still come through.
+    // keeps the local copy.
     let (newest, older) = if remote.updated_at > local.updated_at {
         (remote, local)
     } else {
@@ -295,6 +407,15 @@ fn reconcile(local: &Comment, remote: &Comment, remote_id_wins: bool) -> Comment
     let resolved = if newest.resolved {
         Some(newest)
     } else if older.resolved {
+        Some(older)
+    } else {
+        None
+    };
+    // The tombstone, and the writer of it: the newest copy when it is the one that
+    // cleared the comment, otherwise the older copy whose clear a tie keeps.
+    let tombstone = if newest.deleted {
+        Some(newest)
+    } else if older.deleted && remote.updated_at == local.updated_at {
         Some(older)
     } else {
         None
@@ -308,7 +429,10 @@ fn reconcile(local: &Comment, remote: &Comment, remote_id_wins: bool) -> Comment
         resolved_by: resolved
             .map(|comment| comment.resolved_by.clone())
             .unwrap_or_default(),
-        deleted: newest.deleted || older.deleted,
+        deleted: tombstone.is_some(),
+        updated_by: tombstone
+            .map(|comment| comment.updated_by.clone())
+            .unwrap_or_else(|| newest.updated_by.clone()),
         updated_at: newest.updated_at,
         ..newest.clone()
     }
@@ -513,6 +637,7 @@ fn encode_comments(comments: &[Comment]) -> Vec<u8> {
         writer.u64(comment.created_at as u64);
         writer.u64(comment.updated_at as u64);
         writer.u8(u8::from(comment.deleted));
+        writer.text(&comment.updated_by);
     }
     writer.finish()
 }
@@ -532,6 +657,7 @@ fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     // count the remaining bytes cannot hold.
     let count = reader.bounded_count(26)?;
     let mut comments = Vec::with_capacity(count);
+    let read_at = now();
     for _ in 0..count {
         let id = reader.u64()?;
         let branch = if version >= 4 {
@@ -539,22 +665,78 @@ fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
         } else {
             String::new()
         };
+        let target = reader.text()?;
+        let body = reader.text()?;
+        let conclusion = reader.text()?;
+        let resolved_by = reader.text()?;
+        let resolved = reader.u8()? != 0;
+        let created_by = reader.text()?;
+        let created_at = reader.u64()? as i64;
+        let updated_at = reader.u64()? as i64;
+        let deleted = version >= 5 && reader.u8()? != 0;
+        let updated_by = if version >= 6 {
+            reader.text()?
+        } else if deleted || updated_at != created_at {
+            // Older stores did not record who wrote the state: a change was
+            // written by someone the record does not name.
+            String::new()
+        } else {
+            created_by.clone()
+        };
         comments.push(Comment {
             id,
             branch,
-            target: reader.text()?,
-            body: reader.text()?,
-            conclusion: reader.text()?,
-            resolved_by: reader.text()?,
-            resolved: reader.u8()? != 0,
-            created_by: reader.text()?,
-            created_at: reader.u64()? as i64,
-            updated_at: reader.u64()? as i64,
-            deleted: version >= 5 && reader.u8()? != 0,
+            target,
+            body,
+            conclusion,
+            resolved_by,
+            resolved,
+            created_by,
+            created_at,
+            updated_at,
+            updated_by,
+            deleted,
         });
     }
     reader.finish()?;
-    Ok(comments)
+    Ok(comments
+        .into_iter()
+        .map(|comment| comment.sanitized(read_at))
+        .collect())
+}
+
+/// A timestamp a comment claims, read as a claim about a time.
+///
+/// The value arrives from another end, so it is bounded before it becomes a
+/// judgement: a stamp before the epoch is read as the epoch, a stamp ahead of this
+/// machine's clock by more than [`MAX_CLOCK_SKEW`] is read as that boundary, and an
+/// update that predates its own creation is read as the creation. What is left is a
+/// time that could have happened - never one that wins every merge for ever
+/// ([`MAX_CLOCK_SKEW`]).
+fn sane_stamp(stamp: i64, floor: i64, read_at: i64) -> i64 {
+    stamp.clamp(floor, read_at.saturating_add(MAX_CLOCK_SKEW))
+}
+
+impl Comment {
+    /// The record with every timestamp it claims bounded by what could have
+    /// happened ([`sane_stamp`]).
+    fn sanitized(mut self, read_at: i64) -> Comment {
+        self.created_at = sane_stamp(self.created_at, 0, read_at);
+        self.updated_at = sane_stamp(self.updated_at, self.created_at, read_at);
+        self
+    }
+}
+
+/// The stamp a change writes: now, or one second after the state it replaces.
+///
+/// The stamps have second resolution, and a change can happen in the same second as
+/// the state it replaces - the common case of a script that resolves and restores,
+/// or of two workspaces writing at once. A change has to be newer than what it
+/// replaces, or the merge would read it as "nothing newer on the other side" and
+/// keep the state it was meant to override; taking one more second is what makes
+/// "written last" true for a change made inside one second.
+fn next_stamp(previous: i64) -> i64 {
+    now().max(previous.saturating_add(1))
 }
 
 fn now() -> i64 {
@@ -589,6 +771,11 @@ mod tests {
             created_by: "reviewer".to_owned(),
             created_at: 1,
             updated_at: 1,
+            updated_by: if resolved {
+                "agent".to_owned()
+            } else {
+                "reviewer".to_owned()
+            },
             deleted: false,
         }
     }
@@ -656,21 +843,24 @@ mod tests {
         assert_eq!(merged.resolved_by, "other-agent");
     }
 
-    /// `clear` is a tombstone and no command undoes it, so it travels in both
-    /// directions whatever the stamps say: the clear that happened later wins over
-    /// an older resolve, and the clear that happened earlier is not resurrected by
-    /// a newer copy of the comment.
+    /// A clear is the state written last, like every other field, so it travels in
+    /// both directions - and a newer write over it is what takes it back. A
+    /// tombstone that could not be overridden would be a permanent state no command
+    /// repairs, which is what an accidental `clear` - or one another workspace
+    /// wrote - must not be.
     #[test]
-    fn a_clear_on_either_side_survives_the_merge() {
+    fn the_state_written_last_decides_whether_a_comment_is_cleared() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
+        // A clear written here after the copy the other side has: it survives the
+        // older copy.
         let mut cleared = comment(1, "shared", false);
         cleared.updated_at = 5;
         cleared.deleted = true;
+        cleared.updated_by = "reviewer".to_owned();
         store.save(&[cleared]).unwrap();
-
         let mut stale = comment(1, "shared", false);
-        stale.updated_at = 6;
+        stale.updated_at = 4;
         let merged =
             decode_comments(&store.merge(&encode_comments(&[stale]), true).unwrap()).unwrap();
         assert!(
@@ -679,7 +869,7 @@ mod tests {
                 .find(|comment| comment.id == 1)
                 .unwrap()
                 .deleted,
-            "a clear was reverted by a newer copy: {merged:?}"
+            "a clear was reverted by an older copy: {merged:?}"
         );
 
         // The reverse: a clear the other side wrote after this copy.
@@ -699,6 +889,108 @@ mod tests {
                 .deleted,
             "a clear written elsewhere was dropped: {merged:?}"
         );
+
+        // A live copy written after the tombstone wins, and the writer of that
+        // state is the one the merged record names: this is the restore path of a
+        // comment another workspace cleared.
+        let mut restored = comment(1, "shared", false);
+        restored.updated_at = 7;
+        restored.updated_by = "developer".to_owned();
+        let merged =
+            decode_comments(&store.merge(&encode_comments(&[restored]), true).unwrap()).unwrap();
+        let merged = merged.iter().find(|comment| comment.id == 1).unwrap();
+        assert!(
+            !merged.deleted,
+            "a tombstone was not overridden: {merged:?}"
+        );
+        assert_eq!(merged.updated_by, "developer");
+    }
+
+    /// A change writes a stamp strictly after the state it replaces, so a restore
+    /// made in the same second as the clear still wins instead of tying with it.
+    #[test]
+    fn a_restore_in_the_same_second_is_still_newer_than_the_clear() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let added = store
+            .add("main", "technical/app", "needs work", "reviewer")
+            .unwrap();
+        store
+            .clear("main", Some("technical/app"), "reviewer")
+            .unwrap();
+        let restored = store.restore(added.id, "developer").unwrap();
+        assert!(!restored.deleted);
+        assert!(restored.updated_at > added.updated_at);
+        assert_eq!(restored.updated_by, "developer");
+        // The clear is not in the table any more, and neither is a shadow of it:
+        // the set of comments this store lists is the restored one.
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .iter()
+                .any(|comment| comment.id == added.id && !comment.deleted)
+        );
+    }
+
+    /// A stamp from another end is a claim about a time, not a number that wins for
+    /// ever: a copy stamped `i64::MAX` - a buggy clock, an old binary, a hand-made
+    /// payload - is read at the local clock plus [`MAX_CLOCK_SKEW`], so a later
+    /// write here can still be the newer one.
+    #[test]
+    fn an_impossible_stamp_cannot_win_every_merge() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(1, "shared", false);
+        store.save(std::slice::from_ref(&local)).unwrap();
+
+        let mut pinned = comment(1, "shared", true);
+        pinned.updated_at = i64::MAX;
+        store.merge(&encode_comments(&[pinned]), true).unwrap();
+        let after_pin = store.load().unwrap();
+        let pinned = after_pin.first().unwrap();
+        assert!(pinned.updated_at <= now() + MAX_CLOCK_SKEW);
+
+        // A write after that is newer, and the merge keeps it.
+        let resolved = store.resolve(1, "已修复", "developer").unwrap();
+        assert!(resolved.updated_at > pinned.updated_at);
+        let mut remote_older = comment(1, "shared", false);
+        remote_older.updated_at = pinned.updated_at;
+        store
+            .merge(&encode_comments(&[remote_older]), true)
+            .unwrap();
+        assert!(
+            store.load().unwrap()[0].resolved,
+            "a newer local write lost to a stamp written before it"
+        );
+    }
+
+    /// A merge that changes nothing publishes nothing: no writer lock is taken (so a
+    /// read-only checkout can import a store it already has), and the file is not
+    /// rewritten.
+    #[test]
+    fn a_merge_that_changes_nothing_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let added = store
+            .add("main", "technical/app", "needs work", "reviewer")
+            .unwrap();
+        let before = fs::metadata(&store.path).unwrap().modified().unwrap();
+        // A read-only checkout: the writer lock cannot even be created.
+        let mut permissions = fs::metadata(&store.path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&store.path, permissions).unwrap();
+        let mut lock_permissions = fs::metadata(&store.lock).unwrap().permissions();
+        lock_permissions.set_readonly(true);
+        fs::set_permissions(&store.lock, lock_permissions).unwrap();
+        let directory = fs::metadata(temp.path()).unwrap().permissions();
+        fs::set_permissions(temp.path(), directory).unwrap();
+
+        let bytes = encode_comments(std::slice::from_ref(&added));
+        let merged = store.merge(&bytes, true).unwrap();
+        assert_eq!(merged, bytes);
+        let after = fs::metadata(&store.path).unwrap().modified().unwrap();
+        assert_eq!(before, after, "a zero-change merge rewrote the store");
     }
 
     /// Pre-index merge implementation, kept as the reference for the indexed
@@ -755,8 +1047,10 @@ mod tests {
             comment.branch = ["main", "topic"][(self.next() % 2) as usize].to_owned();
             comment.created_at = (self.next() % 2) as i64 + 1;
             // The stamps decide which copy of a comment survives, so they have to
-            // vary - newer, older and equal stamps all have to be compared.
-            comment.updated_at = (self.next() % 4) as i64;
+            // vary - newer, older and equal stamps all have to be compared. They
+            // are kept at or after the creation, which is what a store can hold:
+            // a stamp written before its own creation is clamped on the way in.
+            comment.updated_at = comment.created_at + (self.next() % 4) as i64;
             comment.deleted = self.next().is_multiple_of(5);
             comment
         }
@@ -823,11 +1117,11 @@ mod tests {
         assert_eq!(kept.conclusion, "已完成");
     }
 
-    /// The merge never drops a state the comments carried: whichever side wrote
-    /// `resolved` or `deleted`, the merged store still has it - for every
-    /// combination of stamps, duplicates and repeated incoming snapshots.
+    /// The merge never drops a `resolved` state: no command un-resolves a comment,
+    /// so whichever side wrote it, it is in the merged store - for every combination
+    /// of stamps, duplicates and repeated incoming snapshots.
     #[test]
-    fn a_merge_never_drops_a_resolved_or_cleared_state() {
+    fn a_merge_never_drops_a_resolved_state() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
         let mut generator = Generator(11);
@@ -848,25 +1142,18 @@ mod tests {
                 .unwrap();
                 for remote in &incoming {
                     let carried = local.iter().chain(incoming.iter());
-                    let kept = merged.iter();
-                    for state in [
-                        (|comment: &Comment| comment.resolved) as fn(&Comment) -> bool,
-                        |comment: &Comment| comment.deleted,
-                    ] {
-                        let before = carried
-                            .clone()
-                            .filter(|comment| same_comment(comment, remote))
-                            .any(state);
-                        let after = kept
-                            .clone()
-                            .filter(|comment| same_comment(comment, remote))
-                            .any(state);
-                        assert_eq!(
-                            after, before,
-                            "a merge dropped a state: local {local:?} incoming {incoming:?} \
-                             merged {merged:?} authoritative {remote_authoritative}"
-                        );
-                    }
+                    let before = carried
+                        .filter(|comment| same_comment(comment, remote))
+                        .any(|comment| comment.resolved);
+                    let after = merged
+                        .iter()
+                        .filter(|comment| same_comment(comment, remote))
+                        .any(|comment| comment.resolved);
+                    assert_eq!(
+                        after, before,
+                        "a merge dropped a resolve: local {local:?} incoming {incoming:?} \
+                         merged {merged:?} authoritative {remote_authoritative}"
+                    );
                 }
             }
         }

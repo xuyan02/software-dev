@@ -1121,7 +1121,7 @@ concept/requirement/agent/relations#a1b2c3d4
 
 ```text
 CMT1
-version: u8 = 5
+version: u8 = 6
 count: u32
 record:
   id: u64
@@ -1135,6 +1135,7 @@ record:
   created_at: i64
   updated_at: i64
   deleted: u8           // clear 后保留的删除标记
+  updated_by: text      // 写下 updated_at 那份状态的智能体
 ```
 
 - `id` 在一个评论存储内唯一，push/fetch 时由服务端解决跨工作区冲突；
@@ -1150,13 +1151,27 @@ record:
   只让远端整条覆盖本地，会在评审中途的 `fetch`（`agent-runtime` 每个阶段准备都会跑）把尚未
   push 的 resolve/clear 与结论换回旧状态；只让本地整条保留，则别的 workspace 已经写下的
   resolve/clear 永远进不来，本地把已关闭的评论当成未解决再评一遍，并把对方写的结论覆盖掉；
-- `resolved` 与 `deleted` 是单向的（没有命令取消解决或取消删除），因此合并后只要任一侧写过，
-  这个状态就一定留下：即便另一侧那份整体更新，也不会把已解决的评论改回未解决、把 tombstone
-  复活；
+- `resolved` 是单向的（没有命令取消解决），所以合并后只要任一侧写过，这个状态就一定留下：
+  另一侧那份整体更新也不会把已解决的评论改回未解决；
+- `deleted` 不是单向的：它和结论、`resolved_by` 一样取后写入的那份，`arche comment restore <id>`
+  就是一次更新的写入（时间戳严格大于 tombstone，见下），因此一次误 `clear`（本地的、或别的
+  workspace 合并进来的）可以被更新的写入撤销，而不是永久抹掉一条评审意见。唯一例外是时间戳
+  相同：秒级时间戳下两个 workspace 可能在同一秒写入，而丢掉 tombstone 是看不出来的（被清掉的
+  评论会重新出现在 `list` 里），所以平手时保留 tombstone；
+- `updated_at` 来自另一端，按「对某个时间的声明」读取而不是按「决定未来的数字」读取：早于
+  epoch 或早于 `created_at` 的戳被夹到边界，超前本地时钟超过 `MAX_CLOCK_SKEW`（5 分钟）的戳
+  夹到该边界，所以一个写坏时钟或用 `i64::MAX` 拼出来的副本可以赢过几分钟，不能永远赢过所有
+  后续写入；
+- 每条记录的 `updated_by` 是写下 `updated_at` 那份状态的智能体，合并时随胜出的那份一起走：
+  合并结果因此可以归因到写它的智能体（谁 resolve、谁 clear、谁 restore），而不是只看到一个
+  无法追溯的状态；
+- 合并结果与磁盘内容相同就不写：没有变更的 `fetch`（`agent-runtime` 每个阶段准备都会跑）不取
+  `.arche/comments.lock` 的排他锁、不 encode/fsync/rename，只读检出上的 `import` 也不会因为
+  要写而失败；有变更时才进入「读 → 改 → 写」；
 - 合并同时用于 push 回答的回写：回答是客户端导出那一刻的服务端快照，在这之后本地写下的
   resolve/clear 不在里面，整表替换会让它同时从服务端和本地消失；合并则把本地更新的状态留在
   本地，随下一次 push 上传；
-- `clear` 把评论标记为 deleted 而不是物理删除，删除标记随 push/fetch 同步，合并请求门禁看到的是未删除评论数。
+- `clear` 把评论标记为 deleted 而不是物理删除，删除标记随 push/fetch 同步，合并请求门禁看到的是未删除评论数；`restore` 是它的反向命令，写一份更新的状态，随下一次 push 同步。
 
 ### 11.2 规则
 
@@ -1435,8 +1450,16 @@ POST /<repo>/push
 （HTTP `404` + `branch not found`，stdio `ERR branch not found`），与 ref 清单
 把这种分支当作不存在一致，两者都不是一次失败的 pull。
 
-页是按需计算的：每一页请求都由对端按当时的仓库现算，游标又只是「对端清单里的一个位置」，
-所以若干页只在对端清单的依据没变时才算同一份清单。分支清单的依据是这个分支的 tip
+清单由对端按「仓库内容版本」缓存：三个记录树（`objects/`、`symbols/`、`commits/`）和
+`packs/` 的目录时间戳（记录只以新增、删除、rename 进目录的方式变化，都会改这个戳），
+分支清单再加上该分支的 tip。第一页算一次整份清单，后续页是同一份结果的切片，所以一次传输的
+代价是 O(记录数) + O(页数)，而不是页数乘以记录数——否则页数随仓库规模增长，同一次 clone 会让
+服务端把整条历史与所有 pack 索引重算页数次，这正是分页要避免的。仓库变了（记录树或 tip 的
+版本变了）才重算；版本在计算前后不一致时这次结果不缓存，下次请求按新版本重算。缓存条目按
+仓库数有界（`crate::listing`）。
+
+游标只是「对端清单里的一个位置」，所以若干页只在对端清单的依据没变时才算同一份清单。
+分支清单的依据是这个分支的 tip
 （`Repository::branch_record_files` 走该分支的父链和这些提交快照里的 object）：分支在传输
 过程中被 `arche push --force` 改写到另一个提交（不是后代）时，下一页就会按新历史生成，旧历史
 里排在已读位置之后的名字一页都不会出现——既不会被请求，也不会回答「不存在」，而 `complete`
@@ -1785,7 +1808,8 @@ arche concept check
 arche comment add <target> <text>
 arche comment resolve <id> --conclusion <text> --agent <agent>
 arche comment list [<target>] [--subtree] [--open] [--format text|json]
-arche comment clear
+arche comment clear [<target>] [--agent <agent>]
+arche comment restore <id> [--agent <agent>]
 arche comment check
 ```
 

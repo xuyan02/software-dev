@@ -1,0 +1,881 @@
+//! The read-only source Git checkout a repository can carry.
+//!
+//! An Arche repository can name a source Git URL (`arche init --source`, a clone of a
+//! project that has one). The commands under `arche source` synchronise that checkout:
+//! they run `git`, manage `source.git`/the worktree under `.arche`, write the exclude
+//! list that keeps `.arche` itself out of the checkout, and turn the Git tree into
+//! objects of the repository.
+//!
+//! This is a subsystem of its own, with its own failure modes (a missing `git`, a
+//! dirty worktree, a renamed file the sync has to follow) and its own external
+//! process. It reads and writes the object graph, but nothing here is about the
+//! object graph's rules: that is why it lives here and not with the store, the
+//! snapshots or the maintenance locks of the repository itself.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::Ordering;
+
+use anyhow::{Context, Result, bail};
+
+use super::{
+    DocFieldValue, Repository, WORKTREE_COUNTER, doc_fields, git_commit_hex, object_file,
+    object_source_path, parent_path, parse_git_commit, run_git,
+};
+use crate::hash::{GitCommit, ObjectHash, SymbolHash};
+use crate::object::{Object, ObjectList, TechnicalDirectory, TechnicalFile};
+use crate::snapshot::{Snapshot, SnapshotName};
+use crate::source::SourcePath;
+
+impl Repository {
+    pub fn source_fetch(&self) -> Result<()> {
+        let url = self.source_url().context("repository has no source URL")?;
+        let root_git = self.root().join(".git");
+        if root_git.is_dir() {
+            self.set_source_origin(url)?;
+            self.fetch_source_refs()?;
+            self.ensure_source_exclude()?;
+            return Ok(());
+        }
+        if root_git.is_file() {
+            self.migrate_linked_source(url)?;
+            return Ok(());
+        }
+        self.init_normal_source(url)?;
+        let _ = fs::remove_dir_all(self.source_cache());
+        Ok(())
+    }
+
+    fn init_normal_source(&self, url: &str) -> Result<()> {
+        let mut command = Command::new("git");
+        command.arg("init").arg("--quiet").arg(self.root());
+        run_git(command, "init source")?;
+        self.set_source_origin(url)?;
+        self.fetch_source_refs()?;
+        self.checkout_source_default()?;
+        self.ensure_source_exclude()?;
+        Ok(())
+    }
+
+    fn set_source_origin(&self, url: &str) -> Result<()> {
+        if url.trim().is_empty() {
+            bail!("source URL must not be empty");
+        }
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(self.root())
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .context("read source remote")?;
+        let has_origin = output.status.success();
+        let current = String::from_utf8_lossy(&output.stdout);
+        let mut command = Command::new("git");
+        command.arg("-C").arg(self.root()).args(["remote"]);
+        if has_origin {
+            if current.trim() == url {
+                return Ok(());
+            }
+            command.args(["set-url", "origin", url]);
+        } else {
+            command.args(["add", "origin", url]);
+        }
+        run_git(command, "configure source remote")
+    }
+
+    fn fetch_source_refs(&self) -> Result<()> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(self.root()).args([
+            "fetch",
+            "--prune",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        run_git(command, "fetch source")
+    }
+
+    fn checkout_source_default(&self) -> Result<()> {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(self.root())
+            .args(["remote", "set-head", "origin", "--auto"])
+            .output();
+        let branch = self
+            .source_git_text(
+                self.root(),
+                ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            )
+            .ok()
+            .and_then(|value| value.trim().strip_prefix("origin/").map(str::to_owned))
+            .or_else(|| {
+                self.source_git_text(
+                    self.root(),
+                    [
+                        "for-each-ref",
+                        "--format=%(refname:short)",
+                        "refs/remotes/origin",
+                    ],
+                )
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|line| *line != "origin/HEAD")
+                        .and_then(|line| line.strip_prefix("origin/"))
+                        .map(str::to_owned)
+                })
+            });
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        let mut command = Command::new("git");
+        command.arg("-C").arg(self.root()).args([
+            "checkout",
+            "-B",
+            &branch,
+            &format!("origin/{branch}"),
+        ]);
+        run_git(command, "checkout source")
+    }
+
+    fn migrate_linked_source(&self, url: &str) -> Result<()> {
+        let root_git = self.root().join(".git");
+        let dirty = self.source_git_text(self.root(), ["status", "--porcelain"])?;
+        if !dirty.trim().is_empty() {
+            bail!(
+                "source worktree has uncommitted changes; commit or discard them before migration"
+            );
+        }
+        let head = self
+            .source_git_text(self.root(), ["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned();
+        fs::remove_file(&root_git)?;
+        self.init_normal_source(url)?;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(self.root())
+            .args(["reset", "--hard", &head]);
+        run_git(command, "restore source commit")?;
+        let _ = fs::remove_dir_all(self.source_cache());
+        self.ensure_source_exclude()?;
+        Ok(())
+    }
+
+    pub fn source_worktree(&self) -> Result<PathBuf> {
+        let root_git = self.root().join(".git");
+        if root_git.is_dir() {
+            self.ensure_source_exclude()?;
+            return Ok(self.root().to_path_buf());
+        }
+        if root_git.is_file() {
+            let text = fs::read_to_string(&root_git)
+                .with_context(|| format!("read {}", root_git.display()))?;
+            if !text.contains(".arche/source.git/worktrees/root") {
+                bail!("workspace root has a different .git pointer");
+            }
+            self.ensure_source_exclude()?;
+            return Ok(self.root().to_path_buf());
+        }
+        let cache = self.source_cache();
+        if !cache.join("HEAD").is_file() {
+            bail!("source repository is missing; run `arche source fetch`");
+        }
+        let commit = self.source_git_text(&cache, ["rev-parse", "HEAD"])?;
+        let commit = commit.trim();
+        let parent = self
+            .root()
+            .parent()
+            .context("workspace root has no parent")?
+            .to_path_buf();
+        let temp = parent.join(format!(
+            ".arche-worktree-{}-{}",
+            std::process::id(),
+            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if temp.exists() {
+            fs::remove_dir_all(&temp)?;
+        }
+        let mut command = Command::new("git");
+        command
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
+            ])
+            .arg("--git-dir")
+            .arg(&cache)
+            .args(["worktree", "add", "--detach", "--force"])
+            .arg(&temp)
+            .arg(commit);
+        if let Err(error) = run_git(command, "create source worktree") {
+            let _ = fs::remove_dir_all(&temp);
+            return Err(error);
+        }
+        if temp.join(".arche").exists() {
+            let _ = fs::remove_dir_all(&temp);
+            bail!("source repository contains a .arche directory");
+        }
+        let gitfile = fs::read_to_string(temp.join(".git"))?;
+        let admin = gitfile
+            .trim()
+            .strip_prefix("gitdir: ")
+            .map(PathBuf::from)
+            .context("source worktree has no gitdir pointer")?;
+        for entry in fs::read_dir(&temp)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let target = self.root().join(entry.file_name());
+            if target.exists() {
+                let _ = fs::remove_dir_all(&temp);
+                bail!(
+                    "source file collides with workspace data: {}",
+                    target.display()
+                );
+            }
+            fs::rename(entry.path(), target)?;
+        }
+        let worktrees = cache.join("worktrees");
+        let final_admin = worktrees.join("root");
+        if final_admin.exists() {
+            fs::remove_dir_all(&final_admin)?;
+        }
+        fs::create_dir_all(&worktrees)?;
+        fs::rename(&admin, &final_admin)?;
+        fs::write(root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
+        fs::write(final_admin.join("gitdir"), "../../../.git\n")?;
+        let _ = fs::remove_dir_all(&temp);
+        self.ensure_source_exclude()?;
+        Ok(self.root().to_path_buf())
+    }
+
+    pub fn source_checkout(&self, git_ref: &str) -> Result<()> {
+        if git_ref.trim().is_empty() || git_ref.starts_with('-') || git_ref.contains('\0') {
+            bail!("invalid git ref");
+        }
+        let worktree = self.source_worktree()?;
+        let dirty = self.source_git_text(&worktree, ["status", "--porcelain"])?;
+        if !dirty.trim().is_empty() {
+            bail!("source worktree has uncommitted changes");
+        }
+        let ref_text = git_ref.trim();
+        let commit = self
+            .source_git_text(
+                &worktree,
+                [
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/remotes/origin/{ref_text}^{{commit}}"),
+                ],
+            )
+            .or_else(|_| {
+                self.source_git_text(
+                    &worktree,
+                    ["rev-parse", "--verify", &format!("{ref_text}^{{commit}}")],
+                )
+            })?;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&worktree)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
+            ])
+            .args(["checkout", "--force", "--detach", commit.trim()]);
+        run_git(command, "checkout source")?;
+        Ok(())
+    }
+
+    pub fn source_status(&self) -> Result<String> {
+        let root_git = self.root().join(".git");
+        if !root_git.is_dir() && !root_git.is_file() {
+            return Ok("no source worktree\n".to_owned());
+        }
+        self.source_git_text(self.root(), ["status", "--porcelain"])
+    }
+
+    fn sync_directories(
+        &self,
+        snapshot: &mut Snapshot,
+        dir_paths: &BTreeSet<String>,
+    ) -> Result<usize> {
+        let technical = self.intern("technical")?;
+        let root_list_qname = self.intern("technical/directory")?;
+        let mut positions = HashMap::new();
+        let prefix = "technical/directory/";
+        for (qname, hash) in snapshot.entries().to_vec() {
+            let text = self.resolve(qname)?;
+            if !text.starts_with(prefix) {
+                continue;
+            }
+            if let Object::TechnicalDirectory(value) = self.read(hash)? {
+                positions.insert(text[prefix.len()..].to_owned(), value.position);
+            }
+            snapshot.remove(qname);
+        }
+
+        let mut dir_hashes = HashMap::new();
+        for path in dir_paths {
+            let qname = self.intern(&format!("technical/directory/{path}"))?;
+            let parent = match parent_path(path) {
+                Some(parent) => self.intern(&format!("technical/directory/{parent}"))?,
+                None => technical,
+            };
+            let position = positions.get(path).copied().unwrap_or(ObjectHash::ZERO);
+            let object = Object::TechnicalDirectory(TechnicalDirectory {
+                qname,
+                name: self.intern(path.rsplit('/').next().unwrap_or(path))?,
+                parent,
+                source: SourcePath {
+                    path: self.intern(path)?,
+                },
+                children: ObjectHash::ZERO,
+                position,
+            });
+            let hash = self.save_object(&object)?;
+            snapshot.insert(qname, hash);
+            dir_hashes.insert(path.clone(), (qname, hash));
+        }
+
+        for path in dir_paths {
+            let children = dir_paths
+                .iter()
+                .filter(|child| parent_path(child) == Some(path.as_str()))
+                .filter_map(|child| dir_hashes.get(child).map(|(_, hash)| *hash))
+                .collect::<Vec<_>>();
+            if children.is_empty() {
+                continue;
+            }
+            let (dir_qname, dir_hash) = dir_hashes[path];
+            let list_qname = self.intern(&format!("{}/children", self.resolve(dir_qname)?))?;
+            let list = Object::ObjectList(ObjectList {
+                qname: list_qname,
+                name: self.intern("children")?,
+                parent: dir_qname,
+                items: children,
+            });
+            let list_hash = self.save_object(&list)?;
+            snapshot.insert(list_qname, list_hash);
+            let mut directory = self.read(dir_hash)?;
+            if let Object::TechnicalDirectory(value) = &mut directory {
+                value.children = list_hash;
+            }
+            let hash = self.save_object(&directory)?;
+            snapshot.insert(dir_qname, hash);
+            dir_hashes.insert(path.clone(), (dir_qname, hash));
+        }
+
+        let roots = dir_paths
+            .iter()
+            .filter(|path| parent_path(path).is_none())
+            .filter_map(|path| dir_hashes.get(path).map(|(_, hash)| *hash))
+            .collect::<Vec<_>>();
+        let root_list = Object::ObjectList(ObjectList {
+            qname: root_list_qname,
+            name: self.intern("directory")?,
+            parent: technical,
+            items: roots,
+        });
+        let root_list_hash = self.save_object(&root_list)?;
+        snapshot.insert(root_list_qname, root_list_hash);
+        if let Some(root_hash) = snapshot.get(technical) {
+            let mut root = self.read(root_hash)?;
+            if let Object::TechnicalRoot(value) = &mut root {
+                value.directory = root_list_hash;
+            }
+            let hash = self.save_object(&root)?;
+            snapshot.insert(technical, hash);
+        }
+        Ok(dir_hashes.len())
+    }
+
+    /// Tracked files in the current source checkout.
+    pub fn source_ls(&self) -> Result<Vec<String>> {
+        let worktree = self.source_worktree()?;
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["ls-files", "-z"])
+            .output()
+            .context("list source files")?;
+        if !output.status.success() {
+            bail!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let mut files = String::from_utf8(output.stdout)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Read one tracked file from the current source checkout.
+    pub fn source_cat(&self, path: &str) -> Result<String> {
+        let relative = Path::new(path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            bail!("invalid source path: {path}");
+        }
+        let worktree = self.source_worktree()?;
+        let full = worktree.join(relative);
+        fs::read_to_string(&full).with_context(|| format!("read source file {}", full.display()))
+    }
+
+    pub fn source_sync(&self) -> Result<usize> {
+        let _ = self.source_worktree()?;
+        let output = self.source_git_bytes(self.root(), ["ls-files", "-z"])?;
+        let mut snapshot = self.editable_worktree_snapshot()?;
+        let files_qname = self.intern("technical/file")?;
+        let files_hash = snapshot
+            .get(files_qname)
+            .context("technical/file list not found")?;
+        let mut file_list = match self.read(files_hash)? {
+            Object::ObjectList(value) => value,
+            other => bail!("technical/file is {}", other.kind().name()),
+        };
+        let root_symbol = self.intern("root")?;
+        let base_commit = snapshot
+            .get(root_symbol)
+            .and_then(|hash| self.read(hash).ok())
+            .and_then(|object| match object {
+                Object::Root(value) => Some(value.source_commit),
+                _ => None,
+            })
+            .unwrap_or(GitCommit::ZERO);
+        let head_commit = self.source_head_commit()?;
+        let renames = if base_commit.is_zero() || base_commit == head_commit {
+            HashMap::new()
+        } else {
+            self.source_renames(base_commit, head_commit)?
+        };
+
+        let mut tracked = BTreeSet::new();
+        for chunk in output.split(|byte| *byte == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let path = std::str::from_utf8(chunk)?;
+            if path.starts_with(".arche/") || path == ".arche" {
+                continue;
+            }
+            tracked.insert(path.to_owned());
+        }
+
+        let mut dir_paths = BTreeSet::new();
+        for path in &tracked {
+            let mut parent = parent_path(path);
+            while let Some(dir) = parent {
+                dir_paths.insert(dir.to_owned());
+                parent = parent_path(dir);
+            }
+        }
+        self.sync_directories(&mut snapshot, &dir_paths)?;
+
+        let mut removed = 0;
+        for (qname, hash) in snapshot.entries().to_vec() {
+            let Ok(Object::TechnicalFile(file)) = self.read(hash) else {
+                continue;
+            };
+            let path = self.resolve(file.source.path)?;
+            if !tracked.contains(&path) {
+                file_list.items.retain(|item| *item != hash);
+                snapshot.remove(qname);
+                removed += 1;
+            }
+        }
+
+        let mut count = 0;
+        for path in &tracked {
+            let qname_text = format!("technical/file/{path}");
+            let qname = self.intern(&qname_text)?;
+            let source_path = self.intern(path)?;
+            let renamed_from = renames.get(path);
+            let mut position = match snapshot.get(qname).and_then(|hash| self.read(hash).ok()) {
+                Some(Object::TechnicalFile(value)) => value.position,
+                _ => ObjectHash::ZERO,
+            };
+            if position.is_zero()
+                && let Some(old_path) = renamed_from
+            {
+                let old_qname = self.intern(&format!("technical/file/{old_path}"))?;
+                if let Some(old_hash) = snapshot.get(old_qname)
+                    && let Object::TechnicalFile(old) = self.read(old_hash)?
+                {
+                    position = old.position;
+                    file_list.items.retain(|item| *item != old_hash);
+                    snapshot.remove(old_qname);
+                }
+            }
+            let file = Object::TechnicalFile(TechnicalFile {
+                qname,
+                name: self.intern(path.rsplit('/').next().unwrap_or(path))?,
+                parent: files_qname,
+                source: SourcePath { path: source_path },
+                entities: ObjectHash::ZERO,
+                position,
+            });
+            let hash = self.save_object(&file)?;
+            if let Some(old) = snapshot.get(qname) {
+                file_list.items.retain(|item| *item != old);
+            }
+            if !file_list.items.contains(&hash) {
+                file_list.items.push(hash);
+            }
+            snapshot.insert(qname, hash);
+            count += 1;
+        }
+        let files_hash = self.save_object(&Object::ObjectList(file_list))?;
+        snapshot.insert(files_qname, files_hash);
+        let technical = self.intern("technical")?;
+        if let Some(root_hash) = snapshot.get(technical) {
+            let mut root = self.read(root_hash)?;
+            if let Object::TechnicalRoot(value) = &mut root {
+                value.file = files_hash;
+                let root_hash = self.save_object(&root)?;
+                snapshot.insert(technical, root_hash);
+            }
+        }
+        if let Some(root_hash) = snapshot.get(root_symbol) {
+            let mut root = self.read(root_hash)?;
+            if let Object::Root(value) = &mut root {
+                value.source_commit = head_commit;
+                let root_hash = self.save_object(&root)?;
+                snapshot.insert(root_symbol, root_hash);
+            }
+        }
+        self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
+        let _ = removed;
+        Ok(count)
+    }
+
+    pub fn source_changes(&self, base: Option<&str>) -> Result<String> {
+        let head = self.source_git_text(self.root(), ["rev-parse", "HEAD"])?;
+        let head = head.trim();
+        let base = match base {
+            Some(base) => self
+                .source_git_text(self.root(), ["rev-parse", base])?
+                .trim()
+                .to_owned(),
+            None => {
+                let snapshot = self.worktree_snapshot()?;
+                let root_symbol = self.intern("root")?;
+                let commit = snapshot
+                    .get(root_symbol)
+                    .and_then(|hash| self.read(hash).ok())
+                    .and_then(|object| match object {
+                        Object::Root(value) => Some(value.source_commit),
+                        _ => None,
+                    })
+                    .unwrap_or(GitCommit::ZERO);
+                if commit.is_zero() {
+                    let output = self.source_git_bytes(self.root(), ["ls-files", "-z"])?;
+                    let mut text = String::new();
+                    for chunk in output.split(|byte| *byte == 0) {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        text.push_str("A\t");
+                        text.push_str(std::str::from_utf8(chunk)?);
+                        text.push('\n');
+                    }
+                    return Ok(text);
+                }
+                git_commit_hex(commit)
+            }
+        };
+        if base == head {
+            return Ok(String::new());
+        }
+        let ancestor = Command::new("git")
+            .arg("-C")
+            .arg(self.root())
+            .args(["merge-base", "--is-ancestor", &base, head])
+            .status()
+            .context("run git merge-base")?
+            .success();
+        if !ancestor {
+            let output = self.source_git_bytes(self.root(), ["ls-files", "-z"])?;
+            let mut text = String::new();
+            for chunk in output.split(|byte| *byte == 0) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                text.push_str("A\t");
+                text.push_str(std::str::from_utf8(chunk)?);
+                text.push('\n');
+            }
+            return Ok(text);
+        }
+        let range = format!("{base}..{head}");
+        let output =
+            self.source_git_text(self.root(), ["diff", "--name-status", "-M", range.as_str()])?;
+        let mut text = String::new();
+        for line in output.lines() {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            match fields.as_slice() {
+                [status, path]
+                    if status.starts_with('A')
+                        || status.starts_with('M')
+                        || status.starts_with('D') =>
+                {
+                    text.push_str(&format!("{}\t{path}\n", &status[..1]));
+                }
+                [status, old, new] if status.starts_with('R') => {
+                    text.push_str(&format!("R\t{old}\t{new}\n"));
+                }
+                _ => {}
+            }
+        }
+        Ok(text)
+    }
+
+    fn source_head_commit(&self) -> Result<GitCommit> {
+        let text = self.source_git_text(self.root(), ["rev-parse", "HEAD"])?;
+        parse_git_commit(text.trim())
+    }
+
+    fn source_renames(&self, base: GitCommit, head: GitCommit) -> Result<HashMap<String, String>> {
+        let range = format!("{}..{}", git_commit_hex(base), git_commit_hex(head));
+        let output =
+            self.source_git_text(self.root(), ["diff", "--name-status", "-M", range.as_str()])?;
+        let mut renames = HashMap::new();
+        for line in output.lines() {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            if let [status, old, new] = fields.as_slice()
+                && status.starts_with('R')
+            {
+                renames.insert(new.to_string(), old.to_string());
+            }
+        }
+        Ok(renames)
+    }
+
+    pub fn add_file(&self, path: &str) -> Result<()> {
+        let snapshot = self.worktree_snapshot()?;
+        let file_qname = self.intern(&format!("technical/file/{path}"))?;
+        let source_path = self.intern(path)?;
+        let mut selected = BTreeSet::new();
+        selected.insert(file_qname);
+        for (qname, hash) in snapshot.entries() {
+            let object = self.read(*hash)?;
+            if object_file(&object) == Some(file_qname)
+                || object_source_path(&object) == Some(source_path)
+            {
+                selected.insert(*qname);
+            }
+        }
+        for _ in 0..64 {
+            let mut changed = false;
+            let hashes = selected
+                .iter()
+                .filter_map(|qname| snapshot.get(*qname))
+                .collect::<HashSet<_>>();
+            for qname in selected.clone() {
+                if let Some(hash) = snapshot.get(qname) {
+                    let object = self.read(hash)?;
+                    let parent = object.parent();
+                    if !parent.is_zero()
+                        && snapshot.get(parent).is_some()
+                        && selected.insert(parent)
+                    {
+                        changed = true;
+                    }
+                    for (_, value) in doc_fields(&object) {
+                        let DocFieldValue::Ref(value) = value else {
+                            continue;
+                        };
+                        if value.is_zero() {
+                            continue;
+                        }
+                        let doc = self.read(value)?;
+                        if selected.insert(doc.qname()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (qname, hash) in snapshot.entries() {
+                if selected.contains(qname) {
+                    continue;
+                }
+                let object = self.read(*hash)?;
+                if matches!(
+                    object,
+                    Object::ObjectList(_)
+                        | Object::DocumentList(_)
+                        | Object::DocumentParagraphList(_)
+                ) && object
+                    .references()
+                    .iter()
+                    .any(|reference| hashes.contains(reference))
+                    && selected.insert(*qname)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut qnames = selected
+            .iter()
+            .map(|qname| self.resolve(*qname))
+            .collect::<Result<Vec<_>>>()?;
+        qnames.push("technical/file".to_owned());
+        qnames.push("technical/directory".to_owned());
+        qnames.push("technical".to_owned());
+        let mut parent = parent_path(path);
+        while let Some(dir) = parent {
+            let qname = format!("technical/directory/{dir}");
+            qnames.push(qname.clone());
+            qnames.push(format!("{qname}/children"));
+            parent = parent_path(dir);
+        }
+        self.add(&qnames)
+    }
+
+    pub fn add_directory(&self, path: &str) -> Result<()> {
+        let qname = format!("technical/directory/{path}");
+        if self
+            .worktree_snapshot()?
+            .get(SymbolHash::of(&qname))
+            .is_none()
+        {
+            bail!("directory {path} is not tracked");
+        }
+        self.add(&[qname])
+    }
+
+    pub fn unstage_file(&self, path: &str) -> Result<()> {
+        self.unstage(&[
+            format!("technical/file/{path}"),
+            "technical/file".to_owned(),
+            "technical".to_owned(),
+        ])
+    }
+
+    pub fn unstage_directory(&self, path: &str) -> Result<()> {
+        self.unstage(&[
+            format!("technical/directory/{path}"),
+            "technical/file".to_owned(),
+            "technical".to_owned(),
+        ])
+    }
+
+    fn source_cache(&self) -> PathBuf {
+        self.dir().join("source.git")
+    }
+
+    /// Move the pre-rename `.arche/source` bare cache to `.arche/source.git`
+    /// and update the workspace `.git` pointer.
+    pub(crate) fn migrate_source_cache(&self) -> Result<()> {
+        let old = self.dir().join("source");
+        let new = self.dir().join("source.git");
+        if old.is_dir() && !new.exists() {
+            fs::rename(&old, &new)
+                .with_context(|| format!("rename {} to {}", old.display(), new.display()))?;
+        }
+        let root_git = self.root().join(".git");
+        if let Ok(text) = fs::read_to_string(&root_git)
+            && text.contains(".arche/source/worktrees/root")
+        {
+            fs::write(&root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
+        }
+        Ok(())
+    }
+
+    fn ensure_source_exclude(&self) -> Result<()> {
+        let root_git = self.root().join(".git");
+        let git_dir = if root_git.is_dir() {
+            root_git
+        } else {
+            self.source_cache()
+        };
+        let info = git_dir.join("info");
+        fs::create_dir_all(&info)?;
+        let path = info.join("exclude");
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        if !text.lines().any(|line| line.trim() == ".arche/") {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(".arche/\n");
+        }
+        fs::write(path, text)?;
+
+        // `.gitignore` is the tracked, project-visible place for this rule.
+        let gitignore = self.root().join(".gitignore");
+        let mut ignore = fs::read_to_string(&gitignore).unwrap_or_default();
+        if !ignore.lines().any(|line| line.trim() == ".arche/") {
+            if !ignore.is_empty() && !ignore.ends_with('\n') {
+                ignore.push('\n');
+            }
+            ignore.push_str(".arche/\n");
+            fs::write(&gitignore, ignore)?;
+        }
+
+        // `.git/info/exclude` remains a local fallback. Also install a hook so
+        // even `git add -f .arche` cannot commit arche data into source.
+        let hooks = git_dir.join("hooks");
+        fs::create_dir_all(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\n\
+             if git diff --cached --name-only | grep -q '^\\.arche/'; then\n\
+             \tprintf '%s\\n' 'refusing to commit .arche/: Arche data is not source' >&2\n\
+             \texit 1\n\
+             fi\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&hook)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&hook, permissions)?;
+        }
+        Ok(())
+    }
+
+    fn source_git_text<const N: usize>(&self, cwd: &Path, args: [&str; N]) -> Result<String> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(cwd).args(args);
+        let output = command.output().context("run git")?;
+        if !output.status.success() {
+            bail!(
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        String::from_utf8(output.stdout).context("git output is not UTF-8")
+    }
+
+    fn source_git_bytes<const N: usize>(&self, cwd: &Path, args: [&str; N]) -> Result<Vec<u8>> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(cwd).args(args);
+        let output = command.output().context("run git")?;
+        if !output.status.success() {
+            bail!(
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+}

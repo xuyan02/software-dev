@@ -142,6 +142,13 @@ pub const BRANCH_NOT_FOUND: &str = "branch not found";
 ///
 /// The budget applies to the names only; the marker line that says whether the
 /// listing goes on ([`listing_page`]) is a few bytes past it.
+///
+/// A page bounds one answer, not the work behind it: the listing a page is cut from
+/// is computed once per repository version and shared by every page of it
+/// ([`crate::listing`]), so reading `n` pages of one listing costs one walk of the
+/// repository and `n` slices - not `n` walks. Cutting a freshly computed listing per
+/// page would make a transfer cost "pages × records", and the number of pages grows
+/// with the repository, which is what paging exists to avoid.
 pub const LISTING_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The marker line that ends a page whose listing goes on; the cursor follows.

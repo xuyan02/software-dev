@@ -1106,6 +1106,22 @@ pub fn clone_from(
     Ok(cloned)
 }
 
+/// The error a failed push reports, as one rule for both transports.
+///
+/// Both ends answer a refused push with the server's own text, and the one judgement
+/// made on it is the hint for a branch that moved under the push: the ref a client
+/// compares against is the one another client changed, and the fix is to pull and push
+/// again. That text is the same over HTTP and over SSH, so it is turned into an error
+/// in one place instead of in each transport - the two copies had already drifted
+/// into different prefixes and would drift again.
+fn push_failure(context: String, answer: &str) -> anyhow::Error {
+    if answer.contains("ref refs/heads/") && answer.contains("changed") {
+        anyhow::anyhow!("{context}{answer}\nremote branch changed; run `arche pull` and push again")
+    } else {
+        anyhow::anyhow!("{context}{answer}")
+    }
+}
+
 fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     let body = encode_bundle(&build_push_bundle(repo, force)?);
     let base = url.trim_end_matches('/');
@@ -1121,13 +1137,7 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         // allocation failure aborts after the push has already been sent. A body over
         // the bound, or one that is not text, costs its detail, not the diagnosis.
         let body = read_http_text(response, MAX_ERROR_BODY, "push").unwrap_or_default();
-        let body = body.trim();
-        if body.contains("ref refs/heads/") && body.contains("changed") {
-            bail!(
-                "push: HTTP {status}: {body}\nremote branch changed; run `arche pull` and push again"
-            );
-        }
-        bail!("push: HTTP {status}: {body}");
+        return Err(push_failure(format!("push: HTTP {status}: "), body.trim()));
     }
     let comments = http_client()
         .put(format!("{base}/comments"))
@@ -1735,14 +1745,122 @@ fn http_record_listing(
     bail!("fetch files: HTTP {}", response.status())
 }
 
+/// What a transfer asks a transport for.
+///
+/// One `fetch` is read the refs, read a listing page by page, carry the records a
+/// page names, read the refs again to see whether a branch moved under the walk,
+/// read the source URL and the comment store, then publish the staged records and
+/// point the refs. Only two of those steps talk to the other end - a page of the
+/// listing, and one record - so those are what a transport provides, and everything
+/// above them is [`fetch_over`].
+///
+/// The two protocols used to carry their own copy of the whole transfer: the paging
+/// rules, the re-list budget, the "branch moved under the walk" restart and the
+/// "gone, and a fresh listing still names it" judgement were written once over HTTP
+/// and once over stdio, line for line. A rule fixed in one of them stayed broken in
+/// the other, and neither copy could be read as "the rule".
+trait Transport {
+    /// The refs the remote names right now.
+    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>>;
+
+    /// The record listing of `branch` after `after`, or of every record when
+    /// `branch` is `None`, one page at a time.
+    fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing>;
+
+    /// The bytes of one record, or `None` when the remote answers that it does not
+    /// have that name.
+    ///
+    /// The two "not here" answers are the transport's: a `404` over HTTP and
+    /// `ERR record not found` on stdio. Anything else is an error, because a
+    /// transfer that read a failed request as "the name is gone" would drop the
+    /// records it carried.
+    fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>>;
+
+    /// The source URL the remote records for the repository, if any.
+    fn source(&mut self) -> Result<Option<String>>;
+
+    /// The remote's comment store, if it has one.
+    fn comments(&mut self) -> Result<Option<Vec<u8>>>;
+
+    /// End the session, before the records are published.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The HTTP side of a transfer.
+struct HttpTransport {
+    url: String,
+    base: String,
+    client: reqwest::blocking::Client,
+}
+
+impl HttpTransport {
+    fn new(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            base: url.trim_end_matches('/').to_owned(),
+            client: http_client(),
+        }
+    }
+}
+
+impl Transport for HttpTransport {
+    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+        remote_refs(&self.url)
+    }
+
+    fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
+        http_record_listing(&self.client, &self.base, branch, after)
+    }
+
+    fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
+        let what = format!("fetch {relative}");
+        let response = self
+            .client
+            .get(format!("{}/files/{relative}", self.base))
+            .send()?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            bail!("{what}: HTTP {}", response.status());
+        }
+        Ok(Some(read_http_body(response, &what)?))
+    }
+
+    fn source(&mut self) -> Result<Option<String>> {
+        http_source(&self.url)
+    }
+
+    fn comments(&mut self) -> Result<Option<Vec<u8>>> {
+        let response = self.client.get(format!("{}/comments", self.base)).send()?;
+        if response.status().is_success() {
+            Ok(Some(read_http_body(response, "fetch comments")?))
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(None)
+        } else {
+            bail!("fetch comments: HTTP {}", response.status())
+        }
+    }
+}
+
+/// And the entry point every caller uses for an HTTP remote.
 fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<FetchTransfer> {
-    let client = http_client();
-    let base = url.trim_end_matches('/');
+    let mut transport = HttpTransport::new(url);
+    fetch_over(repo, branch, &mut transport)
+}
+
+fn fetch_over(
+    repo: &Repository,
+    branch: Option<&str>,
+    transport: &mut dyn Transport,
+) -> Result<FetchTransfer> {
     // Everything that waits on the remote runs before the write guard is taken:
     // the guard is what a collection pass queues on, so it may only cover the
     // local work that has to stay together, never a transfer whose duration the
     // remote decides (see `Repository::write_guard`).
-    let mut refs = remote_refs(url)?;
+    let mut refs = transport.refs()?;
     // `branch` is the branch the caller took this transfer for, or `None` for one that
     // reads every record: the branch a caller needs is not always the checked-out one
     // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
@@ -1804,25 +1922,24 @@ fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<Fetc
             let mut pages = 0;
             loop {
                 count_listing_page(&mut pages)?;
-                let (listing, next, listed) =
-                    match http_record_listing(&client, base, branch, after.as_deref())? {
-                        RecordListing::Names {
-                            listing,
-                            next,
-                            scoped: listed,
-                        } => (listing, next, listed),
-                        // The branch is gone between the ref listing and the record
-                        // listing: there is nothing of it to carry, and none of its
-                        // refs can be pointed at a commit this transfer did not bring.
-                        RecordListing::MissingBranch => {
-                            // A branch the ref listing named was not listed, so what
-                            // it defines was not carried either: the ref is only
-                            // pointed at a commit this repository can serve in full
-                            // (see `publish_and_point_at`).
-                            complete = false;
-                            (String::new(), None, scoped)
-                        }
-                    };
+                let (listing, next, listed) = match transport.listing(branch, after.as_deref())? {
+                    RecordListing::Names {
+                        listing,
+                        next,
+                        scoped: listed,
+                    } => (listing, next, listed),
+                    // The branch is gone between the ref listing and the record
+                    // listing: there is nothing of it to carry, and none of its
+                    // refs can be pointed at a commit this transfer did not bring.
+                    RecordListing::MissingBranch => {
+                        // A branch the ref listing named was not listed, so what
+                        // it defines was not carried either: the ref is only
+                        // pointed at a commit this repository can serve in full
+                        // (see `publish_and_point_at`).
+                        complete = false;
+                        (String::new(), None, scoped)
+                    }
+                };
                 scoped = listed;
                 let mut pending: VecDeque<String> = VecDeque::new();
                 let mut seen: HashSet<String> = HashSet::new();
@@ -1839,36 +1956,34 @@ fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<Fetc
                     if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
                         continue;
                     }
-                    let response = client.get(format!("{base}/files/{relative}")).send()?;
-                    if !response.status().is_success() {
-                        // A name from the listing can be gone by the time it is asked
-                        // for: a repack replaces the pack that held the records of
-                        // one listing, and a collection pass removes what no ref and
-                        // no table reaches - loose records and pack entries alike.
-                        // Only a 404 says the name is gone (a 500, a 403 or a 400 is
-                        // about the request, and following it as a stale name would
-                        // drop the records it carried and let the transfer end as if
-                        // it had succeeded).
-                        if response.status() == reqwest::StatusCode::NOT_FOUND {
-                            // The listing taken again still names it: nothing a
-                            // collection pass took is named by the listing that
-                            // follows it, so this is a listing no transfer can
-                            // satisfy. Asking again would never end, and dropping it
-                            // would end the transfer as if it had carried everything
-                            // it was given.
-                            if listed_now {
-                                bail!("fetch {relative}: gone, and a fresh listing still names it");
-                            }
-                            // One fresh listing answers for every name lost under
-                            // this one, so the walk goes on and the listing is taken
-                            // again after it ends.
-                            complete = false;
-                            awaiting.insert(relative);
-                            continue;
+                    // The one step that talks to the other end for a record. The
+                    // transport answers `None` for "the remote does not have that
+                    // name" and an error for anything else, and the judgement below
+                    // is the same over both protocols: a name from the listing can
+                    // be gone by the time it is asked for (a repack replaces the
+                    // pack that held it, a collection pass removes what no ref and
+                    // no table reaches), and only that answer may be followed with a
+                    // fresh listing. A 500, a 403 or a refused path is about the
+                    // request, and treating it as a stale name would drop the
+                    // records it carried and let the transfer end as if it had
+                    // succeeded.
+                    let Some(bytes) = transport.record(&relative)? else {
+                        // The listing taken again still names it: nothing a
+                        // collection pass took is named by the listing that
+                        // follows it, so this is a listing no transfer can
+                        // satisfy. Asking again would never end, and dropping it
+                        // would end the transfer as if it had carried everything
+                        // it was given.
+                        if listed_now {
+                            bail!("fetch {relative}: gone, and a fresh listing still names it");
                         }
-                        bail!("fetch {relative}: HTTP {}", response.status());
-                    }
-                    let bytes = read_http_body(response, &format!("fetch {relative}"))?;
+                        // One fresh listing answers for every name lost under
+                        // this one, so the walk goes on and the listing is taken
+                        // again after it ends.
+                        complete = false;
+                        awaiting.insert(relative);
+                        continue;
+                    };
                     staging.stage(&relative, &bytes)?;
                     downloaded = true;
                 }
@@ -1891,8 +2006,7 @@ fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<Fetc
             // (`publish_and_point_at` reads each tip against the listing they were
             // computed under), so the walk is never taken again because another
             // client pushed.
-            let listed = remote_refs(url)?;
-            refs = listed;
+            refs = transport.refs()?;
             if complete
                 && scoped
                 && let Some(branch) = branch
@@ -1923,14 +2037,12 @@ fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<Fetc
             after = None;
         }
     }
-    let comments = client.get(format!("{base}/comments")).send()?;
-    let comments = if comments.status().is_success() {
-        Some(read_http_body(comments, "fetch comments")?)
-    } else if comments.status() == reqwest::StatusCode::NOT_FOUND {
-        None
-    } else {
-        bail!("fetch comments: HTTP {}", comments.status());
-    };
+    let source = transport.source()?;
+    let comments = transport.comments()?;
+    // The session is done before the guard is taken: waiting on the remote must not
+    // be part of the critical section a collection pass queues on. Over HTTP the
+    // session has nothing to close; a stdio child is waited for here.
+    transport.finish()?;
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
@@ -1938,7 +2050,7 @@ fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<Fetc
         repo.import_comments(&bytes, true)?;
     }
     Ok(FetchTransfer {
-        source: http_source(url)?,
+        source,
         downloaded,
         stale,
         scoped,
@@ -2014,12 +2126,7 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     };
     if line != "OK" {
         let error = line.strip_prefix("ERR").map(str::trim).unwrap_or(&line);
-        if error.contains("ref refs/heads/") && error.contains("changed") {
-            bail!(
-                "ssh push failed: {error}\nremote branch changed; run `arche pull` and push again"
-            );
-        }
-        bail!("ssh push failed: {error}");
+        return Err(push_failure("ssh push failed: ".to_owned(), error));
     }
     let comments = repo.export_comments()?;
     writeln!(stdin, "COMMENTS {}", comments.len())?;
@@ -2225,209 +2332,113 @@ fn read_ssh_listing(
     Ok(listing)
 }
 
-fn ssh_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<FetchTransfer> {
-    let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
-    writeln!(stdin, "REFS")?;
-    stdin.flush()?;
-    // A ref listing is a listing like the record one: the same bounds keep the
-    // other end from choosing how much this process holds for it.
-    let ref_listing = read_ssh_listing(&mut stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
-    let mut refs = listed_refs(ref_listing.lines())?;
-    // The remote-tracking refs are set after the records land, not while the
-    // session runs: see [`FetchStaging`].
-    // As over HTTP, `branch` is the branch the caller took this transfer for, or `None`
-    // for one that reads every record.
-    // As over HTTP: a branch the ref listing does not name has nothing to carry
-    // here (`branch_named_by_the_remote`).
-    let carry_records = branch_named_by_the_remote(branch, &refs);
-    let staging = FetchStaging::new(repo)?;
-    let mut downloaded = false;
-    // What the reference pointing may cover, as over HTTP: only a branch-scoped
-    // listing keeps the transfer to one branch.
-    let mut scoped = true;
-    // Whether the transfer carried every name the listings gave, as over HTTP:
-    // see `publish_and_point_at`.
-    let mut complete = true;
-    // The refs the pages of the listing this transfer read were computed under, as
-    // over HTTP: a ref is pointed only at the tip this listing named for it.
-    let mut anchored = refs.clone();
-    if carry_records {
-        // As over HTTP: fresh listings taken after names turned out to be gone, not
-        // names lost ([`MAX_RELISTS`]).
-        let mut relists = 0;
-        // As over HTTP: how many times a branch-scoped walk found its branch moved
-        // under it, and the listing was taken again from the tip it has now.
-        let mut restarts = 0;
-        // The names the remote answered "not found" for since the listing now being
-        // read was taken, and the fresh listing answers for all of them at once.
-        let mut awaiting: HashSet<String> = HashSet::new();
-        // Already staged names, as over HTTP: the staging area answers that, so
-        // nothing grows with what this transfer carried.
-        //
-        // One page at a time, `None` being the first one, and both
-        // the pages of the listing and the place each names are bounded.
-        let mut after: Option<String> = None;
-        loop {
-            // The refs this walk's pages are computed under, as over HTTP.
-            anchored.clone_from(&refs);
-            // The listing read by this walk answers for every name the previous one
-            // lost: see the HTTP path, from which these rules come.
-            let mut confirming = std::mem::take(&mut awaiting);
-            let mut pages = 0;
-            loop {
-                count_listing_page(&mut pages)?;
-                let (listing, next, listed) =
-                    match ssh_record_listing(&mut stdin, &mut stdout, branch, after.as_deref())? {
-                        RecordListing::Names {
-                            listing,
-                            next,
-                            scoped: listed,
-                        } => (listing, next, listed),
-                        // The branch is gone between the ref listing and the record
-                        // listing, as over HTTP: nothing of it to carry, and what it
-                        // defines was not carried either.
-                        RecordListing::MissingBranch => {
-                            complete = false;
-                            (String::new(), None, scoped)
-                        }
-                    };
-                scoped = listed;
-                // A name from the remote is only used when it names a record: see
-                // `extend_pending` and `listed_record_paths`.
-                let mut pending: VecDeque<String> = VecDeque::new();
-                let mut seen: HashSet<String> = HashSet::new();
-                extend_pending(
-                    &mut pending,
-                    &mut seen,
-                    listed_record_paths(&listing),
-                    after.as_deref(),
-                )?;
-                while let Some(relative) = pending.pop_front() {
-                    // A name this listing gave: whatever the remote answers for it,
-                    // this listing is not what lost it.
-                    let listed_now = confirming.remove(&relative);
-                    if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
-                        continue;
-                    }
-                    writeln!(stdin, "GET {relative}")?;
-                    stdin.flush()?;
-                    let Some(header) = read_ssh_line(
-                        &mut stdout,
-                        MAX_LISTED_NAME,
-                        &format!("ssh fetch {relative}"),
-                    )?
-                    else {
-                        bail!("ssh fetch {relative}: connection closed before response");
-                    };
-                    let Some(len) = header.strip_prefix("OK ") else {
-                        // The same rule as over HTTP: a name can be gone between the
-                        // listing and the request - a repack replaces the pack that
-                        // held it, a collection pass removes what no ref and no table
-                        // reaches - and only a server that says it does not have the
-                        // name may be followed with a fresh listing. Any other error -
-                        // a refused path, a record that failed to read - is about the
-                        // request, and treating it as a stale name would carry the
-                        // transfer past the records it was supposed to bring.
-                        if header == "ERR record not found" {
-                            // The remote answered "not found" for a name the fresh
-                            // listing still names: as over HTTP, that is a listing
-                            // this transfer cannot satisfy.
-                            if listed_now {
-                                bail!("fetch {relative}: gone, and a fresh listing still names it");
-                            }
-                            complete = false;
-                            awaiting.insert(relative);
-                            continue;
-                        }
-                        bail!("ssh fetch {relative}: {header}");
-                    };
-                    let bytes =
-                        read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
-                    staging.stage(&relative, &bytes)?;
-                    downloaded = true;
-                }
-                match next_listing_cursor(after.as_deref(), next)? {
-                    Some(cursor) => after = Some(cursor),
-                    None => break,
-                }
-            }
-            // As over HTTP: the pages of a branch-scoped listing are computed from
-            // the branch's tip, so a branch that moved under the walk is listed
-            // again from the tip it has now, while the budget lasts, and the
-            // transfer ends without pointing when it does not. The listing of every
-            // record is not read against the refs: it is computed from the record
-            // trees, and a branch that moved under it is simply not pointed
-            // ([`listing_branch_moved`]).
-            writeln!(stdin, "REFS")?;
-            stdin.flush()?;
-            let listing = read_ssh_listing(&mut stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
-            refs = listed_refs(listing.lines())?;
-            if complete
-                && scoped
-                && let Some(branch) = branch
-                && listing_branch_moved(branch, &anchored, &refs)
-            {
-                restarts += 1;
-                if restarts > MAX_RELISTS {
-                    complete = false;
-                    break;
-                }
-                after = None;
-                continue;
-            }
-            if awaiting.is_empty() {
-                break;
-            }
-            relists += 1;
-            if relists > MAX_RELISTS {
-                bail!(
-                    "fetch: names the listing gave were gone, and the listing was taken \
-                     again {MAX_RELISTS} times"
-                );
-            }
-            after = None;
-        }
-    }
-    writeln!(stdin, "SOURCE")?;
-    stdin.flush()?;
-    let Some(header) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh fetch source")? else {
-        bail!("ssh fetch: connection closed before source response");
-    };
-    let len = header
-        .strip_prefix("OK ")
-        .with_context(|| format!("ssh fetch source: {header}"))?;
-    let bytes = read_ssh_declared(&mut stdout, len, "ssh fetch source")?;
-    let source = if bytes.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8(bytes).context("ssh source URL is not UTF-8")?)
-    };
-    writeln!(stdin, "COMMENTS")?;
-    stdin.flush()?;
-    let Some(header) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh fetch comments")? else {
-        bail!("ssh fetch comments: connection closed before response");
-    };
-    let len = header
-        .strip_prefix("OK ")
-        .with_context(|| format!("ssh fetch comments: {header}"))?;
-    let comments = read_ssh_declared(&mut stdout, len, "ssh fetch comments")?;
-    // The session is done before the guard is taken: waiting on the remote must
-    // not be part of the critical section a collection pass queues on.
-    drop(stdin);
-    let _ = child.wait();
-    // Only what this transfer carried may move a ref: see `publish_and_point_at`.
-    let scope = if scoped { branch } else { None };
-    let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
-    repo.import_comments(&comments, true)?;
-    Ok(FetchTransfer {
-        source,
-        downloaded,
-        stale,
-        scoped,
-        refs,
-    })
+/// The SSH (stdio) side of a transfer.
+///
+/// The session is a child process speaking `REFS` / `PAGELIST` / `GET` / `SOURCE` /
+/// `COMMENTS`; the transfer above asks the same questions over it as over HTTP, and
+/// what differs is only how one answer is encoded.
+struct SshTransport {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
 }
 
+impl SshTransport {
+    fn connect(url: &str) -> Result<Self> {
+        let (child, stdin, stdout) = ssh_connect(url)?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        })
+    }
+}
+
+impl Transport for SshTransport {
+    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+        {
+            let stdin = self.stdin.as_mut().context("ssh session closed")?;
+            writeln!(stdin, "REFS")?;
+            stdin.flush()?;
+        }
+        // A ref listing is a listing like the record one: the same bounds keep the
+        // other end from choosing how much this process holds for it.
+        let listing = read_ssh_listing(&mut self.stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
+        listed_refs(listing.lines())
+    }
+
+    fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        ssh_record_listing(stdin, stdout, branch, after)
+    }
+
+    fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        let what = format!("ssh fetch {relative}");
+        writeln!(stdin, "GET {relative}")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, &what)? else {
+            bail!("{what}: connection closed before response");
+        };
+        let Some(len) = header.strip_prefix("OK ") else {
+            if header == "ERR record not found" {
+                return Ok(None);
+            }
+            bail!("{what}: {header}");
+        };
+        Ok(Some(read_ssh_declared(stdout, len, &what)?))
+    }
+
+    fn source(&mut self) -> Result<Option<String>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "SOURCE")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch source")? else {
+            bail!("ssh fetch: connection closed before source response");
+        };
+        let len = header
+            .strip_prefix("OK ")
+            .with_context(|| format!("ssh fetch source: {header}"))?;
+        let bytes = read_ssh_declared(stdout, len, "ssh fetch source")?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            String::from_utf8(bytes).context("ssh source URL is not UTF-8")?,
+        ))
+    }
+
+    fn comments(&mut self) -> Result<Option<Vec<u8>>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "COMMENTS")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch comments")? else {
+            bail!("ssh fetch comments: connection closed before response");
+        };
+        let len = header
+            .strip_prefix("OK ")
+            .with_context(|| format!("ssh fetch comments: {header}"))?;
+        Ok(Some(read_ssh_declared(stdout, len, "ssh fetch comments")?))
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        // Closing the session is what lets the child finish; the transfer does not
+        // wait on the other end while it holds the maintenance guard.
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+/// And the entry point every caller uses for an SSH remote.
+fn ssh_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<FetchTransfer> {
+    let mut transport = SshTransport::connect(url)?;
+    fetch_over(repo, branch, &mut transport)
+}
 fn http_client() -> reqwest::blocking::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = auth_token()

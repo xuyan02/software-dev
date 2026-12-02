@@ -3186,3 +3186,44 @@ fn a_refset_block_moves_all_its_refs_or_none_of_them() {
         "the refused ref block moved its second ref"
     );
 }
+
+/// `comment clear` is not permanent: it writes a tombstone with the agent that
+/// cleared it, and `comment restore` writes a newer state that takes it back. The
+/// cleared comment is not in `list` in between, and the restored one is.
+#[test]
+fn a_cleared_comment_is_restored() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    run(&["create", "technical-system", "--name", "app"]);
+    run(&["comment", "add", "technical/app", "补充错误码"]);
+    run(&[
+        "comment",
+        "clear",
+        "technical/app",
+        "--agent",
+        "reviewer-agent",
+    ]);
+    assert!(
+        !run(&["comment", "list"]).contains("补充错误码"),
+        "a cleared comment is still listed"
+    );
+
+    let restored = run(&["comment", "restore", "1", "--agent", "developer-agent"]);
+    assert!(restored.contains("restored 1"), "{restored}");
+    assert!(
+        run(&["comment", "list"]).contains("补充错误码"),
+        "a restored comment is not listed"
+    );
+}

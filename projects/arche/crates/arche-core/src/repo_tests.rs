@@ -1,0 +1,2385 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::lifecycle::{INITIALISATION_LEASE, Initialisation};
+
+#[test]
+fn init_creates_roots_and_commit() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let commit = repo.head().unwrap();
+    assert_eq!(commit.message, "init");
+    assert!(repo.find_by_qname("technical").is_ok());
+    assert!(repo.find_by_qname("requirement").is_ok());
+    assert!(repo.find_by_qname("concept").is_ok());
+}
+
+/// The two answers a caller that has to undo a failed initialisation needs apart:
+/// "this call made the directory" and "somebody else did", from one atomic step.
+#[test]
+fn a_claim_on_a_directory_that_holds_a_repository_is_not_the_one_that_makes_it() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init_claiming(temp.path(), None)
+        .unwrap()
+        .unwrap();
+    repo.create_technical_system("kept").unwrap();
+    repo.add_all().unwrap();
+    let kept = repo.commit_index("kept", false).unwrap();
+
+    // The directory is there, so no second call may think it made it - and the
+    // repository the first call built stays exactly as it is.
+    assert!(
+        Repository::init_claiming(temp.path(), None)
+            .unwrap()
+            .is_none(),
+        "a second claim reported that it made a directory that was already there"
+    );
+    let reopened = Repository::open(temp.path()).unwrap();
+    assert_eq!(reopened.head_commit().unwrap(), kept);
+    assert_eq!(
+        reopened.current_branch().unwrap(),
+        repo.current_branch().unwrap()
+    );
+
+    // `init_with_source` keeps answering the same way for its callers.
+    let error = Repository::init(temp.path()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already exists"),
+        "a second init failed for another reason: {error:#}"
+    );
+}
+
+/// A claim that could not be filled is taken back: the error an initialisation
+/// returns asks the caller to run it again, and a rerun is answered `already
+/// exists` by the directory the failed one left, which `Repository::open` then
+/// accepts as a repository - nothing tells it apart from a finished one.
+#[test]
+fn an_initialisation_that_fails_after_its_claim_takes_the_directory_back() {
+    let temp = TempDir::new().unwrap();
+    let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
+    // Make a step after the claim fail: the skeleton cannot be built around a
+    // record that is a file where its store directory belongs.
+    fs::write(claim.dir().join("objects"), b"").unwrap();
+    let error = claim.fill(temp.path(), None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("objects"),
+        "the initialisation failed for another reason: {error:#}"
+    );
+    assert!(
+        !temp.path().join(ARCHE_DIR).exists(),
+        "a failed initialisation left the repository directory it made behind"
+    );
+    // The rerun its error asks for works, instead of answering already exists.
+    assert!(Repository::init(temp.path()).is_ok());
+}
+
+/// The same for the last step of the build: the bootstrap commit is written after
+/// the skeleton, and a failure there has the same leftover to take back.
+#[test]
+fn an_initialisation_that_fails_to_bootstrap_takes_the_directory_back() {
+    let temp = TempDir::new().unwrap();
+    let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
+    // `config` is published by a rename, which cannot land on a directory.
+    fs::create_dir(claim.dir().join("config")).unwrap();
+    let error = claim.fill(temp.path(), None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("config"),
+        "the initialisation failed for another reason: {error:#}"
+    );
+    assert!(
+        !temp.path().join(ARCHE_DIR).exists(),
+        "a failed initialisation left the repository directory it made behind"
+    );
+    assert!(Repository::init(temp.path()).is_ok());
+}
+
+/// The failure path above is the one the guard sees. An initialisation killed
+/// between its claim and its bootstrap commit never reaches that path: the
+/// `.arche` it made stays, its lease is released by the kernel, and no head is
+/// ever written. That leftover is nobody's repository, so the rerun fills it
+/// instead of answering `already exists` - and opening it says what it is
+/// instead of failing on a head that was never there.
+#[test]
+fn an_initialisation_that_was_killed_is_filled_by_the_rerun() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    // What a killed `arche init` leaves after its claim: the directory with the
+    // skeleton it was building, the lease file it held (free again), and no head.
+    for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
+        fs::create_dir_all(dir.join(child)).unwrap();
+    }
+    fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+
+    let error = Repository::open(temp.path()).expect_err("a claim was opened as a repository");
+    assert!(
+        format!("{error:#}").contains("never finished"),
+        "an unfinished initialisation was reported as something else: {error:#}"
+    );
+
+    let repo = Repository::init(temp.path()).expect("the rerun the leftover asks for");
+    assert!(repo.head_commit().is_ok(), "the rerun left no head");
+    assert!(
+        !dir.join(INITIALISATION_LEASE).exists(),
+        "a finished initialisation left its lease behind"
+    );
+    assert!(Repository::open(temp.path()).is_ok());
+
+    // The same leftover as an initialisation killed between `create_dir` and its
+    // lease: no lease file, still no head. It is filled the same way.
+    let temp = TempDir::new().unwrap();
+    fs::create_dir(temp.path().join(ARCHE_DIR)).unwrap();
+    assert!(Repository::init(temp.path()).is_ok());
+}
+
+/// The window a claim has to cover does not end at the bootstrap commit:
+/// `bootstrap` publishes that commit first and the two snapshot tables after it,
+/// so a kill in between leaves a directory holding a head ref, the objects the
+/// commit names and no tables. It is still a claim - the build takes its lease
+/// down only after the tables - so the rerun fills it instead of answering
+/// `already exists`, and opening it says what it is instead of reading the
+/// missing tables as an empty repository.
+#[test]
+fn a_claim_killed_after_the_bootstrap_commit_is_filled_by_the_rerun() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    let repo = Repository::init(temp.path()).unwrap();
+    drop(repo);
+    // What the kill leaves: the commit and its objects are published, the tables
+    // are not, and the lease is still there with nobody holding it.
+    fs::remove_file(dir.join("index")).unwrap();
+    fs::remove_file(dir.join("worktree")).unwrap();
+    fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+
+    let error = Repository::open(temp.path()).expect_err("a half-published build was opened");
+    assert!(
+        format!("{error:#}").contains("never finished"),
+        "the leftover of a half-published build was reported as something else: {error:#}"
+    );
+
+    let repo = Repository::init(temp.path()).expect("the rerun the leftover asks for");
+    assert!(repo.head_commit().is_ok(), "the rerun left no head");
+    assert!(
+        !repo.index_snapshot().unwrap().is_empty(),
+        "the rerun left the tables unpublished"
+    );
+    assert!(
+        !dir.join(INITIALISATION_LEASE).exists(),
+        "a finished initialisation left its lease behind"
+    );
+    assert!(Repository::open(temp.path()).is_ok());
+}
+
+/// `arche init` in a directory that already holds a repository is answered
+/// `already exists` whatever state that repository is in, and it writes nothing to
+/// find that out: a read-only checkout - the source of a local `arche clone`, a
+/// shared mirror - has no lease to take and no `init.lock` to create, so a claim
+/// that looked only after locking would answer with the lock file's error instead
+/// of the repository's answer.
+#[test]
+fn a_repository_that_cannot_be_written_is_answered_already_exists() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    drop(repo);
+    // What a lease this process cannot open looks like: the ordering is the point,
+    // nothing may try to open it in a repository at all.
+    fs::create_dir(temp.path().join(ARCHE_DIR).join(INITIALISATION_LEASE)).unwrap();
+
+    let error = Repository::init(temp.path()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already exists"),
+        "a repository was not answered `already exists`: {error:#}"
+    );
+    assert!(
+        !format!("{error:#}").contains("lock"),
+        "a claim wrote into a repository it may not fill: {error:#}"
+    );
+    assert!(Repository::open(temp.path()).is_ok());
+}
+
+/// A claim another initialisation still holds is not taken over: the lease says
+/// the directory has an owner, and that owner is filling it right now.
+#[test]
+fn a_claim_another_initialisation_holds_is_not_taken_over() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir(&dir).unwrap();
+    let held = lock_file(&dir.join(INITIALISATION_LEASE)).unwrap();
+    assert!(
+        Repository::init_claiming(temp.path(), None)
+            .unwrap()
+            .is_none(),
+        "a claim took over a directory another initialisation is filling"
+    );
+    drop(held);
+    assert!(
+        Repository::init_claiming(temp.path(), None)
+            .unwrap()
+            .is_some(),
+        "a claim did not take over the directory its owner gave up"
+    );
+}
+
+/// A repository whose head ref is gone still has the tables its build published
+/// and no lease: that is damage to a repository, not the leftover of a build, and
+/// an initialisation that filled it would take its history with it.
+#[test]
+fn a_repository_whose_head_ref_is_gone_is_not_taken_over() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let branch = repo.current_branch().unwrap();
+    drop(repo);
+    fs::remove_file(temp.path().join(ARCHE_DIR).join("refs/heads").join(branch)).unwrap();
+
+    assert!(
+        Repository::init_claiming(temp.path(), None)
+            .unwrap()
+            .is_none(),
+        "an initialisation took over a repository whose head ref is gone"
+    );
+    let error = Repository::init(temp.path()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already exists"),
+        "a second init failed for another reason: {error:#}"
+    );
+    assert!(
+        Repository::open(temp.path()).is_ok(),
+        "a repository that lost its head ref was reported as an unfinished initialisation"
+    );
+}
+
+/// Opening a repository is a read, and the sweep it runs is maintenance: a
+/// `tmp/` that cannot be swept - a read-only checkout, a shared mirror - must not
+/// make every command fail. `gc` runs the same sweep and is where its failure is
+/// reported.
+#[test]
+fn opening_a_repository_that_cannot_be_swept_still_opens_it() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let tmp = temp.path().join(ARCHE_DIR).join("tmp");
+    drop(repo);
+    // What a `tmp/` the sweep cannot lock looks like: `sweep.lock` is not a file
+    // it can open.
+    fs::remove_file(tmp.join("sweep.lock")).unwrap();
+    fs::create_dir(tmp.join("sweep.lock")).unwrap();
+
+    let reopened = Repository::open(temp.path())
+        .expect("a repository whose tmp cannot be swept became unreadable");
+    assert!(reopened.head_commit().is_ok());
+    let error = reopened
+        .gc()
+        .expect_err("a sweep that cannot run was reported");
+    assert!(
+        format!("{error:#}").contains("sweep.lock"),
+        "gc failed for another reason: {error:#}"
+    );
+}
+
+#[test]
+fn snapshot_reads_share_one_decode_until_the_file_changes() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let first = repo.worktree_snapshot().unwrap();
+    assert!(Arc::ptr_eq(&first, &repo.worktree_snapshot().unwrap()));
+
+    repo.create_requirement_story("shared").unwrap();
+    let rewritten = repo.worktree_snapshot().unwrap();
+    assert!(!Arc::ptr_eq(&first, &rewritten));
+    assert!(
+        rewritten
+            .get(SymbolHash::of("requirement/story/shared"))
+            .is_some()
+    );
+}
+
+#[test]
+fn snapshot_cache_sees_writes_from_other_handles() {
+    let temp = TempDir::new().unwrap();
+    let reader = Repository::init(temp.path()).unwrap();
+    let technical = reader.find_by_qname("technical").unwrap();
+
+    // A second handle stands in for another process that rewrites the
+    // worktree snapshot; the reader must not keep serving its cached copy.
+    let writer = Repository::open(temp.path()).unwrap();
+    writer.create_requirement_story("cached").unwrap();
+    drop(writer);
+
+    assert!(reader.find_by_qname("requirement/story/cached").is_ok());
+    assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
+}
+
+/// Two requests that append to the same field are two read-modify-writes of
+/// one table. The second one has to read the field with the first item in it,
+/// instead of publishing the field it read before the first append: that
+/// would drop the earlier item while both requests report success.
+#[test]
+fn concurrent_appends_to_one_field_keep_both_items() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_requirement_story("order-story").unwrap();
+    drop(repo);
+
+    let root = temp.path().to_path_buf();
+    let start = Arc::new(Barrier::new(3));
+    let append = |text: &'static str| {
+        let root = root.clone();
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            // Both requests have the repository open before either writes.
+            start.wait();
+            repo.doc_list_item_add("requirement/story/order-story", "requirement", text)
+                .unwrap();
+        })
+    };
+    let first = append("first");
+    let second = append("second");
+    start.wait();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    let repo = Repository::open(&root).unwrap();
+    let hash = repo.find_by_qname("requirement/story/order-story").unwrap();
+    let Object::RequirementStory(story) = repo.read(hash).unwrap() else {
+        panic!("not a story");
+    };
+    let mut items = story.requirement().to_vec();
+    items.sort();
+    assert_eq!(
+        items,
+        ["first".to_owned(), "second".to_owned()],
+        "the later request published the field it read before the earlier one"
+    );
+}
+
+/// Two requests that add a module to the same system each create a module
+/// entry and rewrite the parent system's module list. The second one has to
+/// read the list with the first module in it, instead of publishing the list
+/// it read: that would keep its own module entry in the table while no list
+/// points at it - found by name, absent from every structure query, and
+/// collected by `gc`.
+#[test]
+fn concurrent_module_creations_keep_both_modules() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    drop(repo);
+
+    let root = temp.path().to_path_buf();
+    let start = Arc::new(Barrier::new(3));
+    let create = |name: &'static str| {
+        let root = root.clone();
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            start.wait();
+            repo.create_technical_module("technical/app", name).unwrap();
+        })
+    };
+    let first = create("first");
+    let second = create("second");
+    start.wait();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    let repo = Repository::open(&root).unwrap();
+    let parent = repo.find_by_qname("technical/app").unwrap();
+    let Object::TechnicalSystem(system) = repo.read(parent).unwrap() else {
+        panic!("technical/app is not a system");
+    };
+    let modules = match repo.read(system.modules().get()).unwrap() {
+        Object::ObjectList(list) => {
+            let mut modules = list
+                .items()
+                .iter()
+                .map(|item| repo.resolve(repo.read(*item).unwrap().qname()).unwrap())
+                .collect::<Vec<_>>();
+            modules.sort();
+            modules
+        }
+        other => panic!("modules is {}", other.kind().name()),
+    };
+    assert_eq!(
+        modules,
+        [
+            "technical/app/first".to_owned(),
+            "technical/app/second".to_owned()
+        ],
+        "the parent system lists only the module the later request created"
+    );
+    assert!(repo.find_by_qname("technical/app/first").is_ok());
+    assert!(repo.find_by_qname("technical/app/second").is_ok());
+}
+
+/// An operation saves the objects it creates before it publishes the entries
+/// that point at them, and `gc` deletes every object no table or commit
+/// mentions. The pass therefore has to wait for the operation: the bytes it
+/// would delete cannot be recovered, and the entry that lands afterwards
+/// points at nothing.
+#[test]
+fn gc_waits_for_an_operation_that_has_not_published_its_objects_yet() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_requirement_story("order-story").unwrap();
+    drop(repo);
+    let root = temp.path().to_path_buf();
+
+    let (saved_tx, saved) = mpsc::channel();
+    let (publish_tx, publish) = mpsc::channel();
+    let writer = {
+        let root = root.clone();
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            // What a rebase, a bootstrap or a transport does: hold collection
+            // off, save the records, and publish the reference to them later.
+            let _write = repo.write_guard().unwrap();
+            let qname = repo.intern("requirement/story/draft").unwrap();
+            let hash = repo
+                .save_object(&Object::ObjectList(ObjectList {
+                    qname,
+                    name: repo.intern("draft").unwrap(),
+                    parent: repo.intern("requirement/story").unwrap(),
+                    items: Vec::new(),
+                }))
+                .unwrap();
+            saved_tx.send(()).unwrap();
+            publish.recv().unwrap();
+            // Publishing the entry is a separate step; the object is on disk
+            // and unreferenced until it lands.
+            let mut edit = repo.editable_worktree_snapshot().unwrap();
+            edit.insert(qname, hash);
+            repo.write_snapshot(SnapshotName::Worktree, &edit).unwrap();
+            hash
+        })
+    };
+    saved.recv().unwrap();
+
+    let collected = Arc::new(AtomicBool::new(false));
+    let collector = {
+        let root = root.clone();
+        let collected = Arc::clone(&collected);
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            let removed = repo.gc().unwrap();
+            collected.store(true, Ordering::SeqCst);
+            removed
+        })
+    };
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !collected.load(Ordering::SeqCst),
+        "gc ran inside an operation that had saved but not published its object"
+    );
+
+    publish_tx.send(()).unwrap();
+    let saved = writer.join().unwrap();
+    collector.join().unwrap();
+
+    let repo = Repository::open(&root).unwrap();
+    assert_eq!(
+        repo.find_by_qname("requirement/story/draft").unwrap(),
+        saved,
+        "the operation's entry is in the table"
+    );
+    repo.read(saved)
+        .expect("the object the operation published is still on disk");
+}
+
+/// Replacing the whole worktree table is a producer as well: the publish
+/// normalises the references in it and saves the objects it rewrote *before*
+/// the table that points at them lands, so a collection pass must not run
+/// inside that window either.
+#[test]
+fn replacing_the_worktree_table_waits_for_a_collection_pass() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_requirement_story("order-story").unwrap();
+    drop(repo);
+    let root = temp.path().to_path_buf();
+
+    let (held_tx, held) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel();
+    let collector = {
+        let root = root.clone();
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            // What `gc` takes first.
+            let _collection = repo.collection_guard().unwrap();
+            held_tx.send(()).unwrap();
+            release.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+
+    let (published_tx, published) = mpsc::channel();
+    let publisher = {
+        let root = root.clone();
+        thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            let snapshot = repo.worktree_snapshot().unwrap();
+            repo.write_snapshot(SnapshotName::Worktree, snapshot.as_ref())
+                .unwrap();
+            published_tx.send(()).unwrap();
+        })
+    };
+    assert!(
+        published.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the replace published while a collection pass held the lock"
+    );
+
+    release_tx.send(()).unwrap();
+    published.recv_timeout(Duration::from_secs(10)).unwrap();
+    publisher.join().unwrap();
+    collector.join().unwrap();
+}
+
+/// The other side of the same lock: an object nothing points at is still
+/// collected, so holding collection off never turns `gc` into a no-op.
+#[test]
+fn gc_removes_an_object_no_table_or_commit_points_at() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let qname = repo.intern("requirement/story/abandoned").unwrap();
+    let abandoned = repo
+        .save_object(&Object::ObjectList(ObjectList {
+            qname,
+            name: repo.intern("abandoned").unwrap(),
+            parent: repo.intern("requirement/story").unwrap(),
+            items: Vec::new(),
+        }))
+        .unwrap();
+    assert!(repo.read(abandoned).is_ok());
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(
+        removed.objects, 1,
+        "gc collected exactly the object no reference points at"
+    );
+    assert!(
+        removed.symbols >= 2,
+        "the qname and the name of the collected object are collected with it"
+    );
+    assert_eq!(removed.commits, 0, "nothing was committed here");
+    assert!(repo.read(abandoned).is_err());
+    assert!(repo.find_by_qname("requirement/story").is_ok());
+    assert_eq!(
+        repo.resolve(SymbolHash::of("requirement/story")).unwrap(),
+        "requirement/story",
+        "the names of what is still reachable are readable"
+    );
+}
+
+/// A repository written by an older version converges to the cacheable
+/// format on the first read, so a checkout that is only ever queried stops
+/// decoding the whole table on every lookup.
+#[test]
+fn legacy_snapshot_is_upgraded_by_a_read() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let path = repo.dir.join("worktree");
+    let snapshot = repo.worktree_snapshot().unwrap().as_ref().clone();
+
+    let mut legacy = b"IDX2".to_vec();
+    legacy.push(2);
+    legacy.extend_from_slice(&(snapshot.entries().len() as u32).to_le_bytes());
+    for (qname, hash) in snapshot.entries() {
+        legacy.extend_from_slice(qname.0.as_bytes());
+        legacy.extend_from_slice(hash.0.as_bytes());
+    }
+    write_atomic(&path, &legacy, &repo.tmp).unwrap();
+    drop(repo);
+
+    let reopened = Repository::open(temp.path()).unwrap();
+    assert!(reopened.find_by_qname("technical").is_ok());
+    assert_eq!(&fs::read(&path).unwrap()[..4], b"IDX3");
+    assert!(reopened.find_by_qname("technical").is_ok());
+}
+
+#[test]
+fn source_fetch_uses_a_normal_git_directory() {
+    let source = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(source.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Tester"]);
+    fs::write(source.path().join("README.md"), "source\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let workspace = TempDir::new().unwrap();
+    let repo = Repository::init(workspace.path()).unwrap();
+    repo.set_source_url(source.path().to_str().unwrap())
+        .unwrap();
+    drop(repo);
+    let repo = Repository::open(workspace.path()).unwrap();
+    repo.source_fetch().unwrap();
+
+    assert!(workspace.path().join(".git").is_dir());
+    assert!(!workspace.path().join(".arche/source.git").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("README.md")).unwrap(),
+        "source\n"
+    );
+    let ignore = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|line| line.trim() == ".arche/"));
+    repo.source_status().unwrap();
+}
+
+#[test]
+fn migrates_legacy_source_cache_directory() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let old = temp.path().join(".arche/source");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        temp.path().join(".git"),
+        "gitdir: .arche/source/worktrees/root\n",
+    )
+    .unwrap();
+    drop(repo);
+
+    Repository::open(temp.path()).unwrap();
+
+    assert!(temp.path().join(".arche/source.git/HEAD").is_file());
+    assert!(!old.exists());
+    let pointer = fs::read_to_string(temp.path().join(".git")).unwrap();
+    assert!(
+        pointer.contains(".arche/source.git/worktrees/root"),
+        "{pointer}"
+    );
+}
+
+#[test]
+fn checkout_tracks_a_fetched_remote_branch() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    crate::protocol::write_ref_file(
+        repo.dir(),
+        "refs/remotes/origin/project-document-test",
+        head,
+    )
+    .unwrap();
+    repo.checkout("project-document-test", false).unwrap();
+    assert_eq!(
+        repo.current_branch().unwrap(),
+        "project-document-test".to_string()
+    );
+}
+
+#[test]
+fn create_system_updates_worktree_then_commits() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (qname, _) = repo.create_technical_system("app").unwrap();
+    assert_eq!(repo.resolve(qname).unwrap(), "technical/app");
+    assert!(repo.find_by_qname("technical/app").is_ok());
+    assert_eq!(repo.log().unwrap().len(), 1);
+
+    repo.add_all().unwrap();
+    repo.commit_index("add app", false).unwrap();
+    let log = repo.log().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].1.message, "add app");
+}
+
+#[test]
+fn comments_are_stored_outside_object_graph() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("add app", false).unwrap();
+    let before = repo.find_by_qname("technical/app").unwrap();
+    let comment = repo.comment_add("technical/app", "补充错误码").unwrap();
+    assert_eq!(comment.id, 1);
+    assert_eq!(comment.target, "technical/app");
+    assert_eq!(repo.find_by_qname("technical/app").unwrap(), before);
+    let comments = repo.comment_list(Some("technical/app"), false).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "补充错误码");
+    repo.comment_resolve(comment.id, "已补充错误码", "reviewer-agent")
+        .unwrap();
+    let comments = repo.comment_list(None, false).unwrap();
+    assert!(comments[0].resolved);
+    assert_eq!(comments[0].conclusion, "已补充错误码");
+    assert_eq!(comments[0].resolved_by, "reviewer-agent");
+}
+
+#[test]
+fn comments_can_be_listed_for_a_subtree() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_namespace("technical", "ns").unwrap();
+    repo.create_technical_class(None, Some("technical/namespace/ns"), "Foo")
+        .unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("add ns", false).unwrap();
+    repo.comment_add("technical/namespace/ns", "命名空间评论")
+        .unwrap();
+    let class = repo
+        .comment_add("technical/namespace/ns/Foo", "类型评论")
+        .unwrap();
+
+    assert_eq!(
+        repo.comment_list(Some("technical/namespace/ns"), false)
+            .unwrap()
+            .len(),
+        1
+    );
+    let subtree = repo
+        .comment_list_subtree("technical/namespace/ns", false)
+        .unwrap();
+    assert_eq!(subtree.len(), 2);
+    assert!(
+        subtree
+            .iter()
+            .any(|comment| comment.target == "technical/namespace/ns/Foo")
+    );
+
+    repo.comment_resolve(class.id, "已处理", "reviewer")
+        .unwrap();
+    assert_eq!(
+        repo.comment_list_subtree("technical/namespace/ns", true)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn comments_are_branch_scoped_and_merge_across_workspaces() {
+    let source_temp = TempDir::new().unwrap();
+    let source = Repository::init(source_temp.path()).unwrap();
+    source.create_technical_system("app").unwrap();
+    source.add_all().unwrap();
+    source.commit_index("add app", false).unwrap();
+    source.comment_add("technical/app", "主分支评论").unwrap();
+    source.branch_create("feature").unwrap();
+    source.checkout("feature", false).unwrap();
+    source.comment_add("technical/app", "功能分支评论").unwrap();
+    assert_eq!(
+        source.comment_list(None, false).unwrap().len(),
+        1,
+        "comment list must be scoped to the current branch"
+    );
+    assert_eq!(
+        source.comment_list_on("main", None, false).unwrap().len(),
+        1
+    );
+    let exported = source.export_comments().unwrap();
+
+    let target_temp = TempDir::new().unwrap();
+    let target = Repository::init(target_temp.path()).unwrap();
+    target.create_technical_system("app").unwrap();
+    target.add_all().unwrap();
+    target.commit_index("add app", false).unwrap();
+    target.comment_add("technical/app", "本地评论").unwrap();
+    target.import_comments(&exported, false).unwrap();
+
+    let main = target.comment_list_on("main", None, false).unwrap();
+    assert_eq!(main.len(), 2);
+    assert_ne!(main[0].id, main[1].id);
+    assert_eq!(
+        target.comment_list_on("feature", None, false).unwrap()[0].body,
+        "功能分支评论"
+    );
+}
+
+#[test]
+fn concepts_can_share_a_name_across_dimensions() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.concept_create("concept/domain/agent", "智能体", "现实中的智能机器")
+        .unwrap();
+    repo.concept_create(
+        "concept/requirement/agent",
+        "智能体",
+        "用户感知到的智能虚拟对象",
+    )
+    .unwrap();
+    repo.concept_create("concept/technical/agent", "智能体", "程序中的内存对象")
+        .unwrap();
+    let concept = repo.concept_list().unwrap();
+    assert_eq!(concept.len(), 3);
+    let names = concept
+        .iter()
+        .map(|(_, concept)| concept.display_name.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["智能体", "智能体", "智能体"]);
+    assert!(repo.check().unwrap().is_empty());
+}
+
+#[test]
+fn slash_separated_branches_are_created_listed_and_deleted() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.branch_create("requirements/abc").unwrap();
+    repo.checkout("requirements/abc", false).unwrap();
+    assert_eq!(repo.current_branch().unwrap(), "requirements/abc");
+    assert!(
+        repo.branch_list()
+            .unwrap()
+            .contains(&"requirements/abc".to_string())
+    );
+    repo.checkout("main", false).unwrap();
+    repo.branch_delete("requirements/abc").unwrap();
+    assert!(
+        !repo
+            .branch_list()
+            .unwrap()
+            .contains(&"requirements/abc".to_string())
+    );
+    repo.branch_delete("requirements/abc").unwrap();
+}
+
+/// A ref listing answers which branches the repository has now, and another
+/// client may delete one while the listing is made - Foundry deletes a branch
+/// after every merge. A branch that is gone is a branch the listing does not
+/// have, not a failed listing: a fetch that happened to run at that moment
+/// would otherwise fail as a whole.
+#[test]
+fn a_ref_that_is_gone_while_it_is_listed_is_not_a_failed_listing() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("init", true).unwrap();
+    // The entry is there and the file it names is not: what a ref deleted
+    // between the directory read and the file read looks like.
+    std::os::unix::fs::symlink("removed", repo.dir().join("refs/heads/vanished")).unwrap();
+
+    assert_eq!(
+        repo.branch_refs().unwrap(),
+        vec![("main".to_owned(), head)],
+        "a ref that is gone failed the whole listing"
+    );
+    assert_eq!(repo.branch_list().unwrap(), vec!["main".to_owned()]);
+}
+
+#[test]
+fn requirement_story_v2_links_supporters_functions_and_protagonist() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (protagonist, _) = repo.create_requirement_user("protagonist", "主角").unwrap();
+    let protagonist = repo.resolve(protagonist).unwrap();
+    let (support, _) = repo.create_requirement_user("support", "辅助用户").unwrap();
+    let support = repo.resolve(support).unwrap();
+    repo.create_requirement_system("系统").unwrap();
+    repo.create_requirement_module("requirement/system/系统", "模块")
+        .unwrap();
+    let (function, _) = repo
+        .create_requirement_function("requirement/system/系统/模块", "功能")
+        .unwrap();
+    let function = repo.resolve(function).unwrap();
+    let (story, _) = repo.create_requirement_story("旅程").unwrap();
+    let story = repo.resolve(story).unwrap();
+
+    repo.set_refs(&story, "supporters", &[support]).unwrap();
+    repo.set_refs(&story, "protagonist", &[protagonist])
+        .unwrap();
+    repo.set_refs(&story, "functions", &[function]).unwrap();
+    repo.import_doc_json(
+        &story,
+        r#"{"fields":{
+            "narrative":{"type":"DocumentParagraphList","items":[
+                {"type":"DocumentText","content":[{"type":"text","text":"主角打开列表，选择一项并完成操作。"}]},
+                {"type":"DocumentText","content":[{"type":"text","text":"其他用户收到结果并确认。"}]}
+            ]},
+            "requirement":{"type":"DocumentList","items":[
+                {"type":"text","text":"满足主角快速完成操作的需求。"}
+            ]}
+        }}"#,
+    )
+    .unwrap();
+
+    let hash = repo.find_by_qname(&story).unwrap();
+    let Object::RequirementStory(story) = repo.read(hash).unwrap() else {
+        panic!("not a story");
+    };
+    assert_eq!(story.supporters().len(), 1);
+    assert!(
+        !story
+            .supporters()
+            .as_slice()
+            .contains(&story.protagonist().get())
+    );
+    assert_eq!(story.functions().len(), 1);
+    assert!(!story.protagonist().is_zero());
+    assert!(story.narrative().get() != ObjectHash::ZERO);
+    assert!(!story.requirement().is_empty());
+}
+
+#[test]
+fn requirement_users_are_appended_to_the_root_user_list() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (user, hash) = repo
+        .create_requirement_user("project-sponsor", "项目发起人")
+        .unwrap();
+    let qname = repo.resolve(user).unwrap();
+    assert!(qname.starts_with("requirement/user/"), "{qname}");
+    let root = repo.find_by_qname("requirement").unwrap();
+    let root = repo.read(root).unwrap();
+    let Object::RequirementRoot(root) = root else {
+        panic!("requirement is not a root");
+    };
+    let list = repo.read(root.user).unwrap();
+    let Object::ObjectList(list) = list else {
+        panic!("requirement/user is not a list");
+    };
+    assert_eq!(list.items, vec![hash]);
+    assert!(repo.find_by_qname(&qname).is_ok());
+
+    repo.import_doc_json(
+        &qname,
+        r#"{"fields":{
+            "display_name":"修改后的发起人",
+            "priority":2,
+            "needs":{"type":"DocumentList","items":[{"type":"text","text":"能够初始化平台"}]}
+        }}"#,
+    )
+    .unwrap();
+    repo.set_scalar(&qname, "occupation", "管理员").unwrap();
+    let hash = repo.find_by_qname(&qname).unwrap();
+    let Object::RequirementUser(user) = repo.read(hash).unwrap() else {
+        panic!("not a user");
+    };
+    assert_eq!(user.display_name(), "修改后的发起人");
+    assert_eq!(user.occupation(), "管理员");
+    assert_eq!(user.priority(), 2);
+    assert!(!user.needs().is_empty());
+}
+
+#[test]
+fn requirement_hierarchy_is_explicit() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (system, _) = repo.create_requirement_system("仓库系统").unwrap();
+    let (module, _) = repo
+        .create_requirement_module("requirement/system/仓库系统", "订单管理")
+        .unwrap();
+    let (function, _) = repo
+        .create_requirement_function("requirement/system/仓库系统/订单管理", "创建订单")
+        .unwrap();
+    assert_eq!(repo.resolve(system).unwrap(), "requirement/system/仓库系统");
+    assert_eq!(
+        repo.resolve(module).unwrap(),
+        "requirement/system/仓库系统/订单管理"
+    );
+    assert_eq!(
+        repo.resolve(function).unwrap(),
+        "requirement/system/仓库系统/订单管理/创建订单"
+    );
+    assert!(
+        repo.find_by_qname("requirement/system/仓库系统/订单管理")
+            .is_ok()
+    );
+}
+
+#[test]
+fn document_fields_are_typed_and_authorable() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let system = "requirement/system/仓库系统";
+    let module = "requirement/system/仓库系统/订单管理";
+    repo.create_requirement_system("仓库系统").unwrap();
+    repo.create_requirement_module(system, "订单管理").unwrap();
+    repo.create_requirement_function(module, "创建订单")
+        .unwrap();
+    let story = "requirement/story/order-story";
+    repo.create_requirement_story("order-story").unwrap();
+
+    repo.doc_list_add(story, "requirement").unwrap();
+    repo.doc_list_item_add(story, "requirement", "满足创建订单的需求")
+        .unwrap();
+
+    let hash = repo.find_by_qname(story).unwrap();
+    let Object::RequirementStory(story) = repo.read(hash).unwrap() else {
+        panic!("not a story");
+    };
+    assert_eq!(story.requirement(), ["满足创建订单的需求"]);
+}
+
+#[test]
+fn action_functions_reject_inputs_and_outputs() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let system = "requirement/system/仓库系统";
+    let module = "requirement/system/仓库系统/订单管理";
+    let function = "requirement/system/仓库系统/订单管理/关闭订单";
+    repo.create_requirement_system("仓库系统").unwrap();
+    repo.create_requirement_module(system, "订单管理").unwrap();
+    repo.create_requirement_function(module, "关闭订单")
+        .unwrap();
+    repo.set_scalar(function, "type", "2").unwrap();
+    repo.doc_list_item_add(function, "inputs", "关闭原因")
+        .unwrap();
+    repo.doc_list_item_add(function, "outputs", "关闭结果")
+        .unwrap();
+    let errors = repo.check().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("must not have inputs")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("must not have outputs")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn display_and_notification_functions_reject_effects() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let system = "requirement/system/仓库系统";
+    let module = "requirement/system/仓库系统/订单管理";
+    let display_function = "requirement/system/仓库系统/订单管理/查看订单";
+    let notification_function = "requirement/system/仓库系统/订单管理/订单通知";
+    repo.create_requirement_system("仓库系统").unwrap();
+    repo.create_requirement_module(system, "订单管理").unwrap();
+    repo.create_requirement_function(module, "查看订单")
+        .unwrap();
+    repo.create_requirement_function(module, "订单通知")
+        .unwrap();
+    repo.set_scalar(display_function, "type", "3").unwrap();
+    repo.set_scalar(notification_function, "type", "4").unwrap();
+    repo.doc_list_item_add(display_function, "effects", "订单状态变为关闭")
+        .unwrap();
+    repo.doc_list_item_add(notification_function, "effects", "订单状态变为关闭")
+        .unwrap();
+    let errors = repo.check().unwrap();
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.contains("must not have effects"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn repack_consolidates_loose_records_and_existing_packs() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    assert!(repo.repack().unwrap() > 0);
+    let pack_count = || {
+        fs::read_dir(repo.dir().join("packs"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "pack")
+            })
+            .count()
+    };
+    assert_eq!(pack_count(), 1);
+
+    repo.create_technical_system("two").unwrap();
+    assert!(repo.repack().unwrap() > 0);
+    assert_eq!(pack_count(), 1);
+    assert!(repo.find_by_qname("technical/one").is_ok());
+    assert!(repo.find_by_qname("technical/two").is_ok());
+
+    let hash = repo.find_by_qname("technical/one").unwrap();
+    let hex = hash.to_hex();
+    let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+    let bytes = repo.record_bytes(&relative).unwrap().unwrap();
+    assert!(bytes.starts_with(b"DSO2"));
+}
+
+/// `repack --legacy` asks for the records in the v1 format, for a server that
+/// cannot read an indexed pack. The state a clone, a push or a plain
+/// `arche repack` leaves behind is exactly one indexed pack and no loose
+/// records, and that was the state the command did nothing on: the pass read
+/// "this pack is already indexed" as "there is nothing to do", printed
+/// `packed 0 records` and left the v2 pack where it was.
+#[test]
+fn repack_legacy_rewrites_a_pack_that_is_indexed() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    assert!(repo.repack().unwrap() > 0);
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert!(crate::pack::is_indexed(&packs[0]).unwrap());
+
+    let packed = repo.repack_legacy().unwrap();
+    assert!(
+        packed > 0,
+        "the same records are written in the other format"
+    );
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1, "the pack that was replaced is gone");
+    assert!(
+        !crate::pack::is_indexed(&packs[0]).unwrap(),
+        "the pack is written in the format a server that cannot read v2 reads"
+    );
+    let records = crate::pack::decode(&fs::read(&packs[0]).unwrap()).unwrap();
+    assert!(!records.is_empty(), "the pack still holds the records");
+    let hash = repo.find_by_qname("technical/one").unwrap();
+    assert!(repo.read(hash).is_ok(), "the records are readable from it");
+}
+
+/// The other side of the same check: a pack already written in the format the
+/// call asks for is left alone, so `repack` and `repack --legacy` both stay
+/// idempotent.
+#[test]
+fn repack_leaves_a_pack_that_already_has_the_format_it_asks_for() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    assert!(repo.repack().unwrap() > 0);
+    assert_eq!(
+        repo.repack().unwrap(),
+        0,
+        "an indexed pack is what a repack writes"
+    );
+
+    assert!(repo.repack_legacy().unwrap() > 0);
+    assert_eq!(
+        repo.repack_legacy().unwrap(),
+        0,
+        "a v1 pack is what a legacy repack writes"
+    );
+    assert!(
+        repo.repack().unwrap() > 0,
+        "and the other format is rewritten"
+    );
+}
+
+/// What a push publishes before the ref transaction is asked whether the branch
+/// may move: a commit and the snapshot it carries, with no ref naming either.
+/// A refused push - a stale expectation, a non-fast-forward, a record the
+/// server cannot read back - leaves exactly this behind.
+fn an_upload_no_ref_names(repo: &Repository) -> Result<(CommitHash, ObjectHash)> {
+    let head = repo.head()?;
+    let qname = repo.intern("requirement/story/refused")?;
+    let object = repo.save_object(&Object::ObjectList(ObjectList {
+        qname,
+        name: repo.intern("refused")?,
+        parent: repo.intern("requirement/story")?,
+        items: Vec::new(),
+    }))?;
+    let mut snapshot = Snapshot::from_entries(head.objects.clone());
+    snapshot.insert(qname, object);
+    let commit = Commit {
+        parent: Some(repo.head_commit()?),
+        root: head.root,
+        message: "a push the server refused".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 1,
+        objects: snapshot.entries().to_vec(),
+    };
+    let hash = repo.commits.write(&commit)?;
+    Ok((hash, object))
+}
+
+/// A commit is reachable from a ref, not from being stored here. A refused push
+/// leaves a commit and the snapshot it uploaded behind with no ref naming them,
+/// and while every stored commit was a root the pass collected nothing of it: a
+/// shared server kept one full design snapshot per refused push, for ever.
+#[test]
+fn gc_collects_an_upload_no_ref_names() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+    assert!(repo.read_commit(commit).is_ok());
+    assert!(repo.read(object).is_ok());
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(removed.commits, 1, "the refused commit is collected");
+    assert!(removed.objects >= 1, "and the snapshot it carried");
+    assert!(removed.symbols >= 1, "and the names those records carry");
+    assert!(repo.read_commit(commit).is_err());
+    assert!(repo.read(object).is_err());
+    // What the refs name is untouched.
+    assert!(repo.log().is_ok());
+    assert!(repo.find_by_qname("requirement/story").is_ok());
+}
+
+/// A transfer repacks after every push, so on a shared server those records are
+/// inside a pack by the time anyone collects them, where a file name cannot
+/// tell them apart from the live ones. A pass that only removed loose files
+/// reported `removed 0` there while the snapshot stayed on disk.
+#[test]
+fn gc_collects_an_upload_a_pack_holds() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+    assert!(repo.repack().unwrap() > 0);
+    assert!(
+        list_files(&repo.dir.join("objects")).unwrap().is_empty(),
+        "the repack moved every record into the pack"
+    );
+    assert!(
+        repo.read_commit(commit).is_ok(),
+        "the refused commit is in the pack"
+    );
+    let pack = repo.pack_files().unwrap().remove(0);
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(removed.commits, 1, "the refused commit is collected");
+    assert!(removed.objects >= 1, "and the snapshot it carried");
+    assert!(repo.read_commit(commit).is_err());
+    assert!(repo.read(object).is_err());
+    // The pack was rewritten as the record set that is left, under the name
+    // that set earns, and the branch is still read from it.
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_ne!(
+        packs[0], pack,
+        "the pack holds other records, so it is a different file"
+    );
+    assert!(repo.log().is_ok());
+    let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
+    for (_, object) in &head.objects {
+        repo.read(*object).unwrap();
+    }
+    // The pack it wrote holds only reachable records, so a second pass finds
+    // nothing left to do.
+    assert_eq!(repo.gc().unwrap(), Collected::default());
+}
+
+/// The format belongs to the packs a pass rewrites, not to the pass: a
+/// repository prepared with `repack --legacy` for a server that cannot read
+/// the indexed pack is exactly what those records are for, so a collection
+/// that wrote the current format would make the whole repository unreadable
+/// for that server while reporting success.
+#[test]
+fn gc_keeps_the_legacy_format_of_the_pack_it_rewrites() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+    assert!(repo.repack_legacy().unwrap() > 0);
+    let pack = repo.pack_files().unwrap().remove(0);
+    assert!(
+        !crate::pack::is_indexed(&pack).unwrap(),
+        "the repository is prepared for a server that reads the v1 pack"
+    );
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(removed.commits, 1, "the refused commit is collected");
+    assert!(removed.objects >= 1, "and the snapshot it carried");
+    assert!(repo.read_commit(commit).is_err());
+    assert!(repo.read(object).is_err());
+    // The pack is a different file - it holds the records that are left - but
+    // it is still the format the repository was prepared in, and what it
+    // holds can be read and collected once more.
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert!(
+        !crate::pack::is_indexed(&packs[0]).unwrap(),
+        "the collection wrote the pack back in the current format"
+    );
+    assert!(repo.log().is_ok());
+    let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
+    for (_, object) in &head.objects {
+        repo.read(*object).unwrap();
+    }
+    assert_eq!(repo.gc().unwrap(), Collected::default());
+}
+
+/// Refs are the roots, not the commits that are stored: a branch and the
+/// history it was built on survive a pass, including a commit another branch
+/// names.
+#[test]
+fn gc_keeps_every_commit_a_ref_names() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.branch_create("side").unwrap();
+    let side = repo.head_commit().unwrap();
+    repo.create_technical_system("kept").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("keep it", false).unwrap();
+    assert_ne!(head, side);
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(removed.commits, 0, "every commit is on a branch");
+    assert_eq!(removed.objects, 0, "and every object is on a commit");
+    assert!(repo.read_commit(head).is_ok());
+    assert!(repo.read_commit(side).is_ok());
+    assert_eq!(repo.log().unwrap().len(), 2);
+}
+
+/// The pass walks every ref's parent chain, and a chain is made of records
+/// another end uploaded: a commit whose `parent` leads back into it must not keep
+/// the pass - and the maintenance lock it holds - going. What ends that walk is
+/// the set of commits already accounted for, not the bound on a chain: that is
+/// also why a repository holding many branches is not refused, since the set
+/// dedupes what the branches share instead of counting their histories together.
+#[test]
+fn gc_walks_a_history_that_loops_once() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("main").unwrap();
+    repo.add_all().unwrap();
+    let first = repo.commit_index("first", false).unwrap();
+    repo.create_technical_system("second").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("second", false).unwrap();
+    repo.set_ref("refs/heads/main", head).unwrap();
+
+    // A record stored under the ancestor's name whose content names the commit
+    // after it as its parent: a chain another end uploaded, and no read path
+    // refuses a record whose name does not describe its content.
+    let ancestor = repo.read_commit(first).unwrap();
+    let looping = Commit {
+        parent: Some(head),
+        ..ancestor
+    };
+    fs::write(
+        fanout_path(&repo.dir.join("commits"), first.0),
+        looping.encode(),
+    )
+    .unwrap();
+
+    let removed = repo.gc().unwrap();
+    assert!(
+        repo.read_commit(head).is_ok(),
+        "the pass collected a commit a ref names"
+    );
+    assert!(
+        repo.read_commit(first).is_ok(),
+        "the pass collected a commit on the looped chain: {} commits",
+        removed.commits
+    );
+}
+
+/// A name no record carries is not collected on its own: [`Repository::intern`]
+/// is also how a caller asks for the hash of a name it only compares with, and
+/// a producer interns the names of an object before it takes the maintenance
+/// lock, so "stored but not named" is a state another operation can be in. What
+/// the pass removes is the names of the records it removes.
+#[test]
+fn gc_leaves_a_name_no_record_carries() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let stray = repo.intern("a-name-no-object-carries").unwrap();
+
+    let removed = repo.gc().unwrap();
+    assert_eq!(removed.symbols, 0);
+    assert_eq!(repo.resolve(stray).unwrap(), "a-name-no-object-carries");
+}
+
+#[test]
+fn place_child_inserts_before_the_anchor() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (system, _) = repo.create_requirement_system("platform").unwrap();
+    let system_qname = repo.resolve(system).unwrap();
+    let (a, _) = repo.create_requirement_module(&system_qname, "a").unwrap();
+    let (_b, _) = repo.create_requirement_module(&system_qname, "b").unwrap();
+    let (c, _) = repo.create_requirement_module(&system_qname, "c").unwrap();
+    let a_qname = repo.resolve(a).unwrap();
+    let c_qname = repo.resolve(c).unwrap();
+
+    repo.place_child(&system_qname, &c_qname, &a_qname).unwrap();
+
+    let (_, object) = repo.show_qname(&system_qname).unwrap();
+    let PropertyValue::ObjectRef(list_hash) = object.get_property("modules").unwrap() else {
+        panic!("modules is not a list");
+    };
+    let Object::ObjectList(list) = repo.read(list_hash).unwrap() else {
+        panic!("modules is not an object list");
+    };
+    let names = list
+        .items
+        .iter()
+        .map(|hash| repo.resolve(repo.read(*hash).unwrap().qname()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec![c_qname.clone(), a_qname, format!("{system_qname}/b")]
+    );
+
+    // The field qname is the virtual tail anchor.
+    repo.place_child(&system_qname, &c_qname, &format!("{system_qname}/modules"))
+        .unwrap();
+    let (_, object) = repo.show_qname(&system_qname).unwrap();
+    let PropertyValue::ObjectRef(list_hash) = object.get_property("modules").unwrap() else {
+        panic!("modules is not a list");
+    };
+    let Object::ObjectList(list) = repo.read(list_hash).unwrap() else {
+        panic!("modules is not an object list");
+    };
+    assert_eq!(
+        repo.resolve(repo.read(*list.items.last().unwrap()).unwrap().qname())
+            .unwrap(),
+        c_qname
+    );
+}
+
+#[test]
+fn place_child_orders_interaction_top_level() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (requirement, _) = repo.create_requirement_system("platform").unwrap();
+    let requirement_qname = repo.resolve(requirement).unwrap();
+    let (system, _) = repo
+        .create_interaction_system("platform", &requirement_qname, 1)
+        .unwrap();
+    let system_qname = repo.resolve(system).unwrap();
+    let (a, _) = repo
+        .create_interaction_page(&system_qname, "a", "A")
+        .unwrap();
+    let (_b, _) = repo
+        .create_interaction_page(&system_qname, "b", "B")
+        .unwrap();
+    let (c, _) = repo
+        .create_interaction_page(&system_qname, "c", "C")
+        .unwrap();
+    let a_qname = repo.resolve(a).unwrap();
+    let c_qname = repo.resolve(c).unwrap();
+
+    repo.place_child(&system_qname, &c_qname, &a_qname).unwrap();
+
+    let (_, object) = repo.show_qname(&system_qname).unwrap();
+    let PropertyValue::ObjectRefList(values) = object.get_property("top_level").unwrap() else {
+        panic!("top_level is not a list");
+    };
+    let names = values
+        .as_slice()
+        .iter()
+        .map(|hash| repo.resolve(repo.read(*hash).unwrap().qname()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec![c_qname.clone(), a_qname, format!("{system_qname}/page/b")]
+    );
+}
+
+#[test]
+fn commits_the_missing_interaction_skeleton_to_main() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let skeleton_root = repo.head_commit().unwrap();
+    let head = repo.read_commit(skeleton_root).unwrap();
+
+    // Rewind main to a commit that predates the interaction space.
+    let root_qname = repo.intern("root").unwrap();
+    let interaction_qname = repo.intern("interaction").unwrap();
+    let system_qname = repo.intern("interaction/system").unwrap();
+    let flow_qname = repo.intern("interaction/flow").unwrap();
+    let old_root_hash = head
+        .objects
+        .iter()
+        .find(|(qname, _)| *qname == root_qname)
+        .map(|(_, hash)| *hash)
+        .unwrap();
+    let Object::Root(mut old_root) = repo.read(old_root_hash).unwrap() else {
+        panic!("root object");
+    };
+    old_root.interaction = ObjectHash::ZERO;
+    let old_root_hash = repo.save_object(&Object::Root(old_root)).unwrap();
+    let objects = head
+        .objects
+        .iter()
+        .copied()
+        .filter(|(qname, _)| {
+            *qname != interaction_qname
+                && *qname != system_qname
+                && *qname != flow_qname
+                && *qname != root_qname
+        })
+        .collect::<Vec<_>>();
+    let mut snapshot = Snapshot::from_entries(objects);
+    snapshot.insert(root_qname, old_root_hash);
+    let old_main = repo
+        .commit(
+            Some(skeleton_root),
+            old_root_hash,
+            "pre interaction".to_owned(),
+            "test",
+            &snapshot,
+        )
+        .unwrap();
+
+    let new_main = repo
+        .ensure_interaction_skeleton_commit("main", "foundry")
+        .unwrap()
+        .expect("skeleton commit");
+    assert!(repo.is_ancestor(old_main, new_main).unwrap());
+    let commit = repo.read_commit(new_main).unwrap();
+    assert!(
+        commit
+            .objects
+            .iter()
+            .any(|(qname, _)| *qname == interaction_qname)
+    );
+    assert!(
+        commit
+            .objects
+            .iter()
+            .any(|(qname, _)| *qname == system_qname)
+    );
+    assert!(commit.objects.iter().any(|(qname, _)| *qname == flow_qname));
+    let root_hash = commit
+        .objects
+        .iter()
+        .find(|(qname, _)| *qname == root_qname)
+        .map(|(_, hash)| *hash)
+        .unwrap();
+    let Object::Root(root) = repo.read(root_hash).unwrap() else {
+        panic!("root object");
+    };
+    assert!(!root.interaction.is_zero());
+
+    // Running it again is a no-op.
+    assert!(
+        repo.ensure_interaction_skeleton_commit("main", "foundry")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_staging_area_of_a_push_session_is_collected_when_its_owner_is_gone() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let relative = format!("symbols/ab/cd/{}", "ab".repeat(32));
+
+    // What a server push session leaves behind when it is killed: the area and
+    // its lease, with nobody holding the lease any more.
+    let (abandoned, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&abandoned, &relative, b"symbol")
+        .unwrap();
+    drop(lease);
+
+    // A session that is still running keeps its area.
+    let (running, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&running, &relative, b"symbol").unwrap();
+
+    assert_eq!(repo.sweep_incoming().unwrap(), 1);
+    assert!(!repo.incoming_path(&abandoned).unwrap().exists());
+    assert!(
+        !repo
+            .incoming_path(&abandoned)
+            .unwrap()
+            .with_extension("lock")
+            .exists()
+    );
+    assert!(repo.incoming_path(&running).unwrap().exists());
+    drop(lease);
+}
+
+/// A write is killed inside `tmp/` - the pack a push repacks is the largest
+/// file one operation writes - and no other path looks there, so `gc` has to
+/// collect it. What still has a writer is left alone: the file is held while it
+/// is being filled.
+#[test]
+fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
+    use std::io::Write;
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let tmp = repo.dir().join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    // What a writer killed between creating the name and publishing it leaves:
+    // the file, with nobody holding it.
+    let leftover = crate::util::unique_tmp_path(&tmp, "write");
+    fs::write(&leftover, b"a pack that was never published").unwrap();
+    // A write that is still running keeps its file.
+    let running = crate::util::write_temporary(&tmp, |file| {
+        file.write_all(b"a pack being rewritten")?;
+        Ok(())
+    })
+    .unwrap();
+
+    repo.gc().unwrap();
+    assert!(
+        !leftover.exists(),
+        "gc kept the file of a writer that was killed"
+    );
+    assert!(
+        running.path().is_file(),
+        "gc removed a file that is still being written"
+    );
+    let given_up = running.path().to_owned();
+    drop(running);
+    assert!(
+        !given_up.exists(),
+        "a write that was given up left its file behind"
+    );
+
+    // Opening a repository is the other recovery point, for one no `gc` has run
+    // on since the write was killed.
+    let leftover = crate::util::unique_tmp_path(&tmp, "write");
+    fs::write(&leftover, b"another pack that was never published").unwrap();
+    drop(repo);
+    let repo = Repository::open(temp.path()).unwrap();
+    assert!(
+        !leftover.exists(),
+        "opening the repository kept the file of a killed writer"
+    );
+    assert!(repo.dir().join("tmp").is_dir());
+}
+
+/// The check a transfer's records pass before they are stored rests on the
+/// record trees being content addressed: an object is stored under the hash of
+/// the bytes that store it. If that ever stops holding, every publish refuses
+/// its records, so the invariant is pinned here.
+#[test]
+fn an_object_record_is_named_after_its_content() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let bytes = repo
+        .record_bytes(&relative_record("objects", hash.0))
+        .unwrap()
+        .expect("the record of a live object");
+    assert_eq!(crate::store::object_record_name(&bytes).unwrap(), hash);
+}
+
+/// A push bundle - or a fetch from a server - names the record it carries, and
+/// the name is the only thing that points at one. A record whose content its
+/// name does not describe must therefore never be stored: it would replace what
+/// this repository serves under that name with bytes nothing can read.
+#[test]
+fn a_record_whose_content_its_name_does_not_describe_is_not_published() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = repo.record_bytes(&relative).unwrap().unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &relative, b"DSO2\x01\x01 not this object")
+        .unwrap();
+
+    let error = repo.publish_incoming(&id).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "{error:#}"
+    );
+    assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+    assert!(repo.read(hash).is_ok());
+    drop(lease);
+}
+
+/// A record that is here but cannot be served at all is the one case where a
+/// transfer may write over it: the copy it brings is checked, so the repair
+/// cannot be worse than what it replaces.
+#[test]
+fn a_record_that_cannot_be_served_is_repaired_by_the_copy_a_transfer_brings() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = repo.record_bytes(&relative).unwrap().unwrap();
+    fs::write(repo.dir().join(&relative), b"DSO2\x01\x01 truncat").unwrap();
+    assert!(repo.read(hash).is_err());
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &relative, &good).unwrap();
+
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+    assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+    assert!(repo.read(hash).is_ok());
+    drop(lease);
+}
+
+/// The record a client already has is carried by every push, and a transfer
+/// that brings the same bytes must not write them again - nor replace them.
+#[test]
+fn a_record_this_repository_already_stores_is_not_published_again() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = repo.record_bytes(&relative).unwrap().unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &relative, &good).unwrap();
+
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 0);
+    assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+    drop(lease);
+}
+
+/// A pack that arrives under a name its own records do not earn is stored under
+/// the name they do earn, and the pack this repository serves under the name it
+/// was offered is left alone: no bytes are published under a name that describes
+/// other records, and the records that arrived are not dropped over it either.
+#[test]
+fn a_pack_is_stored_under_the_name_its_records_earn() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.intern("technical/one").unwrap();
+    repo.repack().unwrap();
+    let stored = crate::util::list_files(&repo.dir().join("packs")).unwrap();
+    assert_eq!(stored.len(), 1, "repack left {stored:?}");
+    let name = stored[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap()
+        .to_owned();
+    let good = fs::read(&stored[0]).unwrap();
+
+    // A second, equally readable pack, offered under the first one's name.
+    let other = TempDir::new().unwrap();
+    let other_repo = Repository::init(other.path()).unwrap();
+    other_repo.intern("technical/two").unwrap();
+    other_repo.repack().unwrap();
+    let other_packs = crate::util::list_files(&other_repo.dir().join("packs")).unwrap();
+    let other_pack = fs::read(&other_packs[0]).unwrap();
+    assert_ne!(other_pack, good);
+    let other_name = crate::pack::stored_name(&other_packs[0]).unwrap().to_hex();
+    assert_ne!(format!("{other_name}.pack"), name);
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &format!("packs/{name}"), &other_pack)
+        .unwrap();
+
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+    assert_eq!(
+        fs::read(&stored[0]).unwrap(),
+        good,
+        "a pack replaced the one this repository serves under the name it was offered"
+    );
+    let repaired = repo.dir().join("packs").join(format!("{other_name}.pack"));
+    assert_eq!(
+        fs::read(&repaired).unwrap(),
+        other_pack,
+        "the pack that arrived under another name was not stored where its records earn"
+    );
+    drop(lease);
+}
+
+/// A pack stored under a name its records do not earn - what a version that
+/// appended to a pack without renaming left behind - is moved to the name its
+/// content earns when the pack that name belongs to arrives: the records it
+/// holds stay readable, and nothing is replaced.
+#[test]
+fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let first = PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(b"stale-pack-one"),
+        payload: b"one".to_vec(),
+    };
+    let second = PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(b"stale-pack-two"),
+        payload: b"two".to_vec(),
+    };
+    let stale = crate::pack::encode_indexed(std::slice::from_ref(&first));
+    let wanted = crate::pack::record_set_name(&[first.clone(), second.clone()]).to_hex();
+    let slot = repo.dir().join("packs").join(format!("{wanted}.pack"));
+    fs::create_dir_all(repo.dir().join("packs")).unwrap();
+    fs::write(&slot, &stale).unwrap();
+
+    let arriving = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &format!("packs/{wanted}.pack"), &arriving)
+        .unwrap();
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+
+    assert_eq!(fs::read(&slot).unwrap(), arriving);
+    let earned = crate::pack::record_set_name(std::slice::from_ref(&first)).to_hex();
+    assert_eq!(
+        fs::read(repo.dir().join("packs").join(format!("{earned}.pack"))).unwrap(),
+        stale,
+        "the records the stale pack holds were dropped"
+    );
+    assert!(
+        repo.has_packed_record(PackKind::Object, first.hash)
+            .unwrap()
+    );
+    assert!(
+        repo.has_packed_record(PackKind::Object, second.hash)
+            .unwrap()
+    );
+    drop(lease);
+}
+
+/// A pack's name is the record set it holds, so the same records arranged in a
+/// different file are the same pack: what is already stored holds them, and the
+/// copy that arrived - appended to rather than rewritten - is not published
+/// again.
+#[test]
+fn a_pack_that_holds_the_same_records_is_not_published_again() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let first = PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(b"same-set-one"),
+        payload: b"one".to_vec(),
+    };
+    let second = PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(b"same-set-two"),
+        payload: b"two".to_vec(),
+    };
+    let whole = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
+
+    // The same record set built the way an append builds it: the file held one
+    // record, and the other was appended to it - twice, so the physical records
+    // are not laid out the way a rewrite lays them out, while the set the name
+    // spells is the same.
+    let source = TempDir::new().unwrap();
+    let partial = source.path().join("partial.pack");
+    fs::write(
+        &partial,
+        crate::pack::encode_indexed(std::slice::from_ref(&first)),
+    )
+    .unwrap();
+    crate::pack::append(&partial, &[second.clone(), first.clone()], source.path()).unwrap();
+    let name = crate::pack::record_set_name(&[first, second]).to_hex();
+    let appended_path = source.path().join(format!("{name}.pack"));
+    assert!(
+        appended_path.is_file(),
+        "the append did not publish the pack under the name its records earn"
+    );
+    let appended = fs::read(&appended_path).unwrap();
+    assert_ne!(
+        appended, whole,
+        "the test did not build a differently laid out pack"
+    );
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &format!("packs/{name}.pack"), &whole)
+        .unwrap();
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+    let stored = repo.dir().join("packs").join(format!("{name}.pack"));
+    assert_eq!(fs::read(&stored).unwrap(), whole);
+
+    let (id, second_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &format!("packs/{name}.pack"), &appended)
+        .unwrap();
+    assert_eq!(
+        repo.publish_incoming(&id).unwrap(),
+        0,
+        "a pack holding records this repository already stores was published again"
+    );
+    assert_eq!(fs::read(&stored).unwrap(), whole);
+    drop(lease);
+    drop(second_lease);
+}
+
+/// A name another session already holds is answered with another name, not by
+/// waiting for that session to finish: the push session registry opens areas
+/// while holding its own lock, and a wait there would stop every push to the
+/// repository for as long as the other session - a whole transfer, or an idle
+/// deadline - lives.
+#[test]
+fn a_staging_area_name_another_session_holds_is_skipped() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+
+    let name = crate::util::unique_session_id(PUSH_SESSION_PREFIX);
+    let held = crate::maintenance::try_lease(repo.dir(), &name).unwrap();
+    assert!(held.is_some(), "a free name was not leased");
+    assert!(
+        crate::maintenance::try_lease(repo.dir(), &name)
+            .unwrap()
+            .is_none(),
+        "a name another session holds was handed out again"
+    );
+    drop(held);
+    assert!(
+        crate::maintenance::try_lease(repo.dir(), &name)
+            .unwrap()
+            .is_some(),
+        "a name whose session is gone was not given out again"
+    );
+
+    // The generator itself hands out a different name every time, so two
+    // sessions opened in one clock tick never meet.
+    let (first, first_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    let (second, second_lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    assert_ne!(first, second);
+    assert!(repo.incoming_path(&first).unwrap().is_dir());
+    assert!(repo.incoming_path(&second).unwrap().is_dir());
+    drop([first_lease, second_lease]);
+}
+
+#[test]
+fn a_ref_is_not_moved_to_a_commit_that_is_not_here() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let missing = CommitHash(Hash32::sha256(b"a commit that was never pushed"));
+
+    let error = repo
+        .update_ref_checked("refs/heads/other", None, missing, true)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not in this repository"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), None);
+
+    // The commit of a push that landed is accepted.
+    repo.update_ref_checked("refs/heads/other", None, head, true)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(head));
+
+    // A commit record whose snapshot objects never arrived is refused too.
+    let absent = ObjectHash(Hash32::sha256(b"an object that was never pushed"));
+    let commit = Commit {
+        parent: Some(head),
+        root: absent,
+        message: "half a push".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: vec![(SymbolHash::of("technical/app"), absent)],
+    };
+    let partial = commit.hash();
+    let commit_path = crate::util::fanout_path(&repo.dir().join("commits"), partial.0);
+    fs::create_dir_all(commit_path.parent().unwrap()).unwrap();
+    fs::write(&commit_path, commit.encode()).unwrap();
+
+    let error = repo
+        .update_ref_checked("refs/heads/partial", None, partial, true)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    assert_eq!(repo.ref_hash("refs/heads/partial").unwrap(), None);
+}
+
+/// A record is filed under a name, and a push decides both. So a commit can
+/// arrive whose `parent` is the name it is filed under: following that chain
+/// never ends, and the request walking it holds `refs.lock` and the
+/// maintenance lock, which stops every ref update and every collection pass of
+/// the repository. The walk has to notice the loop instead of following it.
+#[test]
+fn a_ref_is_not_moved_to_a_commit_whose_history_loops() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head_hash = repo.head_commit().unwrap();
+    let head = repo.read_commit(head_hash).unwrap();
+
+    let looped = CommitHash(Hash32::sha256(b"a commit filed under its own name"));
+    let commit = Commit {
+        parent: Some(looped),
+        root: head.root,
+        message: "loop".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: head.objects,
+    };
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), looped.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let worker = repo.clone();
+    thread::spawn(move || {
+        let _ = tx.send(worker.update_ref_checked("refs/heads/looped", None, looped, true));
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the ref update did not finish");
+    let error = result.expect_err("a looped history was accepted");
+    assert!(format!("{error:#}").contains("loops back"), "{error:#}");
+    assert_eq!(repo.ref_hash("refs/heads/looped").unwrap(), None);
+}
+
+/// A record can be here and still be unreadable: a push that stopped in the
+/// middle leaves a file, and a file is what an existence check looks at. The
+/// branch would then be unopenable for every read, and `gc` keeps everything a
+/// commit reaches, so nothing repairs it.
+#[test]
+fn a_ref_is_not_moved_to_a_record_that_cannot_be_read() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head_hash = repo.head_commit().unwrap();
+
+    // An object record with the right magic and kind and nothing else: what an
+    // upload that stopped after the header leaves behind.
+    let broken = ObjectHash(Hash32::sha256(b"an object whose fields never arrived"));
+    let record = [b"DSO2".as_slice(), &[1], &[ObjectKind::Root.tag()]].concat();
+    let path = crate::util::fanout_path(&repo.dir().join("objects"), broken.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &record).unwrap();
+
+    let commit = Commit {
+        parent: Some(head_hash),
+        root: broken,
+        message: "half an object".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: vec![(SymbolHash::of("root"), broken)],
+    };
+    let hash = commit.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+
+    let error = repo
+        .update_ref_checked("refs/heads/broken", None, hash, true)
+        .unwrap_err();
+    // The record is refused before it is even decoded: its content is not what
+    // the name it is stored under hashes to, which is the same shortage of
+    // bytes seen from the other side.
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/broken").unwrap(), None);
+}
+
+/// A symbol record is the text its name is the hash of, so a pair of halves
+/// that disagree is a record this repository cannot serve.
+#[test]
+fn a_ref_is_not_moved_to_a_symbol_that_is_not_its_name() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head_hash = repo.head_commit().unwrap();
+    let head = repo.read_commit(head_hash).unwrap();
+
+    let qname = SymbolHash(Hash32::sha256(b"a qname no record names"));
+    let path = crate::util::fanout_path(&repo.dir().join("symbols"), qname.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"some other text").unwrap();
+
+    let commit = Commit {
+        parent: Some(head_hash),
+        root: head.root,
+        message: "a symbol that is not its name".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: vec![(qname, head.root)],
+    };
+    let hash = commit.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+
+    let error = repo
+        .update_ref_checked("refs/heads/broken-symbol", None, hash, true)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the text its name is the hash of"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/broken-symbol").unwrap(), None);
+}
+
+/// A branch listing is what a fetch asks for, and a push repacks: afterwards
+/// the symbol records are inside a pack and `symbols/` is empty, so a listing
+/// built by scanning that directory leaves the fetching side without the
+/// symbols its new objects name.
+#[test]
+fn a_branch_listing_names_symbols_that_live_in_a_pack() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let qname = repo.intern("technical/packed-symbol").unwrap();
+    let relative = relative_record("symbols", qname.0);
+    let files = repo
+        .branch_record_files("main")
+        .unwrap()
+        .expect("the branch the repository has");
+    assert!(files.contains(&relative));
+
+    repo.repack().unwrap();
+    assert!(
+        list_files(&repo.dir().join("symbols")).unwrap().is_empty(),
+        "repack left loose symbols behind"
+    );
+    let files = repo
+        .branch_record_files("main")
+        .unwrap()
+        .expect("the branch the repository has");
+    assert!(
+        files.contains(&relative),
+        "the listing lost a symbol that moved into a pack"
+    );
+    assert!(
+        repo.record_bytes(&relative).unwrap().is_some(),
+        "the listed path cannot be served"
+    );
+}
+
+/// A branch that is not there is the listing's own answer, not a failed
+/// listing: the branch is read once, inside the listing, so there is no second
+/// read for a branch another client deletes in between, and a caller can
+/// answer `BRANCH_NOT_FOUND` instead of a server error.
+#[test]
+fn a_listing_of_a_branch_that_is_not_there_is_an_empty_answer() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    assert!(
+        repo.branch_record_files("never-pushed").unwrap().is_none(),
+        "a missing branch was reported as a listing, or as a failure"
+    );
+    assert!(repo.branch_record_files("main").unwrap().is_some());
+}
+
+/// The walk over a commit chain is there to check what one update brought, not
+/// what the repository already holds: a push uploads the commits down to the
+/// value it expected the ref to have and no further, so that value is where
+/// the walk ends. Walking through the history below it would make every ref
+/// update read the whole repository - under `refs.lock`, on the path a push, a
+/// `PUT refs`, a `REFSET` and a `pull --rebase` all take.
+#[test]
+fn a_ref_update_walks_no_further_than_the_value_it_expected() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+
+    let next = Commit {
+        parent: Some(base),
+        root: base_commit.root,
+        message: "one commit on top".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: base_commit.objects.clone(),
+    };
+    let next_hash = next.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), next_hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, next.encode()).unwrap();
+
+    // A ref of its own, so the update below has a value to expect.
+    repo.update_ref_checked("refs/heads/other", None, base, true)
+        .unwrap();
+
+    // The history under the value the update expects is this repository's own,
+    // checked when the ref first reached it: a record missing there says
+    // nothing about what this update brought, and must not refuse it.
+    fs::remove_file(crate::util::fanout_path(
+        &repo.dir().join("commits"),
+        base.0,
+    ))
+    .unwrap();
+    repo.update_ref_checked("refs/heads/other", Some(base), next_hash, true)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(next_hash));
+
+    // A commit above that value is what the update brought, and a chain that
+    // does not lead back to it has to be readable all the way down.
+    let missing = CommitHash(Hash32::sha256(b"a parent that was never pushed"));
+    let orphan = Commit {
+        parent: Some(missing),
+        root: base_commit.root,
+        message: "a parent that never arrived".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: base_commit.objects,
+    };
+    let orphan_hash = orphan.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), orphan_hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, orphan.encode()).unwrap();
+
+    let error = repo
+        .update_ref_checked("refs/heads/orphan", None, orphan_hash, true)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not in this repository"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/orphan").unwrap(), None);
+}
+
+/// The commits between the value the update expected and `new` are what this
+/// request brought: they are as new to this repository as `new` itself, and a
+/// branch is read through its whole history - [`Repository::branch_record_files`]
+/// names the objects of every commit in it, and a client fails the whole fetch
+/// of the first one that is gone. Checking the parent commits as records only
+/// would move the ref onto a history nobody can fetch, and `gc` keeps that
+/// history as reachable roots, so nothing would repair it.
+#[test]
+fn a_ref_is_not_moved_to_a_history_whose_records_are_missing() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+
+    // A commit in the middle whose snapshot names an object no upload brought.
+    let absent = ObjectHash(Hash32::sha256(b"an object the push left behind"));
+    let middle = Commit {
+        parent: Some(base),
+        root: base_commit.root,
+        message: "the commit in the middle".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 1,
+        objects: vec![(SymbolHash::of("technical/middle"), absent)],
+    };
+    let middle_hash = middle.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), middle_hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, middle.encode()).unwrap();
+
+    // The tip itself is complete: what is missing is only in the history below
+    // it, which the update brings all the same.
+    let tip = Commit {
+        parent: Some(middle_hash),
+        root: base_commit.root,
+        message: "the tip".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 2,
+        objects: base_commit.objects.clone(),
+    };
+    let tip_hash = tip.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), tip_hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, tip.encode()).unwrap();
+
+    repo.update_ref_checked("refs/heads/other", None, base, true)
+        .unwrap();
+    let error = repo
+        .update_ref_checked("refs/heads/other", Some(base), tip_hash, true)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    assert_eq!(repo.ref_hash("refs/heads/other").unwrap(), Some(base));
+}
+
+/// A failed checkout must not change the repository. The local branch it would
+/// have created is a branch the user never switched to - `arche branch create`
+/// then calls it "already exists" - and, when the commit it names cannot be
+/// read, it is a `refs/heads/<branch>` that every read of the branch fails on.
+#[test]
+fn a_failed_checkout_leaves_no_branch_behind() {
+    // A remote-tracking ref naming a commit this repository never received.
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let missing = CommitHash(Hash32::sha256(b"a commit the fetch never brought"));
+    crate::protocol::write_ref_file(repo.dir(), "refs/remotes/origin/elsewhere", missing).unwrap();
+
+    assert!(repo.checkout("elsewhere", false).is_err());
+    assert_eq!(repo.ref_hash("refs/heads/elsewhere").unwrap(), None);
+    assert_eq!(repo.current_branch().unwrap(), "main");
+
+    // A branch only the remote has, checked out with local changes in the way.
+    let head = repo.head_commit().unwrap();
+    let head_commit = repo.read_commit(head).unwrap();
+    crate::protocol::write_ref_file(repo.dir(), "refs/remotes/origin/next", head).unwrap();
+    let mut dirty = repo.worktree_snapshot().unwrap().as_ref().clone();
+    dirty.insert(SymbolHash::of("technical/dirty"), head_commit.root);
+    repo.write_snapshot(SnapshotName::Worktree, &dirty).unwrap();
+
+    let error = repo.checkout("next", false).unwrap_err();
+    assert!(format!("{error:#}").contains("local changes"), "{error:#}");
+    assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), None);
+    assert_eq!(repo.current_branch().unwrap(), "main");
+}
+
+/// The journal of a multi-ref update is replayed by `Repository::open`, so it is
+/// on the path of every command: a journal cut short - what writing it in place
+/// used to leave behind when the process was killed inside the write - has to
+/// leave the repository openable. The ref a complete line names is applied, the
+/// one a half line names keeps the value it already had, which is exactly the
+/// state the killed process left.
+#[test]
+fn a_half_written_ref_journal_does_not_close_the_repository() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let journal = repo.dir().join("refs.transaction");
+    let truncated = &head.to_hex()[..32];
+    fs::write(
+        &journal,
+        format!(
+            "refs/heads/kept\t{}\nrefs/heads/cut\t{truncated}\n",
+            head.to_hex()
+        ),
+    )
+    .unwrap();
+
+    let reopened = Repository::open(temp.path()).expect("the repository stopped opening");
+    assert_eq!(reopened.ref_hash("refs/heads/kept").unwrap(), Some(head));
+    assert_eq!(reopened.ref_hash("refs/heads/cut").unwrap(), None);
+    assert!(!journal.exists(), "the journal survived the replay");
+}
+
+/// A ref transaction is written before any ref moves and removed after the last
+/// one, so a process killed in between is recovered from it on the next open -
+/// and the refs it moved are all of them or, for a journal that never landed,
+/// none.
+#[test]
+fn a_ref_transaction_lands_whole_and_leaves_no_journal() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+
+    repo.update_refs_transaction(&[
+        ("refs/heads/one".to_owned(), None, head, true),
+        ("refs/heads/two".to_owned(), None, head, true),
+    ])
+    .unwrap();
+
+    assert!(!repo.dir().join("refs.transaction").exists());
+    assert_eq!(repo.ref_hash("refs/heads/one").unwrap(), Some(head));
+    assert_eq!(repo.ref_hash("refs/heads/two").unwrap(), Some(head));
+
+    // A journal left by a killed update is applied when the repository opens.
+    crate::protocol::write_ref_file(repo.dir(), "refs/heads/three", head).unwrap();
+    fs::write(
+        repo.dir().join("refs.transaction"),
+        format!("refs/heads/three\t{}\n", head.to_hex()),
+    )
+    .unwrap();
+    let reopened = Repository::open(temp.path()).unwrap();
+    assert_eq!(reopened.ref_hash("refs/heads/three").unwrap(), Some(head));
+}
+
+/// A pack is stored under the hash of its content, so its name is the whole of
+/// what a request for it asks for. A name nothing is stored under answers
+/// "not here"; handing back the bytes of another pack would store one pack
+/// under the other's name on the fetching side and lose what only the missing
+/// one holds - silently, because a clone adopts what it can read.
+#[test]
+fn a_pack_that_is_not_stored_is_not_answered_with_another_pack() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.intern("technical/a-record-to-pack").unwrap();
+    repo.repack().unwrap();
+
+    let packs = list_files(&repo.dir().join("packs")).unwrap();
+    assert_eq!(packs.len(), 1, "repack left {packs:?}");
+    let stored = packs[0].file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(
+        repo.record_bytes(&format!("packs/{stored}"))
+            .unwrap()
+            .is_some(),
+        "the pack cannot be served by its own name"
+    );
+
+    // A second pack in the directory - what a repack that was killed between
+    // writing the new file and removing the old one leaves - must not answer
+    // for a name of its own.
+    let second = Hash32::sha256(b"a pack left behind by a killed repack").to_hex();
+    fs::copy(
+        &packs[0],
+        repo.dir().join("packs").join(format!("{second}.pack")),
+    )
+    .unwrap();
+    let absent = Hash32::sha256(b"a pack that was never pushed").to_hex();
+    assert_eq!(
+        repo.record_bytes(&format!("packs/{absent}.pack")).unwrap(),
+        None,
+        "a name nothing is stored under was answered with another pack"
+    );
+    assert!(
+        repo.record_bytes(&format!("packs/{second}.pack"))
+            .unwrap()
+            .is_some(),
+        "a pack that is a file of its own cannot be served"
+    );
+}

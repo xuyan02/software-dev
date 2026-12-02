@@ -1,0 +1,265 @@
+//! One walk down a commit history.
+//!
+//! A commit names its parent, and the parent is a record the other end of a
+//! transfer uploaded, so a chain can be long, and it can lead back into itself.
+//! Every caller that follows a chain therefore has to answer the same two
+//! questions - "is this hash one I have already read?" and "has this walk gone on
+//! for longer than a request may take?" - and each of them used to answer them
+//! with its own set, its own counter and its own error text. The rules were
+//! copied per call site, which meant a fix to one of them (a missing bound, the
+//! sense of "too deep") did not reach the others, and the call sites already
+//! disagreed: [`crate::object::repo::Repository::branch_record_files`] walked a
+//! chain with no bound at all, while a ref update refused one that was too deep.
+//!
+//! [`Ancestry`] is that walk. It owns the set of commits it has read and the
+//! count of how far down one chain it went, so the two judgements have exactly
+//! one implementation; a caller supplies where the walk starts, what it does when
+//! the chain loops (refuse, or stop because a shared history is being walked
+//! once), and where it ends. What the caller does with each commit - collect it,
+//! read it back, stop at it - stays with the caller.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use anyhow::Result;
+
+use crate::commit::Commit;
+use crate::hash::CommitHash;
+use crate::object::repo::{MAX_ANCESTRY_DEPTH, Repository};
+
+/// What a walk does with a commit hash it has already read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// A hash seen twice is a chain that loops back into itself, and a walk that
+    /// answers a question about the whole chain - a ref update, the log of a
+    /// branch, the listing of a branch - refuses it instead of reading it again.
+    Refuse,
+    /// The hash is not walked again, and the walk ends: this is how a set of refs
+    /// that share a history is walked once, and it is a normal end, not an error.
+    Stop,
+}
+
+/// Why a walk ended before the chain did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainError {
+    /// The chain leads back into a commit it already visited.
+    Loop(CommitHash),
+    /// The chain is longer than [`MAX_ANCESTRY_DEPTH`].
+    Depth,
+}
+
+impl fmt::Display for ChainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Loop(hash) => {
+                write!(f, "commit history loops back to {}", hash.to_hex())
+            }
+            Self::Depth => write!(
+                f,
+                "commit history is deeper than {MAX_ANCESTRY_DEPTH} commits"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChainError {}
+
+/// A walk from one commit down its chain of parents.
+///
+/// The set of read commits is borrowed, so a caller can walk several roots with
+/// one set - [`crate::object::repo::Repository::gc`] does, so branches that share
+/// a history cost one walk over the part they share - and can read it afterwards
+/// ([`Self::seen`]).
+pub struct Ancestry<'a> {
+    repo: &'a Repository,
+    seen: &'a mut HashSet<CommitHash>,
+    next: Option<CommitHash>,
+    /// The commit the walk stops before reading, when the caller is only
+    /// interested in what came after it.
+    stop: Option<CommitHash>,
+    depth: usize,
+    repeat: Repeat,
+}
+
+impl<'a> Ancestry<'a> {
+    /// Start at `start`, reading commits down its parents.
+    pub fn new(
+        repo: &'a Repository,
+        start: CommitHash,
+        seen: &'a mut HashSet<CommitHash>,
+        repeat: Repeat,
+    ) -> Self {
+        Self {
+            repo,
+            seen,
+            next: (!start.is_zero()).then_some(start),
+            stop: None,
+            depth: 0,
+            repeat,
+        }
+    }
+
+    /// End the walk before it reads `stop`.
+    ///
+    /// This is the "everything this update brought" form: a ref update walks down
+    /// to the value it was based on, and that commit is this repository's own past
+    /// - checked when the ref first reached it - so it is not read again.
+    pub fn until(mut self, stop: Option<CommitHash>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// The commits this walk has read so far.
+    pub fn seen(&self) -> &HashSet<CommitHash> {
+        self.seen
+    }
+
+    /// How far down the chain the walk has gone.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The next commit of the chain, or `None` when the chain ends (or the walk
+    /// was told to stop).
+    ///
+    /// A chain longer than [`MAX_ANCESTRY_DEPTH`] and a chain that loops are
+    /// [`ChainError`]s; what a caller does with them - refuse the request, or
+    /// report which ref is unusable - is the caller's answer.
+    pub fn next_commit(&mut self) -> Result<Option<(CommitHash, Commit)>> {
+        let Some(hash) = self.step()? else {
+            return Ok(None);
+        };
+        let commit = self.repo.read_commit(hash)?;
+        self.next = commit.parent;
+        Ok(Some((hash, commit)))
+    }
+
+    /// The next commit of the chain, read by `read` instead of
+    /// [`Repository::read_commit`].
+    ///
+    /// A caller that has to read a commit in a particular way - a ref update reads
+    /// every commit of what it brought back through
+    /// `Repository::verify_record` first, and names the ref in the error when one of
+    /// them cannot be served - hands its own reader here. The set of read commits,
+    /// the loop check and the depth bound stay in one place either way; only the
+    /// read itself belongs to the caller.
+    pub fn next_read(
+        &mut self,
+        read: impl FnOnce(CommitHash) -> Result<Commit>,
+    ) -> Result<Option<(CommitHash, Commit)>> {
+        let Some(hash) = self.step()? else {
+            return Ok(None);
+        };
+        let commit = read(hash)?;
+        self.next = commit.parent;
+        Ok(Some((hash, commit)))
+    }
+
+    /// Everything a walk does before reading a commit: end at the stop, end at a
+    /// zero parent, count the depth, and check the hash against the set.
+    fn step(&mut self) -> Result<Option<CommitHash>> {
+        let Some(hash) = self.next.take() else {
+            return Ok(None);
+        };
+        if Some(hash) == self.stop || hash.is_zero() {
+            return Ok(None);
+        }
+        self.depth += 1;
+        if self.depth > MAX_ANCESTRY_DEPTH {
+            return Err(ChainError::Depth.into());
+        }
+        if !self.seen.insert(hash) {
+            return match self.repeat {
+                Repeat::Refuse => Err(ChainError::Loop(hash).into()),
+                Repeat::Stop => Ok(None),
+            };
+        }
+        Ok(Some(hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::hash::{Hash32, ObjectHash};
+    use crate::object::repo::Repository;
+    use crate::util::fanout_path;
+
+    /// Write a commit record that names `parent`, and answer its hash.
+    fn commit(repo: &Repository, parent: Option<CommitHash>) -> CommitHash {
+        let commit = Commit {
+            parent,
+            root: ObjectHash(Hash32::ZERO),
+            message: "chain".to_owned(),
+            author: "test".to_owned(),
+            timestamp: 0,
+            objects: Vec::new(),
+        };
+        let hash = commit.hash();
+        let path = fanout_path(&repo.dir().join("commits"), hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, commit.encode()).unwrap();
+        hash
+    }
+
+    /// A chain that leads back into itself is refused by a walk that answers for a
+    /// whole chain, and stops when the walk is a set of roots that share a history:
+    /// the judgement is the walk's, not the caller's.
+    #[test]
+    fn a_loop_is_refused_or_stopped_by_the_walk() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        let second = commit(&repo, Some(head));
+        // A record's name need not match its content (that is what the bound on a
+        // walk is for), so `head`'s record is rewritten to point back at the commit
+        // that names it: the chain `second -> head -> second` loops.
+        let bootstrap = repo.read_commit(head).unwrap();
+        let looped = Commit {
+            parent: Some(second),
+            ..bootstrap
+        };
+        let path = fanout_path(&repo.dir().join("commits"), head.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, looped.encode()).unwrap();
+
+        let mut seen = HashSet::new();
+        let mut walk = Ancestry::new(&repo, second, &mut seen, Repeat::Refuse);
+        assert!(walk.next_commit().unwrap().is_some());
+        assert!(walk.next_commit().unwrap().is_some());
+        let error = walk.next_commit().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ChainError>(),
+            Some(ChainError::Loop(_))
+        ));
+
+        let mut seen = HashSet::new();
+        let mut walk = Ancestry::new(&repo, second, &mut seen, Repeat::Stop);
+        let mut read = 0;
+        while walk.next_commit().unwrap().is_some() {
+            read += 1;
+        }
+        assert_eq!(read, 2, "a stopping walk read a commit twice");
+    }
+
+    /// The walk ends before the commit it was told to stop at, and that commit is
+    /// not read: a ref update walks what it brought, not the repository's own past.
+    #[test]
+    fn a_walk_stops_before_the_commit_it_was_told_to() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let top = commit(&repo, Some(base));
+
+        let mut seen = HashSet::new();
+        let mut walk = Ancestry::new(&repo, top, &mut seen, Repeat::Refuse).until(Some(base));
+        let first = walk.next_commit().unwrap().unwrap();
+        assert_eq!(first.0, top);
+        assert!(walk.next_commit().unwrap().is_none());
+        assert!(!seen.contains(&base), "the stop commit was read");
+    }
+}

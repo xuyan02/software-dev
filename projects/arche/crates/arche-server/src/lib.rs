@@ -686,7 +686,7 @@ fn route(
                             // failed request here. The body says which "not found"
                             // this is, so a client can tell it apart from a server
                             // that does not know `?branch=` at all.
-                            match repo.branch_record_files(&branch)? {
+                            match repo.branch_record_listing(&branch)? {
                                 Some(files) => files,
                                 None => {
                                     return Ok((
@@ -696,7 +696,7 @@ fn route(
                                 }
                             }
                         }
-                        _ => repo.all_record_files()?,
+                        _ => repo.all_record_listing()?,
                     };
                     let body = match after {
                         Some(after) => {
@@ -709,8 +709,8 @@ fn route(
                         }
                         None => {
                             let mut body = String::new();
-                            for relative in files {
-                                body.push_str(&relative);
+                            for relative in files.iter() {
+                                body.push_str(relative);
                                 body.push('\n');
                             }
                             body
@@ -1103,7 +1103,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             let (branch, after) = rest.split_once('\t').unwrap_or((rest, ""));
             let after = (!after.is_empty()).then_some(after);
             let files = if branch.is_empty() {
-                match repo.all_record_files() {
+                match repo.all_record_listing() {
                     Ok(files) => files,
                     Err(error) => {
                         write_error(&mut output, &error)?;
@@ -1120,7 +1120,7 @@ fn run_stdio(root: &Path) -> Result<()> {
                 // The listing reads the branch itself: a branch that is gone is
                 // this answer and not a failed request, and reading it once means a
                 // branch another client deletes in between cannot turn into one.
-                match repo.branch_record_files(branch) {
+                match repo.branch_record_listing(branch) {
                     Ok(Some(files)) => files,
                     Ok(None) => {
                         writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
@@ -1148,11 +1148,11 @@ fn run_stdio(root: &Path) -> Result<()> {
             // As `PAGELIST`: the answer HTTP gives as well - no such branch is not
             // a failure, and the client has to be able to tell it from a server
             // that does not know `LIST <branch>`.
-            match repo.branch_record_files(branch) {
+            match repo.branch_record_listing(branch) {
                 Ok(Some(files)) => {
                     let mut body = String::new();
-                    for relative in files {
-                        body.push_str(&relative);
+                    for relative in files.iter() {
+                        body.push_str(relative);
                         body.push('\n');
                     }
                     body.push_str("END\n");

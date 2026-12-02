@@ -1,3 +1,4 @@
+pub mod ancestry;
 pub mod codec;
 pub mod comment;
 pub mod commit;
@@ -5,6 +6,9 @@ pub mod data;
 pub mod frequency;
 pub mod function_type;
 pub mod hash;
+pub(crate) mod lifecycle;
+pub mod listing;
+pub(crate) mod maintenance;
 pub mod object;
 pub mod pack;
 pub mod priority;

@@ -618,6 +618,17 @@ enum CommentCommand {
     Clear {
         /// Target object qname.
         target: Option<String>,
+        /// Agent that wrote the clear.
+        #[arg(long, default_value = "arche")]
+        agent: String,
+    },
+    /// Bring a cleared comment back.
+    Restore {
+        /// Comment id.
+        id: u64,
+        /// Agent that wrote the restore.
+        #[arg(long, default_value = "arche")]
+        agent: String,
     },
 }
 
@@ -1078,9 +1089,13 @@ fn main() -> Result<()> {
                 } => {
                     repo.comment_resolve(id, &conclusion, &agent)?;
                 }
-                CommentCommand::Clear { target } => {
-                    let count = repo.comment_clear(target.as_deref())?;
+                CommentCommand::Clear { target, agent } => {
+                    let count = repo.comment_clear(target.as_deref(), &agent)?;
                     println!("cleared {count} comment(s)");
+                }
+                CommentCommand::Restore { id, agent } => {
+                    let comment = repo.comment_restore(id, &agent)?;
+                    println!("restored {}", comment.id);
                 }
             }
         }
