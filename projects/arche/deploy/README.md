@@ -46,9 +46,11 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   `write_atomic`，一把 key 都没有时也会写出一份空文件），所以全新宿主上它只在控制平面跑过一次
   之后才存在。`install-sshd.sh` 要先确认「那是这份文件本身」和「`AuthorizedKeysCommandUser`
   能读它」，所以在这个文件还不存在时会以退出码 64 结束，并明确说「还没生成，先启动一次控制平面，
-  或者先建一个空文件」（`sudo install -m 0600 /dev/null <path>`）；操作顺序因此是「先启动一次
-  控制平面（或先建空文件）→ 再装 drop-in」，照 `projects/foundry/docs/operations/runbook.md` 的
-  「重启控制平面」放在安装 sshd 之后时，第一次部署会停在这一步。
+  或者用**操作员自己的身份**建一个空文件」（`install -m 0644 /dev/null <path>`，不要加 `sudo`：
+  root 建出来的 0600 文件后面那条 `runuser -u "$USER" -- test -r` 过不了，而控制平面自己写出的是
+  0644）；操作顺序因此是「先启动一次控制平面（或先建空文件）→ 再装 drop-in」，照
+  `projects/foundry/docs/operations/runbook.md` 的「重启控制平面」放在安装 sshd 之后时，第一次
+  部署会停在这一步。
 
   它写出的 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 把控制平面那份
   `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
@@ -189,8 +191,11 @@ drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这�
 读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
 两个授权来源都必须是**文件本身**：`-r` 对目录同样为真，而映射文件是按重定向读、第四个参数是用
 `cat` 输出，二者对目录都会失败且 stderr 被 sshd 丢弃，所以 key 脚本先判「是普通文件且可读」，
-不满足时往 auth 日志写一条点名路径的记录（安装侧同理：`install.sh` 只在 `keys` 是普通文件时才算它
-存在，`install-sshd.sh` 在写 drop-in 之前拒绝目录）。
+不满足时往 auth 日志写一条点名路径的记录（安装侧同理，但写成「不满足就点名停下」而不是「不是普通
+文件就建一个」：`install.sh` 对 `keys` 按「普通文件 / 目录 / 其它非普通文件」三判，目录或 fifo 之类
+点名并以退出码 74 结束——`install -m 0644 /dev/null <dir>` 会把目标当目录、往里面写 `null` 并退出 0，
+于是安装报告成功而读侧只 warn「is a directory」、一把 key 都不服务；`install-sshd.sh` 在写 drop-in
+之前拒绝目录与非普通文件）。
 
 这条判据**不**把「`stat` 不到」报成「文件不存在」：`test -f` 要一次成功的 `stat`，而 `stat` 需要
 祖先目录每一级都有 `x`（可穿行）权限；`AuthorizedKeysCommandUser` 是低权限账户
@@ -210,9 +215,10 @@ drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这�
 没装过」（记录文件不存在，且那个账户确实能看得到 `/etc/arche`）的情形，否则同一个值的写侧和读侧会
 对「根是什么」给出不同答案。这个记录也是按重定向读的第三个文件，所以同样要「是普通文件」：`-r` 对
 目录为真、而重定向读目录会以 `Is a directory` 失败（stderr 被丢弃），读出来的值会是空的、被报成
-「记录为空」——`install.sh` 一侧因此先判那个路径是不是目录，是目录就直接说明并停下（退出码 74），
-而不是在 `set -eu` 下抛一条 `cat: ...: Is a directory` 了事（`mv` 也会把它当成目录、把临时文件
-搬进去）。重跑一次 `install.sh` 即可修好。
+「记录为空」——`install.sh` 一侧因此同样按「目录 / 其它非普通文件 / 普通文件」三判并各自说明，
+都以退出码 74 停下：目录要是先不判，`cat` 会在 `set -eu` 下抛一条 `cat: ...: Is a directory` 了事
+（`mv` 也会把临时文件搬进那个目录），而 fifo 会让 `cat` 在没有任何输出的情况下永久阻塞（`-r` 对
+它为真），指到 `/dev/zero` 的链接则会被一直读进命令替换。重跑一次 `install.sh` 即可修好。
 `ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境
 变量（sshd 的 `AuthorizedKeysCommand` 不按次收环境变量），只能设在 sshd 自己的环境里。
 

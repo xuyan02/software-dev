@@ -94,8 +94,32 @@ install -m 0755 "$(dirname "$0")/foundry-arche-authorized-keys" /usr/local/bin/f
 install -m 0755 "$arche_bin" /usr/local/bin/arche
 
 install -d -m 0755 "$config_dir"
-if [ ! -f "$config_dir/keys" ]; then
-    install -m 0644 /dev/null "$config_dir/keys"
+# The mapping file is opened with a redirection by foundry-arche-authorized-keys,
+# so it has to be a regular file - and "create it if it is not one" is the wrong
+# answer for everything that is not one: `install -m 0644 /dev/null <dir>` takes
+# its last argument as the directory to copy into, writes <dir>/null and exits 0,
+# so a directory at this path would end with "Installed Arche SSH service." while
+# the reader warns "key mapping ... is a directory" and serves no key at all. A
+# fifo, device or socket is not a mapping file either. Only a path with nothing
+# at it gets the empty mapping file created.
+keys_file=$config_dir/keys
+if [ -d "$keys_file" ]; then
+    echo "$keys_file is a directory, not the key mapping file itself" >&2
+    echo "foundry-arche-authorized-keys reads that path as one file ('type blob repository [mode]'" >&2
+    echo "lines) and warns that it is a directory instead, so every key there would be ignored at" >&2
+    echo "login; put the keys in that single file (or point ARCHE_KEY_MAP elsewhere), remove the" >&2
+    echo "directory and re-run this script" >&2
+    exit 74
+fi
+if [ ! -f "$keys_file" ]; then
+    if [ -e "$keys_file" ] || [ -L "$keys_file" ]; then
+        echo "$keys_file is not a regular file, so no key mapping can be read from it" >&2
+        echo "foundry-arche-authorized-keys reads that path with a redirection: a fifo would block it" >&2
+        echo "until a writer appears, and a device or socket carries no key list; replace it with a" >&2
+        echo "regular file and re-run this script" >&2
+        exit 74
+    fi
+    install -m 0644 /dev/null "$keys_file"
 fi
 
 # sshd starts AuthorizedKeysCommand with its own environment, so the root the
@@ -116,6 +140,22 @@ if [ -d "$record_file" ]; then
     echo "so every SSH login would be refused; remove it (check it holds nothing to keep) and re-run" >&2
     echo "this script, or point install.sh at the root you meant" >&2
     exit 74
+fi
+# A directory has the fix above; every other non-regular file is judged here,
+# before the `cat` below touches it: `-r` is true for a fifo and for a device, so
+# a fifo at this path would block the install forever (cat opens it for reading
+# and no writer ever comes, and `set -eu` cannot interrupt a call that never
+# returns), and a link to /dev/zero would read until memory runs out. The reader
+# requires a regular file for the same reason (it opens the record with a
+# redirection), so this is the same judgement, made where it can still be named.
+if [ -e "$record_file" ] || [ -L "$record_file" ]; then
+    if [ ! -f "$record_file" ]; then
+        echo "$record_file is not a regular file, so it cannot record the repository root" >&2
+        echo "that record is read here and by foundry-arche-authorized-keys as one line of a regular" >&2
+        echo "file: a fifo blocks until a writer appears, and a device or socket has no line to read;" >&2
+        echo "replace it with a regular file and re-run this script" >&2
+        exit 74
+    fi
 fi
 if [ -r "$record_file" ]; then
     recorded=$(cat "$record_file")

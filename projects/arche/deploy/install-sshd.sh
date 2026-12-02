@@ -12,7 +12,9 @@
 # key fails to load and no auth log line is written. The control plane creates that
 # file when it starts (even while no key is registered), so on a host that has
 # never run it the file is not there yet: start the control plane once, or create
-# the file empty, before installing (the script says so and stops otherwise).
+# the file empty as the operator with mode 0644 (a root-owned 0600 file would not
+# be readable by [command-user]), before installing (the script says so and stops
+# otherwise).
 # sshd's AuthorizedKeysCommand runs as [command-user], which defaults to the sudo
 # caller and must be able to read the file. The Arche server itself still runs as
 # foundry-arche.
@@ -100,8 +102,11 @@ if [ ! -f "$authorized_keys" ]; then
     echo "authorized_keys does not exist yet: $authorized_keys" >&2
     echo "that file belongs to the control plane, which writes it when it starts (even while it" >&2
     echo "holds no key yet) under the operator's ~/.foundry/arche-sshd: start the control plane" >&2
-    echo "once - or create the file empty until it does," >&2
-    echo "  sudo install -m 0600 /dev/null $authorized_keys" >&2
+    echo "once and re-run this script." >&2
+    echo "To get past this before the control plane has ever run, create the file empty the way the" >&2
+    echo "control plane would - as the account that owns that directory, readable by all 0644, not" >&2
+    echo "root-owned 0600, because the check below reads it as $command_user:" >&2
+    echo "  install -m 0644 /dev/null $authorized_keys   # as the operator, without sudo" >&2
     echo "then re-run this script: the checks below (is it the file itself, can the command user" >&2
     echo "read it) need the file to exist, while sshd reads it by name at every login." >&2
     exit 64
@@ -112,7 +117,9 @@ if [ ! -r "$authorized_keys" ]; then
 fi
 if ! runuser -u "$command_user" -- test -r "$authorized_keys"; then
     echo "user $command_user cannot read $authorized_keys" >&2
-    echo "choose a command user that can, e.g. the operator account" >&2
+    echo "that account runs AuthorizedKeysCommand, so either name one that can read this file (e.g. the" >&2
+    echo "operator account), or fix the file: the control plane writes it 0644, while one created empty" >&2
+    echo "by root with mode 0600 is readable by root only" >&2
     exit 77
 fi
 
