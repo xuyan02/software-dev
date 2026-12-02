@@ -2375,6 +2375,53 @@ fn a_record_this_repository_already_stores_is_not_published_again() {
     drop(lease);
 }
 
+/// A same-machine transfer copies a record tree instead of staging it, and the judgement a
+/// staged arrival gets has to be made there as well: a file standing under a record's name
+/// is not the record. What this repository stores in a state it cannot serve is repaired by
+/// the copy the transfer brought - the case a network fetch already repairs - instead of
+/// being skipped for existing, which is what would have left the record broken in one
+/// repository and repaired in the other for the same data.
+#[test]
+fn a_record_the_copy_of_another_repository_repairs_is_taken() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = repo.record_bytes(&relative).unwrap().unwrap();
+    fs::write(repo.dir().join(&relative), b"DSO2\x01\x01 truncat").unwrap();
+    assert!(repo.read(hash).is_err());
+
+    assert!(repo.adopt_record(PackKind::Object, hash.0, &good).unwrap());
+    assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+    assert!(repo.read(hash).is_ok());
+}
+
+/// What cannot be served is repaired; a record that is already here is not written again, and
+/// one whose content its name does not describe is not stored at all - the answers a staged
+/// arrival gets, given to the same data over the same machine.
+#[test]
+fn a_taken_record_is_not_rewritten_or_one_its_name_disagrees_with() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    let good = repo.record_bytes(&relative).unwrap().unwrap();
+
+    // The same bytes are already here: nothing is written.
+    assert!(!repo.adopt_record(PackKind::Object, hash.0, &good).unwrap());
+
+    // Bytes under a name they do not describe are refused wherever they came from.
+    let error = repo
+        .adopt_record(PackKind::Object, hash.0, b"DSO2\x01\x01 not this object")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "{error:#}"
+    );
+    assert_eq!(repo.record_bytes(&relative).unwrap().unwrap(), good);
+    assert!(repo.read(hash).is_ok());
+}
+
 /// A pack that arrives under a name its own records do not earn is stored under
 /// the name they do earn, and the pack this repository serves under the name it
 /// was offered is left alone: no bytes are published under a name that describes
@@ -2657,6 +2704,178 @@ fn a_refused_transfer_moves_no_pack_of_this_repository() {
             .exists(),
         "a transfer that published nothing named a pack aside"
     );
+    drop(lease);
+}
+
+/// Publishing a pack is a rename onto the name its records earn, and that name may already
+/// hold a file whose records do not earn it - a pack a version appended to without renaming,
+/// which is the state this repository is expected to carry. Overwriting it would drop the
+/// records it holds, and only this file may hold them: so the file is given the name its own
+/// records earn, and the arriving set lands on the name it earns.
+#[test]
+fn publishing_an_arrived_set_does_not_replace_the_set_stored_under_its_name() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let standing = vec![record(b"set-on-the-arriving-name")];
+    let arriving_name = crate::pack::record_set_name(&arriving);
+    let standing_name = crate::pack::record_set_name(&standing);
+    assert_ne!(arriving_name, standing_name);
+
+    let slot = packs.join(format!("{}.pack", arriving_name.to_hex()));
+    fs::write(&slot, crate::pack::encode_indexed(&standing)).unwrap();
+
+    // What `pack_arrivals` does with the records a transfer moved in: the set that arrived
+    // is published as a pack of its own.
+    repo.publish_pack(arriving.clone(), false, &[]).unwrap();
+
+    assert_eq!(
+        crate::pack::stored_name(&slot).unwrap(),
+        arriving_name,
+        "the set that arrived is not stored under the name it earns"
+    );
+    let moved = packs.join(format!("{}.pack", standing_name.to_hex()));
+    assert!(
+        moved.is_file(),
+        "the records the name held are gone: {} was replaced",
+        slot.display()
+    );
+    assert_eq!(crate::pack::stored_name(&moved).unwrap(), standing_name);
+    for set in [&arriving, &standing] {
+        for record in set {
+            assert!(
+                repo.has_packed_record(PackKind::Object, record.hash)
+                    .unwrap(),
+                "a record set that was here before the publication is gone"
+            );
+        }
+    }
+}
+
+/// Two arrivals can each earn a name the repository holds a different set on, and naming one
+/// aside hands that other file the name *its* records earn - which may be the second entry of
+/// the same list. So an entry that is already resolved is not a name still held by another set,
+/// and the transfer publishes both.
+#[test]
+fn a_transfer_that_brings_two_sets_frees_every_name_it_needs() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let standing = vec![record(b"set-on-the-arriving-name")];
+    let holding = vec![record(b"set-on-the-standing-name")];
+    let [arriving_name, standing_name, holding_name] = [
+        crate::pack::record_set_name(&arriving),
+        crate::pack::record_set_name(&standing),
+        crate::pack::record_set_name(&holding),
+    ];
+    assert!(
+        arriving_name != standing_name
+            && arriving_name != holding_name
+            && standing_name != holding_name,
+        "the three sets were taken to be one"
+    );
+
+    // `packs/<arriving>` holds the second set, `packs/<second>` holds the third, and the
+    // transfer brings the first and the second.
+    let on = |name: Hash32| packs.join(format!("{}.pack", name.to_hex()));
+    fs::write(on(arriving_name), crate::pack::encode_indexed(&standing)).unwrap();
+    fs::write(on(standing_name), crate::pack::encode_indexed(&holding)).unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    for (path, set) in [
+        (format!("packs/{}.pack", arriving_name.to_hex()), &arriving),
+        (format!("packs/{}.pack", standing_name.to_hex()), &standing),
+    ] {
+        repo.stage_incoming(&id, &path, &crate::pack::encode_indexed(set))
+            .unwrap();
+    }
+    assert_eq!(
+        repo.publish_incoming(&id).unwrap(),
+        2,
+        "a transfer that could publish both sets published neither"
+    );
+
+    for (path, name) in [
+        (on(arriving_name), arriving_name),
+        (on(standing_name), standing_name),
+        (on(holding_name), holding_name),
+    ] {
+        assert!(path.is_file(), "{} is not there", path.display());
+        assert_eq!(crate::pack::stored_name(&path).unwrap(), name);
+    }
+    for set in [&arriving, &standing, &holding] {
+        for record in set {
+            assert!(
+                repo.has_packed_record(PackKind::Object, record.hash)
+                    .unwrap(),
+                "the records of a set that was here or arrived were dropped"
+            );
+        }
+    }
+    drop(lease);
+}
+
+/// One record set can be offered under two names - a listing that names the files a
+/// repository holds, and a repository that keeps the same set twice under the names two
+/// versions gave it. Both land on the name the set earns, so the name is freed once: the
+/// second entry is a file the first one has already moved, and a transfer does not fail over
+/// its own work.
+#[test]
+fn a_transfer_that_brings_one_set_twice_frees_its_name_once() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let standing = vec![record(b"set-on-the-arriving-name")];
+    let arriving_name = crate::pack::record_set_name(&arriving);
+    let standing_name = crate::pack::record_set_name(&standing);
+    assert_ne!(arriving_name, standing_name);
+
+    let slot = packs.join(format!("{}.pack", arriving_name.to_hex()));
+    fs::write(&slot, crate::pack::encode_indexed(&standing)).unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    for name in [arriving_name, standing_name] {
+        repo.stage_incoming(
+            &id,
+            &format!("packs/{}.pack", name.to_hex()),
+            &crate::pack::encode_indexed(&arriving),
+        )
+        .unwrap();
+    }
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 2);
+
+    assert_eq!(crate::pack::stored_name(&slot).unwrap(), arriving_name);
+    let moved = packs.join(format!("{}.pack", standing_name.to_hex()));
+    assert_eq!(crate::pack::stored_name(&moved).unwrap(), standing_name);
+    for set in [&arriving, &standing] {
+        for record in set {
+            assert!(
+                repo.has_packed_record(PackKind::Object, record.hash)
+                    .unwrap()
+            );
+        }
+    }
     drop(lease);
 }
 

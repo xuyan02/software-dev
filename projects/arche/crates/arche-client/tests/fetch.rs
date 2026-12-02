@@ -1252,3 +1252,75 @@ fn a_local_fetch_does_not_point_a_ref_at_a_commit_it_cannot_read() {
         Some(main)
     );
 }
+
+/// A same-machine fetch takes the records of the remote the way a fetch over a network takes
+/// them. Copying a record tree file by file used to answer "this repository has that name" from
+/// the file being there, so a record it stores in a state it cannot serve was skipped - and a
+/// fetch over HTTP/SSH of the same data repaired it. Two transports, two answers for the same
+/// record, with the broken one silencing the transfer that would have fixed it.
+#[test]
+fn a_local_fetch_repairs_a_record_this_repository_cannot_serve() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("on main", false).unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.set_remote(origin_dir.path().to_str().unwrap())
+        .unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    // The record a killed writer leaves behind: the name is right, what stands under it is
+    // not the text that name hashes to.
+    let symbol = arche_core::SymbolHash::of("technical/on-main");
+    let relative = arche_core::listing::relative_record("symbols", symbol.0);
+    let path = repo.dir().join(&relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"not the text its name hashes").unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        repo.resolve(symbol).unwrap(),
+        "technical/on-main",
+        "the fetch left the record it could not serve in place"
+    );
+}
+
+/// The other half of the same judgement: bytes whose name does not describe them are refused
+/// wherever they come from. A record the remote cannot serve is not carried into this
+/// repository - where it would then be served under a name that lies about it - and the fetch
+/// fails at the record instead of reporting success over it.
+#[test]
+fn a_local_fetch_refuses_a_record_whose_content_its_name_does_not_describe() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("on main", false).unwrap();
+    let symbol = arche_core::SymbolHash::of("technical/on-main");
+    let relative = arche_core::listing::relative_record("symbols", symbol.0);
+    fs::write(
+        origin.dir().join(&relative),
+        b"not the text its name hashes",
+    )
+    .unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.set_remote(origin_dir.path().to_str().unwrap())
+        .unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    let error = arche_client::fetch(&repo).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "the fetch failed for another reason: {error:#}"
+    );
+    assert!(
+        !repo.dir().join(&relative).exists(),
+        "the record was stored under a name it does not describe"
+    );
+}
