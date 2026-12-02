@@ -15,12 +15,19 @@
 # sshd_config.example (no fourth argument) instead. The script refuses to run
 # when another sshd configuration already names the command, because sshd uses
 # only the first AuthorizedKeysCommand it obtains for a Match block.
+#
+# The drop-in is only read when /etc/ssh/sshd_config Includes sshd_config.d/*.conf;
+# the script asks sshd for the effective configuration (sshd -T -C
+# user=foundry-arche) after writing the file, and removes it again instead of
+# reporting a working install when sshd would not use it.
 
 set -eu
 
 authorized_keys=${1:-}
 command_user=${2:-${SUDO_USER:-nobody}}
-config=/etc/ssh/sshd_config.d/20-foundry-arche.conf
+config_dir=/etc/ssh/sshd_config.d
+config=$config_dir/20-foundry-arche.conf
+main_config=/etc/ssh/sshd_config
 
 if [ -z "$authorized_keys" ]; then
     echo "usage: $0 <authorized_keys> [command-user]" >&2
@@ -30,6 +37,26 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "install-sshd.sh must run as root" >&2
     exit 77
 fi
+# The file goes into sshd's AuthorizedKeysCommand line unchanged (sshd splits it
+# on whitespace and runs it from its own working directory), so it has to be an
+# absolute path that can be written as one argument - otherwise the drop-in names
+# a different file, or the line is split/closed early and this key source breaks
+# without anything saying so.
+case "$authorized_keys" in
+    *[[:space:]]*|*\'*|*\"*|*\\*)
+        echo "authorized_keys cannot be written into an AuthorizedKeysCommand line:" >&2
+        echo "its path contains whitespace, a quote or a backslash: $authorized_keys" >&2
+        exit 64
+        ;;
+esac
+case "$authorized_keys" in
+    /*) ;;
+    *)
+        echo "authorized_keys must be an absolute path: $authorized_keys" >&2
+        echo "sshd starts the command from its own working directory, so a relative path names another file" >&2
+        exit 64
+        ;;
+esac
 if [ ! -r "$authorized_keys" ]; then
     echo "cannot read authorized_keys: $authorized_keys" >&2
     exit 66
@@ -47,7 +74,7 @@ fi
 # authorized_keys; sshd_config.example serves /etc/arche/keys), and which one
 # wins would depend on the file names, so installing this next to another one is
 # refused instead of chosen silently.
-for other in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+for other in "$main_config" "$config_dir"/*.conf; do
     if [ "$other" = "$config" ]; then
         continue
     fi
@@ -58,7 +85,22 @@ for other in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
         echo "$other already configures foundry-arche-authorized-keys." >&2
         echo "sshd only uses the first AuthorizedKeysCommand it obtains for 'Match User foundry-arche'," >&2
         echo "so installing $config next to it would leave one of the two key sources unread." >&2
-        echo "Keep exactly one: remove $other (and the key list it serves), then re-run this script." >&2
+        # What has to go is the AuthorizedKeysCommand (and the Match block it
+        # sits in), not the file that carries it: a drop-in exists for this one
+        # purpose, while /etc/ssh/sshd_config is the host's main configuration -
+        # removing that file would leave sshd with no configuration at all once
+        # it is asked to reload.
+        case "$other" in
+            "$main_config")
+                echo "This is sshd's main configuration: delete or comment out only the AuthorizedKeysCommand line" >&2
+                echo "you added there (and the rest of that 'Match User foundry-arche' block, if you added it)," >&2
+                echo "keep the rest of the file - including its 'Include $config_dir/*.conf' line -" >&2
+                echo "and re-run this script." >&2
+                ;;
+            *)
+                echo "This is a drop-in: remove that file (and the key list it serves), then re-run this script." >&2
+                ;;
+        esac
         echo "(/etc/arche/keys is served only by the configuration without the fourth argument.)" >&2
         exit 65
     fi
@@ -86,6 +128,55 @@ EOF
 chmod 0644 "$config"
 
 sshd -t
+
+# sshd -t parses /etc/ssh/sshd_config and the files that file Includes. A drop-in
+# under sshd_config.d is part of the configuration only when the main file has an
+# Include line for that directory: on a host without it this file is not read at
+# all - sshd -t would not even notice a syntax error in it - and the reload below
+# still succeeds. Announcing "installed and reloaded" there would be a claim
+# nothing supports: both key sources are in fact dead, the client only gets
+# "Permission denied (publickey)", and the operator has two messages saying the
+# install worked.
+#
+# So the configuration sshd would actually use for the service account is read
+# back (sshd -T applies the Match blocks and the Include order), and the drop-in
+# is removed again when it is not the AuthorizedKeysCommand sshd reports.
+#
+# Does the main configuration pull in the drop-in directory at all? The path may
+# be spelled absolutely or relative to /etc/ssh (sshd resolves a relative Include
+# against its configuration directory), so both spellings count.
+includes_drop_in_dir() {
+    drop_in_name=$(basename "$config_dir")
+    grep -Eq "^[[:space:]]*Include[[:space:]]+([^[:space:]#]+[[:space:]]+)*($config_dir/\\*\\.conf|$drop_in_name/\\*\\.conf)([[:space:]]|\$)" "$main_config" 2>/dev/null
+}
+expected="/usr/local/bin/foundry-arche-authorized-keys %u %t %k $authorized_keys"
+if ! effective_output=$(sshd -T -C "user=foundry-arche,host=localhost,addr=127.0.0.1" 2>&1); then
+    echo "cannot check which configuration sshd would use: sshd -T failed:" >&2
+    printf '%s\n' "$effective_output" >&2
+    echo "$config is left in place, but nothing below this script supports that sshd reads it." >&2
+    echo "sshd has not been reloaded. Check it with:" >&2
+    echo "  sshd -T -C user=foundry-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
+    exit 65
+fi
+effective=$(printf '%s\n' "$effective_output" | sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
+if [ "$effective" != "$expected" ]; then
+    rm -f "$config"
+    echo "$config is not the AuthorizedKeysCommand sshd uses for foundry-arche:" >&2
+    echo "  the drop-in names: $expected" >&2
+    echo "  sshd reports:      ${effective:-<nothing>}" >&2
+    if includes_drop_in_dir; then
+        echo "The main configuration does Include $config_dir, so sshd read a configuration for that Match" >&2
+        echo "block without using this file: check where the Include line sits (it is not applied inside a" >&2
+        echo "'Match' block) and whether another file sets AuthorizedKeysCommand first." >&2
+    else
+        echo "$main_config has no 'Include $config_dir/*.conf' line, so sshd does not" >&2
+        echo "read $config at all (sshd -t does not look at it either). Add that Include line to the main" >&2
+        echo "configuration, before any 'Match' block, and re-run this script." >&2
+    fi
+    echo "$config has been removed again and sshd has not been reloaded." >&2
+    exit 65
+fi
+
 if systemctl list-unit-files | grep -q '^ssh\.service'; then
     systemctl reload ssh
 else
@@ -93,4 +184,5 @@ else
 fi
 
 echo "Installed $config and reloaded sshd."
+echo "sshd reports this for foundry-arche: AuthorizedKeysCommand $expected"
 echo "Keys come from $authorized_keys now; /etc/arche/keys is not read on this host."

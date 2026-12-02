@@ -108,11 +108,43 @@ command_argument() {
     printf "'%s'" "$1"
 }
 
+# sshd passes AuthorizedKeysCommand's arguments positionally, so a configuration
+# that names the wrong placeholders shifts every field: the account lands
+# somewhere else and $1 receives whatever comes first. Concluding "$1 is not the
+# service account" from such a call would point the operator at the Match block
+# while the placeholders are what has to change - and it would exit before the
+# parameter diagnostics further down, which exist for exactly this
+# misconfiguration. The first argument is therefore judged for being an account
+# name at all before the account is judged: no account name is empty, looks like
+# a key algorithm, contains characters useradd does not accept (a base64 blob
+# carries '+', '/' or '='), or is longer than the 32 characters of a login name.
+case "$user" in
+    "")
+        warn "sshd passed no account name; AuthorizedKeysCommand should be: %u %t %k, with the account first"
+        exit 0
+        ;;
+    ssh-*|ecdsa-*|sk-*|rsa-*|dsa-*)
+        warn "sshd passed '$user', a key algorithm, where the account name belongs: AuthorizedKeysCommand should be: %u %t %k - this looks like %u is missing (for instance a configuration written as %t %k <file>)"
+        exit 0
+        ;;
+esac
+case "$user" in
+    *[!A-Za-z0-9._-]*)
+        warn "sshd passed '$user' where the account name belongs: AuthorizedKeysCommand should be: %u %t %k - this looks like the key blob arrived first, because %u is missing (for instance a configuration written as %k <file>)"
+        exit 0
+        ;;
+esac
+if [ "${#user}" -gt 32 ]; then
+    warn "sshd passed a ${#user}-character value where the account name belongs (no login name is that long): AuthorizedKeysCommand should be: %u %t %k - this looks like the key blob arrived first, because %u is missing"
+    exit 0
+fi
+
 # sshd asks this command for the account that is logging in, and every line
 # printed below becomes an authorized key of THAT account: the forced command in
 # it then runs as that account. Both key sources are the service account's, so
 # the account is judged here - before either source is read - and both sources
-# get the same answer instead of only the mapping mode checking it.
+# get the same answer instead of only the mapping mode checking it. It only runs
+# for a call that really handed over an account name (above).
 if [ "$user" != "foundry-arche" ]; then
     warn "refusing to serve keys for account '$user': AuthorizedKeysCommand must be inside a 'Match User foundry-arche' block"
     exit 0

@@ -168,6 +168,21 @@ named_configs=$(for candidate in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.c
 done)
 named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
 
+# A file that names the command is not the same thing as a file sshd reads: a
+# drop-in is part of the configuration only when /etc/ssh/sshd_config Includes
+# that directory. Ask sshd for the command it would actually run for the service
+# account, so the report below cannot present a file as live that sshd never
+# reads - and cannot stay silent when sshd has no AuthorizedKeysCommand at all.
+effective_command=
+effective_checked=no
+if effective_dump=$(sshd -T -C "user=foundry-arche,host=localhost,addr=127.0.0.1" 2>/dev/null); then
+    effective_checked=yes
+    effective_command=$(printf '%s\n' "$effective_dump" | sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
+fi
+case "$effective_command" in
+    none) effective_command= ;;
+esac
+
 cat <<EOF
 Installed Arche SSH service.
 
@@ -186,6 +201,9 @@ Installed Arche SSH service.
    sshd keeps the first AuthorizedKeysCommand it obtains for
    "Match User foundry-arche", and 20-foundry-arche.conf sorts before
    arche.conf, so installing both leaves one key source silently unread.
+   Every one of these files is only read when /etc/ssh/sshd_config has an
+   Include line for /etc/ssh/sshd_config.d/ (install-sshd.sh checks that with
+   sshd -T and refuses instead of reporting a working install).
 
 2. Repositories live under $repos_root, which is recorded in
    $config_dir/repos-root: foundry-arche-authorized-keys reads it there because
@@ -200,15 +218,52 @@ if [ -n "$named_configs" ]; then
     echo
     echo 'sshd configuration naming foundry-arche-authorized-keys:'
     printf '%s\n' "$named_configs" | while IFS= read -r candidate; do
-        if grep -Eq '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys[[:space:]]+%u[[:space:]]+%t[[:space:]]+%k[[:space:]]+[^[:space:]]' "$candidate"; then
-            echo "  $candidate: fourth argument - serves a ready-made authorized_keys, $config_dir/keys is not read"
-        else
-            echo "  $candidate: no fourth argument - serves $config_dir/keys"
-        fi
+        # What the file serves is decided by the arguments after the command
+        # path, and the key script has three shapes of them: %u %t %k (mapping
+        # file), %u %t %k <file> (ready-made authorized_keys), and the old
+        # %u %k <file> upgrade form, which cats that file directly. Reading only
+        # for "%t" would report the old form as serving $config_dir/keys - the
+        # opposite of what it does - and a line that is none of the three has no
+        # known source at all.
+        line=$(grep -E '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys' "$candidate" | head -n 1)
+        arguments=$(printf '%s\n' "$line" | sed -e 's/^[[:space:]]*AuthorizedKeysCommand[[:space:]]*//' -e 's/^[^[:space:]]*[[:space:]]*//')
+        case "$arguments" in
+            '%u %t %k')
+                echo "  $candidate: %u %t %k - serves $config_dir/keys (the mapping file)"
+                ;;
+            '%u %t %k '*)
+                echo "  $candidate: %u %t %k <authorized_keys> - serves the ready-made file ${arguments#%u %t %k }; $config_dir/keys is not read"
+                ;;
+            '%u %k '*)
+                echo "  $candidate: old form %u %k <file> - the key script cats ${arguments#%u %k } directly; $config_dir/keys is not read. Rewrite it as %u %t %k"
+                ;;
+            '%u %k')
+                echo "  $candidate: old form %u %k with no file - the key script refuses this call (no key blob, no file), so it serves no key at all; rewrite it as %u %t %k"
+                ;;
+            *)
+                echo "  $candidate: '$arguments' is not an argument list the key script reads - it is not known to serve $config_dir/keys or any file; it should be %u %t %k"
+                ;;
+        esac
     done
     if [ "$named_count" -gt 1 ]; then
         echo 'warning: they all name the command, and sshd uses only the first AuthorizedKeysCommand'
         echo "it obtains for 'Match User foundry-arche': all but one key source above is never read."
         echo 'Keep exactly one of these files.'
     fi
+    if [ "$effective_checked" = no ]; then
+        echo 'warning: sshd -T is not available here, so it is not known which of these files sshd reads.'
+    elif [ -z "$effective_command" ]; then
+        echo 'warning: sshd -T reports no AuthorizedKeysCommand for foundry-arche, so sshd reads none of'
+        echo 'these files: /etc/ssh/sshd_config may not Include /etc/ssh/sshd_config.d/*.conf. Until one'
+        echo 'of them is part of the configuration, every SSH login for foundry-arche is refused.'
+    else
+        echo "sshd -T reports for foundry-arche: AuthorizedKeysCommand $effective_command"
+    fi
+elif [ "$effective_checked" = yes ] && [ -n "$effective_command" ]; then
+    echo
+    echo "sshd -T reports an AuthorizedKeysCommand for foundry-arche that no file here names: $effective_command"
+elif [ "$effective_checked" = yes ]; then
+    echo
+    echo 'No sshd configuration names foundry-arche-authorized-keys yet: install one of the two above,'
+    echo 'otherwise every SSH login for foundry-arche is refused.'
 fi

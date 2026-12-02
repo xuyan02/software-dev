@@ -24,7 +24,16 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 （仓库根按部署选：Foundry 用它的 `arche_root`，通常是 `~/.foundry/arche`；standalone 通常是
 `/srv/arche`。）
 
-然后按 key 从哪里来选**一种**，只装一份 sshd 配置：
+然后按 key 从哪里来选**一种**，只装一份 sshd 配置。
+
+两种部署有同一个前提：`/etc/ssh/sshd_config` 里必须有一行
+`Include /etc/ssh/sshd_config.d/*.conf`（且不在任何 `Match` 块内）。没有这一行时，写进
+`/etc/ssh/sshd_config.d/` 的文件根本不是 sshd 配置的一部分：`sshd -t` 不会看它（里面的语法错误也
+发现不了），`systemctl reload` 照样成功。所以 `install-sshd.sh` 写完之后会用
+`sshd -T -C user=foundry-arche,host=<h>,addr=<a>` 问 sshd「你实际会用哪条
+`AuthorizedKeysCommand`」，对不上就把刚写的 drop-in 删掉、不 reload、以退出码 65 结束并说明是缺
+`Include` 还是别的文件先生效，而不是报告一次成功的安装；`install.sh` 收尾同样用这条命令报告 sshd
+实际生效的那一条，一条都没有时明确说「这些文件 sshd 一个都不读」。
 
 - **Foundry 部署**（控制平面写 key；`arche_root` 默认就是 `~/.foundry/arche`）：
 
@@ -34,7 +43,10 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 
   它写出的 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 把控制平面那份
   `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
-  原样交给 sshd。这条形式**不读** `/etc/arche/keys`：往里面加 key 不会有任何效果（这个文件在
+  原样交给 sshd。参数必须是绝对路径，且路径里不能有空白、引号或反斜杠：它原样进
+  `AuthorizedKeysCommand` 那一行，sshd 按空白切分、并从自己的工作目录启动该命令，所以相对路径或
+  带空白的路径会指向另一个文件（脚本在写 drop-in 之前拒绝，退出码 64）。这条形式**不读**
+  `/etc/arche/keys`：往里面加 key 不会有任何效果（这个文件在
   那种宿主上留有条目时，脚本会在 auth 日志里点名「那些条目不被读取」）。key 由控制平面按项目
   写，管理员由 `~/.foundry/arche-sshd/admins` 决定（见「Foundry 集成」）。
 - **standalone 部署**（宿主自己维护 key 列表）：往 `/etc/arche/keys` 加 key（格式见「授权公钥」
@@ -45,9 +57,13 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 `/etc/ssh/sshd_config.d/*.conf` 按文件名字典序读入，`20-foundry-arche.conf` 排在 `arche.conf`
 前面——两份都在时 Foundry 那份生效、映射文件里的 key 永远不被读取（反过来改名成 `10-arche.conf`
 就是控制平面发的 key 全部失效）。因此 `install-sshd.sh` 发现已经有别的 sshd 配置点名
-`foundry-arche-authorized-keys` 时会拒绝安装（退出码 65，并指出要删哪份）；`install.sh` 结束时
-会把当前配置里那几条 `AuthorizedKeysCommand` 打印出来，逐条说明它在服务哪份 key 来源，多于一条
-时明确警告「只有第一份会被读」。
+`foundry-arche-authorized-keys` 时会拒绝安装（退出码 65，并指出要删什么：drop-in 可以整份删，
+`/etc/ssh/sshd_config` 是主配置，只能删掉/注释掉里面那条 `AuthorizedKeysCommand`（以及你加的那个
+`Match User foundry-arche` 块），文件本身和它的 `Include` 行都要留着）；`install.sh` 结束时
+会把当前配置里那几条 `AuthorizedKeysCommand` 打印出来，按参数形态逐条说明它在服务哪份 key 来源：
+`%u %t %k` 是映射文件（`/etc/arche/keys`），`%u %t %k <file>` 是那份现成文件（映射文件不被读），
+旧形式 `%u %k <file>` 是直接 `cat` 那个文件（映射文件不被读，应改写成 `%u %t %k`），其它形态则
+说明「不知道它服务哪一份」而不是断言映射文件；多于一条时明确警告「只有第一份会被读」。
 
 安装脚本还会：
 
@@ -141,6 +157,11 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 `foundry-arche-authorized-keys` 时会拒绝（退出码 65），因为 `sshd` 只用它为 `Match` 块读到的
 第一条 `AuthorizedKeysCommand`，再装一份只会让其中一份空转。standalone 部署不跑它，而是把
 `sshd_config.example`（不带第四个参数）装成 `/etc/ssh/sshd_config.d/arche.conf`。
+
+`sshd -t` 只解析主配置和主配置 `Include` 的内容，所以它通过并不说明刚写的 drop-in 会被读到。
+`install-sshd.sh` 因此在 `sshd -t` 之后读回 sshd 的有效配置（`sshd -T -C user=foundry-arche,...`），
+只有拿到的 `AuthorizedKeysCommand` 正是它写出的那一条时才会 reload 并报告安装成功；否则删掉刚写的
+drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这个目录」和「别的文件先生效」两种原因。
 
 `AuthorizedKeysCommand` 必须用 `%u %t %k` 传参（用户、公钥算法、公钥 blob），
 公钥的两半都要传：脚本按 `算法 + blob` 和映射行比对，也按同样的两半输出授权行。

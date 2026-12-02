@@ -1849,12 +1849,19 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   参数只取读到的第一份，所以两份配置都在时只有字典序靠前的那份生效——`install-sshd.sh` 因此在
   已有别的配置点名该命令时拒绝安装（退出码 65），`install.sh` 结束时报告生效的是哪一份；
   第四个参数那条出口不读 `/etc/arche/keys`，文件里留有条目时在 auth 日志里点明「不被读取」，
-  而不是让运维加了一把永远不会被读的 key；
+  而不是让运维加了一把永远不会被读的 key；`sshd -t` 只解析主配置和它 `Include` 的内容，drop-in
+  只有在主配置 `Include` 了该目录时才是配置的一部分，所以判定「哪一份生效」不能看文件内容：两个
+  脚本都用 `sshd -T -C user=foundry-arche` 读回 sshd 的有效配置——`install-sshd.sh` 在它不是
+  自己写出的那条时删掉 drop-in、不 reload 并以退出码 65 结束（区分「主配置没有 `Include`」与
+  「别的文件先生效」），`install.sh` 的报告按参数形态逐条说明服务哪份来源（`%u %t %k`、`%u %t %k
+  <file>`、旧 `%u %k <file>`），对认不出的形态不断言来源；
 - 两条出口都只服务服务账户：`%u` 是正在登录的账户，脚本打印的每一行都是**该账户**的授权 key，
   forced command 也以该账户身份执行。所以账户判断放在读任何来源之前（不是只有映射模式判），
   指令被写在 `Match User foundry-arche` 之外时，控制平面那份 key 不会成为别的本地账户（含 `root`）
   的登录 key——`root` 登录会让 forced command 以 root 打开仓库，绕开「仓库只由服务账户写」的
-  隔离；
+  隔离；判账户之前先判调用形态：占位符写错时 `$1` 拿到的是算法名或公钥 blob（`%t %k <file>`、
+  `%k <file>`、什么都没传），那时日志说的是「参数里的 `%u` 缺了」，而不是把这类配错归成「指令
+  没写在 `Match` 块里」；
 - forced command 的签名是 `<repos-root> <repo> [mode]`（`deploy/foundry-arche-stdio` 的前三个参数，
   §14.2 的 `arche serve --stdio --root "$repos_root/$allowed_repo"` 就由它们决定）：
 
