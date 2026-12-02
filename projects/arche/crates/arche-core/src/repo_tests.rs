@@ -574,6 +574,75 @@ fn gc_removes_an_object_no_table_or_commit_points_at() {
     );
 }
 
+/// A listing read while a collection pass is running names what is left, not what the
+/// pass started from.
+///
+/// A transfer asks for a name, gets nothing, and asks for the listing again: the name it
+/// lost is one the pass removed, so the second answer has to be the record set the pass
+/// has produced so far. The version alone cannot say that - it moves once for the whole
+/// pass, so a listing computed in the middle of it is keyed on the version the pass is
+/// still at, and keeping it means every later read of the listing in that pass is served
+/// the record set the pass has already left behind. A transfer then fails with "a fresh
+/// listing still names it" instead of repairing itself, which is the invariant a `gc`
+/// that may run next to a transfer rests on.
+#[test]
+fn a_listing_read_during_a_collection_pass_names_what_is_left() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let abandoned = |name: &str| {
+        let qname = repo.intern(&format!("requirement/story/{name}")).unwrap();
+        repo.save_object(&Object::ObjectList(ObjectList {
+            qname,
+            name: repo.intern(name).unwrap(),
+            parent: repo.intern("requirement/story").unwrap(),
+            items: Vec::new(),
+        }))
+        .unwrap()
+    };
+    let first = abandoned("first");
+    let second = abandoned("second");
+    let (first_name, second_name) = (
+        relative_record("objects", first.0),
+        relative_record("objects", second.0),
+    );
+    let listed = repo.all_record_listing().unwrap();
+    assert!(listed.contains(&first_name) && listed.contains(&second_name));
+
+    // The pass, up to the moment its first record is gone: this is the state a `gc` is
+    // in while it deletes what no reference reaches, with its version already recorded.
+    let mut changes = RecordChanges::new(&repo);
+    repo.remove_record_file(
+        &fanout_path(&repo.dir.join("objects"), first.0),
+        &mut changes,
+    )
+    .unwrap();
+    let during = repo.all_record_listing().unwrap();
+    assert!(
+        !during.contains(&first_name),
+        "a listing read while the pass runs named a record the pass has removed"
+    );
+
+    // A record the pass removes after a listing was computed in the middle of it: the
+    // listing that is read next cannot be the one computed a moment ago.
+    repo.remove_record_file(
+        &fanout_path(&repo.dir.join("objects"), second.0),
+        &mut changes,
+    )
+    .unwrap();
+    let during_again = repo.all_record_listing().unwrap();
+    assert!(
+        !during_again.contains(&second_name),
+        "a listing was answered with a record set the pass had already left behind"
+    );
+    drop(changes);
+
+    // The pass is over: the records are still gone, and the answer is the one the
+    // transfers of the settled repository get.
+    let after = repo.all_record_listing().unwrap();
+    assert!(!after.contains(&first_name) && !after.contains(&second_name));
+    assert!(repo.read(first).is_err() && repo.read(second).is_err());
+}
+
 /// A repository written by an older version converges to the cacheable
 /// format on the first read, so a checkout that is only ever queried stops
 /// decoding the whole table on every lookup.

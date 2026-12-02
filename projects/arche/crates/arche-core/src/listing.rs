@@ -22,6 +22,15 @@
 //! from what is there; the cache can only ever be older than the repository, never
 //! disagree with a version it says it was computed for.
 //!
+//! The version alone does not say that, though, while a writer is in the middle of
+//! changing the record set: a pass over many records records one change for all of them
+//! ([`records::Pass`]), so a listing computed while it runs describes a record set
+//! halfway between the version before the pass and the one after it - which is neither,
+//! and is the state that would name a record a collection pass has just removed. An
+//! answer computed while a pass is running is therefore served without being kept, and
+//! an answer whose walk spans a pass is not kept either: a transfer that re-reads a
+//! listing because a name it named is gone depends on that read being a fresh walk.
+//!
 //! What is kept is bounded by the names it holds and not by how many repositories or
 //! branches have been listed ([`CACHE_BYTES`]): a listing's size is the record count of
 //! the other end's repository, so "one entry per repository" bounds nothing about the
@@ -76,13 +85,23 @@ impl ListingScope {
 /// chain a branch listing names is the one that tip reaches, and a ref update is a
 /// rename over a file, which is not a change of the record set.
 ///
-/// Nothing here reads a record: one read of the version file and one ref read say
-/// whether the names can have changed, which is what makes it affordable to check on
-/// every request.
+/// `settled` is the other half of the answer, and it is why an answer computed while a
+/// pass runs is never kept: a pass records one change for all the records it moves
+/// ([`records::Pass`]), so between the first record it moves and the end of it the
+/// version names a state the record set is no longer in, and a listing computed then
+/// describes neither the state before the pass nor the one after it. Such a listing
+/// answers its request but is not stored, and a listing whose version was settled when it
+/// was read but not when it was stored is not stored either: a repository that moved
+/// under the walk has no answer of its own ([`store`]).
+///
+/// Nothing here reads a record: one read of the version file, one read of the ref and one
+/// probe of the pass lease say whether the names can have changed, which is what makes it
+/// affordable to check on every request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
     tip: Option<CommitHash>,
     records: records::Version,
+    settled: bool,
 }
 
 impl Version {
@@ -94,6 +113,10 @@ impl Version {
         Ok(Self {
             tip,
             records: records::version(repo.dir()),
+            // Asked after the version: a pass that started and ended between the two
+            // reads leaves a version this one no longer describes, which is a miss
+            // either way, while the answer that matters is about this moment.
+            settled: records::settled(repo.dir()),
         })
     }
 }
@@ -296,7 +319,20 @@ fn cached(repo: &Repository, part: &Part, version: &Version) -> Option<Arc<Vec<S
 /// An answer computed from two versions is not the answer of either, and a later request
 /// that sees the version it claims would be served names that may miss a record. A
 /// changed repository simply computes it again.
+///
+/// A record set a pass is changing is not one an answer can be kept for either, however
+/// steady its version looks: the pass records one change for all the records it moves
+/// ([`records::Pass`]), so a walk that ran across a collection pass names records the pass
+/// removed as well as ones it left, and no later request would be able to tell that answer
+/// from one computed on the settled record set. Both of the checks below are about the
+/// same thing - the version read here has to be the version the answer is for *and* a
+/// version nothing is changing - so the unsettled answer is dropped even when the numbers
+/// match. Caching is the optimisation; the fresh walk is what a transfer repairs a removed
+/// name with.
 fn store(repo: &Repository, part: Part, version: &Version, names: &Arc<Vec<String>>) -> Result<()> {
+    if !version.settled {
+        return Ok(());
+    }
     if Version::of(repo, &part.scope())? != *version {
         return Ok(());
     }
@@ -651,6 +687,49 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&before.symbols, &after.symbols),
             "a listing was answered from a version that does not describe the records"
+        );
+    }
+
+    /// A listing computed while a pass is changing the record set is answered from a
+    /// fresh walk and not kept: the pass records one change for all the records it moves,
+    /// so an answer from the middle of it describes a record set that is neither the one
+    /// before the pass nor the one after it. A transfer that re-reads a listing because a
+    /// name it named is gone depends on that read not being served the same answer again.
+    #[test]
+    fn a_listing_computed_while_a_pass_runs_is_not_kept() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("a name").unwrap();
+
+        // A settled record set: the second answer is the first one, not another walk.
+        let settled = repo.all_record_listing().unwrap();
+        let settled_again = repo.all_record_listing().unwrap();
+        assert!(
+            Arc::ptr_eq(&settled.scope, &settled_again.scope),
+            "a settled listing was not kept"
+        );
+
+        // The window a collection pass spends removing records.
+        let pass = records::Pass::begin(repo.dir()).unwrap();
+        let during = repo.all_record_listing().unwrap();
+        let during_again = repo.all_record_listing().unwrap();
+        assert!(
+            !Arc::ptr_eq(&during.scope, &during_again.scope),
+            "a listing of a record set a pass is moving was kept"
+        );
+        assert!(
+            !Arc::ptr_eq(&during.symbols, &during_again.symbols),
+            "the symbol part of a listing a pass is moving was kept"
+        );
+        drop(pass);
+
+        // Settled again: kept once more, so the guard is about the pass and not about
+        // the cache having stopped working.
+        let after = repo.all_record_listing().unwrap();
+        let after_again = repo.all_record_listing().unwrap();
+        assert!(
+            Arc::ptr_eq(&after.scope, &after_again.scope),
+            "a settled listing was not kept after a pass ended"
         );
     }
 

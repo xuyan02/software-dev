@@ -30,10 +30,24 @@
 //!
 //! A change is one *operation*, not one record. A publication, a repack or a
 //! collection pass moves many records, and a listing computed before it is stale
-//! whatever the number moved, so the pass records one change when it settles
-//! ([`Repository::RecordChanges`](crate::object::repo::RecordChanges)) instead of one
-//! per record - which is what a push of ten thousand records used to pay, three
+//! whatever the number moved, so the pass records one change when it starts moving
+//! them ([`Repository::RecordChanges`](crate::object::repo::RecordChanges)) instead of
+//! one per record - which is what a push of ten thousand records used to pay, three
 //! system calls at a time.
+//!
+//! One change for a whole pass is only sound because a pass also says it is *running*:
+//! [`Pass`] is an operating system lock a pass holds for as long as it moves records,
+//! and [`settled`] answers whether any pass is between the two states its version
+//! stands for. A listing computed while one is running describes a record set halfway
+//! through a publication or a collection - neither the state before the pass nor the
+//! one after it - so it must not be kept as the answer for the version it read
+//! ([`crate::listing`] drops such an answer instead of storing it), and a request that
+//! comes in while a pass runs is answered from a fresh walk. Without that, a collection
+//! pass would leave a re-read listing naming the records it has just removed, which is
+//! exactly what a transfer asks a fresh listing to repair.
+//!
+//! The lease needs no collector: it lives with the process, so a pass that is killed
+//! leaves the record set settled again when the kernel releases it.
 //!
 //! Every producer of records records its change through
 //! [`Repository::records_changed`](crate::object::repo::Repository::records_changed):
@@ -56,13 +70,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use crate::util::{lock_file, write_atomic};
+use crate::util::{FileLock, lock_file, lock_file_shared, write_atomic};
 
 /// The file that counts the changes to the record set of the same directory.
 const VERSION_FILE: &str = "records.version";
 
 /// The lock that makes one change out of two writers of that file.
 const VERSION_LOCK: &str = "records.lock";
+
+/// The lease a pass holds while it changes the record set.
+const PASS_LOCK: &str = "records.pass";
 
 /// How many leading bytes identify one record set file.
 const IDENTITY_BYTES: usize = 8;
@@ -75,6 +92,10 @@ const VERSION_BYTES: usize = IDENTITY_BYTES + 8;
 
 fn version_path(dir: &Path) -> PathBuf {
     dir.join(VERSION_FILE)
+}
+
+fn pass_path(dir: &Path) -> PathBuf {
+    dir.join(PASS_LOCK)
 }
 
 /// The version of a repository's record set.
@@ -152,6 +173,53 @@ pub fn changed(dir: &Path) -> Result<()> {
     bytes[IDENTITY_BYTES..].copy_from_slice(&next.changes.to_le_bytes());
     write_atomic(&version_path(dir), &bytes, &dir.join("tmp"))
         .with_context(|| format!("record a change of the record set in {}", dir.display()))
+}
+
+/// The lease a pass holds while it changes the record set of `dir`.
+///
+/// A pass writes the version once for all the records it moves, so between the first
+/// record it moves and the end of the pass the version stands at a change that has
+/// happened while the record set is still moving. This lease is what says so: a listing
+/// computed while one is held is a description of a record set halfway through a
+/// publication or a collection, and [`crate::listing`] answers such a request from a
+/// fresh walk without keeping the answer.
+///
+/// The lease is held *shared*, because two publications run at the same time (they hold
+/// the maintenance lock shared as well); [`settled`] asks the one question a reader has -
+/// "is any pass running?" - by taking the same file exclusively for the moment the answer
+/// takes. It lives with the process, so a killed pass leaves nothing to reclaim: the
+/// kernel releases the lock and the record set is settled again.
+pub struct Pass {
+    _lease: FileLock,
+}
+
+impl Pass {
+    /// Take the lease of a pass that is about to change the record set of `dir`.
+    pub fn begin(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            _lease: lock_file_shared(&pass_path(dir))?,
+        })
+    }
+}
+
+/// Whether the record set of `dir` is standing still: no pass is changing it.
+///
+/// A reader asks this before it keeps a listing ([`crate::listing`]): an answer computed
+/// while a pass runs may name a record the pass has just removed, and keeping it would
+/// serve that name until the next change. What the exclusive side being free means is
+/// exactly "no pass holds the shared one"; a lease that is not there is a repository no
+/// pass is running in, and one that cannot be opened is answered as "not settled",
+/// because computing a listing again costs time while keeping the wrong one costs
+/// correctness.
+pub fn settled(dir: &Path) -> bool {
+    let file = match std::fs::File::open(pass_path(dir)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    // The lock goes with the file when it is dropped here: this answers a question, it
+    // does not hold the record set still.
+    file.try_lock().is_ok()
 }
 
 /// A value no other record set file of this process gets.
@@ -269,5 +337,32 @@ mod tests {
             }
         });
         assert_eq!(version(temp.path()).changes(), (threads * each) as u64);
+    }
+
+    /// A pass says it is changing the record set for as long as it holds the lease, and
+    /// says so only for as long as it holds it: a reader that asked in between would
+    /// keep a listing of a record set halfway through the pass. The answer is the
+    /// process's, so a pass that is killed - its lease released by the kernel - leaves
+    /// the record set settled again with nothing to collect.
+    #[test]
+    fn a_pass_says_the_record_set_is_changing_until_it_ends() {
+        let temp = TempDir::new().unwrap();
+        assert!(
+            settled(temp.path()),
+            "a record set no pass runs in is settled"
+        );
+
+        let first = Pass::begin(temp.path()).unwrap();
+        assert!(!settled(temp.path()), "a running pass was not reported");
+        // Two publications run at the same time, so one ending does not settle the
+        // record set the other is still moving.
+        let second = Pass::begin(temp.path()).unwrap();
+        drop(first);
+        assert!(
+            !settled(temp.path()),
+            "the end of one pass hid the pass that is still running"
+        );
+        drop(second);
+        assert!(settled(temp.path()), "the record set stayed unsettled");
     }
 }
