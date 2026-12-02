@@ -908,13 +908,18 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
 /// created is therefore taken back.
 ///
 /// What it created is what it made itself, told by the two steps that make it: the
-/// claim on `.arche` ([`Self::claimed`]) and the root ([`Self::claim_root`]), each of
+/// root ([`Self::claim_root`]) and the claim on `.arche` ([`Self::claimed`]), each of
 /// them one atomic `create_dir` rather than a look at the directory before the clone
 /// runs. A clone is not alone in a directory - `arche clone` twice, an `arche init`, or
 /// a retry a preparer started next to a hand-run clone - and a look is an answer the
 /// other process invalidates by making the repository in between, after which the
 /// cleanup of the one that failed would remove the directory the one that is still
 /// running is writing into.
+///
+/// An initialisation that fails *inside* `init_claiming` - the skeleton or the
+/// bootstrap commit cannot be written - is taken back by that call's own claim, so
+/// there is nothing here to record for it: this guard only holds what a *finished*
+/// initialisation left behind when a later step of the clone failed.
 struct CloneCleanup {
     /// The `.arche` directory, once this clone is the one that made it.
     dir: Option<PathBuf>,
@@ -953,6 +958,10 @@ impl CloneCleanup {
     }
 
     /// The `.arche` directory the clone's own claim made.
+    ///
+    /// Reaching this is the answer "the claim this clone made is a finished
+    /// repository": a claim `init_claiming` could not fill was taken back before it
+    /// returned.
     fn claimed(&mut self, path: &Path) {
         self.dir = Some(path.join(ARCHE_DIR));
     }
@@ -966,14 +975,17 @@ impl CloneCleanup {
 
 impl Drop for CloneCleanup {
     fn drop(&mut self) {
-        let Some(dir) = self.dir.take() else {
-            return;
-        };
-        // The clone's own error is the one the caller reads: a directory that cannot be
-        // removed leaves what a failed clone left before this guard existed.
-        let _ = fs::remove_dir_all(&dir);
+        // The root goes whether or not this clone made `.arche`: a clone that failed to
+        // claim `.arche` still made the root it was to build in, and leaving that behind
+        // is exactly the leftover the rerun has to get past. `remove_dir` only removes a
+        // directory that is empty, so a root another process has since put a repository
+        // in is left alone.
+        if let Some(dir) = self.dir.take() {
+            // The clone's own error is the one the caller reads: a directory that cannot
+            // be removed leaves what a failed clone left before this guard existed.
+            let _ = fs::remove_dir_all(&dir);
+        }
         if let Some(root) = self.root.take() {
-            // Only removes a root the clone left empty.
             let _ = fs::remove_dir(&root);
         }
     }

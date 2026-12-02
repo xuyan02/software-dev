@@ -1002,6 +1002,83 @@ impl Reachable {
     }
 }
 
+/// The `.arche` directory an initialisation made, while that initialisation may
+/// still fail.
+///
+/// A repository directory is published whole or not at all: every error a failed
+/// `arche init` / `arche clone` returns asks the caller to run the command again,
+/// and a rerun only works in a directory that holds no repository. `init` answers
+/// `already exists` about one, and a half-built `.arche` still opens as a repository
+/// ([`Repository::open`] fills in what is missing), so nothing tells the leftover of
+/// a failed initialisation apart from a finished one - the directory can only be
+/// cleaned by hand.
+///
+/// The claim is the one atomic `create_dir` that makes the directory, so the
+/// initialisation that removes it is the one that made it: a second initialiser -
+/// another clone, an `arche init`, a retry started next to a hand-run clone - is
+/// answered `Ok(None)` and removes nothing. And the guard owns the whole build:
+/// every step after the claim happens inside [`Self::fill`], so a step that fails
+/// returns the error and drops the guard, and only a finished build gives it up.
+struct Initialisation {
+    /// The `.arche` directory this initialisation claimed.
+    dir: PathBuf,
+}
+
+impl Initialisation {
+    /// Claim `root/.arche`, unless it is already there.
+    fn claim(root: &Path) -> Result<Option<Self>> {
+        let dir = root.join(ARCHE_DIR);
+        match fs::create_dir(&dir) {
+            Ok(()) => Ok(Some(Self { dir })),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("create {}", dir.display())),
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Build the repository in the claimed directory.
+    ///
+    /// Anything this returns as an error takes the claim back with it; the
+    /// repository it returns keeps the directory, because a finished build gives the
+    /// guard up.
+    fn fill(self, root: &Path, source_url: Option<&str>) -> Result<Repository> {
+        let dir = self.dir().to_path_buf();
+        let tmp = dir.join("tmp");
+        for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
+            fs::create_dir_all(dir.join(child))
+                .with_context(|| format!("create {}", dir.join(child).display()))?;
+        }
+        let repo = Repository {
+            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone()),
+            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
+            commits: CommitStore::new(dir.join("commits"), tmp.clone()),
+            comments: CommentStore::new(&dir, tmp.clone()),
+            snapshots: SnapshotCache::new(),
+            root: root.to_path_buf(),
+            dir,
+            tmp,
+            source_url: source_url.map(str::to_owned),
+            remote_url: None,
+        };
+        repo.bootstrap()?;
+        // The directory is a repository now, not a claim on one.
+        std::mem::forget(self);
+        Ok(repo)
+    }
+}
+
+impl Drop for Initialisation {
+    fn drop(&mut self) {
+        // The error the caller reads is the one that made this initialisation fail:
+        // a directory that cannot be removed leaves what a failed initialisation left
+        // before this guard existed.
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl Repository {
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
         Self::init_with_source(path, None)
@@ -1025,37 +1102,19 @@ impl Repository {
     /// clone starts is an answer a second process can invalidate in between, and a
     /// cleanup that removed `.arche` on the strength of that stale answer would take
     /// away the repository the other process is building.
+    ///
+    /// The claim also owns the build: an initialisation that fails after it made
+    /// `.arche` - a skeleton directory or the bootstrap commit cannot be written -
+    /// takes that `.arche` back before it returns, so the failure never leaves a
+    /// directory that `Repository::open` accepts and a rerun cannot get past.
     pub fn init_claiming(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Option<Self>> {
         let root = path.as_ref().to_path_buf();
-        let dir = root.join(ARCHE_DIR);
         fs::create_dir_all(&root)
             .with_context(|| format!("create repository root {}", root.display()))?;
-        // The claim on the directory: one step, so two initialisers cannot both
-        // believe they are the one that made it.
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(error) => return Err(error).with_context(|| format!("create {}", dir.display())),
-        }
-        let tmp = dir.join("tmp");
-        for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
-            fs::create_dir_all(dir.join(child))
-                .with_context(|| format!("create {}", dir.join(child).display()))?;
-        }
-        let repo = Self {
-            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone()),
-            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
-            commits: CommitStore::new(dir.join("commits"), tmp.clone()),
-            comments: CommentStore::new(&dir, tmp.clone()),
-            snapshots: SnapshotCache::new(),
-            root,
-            dir,
-            tmp,
-            source_url: source_url.map(str::to_owned),
-            remote_url: None,
+        let Some(claim) = Initialisation::claim(&root)? else {
+            return Ok(None);
         };
-        repo.bootstrap()?;
-        Ok(Some(repo))
+        Ok(Some(claim.fill(&root, source_url)?))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -8513,6 +8572,50 @@ mod tests {
             format!("{error:#}").contains("already exists"),
             "a second init failed for another reason: {error:#}"
         );
+    }
+
+    /// A claim that could not be filled is taken back: the error an initialisation
+    /// returns asks the caller to run it again, and a rerun is answered `already
+    /// exists` by the directory the failed one left, which `Repository::open` then
+    /// accepts as a repository - nothing tells it apart from a finished one.
+    #[test]
+    fn an_initialisation_that_fails_after_its_claim_takes_the_directory_back() {
+        let temp = TempDir::new().unwrap();
+        let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
+        // Make a step after the claim fail: the skeleton cannot be built around a
+        // record that is a file where its store directory belongs.
+        fs::write(claim.dir().join("objects"), b"").unwrap();
+        let error = claim.fill(temp.path(), None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("objects"),
+            "the initialisation failed for another reason: {error:#}"
+        );
+        assert!(
+            !temp.path().join(ARCHE_DIR).exists(),
+            "a failed initialisation left the repository directory it made behind"
+        );
+        // The rerun its error asks for works, instead of answering already exists.
+        assert!(Repository::init(temp.path()).is_ok());
+    }
+
+    /// The same for the last step of the build: the bootstrap commit is written after
+    /// the skeleton, and a failure there has the same leftover to take back.
+    #[test]
+    fn an_initialisation_that_fails_to_bootstrap_takes_the_directory_back() {
+        let temp = TempDir::new().unwrap();
+        let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
+        // `config` is published by a rename, which cannot land on a directory.
+        fs::create_dir(claim.dir().join("config")).unwrap();
+        let error = claim.fill(temp.path(), None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("config"),
+            "the initialisation failed for another reason: {error:#}"
+        );
+        assert!(
+            !temp.path().join(ARCHE_DIR).exists(),
+            "a failed initialisation left the repository directory it made behind"
+        );
+        assert!(Repository::init(temp.path()).is_ok());
     }
 
     #[test]
