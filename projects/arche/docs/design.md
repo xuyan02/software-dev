@@ -1479,6 +1479,16 @@ arche_server::serve_stdio(
 `--token` / `--admin-token` 与 `--stdio` 一起用会被拒绝（`--admin` 反过来只属于 stdio）——一个
 配置了却不会生效的策略不允许看起来生效。
 
+受保护分支集合也按同一条原则对待：`--protect`（或 `ServerOptions::protected`）给的值**就是**
+整个集合，重复给出是「这几个分支」，不是「默认的 `main` 加上这几个」——`--protect release`
+保护 `release` 而不再保护 `main`，help 里写明这一点。集合本身在服务端启动时说出来，不留给
+运维去猜：HTTP 的启动行是 `arche listening on <addr> (protected branches: <集合>)`，stdio 每条
+会话在 stderr 上写 `arche-server: stdio session as <client|admin> (protected branches: <集合>)`
+（stdout 是协议，所以身份和被保护集合都走 stderr），把这两个「配置了才生效」的值变成可读的
+事实。取值也校验：`--protect` 的每一项必须是合法分支名（`validate_branch_name`），空串、带空白
+的值在启动时报错——一个永远匹配不上分支的名字会静默地什么都不保护。空集合只在库接口上出现
+（`protected(vec![])`），启动行把它写成 `none`，而不是看起来像忘了配置。
+
 接受连接这一层也要有界，因为它是最容易被无成本打满的一层：一个常驻、默认无 token、
 服务 root 下所有仓库的进程（Foundry 还把 `arche_server` 嵌进控制面进程），对端只建立
 TCP 不发字节就能长期占住一个线程和一块缓冲区。所以 `ServerOptions` 提供
@@ -1828,13 +1838,26 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   对 admin key 再加上 `--admin`（`StdioIdentity::Admin`）。客户端发来的 `SSH_ORIGINAL_COMMAND`
   只用来选仓库，不能给自己加 `--admin`——能自名的 admin 等于没有保护；
 - 智能体通过 `AuthorizedKeysCommand` 读取授权 key；
-- forced command：
+- forced command 的签名是 `<repos-root> <repo> [mode]`（`deploy/foundry-arche-stdio` 的前三个参数，
+  §14.2 的 `arche serve --stdio --root "$repos_root/$allowed_repo"` 就由它们决定）：
 
 ```text
-/usr/local/bin/foundry-arche-stdio <allowlist> <repos-root> [admin]
+/usr/local/bin/foundry-arche-stdio <repos-root> <repo> [admin]
 ```
 
+- `<repos-root>` 是仓库根、`<repo>` 是这把 key 唯一被授权的仓库（客户端请求的路径只能在这个
+  仓库之内，和 §14.2 的 `--root` 是同一条路径）；Foundry 写出的行形如
+  `command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a'"`；
 - 第三个参数是 `admin` 时，这把 key 是管理员，wrapper 为它启动的 stdio 会话加上 `--admin`；
+  省略时是普通 key（`StdioIdentity::Client`）；
+- admin 名单是宿主侧的策略，由写 `authorized_keys` 的一方决定，不由客户端决定。Foundry 的部署里
+  每一行 key 都由控制平面从数据库整份重写，所以管理员身份来自宿主侧的账户名单
+  `~/.foundry/arche-sshd/admins`（每行一个 account id）：控制平面为名单里的账户写出带 `admin`
+  的那一行，改完不需要手改 `authorized_keys`——手改也不是办法，它会被下一次重写覆盖
+  （`docs/operations/runbook.md`）。宿主自己维护 key 列表时同理：能决定第三参数的只有写这份列表的
+  人；
+- 没有 admin 身份的 SSH 会话改不了受保护分支（`PushPolicy`，§14.3）。控制平面自己不需要它：
+  它通过本地路径直接改仓库，不经过两条传输；
 - 只允许指定仓库；
 - 仓库 ACL 使用 POSIX ACL 和 `umask 0002`；
 - 客户端使用 host known_hosts；

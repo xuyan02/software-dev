@@ -3168,6 +3168,47 @@ fn a_stdio_server_refuses_a_token_it_could_not_apply() {
     );
 }
 
+/// `--protect` names the whole set, not an addition to the default, and the server says
+/// which set it is serving: a stdio session writes its identity and its protected branches
+/// on stderr (stdout is the protocol). Otherwise "main is read-only" rests on a default the
+/// operator can silently replace - or on a value that can never match a branch at all.
+#[test]
+fn a_stdio_server_says_which_branches_are_protected() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let started = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .args(["--protect", "release"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let announced = String::from_utf8_lossy(&started.stderr);
+    assert!(
+        announced.contains("stdio session as client (protected branches: release)"),
+        "the session did not say what it protects (and `main` was replaced, not added):\n{announced}"
+    );
+
+    let refused = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(temp.path())
+        .args(["--protect", "release branch"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "a value that can never match a branch was accepted: {refused:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("invalid protected branch name"),
+        "{refused:?}"
+    );
+}
+
 /// One `REFSET` block is one ref update, like the `PUT refs` and `BUNDLE` a push
 /// uses: a block whose second ref is refused must not leave the first one moved,
 /// because the client is told the block failed and has no way to learn which of

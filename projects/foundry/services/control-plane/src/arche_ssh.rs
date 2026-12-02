@@ -11,6 +11,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use sqlx::{PgPool, Row};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const FORCED_COMMAND: &str = "/usr/local/bin/foundry-arche-stdio";
+/// The host's list of accounts whose Arche SSH key is the admin (`write_authorized_keys`).
+const ADMINS_FILE: &str = "admins";
 const DEFAULT_HOST_KEY_FILES: &[&str] = &[
     "/etc/ssh/ssh_host_ed25519_key.pub",
     "/etc/ssh/ssh_host_ecdsa_key.pub",
@@ -152,6 +155,10 @@ impl ArcheSsh {
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("list agent SSH keys: {error}"))?;
+        // Who is the admin is a host decision and not an agent's: the list lives next to
+        // the keys this file is rewritten from, so it survives every rewrite instead of
+        // being erased by the next credential request.
+        let admins = self.admin_accounts()?;
         let mut text = String::new();
         for row in rows {
             let account_id: Uuid = row
@@ -167,12 +174,31 @@ impl ArcheSsh {
             let repo = fs::read_to_string(&allowlist).unwrap_or_default();
             let repo = repo.trim();
             if !repo.is_empty() && self.repos_root.join(repo).join(".arche").is_dir() {
-                text.push_str(&authorized_keys_line(&public_key, &self.repos_root, repo)?);
+                text.push_str(&authorized_keys_line(
+                    &public_key,
+                    &self.repos_root,
+                    repo,
+                    admins.contains(&account_id),
+                )?);
             }
         }
         let path = self.server_root.join("authorized_keys");
         write_atomic(&path, text.as_bytes())?;
         set_mode(&path, 0o644)
+    }
+
+    /// The accounts whose Arche SSH key is the admin, from the host's list.
+    ///
+    /// The control plane rewrites `authorized_keys` from the database on every
+    /// credential request and at startup, so a third argument added by hand would be
+    /// erased by the next rewrite. The list is therefore a file of its own
+    /// (`~/.foundry/arche-sshd/admins`, one account id per line, `#` for a comment), owned
+    /// by the host: adding an account there makes its next key line the admin one, and
+    /// removing it takes the mode away again. A line that is not an account id is an
+    /// error rather than a skip - a key that silently did not become the admin would look
+    /// configured while behaving like a client.
+    fn admin_accounts(&self) -> Result<HashSet<Uuid>, String> {
+        read_admin_accounts(&self.server_root)
     }
 
     fn write_allowlist(&self, account_id: Uuid, repo: &str) -> Result<(), String> {
@@ -318,12 +344,57 @@ fn run_ssh_keygen(path: &Path, comment: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn authorized_keys_line(public_key: &str, repos_root: &Path, repo: &str) -> Result<String, String> {
+/// The accounts whose Arche SSH key is the admin, from the host's list.
+///
+/// Nothing writes this file but the host (the control plane rewrites
+/// `authorized_keys` from the database, which would erase a hand-added third argument):
+/// it is the one place where "this key may move a protected branch" can be stated, and
+/// because it is read on every rewrite, adding or removing a line takes effect at the next
+/// regeneration without restarting anything.
+fn read_admin_accounts(server_root: &Path) -> Result<HashSet<Uuid>, String> {
+    let path = server_root.join(ADMINS_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        // No list means no admin key: the safe reading, and what a deployment that never
+        // had one looks like.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    let mut accounts = HashSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let account = Uuid::parse_str(line).map_err(|error| {
+            format!(
+                "{}:{}: not an account id: {error}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        accounts.insert(account);
+    }
+    Ok(accounts)
+}
+
+fn authorized_keys_line(
+    public_key: &str,
+    repos_root: &Path,
+    repo: &str,
+    admin: bool,
+) -> Result<String, String> {
+    // `foundry-arche-stdio <repos-root> <repo> [mode]`: the repository comes first because
+    // the wrapper execs `arche serve --stdio --root <repos-root>/<repo>`, and `admin` is
+    // the mode the same wrapper turns into `arche serve --stdio --admin`
+    // (deploy/foundry-arche-stdio, docs/design.md §14.4).
+    let mode = if admin { " admin" } else { "" };
     Ok(format!(
-        "restrict,command=\"{} {} {}\" {}\n",
+        "restrict,command=\"{} {} {}{}\" {}\n",
         FORCED_COMMAND,
         shell_arg(repos_root)?,
         shell_arg(Path::new(repo))?,
+        mode,
         public_key.trim()
     ))
 }
@@ -472,6 +543,7 @@ mod tests {
             "ssh-ed25519 AAAA agent\n",
             Path::new("/home/foundry/.foundry/arche"),
             "project-a",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -480,6 +552,55 @@ mod tests {
              '/home/foundry/.foundry/arche' 'project-a'\" \
              ssh-ed25519 AAAA agent\n"
         );
+    }
+
+    /// The admin mode of the wrapper is the third argument, in the order the wrapper
+    /// parses (`<repos-root> <repo> [mode]`): a deployment that wrote the key line up
+    /// differently would produce a key that cannot connect at all.
+    #[test]
+    fn an_admin_key_carries_the_wrapper_mode_argument() {
+        let line = authorized_keys_line(
+            "ssh-ed25519 AAAA agent\n",
+            Path::new("/srv/arche"),
+            "project-a",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "restrict,command=\"/usr/local/bin/foundry-arche-stdio \
+             '/srv/arche' 'project-a' admin\" \
+             ssh-ed25519 AAAA agent\n"
+        );
+    }
+
+    /// The host decides which keys are the admin, and the control plane has to read that
+    /// decision back on every rewrite of `authorized_keys` - otherwise the third argument
+    /// a deployment added by hand is gone at the next credential request.
+    #[test]
+    fn reads_the_hosts_admin_accounts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let admin = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        fs::write(
+            root.join(ADMINS_FILE),
+            format!("# the operator\n\n{admin}\n{other}\n"),
+        )
+        .unwrap();
+        let accounts = read_admin_accounts(&root).unwrap();
+        assert!(accounts.contains(&admin));
+        assert!(accounts.contains(&other));
+
+        // A line that is not an account id is an error: a key that silently stopped
+        // being the admin would look configured and behave like a client.
+        fs::write(root.join(ADMINS_FILE), "not-an-account\n").unwrap();
+        let error = read_admin_accounts(&root).unwrap_err();
+        assert!(error.contains("not an account id"), "{error}");
+
+        // No list at all is "no admin keys", not a failure to rewrite the key file.
+        fs::remove_file(root.join(ADMINS_FILE)).unwrap();
+        assert!(read_admin_accounts(&root).unwrap().is_empty());
     }
 
     #[test]

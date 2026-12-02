@@ -87,6 +87,27 @@ SSH 模型：
 - forced command 根据 key 对应的 allowlist 判断 repo，再执行
   `arche serve --stdio --root <repos-root>/<repo>`。
 
+### 管理员 key
+
+受保护分支（默认只有 `main`）只能由管理员移动。HTTP 上是 admin token，SSH 上是
+forced command 的第三个参数 `admin`（`foundry-arche-stdio <repos-root> <repo> admin`，
+见 `projects/arche/docs/design.md` §14.4）。默认所有 agent key 都是普通客户端。
+
+一把 key 是不是管理员由宿主决定，不由 agent 决定，也不写在数据库里：
+
+```bash
+# ~/.foundry/arche-sshd/admins：每行一个 account id，# 开头是注释
+printf '%s\n' <account-id> >> ~/.foundry/arche-sshd/admins
+```
+
+控制平面在每一次重写 `authorized_keys` 时（启动时和每次凭证请求）读这份名单，为名单里的账户写出
+带 `admin` 的那一行；删掉那一行再触发一次重写就收回管理员身份。名单里不是 account id 的行会让
+重写直接报错（错误信息带行号），而不是被跳过——一把「以为配好了」的 key 其实只是普通客户端，比配错
+更难发现。
+
+不要手改 `~/.foundry/arche-sshd/authorized_keys`：它由控制平面从数据库整份重写，手写的行下一次
+就被抹掉。控制平面自己不需要管理员 key：它直接改宿主上的仓库目录，不经过 HTTP 和 SSH 两条传输。
+
 安装或更新（需要 root，操作幂等）：
 
 ```bash

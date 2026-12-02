@@ -111,3 +111,16 @@ Foundry 写出的行形如：
 ```text
 restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/arche' '<project-id>'" ssh-ed25519 AAAA...
 ```
+
+forced command 的参数顺序是 `<repos-root> <repo> [mode]`：仓库根在前、被授权的仓库名在后，
+可选的第三个参数是模式。
+
+管理员 key（可以移动受保护分支）就是同一行多一个 `admin`：
+
+```text
+restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/arche' '<project-id>' admin" ssh-ed25519 AAAA...
+```
+
+在 Foundry 的部署里这个 `admin` 不是手写进 `authorized_keys` 的（控制平面整份重写那个文件，手写的
+会被抹掉）：管理员由宿主侧名单 `~/.foundry/arche-sshd/admins` 决定，名单每一行是一个 account id，
+控制平面重写时按名单写出第三参数。没有这个名单文件时所有 key 都是普通客户端，受保护分支对它们只读。

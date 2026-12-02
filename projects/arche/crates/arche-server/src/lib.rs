@@ -360,6 +360,36 @@ impl ServerOptions {
         self.io_timeout = timeout;
         self
     }
+
+    /// Refuse a policy that cannot be applied as written.
+    ///
+    /// The branch rule compares branch names, so a protected value that is not a branch
+    /// name can never match one: it would protect nothing while looking like it did. That
+    /// is the same rule the tokens follow here (`--token` with `--stdio`, `--admin` with
+    /// HTTP): an option whose value cannot take effect is refused rather than dropped.
+    /// An empty set is a policy of its own - nothing is protected - and it is left to
+    /// [`ServerOptions::protected_line`] to say so out loud.
+    pub fn validate(&self) -> Result<()> {
+        for branch in &self.protected {
+            validate_branch_name(branch)
+                .with_context(|| format!("invalid protected branch name {branch:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// The protected branches as one line, for the startup output.
+    ///
+    /// The set that took effect is a fact about the running server, not something its
+    /// operator should have to infer from which flags were passed: `--protect` replaces
+    /// the default (`main`) instead of adding to it, so the only way to know what is
+    /// protected is to have the server say it.
+    pub fn protected_line(&self) -> String {
+        if self.protected.is_empty() {
+            "none".to_string()
+        } else {
+            self.protected.join(", ")
+        }
+    }
 }
 
 /// One request: the line it carried, and the body that followed its head.
@@ -403,7 +433,15 @@ pub fn serve(options: &ServerOptions) -> Result<()> {
 /// address before starting the loop.
 pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Result<()> {
     fs::create_dir_all(&options.root)?;
-    eprintln!("arche listening on {}", listener.local_addr()?);
+    options.validate()?;
+    // The branch rule is served here, so it is said here: a set that took effect only by
+    // default (or a `--protect` that replaced `main` instead of adding to it) is not
+    // something the operator has to guess or re-read the flag definitions for.
+    eprintln!(
+        "arche listening on {} (protected branches: {})",
+        listener.local_addr()?,
+        options.protected_line()
+    );
     // One registry for the whole root: a push session spans requests, and the
     // threads below are only the concurrency of the transport.
     let sessions = Arc::new(PushSessions::default());
@@ -561,6 +599,16 @@ pub enum StdioIdentity {
     Client,
     /// The admin: the same pushes the HTTP admin token allows.
     Admin,
+}
+
+impl StdioIdentity {
+    /// How this session's identity is named in the line it starts with.
+    fn name(self) -> &'static str {
+        match self {
+            StdioIdentity::Client => "client",
+            StdioIdentity::Admin => "admin",
+        }
+    }
 }
 
 /// Serve one repository over stdin/stdout, as `arche serve --stdio` does. Blocks until EOF.
@@ -1726,6 +1774,17 @@ fn run_stdio(
     input: &mut impl BufRead,
     output: &mut dyn Write,
 ) -> Result<()> {
+    options.validate()?;
+    // A stdio session has no listening line to carry the policy, and its identity is the
+    // half of the rule an HTTP client states per request: both are said once, on stderr
+    // (stdout is the protocol), so "which branches are protected" and "who this session
+    // is" are readable from the session itself instead of inferred from the forced
+    // command that started it.
+    eprintln!(
+        "arche-server: stdio session as {} (protected branches: {})",
+        identity.name(),
+        options.protected_line()
+    );
     let repo = Repository::open(&options.root)?;
     // One branch rule for every push this session commits: the protected branches are the
     // server's, and the identity is the process's ([`StdioIdentity`]), never a command's.
@@ -2103,5 +2162,34 @@ mod tests {
         let mut output = Vec::new();
         run_stdio(&options, identity, &mut input, &mut output).unwrap();
         String::from_utf8(output).unwrap()
+    }
+
+    /// The branch rule is a policy that has to be readable back, and one that cannot be
+    /// mistyped into silence: a protected value that is not a branch name matches no
+    /// branch and would protect nothing, so it is refused when the server starts instead
+    /// of being carried along. What did take effect is what the startup line names -
+    /// including the empty set (only a library caller can ask for it), which is a policy
+    /// too and is named as such rather than looking like a default.
+    #[test]
+    fn a_protected_branch_rule_is_validated_and_named() {
+        let default = ServerOptions::new("root");
+        default.validate().unwrap();
+        assert_eq!(default.protected_line(), "main");
+
+        let misspelt = ServerOptions::new("root").protected(vec!["release branch".to_owned()]);
+        let error = format!("{:#}", misspelt.validate().unwrap_err());
+        assert!(
+            error.contains("invalid protected branch name"),
+            "a name that can never match a branch was accepted: {error}"
+        );
+
+        // `--protect release` protects `release` and no longer `main`: the set is the
+        // flags', not the flags plus the default, and this is the value the server says.
+        let replaced = ServerOptions::new("root").protected(vec!["release".to_owned()]);
+        assert_eq!(replaced.protected_line(), "release");
+
+        let nothing = ServerOptions::new("root").protected(Vec::new());
+        nothing.validate().unwrap();
+        assert_eq!(nothing.protected_line(), "none");
     }
 }

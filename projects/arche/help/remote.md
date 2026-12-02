@@ -50,9 +50,12 @@ push：
 
 serve：
 
-  - `--protect <branch>`（默认 `main`）在 HTTP 和 stdio 上都生效；stdio 的受保护分支判定需要
-    身份，而 stdio 会话没有请求头可以带 token，所以 `--token` / `--admin-token` 与 `--stdio`
-    一起用会被拒绝，`--admin` 只属于 stdio；
+  - `--protect <branch>`（默认 `main`）给的就是整个受保护集合，重复给出表示「这几个分支」，
+    不是追加到默认值上：`--protect release` 保护 `release` 而不再保护 `main`。生效的集合在启动时
+    写出来（HTTP 是 `arche listening on ...` 那一行的 `protected branches:` 部分，stdio 每条会话
+    在 stderr 上写一行身份与集合同样内容），值不是合法分支名时启动即报错。它在 HTTP 和 stdio
+    上都生效；stdio 的受保护分支判定需要身份，而 stdio 会话没有请求头可以带 token，所以
+    `--token` / `--admin-token` 与 `--stdio` 一起用会被拒绝，`--admin` 只属于 stdio；
   - `max_connections`（默认 128）：同时在服务的连接数上限，超出的连接回 `503` 并关闭；
   - `io_timeout`（默认 60s）：单次读写的超时，按操作而不是按请求计，停住的对端交还线程；
   - `accept` 失败只记日志并退避重试，不结束监听循环；

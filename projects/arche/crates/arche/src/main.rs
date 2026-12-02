@@ -298,8 +298,13 @@ enum Command {
         /// Token allowed to move protected branches.
         #[arg(long)]
         admin_token: Option<String>,
-        /// Protected branch name; repeat for multiple branches.
-        #[arg(long = "protect", default_value = "main")]
+        /// Branch only the admin may move; repeat for each branch.
+        ///
+        /// The values given are the whole set: `--protect release` protects `release`
+        /// alone, replacing the default `main` rather than adding to it. The set that
+        /// took effect is printed when the server starts, and a value that is not a
+        /// branch name is refused at startup.
+        #[arg(long = "protect", default_value = "main", value_name = "BRANCH")]
         protect: Vec<String>,
         /// Serve one repository over stdin/stdout for SSH.
         #[arg(long)]
