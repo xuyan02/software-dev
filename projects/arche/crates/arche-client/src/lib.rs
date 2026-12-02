@@ -898,31 +898,63 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
 
 /// The directory a clone creates, while the clone may still fail.
 ///
-/// A clone's first action is [`Repository::init`] (`init_with_source`), which makes
-/// `.arche` and refuses a root that already has one; the transfer, the branches it
+/// A clone's first action is [`Repository::init_claiming`], which makes `.arche` and
+/// says whether its `create_dir` is the one that made it; the transfer, the branches it
 /// completes and the branches it points all follow it and can fail. Every one of those
 /// errors asks the caller to run the clone again, and a rerun only works in a directory
 /// that holds no repository: `init` answers `.arche already exists`, and the leftover
 /// opens as a repository ([`Repository::open`]), so nothing tells it apart from a clone
 /// that finished and the directory can only be cleaned by hand. What a failed clone
 /// created is therefore taken back.
+///
+/// What it created is what it made itself, told by the two steps that make it: the
+/// claim on `.arche` ([`Self::claimed`]) and the root ([`Self::claim_root`]), each of
+/// them one atomic `create_dir` rather than a look at the directory before the clone
+/// runs. A clone is not alone in a directory - `arche clone` twice, an `arche init`, or
+/// a retry a preparer started next to a hand-run clone - and a look is an answer the
+/// other process invalidates by making the repository in between, after which the
+/// cleanup of the one that failed would remove the directory the one that is still
+/// running is writing into.
 struct CloneCleanup {
-    /// The `.arche` directory, when the clone is the one that made it.
+    /// The `.arche` directory, once this clone is the one that made it.
     dir: Option<PathBuf>,
     /// The root, when the clone made that too.
     root: Option<PathBuf>,
 }
 
 impl CloneCleanup {
-    /// The directory `path` as it is before the clone creates anything.
-    fn before(path: &Path) -> Self {
-        let dir = path.join(ARCHE_DIR);
-        // `init` refuses a root that already has `.arche`, so a `.arche` that is not
-        // there now is the one this clone writes - also when `init` itself is what fails.
+    /// Nothing made yet: only [`Self::claim_root`] and [`Self::claimed`] say a
+    /// directory is this clone's to remove.
+    fn new() -> Self {
         Self {
-            dir: (!dir.exists()).then_some(dir),
-            root: (!path.exists()).then(|| path.to_path_buf()),
+            dir: None,
+            root: None,
         }
+    }
+
+    /// Make the target directory, when it is not there yet.
+    ///
+    /// `create_dir` answers "is this directory mine" in one step, so a root another
+    /// clone made is never removed here. A nested target whose parents are missing is
+    /// left to `init_claiming` and is not a root this clone then removes.
+    fn claim_root(&mut self, path: &Path) -> Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => self.root = Some(path.to_path_buf()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                ) => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("create {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `.arche` directory the clone's own claim made.
+    fn claimed(&mut self, path: &Path) {
+        self.dir = Some(path.join(ARCHE_DIR));
     }
 
     /// Keeps what the clone created: it finished.
@@ -956,9 +988,16 @@ pub fn clone_from(
     // Whatever this clone creates under `path` is dropped again unless it finishes:
     // the directory it makes is not a repository anyone can use, and the error paths
     // below tell the caller to run the same clone again.
-    let created = CloneCleanup::before(&path);
+    let mut created = CloneCleanup::new();
     if is_http(remote_path) || is_ssh(remote_path) {
-        let repo = Repository::init(&path)?;
+        created.claim_root(&path)?;
+        // The clone's claim on the directory it makes, and nothing less: a `.arche`
+        // that is already there is somebody else's (another clone, an `arche init`),
+        // and this clone has nothing to build it around.
+        let Some(repo) = Repository::init_claiming(&path, None)? else {
+            bail!("{} already exists", path.join(ARCHE_DIR).display());
+        };
+        created.claimed(&path);
         repo.set_remote(remote_path)?;
         let repo = Repository::open(&path)?;
         // The branch this clone is to be built around: a remote that does not name it
@@ -1033,7 +1072,13 @@ pub fn clone_from(
     // the mistake a clone is most often run with: read here, before the directory is
     // made, so that answer has nothing to undo.
     let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
-    let repo = Repository::init_with_source(&path, remote.source_url())?;
+    created.claim_root(&path)?;
+    // The same claim as in the transport branch: the `.arche` this clone removes if it
+    // fails is the one its own `create_dir` made.
+    let Some(repo) = Repository::init_claiming(&path, remote.source_url())? else {
+        bail!("{} already exists", path.join(ARCHE_DIR).display());
+    };
+    created.claimed(&path);
     // Same window as a fetch: the trees are copied before the refs and the
     // index/worktree that make the records reachable are published.
     let _records = repo.write_guard()?;

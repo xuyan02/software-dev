@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -3066,6 +3066,76 @@ fn a_local_clone_of_a_branch_that_does_not_exist_leaves_nothing_behind() {
         format!("{again:#}").contains("refs/heads/typo"),
         "the rerun stopped at what the failed clone left behind: {again:#}"
     );
+}
+
+/// Two clones told to make the same directory at the same time: the one that loses the
+/// claim on `.arche` says so, and the repository the other one is building is still there
+/// when both are done.
+///
+/// What a clone removes when it fails is the directory its own atomic `create_dir` made
+/// (`Repository::init_claiming`), not a `.arche` that was missing when the clone looked:
+/// a look is an answer the other clone invalidates by making the repository in between,
+/// and a cleanup that acted on it removed a directory another process was writing into -
+/// the other clone then finished against a directory that no longer existed, and its
+/// error pointed at a directory the first one had just deleted. The barrier puts both
+/// clones into that window together, `ROUNDS` times.
+#[test]
+fn two_clones_of_one_directory_do_not_take_each_others_repository_away() {
+    const ROUNDS: usize = 16;
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+
+    for round in 0..ROUNDS {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("clone");
+        let barrier = Arc::new(Barrier::new(2));
+        let handle = |barrier: Arc<Barrier>, dir: &std::path::Path| {
+            let remote = remote.clone();
+            let dir = dir.to_path_buf();
+            thread::spawn(move || {
+                barrier.wait();
+                arche_client::clone_from(&remote, &dir, None)
+            })
+        };
+        let handles = [handle(Arc::clone(&barrier), &dir), handle(barrier, &dir)];
+        let outcomes: Vec<String> = handles
+            .into_iter()
+            .map(|handle| match handle.join().unwrap() {
+                Ok(repo) => format!("cloned into {}", repo.root().display()),
+                Err(error) => format!("{error:#}"),
+            })
+            .collect();
+        let clones = outcomes
+            .iter()
+            .filter(|outcome| outcome.starts_with("cloned"))
+            .count();
+        assert_eq!(
+            clones, 1,
+            "round {round}: one of two clones into one directory has to make it: {outcomes:?}"
+        );
+        let error = outcomes
+            .iter()
+            .find(|outcome| !outcome.starts_with("cloned"))
+            .unwrap();
+        assert!(
+            error.contains("already exists"),
+            "round {round}: the clone that lost the directory failed for another reason: {error}"
+        );
+        // The winner's repository, with everything a clone promises, including the
+        // branch tip - a `.arche` removed and re-created under it would not have this.
+        let kept = Repository::open(&dir).unwrap();
+        assert_eq!(
+            kept.ref_hash("refs/heads/main").unwrap(),
+            Some(main),
+            "round {round}: the clone that made the directory left it without the remote's \
+             branch: {outcomes:?}"
+        );
+        assert_eq!(kept.head_commit().unwrap(), main, "round {round}");
+    }
 }
 
 /// The remote of a repository whose branch set grows under every repair, for more repairs

@@ -1008,13 +1008,35 @@ impl Repository {
     }
 
     pub fn init_with_source(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Self> {
+        match Self::init_claiming(path.as_ref(), source_url)? {
+            Some(repo) => Ok(repo),
+            None => bail!("{} already exists", path.as_ref().join(ARCHE_DIR).display()),
+        }
+    }
+
+    /// Initialise a repository at `path`, unless its `.arche` directory is there.
+    ///
+    /// `Ok(None)` is the answer "this directory already has a repository", which
+    /// [`Self::init_with_source`] turns into the error a caller is used to. A caller
+    /// that has to undo a failed initialisation needs the two answers apart, and it
+    /// needs them to be one step: `arche clone` removes the `.arche` a failed clone
+    /// made, so "there was none, and the one that is there now is mine" has to be the
+    /// same atomic `create_dir` that makes it. A look at the directory before the
+    /// clone starts is an answer a second process can invalidate in between, and a
+    /// cleanup that removed `.arche` on the strength of that stale answer would take
+    /// away the repository the other process is building.
+    pub fn init_claiming(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Option<Self>> {
         let root = path.as_ref().to_path_buf();
         let dir = root.join(ARCHE_DIR);
-        if dir.exists() {
-            bail!("{} already exists", dir.display());
-        }
         fs::create_dir_all(&root)
             .with_context(|| format!("create repository root {}", root.display()))?;
+        // The claim on the directory: one step, so two initialisers cannot both
+        // believe they are the one that made it.
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("create {}", dir.display())),
+        }
         let tmp = dir.join("tmp");
         for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
             fs::create_dir_all(dir.join(child))
@@ -1033,7 +1055,7 @@ impl Repository {
             remote_url: None,
         };
         repo.bootstrap()?;
-        Ok(repo)
+        Ok(Some(repo))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -8456,6 +8478,41 @@ mod tests {
         assert!(repo.find_by_qname("technical").is_ok());
         assert!(repo.find_by_qname("requirement").is_ok());
         assert!(repo.find_by_qname("concept").is_ok());
+    }
+
+    /// The two answers a caller that has to undo a failed initialisation needs apart:
+    /// "this call made the directory" and "somebody else did", from one atomic step.
+    #[test]
+    fn a_claim_on_a_directory_that_holds_a_repository_is_not_the_one_that_makes_it() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init_claiming(temp.path(), None)
+            .unwrap()
+            .unwrap();
+        repo.create_technical_system("kept").unwrap();
+        repo.add_all().unwrap();
+        let kept = repo.commit_index("kept", false).unwrap();
+
+        // The directory is there, so no second call may think it made it - and the
+        // repository the first call built stays exactly as it is.
+        assert!(
+            Repository::init_claiming(temp.path(), None)
+                .unwrap()
+                .is_none(),
+            "a second claim reported that it made a directory that was already there"
+        );
+        let reopened = Repository::open(temp.path()).unwrap();
+        assert_eq!(reopened.head_commit().unwrap(), kept);
+        assert_eq!(
+            reopened.current_branch().unwrap(),
+            repo.current_branch().unwrap()
+        );
+
+        // `init_with_source` keeps answering the same way for its callers.
+        let error = Repository::init(temp.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists"),
+            "a second init failed for another reason: {error:#}"
+        );
     }
 
     #[test]
