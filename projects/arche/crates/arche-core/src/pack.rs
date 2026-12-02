@@ -191,6 +191,268 @@ pub fn check_file(path: &Path) -> Result<()> {
     }
 }
 
+/// What stands on a pack's name, against the record set that name stands for.
+///
+/// A pack is stored under the name of the record set it holds, and every question about a
+/// pack file is this one: does the file earn the name it is stored under? The name is not
+/// the answer - a version that appended to a pack without renaming leaves a file whose name
+/// describes the set it grew from - so a place that asks it asks it here, and the answer
+/// means the same thing to a transfer, to a publication and to a collection pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Occupant {
+    /// No file stands on the name.
+    Free,
+    /// The file holds the record set the name spells, whatever its bytes.
+    Earns,
+    /// The file holds another record set, which earns another name.
+    AnotherSet,
+    /// The file is there, and its records earn no name this build can read: nothing can be
+    /// served from it.
+    Unreadable,
+}
+
+/// What stands on `path`, against the record set `name` stands for.
+///
+/// This is the one judgement of "this file earns this name": [`stored_name`] is the read it
+/// is made of, and the four answers are what every caller has to tell apart - a name to
+/// take, a set already here, a set to move to its own name, and a file nothing can be
+/// served from.
+pub fn occupant(path: &Path, name: Hash32) -> Occupant {
+    match load_stable_index(path) {
+        Ok(None) => Occupant::Free,
+        Ok(Some((_, index))) => {
+            let stored = set_name(index.entries.iter().map(|entry| (entry.kind, entry.hash)));
+            if stored == name {
+                Occupant::Earns
+            } else {
+                Occupant::AnotherSet
+            }
+        }
+        // A file that is there and whose index cannot be read - another build's format, a
+        // writer killed halfway - holds no name this repository can answer for.
+        Err(_) => Occupant::Unreadable,
+    }
+}
+
+/// Where the bytes of a record are.
+///
+/// A record set a pass has to write again - a fold of the packs, a collection that keeps
+/// part of them - is held by name, `(kind, hash)`, and the records themselves stay in the
+/// files they already are in. This is what such a pass keeps per record instead of the
+/// record: where to read it from when the pack that holds it is written ([`PackWriter`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordPlace {
+    /// The loose record file at `path`: its payload follows its first `skip` bytes.
+    Loose { path: PathBuf, skip: usize },
+    /// The record inside the pack at `path`, whose 37-byte header starts at `offset`.
+    Packed { path: PathBuf, offset: u64 },
+}
+
+/// A record inside a pack, and where its bytes are.
+pub type RecordAt = (PackKind, Hash32, RecordPlace);
+
+/// Every record the pack at `path` holds, by name, with where its bytes are.
+///
+/// A pack is a container, and a container of containers: a record of kind [`PackKind::Pack`]
+/// is a pack that arrived from another end and was stored as a record. What a caller
+/// reasons about is the records, so such a record is read here and the records inside it are
+/// listed in its place - at the offsets they have in this file, so listing them does not
+/// read them.
+///
+/// `None` answers for a path that is not there: a repack collected it between the listing
+/// that named it and this read, and its records are in the pack that replaced it.
+pub fn records_of(path: &Path) -> Result<Option<Vec<RecordAt>>> {
+    let Some(index) = pack_index(path)? else {
+        return Ok(None);
+    };
+    let inside = |entry: IndexEntry| {
+        (
+            entry.kind,
+            entry.hash,
+            RecordPlace::Packed {
+                path: path.to_path_buf(),
+                offset: entry.offset,
+            },
+        )
+    };
+    let mut records = Vec::with_capacity(index.entries.len());
+    for entry in &index.entries {
+        if entry.kind == PackKind::Pack {
+            for inner in index.nested_entries(*entry)? {
+                records.push(inside(inner));
+            }
+        } else {
+            records.push(inside(*entry));
+        }
+    }
+    Ok(Some(records))
+}
+
+/// A pack written one record at a time.
+///
+/// A pass that rewrites a record set holds the set by name and the records in the files they
+/// are already in ([`RecordPlace`]), so the pack is written as the records are read: what is
+/// held for the whole of it is the index of the set - one entry per record - and one record
+/// at a time as it is copied. The peak a rewrite costs is therefore the name of the record
+/// set and its index, not the bytes it holds.
+pub struct PackWriter<W: Write> {
+    target: W,
+    indexed: bool,
+    /// Where the next record goes.
+    position: u64,
+    /// How many records the header promises.
+    count: usize,
+    entries: Vec<IndexEntry>,
+    /// The packs records are read from, opened once for the pass rather than once per
+    /// record.
+    sources: HashMap<PathBuf, File>,
+}
+
+impl<W: Write> PackWriter<W> {
+    /// Start a pack of `count` records, in the format `indexed` names.
+    ///
+    /// The count comes from the set the caller holds by name, so the header can be written
+    /// before the first record is read - there is nothing to seek back to.
+    pub fn new(mut target: W, indexed: bool, count: usize) -> Result<Self> {
+        let promised =
+            u32::try_from(count).context("a pack holds more records than its header can say")?;
+        let mut header = [0u8; 9];
+        header[..4].copy_from_slice(PACK_MAGIC);
+        header[4] = if indexed {
+            PACK_INDEXED_VERSION
+        } else {
+            PACK_VERSION
+        };
+        header[5..].copy_from_slice(&promised.to_le_bytes());
+        target.write_all(&header).context("write the pack header")?;
+        Ok(Self {
+            target,
+            indexed,
+            position: 9,
+            count,
+            entries: Vec::with_capacity(count),
+            sources: HashMap::new(),
+        })
+    }
+
+    /// Write the record `kind`/`hash`, whose payload `payload` holds.
+    fn record(&mut self, kind: PackKind, hash: Hash32, payload: &[u8]) -> Result<()> {
+        write_record_header(
+            &mut self.target,
+            &mut self.entries,
+            &mut self.position,
+            kind,
+            hash,
+            payload.len() as u64,
+        )?;
+        self.target
+            .write_all(payload)
+            .context("write the pack record")?;
+        Ok(())
+    }
+
+    /// Write the record `kind`/`hash`, read from `place`.
+    ///
+    /// What the place names is checked as it is copied: a pack entry's header has to be the
+    /// record the set holds there, or the pack would store one record under another's name.
+    pub fn copy(&mut self, kind: PackKind, hash: Hash32, place: &RecordPlace) -> Result<()> {
+        match place {
+            RecordPlace::Loose { path, skip } => {
+                let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                let payload = bytes.get(*skip..).with_context(|| {
+                    format!("{} does not hold a record payload", path.display())
+                })?;
+                self.record(kind, hash, payload)
+            }
+            RecordPlace::Packed { path, offset } => {
+                // Split the writer's fields: the record is copied from a file this pass
+                // keeps open while it is written to the target.
+                let Self {
+                    target,
+                    entries,
+                    position,
+                    sources,
+                    ..
+                } = self;
+                if !sources.contains_key(path) {
+                    let file =
+                        File::open(path).with_context(|| format!("open {}", path.display()))?;
+                    sources.insert(path.clone(), file);
+                }
+                let file = sources.get_mut(path).expect("inserted above");
+                let (start, end) = record_region(
+                    file,
+                    IndexEntry {
+                        kind,
+                        hash,
+                        offset: *offset,
+                    },
+                )
+                .with_context(|| format!("read record {} of {}", hash.to_hex(), path.display()))?;
+                write_record_header(target, entries, position, kind, hash, end - start)?;
+                file.seek(SeekFrom::Start(start))?;
+                let copied = std::io::copy(&mut file.take(end - start), target)?;
+                if copied != end - start {
+                    bail!("unexpected end of pack record");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Write the tail index (the indexed format) and hand the target back.
+    pub fn finish(mut self) -> Result<W> {
+        if self.entries.len() != self.count {
+            bail!(
+                "a pack was promised {} records and written {}",
+                self.count,
+                self.entries.len()
+            );
+        }
+        if self.indexed {
+            let mut entries = std::mem::take(&mut self.entries);
+            entries.sort_by_key(|entry| entry.key());
+            let mut bytes =
+                Vec::with_capacity(entries.len() * INDEX_ENTRY_SIZE + INDEX_FOOTER_SIZE);
+            for entry in &entries {
+                encode_index_entry(&mut bytes, *entry);
+            }
+            bytes.extend_from_slice(INDEX_FOOTER_MAGIC);
+            bytes.push(INDEX_FOOTER_VERSION);
+            bytes.extend_from_slice(&self.position.to_le_bytes());
+            bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            self.target
+                .write_all(&bytes)
+                .context("write the pack index")?;
+        }
+        Ok(self.target)
+    }
+}
+
+/// Write the 37-byte header of a record at `position`, and record where it starts.
+fn write_record_header<W: Write>(
+    target: &mut W,
+    entries: &mut Vec<IndexEntry>,
+    position: &mut u64,
+    kind: PackKind,
+    hash: Hash32,
+    size: u64,
+) -> Result<()> {
+    let size = u32::try_from(size).context("a record is larger than its header can say")?;
+    let mut header = [0u8; 37];
+    header[0] = kind.tag();
+    header[1..33].copy_from_slice(hash.as_bytes());
+    header[33..37].copy_from_slice(&size.to_le_bytes());
+    target.write_all(&header).context("write the pack record")?;
+    entries.push(IndexEntry {
+        kind,
+        hash,
+        offset: *position,
+    });
+    *position += 37 + size as u64;
+    Ok(())
+}
+
 /// The tail index of a v2 pack, as its footer gives it: where the index starts, and how
 /// many entries it holds.
 fn read_footer(file: &mut File) -> Result<(u64, u64)> {
@@ -526,19 +788,44 @@ impl PackIndex {
 
     fn read_payload(&self, entry: IndexEntry) -> Result<Vec<u8>> {
         let mut file = self.file.lock().expect("pack index lock poisoned");
-        file.seek(SeekFrom::Start(entry.offset))?;
-        let mut header = [0u8; 37];
-        file.read_exact(&mut header)?;
-        let kind = PackKind::from_tag(header[0])?;
-        let hash = Hash32::from_bytes(header[1..33].try_into().expect("32 bytes"));
-        let size = u32::from_le_bytes(header[33..37].try_into().expect("four bytes")) as usize;
-        if kind != entry.kind || hash != entry.hash {
-            bail!("pack index points at a different record");
-        }
-        let mut payload = vec![0u8; size];
+        let (start, end) = record_region(&mut file, entry)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut payload = vec![0u8; usize::try_from(end - start).context("record does not fit")?];
         file.read_exact(&mut payload)?;
         Ok(payload)
     }
+
+    /// The records of the pack stored as the record `entry` names, with the offsets they
+    /// have in this file.
+    ///
+    /// A pack can hold packs: a record of kind [`PackKind::Pack`] is the bytes of a whole
+    /// pack that arrived from another end, and the records inside it are what a reader
+    /// asks for by name. So they are listed here as records of this file, at the offset
+    /// each one has in it - reading them, if a caller wants their bytes, is a seek away.
+    fn nested_entries(&self, entry: IndexEntry) -> Result<Vec<IndexEntry>> {
+        let mut file = self.file.lock().expect("pack index lock poisoned");
+        let (start, end) = record_region(&mut file, entry)?;
+        region_entries(&mut file, start, end)
+    }
+}
+
+/// Where the payload of the record at `entry` is: the record's 37-byte header, which has to
+/// be the record the index points at, then its bytes.
+fn record_region(file: &mut File, entry: IndexEntry) -> Result<(u64, u64)> {
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let mut header = [0u8; 37];
+    file.read_exact(&mut header)?;
+    let kind = PackKind::from_tag(header[0])?;
+    let hash = Hash32::from_bytes(header[1..33].try_into().expect("32 bytes"));
+    if kind != entry.kind || hash != entry.hash {
+        bail!("pack index points at a different record");
+    }
+    let size = u32::from_le_bytes(header[33..37].try_into().expect("four bytes")) as u64;
+    let start = entry.offset + 37;
+    let end = start
+        .checked_add(size)
+        .context("pack record offset overflow")?;
+    Ok((start, end))
 }
 
 /// Identity of the pack file contents at the time an index was read.
@@ -575,18 +862,26 @@ fn pack_stamp(path: &Path) -> Result<Option<PackStamp>> {
 static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PackStamp, Arc<PackIndex>)>>> = OnceLock::new();
 
 /// Scan a legacy pack once, recording record offsets but not payloads.
-fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
-    let len = file.metadata()?.len();
-    // A record occupies at least its 37-byte header, so a count the file cannot
+///
+/// The pack occupies `start..end` of `file`: a pack is a file of its own, or a record
+/// inside another one ([`PackKind::Pack`]), and the offsets recorded are the ones the
+/// records have in `file` - so a record can be read back from wherever its pack is stored.
+fn scan_legacy_index(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    count: usize,
+) -> Result<Vec<IndexEntry>> {
+    // A record occupies at least its 37-byte header, so a count the region cannot
     // hold fails here instead of reserving memory for entries that cannot exist.
-    if count as u64 > len.saturating_sub(9) / 37 {
+    if count as u64 > end.saturating_sub(start) / 37 {
         bail!(
             "pack record count {count} exceeds the {} record bytes",
-            len.saturating_sub(9)
+            end.saturating_sub(start)
         );
     }
     let mut entries = Vec::with_capacity(count);
-    let mut offset = 9u64;
+    let mut offset = start;
     for _ in 0..count {
         file.seek(SeekFrom::Start(offset))?;
         let mut header = [0u8; 37];
@@ -599,7 +894,7 @@ fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
             .checked_add(37 + size as u64)
             .context("pack record offset overflow")?;
     }
-    if offset != file.metadata()?.len() {
+    if offset != end {
         bail!("pack has trailing bytes");
     }
     entries.sort_by_key(|entry| entry.key());
@@ -607,12 +902,19 @@ fn scan_legacy_index(file: &mut File, count: usize) -> Result<Vec<IndexEntry>> {
 }
 
 /// Read the sorted tail index without touching record payloads.
-fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexEntry>> {
-    let len = file.metadata()?.len();
-    if len < (9 + INDEX_FOOTER_SIZE) as u64 {
+///
+/// The index belongs to the pack in `start..end` of `file`; what the footer and the entries
+/// hold are offsets inside that pack, and what is recorded here are the offsets in `file`.
+fn read_indexed_index(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    record_count: usize,
+) -> Result<Vec<IndexEntry>> {
+    if end.saturating_sub(start) < (9 + INDEX_FOOTER_SIZE) as u64 {
         bail!("indexed pack is too short");
     }
-    file.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
+    file.seek(SeekFrom::Start(end - INDEX_FOOTER_SIZE as u64))?;
     let mut footer = [0u8; INDEX_FOOTER_SIZE];
     file.read_exact(&mut footer)?;
     if &footer[..4] != INDEX_FOOTER_MAGIC {
@@ -627,17 +929,18 @@ fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexE
         .checked_mul(INDEX_ENTRY_SIZE)
         .context("pack index size overflow")?;
     if index_offset < 9
-        || index_offset
-            .checked_add(index_len as u64)
-            .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
-            != Some(len)
+        || start
+            .checked_add(index_offset)
+            .and_then(|begin| begin.checked_add(index_len as u64))
+            .and_then(|index_end| index_end.checked_add(INDEX_FOOTER_SIZE as u64))
+            != Some(end)
     {
         bail!("pack index bounds are inconsistent");
     }
     if count > record_count {
         bail!("pack index has more entries than records");
     }
-    file.seek(SeekFrom::Start(index_offset))?;
+    file.seek(SeekFrom::Start(start + index_offset))?;
     let mut bytes = vec![0u8; index_len];
     file.read_exact(&mut bytes)?;
     let mut entries = Vec::with_capacity(count);
@@ -646,7 +949,10 @@ fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexE
         if entry.offset < 9 || entry.offset >= index_offset {
             bail!("pack index entry offset is outside the record section");
         }
-        entries.push(entry);
+        entries.push(IndexEntry {
+            offset: start + entry.offset,
+            ..entry
+        });
     }
     if entries.windows(2).any(|pair| pair[0].key() > pair[1].key()) {
         bail!("pack index is not sorted");
@@ -654,19 +960,33 @@ fn read_indexed_index(file: &mut File, record_count: usize) -> Result<Vec<IndexE
     Ok(entries)
 }
 
-fn load_pack_index(path: &Path) -> Result<PackIndex> {
-    let mut file = File::open(path)?;
+/// The records of the pack in `start..end` of `file`, with the offsets they have there.
+fn region_entries(file: &mut File, start: u64, end: u64) -> Result<Vec<IndexEntry>> {
+    if end.saturating_sub(start) < 9 {
+        bail!("pack is too short");
+    }
+    file.seek(SeekFrom::Start(start))?;
     let mut header = [0u8; 9];
-    file.read_exact(&mut header)?;
+    file.read_exact(&mut header)
+        .context("read the pack header")?;
     if &header[..4] != PACK_MAGIC {
         bail!("invalid pack magic");
     }
     let count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as usize;
-    let entries = match header[4] {
-        PACK_VERSION => scan_legacy_index(&mut file, count)?,
-        PACK_INDEXED_VERSION => read_indexed_index(&mut file, count)?,
+    match header[4] {
+        PACK_VERSION => scan_legacy_index(file, start + 9, end, count),
+        PACK_INDEXED_VERSION => read_indexed_index(file, start, end, count),
         other => bail!("unsupported pack version {other}"),
-    };
+    }
+}
+
+fn load_pack_index(path: &Path) -> Result<PackIndex> {
+    let mut file = File::open(path)?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?
+        .len();
+    let entries = region_entries(&mut file, 0, len)?;
     Ok(PackIndex {
         entries,
         file: Mutex::new(file),
@@ -794,6 +1114,14 @@ const PACK_SET_DOMAIN: &[u8] = b"arche-pack-set-1";
 /// make the same records arrive under a fresh name every time a pack was rewritten.
 pub fn record_set_name(records: &[PackRecord]) -> Hash32 {
     set_name(records.iter().map(|record| (record.kind, record.hash)))
+}
+
+/// The name a record set earns, from the names of its records alone.
+///
+/// [`record_set_name`] asks the same question of records a caller holds; this is the form
+/// for a caller that holds the set by name - a pass that rewrites a pack it has not read.
+pub fn record_set_name_of(records: impl Iterator<Item = (PackKind, Hash32)>) -> Hash32 {
+    set_name(records)
 }
 
 fn set_name(entries: impl Iterator<Item = (PackKind, Hash32)>) -> Hash32 {
@@ -1017,6 +1345,138 @@ mod tests {
                 "{} does not earn the name of the set it holds",
                 path.display()
             );
+        }
+    }
+
+    /// What stands on a pack's name is one question with four answers, and every place
+    /// that asks it - a transfer, a publication, a collection - asks it here: free, the
+    /// records the name spells, another set, or a file nothing can be served from.
+    #[test]
+    fn what_stands_on_a_name_is_answered_in_one_place() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![record(PackKind::Commit, b"commit-one")];
+        let other = vec![record(PackKind::Commit, b"commit-two")];
+        let name = record_set_name(&records);
+        let path = dir
+            .path()
+            .join("packs")
+            .join(format!("{}.pack", name.to_hex()));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        assert_eq!(occupant(&path, name), Occupant::Free);
+
+        // A pack that grew by appending holds this set under the same name, whatever its
+        // bytes are.
+        fs::write(&path, encode_indexed(&records)).unwrap();
+        assert_eq!(occupant(&path, name), Occupant::Earns);
+        assert_eq!(
+            occupant(&path, record_set_name(&other)),
+            Occupant::AnotherSet
+        );
+
+        // A name under a file this build cannot read is one nothing can be served from,
+        // and that is a different answer from "the name is free".
+        fs::write(&path, b"not a pack").unwrap();
+        assert_eq!(occupant(&path, name), Occupant::Unreadable);
+    }
+
+    /// Writing the record set of a pack again is reading the pack's index and copying the
+    /// records it names, one at a time: the pass holds the name of the set and where each
+    /// record is, and never the records. A pack whose record section has bytes the record
+    /// set does not account for is therefore one a rewrite still handles - it copies the
+    /// records the index names, where `decode` would refuse the file whole.
+    #[test]
+    fn a_pack_is_written_again_from_where_its_records_are() {
+        let dir = TempDir::new().unwrap();
+        let record = record(PackKind::Object, b"object-one");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(PACK_MAGIC);
+        bytes.push(PACK_INDEXED_VERSION);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let offset = bytes.len() as u64;
+        encode_record(&mut bytes, &record);
+        // Bytes between the last record and the index: the records do not tile the file.
+        bytes.extend_from_slice(b"junk!");
+        let index_offset = bytes.len() as u64;
+        encode_index_entry(
+            &mut bytes,
+            IndexEntry {
+                kind: record.kind,
+                hash: record.hash,
+                offset,
+            },
+        );
+        bytes.extend_from_slice(INDEX_FOOTER_MAGIC);
+        bytes.push(INDEX_FOOTER_VERSION);
+        bytes.extend_from_slice(&index_offset.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let path = write_pack(&dir, &bytes);
+        assert!(decode(&bytes).is_err(), "the file holds a record set");
+
+        let listed = records_of(&path).unwrap().expect("the pack is not there");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, record.kind);
+        assert_eq!(listed[0].1, record.hash);
+        let written = dir.path().join("packs").join("written.pack");
+        let mut target = File::create(&written).unwrap();
+        let mut writer = PackWriter::new(&mut target, true, listed.len()).unwrap();
+        for (kind, hash, place) in &listed {
+            writer.copy(*kind, *hash, place).unwrap();
+        }
+        writer.finish().unwrap();
+        drop(target);
+
+        let written_bytes = fs::read(&written).unwrap();
+        let decoded = decode(&written_bytes).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].payload, record.payload);
+        assert_eq!(stored_name(&written).unwrap(), record_set_name(&[record]));
+    }
+
+    /// A pack can hold packs, and what a reader asks for is the records: one stored inside
+    /// another is read out into the records it holds, at the offsets they have in the file
+    /// that carries it - so listing them does not read them, and copying them out needs no
+    /// more than the place they are at.
+    #[test]
+    fn the_records_of_a_pack_inside_a_pack_are_listed_where_they_are() {
+        let dir = TempDir::new().unwrap();
+        let inner = vec![
+            record(PackKind::Object, b"nested-object"),
+            record(PackKind::Symbol, b"nested-symbol"),
+        ];
+        let inner_bytes = encode_indexed(&inner);
+        let outer = vec![PackRecord {
+            kind: PackKind::Pack,
+            hash: record_set_name(&inner),
+            payload: inner_bytes,
+        }];
+        let path = write_pack(&dir, &encode_indexed(&outer));
+
+        let listed = records_of(&path).unwrap().expect("the pack is not there");
+        assert_eq!(
+            listed.len(),
+            2,
+            "a pack that holds a pack was listed as one record"
+        );
+        let written = dir.path().join("packs").join("written.pack");
+        let mut target = File::create(&written).unwrap();
+        let mut writer = PackWriter::new(&mut target, true, listed.len()).unwrap();
+        for (kind, hash, place) in &listed {
+            writer.copy(*kind, *hash, place).unwrap();
+        }
+        writer.finish().unwrap();
+        drop(target);
+
+        assert_eq!(stored_name(&written).unwrap(), record_set_name(&inner));
+        let written_records = decode(&fs::read(&written).unwrap()).unwrap();
+        for record in &inner {
+            let held = written_records
+                .iter()
+                .find(|held| held.hash == record.hash && held.kind == record.kind)
+                .unwrap_or_else(|| {
+                    panic!("the record {} was not written out", record.hash.to_hex())
+                });
+            assert_eq!(held.payload, record.payload);
         }
     }
 

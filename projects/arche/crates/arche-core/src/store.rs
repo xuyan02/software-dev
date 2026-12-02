@@ -13,7 +13,7 @@ use crate::pack::PackKind;
 use crate::records::Operation;
 
 /// Magic of a loose object file. Pack readers do not add one per object.
-const LOOSE_MAGIC: &[u8; 4] = b"DSO2";
+pub(crate) const LOOSE_MAGIC: &[u8; 4] = b"DSO2";
 use crate::util::{fanout_path, list_files, write_atomic};
 
 /// Whether the record `hash` of `kind` is already stored in the record tree at `root`.

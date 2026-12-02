@@ -63,13 +63,11 @@ pub(crate) fn local_record_exists(repo: &Repository, relative: &str) -> Result<b
         let Ok(expected) = Hash32::from_hex(stem) else {
             return Ok(false);
         };
-        if !path.is_file() {
-            return Ok(false);
-        }
         // A pack written by a version that appended to it without renaming still
         // disagrees with its name, so the file is checked against it rather than
-        // trusted for existing.
-        return Ok(arche_core::pack::stored_name(&path).is_ok_and(|name| name == expected));
+        // trusted for existing - the same judgement the writer makes
+        // ([`arche_core::pack::occupant`]), so that "already here" means one thing.
+        return Ok(arche_core::pack::occupant(&path, expected) == arche_core::pack::Occupant::Earns);
     }
     if path.exists() {
         return Ok(true);

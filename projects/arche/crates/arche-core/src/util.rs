@@ -1,6 +1,6 @@
 use std::fs;
 use std::fs::{OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -350,41 +350,6 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(file)
 }
 
-/// Whether two files hold the same bytes.
-///
-/// Compared in chunks, so a pair of pack files - the largest thing a transfer
-/// carries - can be told apart without holding either of them in memory.
-pub fn files_equal(left: &Path, right: &Path) -> Result<bool> {
-    let left_len = fs::metadata(left)
-        .with_context(|| format!("read {}", left.display()))?
-        .len();
-    let right_len = fs::metadata(right)
-        .with_context(|| format!("read {}", right.display()))?
-        .len();
-    if left_len != right_len {
-        return Ok(false);
-    }
-    let mut left_file = fs::File::open(left).with_context(|| format!("open {}", left.display()))?;
-    let mut right_file =
-        fs::File::open(right).with_context(|| format!("open {}", right.display()))?;
-    let mut left_chunk = vec![0u8; 64 * 1024];
-    let mut right_chunk = vec![0u8; 64 * 1024];
-    loop {
-        let read = left_file
-            .read(&mut left_chunk)
-            .with_context(|| format!("read {}", left.display()))?;
-        if read == 0 {
-            return Ok(true);
-        }
-        right_file
-            .read_exact(&mut right_chunk[..read])
-            .with_context(|| format!("read {}", right.display()))?;
-        if left_chunk[..read] != right_chunk[..read] {
-            return Ok(false);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -470,25 +435,6 @@ mod tests {
         drop(exclusive);
         writer.join().unwrap();
         assert!(acquired.load(Ordering::SeqCst));
-    }
-
-    /// Two files are compared in chunks, so the comparison says nothing about how
-    /// large they are: equal bytes, one byte changed in the middle, and a longer
-    /// file all have to be told apart.
-    #[test]
-    fn files_are_compared_by_their_bytes() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let left = dir.path().join("left");
-        let right = dir.path().join("right");
-        fs::write(&left, b"same bytes").unwrap();
-        fs::write(&right, b"same bytes").unwrap();
-        assert!(files_equal(&left, &right).unwrap());
-
-        fs::write(&right, b"other byte").unwrap();
-        assert!(!files_equal(&left, &right).unwrap());
-
-        fs::write(&right, b"same bytes and more").unwrap();
-        assert!(!files_equal(&left, &right).unwrap());
     }
 
     /// Two names of one process differ even when the clock does not move: the

@@ -1427,6 +1427,15 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
     改动接收仓库的任何记录集；整区让位与落位对「这个名字还能不能落」只有一个判据：名下要么空着、
     要么站着的文件自己挣这个名字（即它正是要写的那组记录集），因此一条让位链里被前一个条目解决掉的
     名字不会被当成「仍被别的记录集占着」，同一个名字也只规划一次；
+- 「packs/ 下某个名字下的文件是不是这组记录集」只有一处实现：`pack::occupant(path, name)` 回答
+  `Free` / `Earns` / `AnotherSet` / `Unreadable` 四种情形。传输的「接收仓库已经持有这个记录集」、
+  发布的让位（`free_pack_name`）、改名（`name_pack`）、以及客户端的 `local_record_exists` 都问它，
+  于是「同名文件怎么处置」（直接占用 / 覆盖 / 让位 / 拒绝）是同一条规则的四种结果，而不是四个入口
+  各写一份；
+- 读写记录集都不以「整份记录」为代价：`Repository::stored_packs` 与 `pack::records_of` 只持有
+  「`(kind, hash)` → 这条记录的字节在哪里」（`pack::RecordPlace`），重写时按那个位置逐条抄进新 pack
+  （`pack::PackWriter`，与 `pack::write_in_format` 同一条思路），可达集与垃圾集只用 `(kind, hash)`
+  计算、从不碰 payload。一次合并或回收占用的内存因此是「记录集的索引 + 一条记录」，与仓库规模无关；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，

@@ -35,7 +35,7 @@ use crate::object::{
     TechnicalFunction, TechnicalInterface, TechnicalLayer, TechnicalMethod, TechnicalMixin,
     TechnicalNamespace, TechnicalRoot, TechnicalStruct, TechnicalSystem, Topic, TopicList,
 };
-use crate::pack::{PackKind, PackRecord};
+use crate::pack::PackKind;
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{
     read_ref_file, read_ref_file_if_present, refs_under, valid_record_path, valid_ref_name,
@@ -288,8 +288,14 @@ struct InteractionSkeleton {
     interaction_hash: ObjectHash,
 }
 
-/// The records a repository stores, keyed by what each one is.
-type PackRecords = HashMap<(PackKind, Hash32), PackRecord>;
+/// Where each record of a pass is, by name.
+///
+/// A pass that rewrites the record set - folding the packs, or keeping part of them - needs
+/// the set and not the records: what it holds per record is where its bytes are, and it
+/// reads them one at a time while it writes the pack that holds them
+/// ([`crate::pack::PackWriter`]). So the cost of such a pass is the name of the record set
+/// and its index, rather than the bytes the set is made of.
+type RecordPlaces = HashMap<(PackKind, Hash32), crate::pack::RecordPlace>;
 
 pub const ARCHE_DIR: &str = ".arche";
 const MAIN_REF: &str = "refs/heads/main";
@@ -454,21 +460,18 @@ fn check_record_content(kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-/// Whether the file at `path` holds the record set its own name spells.
+/// Whether the file at `path` starts with `magic`.
 ///
-/// A pack is stored under the name its records earn, and a file of that name is not
-/// always that set - a version that appended to a pack without renaming leaves one whose
-/// name describes the set it grew from. So the file is checked against its own name
-/// rather than trusted for existing, in the same way
-/// `arche_client`'s `local_record_exists` checks a pack a listing names.
-fn holds_record_set(path: &Path) -> bool {
-    let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+/// A loose object record carries the magic and a pack entry holds the same bytes without
+/// it, so this is what tells a fold of the loose records which payload to write - and it is
+/// the four bytes that are read, not the record.
+fn record_starts_with(path: &Path, magic: &[u8; 4]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let Ok(name) = Hash32::from_hex(name) else {
-        return false;
-    };
-    crate::pack::stored_name(path).is_ok_and(|stored| stored == name)
+    let mut start = [0u8; 4];
+    file.read_exact(&mut start).is_ok_and(|()| &start == magic)
 }
 
 fn clean_zero_items(object: &mut Object) {
@@ -1976,37 +1979,35 @@ impl Repository {
                         None => true,
                     },
                     None => {
-                        if !target.is_file() {
-                            true
-                        } else if crate::util::files_equal(&path, &target)? {
-                            false
-                        } else if crate::pack::stored_name(&target)
-                            .is_ok_and(|stored| stored == hash)
-                        {
-                            // The pack stored under the name holds exactly the records
-                            // the name stands for; how its bytes are laid out - what the
-                            // pack was appended to, in which order - is not what a pack
-                            // name says.
-                            false
-                        } else if crate::pack::check_file(&target).is_ok() {
+                        // What stands on the name the pack earns is the one judgement of
+                        // "these records are already here" ([`crate::pack::occupant`]): an
+                        // identical file, and a pack that grew by appending, both hold this
+                        // very record set, and neither is a reason to carry the arrival
+                        // again.
+                        match crate::pack::occupant(&target, hash) {
+                            // Nothing stands here, or nothing can be served from what
+                            // does: the records that arrived are the ones this name should
+                            // answer with.
+                            crate::pack::Occupant::Free | crate::pack::Occupant::Unreadable => true,
+                            crate::pack::Occupant::Earns => false,
                             // The file under this name does not hold the records the
                             // name spells - a pack written by a version that appended to
                             // it without renaming. It keeps what it holds under the name
                             // that content earns, and this name is left free for the pack
-                            // that arrived with the right one. Naming it aside moves a file
-                            // this repository holds, so it is only planned here and taken
-                            // once the whole area has checked out ([`Self::name_pack`]).
+                            // that arrived with the right one. Moving it moves a file this
+                            // repository holds, so it is only planned here and taken once
+                            // the whole area has checked out ([`Self::free_pack_name`]).
                             //
                             // One name is planned once: two arrivals can earn the same
                             // name (the same records carried under two names), and the
-                            // second entry would be a file the first one has already
-                            // moved.
-                            if !aside.contains(&target) {
-                                aside.push(target.clone());
+                            // second entry would be a name the first one has already
+                            // freed.
+                            crate::pack::Occupant::AnotherSet => {
+                                if !aside.iter().any(|(planned, _)| *planned == target) {
+                                    aside.push((target.clone(), hash));
+                                }
+                                true
                             }
-                            true
-                        } else {
-                            true
                         }
                     }
                 };
@@ -2025,24 +2026,14 @@ impl Repository {
             // the one to go ([`Self::name_pack`]). Nothing irreversible happens before this
             // point, so a transfer this area's checks refuse leaves this repository as it
             // found it.
-            for path in aside {
-                // One entry may have been resolved by another: naming a pack aside hands
-                // the file standing on its name the name that file earns, which may be an
-                // entry of this same list. What is left here is what is still there.
-                self.name_pack(&path)?;
-                // A name that is still taken is one of two things, and only one of them is
-                // a reason to refuse: a file whose records earn this name (a copy of the
-                // set this landing writes - `name_pack` has just given every other file
-                // the name its content earns), or a file that earns another one and could
-                // not be moved. The landing writes the set its name spells, so only the
-                // second would replace a record set, and a transfer that reports success
-                // must not have dropped one.
-                if path.is_file() && !holds_record_set(&path) {
-                    bail!(
-                        "the pack that earns {} cannot be published: that name still holds records of another set",
-                        path.display()
-                    );
-                }
+            for (path, name) in aside {
+                // The name is freed the way a publication frees it, by the same judgement
+                // ([`Self::free_pack_name`]): one entry may already have been resolved by
+                // another, since naming a pack aside hands the file standing on its name
+                // the name that file earns, which may be an entry of this same list. What
+                // cannot be freed is refused, because the landing writes the set its name
+                // spells and a name still holding another set would replace it.
+                self.free_pack_name(&path, name, &[])?;
             }
             let mut count = 0;
             for landing in plan {
@@ -2207,10 +2198,10 @@ impl Repository {
             // set: the name is checked against the file that carries it, so a pack whose
             // name describes another set is not mistaken for one already here - that
             // would skip the set the transfer came for, and both `push` and `fetch`
-            // would report success over records that never arrived.
+            // would report success over records that never arrived. The judgement is
+            // [`crate::pack::occupant`], the one every place that asks this asks.
             let target = held.join(format!("{}.pack", name.to_hex()));
-            let already_held = target.is_file()
-                && crate::pack::stored_name(&target).is_ok_and(|stored| stored == name);
+            let already_held = crate::pack::occupant(&target, name) == crate::pack::Occupant::Earns;
             if !already_held {
                 arriving.push(path);
             }
@@ -2247,7 +2238,15 @@ impl Repository {
     }
 
     /// Gather loose object, symbol and commit records without touching packs.
-    fn collect_loose_records(&self) -> Result<(Vec<PackRecord>, Vec<std::path::PathBuf>)> {
+    ///
+    /// What is gathered is where each record is, not the record: the pack these become is
+    /// written from them one at a time ([`Self::publish_pack`]), so what a fold of the loose
+    /// records costs is one place per record. The one thing read here is the four bytes that
+    /// say an object file is an object record - the rest of it is not looked at until the
+    /// pack that stores it is written.
+    fn collect_loose_records(
+        &self,
+    ) -> Result<(Vec<crate::pack::RecordAt>, Vec<std::path::PathBuf>)> {
         let mut records = Vec::new();
         let mut loose = Vec::new();
         for path in list_files(&self.dir.join("objects"))? {
@@ -2257,15 +2256,20 @@ impl Repository {
             let Ok(hash) = ObjectHash::from_hex(name) else {
                 continue;
             };
-            let bytes = fs::read(&path)?;
-            if bytes.starts_with(b"DSO2") {
-                records.push(PackRecord {
-                    kind: PackKind::Object,
-                    hash: hash.0,
-                    payload: bytes[4..].to_vec(),
-                });
-                loose.push(path);
+            // A loose object record is the magic, the record version, the kind and the
+            // fields; a pack entry holds the same bytes without the magic.
+            if !record_starts_with(&path, crate::store::LOOSE_MAGIC) {
+                continue;
             }
+            records.push((
+                PackKind::Object,
+                hash.0,
+                crate::pack::RecordPlace::Loose {
+                    path: path.clone(),
+                    skip: crate::store::LOOSE_MAGIC.len(),
+                },
+            ));
+            loose.push(path);
         }
         for path in list_files(&self.dir.join("symbols"))? {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -2274,11 +2278,14 @@ impl Repository {
             let Ok(hash) = SymbolHash::from_hex(name) else {
                 continue;
             };
-            records.push(PackRecord {
-                kind: PackKind::Symbol,
-                hash: hash.0,
-                payload: fs::read(&path)?,
-            });
+            records.push((
+                PackKind::Symbol,
+                hash.0,
+                crate::pack::RecordPlace::Loose {
+                    path: path.clone(),
+                    skip: 0,
+                },
+            ));
             loose.push(path);
         }
         for path in list_files(&self.dir.join("commits"))? {
@@ -2288,11 +2295,14 @@ impl Repository {
             let Ok(hash) = CommitHash::from_hex(name) else {
                 continue;
             };
-            records.push(PackRecord {
-                kind: PackKind::Commit,
-                hash: hash.0,
-                payload: fs::read(&path)?,
-            });
+            records.push((
+                PackKind::Commit,
+                hash.0,
+                crate::pack::RecordPlace::Loose {
+                    path: path.clone(),
+                    skip: 0,
+                },
+            ));
             loose.push(path);
         }
         Ok((records, loose))
@@ -2310,43 +2320,48 @@ impl Repository {
             .collect())
     }
 
-    /// Every record stored inside the packs, keyed by what it is, and the pack
-    /// files that hold them.
+    /// Every record stored inside the packs, keyed by what it is, with where its bytes are,
+    /// and the pack files that hold them.
     ///
-    /// A pack is a container, and a container of containers: [`PackKind::Pack`]
-    /// holds the records of a pack that arrived from another end. What a caller
-    /// reasons about is the records, so a pack that holds packs is flattened here
-    /// and the whole set is deduplicated across files - the same record can be in
-    /// two packs while one of them is being replaced.
-    fn stored_packs(&self) -> Result<(PackRecords, Vec<PathBuf>)> {
-        let mut records = HashMap::new();
+    /// A pack is a container, and a container of containers ([`PackKind::Pack`]); what a
+    /// caller reasons about is the records, so [`crate::pack::records_of`] flattens one and
+    /// the whole set is deduplicated across files - the same record can be in two packs
+    /// while one of them is being replaced.
+    ///
+    /// What is held per record is where it is, not what it is: the records are read, one at
+    /// a time, by the pass that writes them back ([`Self::publish_pack`]), so a fold or a
+    /// collection costs the index of the record set rather than its bytes - which is the
+    /// size of a repository, and was held in memory here before.
+    fn stored_packs(&self) -> Result<(RecordPlaces, Vec<PathBuf>)> {
+        let mut records = RecordPlaces::new();
         let mut packs = Vec::new();
         for path in self.pack_files()? {
-            let bytes = fs::read(&path)?;
-            let packed = crate::pack::decode(&bytes)
-                .with_context(|| format!("decode pack {}", path.display()))?;
-            for record in packed {
-                if record.hash.is_zero() {
+            let found = crate::pack::records_of(&path)
+                .with_context(|| format!("read the records of pack {}", path.display()))?
+                // A pack a repack collected between the listing and this read is one
+                // whose records are in the pack that replaced it.
+                .unwrap_or_default();
+            for (kind, hash, place) in found {
+                if hash.is_zero() {
                     continue;
                 }
-                if record.kind == PackKind::Pack {
-                    for inner in crate::pack::decode(&record.payload)
-                        .with_context(|| format!("decode nested pack {}", path.display()))?
-                    {
-                        if !inner.hash.is_zero() {
-                            records.insert((inner.kind, inner.hash), inner);
-                        }
-                    }
-                } else {
-                    records.insert((record.kind, record.hash), record);
-                }
+                records.entry((kind, hash)).or_insert(place);
             }
-            packs.push(path);
+            // A file that is gone holds nothing this pass has to replace, so it is not one
+            // of the packs the pack being written stands in for.
+            if path.is_file() {
+                packs.push(path);
+            }
         }
         Ok((records, packs))
     }
 
-    /// Write `records` as one pack under the name the record set earns.
+    /// Write a set of records as one pack, under the name the record set earns.
+    ///
+    /// The records are held by name and read as the pack is written
+    /// ([`crate::pack::PackWriter`]), so what this costs is the index of the set and one
+    /// record at a time: a fold of the packs of a repository, and a collection that rewrites
+    /// one, no longer hold the record set in memory to write it back.
     ///
     /// The name is the record set, not the bytes written from it: a pack that was
     /// appended to holds the same records as one that was rewritten, and both have
@@ -2368,17 +2383,13 @@ impl Repository {
     /// overwritten ([`Self::free_pack_name`]).
     fn publish_pack(
         &self,
-        mut records: Vec<PackRecord>,
+        records: &RecordPlaces,
         legacy: bool,
         replacing: &[PathBuf],
     ) -> Result<PathBuf> {
-        records.sort_by_key(|record| (record.kind.tag(), record.hash));
-        let bytes = if legacy {
-            crate::pack::encode(&records)
-        } else {
-            crate::pack::encode_indexed(&records)
-        };
-        let name = crate::pack::record_set_name(&records);
+        let name = crate::pack::record_set_name_of(records.keys().copied());
+        let mut order = records.keys().copied().collect::<Vec<_>>();
+        order.sort_by_key(|(kind, hash)| (kind.tag(), *hash));
         let dir = self.dir.join("packs");
         let path = dir.join(format!("{}.pack", name.to_hex()));
         fs::create_dir_all(&dir)?;
@@ -2387,50 +2398,62 @@ impl Repository {
         // files that named those records in the trees are gone (or were never
         // there), so this is a change a listing has to see, recorded before the pack
         // that holds the records is published.
-        self.records
-            .writing(|| write_atomic(&path, &bytes, &self.tmp))?;
+        self.records.writing(|| {
+            crate::util::write_atomic_with(&path, &self.tmp, |file| {
+                let mut pack = crate::pack::PackWriter::new(file, !legacy, order.len())?;
+                for (kind, hash) in &order {
+                    let place = records
+                        .get(&(*kind, *hash))
+                        .expect("the set is read from its own names");
+                    pack.copy(*kind, *hash, place)?;
+                }
+                pack.finish()?;
+                Ok(())
+            })
+        })?;
         crate::pack::invalidate_pack(&path);
         Ok(path)
     }
 
     /// Make `path` a name the record set `name` describes can be written to.
     ///
-    /// A file of that name is not always that set: a pack a version appended to without
-    /// renaming keeps the name of the set it grew from, and the file may be the only copy
-    /// of the records it holds. So the file is given the name its own records earn
-    /// ([`Self::name_pack`]) and this pass only lands on a name that is free or holds
-    /// exactly the records being written - the same judgement `publish_incoming` makes for
-    /// a pack that arrived over a transport.
+    /// What stands on the name is asked once ([`crate::pack::occupant`]): a file of that
+    /// name is not always that set, because a pack a version appended to without renaming
+    /// keeps the name of the set it grew from - and such a file may be the only copy of the
+    /// records it holds. So it is given the name its own records earn
+    /// ([`Self::name_pack`]), and this pass only lands on a name that is free, holds exactly
+    /// the records being written, or holds a file nothing can be served from.
     ///
-    /// Two files are replaced instead of moved: one that holds these very records (the
-    /// bytes may differ - that is what a pack that was appended to holds, and what a
-    /// rewrite of the same set wants to replace), and one that is in `replacing`, which
-    /// the caller has already read into the records being written.
+    /// Three files are replaced instead of moved: one that holds these very records (the
+    /// bytes may differ - that is what a pack that was appended to holds, and what a rewrite
+    /// of the same set wants to replace), one that is in `replacing`, whose records the
+    /// caller has already read into the set being written, and one whose records earn no
+    /// name at all.
     fn free_pack_name(&self, path: &Path, name: Hash32, replacing: &[PathBuf]) -> Result<()> {
-        if !path.is_file() || replacing.iter().any(|old| old == path) {
+        if replacing.iter().any(|old| old == path) {
+            // A pack this pass has already read: its records are the ones being written,
+            // and the file is replaced by the publication itself.
             return Ok(());
         }
-        match crate::pack::stored_name(path) {
-            Ok(stored) if stored == name => Ok(()),
+        match crate::pack::occupant(path, name) {
+            // The name is free, and the file standing on it is one nothing can be served
+            // from - a pack this build cannot read - so the set being written takes it: it
+            // is the one copy of these records, and the file has none that work.
+            crate::pack::Occupant::Free
+            | crate::pack::Occupant::Earns
+            | crate::pack::Occupant::Unreadable => Ok(()),
             // Another record set: it keeps what it holds under the name that content
             // earns, and this one takes the name its records earn.
-            Ok(_) => {
+            crate::pack::Occupant::AnotherSet => {
                 self.name_pack(path)?;
-                if path.is_file() {
-                    let holds_this_set =
-                        crate::pack::stored_name(path).is_ok_and(|stored| stored == name);
-                    if !holds_this_set {
-                        bail!(
-                            "the records of this pack cannot be published: {} holds records of another set that cannot be given the name they earn",
-                            path.display()
-                        );
-                    }
+                if crate::pack::occupant(path, name) == crate::pack::Occupant::AnotherSet {
+                    bail!(
+                        "the records of this pack cannot be published: {} holds records of another set that cannot be given the name they earn",
+                        path.display()
+                    );
                 }
                 Ok(())
             }
-            // A file whose records earn no name - a pack this build cannot read - is one
-            // nothing can be served from, so the set being written takes its name.
-            Err(_) => Ok(()),
         }
     }
 
@@ -2541,10 +2564,14 @@ impl Repository {
             // next push or fetch - a pass the peer is not told about.
             let legacy = self.writes_legacy(format, &packs)?;
             let count = loose_records.len();
+            let arrived = loose_records
+                .into_iter()
+                .map(|(kind, hash, place)| ((kind, hash), place))
+                .collect::<RecordPlaces>();
             // Nothing of what is already here is read into this set, so no pack of this
             // repository is one this publication replaces: a file standing on the name
             // the arrived set earns holds another set and is moved aside, not overwritten.
-            self.publish_pack(loose_records, legacy, &[])?;
+            self.publish_pack(&arrived, legacy, &[])?;
             for path in loose_files {
                 self.remove_record_file(&path)?;
             }
@@ -2552,8 +2579,8 @@ impl Repository {
         }
 
         let (mut records, old_packs) = self.stored_packs()?;
-        for record in loose_records {
-            records.insert((record.kind, record.hash), record);
+        for (kind, hash, place) in loose_records {
+            records.entry((kind, hash)).or_insert(place);
         }
 
         if records.is_empty() {
@@ -2576,7 +2603,7 @@ impl Repository {
         }
 
         let count = records.len();
-        let published = self.publish_pack(records.into_values().collect(), legacy, &old_packs)?;
+        let published = self.publish_pack(&records, legacy, &old_packs)?;
         for old in old_packs {
             if old == published {
                 continue;
@@ -2651,36 +2678,32 @@ impl Repository {
         if named == path {
             return Ok(());
         }
-        if named.is_file() {
-            match crate::pack::stored_name(&named) {
-                // The file under the name holds exactly these records: one set stored
-                // twice, and this is the copy whose name does not describe its content.
-                Ok(stored) if stored == name => {
-                    self.records.writing(|| match fs::remove_file(path) {
-                        Ok(()) => Ok(()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(error) => Err(error.into()),
-                    })?;
-                    crate::pack::invalidate_pack(path);
-                    return Ok(());
-                }
-                // The file under the name holds other records, so it is misnamed too: it
-                // takes its own name before this one can take this one's.
-                Ok(_) => self.name_pack_aside(&named, walked)?,
-                // Either the file went between the two reads - the name is free and the
-                // move below takes it - or it is not a pack whose records earn a name, and
-                // then nothing can move it out of the way.
-                Err(error) => {
-                    if named.is_file() {
-                        return Err(error).with_context(|| {
-                            format!(
-                                "pack {} cannot take the name it earns: {} is in the way and its records earn no name",
-                                path.display(),
-                                named.display()
-                            )
-                        });
-                    }
-                }
+        match crate::pack::occupant(&named, name) {
+            // Nothing is under the name, so the records go there.
+            crate::pack::Occupant::Free => {}
+            // The file under the name holds exactly these records: one set stored twice,
+            // and this is the copy whose name does not describe its content.
+            crate::pack::Occupant::Earns => {
+                self.records.writing(|| match fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.into()),
+                })?;
+                crate::pack::invalidate_pack(path);
+                return Ok(());
+            }
+            // The file under the name holds other records, so it is misnamed too: it takes
+            // its own name before this one can take this one's.
+            crate::pack::Occupant::AnotherSet => self.name_pack_aside(&named, walked)?,
+            // A file whose records earn no name cannot be moved out of the way, and it is
+            // not this pack's copy either: what it holds is unreachable, and overwriting it
+            // is not this pass's to decide.
+            crate::pack::Occupant::Unreadable => {
+                bail!(
+                    "pack {} cannot take the name it earns: {} is in the way and its records earn no name",
+                    path.display(),
+                    named.display()
+                );
             }
         }
         // The records are under their own name now, which is a change of the record
@@ -2921,8 +2944,7 @@ impl Repository {
         let kept = stored
             .into_iter()
             .filter(|(key, _)| !garbage.contains(key))
-            .map(|(_, record)| record)
-            .collect::<Vec<_>>();
+            .collect::<RecordPlaces>();
         if kept.len() < stored_count {
             // The format is a property of the packs this pass rewrites, not of the
             // pass: a repository prepared with `repack --legacy` for a server that
@@ -2940,7 +2962,7 @@ impl Repository {
                 // name of the set that is left is a file whose records are in `kept`; any
                 // other file on that name holds records of its own and is moved aside
                 // rather than overwritten ([`Self::free_pack_name`]).
-                Some(self.publish_pack(kept, legacy, &packs)?)
+                Some(self.publish_pack(&kept, legacy, &packs)?)
             };
             for path in packs {
                 if published.as_deref() == Some(path.as_path()) {

@@ -57,7 +57,11 @@ fn a_local_push_is_seen_by_the_listing_computed_before_it() {
     let remote_path = remote_dir.path().to_str().unwrap().to_owned();
     origin.set_remote(&remote_path).unwrap();
     let origin = Repository::open(origin_dir.path()).unwrap();
-    arche_client::push(&origin, false).unwrap();
+    // The remote was initialised on its own, so its bootstrap commit is the one this
+    // repository has only when the clock did not tick between the two `init`s - and then
+    // the first push is not a fast-forward. What this test is about is the listing, not
+    // the rule, so the first push forces the branch onto the history it carries.
+    arche_client::push(&origin, true).unwrap();
 
     let remote = Repository::open(&remote_path).unwrap();
     let before: BTreeSet<String> = remote

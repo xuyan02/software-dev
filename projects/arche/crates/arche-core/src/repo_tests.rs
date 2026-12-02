@@ -11,6 +11,7 @@ use crate::lifecycle::{
     CLONE_FINISHED, CLONE_LEASE, CloneLease, INITIALISATION_LEASE, Initialisation, clone_leftover,
     forget_clone_leftover,
 };
+use crate::pack::PackRecord;
 use crate::util::fanout_path;
 
 #[test]
@@ -1583,6 +1584,57 @@ fn a_pack_whose_name_describes_another_set_is_not_one_this_repository_holds() {
     );
 }
 
+/// The judgement every place makes - does the file earn the name it is stored under - has
+/// four answers ([`crate::pack::Occupant`]), and a name under a file whose records earn no
+/// name is one this repository serves nothing from: a transfer carries the set that earns
+/// it, and the publication takes the name for it.
+#[test]
+fn a_name_a_file_without_a_record_set_holds_is_free_for_the_set_it_earns() {
+    let local_dir = TempDir::new().unwrap();
+    let local = Repository::init(local_dir.path()).unwrap();
+    local.create_technical_system("one").unwrap();
+    assert!(local.pack_arrivals().unwrap() > 0);
+    let carried = local.find_by_qname("technical/one").unwrap();
+    let arriving = local.pack_files().unwrap();
+    assert_eq!(arriving.len(), 1);
+    let name = crate::pack::stored_name(&arriving[0]).unwrap();
+
+    let remote_dir = TempDir::new().unwrap();
+    let remote = Repository::init(remote_dir.path()).unwrap();
+    let target = remote
+        .dir()
+        .join("packs")
+        .join(format!("{}.pack", name.to_hex()));
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    // A pack a writer was killed in the middle of: the header promises records the file
+    // does not hold, so the file is there and nothing can be served from it.
+    fs::write(
+        &target,
+        [b"PAK2".as_slice(), &[1], &3u32.to_le_bytes()].concat(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::pack::occupant(&target, name),
+        crate::pack::Occupant::Unreadable
+    );
+
+    assert!(
+        remote.publish_packs_of(&local).unwrap() > 0,
+        "the set the transfer came for was skipped for a file that holds no set at all"
+    );
+    assert_eq!(
+        crate::pack::stored_name(&target).unwrap(),
+        name,
+        "the set that arrived is not stored under the name it earns"
+    );
+    assert!(
+        remote
+            .has_packed_record(PackKind::Object, carried.0)
+            .unwrap(),
+        "the records of the arriving pack never arrived"
+    );
+}
+
 /// The fold is part of the same rule: a set that grows past `MAX_PACKS` is folded into one
 /// pack in the format the set was in, so a repository prepared for a server that cannot read
 /// the indexed pack stays one that server can read however long it is pushed to.
@@ -2793,12 +2845,23 @@ fn publishing_an_arrived_set_does_not_replace_the_set_stored_under_its_name() {
     let standing_name = crate::pack::record_set_name(&standing);
     assert_ne!(arriving_name, standing_name);
 
+    // The repository's own records are in a pack of their own, so what the transfer moves in
+    // is the only thing the publication writes.
+    repo.repack().unwrap();
     let slot = packs.join(format!("{}.pack", arriving_name.to_hex()));
     fs::write(&slot, crate::pack::encode_indexed(&standing)).unwrap();
 
-    // What `pack_arrivals` does with the records a transfer moved in: the set that arrived
-    // is published as a pack of its own.
-    repo.publish_pack(arriving.clone(), false, &[]).unwrap();
+    // The records a transfer moved in: loose object files, which is the shape every push,
+    // fetch and clone leaves them in. Publishing them is what `pack_arrivals` does - the set
+    // that arrived is written as a pack of its own, without reading the packs already here.
+    for record in &arriving {
+        let path = repo
+            .dir()
+            .join(crate::listing::relative_record("objects", record.hash));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [b"DSO2".as_slice(), &record.payload].concat()).unwrap();
+    }
+    repo.pack_arrivals().unwrap();
 
     assert_eq!(
         crate::pack::stored_name(&slot).unwrap(),
