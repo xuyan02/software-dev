@@ -2472,6 +2472,194 @@ fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
     drop(lease);
 }
 
+/// A pack's name is only a name: the file standing on the one an arriving pack earns may
+/// hold another record set, and so may the file standing on *that* one's name - what two
+/// versions that appended to packs without renaming them leave behind. Naming the first
+/// one aside hands the second one the name its records earn first, so every set stays
+/// where its own name points at it, and nothing is dropped over a name.
+#[test]
+fn a_pack_whose_name_another_record_set_holds_is_named_aside_not_dropped() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let standing = vec![record(b"set-on-the-arriving-name")];
+    let holding = vec![record(b"set-on-the-standing-name")];
+    let names = [
+        crate::pack::record_set_name(&arriving),
+        crate::pack::record_set_name(&standing),
+        crate::pack::record_set_name(&holding),
+    ];
+    let [arriving_name, standing_name, holding_name] = names;
+    assert!(
+        arriving_name != holding_name && standing_name != holding_name,
+        "the three sets were taken to be the same record set"
+    );
+
+    // `packs/<arriving>` holds the second set, and `packs/<second>` holds the third.
+    let on = |name: Hash32| packs.join(format!("{}.pack", name.to_hex()));
+    fs::write(on(arriving_name), crate::pack::encode_indexed(&standing)).unwrap();
+    fs::write(on(standing_name), crate::pack::encode_indexed(&holding)).unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(
+        &id,
+        &format!("packs/{}.pack", arriving_name.to_hex()),
+        &crate::pack::encode_indexed(&arriving),
+    )
+    .unwrap();
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+
+    // Each set is under the name its records earn, and the set that was on the arriving
+    // pack's name was moved to its own instead of dropped over it.
+    assert!(
+        on(arriving_name).is_file(),
+        "the arriving set was not stored"
+    );
+    assert_eq!(
+        crate::pack::stored_name(&on(arriving_name)).unwrap(),
+        arriving_name
+    );
+    for (path, name) in [
+        (on(standing_name), standing_name),
+        (on(holding_name), holding_name),
+    ] {
+        assert!(path.is_file(), "{} was dropped", path.display());
+        assert_eq!(crate::pack::stored_name(&path).unwrap(), name);
+    }
+    for set in [&arriving, &standing, &holding] {
+        for record in set {
+            assert!(
+                repo.has_packed_record(PackKind::Object, record.hash)
+                    .unwrap(),
+                "the records of a set that was already here were dropped"
+            );
+        }
+    }
+    drop(lease);
+}
+
+/// A pack and this repository's own copy of the record set it holds are one set stored
+/// twice: the copy whose name does not describe its content is the one to drop, and the
+/// name an arriving pack earns is free afterwards.
+#[test]
+fn a_pack_holding_a_set_that_is_here_under_its_name_is_the_copy_to_drop() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let held = vec![record(b"set-stored-twice")];
+    let arriving_name = crate::pack::record_set_name(&arriving);
+    let held_name = crate::pack::record_set_name(&held);
+    assert_ne!(arriving_name, held_name);
+
+    let on = |name: Hash32| packs.join(format!("{}.pack", name.to_hex()));
+    let held_bytes = crate::pack::encode_indexed(&held);
+    fs::write(on(arriving_name), &held_bytes).unwrap();
+    fs::write(on(held_name), &held_bytes).unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(
+        &id,
+        &format!("packs/{}.pack", arriving_name.to_hex()),
+        &crate::pack::encode_indexed(&arriving),
+    )
+    .unwrap();
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 1);
+
+    assert_eq!(
+        fs::read(on(held_name)).unwrap(),
+        held_bytes,
+        "the copy this repository serves under its own name was dropped"
+    );
+    assert_eq!(
+        crate::pack::stored_name(&on(arriving_name)).unwrap(),
+        arriving_name
+    );
+    assert!(
+        repo.has_packed_record(PackKind::Object, held[0].hash)
+            .unwrap()
+    );
+    assert!(
+        repo.has_packed_record(PackKind::Object, arriving[0].hash)
+            .unwrap()
+    );
+    drop(lease);
+}
+
+/// Naming a pack aside moves a file this repository already holds, so it waits until every
+/// record of the area has checked out: a transfer that publishes nothing - one record its
+/// name does not vouch for is enough - leaves the packs where they were. Moving it while the
+/// area was still being checked would have renamed a record set on a transfer that then
+/// reported it had published nothing.
+#[test]
+fn a_refused_transfer_moves_no_pack_of_this_repository() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let packs = repo.dir().join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    let record = |payload: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: Hash32::sha256(payload),
+        payload: payload.to_vec(),
+    };
+    let arriving = vec![record(b"arriving-set")];
+    let standing = vec![record(b"set-on-the-arriving-name")];
+    let arriving_name = crate::pack::record_set_name(&arriving);
+    let standing_name = crate::pack::record_set_name(&standing);
+    assert_ne!(arriving_name, standing_name);
+
+    let slot = packs.join(format!("{}.pack", arriving_name.to_hex()));
+    let standing_bytes = crate::pack::encode_indexed(&standing);
+    fs::write(&slot, &standing_bytes).unwrap();
+
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(
+        &id,
+        &format!("packs/{}.pack", arriving_name.to_hex()),
+        &crate::pack::encode_indexed(&arriving),
+    )
+    .unwrap();
+    // Sorted after `packs/`, so the pack is checked - and, in a pass that repaired names
+    // while it checked, would already have been moved - before this record is refused.
+    repo.stage_incoming(
+        &id,
+        &format!("symbols/{}", Hash32::sha256(b"named-by-its-text").to_hex()),
+        b"text that is not what the name hashes",
+    )
+    .unwrap();
+
+    let error = repo.publish_incoming(&id).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read(&slot).unwrap(),
+        standing_bytes,
+        "a transfer that published nothing moved a pack this repository holds"
+    );
+    assert!(
+        !packs
+            .join(format!("{}.pack", standing_name.to_hex()))
+            .exists(),
+        "a transfer that published nothing named a pack aside"
+    );
+    drop(lease);
+}
+
 /// A pack travels between two repositories prepared for different readers, and the format
 /// of a record set belongs to the repository it lands in: a v1 pack published into a
 /// repository whose packs are indexed is written as an indexed pack, and an indexed pack

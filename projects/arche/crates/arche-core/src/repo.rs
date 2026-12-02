@@ -1873,7 +1873,10 @@ impl Repository {
     ///
     /// The whole area is checked before anything is moved, so a transfer that
     /// carries one record its name does not vouch for is refused whole instead of
-    /// leaving half of it in the trees.
+    /// leaving half of it in the trees. Naming a pack aside - the one action that moves a
+    /// record set this repository already holds - is part of that same rule: it happens
+    /// once every record of the area has checked out, so a refused transfer leaves this
+    /// repository with the record sets it found.
     ///
     /// Returns how many records were written. A record the repository already
     /// stores byte for byte is not one of them: it goes with the area.
@@ -1899,6 +1902,11 @@ impl Repository {
             // repository is prepared for.
             let legacy = self.writes_legacy(Format::Unchanged, &self.pack_files()?)?;
             let mut plan = Vec::new();
+            // The packs that hold a name an arriving pack earns and hold other records
+            // there: they are given the names their records earn, so the names the
+            // arrivals need are free. Which files those are is decided here, where nothing
+            // is moved yet.
+            let mut aside = Vec::new();
             for path in list_files(&incoming)? {
                 let mut relative = path
                     .strip_prefix(&incoming)?
@@ -1994,9 +2002,11 @@ impl Repository {
                             // name spells - a pack written by a version that appended to
                             // it without renaming. It keeps what it holds under the name
                             // that content earns, and this name is left free for the pack
-                            // that arrived with the right one.
-                            self.name_pack(&target)?;
-                            !target.is_file()
+                            // that arrived with the right one. Naming it aside moves a file
+                            // this repository holds, so it is only planned here and taken
+                            // once the whole area has checked out ([`Self::name_pack`]).
+                            aside.push(target.clone());
+                            true
                         } else {
                             true
                         }
@@ -2008,6 +2018,23 @@ impl Repository {
                         target,
                         convert,
                     });
+                }
+            }
+            // The whole area has checked out, so what this transfer does to the record
+            // sets this repository holds can begin. A pack that stood on a name an arrival
+            // earns is named aside first: the file keeps its records and takes the name
+            // they earn, and a set already stored under that name is a copy of it and is
+            // the one to go ([`Self::name_pack`]). Nothing irreversible happens before this
+            // point, so a transfer this area's checks refuse leaves this repository as it
+            // found it.
+            for path in aside {
+                self.name_pack(&path)?;
+                // A name still holding a record set is one this landing would overwrite.
+                if path.is_file() {
+                    bail!(
+                        "the pack that earns {} cannot be published: that name still holds records of another set",
+                        path.display()
+                    );
                 }
             }
             let mut count = 0;
@@ -2434,38 +2461,87 @@ impl Repository {
     /// Store a pack under the name the record set it holds earns.
     ///
     /// A pack is named after its records, not after the bytes it was written from
-    /// ([`crate::pack::record_set_name`]), and a fetch decides that a listing has
-    /// nothing to carry from that name. A pack written by a version that appended
+    /// ([`crate::pack::record_set_name`]), and a fetch decides whether a listing has
+    /// anything to carry from that name. A pack written by a version that appended
     /// to it without renaming therefore keeps a name its content no longer
     /// describes, and the name is repaired here, under the locks a repack already
     /// holds because the file moves.
     ///
+    /// The name such a pack has to take may be held by a third pack, and only a file
+    /// whose own content earns that name is a copy of this one: two packs holding the
+    /// same record set are one set stored twice, and this file is then the copy to drop.
+    /// A file that holds other records is no copy of this one, whatever it is called - it
+    /// is misnamed the same way this one is, and it has to take the name its records earn
+    /// before this one can take this one's ([`Self::name_pack_aside`]). So a name is only
+    /// taken when no file holds it, and a pack that cannot be given the name it earns is
+    /// refused rather than overwritten: what it holds may be the only copy of those
+    /// records, and a transfer that reports success must not have dropped them.
+    ///
     /// A pack that another writer moved first is not an error: the name it was
     /// under is what this call has to free, and it already is.
     fn name_pack(&self, path: &Path) -> Result<()> {
+        let mut walked = HashSet::new();
+        self.name_pack_aside(path, &mut walked)
+    }
+
+    /// Give `path` the name its records earn, and give that name's holder its own first.
+    ///
+    /// `walked` holds the packs already visited on this chain. Two packs that each hold
+    /// the record set the other one's name describes would swap names back and forth, and
+    /// neither holds the other's records, so such a chain is refused instead of cut: this
+    /// repository keeps every record set it had, under the names it had them.
+    fn name_pack_aside(&self, path: &Path, walked: &mut HashSet<PathBuf>) -> Result<()> {
+        if !walked.insert(path.to_path_buf()) {
+            bail!(
+                "packs {} and the names they hold describe each other's records, so none of them can be given the name it earns",
+                path.display()
+            );
+        }
         let name = crate::pack::stored_name(path)?;
         let named = path.with_file_name(format!("{}.pack", name.to_hex()));
         if named == path {
             return Ok(());
         }
         if named.is_file() {
-            // Both files hold this record set; the one whose name does not
-            // describe its content is the redundant copy.
-            self.records.writing(|| match fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.into()),
-            })?;
-        } else {
-            // The records are under their own name now, which is a change of the
-            // record set a listing reads: a pack the name no longer describes is
-            // not one a fetch can use.
-            self.records.writing(|| match fs::rename(path, &named) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.into()),
-            })?;
+            match crate::pack::stored_name(&named) {
+                // The file under the name holds exactly these records: one set stored
+                // twice, and this is the copy whose name does not describe its content.
+                Ok(stored) if stored == name => {
+                    self.records.writing(|| match fs::remove_file(path) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error.into()),
+                    })?;
+                    crate::pack::invalidate_pack(path);
+                    return Ok(());
+                }
+                // The file under the name holds other records, so it is misnamed too: it
+                // takes its own name before this one can take this one's.
+                Ok(_) => self.name_pack_aside(&named, walked)?,
+                // Either the file went between the two reads - the name is free and the
+                // move below takes it - or it is not a pack whose records earn a name, and
+                // then nothing can move it out of the way.
+                Err(error) => {
+                    if named.is_file() {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "pack {} cannot take the name it earns: {} is in the way and its records earn no name",
+                                path.display(),
+                                named.display()
+                            )
+                        });
+                    }
+                }
+            }
         }
+        // The records are under their own name now, which is a change of the record
+        // set a listing reads: a pack the name no longer describes is not one a fetch
+        // can use.
+        self.records.writing(|| match fs::rename(path, &named) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        })?;
         // The file is under `named` now, and the old path no longer names it. An
         // index cached under that path - a serving read of the pack before it was
         // renamed - holds the file open and is never asked for again, so it goes
