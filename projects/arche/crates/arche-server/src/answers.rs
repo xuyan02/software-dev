@@ -94,8 +94,11 @@ pub(crate) fn listing_with(
         None => repo.all_record_listing()?,
     };
     match request {
+        // The cursor names a place in a sorted listing, so the page is cut where the
+        // cursor is (`RecordListing::iter_after`) instead of after walking the names
+        // before it: a page then costs the names it carries, whatever the page number.
         ListingRequest::Page { after } => Ok(ListingAnswer::Page(
-            listing_page(listing.iter(), after, budget).0,
+            listing_page(listing.iter_after(after), after, budget).0,
         )),
         ListingRequest::Whole => {
             let mut body = String::new();

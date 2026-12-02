@@ -23,13 +23,14 @@
 //! disagree with a version it says it was computed for.
 //!
 //! The version alone does not say that, though, while a writer is in the middle of
-//! changing the record set: a pass over many records records one change for all of them
-//! ([`records::Pass`]), so a listing computed while it runs describes a record set
-//! halfway between the version before the pass and the one after it - which is neither,
-//! and is the state that would name a record a collection pass has just removed. An
-//! answer computed while a pass is running is therefore served without being kept, and
-//! an answer whose walk spans a pass is not kept either: a transfer that re-reads a
-//! listing because a name it named is gone depends on that read being a fresh walk.
+//! changing the record set: an operation over many records records one change for all of
+//! them ([`records::Operation`]), so a listing computed while it runs describes a record
+//! set halfway between the version before the operation and the one after it - which is
+//! neither, and is the state that would name a record a collection pass has just removed.
+//! The version therefore also carries how many operations are changing the record set
+//! ([`records::Version::settled`]), and an answer computed while one runs is served
+//! without being kept, as is one whose walk spans an operation: a transfer that re-reads
+//! a listing because a name it named is gone depends on that read being a fresh walk.
 //!
 //! What is kept is bounded by the names it holds and not by how many repositories or
 //! branches have been listed ([`CACHE_BYTES`]): a listing's size is the record count of
@@ -85,18 +86,19 @@ impl ListingScope {
 /// chain a branch listing names is the one that tip reaches, and a ref update is a
 /// rename over a file, which is not a change of the record set.
 ///
-/// `settled` is the other half of the answer, and it is why an answer computed while a
-/// pass runs is never kept: a pass records one change for all the records it moves
-/// ([`records::Pass`]), so between the first record it moves and the end of it the
-/// version names a state the record set is no longer in, and a listing computed then
-/// describes neither the state before the pass nor the one after it. Such a listing
+/// `settled` is the other half of the answer, and it is why an answer computed while an
+/// operation runs is never kept: an operation records one change for all the records it
+/// moves ([`records::Operation`]), so between the first record it moves and the end of it
+/// the version names a state the record set is no longer in, and a listing computed then
+/// describes neither the state before the operation nor the one after it. Such a listing
 /// answers its request but is not stored, and a listing whose version was settled when it
 /// was read but not when it was stored is not stored either: a repository that moved
-/// under the walk has no answer of its own ([`store`]).
+/// under the walk has no answer of its own ([`store`]). Both halves come out of the same
+/// read of the version file, so this costs no lock and no second read.
 ///
-/// Nothing here reads a record: one read of the version file, one read of the ref and one
-/// probe of the pass lease say whether the names can have changed, which is what makes it
-/// affordable to check on every request.
+/// Nothing here reads a record: one read of the version file and one read of the ref say
+/// whether the names can have changed, which is what makes it affordable to check on every
+/// request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
     tip: Option<CommitHash>,
@@ -110,13 +112,15 @@ impl Version {
             ListingScope::All => None,
             ListingScope::Branch(branch) => repo.ref_hash(&format!("refs/heads/{branch}"))?,
         };
+        let records = records::version(repo.dir());
+        // Read out of the version itself, so the record set this answer is keyed on and the
+        // answer "nothing is changing it" are about one moment: no operation can start and
+        // end between two reads and leave a settled answer behind that belongs to it.
+        let settled = records.settled(repo.dir());
         Ok(Self {
             tip,
-            records: records::version(repo.dir()),
-            // Asked after the version: a pass that started and ended between the two
-            // reads leaves a version this one no longer describes, which is a miss
-            // either way, while the answer that matters is about this moment.
-            settled: records::settled(repo.dir()),
+            records,
+            settled,
         })
     }
 }
@@ -147,10 +151,30 @@ impl RecordListing {
     /// The names of this listing, in the order a page serves them: sorted within each
     /// part, and `commits/` and `objects/` sort before `symbols/`.
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
-        self.scope
+        self.iter_after(None)
+    }
+
+    /// The names of this listing that come after `after`, in the order a page serves them.
+    ///
+    /// A page is cut after a cursor, and a cursor names a place in a sequence that is sorted
+    /// ([`Self::iter`]), so the place is found by bisecting the two parts instead of walking
+    /// the listing up to it. Walking would cost one page the names before its cursor, which
+    /// makes a transfer whose pages follow each other cost pages × records - the cost
+    /// paging exists to avoid ([`crate::protocol::LISTING_PAGE_BYTES`]) - and that cost
+    /// lands on every page of every `clone`, `fetch` and `pull`, including the pages served
+    /// from the cache.
+    pub fn iter_after(&self, after: Option<&str>) -> impl Iterator<Item = &str> + '_ {
+        let (scope, symbols) = match after {
+            None => (0, 0),
+            Some(after) => (
+                self.scope.partition_point(|name| name.as_str() <= after),
+                self.symbols.partition_point(|name| name.as_str() <= after),
+            ),
+        };
+        self.scope[scope..]
             .iter()
             .map(String::as_str)
-            .chain(self.symbols.iter().map(String::as_str))
+            .chain(self.symbols[symbols..].iter().map(String::as_str))
     }
 
     /// How many records this listing names.
@@ -320,15 +344,15 @@ fn cached(repo: &Repository, part: &Part, version: &Version) -> Option<Arc<Vec<S
 /// that sees the version it claims would be served names that may miss a record. A
 /// changed repository simply computes it again.
 ///
-/// A record set a pass is changing is not one an answer can be kept for either, however
-/// steady its version looks: the pass records one change for all the records it moves
-/// ([`records::Pass`]), so a walk that ran across a collection pass names records the pass
-/// removed as well as ones it left, and no later request would be able to tell that answer
-/// from one computed on the settled record set. Both of the checks below are about the
-/// same thing - the version read here has to be the version the answer is for *and* a
-/// version nothing is changing - so the unsettled answer is dropped even when the numbers
-/// match. Caching is the optimisation; the fresh walk is what a transfer repairs a removed
-/// name with.
+/// A record set an operation is changing is not one an answer can be kept for either,
+/// however steady its version looks: the operation records one change for all the records
+/// it moves ([`records::Operation`]), so a walk that ran across a collection pass names
+/// records the pass removed as well as ones it left, and no later request would be able to
+/// tell that answer from one computed on the settled record set. Both of the checks below
+/// are about the same thing - the version read here has to be the version the answer is for
+/// *and* a version nothing is changing - so the unsettled answer is dropped even when the
+/// numbers match. Caching is the optimisation; the fresh walk is what a transfer repairs a
+/// removed name with.
 fn store(repo: &Repository, part: Part, version: &Version, names: &Arc<Vec<String>>) -> Result<()> {
     if !version.settled {
         return Ok(());
@@ -709,8 +733,11 @@ mod tests {
             "a settled listing was not kept"
         );
 
-        // The window a collection pass spends removing records.
-        let pass = records::Pass::begin(repo.dir()).unwrap();
+        // The window a collection pass spends removing records: an operation that has
+        // recorded its one change and is still moving records.
+        let pass = records::Operation::new(repo.dir());
+        pass.open();
+        pass.writing(|| Ok(())).unwrap();
         let during = repo.all_record_listing().unwrap();
         let during_again = repo.all_record_listing().unwrap();
         assert!(
@@ -721,7 +748,7 @@ mod tests {
             !Arc::ptr_eq(&during.symbols, &during_again.symbols),
             "the symbol part of a listing a pass is moving was kept"
         );
-        drop(pass);
+        pass.close();
 
         // Settled again: kept once more, so the guard is about the pass and not about
         // the cache having stopped working.
@@ -731,6 +758,43 @@ mod tests {
             Arc::ptr_eq(&after.scope, &after_again.scope),
             "a settled listing was not kept after a pass ended"
         );
+    }
+
+    /// A cursor names a place in the listing, and a page starts at that place: what a
+    /// listing hands a page after a cursor is what follows that cursor in the listing's
+    /// order - at every place, including none, the front, a name, and a name between the
+    /// part of the scope and the part of the symbols.
+    #[test]
+    fn a_page_starts_where_its_cursor_is() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("a symbol").unwrap();
+        repo.intern("another symbol").unwrap();
+        let listing = repo.all_record_listing().unwrap();
+        let names: Vec<&str> = listing.iter().collect();
+        assert!(
+            names.len() > 2,
+            "the listing has no room for a cursor in the middle"
+        );
+
+        let mut cursors = vec![None, Some(String::new()), Some("commits/".to_owned())];
+        cursors.extend(names.iter().map(|name| Some((*name).to_owned())));
+        cursors.push(Some("commits/\u{7f}".to_owned()));
+        for cursor in cursors {
+            let after: Vec<&str> = listing.iter_after(cursor.as_deref()).collect();
+            let expected: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| match cursor.as_deref() {
+                    None => true,
+                    Some(cursor) => *name > cursor,
+                })
+                .collect();
+            assert_eq!(
+                after, expected,
+                "a page did not start where its cursor {cursor:?} is"
+            );
+        }
     }
 
     /// Two symbol texts whose record paths share the leaf directory

@@ -188,6 +188,11 @@ pub const BRANCH_NOT_FOUND: &str = "branch not found";
 /// repository and `n` slices - not `n` walks. Cutting a freshly computed listing per
 /// page would make a transfer cost "pages × records", and the number of pages grows
 /// with the repository, which is what paging exists to avoid.
+///
+/// A slice is one too: it starts where its cursor is
+/// ([`crate::listing::RecordListing::iter_after`]) instead of at the front of the
+/// names, so page `k` does not cost the names before it either - which would bring the
+/// same pages × records back through the slicing side.
 pub const LISTING_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The marker line that ends a page whose listing goes on; the cursor follows.
@@ -204,6 +209,11 @@ const LISTING_END: &str = "END";
 /// cursor: the last name of this page when more names follow, `None` on the last
 /// page. A page always carries at least one name, so the cursor moves even when a
 /// single name is longer than the budget.
+///
+/// Everything before `after` is skipped one name at a time, so a caller whose listing
+/// can place the cursor by bisection hands the names that follow it
+/// ([`crate::listing::RecordListing::iter_after`]) instead of the whole listing: what
+/// this walk skips should be the last page, not the pages before this one.
 pub fn listing_page<'a>(
     names: impl IntoIterator<Item = &'a str>,
     after: Option<&str>,

@@ -13,12 +13,13 @@
 //! directory is no better: a repack publishes a pack and removes the one it
 //! replaced, which is a change of the *file*, not of the directory it sits in.
 //!
-//! So the record set carries its own version: a file of two numbers, the identity of
-//! the record set it describes (written when the file is made) and how many changes
-//! have been recorded on it. The identity is what keeps a repository that was
-//! removed and built again in the same directory from being read as the version of
-//! the one it replaced, and the count only ever grows, so the version is never
-//! handed out twice.
+//! So the record set carries its own version: a file of three numbers - the identity of
+//! the record set it describes (written when the file is made), how many changes have
+//! been recorded on it, and how many operations are changing it right now. The identity
+//! is what keeps a repository that was removed and built again in the same directory from
+//! being read as the version of the one it replaced; the change count only ever grows, so
+//! the version is never handed out twice; and the third number is what answers "is any of
+//! this still moving", in the same read ([`Version::settled`]).
 //!
 //! The count is a number in the file, not the length of the file. What a version has
 //! to answer is "does this differ from the one a listing was computed at", and a
@@ -34,8 +35,10 @@
 //! thousand records used to pay, three system calls and an exclusive lock at a time.
 //!
 //! One change for a whole operation is only sound because an operation also says it is
-//! *running*: [`Pass`] is an operating system lock it holds for as long as it writes
-//! records, and [`settled`] answers whether any operation is between the two states its
+//! *running*: it counts itself into the same file, with its change, before the first of
+//! its records lands, and gives the count back once the last one is in the tree
+//! ([`Operation::writing`], [`InFlight`]). [`Version::settled`] is that count read out of
+//! the version, and it answers whether any operation is between the two states the
 //! version stands for. A listing computed while one is running describes a record set
 //! halfway through a publication or a collection - neither the state before the operation
 //! nor the one after it - so it must not be kept as the answer for the version it read
@@ -44,13 +47,21 @@
 //! collection pass would leave a re-read listing naming the records it has just removed,
 //! which is exactly what a transfer asks a fresh listing to repair.
 //!
-//! The lease is held past the last guard of an operation for as long as one of the writes
-//! it covers is still landing ([`Operation::writing`]): the version names a record set that
-//! does not hold that record yet, so the record set is not settled - and no listing is kept
-//! for the version - until the last record the operation covers is in the tree.
+//! A count in a file outlives the process that wrote it, and an operation that is killed
+//! never gives its count back. So an operation also holds a lease, an operating system
+//! lock on a file of its own, for as long as it writes: the kernel releases that lock when
+//! the holder ends however it ends, so a count that nothing holds the lease for is the
+//! count of an operation whose process is gone, and the reader that finds it clears it
+//! ([`settle`]). Nothing has to be reaped, and no reader queues: the lease is only
+//! *probed*, and only when the count says an operation is running.
 //!
-//! The lease needs no collector: it lives with the process, so an operation that is killed
-//! leaves the record set settled again when the kernel releases it.
+//! That probe is not how an operation is *detected* - the count is - and it must not be:
+//! taking the exclusive side of the lease to answer "is anybody there" makes the reader a
+//! writer for the moment of the answer, so two readers exclude each other and one of them
+//! loses its answer, and a request that only reads pays for a lock the writers hold.
+//!
+//! The lease is held *shared*, because several operations run at the same time (they
+//! hold the maintenance lock shared as well).
 //!
 //! Every producer of records records its change through [`Operation`], which is what an
 //! operation - an edit, a commit, a publication of a staging area, a repack, a collection
@@ -65,12 +76,13 @@
 //! the change stays the answer for it - so this is where a new way of writing records has
 //! to look.
 //!
-//! Writing the version is a read and a write of the same slot, so it is one step: two
+//! Writing the version is a read and a write of the same slots, so it is one step: two
 //! writers that read the same count and both wrote it back would hand the same
 //! version out twice, and a listing computed before the second change would match it.
 //! The step is taken under a lock file of its own, and the file is published whole
-//! ([`crate::util::write_atomic`]), so a reader sees the old count or the new one.
+//! ([`crate::util::write_atomic`]), so a reader sees the old numbers or the new ones.
 
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -89,14 +101,15 @@ const VERSION_LOCK: &str = "records.lock";
 /// The lease a pass holds while it changes the record set.
 const PASS_LOCK: &str = "records.pass";
 
-/// How many leading bytes identify one record set file.
-const IDENTITY_BYTES: usize = 8;
+/// One number of a record set file: its identity, its change count or its operation count.
+const NUMBER_BYTES: usize = 8;
 
-/// How many bytes one record set file holds: its identity and its change count.
+/// How many bytes one record set file holds: its identity, its change count and how many
+/// operations are changing it.
 ///
 /// Fixed, so the file a long-lived repository keeps is the same size as the one a new
 /// repository writes, whatever either of them has been through.
-const VERSION_BYTES: usize = IDENTITY_BYTES + 8;
+const VERSION_BYTES: usize = 3 * NUMBER_BYTES;
 
 fn version_path(dir: &Path) -> PathBuf {
     dir.join(VERSION_FILE)
@@ -111,17 +124,43 @@ fn pass_path(dir: &Path) -> PathBuf {
 /// `changes` is what a listing is keyed on: how many changes were recorded, which
 /// only ever grows. `identity` is the record set the count belongs to, so a
 /// repository that was removed and built again in the same directory cannot be read
-/// as the version of the one before it.
+/// as the version of the one before it. `moving` is how many operations are changing
+/// the set right now, which is the other half of what a listing has to know
+/// ([`Version::settled`]).
+///
+/// The three are one file and one read, so the two halves of that answer are never about
+/// two different moments: an operation that started and ended in between cannot leave a
+/// version with a "settled" that belongs to the state around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     identity: u64,
     changes: u64,
+    moving: u64,
 }
 
 impl Version {
+    /// The version of a record set no change was ever recorded for.
+    const UNWRITTEN: Self = Self {
+        identity: 0,
+        changes: 0,
+        moving: 0,
+    };
+
     /// How many changes to this record set have been recorded.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// Whether the record set this version names is standing still: no operation is
+    /// changing it.
+    ///
+    /// The count in the version is the answer, and it comes with the version, so asking
+    /// costs nothing beyond the read a listing makes anyway - no lock, no second read. A
+    /// count can only be wrong in one direction, by naming an operation whose process was
+    /// killed before it gave the count back, and only that case goes on to the lease
+    /// ([`settle`]).
+    pub fn settled(&self, dir: &Path) -> bool {
+        self.moving == 0 || settle(dir)
     }
 }
 
@@ -131,28 +170,32 @@ impl Version {
 /// not keep this file - is at zero: the records it has are the content version zero
 /// stands for, and the first change made by this version moves it past that.
 pub fn version(dir: &Path) -> Version {
-    let zero = Version {
-        identity: 0,
-        changes: 0,
-    };
     // A file of another length is one a writer is inside of, one this build does not
     // know, or the append-only form an earlier record set used: the version is not
     // knowable from it, and zero is the answer that says "compute it again" rather
     // than one a cache can match.
-    let Ok(bytes) = std::fs::read(version_path(dir)) else {
-        return zero;
-    };
+    std::fs::read(version_path(dir))
+        .ok()
+        .as_deref()
+        .and_then(decode)
+        .unwrap_or(Version::UNWRITTEN)
+}
+
+/// The version a record set file holds, or `None` for a file this build cannot read.
+fn decode(bytes: &[u8]) -> Option<Version> {
     if bytes.len() != VERSION_BYTES {
-        return zero;
+        return None;
     }
-    Version {
-        identity: u64::from_le_bytes(bytes[..IDENTITY_BYTES].try_into().expect("eight bytes")),
-        changes: u64::from_le_bytes(
-            bytes[IDENTITY_BYTES..]
-                .try_into()
-                .expect("eight bytes of change count"),
-        ),
-    }
+    let number = |at: usize| {
+        Some(u64::from_le_bytes(
+            bytes[at..at + NUMBER_BYTES].try_into().ok()?,
+        ))
+    };
+    Some(Version {
+        identity: number(0)?,
+        changes: number(NUMBER_BYTES)?,
+        moving: number(2 * NUMBER_BYTES)?,
+    })
 }
 
 /// Record that the record set of `dir` changed.
@@ -161,13 +204,14 @@ pub fn version(dir: &Path) -> Version {
 /// the module documentation for why that is the count a listing is keyed on. An operation
 /// takes this step once for all of its records ([`Operation`]), so this is rarely the call
 /// a producer makes directly - it is one of a record set changed by something that is not
-/// one write. The count is read and written under [`VERSION_LOCK`] so two writers cannot
-/// hand the same version out twice, and the file is published whole, so a reader sees the
-/// old count or the new one and never a half-written number.
+/// one write.
 pub fn changed(dir: &Path) -> Result<()> {
-    let _lock = lock_file(&dir.join(VERSION_LOCK))?;
-    let current = version(dir);
-    let next = Version {
+    amend(dir, after_change)
+}
+
+/// The version one more change names.
+fn after_change(current: Version) -> Version {
+    Version {
         // A file that names no record set - a first change, or one whose count is not
         // readable - starts one: a new identity is what keeps a listing computed over
         // the record set before it from matching the version of one that replaced it.
@@ -177,10 +221,47 @@ pub fn changed(dir: &Path) -> Result<()> {
             current.identity
         },
         changes: current.changes.saturating_add(1),
-    };
+        moving: current.moving,
+    }
+}
+
+/// The version one more operation changing the record set names: a change of its own, and
+/// one more operation the set is moving under.
+fn after_begin(current: Version) -> Version {
+    Version {
+        moving: current.moving.saturating_add(1),
+        ..after_change(current)
+    }
+}
+
+/// The version an operation that has finished changing the record set names: it gives its
+/// count back and moves no change of its own.
+fn after_end(current: Version) -> Version {
+    Version {
+        moving: current.moving.saturating_sub(1),
+        ..current
+    }
+}
+
+/// Take one step of the version of the record set of `dir`.
+///
+/// The numbers are read and written under [`VERSION_LOCK`], so two writers cannot hand the
+/// same version out twice - a count both of them read and wrote back would leave a listing
+/// computed before the second change matching the version it was computed at - and the file
+/// is published whole ([`crate::util::write_atomic`]), so a reader sees the old numbers or
+/// the new ones and never a half-written number.
+fn amend(dir: &Path, step: impl FnOnce(Version) -> Version) -> Result<()> {
+    let _lock = lock_file(&dir.join(VERSION_LOCK))?;
+    publish(dir, step(version(dir)))
+}
+
+/// Write `version` as the version of the record set of `dir`, from the holder of
+/// [`VERSION_LOCK`].
+fn publish(dir: &Path, version: Version) -> Result<()> {
     let mut bytes = [0u8; VERSION_BYTES];
-    bytes[..IDENTITY_BYTES].copy_from_slice(&next.identity.to_le_bytes());
-    bytes[IDENTITY_BYTES..].copy_from_slice(&next.changes.to_le_bytes());
+    bytes[..NUMBER_BYTES].copy_from_slice(&version.identity.to_le_bytes());
+    bytes[NUMBER_BYTES..2 * NUMBER_BYTES].copy_from_slice(&version.changes.to_le_bytes());
+    bytes[2 * NUMBER_BYTES..].copy_from_slice(&version.moving.to_le_bytes());
     write_atomic(&version_path(dir), &bytes, &dir.join("tmp"))
         .with_context(|| format!("record a change of the record set in {}", dir.display()))
 }
@@ -192,7 +273,7 @@ pub fn changed(dir: &Path) -> Result<()> {
 /// transfer that copies record trees in. What a listing has to see is that the set changed
 /// at all - it names what is there, and a name that arrived is a name it does not hold -
 /// so one change recorded before the first record lands is what any number of records cost
-/// ([`changed`]), and the lease ([`Pass`]) is held until the last write, so a listing
+/// ([`changed`]), and the lease it takes is held until the last write, so a listing
 /// computed while the operation runs is never kept. One change per record would make `arche
 /// add` pay that per object: an fsync of the record, an exclusive lock of the version and a
 /// second fsync of the version, which is the cost that sinks from "publish this table" to
@@ -200,8 +281,8 @@ pub fn changed(dir: &Path) -> Result<()> {
 ///
 /// [`Repository::write_guard`](crate::object::repo::Repository::write_guard) is what opens
 /// one - it is also the lock that keeps a collection pass out of the operation - and drops
-/// it when the operation ends, which releases the lease and ends the version this operation
-/// is counted at. The loose stores record their writes through it ([`Self::writing`]), so a
+/// it when the operation ends, which gives the operation count back, releases the lease and
+/// ends the version this operation is counted at. The loose stores record their writes through it ([`Self::writing`]), so a
 /// record written outside any operation keeps the standalone behaviour it had: one change
 /// for the one record it writes.
 ///
@@ -237,9 +318,18 @@ impl State {
         self.open > 0 || self.landing > 0
     }
 
-    /// End the operation: release the lease and make the next guard a new operation.
-    fn end(&mut self) {
-        self.noted = false;
+    /// End the operation: give its count back, release the lease, and make the next guard
+    /// a new operation.
+    ///
+    /// The count is given back first, so the record set is settled (and the version final)
+    /// before the lease that names the operation goes. A count that could not be written
+    /// back is not lost: the lease is free from here on, so the next reader that finds the
+    /// count probes it, sees nobody holding it, and clears it ([`settle`]).
+    fn end(&mut self, dir: &Path) {
+        if self.noted {
+            let _ = amend(dir, after_end);
+            self.noted = false;
+        }
         self.lease = None;
     }
 }
@@ -279,7 +369,7 @@ impl Operation {
         // operation ends when the last write lands ([`InFlight`]), not when the last guard
         // closes.
         if !state.running() {
-            state.end();
+            state.end(&self.dir);
         }
     }
 
@@ -324,15 +414,16 @@ impl Operation {
 
     /// Record this operation's one change, if it has not been recorded yet.
     ///
-    /// The lease comes first: it is what keeps a listing computed from a half-written
-    /// record set out of the cache, and it has to be held before the version says the
-    /// record set moved.
+    /// The lease comes first: it is what makes the count this step writes mean "an
+    /// operation that is here", and it has to be held before the version says the record
+    /// set is moving. A reader that saw the count before the lease would be looking at a
+    /// count nothing holds and would clear it.
     fn record(&self, state: &mut State) -> Result<()> {
         if state.noted {
             return Ok(());
         }
         state.lease = Some(Pass::begin(&self.dir)?);
-        changed(&self.dir)?;
+        amend(&self.dir, after_begin)?;
         state.noted = true;
         Ok(())
     }
@@ -364,33 +455,31 @@ impl Drop for InFlight<'_> {
         let mut state = self.operation.lock();
         state.landing = state.landing.saturating_sub(1);
         if !state.running() {
-            state.end();
+            state.end(&self.operation.dir);
         }
     }
 }
 
 /// The lease an operation holds while it changes the record set of `dir`.
 ///
-/// An operation writes the version once for all the records it moves, so between the first
-/// record it moves and the end of the operation the version stands at a change that has
-/// happened while the record set is still moving. This lease is what says so: a listing
-/// computed while one is held is a description of a record set halfway through a
-/// publication or a collection, and [`crate::listing`] answers such a request from a
-/// fresh walk without keeping the answer.
+/// The count in the version ([`Version::settled`]) says an operation is changing the set;
+/// this lock is what says that operation is still there. It is held *shared*, because
+/// several operations run at the same time (they hold the maintenance lock shared as
+/// well), and for as long as the operation writes - past its last guard while one of the
+/// writes it covers is still landing ([`Operation::writing`], [`InFlight`]).
 ///
-/// The lease is held *shared*, because several operations run at the same time (they hold
-/// the maintenance lock shared as well); [`settled`] asks the one question a reader has -
-/// "is any operation running?" - by taking the same file exclusively for the moment the
-/// answer takes. It lives with the process, so a killed operation leaves nothing to
-/// reclaim: the kernel releases the lock and the record set is settled again.
+/// It lives with the process, so a killed operation leaves nothing to reclaim: the kernel
+/// releases the lock, and the count left behind is one no operation holds the lease for,
+/// which is what [`settle`] clears on the way to its answer. Nothing outside this module
+/// takes it, because the count and the lease are only sound together.
 #[derive(Debug)]
-pub struct Pass {
+struct Pass {
     _lease: FileLock,
 }
 
 impl Pass {
     /// Take the lease of an operation that is about to change the record set of `dir`.
-    pub fn begin(dir: &Path) -> Result<Self> {
+    fn begin(dir: &Path) -> Result<Self> {
         Ok(Self {
             _lease: lock_file_shared(&pass_path(dir))?,
         })
@@ -401,19 +490,93 @@ impl Pass {
 ///
 /// A reader asks this before it keeps a listing ([`crate::listing`]): an answer computed
 /// while an operation runs may name a record the operation has just removed, and keeping it
-/// would serve that name until the next change. What the exclusive side being free means is
-/// exactly "no operation holds the shared one"; a lease that is not there is a repository
-/// nothing is writing, and one that cannot be opened is answered as "not settled", because
-/// computing a listing again costs time while keeping the wrong one costs correctness.
+/// would serve that name until the next change. The answer is the operation count in the
+/// version, which is one read of the file a listing reads anyway; see
+/// [`Version::settled`]. This form re-reads the version, for a caller that has only the
+/// directory.
 pub fn settled(dir: &Path) -> bool {
+    version(dir).settled(dir)
+}
+
+/// Whether a live operation holds the lease of the record set of `dir`, and clear the
+/// count of one that does not.
+///
+/// Reaching this means the version names operations, so there are two possibilities: one of
+/// them holds the lease and is running, or the count was left behind by a killed operation.
+/// The second is cleared here - it is the only thing that would keep this repository's
+/// listing cache shut until its next write - and the record set is settled again.
+///
+/// The lease is probed first and without a lock, because "an operation is running" is the
+/// whole answer and needs nothing else: only the count a dead operation left behind has to be
+/// written, and that happens under [`VERSION_LOCK`], with the lease probed again while it is
+/// held. An operation takes the lease before it counts itself ([`Operation::record`]), so a
+/// count cleared here is never one a live operation made - and one that starts in between is
+/// seen, because it holds the lease the second probe asks for.
+fn settle(dir: &Path) -> bool {
+    match probe(dir) {
+        // An operation is here, or the count cannot be told from one that is: either way the
+        // record set is not one to keep an answer for. Only a recomputed listing is lost by
+        // the second, and a lease that cannot be probed is one no writer can take either, so
+        // nothing can change the record set while that lasts.
+        Lease::Held | Lease::Unknown => false,
+        Lease::Gone => clear(dir),
+    }
+}
+
+/// Clear the count a killed operation left behind, if it is still there and still nobody's.
+fn clear(dir: &Path) -> bool {
+    // The version cannot be written, so its count cannot be repaired either: an answer of
+    // "not settled" costs a listing computed again, a wrong one costs correctness.
+    let Ok(_lock) = lock_file(&dir.join(VERSION_LOCK)) else {
+        return false;
+    };
+    let current = version(dir);
+    if current.moving == 0 {
+        return true;
+    }
+    if !matches!(probe(dir), Lease::Gone) {
+        return false;
+    }
+    // Best effort: a count that cannot be cleared is cleared by the next reader that finds
+    // the lease free, and this answer is sound either way.
+    let _ = publish(
+        dir,
+        Version {
+            moving: 0,
+            ..current
+        },
+    );
+    true
+}
+
+/// What the lease of the record set of `dir` says about the operations the version counts.
+enum Lease {
+    /// An operation holds it: the record set is changing.
+    Held,
+    /// Nothing holds it: the count names an operation that is gone.
+    Gone,
+    /// It cannot be probed, so the count cannot be told from a live one.
+    Unknown,
+}
+
+/// Probe the lease without taking it.
+///
+/// The question is "is anybody there", so the answer must not keep anybody out: the
+/// exclusive side is taken for the moment it takes to read the answer, and the file is
+/// dropped right after. Two readers may probe at the same time, and one of them finding the
+/// lease taken is not a fact about the other.
+fn probe(dir: &Path) -> Lease {
     let file = match std::fs::File::open(pass_path(dir)) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
+        // No lease file means no operation ever took one here, and certainly none holds one.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Lease::Gone,
+        Err(_) => return Lease::Unknown,
     };
-    // The lock goes with the file when it is dropped here: this answers a question, it
-    // does not hold the record set still.
-    file.try_lock().is_ok()
+    match file.try_lock() {
+        Ok(()) => Lease::Gone,
+        Err(TryLockError::WouldBlock) => Lease::Held,
+        Err(TryLockError::Error(_)) => Lease::Unknown,
+    }
 }
 
 /// A value no other record set file of this process gets.
@@ -490,20 +653,14 @@ mod tests {
     fn a_file_without_its_header_names_no_version() {
         let temp = TempDir::new().unwrap();
         std::fs::write(version_path(temp.path()), b"...").unwrap();
-        assert_eq!(
-            version(temp.path()),
-            Version {
-                identity: 0,
-                changes: 0
-            }
-        );
+        assert_eq!(version(temp.path()), Version::UNWRITTEN);
     }
 
     /// The file does not grow with the number of changes: a repository that moves
-    /// records for years keeps the same small file, because the count is a number in
+    /// records for years keeps the same small file, because the counts are numbers in
     /// it and not its length.
     #[test]
-    fn the_file_stays_the_size_of_its_two_numbers() {
+    fn the_file_stays_the_size_of_its_numbers() {
         let temp = TempDir::new().unwrap();
         for _ in 0..64 {
             changed(temp.path()).unwrap();
@@ -511,6 +668,11 @@ mod tests {
         let bytes = std::fs::read(version_path(temp.path())).unwrap();
         assert_eq!(bytes.len(), VERSION_BYTES);
         assert_eq!(version(temp.path()).changes(), 64);
+        assert_eq!(
+            version(temp.path()).moving,
+            0,
+            "a change of its own counted an operation"
+        );
     }
 
     /// Two writers at once must not hand the same version out twice: a count that was
@@ -535,31 +697,64 @@ mod tests {
         assert_eq!(version(temp.path()).changes(), (threads * each) as u64);
     }
 
-    /// A pass says it is changing the record set for as long as it holds the lease, and
-    /// says so only for as long as it holds it: a reader that asked in between would
-    /// keep a listing of a record set halfway through the pass. The answer is the
-    /// process's, so a pass that is killed - its lease released by the kernel - leaves
-    /// the record set settled again with nothing to collect.
+    /// An operation says it is changing the record set for as long as it is, and says so
+    /// only for as long as it is: a reader that asked in between would keep a listing of a
+    /// record set halfway through the operation.
     #[test]
-    fn a_pass_says_the_record_set_is_changing_until_it_ends() {
+    fn an_operation_says_the_record_set_is_changing_until_it_ends() {
         let temp = TempDir::new().unwrap();
         assert!(
             settled(temp.path()),
-            "a record set no pass runs in is settled"
+            "a record set no operation runs in is settled"
         );
 
-        let first = Pass::begin(temp.path()).unwrap();
-        assert!(!settled(temp.path()), "a running pass was not reported");
-        // Two publications run at the same time, so one ending does not settle the
-        // record set the other is still moving.
-        let second = Pass::begin(temp.path()).unwrap();
-        drop(first);
+        let first = Operation::new(temp.path());
+        first.open();
+        first.writing(|| Ok(())).unwrap();
         assert!(
             !settled(temp.path()),
-            "the end of one pass hid the pass that is still running"
+            "a running operation was not reported"
         );
-        drop(second);
+        // Two publications run at the same time, so one ending does not settle the
+        // record set the other is still moving.
+        let second = Operation::new(temp.path());
+        second.open();
+        second.writing(|| Ok(())).unwrap();
+        first.close();
+        assert!(
+            !settled(temp.path()),
+            "the end of one operation hid the operation still running"
+        );
+        second.close();
         assert!(settled(temp.path()), "the record set stayed unsettled");
+    }
+
+    /// An operation that is killed never gives its count back, and nothing gives it back for
+    /// it: the kernel releases the lease it held, and the reader that finds a count with
+    /// nothing holding the lease is reading a record set a killed operation left behind. It
+    /// clears the count on the way to its answer, because a count nobody clears would keep
+    /// this repository's listing cache shut until the next write.
+    #[test]
+    fn a_count_no_lease_holds_is_cleared_by_the_reader_that_finds_it() {
+        let temp = TempDir::new().unwrap();
+        // Stands for a killed operation: its one change recorded and counted, and no lease
+        // (the kernel gave that back with the process).
+        amend(temp.path(), after_begin).unwrap();
+        assert_eq!(version(temp.path()).moving, 1);
+        assert!(
+            settled(temp.path()),
+            "a count left by a killed operation closed the record set"
+        );
+        assert_eq!(
+            version(temp.path()).moving,
+            0,
+            "the count a killed operation left behind was not cleared"
+        );
+        assert_eq!(
+            version(temp.path()).changes(),
+            1,
+            "clearing the count moved the version"
+        );
     }
 
     /// An operation records one change for all the records it writes: what a listing has to
