@@ -150,13 +150,12 @@ impl<'a> From<&'a SnapshotEdit> for SnapshotPublish<'a> {
 /// One snapshot table opened for editing by one repository operation.
 ///
 /// The edit is the operation: it holds the table's publish lock ([`SnapshotEdit`])
-/// and the repository-wide lock that keeps [`Repository::gc`] out
-/// ([`Repository::write_guard`]) from the moment the operation starts changing
+/// and the operation's own guard ([`WriteGuard`]) from the moment it starts changing
 /// things until it publishes the table. Both are needed: the table lock makes the
-/// entries of one operation reach the file together, and the maintenance lock
-/// covers what the table cannot - the objects, commits and records the operation
-/// saved *before* it publishes the entries that point at them, which `gc` would
-/// otherwise collect as unreferenced.
+/// entries of one operation reach the file together, and the guard covers what the table
+/// cannot - the objects, commits and records the operation saved *before* it publishes the
+/// entries that point at them, which `gc` would otherwise collect as unreferenced, and the
+/// one change of the record set those objects make.
 ///
 /// The table is read and written through [`Deref`]/[`DerefMut`], so an operation
 /// keeps using its edit like a [`Snapshot`]; publishing it goes through
@@ -164,7 +163,7 @@ impl<'a> From<&'a SnapshotEdit> for SnapshotPublish<'a> {
 struct RepositoryEdit {
     edit: SnapshotEdit,
     /// Held until the edit is published or dropped, see [`Repository::write_guard`].
-    _write: FileLock,
+    _write: WriteGuard,
 }
 
 impl Deref for RepositoryEdit {
@@ -245,6 +244,13 @@ pub struct Repository {
     symbols: SymbolStore,
     objects: LooseObjectStore,
     commits: CommitStore,
+    /// The change each operation makes to the record set these stores write into.
+    ///
+    /// Every operation of this repository records one change through it, before its first
+    /// record lands and with the record set's lease held until it ends, so a listing
+    /// computed before the operation is stale from its first record and one computed in
+    /// between is not kept: see [`crate::records::Operation`] and [`WriteGuard`].
+    records: Arc<records::Operation>,
     comments: CommentStore,
     /// Decoded snapshot files, keyed by the file they came from.
     ///
@@ -999,61 +1005,62 @@ impl Reachable {
     }
 }
 
-/// The changes one pass makes to the record set, recorded before they are made.
+/// An operation that writes records, holding collection off and recording its one change.
 ///
-/// A pass - a publication of a staging area ([`Repository::publish_incoming`]), a
-/// repack ([`Repository::repack`]), a collection pass ([`Repository::gc`]) - moves
-/// many records, and each of them is a name a listing has to see. What the version
-/// has to answer is only whether it differs from the one a listing was computed at
-/// ([`crate::records`]), so the pass records one change for the whole of it instead of one
-/// per record: a push of ten thousand records otherwise pays a file open, a stat and a
-/// write for every one of them.
+/// Every operation of this crate that writes records takes one: an edit
+/// ([`RepositoryEdit`]), a whole-table publish, a commit, a publication of a staging area
+/// ([`Repository::publish_incoming`]), a repack ([`Repository::repack`]), a collection pass
+/// ([`Repository::gc`]), a clone or a transfer that copies record trees in. Two rules it
+/// carries are one subject - the repository writes before it points at what it wrote:
 ///
-/// One change for a whole pass needs both halves of the answer, and this holds them.
-/// The change is recorded by the first [`Self::note`], *before* the record it is about is
-/// written or removed, so a listing computed before the pass is stale from the moment the
-/// record set starts moving rather than from the end of the pass. And the pass keeps the
-/// record set's lease ([`records::Pass`]) from then until it ends, so a listing computed
-/// while it runs is a description of a record set halfway through a publication or a
-/// collection: it is answered from the trees but never kept
-/// ([`crate::listing`] drops it). That is what lets a transfer repair a name a collection
-/// removed: the listing it reads after the `404` is computed from what is there now,
-/// instead of being served again from an entry that still names the removed record.
+/// - no collection pass may run inside that window, or it deletes records the operation is
+///   about to reference ([`crate::maintenance::write_guard`]), and
+/// - the record set's version has to name the operation's records before the first of them
+///   lands, and it has to be one no listing is kept for until the last of them has:
+///   [`records::Operation`] is what records that change and holds the record set's lease.
 ///
-/// A pass that changes nothing records nothing, and a `note` that cannot be recorded is
-/// the pass's error: it stops before the first record is touched, so the record set is
-/// never moved without its version.
-pub struct RecordChanges<'a> {
-    repo: &'a Repository,
-    /// The lease of this pass, taken with the one change it records: `None` until the
-    /// pass has a record to move, so a pass that ends up changing nothing changes no
-    /// version either.
-    pass: Option<records::Pass>,
+/// The second half is why the guard is the unit and a record write is not: an operation
+/// records *one* change for all of its records - a push of ten thousand of them used to pay
+/// an fsync and an exclusive lock for each - and an operation that writes no record changes
+/// no version at all, so a listing computed before an edit that matched nothing stays the
+/// answer. What a listing pays for it is the lease: while any operation is open no answer is
+/// kept ([`crate::listing`]), so a transfer that reads a listing mid-edit walks the record
+/// set again instead of being served names of a set halfway through it.
+///
+/// The guard is also what a producer that copies records itself reports through
+/// ([`Self::note`]): a transport that moves record trees between repositories does not go
+/// through a store of the receiving side, so no store records its change.
+#[derive(Debug)]
+pub struct WriteGuard {
+    /// Held until the operation ends: see [`crate::maintenance::write_guard`].
+    _collection: FileLock,
+    records: Arc<records::Operation>,
 }
 
-impl<'a> RecordChanges<'a> {
-    /// Start counting the changes of one pass over `repo`.
-    pub fn new(repo: &'a Repository) -> Self {
-        Self { repo, pass: None }
+impl WriteGuard {
+    fn new(collection: FileLock, records: &Arc<records::Operation>) -> Self {
+        records.open();
+        Self {
+            _collection: collection,
+            records: Arc::clone(records),
+        }
     }
 
-    /// Record that the pass is about to write, move or remove a record.
+    /// Record that the record set changed, for a producer that moved records itself.
     ///
-    /// The one write of this pass's version happens here, before the record moves: a
-    /// reader compares its listing against the version, so the version has to name the
-    /// new record set before the record set is the new one. Every later call of the same
-    /// pass is already recorded.
-    pub fn note(&mut self) -> Result<()> {
-        if self.pass.is_some() {
-            return Ok(());
-        }
-        // The lease comes first: it is what keeps a listing computed from a half-moved
-        // record set out of the cache, and it has to be held before the version says the
-        // record set moved.
-        let pass = records::Pass::begin(self.repo.dir())?;
-        self.repo.records_changed()?;
-        self.pass = Some(pass);
-        Ok(())
+    /// Inside an operation this is the operation's one change - recorded once, however
+    /// often it is asked for - and every record the operation writes afterwards is covered
+    /// by it.
+    pub fn note(&self) -> Result<()> {
+        self.records.note()
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        // The last guard of an operation ends it: the lease it held goes, and the next
+        // operation of this repository records a change of its own.
+        self.records.close();
     }
 }
 
@@ -1066,10 +1073,12 @@ impl Repository {
     /// a killed writer leaves behind.
     pub(crate) fn create(dir: &Path, root: &Path, source_url: Option<&str>) -> Result<Self> {
         let tmp = dir.join("tmp");
+        let records = Arc::new(records::Operation::new(dir));
         Ok(Self {
-            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone()),
-            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
-            commits: CommitStore::new(dir.join("commits"), tmp.clone()),
+            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone(), Arc::clone(&records)),
+            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone(), Arc::clone(&records)),
+            commits: CommitStore::new(dir.join("commits"), tmp.clone(), Arc::clone(&records)),
+            records,
             comments: CommentStore::new(dir, tmp.clone()),
             snapshots: SnapshotCache::new(),
             root: root.to_path_buf(),
@@ -1208,6 +1217,7 @@ impl Repository {
         // marker is left alone. Best effort: see `lifecycle::forget_clone_leftover`.
         crate::lifecycle::forget_clone_leftover(&dir);
         let tmp = dir.join("tmp");
+        let records = Arc::new(records::Operation::new(&dir));
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();
         let source_url = config
             .lines()
@@ -1216,9 +1226,10 @@ impl Repository {
             .lines()
             .find_map(|line| line.strip_prefix("remote=").map(str::to_owned));
         let repo = Self {
-            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone()),
-            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone()),
-            commits: CommitStore::new(dir.join("commits"), tmp.clone()),
+            symbols: SymbolStore::new(dir.join("symbols"), tmp.clone(), Arc::clone(&records)),
+            objects: LooseObjectStore::new(dir.join("objects"), tmp.clone(), Arc::clone(&records)),
+            commits: CommitStore::new(dir.join("commits"), tmp.clone(), Arc::clone(&records)),
+            records,
             comments: CommentStore::new(&dir, tmp.clone()),
             snapshots: SnapshotCache::new(),
             root,
@@ -1344,20 +1355,20 @@ impl Repository {
     /// Record that the record set changed, so a listing computed earlier is
     /// recomputed.
     ///
-    /// Every path that writes, moves or removes a record calls this: the loose
-    /// stores when they write one ([`crate::store`], [`crate::symbol`]), and the
-    /// passes here that move records between the trees and the packs
-    /// ([`Self::publish_incoming`], [`Self::repack`], [`Self::gc`],
-    /// [`Self::name_pack`]). A transport that copies record trees into a local
-    /// repository calls it as well (`arche-client`). What the version is, and why
-    /// the record trees cannot answer it themselves, is the subject of
-    /// [`crate::records`].
+    /// The records of this repository are written by the operations that carry a
+    /// [`WriteGuard`], and the stores that write them record their change through it
+    /// ([`crate::store`], [`crate::symbol`]). This is the call for a producer the stores do
+    /// not see: a transport that copies record trees into a local repository by hand
+    /// (`arche-client`), which holds the guard of the receiving repository while it does.
+    /// What the version is, and why the record trees cannot answer it themselves, is the
+    /// subject of [`crate::records`].
     ///
-    /// One call is one change, however many records the operation behind it moved: a
-    /// pass over many records ([`RecordChanges`]) records its one change before the first
-    /// record it moves, and holds [`records::Pass`] until it ends.
+    /// One call is one change, however many records the operation behind it moved, and an
+    /// operation records one change for all of them ([`records::Operation`]): the second
+    /// call of the same operation records nothing, because the version that names its first
+    /// record already names this one.
     pub fn records_changed(&self) -> Result<()> {
-        records::changed(&self.dir)
+        self.records.note()
     }
 
     /// Read a commit by hash. Used by the remote client.
@@ -1617,20 +1628,29 @@ impl Repository {
         lock_file(&lock_path(&self.dir.join(name.file_name())))
     }
 
-    /// Hold collection off while this operation saves records it has not published
-    /// a reference to yet.
+    /// Open an operation that writes records: collection is held off and the one
+    /// change of the record set is recorded when the first record lands.
     ///
     /// The rule - when it has to be held, what it covers, and why a collection pass
     /// is the only thing that queues on it - lives with the lock itself
-    /// ([`crate::maintenance::write_guard`]).
-    pub fn write_guard(&self) -> Result<FileLock> {
-        crate::maintenance::write_guard(&self.dir)
+    /// ([`crate::maintenance::write_guard`]); what the guard adds to it is the record
+    /// set's change ([`WriteGuard`], [`records::Operation`]). Nested guards are one
+    /// operation: a publication inside the push that publishes it records one change, and
+    /// the lease lasts until the outer guard goes.
+    pub fn write_guard(&self) -> Result<WriteGuard> {
+        Ok(WriteGuard::new(
+            crate::maintenance::write_guard(&self.dir)?,
+            &self.records,
+        ))
     }
 
     /// The exclusive side of the same lock, for a pass that deletes what no
     /// reference points at.
-    fn collection_guard(&self) -> Result<FileLock> {
-        crate::maintenance::collection_guard(&self.dir)
+    fn collection_guard(&self) -> Result<WriteGuard> {
+        Ok(WriteGuard::new(
+            crate::maintenance::collection_guard(&self.dir)?,
+            &self.records,
+        ))
     }
 
     /// Publish a table into one of the snapshot files.
@@ -1804,7 +1824,6 @@ impl Repository {
             return Ok(0);
         }
         let _write = self.write_guard()?;
-        let mut changes = RecordChanges::new(self);
         (|| -> Result<usize> {
             let mut plan = Vec::new();
             for path in list_files(&incoming)? {
@@ -1891,7 +1910,7 @@ impl Repository {
                             // it without renaming. It keeps what it holds under the name
                             // that content earns, and this name is left free for the pack
                             // that arrived with the right one.
-                            self.name_pack(&target, &mut changes)?;
+                            self.name_pack(&target)?;
                             !target.is_file()
                         } else {
                             true
@@ -1914,8 +1933,7 @@ impl Repository {
                 // ([`crate::records`]). It moves once for the whole publication and before
                 // the first record lands, not once per record: what has to be visible is
                 // that this area is being published, not how many records it carries.
-                changes.note()?;
-                fs::rename(&path, &target)?;
+                self.records.writing(|| Ok(fs::rename(&path, &target)?))?;
                 count += 1;
             }
             let _ = fs::remove_dir_all(&incoming);
@@ -2038,12 +2056,7 @@ impl Repository {
     /// The index of the path is dropped: the file it described is replaced, and
     /// the record set can stay the same while the bytes - and with them the
     /// format the index was read from - do not.
-    fn publish_pack(
-        &self,
-        mut records: Vec<PackRecord>,
-        legacy: bool,
-        changes: &mut RecordChanges<'_>,
-    ) -> Result<PathBuf> {
+    fn publish_pack(&self, mut records: Vec<PackRecord>, legacy: bool) -> Result<PathBuf> {
         records.sort_by_key(|record| (record.kind.tag(), record.hash));
         let bytes = if legacy {
             crate::pack::encode(&records)
@@ -2058,8 +2071,8 @@ impl Repository {
         // files that named those records in the trees are gone (or were never
         // there), so this is a change a listing has to see, recorded before the pack
         // that holds the records is published.
-        changes.note()?;
-        write_atomic(&path, &bytes, &self.tmp)?;
+        self.records
+            .writing(|| write_atomic(&path, &bytes, &self.tmp))?;
         crate::pack::invalidate_pack(&path);
         Ok(path)
     }
@@ -2086,12 +2099,12 @@ impl Repository {
         let _lock = self.lock_refs()?;
         // However many records this pass moves - appended records, loose files, the
         // packs it replaces - it is one change of the record set: what a listing has
-        // to see is that the pack set is a different one now.
-        let mut changes = RecordChanges::new(self);
-        self.repack_records(legacy, &mut changes)
+        // to see is that the pack set is a different one now, and the guard this pass
+        // holds records it for the first file that moves.
+        self.repack_records(legacy)
     }
 
-    fn repack_records(&self, legacy: bool, changes: &mut RecordChanges<'_>) -> Result<usize> {
+    fn repack_records(&self, legacy: bool) -> Result<usize> {
         // Fast path: one indexed pack plus loose records. Append into the
         // existing pack instead of decoding and rewriting the whole pack.
         let pack_files = self.pack_files()?;
@@ -2102,10 +2115,11 @@ impl Repository {
                 // with, and the files that named the appended ones are about to go:
                 // both are a change of the record set a listing has to see, recorded
                 // before the pack that holds the new records is published.
-                changes.note()?;
-                crate::pack::append(&pack_files[0], &loose_records, &self.tmp)?;
+                let pack = &pack_files[0];
+                self.records
+                    .writing(|| crate::pack::append(pack, &loose_records, &self.tmp))?;
                 for path in loose_files {
-                    self.remove_record_file(&path, changes)?;
+                    self.remove_record_file(&path)?;
                 }
                 return Ok(loose_records.len());
             }
@@ -2114,7 +2128,7 @@ impl Repository {
                 // name: a pack written by a version that appended without renaming
                 // carries the name of the records it started with, and a fetch
                 // decides "these records are already here" from that name.
-                self.name_pack(&pack_files[0], changes)?;
+                self.name_pack(&pack_files[0])?;
                 return Ok(0);
             }
         }
@@ -2144,19 +2158,19 @@ impl Repository {
         }
 
         let count = records.len();
-        let published = self.publish_pack(records.into_values().collect(), legacy, changes)?;
+        let published = self.publish_pack(records.into_values().collect(), legacy)?;
         for old in old_packs {
             if old == published {
                 continue;
             }
-            self.remove_record_file(&old, changes)?;
+            self.remove_record_file(&old)?;
             // The packs this one replaces are gone; an index cached under one of
             // their paths holds the removed file open and can never be asked for
             // again.
             crate::pack::invalidate_pack(&old);
         }
         for path in loose {
-            self.remove_record_file(&path, changes)?;
+            self.remove_record_file(&path)?;
         }
         Ok(count)
     }
@@ -2166,12 +2180,10 @@ impl Repository {
     /// A listing names records by the files and pack entries that hold them, so a
     /// removal inside a fanout directory - or inside a pack - is invisible to the
     /// directories above it. The record set's own version is what says otherwise
-    /// ([`crate::records`]), and it is written by the pass that removes
-    /// ([`RecordChanges`]) once for the whole pass, before the first file goes.
-    fn remove_record_file(&self, path: &Path, changes: &mut RecordChanges<'_>) -> Result<()> {
-        changes.note()?;
-        fs::remove_file(path)?;
-        Ok(())
+    /// ([`crate::records`]), and it is written by the operation that removes - the guard of
+    /// the pass, once for all of its files, before the first one goes.
+    fn remove_record_file(&self, path: &Path) -> Result<()> {
+        self.records.writing(|| Ok(fs::remove_file(path)?))
     }
 
     /// Store a pack under the name the record set it holds earns.
@@ -2185,7 +2197,7 @@ impl Repository {
     ///
     /// A pack that another writer moved first is not an error: the name it was
     /// under is what this call has to free, and it already is.
-    fn name_pack(&self, path: &Path, changes: &mut RecordChanges<'_>) -> Result<()> {
+    fn name_pack(&self, path: &Path) -> Result<()> {
         let name = crate::pack::stored_name(path)?;
         let named = path.with_file_name(format!("{}.pack", name.to_hex()));
         if named == path {
@@ -2194,22 +2206,20 @@ impl Repository {
         if named.is_file() {
             // Both files hold this record set; the one whose name does not
             // describe its content is the redundant copy.
-            changes.note()?;
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.records.writing(|| match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            })?;
         } else {
             // The records are under their own name now, which is a change of the
             // record set a listing reads: a pack the name no longer describes is
             // not one a fetch can use.
-            changes.note()?;
-            match fs::rename(path, &named) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.records.writing(|| match fs::rename(path, &named) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            })?;
         }
         // The file is under `named` now, and the old path no longer names it. An
         // index cached under that path - a serving read of the pack before it was
@@ -2272,11 +2282,10 @@ impl Repository {
         // set's lease, so the listings computed in between - a transfer that found a
         // name this pass removed re-reads one - are computed from the trees instead of
         // being served again from the set the pass started from.
-        let mut changes = RecordChanges::new(self);
-        self.collect(&mut changes)
+        self.collect()
     }
 
-    fn collect(&self, changes: &mut RecordChanges<'_>) -> Result<Collected> {
+    fn collect(&self) -> Result<Collected> {
         let mut reachable = Reachable::default();
         let head = self.head_snapshot()?;
         let index = self.index_snapshot()?;
@@ -2430,7 +2439,7 @@ impl Repository {
                     continue;
                 };
                 if garbage.contains(&(kind, hash)) {
-                    self.remove_record_file(&path, changes)?;
+                    self.remove_record_file(&path)?;
                 }
             }
         }
@@ -2465,13 +2474,13 @@ impl Repository {
             let published = if kept.is_empty() {
                 None
             } else {
-                Some(self.publish_pack(kept, legacy, changes)?)
+                Some(self.publish_pack(kept, legacy)?)
             };
             for path in packs {
                 if published.as_deref() == Some(path.as_path()) {
                     continue;
                 }
-                self.remove_record_file(&path, changes)?;
+                self.remove_record_file(&path)?;
                 crate::pack::invalidate_pack(&path);
             }
         }

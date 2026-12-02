@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use crate::commit::Commit;
 use crate::data::{InputObject, OutputObject};
 use crate::hash::{CommitHash, Hash32, ObjectHash, SymbolHash};
 use crate::object::{Object, ObjectKind};
+use crate::records::Operation;
 
 /// Magic of a loose object file. Pack readers do not add one per object.
 const LOOSE_MAGIC: &[u8; 4] = b"DSO2";
@@ -241,11 +243,14 @@ impl InputObject for LooseInputObject {
 pub struct LooseObjectStore {
     root: PathBuf,
     tmp: PathBuf,
+    /// The record set this store writes into, and the change each write of it makes:
+    /// see [`crate::records::Operation`].
+    records: Arc<Operation>,
 }
 
 impl LooseObjectStore {
-    pub fn new(root: PathBuf, tmp: PathBuf) -> Self {
-        Self { root, tmp }
+    pub fn new(root: PathBuf, tmp: PathBuf, records: Arc<Operation>) -> Self {
+        Self { root, tmp, records }
     }
 
     pub fn root(&self) -> &Path {
@@ -295,21 +300,21 @@ impl LooseObjectStore {
 
     fn write_record(&self, hash: ObjectHash, bytes: &[u8]) -> Result<()> {
         let path = fanout_path(&self.root, hash.0);
-        write_atomic(&path, bytes, &self.tmp)?;
-        // A record the store gained is a change of the record set a listing is
-        // computed from ([`crate::records`]): the directory it landed in already
-        // existed in most cases, so nothing else about the repository says so.
-        self.record_set_changed()
-    }
-
-    /// Record that the record set this store writes into changed.
-    ///
-    /// The store is the directory a record lives in, so the record set - and the
-    /// version that describes it - is the one of the directory above it; the pack
-    /// lookup of [`Self::open`] already reads it the same way.
-    fn record_set_changed(&self) -> Result<()> {
-        let base = self.root.parent().context("object store has no parent")?;
-        crate::records::changed(base)
+        // A record is content addressed, so a name this store already holds is these
+        // bytes - a write of it publishes nothing a listing does not already name. It is
+        // not written again either: what publishing a record the repository already has
+        // would cost is a second fsync of the same bytes and a change of the version every
+        // listing is keyed on, which is what makes re-saving an unchanged object
+        // ([`crate::object::repo::Repository::save_object`]) a no-op here.
+        if path.is_file() {
+            return Ok(());
+        }
+        // A record the store gains is a change of the record set a listing is computed
+        // from ([`crate::records`]): the directory it lands in already existed in most
+        // cases, so nothing else about the repository says so. The operation the write
+        // belongs to records one change for all of its records.
+        self.records
+            .writing(|| write_atomic(&path, bytes, &self.tmp))
     }
 }
 
@@ -422,22 +427,28 @@ impl OutputObject for LooseOutputObject<'_> {
 pub struct CommitStore {
     root: PathBuf,
     tmp: PathBuf,
+    /// The record set this store writes into: see [`LooseObjectStore`].
+    records: Arc<Operation>,
 }
 
 impl CommitStore {
-    pub fn new(root: PathBuf, tmp: PathBuf) -> Self {
-        Self { root, tmp }
+    pub fn new(root: PathBuf, tmp: PathBuf, records: Arc<Operation>) -> Self {
+        Self { root, tmp, records }
     }
 
     pub fn write(&self, commit: &Commit) -> Result<CommitHash> {
         let bytes = commit.encode();
         let hash = CommitHash(Hash32::sha256(&bytes));
         let path = fanout_path(&self.root, hash.0);
-        write_atomic(&path, &bytes, &self.tmp)?;
-        // A commit the store gained is a change of the record set, and the leaf
-        // directory it landed in usually already existed: see [`crate::records`].
-        let base = self.root.parent().context("commit store has no parent")?;
-        crate::records::changed(base)?;
+        // A commit is content addressed like every other record: the name this store
+        // already holds is this commit, and rewriting it would be a change of the record
+        // set that publishes nothing. A commit the store gains is one a listing has to see,
+        // and the operation that writes it records that once for all of its records
+        // ([`crate::records::Operation`]).
+        if !path.is_file() {
+            self.records
+                .writing(|| write_atomic(&path, &bytes, &self.tmp))?;
+        }
         Ok(hash)
     }
 

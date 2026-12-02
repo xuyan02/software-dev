@@ -28,35 +28,35 @@
 //! a repository ever moved, which is far more than the number of records it holds
 //! and has no way back down.
 //!
-//! A change is one *operation*, not one record. A publication, a repack or a
-//! collection pass moves many records, and a listing computed before it is stale
-//! whatever the number moved, so the pass records one change when it starts moving
-//! them ([`Repository::RecordChanges`](crate::object::repo::RecordChanges)) instead of
-//! one per record - which is what a push of ten thousand records used to pay, three
-//! system calls at a time.
+//! A change is one *operation*, not one record. An edit, a commit, a publication, a
+//! repack or a collection pass writes many records, and a listing computed before it is
+//! stale whatever the number written, so the operation records one change when it starts
+//! writing ([`Operation`]) instead of one per record - which is what a push of ten
+//! thousand records used to pay, three system calls and an exclusive lock at a time.
 //!
-//! One change for a whole pass is only sound because a pass also says it is *running*:
-//! [`Pass`] is an operating system lock a pass holds for as long as it moves records,
-//! and [`settled`] answers whether any pass is between the two states its version
-//! stands for. A listing computed while one is running describes a record set halfway
-//! through a publication or a collection - neither the state before the pass nor the
-//! one after it - so it must not be kept as the answer for the version it read
+//! One change for a whole operation is only sound because an operation also says it is
+//! *running*: [`Pass`] is an operating system lock it holds for as long as it writes
+//! records, and [`settled`] answers whether any operation is between the two states its
+//! version stands for. A listing computed while one is running describes a record set
+//! halfway through a publication or a collection - neither the state before the operation
+//! nor the one after it - so it must not be kept as the answer for the version it read
 //! ([`crate::listing`] drops such an answer instead of storing it), and a request that
-//! comes in while a pass runs is answered from a fresh walk. Without that, a collection
-//! pass would leave a re-read listing naming the records it has just removed, which is
-//! exactly what a transfer asks a fresh listing to repair.
+//! comes in while an operation runs is answered from a fresh walk. Without that, a
+//! collection pass would leave a re-read listing naming the records it has just removed,
+//! which is exactly what a transfer asks a fresh listing to repair.
 //!
-//! The lease needs no collector: it lives with the process, so a pass that is killed
+//! The lease needs no collector: it lives with the process, so an operation that is killed
 //! leaves the record set settled again when the kernel releases it.
 //!
-//! Every producer of records records its change through
-//! [`Repository::records_changed`](crate::object::repo::Repository::records_changed):
-//! the loose stores when they write a record, a publication of a staging area, a
-//! repack or a collection pass when it moves or removes any, and a transport that
-//! copies record trees into a local remote. A producer that forgets it leaves the
-//! version standing at a change that did not happen: nothing fails, and a listing
-//! computed before the change stays the answer for it - so this is where a new way
-//! of writing records has to look.
+//! Every producer of records records its change through [`Operation`], which is what an
+//! operation - an edit, a commit, a publication of a staging area, a repack, a collection
+//! pass, a transfer that copies record trees into a local remote - holds for as long as it
+//! writes: the loose stores record their writes through it ([`Operation::writing`]), the
+//! passes do the same for the files they move, and a transport that copies trees itself says
+//! so once ([`Repository::records_changed`](crate::object::repo::Repository::records_changed)).
+//! A producer that forgets it leaves the version standing at a change that did not
+//! happen: nothing fails, and a listing computed before the change stays the answer for
+//! it - so this is where a new way of writing records has to look.
 //!
 //! Writing the version is a read and a write of the same slot, so it is one step: two
 //! writers that read the same count and both wrote it back would hand the same
@@ -66,6 +66,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -150,10 +151,12 @@ pub fn version(dir: &Path) -> Version {
 /// Record that the record set of `dir` changed.
 ///
 /// One call is one change, however many records the operation behind it moved: see
-/// the module documentation for why that is the count a listing is keyed on. The count
-/// is read and written under [`VERSION_LOCK`] so two writers cannot hand the same
-/// version out twice, and the file is published whole, so a reader sees the old count
-/// or the new one and never a half-written number.
+/// the module documentation for why that is the count a listing is keyed on. An operation
+/// takes this step once for all of its records ([`Operation`]), so this is rarely the call
+/// a producer makes directly - it is one of a record set changed by something that is not
+/// one write. The count is read and written under [`VERSION_LOCK`] so two writers cannot
+/// hand the same version out twice, and the file is published whole, so a reader sees the
+/// old count or the new one and never a half-written number.
 pub fn changed(dir: &Path) -> Result<()> {
     let _lock = lock_file(&dir.join(VERSION_LOCK))?;
     let current = version(dir);
@@ -175,26 +178,168 @@ pub fn changed(dir: &Path) -> Result<()> {
         .with_context(|| format!("record a change of the record set in {}", dir.display()))
 }
 
-/// The lease a pass holds while it changes the record set of `dir`.
+/// The change one operation makes to the record set of a directory.
 ///
-/// A pass writes the version once for all the records it moves, so between the first
-/// record it moves and the end of the pass the version stands at a change that has
+/// A record set is written by operations, not by records: an edit that saves the objects
+/// it changed, a commit, a publication of a staging area, a repack, a collection pass, a
+/// transfer that copies record trees in. What a listing has to see is that the set changed
+/// at all - it names what is there, and a name that arrived is a name it does not hold -
+/// so one change recorded before the first record lands is what any number of records cost
+/// ([`changed`]), and the lease ([`Pass`]) is held until the last write, so a listing
+/// computed while the operation runs is never kept. One change per record would make `arche
+/// add` pay that per object: an fsync of the record, an exclusive lock of the version and a
+/// second fsync of the version, which is the cost that sinks from "publish this table" to
+/// "every record of the repository" as soon as several writers share one repository.
+///
+/// [`Repository::write_guard`](crate::object::repo::Repository::write_guard) is what opens
+/// one - it is also the lock that keeps a collection pass out of the operation - and drops
+/// it when the operation ends, which releases the lease and ends the version this operation
+/// is counted at. The loose stores record their writes through it ([`Self::writing`]), so a
+/// record written outside any operation keeps the standalone behaviour it had: one change
+/// for the one record it writes.
+///
+/// Two operations of one repository share the state only when two threads share the
+/// `Repository` they were opened on: the lease is held until the last of them closes and
+/// the change is recorded once, which is the same answer for both - neither a version nor
+/// a listing can tell their writes apart.
+#[derive(Debug)]
+pub struct Operation {
+    dir: PathBuf,
+    state: Mutex<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// How many guards of this operation are open; the outermost one owns the lease.
+    open: usize,
+    /// The lease, taken with the operation's one change and released with the last guard.
+    lease: Option<Pass>,
+    /// Whether this operation has already recorded its change.
+    noted: bool,
+}
+
+impl Operation {
+    /// The operation of the record set of `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// The directory whose record set this operation writes.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Open one guard of this operation.
+    ///
+    /// An operation that is opened once and closed once is the usual case; a guard taken
+    /// inside another one of the same operation (a publication inside the push that
+    /// publishes it) is the same operation, and its change is recorded once.
+    pub fn open(&self) {
+        self.lock().open += 1;
+    }
+
+    /// Close one guard; the last one ends the operation and releases its lease.
+    pub fn close(&self) {
+        let mut state = self.lock();
+        state.open = state.open.saturating_sub(1);
+        if state.open == 0 {
+            state.noted = false;
+            state.lease = None;
+        }
+    }
+
+    /// Record that a record was written into this record set by its writer itself.
+    ///
+    /// This is the call for a producer that copies records without a store seeing them
+    /// (`Repository::records_changed`): inside an operation it is the operation's one
+    /// change, and outside one the write is a change of its own.
+    pub fn note(&self) -> Result<()> {
+        let mut state = self.lock();
+        if state.open == 0 {
+            drop(state);
+            return changed(&self.dir);
+        }
+        self.record(&mut state)
+    }
+
+    /// Write one record - or move one - with the change it makes accounted for.
+    ///
+    /// Inside an operation, the change and the lease are taken before the record lands:
+    /// the version has to name the record set the operation is producing before the first
+    /// record of it is there, or a listing computed in between would be kept as the answer
+    /// for a set that no longer is. Every later record of the same operation costs one lock
+    /// of this handle and nothing on disk.
+    ///
+    /// A write outside any operation is an operation of its own, and it records its change
+    /// once the record is there: nothing else is part of it, so no lease has to be held
+    /// across the write, and a listing computed before it is one the new version no longer
+    /// describes.
+    pub fn writing(&self, write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let covered = {
+            let mut state = self.lock();
+            if state.open == 0 {
+                false
+            } else {
+                self.record(&mut state)?;
+                true
+            }
+        };
+        if covered {
+            return write();
+        }
+        write()?;
+        changed(&self.dir)
+    }
+
+    /// Record this operation's one change, if it has not been recorded yet.
+    ///
+    /// The lease comes first: it is what keeps a listing computed from a half-written
+    /// record set out of the cache, and it has to be held before the version says the
+    /// record set moved.
+    fn record(&self, state: &mut State) -> Result<()> {
+        if state.noted {
+            return Ok(());
+        }
+        state.lease = Some(Pass::begin(&self.dir)?);
+        changed(&self.dir)?;
+        state.noted = true;
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A poisoned lock cannot mean the record set is wrong - a panic elsewhere is not a
+        // reason to fail a write - so the state is used as it stands, exactly like the
+        // snapshot cache in the repository.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The lease an operation holds while it changes the record set of `dir`.
+///
+/// An operation writes the version once for all the records it moves, so between the first
+/// record it moves and the end of the operation the version stands at a change that has
 /// happened while the record set is still moving. This lease is what says so: a listing
 /// computed while one is held is a description of a record set halfway through a
 /// publication or a collection, and [`crate::listing`] answers such a request from a
 /// fresh walk without keeping the answer.
 ///
-/// The lease is held *shared*, because two publications run at the same time (they hold
+/// The lease is held *shared*, because several operations run at the same time (they hold
 /// the maintenance lock shared as well); [`settled`] asks the one question a reader has -
-/// "is any pass running?" - by taking the same file exclusively for the moment the answer
-/// takes. It lives with the process, so a killed pass leaves nothing to reclaim: the
-/// kernel releases the lock and the record set is settled again.
+/// "is any operation running?" - by taking the same file exclusively for the moment the
+/// answer takes. It lives with the process, so a killed operation leaves nothing to
+/// reclaim: the kernel releases the lock and the record set is settled again.
+#[derive(Debug)]
 pub struct Pass {
     _lease: FileLock,
 }
 
 impl Pass {
-    /// Take the lease of a pass that is about to change the record set of `dir`.
+    /// Take the lease of an operation that is about to change the record set of `dir`.
     pub fn begin(dir: &Path) -> Result<Self> {
         Ok(Self {
             _lease: lock_file_shared(&pass_path(dir))?,
@@ -202,15 +347,14 @@ impl Pass {
     }
 }
 
-/// Whether the record set of `dir` is standing still: no pass is changing it.
+/// Whether the record set of `dir` is standing still: no operation is changing it.
 ///
 /// A reader asks this before it keeps a listing ([`crate::listing`]): an answer computed
-/// while a pass runs may name a record the pass has just removed, and keeping it would
-/// serve that name until the next change. What the exclusive side being free means is
-/// exactly "no pass holds the shared one"; a lease that is not there is a repository no
-/// pass is running in, and one that cannot be opened is answered as "not settled",
-/// because computing a listing again costs time while keeping the wrong one costs
-/// correctness.
+/// while an operation runs may name a record the operation has just removed, and keeping it
+/// would serve that name until the next change. What the exclusive side being free means is
+/// exactly "no operation holds the shared one"; a lease that is not there is a repository
+/// nothing is writing, and one that cannot be opened is answered as "not settled", because
+/// computing a listing again costs time while keeping the wrong one costs correctness.
 pub fn settled(dir: &Path) -> bool {
     let file = match std::fs::File::open(pass_path(dir)) {
         Ok(file) => file,
@@ -364,5 +508,96 @@ mod tests {
         );
         drop(second);
         assert!(settled(temp.path()), "the record set stayed unsettled");
+    }
+
+    /// An operation records one change for all the records it writes: what a listing has to
+    /// see is that the set changed, not how many records it gained, and a write per record
+    /// would make every edit pay an fsync and an exclusive lock per object.
+    #[test]
+    fn an_operation_records_one_change_however_many_records_it_writes() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.open();
+        for _ in 0..64 {
+            operation.writing(|| Ok(())).unwrap();
+        }
+        operation.close();
+        assert_eq!(
+            version(temp.path()).changes(),
+            1,
+            "the operation recorded a change per record"
+        );
+    }
+
+    /// An operation that writes no record changes nothing: a version that moved for an edit
+    /// that matched nothing would drop every cached listing for no change at all.
+    #[test]
+    fn an_operation_that_writes_nothing_leaves_the_version_alone() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.open();
+        operation.close();
+        assert_eq!(version(temp.path()).changes(), 0);
+    }
+
+    /// A record written outside any operation is a change of its own: nothing else is part
+    /// of that write, so it records one change and the next one records another.
+    #[test]
+    fn a_write_outside_an_operation_is_a_change_of_its_own() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.writing(|| Ok(())).unwrap();
+        operation.writing(|| Ok(())).unwrap();
+        assert_eq!(version(temp.path()).changes(), 2);
+    }
+
+    /// The lease belongs to the operation, not to the write: it is held from the change to
+    /// the end of the operation, so a listing computed in between - after this record and
+    /// before the next one - is not kept as the answer for the version it read.
+    #[test]
+    fn an_operation_keeps_the_record_set_unsettled_until_it_ends() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.open();
+        operation.writing(|| Ok(())).unwrap();
+        assert!(
+            !settled(temp.path()),
+            "the operation did not keep the record set unsettled"
+        );
+        // A guard taken inside the operation is the same operation: its end does not end
+        // the lease the outer one still needs.
+        operation.open();
+        operation.close();
+        assert!(!settled(temp.path()), "an inner guard ended the lease");
+        // The operation is over, and so is the change it recorded: the next guard of the
+        // same handle is a new operation with a change of its own.
+        operation.close();
+        assert!(settled(temp.path()), "the record set stayed unsettled");
+        assert_eq!(version(temp.path()).changes(), 1);
+        operation.open();
+        operation.writing(|| Ok(())).unwrap();
+        operation.close();
+        assert_eq!(
+            version(temp.path()).changes(),
+            2,
+            "the second operation reused the change of the first"
+        );
+    }
+
+    /// A write that fails is still a change that was recorded, and the operation goes on:
+    /// the version only has to be safe to compare against a listing, so an extra change
+    /// costs a recomputed listing while a missing one would serve a stale answer.
+    #[test]
+    fn a_write_that_fails_leaves_the_operation_usable() {
+        let temp = TempDir::new().unwrap();
+        let operation = Operation::new(temp.path());
+        operation.open();
+        let error = operation
+            .writing(|| Err(anyhow::anyhow!("the record was not written")))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "the record was not written");
+        operation.writing(|| Ok(())).unwrap();
+        operation.close();
+        assert_eq!(version(temp.path()).changes(), 1);
     }
 }

@@ -741,13 +741,11 @@ fn a_listing_read_during_a_collection_pass_names_what_is_left() {
     assert!(listed.contains(&first_name) && listed.contains(&second_name));
 
     // The pass, up to the moment its first record is gone: this is the state a `gc` is
-    // in while it deletes what no reference reaches, with its version already recorded.
-    let mut changes = RecordChanges::new(&repo);
-    repo.remove_record_file(
-        &fanout_path(&repo.dir.join("objects"), first.0),
-        &mut changes,
-    )
-    .unwrap();
+    // in while it deletes what no reference reaches, with its version already recorded and
+    // its lease held for as long as the guard is.
+    let pass = repo.write_guard().unwrap();
+    repo.remove_record_file(&fanout_path(&repo.dir.join("objects"), first.0))
+        .unwrap();
     let during = repo.all_record_listing().unwrap();
     assert!(
         !during.contains(&first_name),
@@ -756,17 +754,14 @@ fn a_listing_read_during_a_collection_pass_names_what_is_left() {
 
     // A record the pass removes after a listing was computed in the middle of it: the
     // listing that is read next cannot be the one computed a moment ago.
-    repo.remove_record_file(
-        &fanout_path(&repo.dir.join("objects"), second.0),
-        &mut changes,
-    )
-    .unwrap();
+    repo.remove_record_file(&fanout_path(&repo.dir.join("objects"), second.0))
+        .unwrap();
     let during_again = repo.all_record_listing().unwrap();
     assert!(
         !during_again.contains(&second_name),
         "a listing was answered with a record set the pass had already left behind"
     );
-    drop(changes);
+    drop(pass);
 
     // The pass is over: the records are still gone, and the answer is the one the
     // transfers of the settled repository get.
@@ -2766,5 +2761,67 @@ fn a_pack_that_is_not_stored_is_not_answered_with_another_pack() {
             .unwrap()
             .is_some(),
         "a pack that is a file of its own cannot be served"
+    );
+}
+
+/// One edit is one change of the record set, however many records it writes: a listing is
+/// keyed on "the set moved", not on how many objects it gained, and a change per record made
+/// every edit pay an fsync of the record, an exclusive lock of the version file and a second
+/// fsync - and made two writers of one repository queue on that lock once per object.
+#[test]
+fn an_edit_records_one_change_of_the_record_set() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let before = records::version(&repo.dir).changes();
+    {
+        let mut edit = repo.editable_worktree_snapshot().unwrap();
+        for index in 0..8 {
+            let qname = repo
+                .intern(&format!("requirement/story/story{index}"))
+                .unwrap();
+            let hash = repo
+                .save_object(&Object::ObjectList(ObjectList {
+                    qname,
+                    name: repo.intern(&format!("story{index}")).unwrap(),
+                    parent: repo.intern("requirement/story").unwrap(),
+                    items: Vec::new(),
+                }))
+                .unwrap();
+            edit.insert(qname, hash);
+        }
+        repo.write_snapshot(SnapshotName::Worktree, &edit).unwrap();
+    }
+    assert_eq!(
+        records::version(&repo.dir).changes() - before,
+        1,
+        "the edit recorded a change per record instead of one for the operation"
+    );
+}
+
+/// An operation that writes no record leaves the version where it was: a listing computed
+/// before it stays the answer, which is what saving a record the repository already has
+/// byte for byte has to cost - nothing.
+#[test]
+fn an_operation_that_writes_no_record_leaves_the_version_alone() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let qname = repo.intern("requirement/story/unchanged").unwrap();
+    let object = Object::ObjectList(ObjectList {
+        qname,
+        name: repo.intern("unchanged").unwrap(),
+        parent: repo.intern("requirement/story").unwrap(),
+        items: Vec::new(),
+    });
+    let hash = repo.save_object(&object).unwrap();
+    let before = records::version(&repo.dir).changes();
+    assert_eq!(
+        repo.save_object(&object).unwrap(),
+        hash,
+        "the same object was stored under another name"
+    );
+    assert_eq!(
+        records::version(&repo.dir).changes(),
+        before,
+        "re-saving a record the repository holds moved the version every listing is keyed on"
     );
 }

@@ -1,20 +1,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
 use crate::hash::SymbolHash;
+use crate::records::Operation;
 use crate::util::{fanout_path, write_atomic};
 
 #[derive(Debug, Clone)]
 pub struct SymbolStore {
     root: PathBuf,
     tmp: PathBuf,
+    /// The record set this store writes into: its names are records a listing names, so a
+    /// name it gains is a change of that set ([`crate::records::Operation`]).
+    records: Arc<Operation>,
 }
 
 impl SymbolStore {
-    pub fn new(root: PathBuf, tmp: PathBuf) -> Self {
-        Self { root, tmp }
+    pub fn new(root: PathBuf, tmp: PathBuf, records: Arc<Operation>) -> Self {
+        Self { root, tmp, records }
     }
 
     pub fn hash(text: &str) -> SymbolHash {
@@ -38,11 +43,11 @@ impl SymbolStore {
         }
         let hash = Self::hash(text);
         let path = fanout_path(&self.root, hash.0);
-        write_atomic(&path, text.as_bytes(), &self.tmp)?;
-        // The record set gained a name, and the fanout directory it landed in
-        // already existed in most cases: see [`crate::records`].
-        let base = self.root.parent().context("symbol store has no parent")?;
-        crate::records::changed(base)?;
+        // The record set gained a name, and the fanout directory it landed in already
+        // existed in most cases: the operation this write belongs to records that once for
+        // all of its records ([`crate::records::Operation`]).
+        self.records
+            .writing(|| write_atomic(&path, text.as_bytes(), &self.tmp))?;
         Ok(hash)
     }
 

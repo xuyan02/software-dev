@@ -89,7 +89,10 @@ fn maintenance_lock(dir: &Path) -> PathBuf {
 /// bundle into place, `Repository::repack` while it rewrites where the records
 /// live, and the transports while they copy record trees and only then move a ref
 /// (`arche-client`). The lock is shared, so operations still run in parallel with
-/// each other and only a collection pass queues.
+/// each other and only a collection pass queues. What an operation writes is one change of
+/// the record set ([`crate::records::Operation`]), recorded once by the guard the repository
+/// puts around this lock ([`crate::object::repo::Repository::write_guard`]), so two writers
+/// of one repository no longer meet in the version file once per record either.
 ///
 /// The wait is unbounded, like every lock in this crate: a collection pass queues
 /// behind an in-flight operation instead of failing, because the alternative -
