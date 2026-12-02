@@ -119,9 +119,14 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
 
 脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
-`repos-root` 存在却读不出根（空文件、只有换行、读不了）时脚本点名报错并拒绝输出授权行，而不是
-退回内置的 `/srv/arche`——内置默认只用于「这台宿主从来没装过」（记录文件不存在）的情形，否则
-同一个值的写侧和读侧会对「根是什么」给出不同答案。重跑一次 `install.sh` 即可修好。
+`repos-root` 只在这条「映射模式」里读，因为只有这条路径的输出是由它生成的：Foundry 用第四个参数
+传入现成的 `authorized_keys`（根写在每一行 forced command 里），旧的 `%u %k <file>` 兼容出口也是
+直接输出一个别人写好的文件，两者都不需要这个记录——记录在这类宿主上通常是安装遗留（可能指向另一个
+根，或对 `AuthorizedKeysCommandUser` 不可读），因此记录损坏**不会**拦掉它们的登录，判据只落在真正
+消费这个值的那条路径上。在映射模式下，`repos-root` 存在却读不出根（空文件、只有换行、读不了）时
+脚本点名报错并拒绝输出授权行，而不是退回内置的 `/srv/arche`——内置默认只用于「这台宿主从来没装过」
+（记录文件不存在）的情形，否则同一个值的写侧和读侧会对「根是什么」给出不同答案。重跑一次
+`install.sh` 即可修好。
 `ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境
 变量（sshd 的 `AuthorizedKeysCommand` 不按次收环境变量），只能设在 sshd 自己的环境里。
 
@@ -180,7 +185,9 @@ restrict,command="/usr/local/bin/foundry-arche-stdio '/home/<operator>/.foundry/
 ```
 
 forced command 的参数顺序是 `<repos-root> <repo> [mode]`：仓库根在前、被授权的仓库名在后，
-可选的第三个参数是模式。
+可选的第三个参数是模式。这条形式用自己的 `authorized_keys`，不读 `/etc/arche/repos-root`：
+根已经写在每一行 forced command 里（上面的 `/home/<operator>/.foundry/arche`），所以那个记录
+文件在这类宿主上损坏或过时都不会影响登录（它只被映射模式消费）。
 
 管理员 key（可以移动受保护分支）就是同一行多一个 `admin`：
 

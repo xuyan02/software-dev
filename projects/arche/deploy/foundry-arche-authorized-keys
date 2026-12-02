@@ -23,7 +23,9 @@
 #
 # The repository root is the one install.sh created: it records that directory
 # in /etc/arche/repos-root, because sshd starts AuthorizedKeysCommand with its
-# own environment and nothing else reaches this script per login.
+# own environment and nothing else reaches this script per login. That record is
+# read (and judged) in the mapping mode only - the fourth-argument form below
+# serves a file whose forced commands already carry their own root.
 #
 # This script does not check that the root or the repository exists. It runs as
 # AuthorizedKeysCommandUser - a low-privilege account - while the repository
@@ -79,45 +81,6 @@ warn() {
     fi
 }
 
-# Both ways of naming the repository root are process-level settings: sshd
-# starts this command with its own environment, so there is no per-login way to
-# pass it. install.sh writes the root it created into $config_dir/repos-root;
-# ARCHE_REPOS_ROOT overrides that for a host that keeps the root elsewhere.
-# root_source is carried along so a bad value is reported with the place it was
-# read from - an operator who set Environment= in sshd's unit and one with an old
-# repos-root file need different fixes.
-#
-# A host install.sh recorded a root on has a record, so the record being there
-# but unusable is a broken record, not "never installed": falling back to the
-# built-in /srv/arche would point every key at a root that install never named.
-# That is why an empty (install.sh writes it with a temporary file + rename, so a
-# failed write cannot empty it) or unreadable record refuses the login with the
-# file named, while the built-in default is only used when no record exists at
-# all. install.sh trims the CR of a CRLF-saved record for the same reason.
-root_file=$config_dir/repos-root
-repos_root=${ARCHE_REPOS_ROOT:-}
-root_source="ARCHE_REPOS_ROOT"
-if [ -z "$repos_root" ]; then
-    if [ -e "$root_file" ] || [ -L "$root_file" ]; then
-        root_source=$root_file
-        if [ ! -r "$root_file" ]; then
-            warn "cannot read $root_file, which records the repository root install.sh installed: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
-            exit 0
-        fi
-        IFS= read -r repos_root < "$root_file" || true
-        # The record is one line: a CR here is the line ending of a CRLF-saved
-        # file, not part of the root.
-        repos_root=${repos_root%"$cr"}
-        if [ -z "$repos_root" ]; then
-            warn "$root_file records no repository root (it is empty): that file is where install.sh writes the root it installed and every forced command is built from it, so the built-in /srv/arche is not used instead: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
-            exit 0
-        fi
-    else
-        repos_root=/srv/arche
-        root_source="the built-in default"
-    fi
-fi
-
 # The forced command is a shell command line: sshd runs it through the account's
 # shell, which splits arguments on whitespace, and sshd itself wraps the whole
 # value in double quotes and keeps it on one line. Each argument is therefore
@@ -169,6 +132,54 @@ fi
 if [ ! -r "$mapping" ]; then
     warn "cannot read key mapping $mapping"
     exit 0
+fi
+
+# Both ways of naming the repository root are process-level settings: sshd
+# starts this command with its own environment, so there is no per-login way to
+# pass it. install.sh writes the root it created into $config_dir/repos-root;
+# ARCHE_REPOS_ROOT overrides that for a host that keeps the root elsewhere.
+# root_source is carried along so a bad value is reported with the place it was
+# read from - an operator who set Environment= in sshd's unit and one with an old
+# repos-root file need different fixes.
+#
+# This is read here, in the mapping mode only, because that is the only mode
+# whose output is built from it: a host that passes a ready-made authorized_keys
+# file as the fourth argument (Foundry records the root in each forced command it
+# generates) and the old %u %k configuration that cats a file both serve bytes
+# somebody else already wrote. Turning a broken record into a refusal there would
+# deny a login that never reads the record - and on such a host the record is an
+# install leftover that may well name another root or be unreadable to
+# AuthorizedKeysCommandUser.
+#
+# A host install.sh recorded a root on has a record, so the record being there
+# but unusable is a broken record, not "never installed": falling back to the
+# built-in /srv/arche would point every key at a root that install never named.
+# That is why an empty (install.sh writes it with a temporary file + rename, so a
+# failed write cannot empty it) or unreadable record refuses the login with the
+# file named, while the built-in default is only used when no record exists at
+# all. install.sh trims the CR of a CRLF-saved record for the same reason.
+root_file=$config_dir/repos-root
+repos_root=${ARCHE_REPOS_ROOT:-}
+root_source="ARCHE_REPOS_ROOT"
+if [ -z "$repos_root" ]; then
+    if [ -e "$root_file" ] || [ -L "$root_file" ]; then
+        root_source=$root_file
+        if [ ! -r "$root_file" ]; then
+            warn "cannot read $root_file, which records the repository root install.sh installed: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            exit 0
+        fi
+        IFS= read -r repos_root < "$root_file" || true
+        # The record is one line: a CR here is the line ending of a CRLF-saved
+        # file, not part of the root.
+        repos_root=${repos_root%"$cr"}
+        if [ -z "$repos_root" ]; then
+            warn "$root_file records no repository root (it is empty): that file is where install.sh writes the root it installed and every forced command is built from it, so the built-in /srv/arche is not used instead: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            exit 0
+        fi
+    else
+        repos_root=/srv/arche
+        root_source="the built-in default"
+    fi
 fi
 
 # The root reaches this script from another process and is used from another
