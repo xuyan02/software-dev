@@ -9,7 +9,16 @@ use crate::codec::{Reader, Writer};
 use crate::util::{lock_file, lock_path, write_atomic};
 
 const COMMENT_MAGIC: &[u8; 4] = b"CMT1";
+/// The record layout [`encode_comments`] writes. Reading is not limited to it: every
+/// version from [`OLDEST_COMMENT_VERSION`] up to this one is read (see
+/// [`decode_comments_at`]), because a workspace's `.arche/comments` was written by
+/// whichever release wrote it last.
 const COMMENT_VERSION: u8 = 6;
+/// The oldest record layout [`decode_comments_at`] still understands. Reading is a
+/// range rather than a list of versions so that raising [`COMMENT_VERSION`] cannot
+/// drop a version that was readable before it - a store written by the previous
+/// release must not become unreadable after an upgrade.
+const OLDEST_COMMENT_VERSION: u8 = 3;
 
 /// How far ahead of this machine's clock a comment's timestamps may be.
 ///
@@ -676,8 +685,11 @@ fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
         bail!("invalid comment store magic");
     }
     let version = reader.u8()?;
-    if !matches!(version, 3 | 4 | COMMENT_VERSION) {
-        bail!("unsupported comment store version {version}");
+    if !(OLDEST_COMMENT_VERSION..=COMMENT_VERSION).contains(&version) {
+        bail!(
+            "unsupported comment store version {version} (this build reads \
+             {OLDEST_COMMENT_VERSION} to {COMMENT_VERSION})"
+        );
     }
     // Smallest possible encoded comment: the fixed-size fields alone (id,
     // resolved, both timestamps, deleted). The comment store file is local, but
@@ -838,6 +850,71 @@ mod tests {
         let tmp = temp.path().join("tmp");
         fs::create_dir_all(&tmp).unwrap();
         CommentStore::new(temp.path(), tmp)
+    }
+
+    /// One record in the layout of `version`, so a test can read a store written by
+    /// another release.
+    fn encoded_store(version: u8) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.raw(COMMENT_MAGIC);
+        writer.u8(version);
+        writer.u32(1);
+        writer.u64(7);
+        if version >= 4 {
+            writer.text("main");
+        }
+        writer.text("technical/app");
+        writer.text("body");
+        writer.text("");
+        writer.text("");
+        writer.u8(0);
+        writer.text("reviewer");
+        writer.u64(10);
+        writer.u64(10);
+        if version >= 5 {
+            writer.u8(0);
+        }
+        if version >= 6 {
+            writer.text("reviewer");
+        }
+        writer.finish()
+    }
+
+    /// A workspace, and therefore every clone, holds a store written by whichever
+    /// release wrote it last; reading it is the first thing `push` and `fetch` do.
+    /// The gate is a range from the oldest readable layout to the current one, so
+    /// raising `COMMENT_VERSION` keeps the versions that were readable before it -
+    /// a list of versions ("3 | 4 | COMMENT_VERSION") silently drops the release
+    /// between the last old layout and the new one.
+    #[test]
+    fn a_store_written_by_an_older_release_is_still_read() {
+        for version in OLDEST_COMMENT_VERSION..COMMENT_VERSION {
+            let comments =
+                decode_comments_at(&encoded_store(version), 1000).unwrap_or_else(|err| {
+                    panic!("a v{version} store became unreadable: {err:#}");
+                });
+            assert_eq!(comments.len(), 1, "v{version}");
+            let read = &comments[0];
+            assert_eq!(read.id, 7, "v{version}");
+            assert_eq!(read.branch, if version >= 4 { "main" } else { "" });
+            assert_eq!(read.created_at, 10);
+            assert_eq!(read.updated_at, 10);
+        }
+        // v5 wrote no `updated_by`: a comment nobody changed is read as its author's.
+        let v5 = decode_comments_at(&encoded_store(5), 1000).unwrap();
+        assert_eq!(v5[0].updated_by, "reviewer");
+
+        // The gate still refuses a layout this build does not know, in both
+        // directions, and names the range it reads.
+        for version in [OLDEST_COMMENT_VERSION - 1, COMMENT_VERSION + 1] {
+            let err = decode_comments_at(&encoded_store(version), 1000).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(&format!("version {version}"))
+                    && err.contains(&format!("{OLDEST_COMMENT_VERSION} to {COMMENT_VERSION}")),
+                "unexpected error for v{version}: {err}"
+            );
+        }
     }
 
     /// A merge during a review must not undo a `resolve` that has not been pushed
