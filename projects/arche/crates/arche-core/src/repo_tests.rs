@@ -1503,6 +1503,86 @@ fn a_pack_of_another_repository_is_published_in_this_ones_format() {
     );
 }
 
+/// A same-machine transfer stages the packs it carries in a leased area, like a fetch, and
+/// gives that area up the same way a fetch does: publishing moves the records, and the
+/// session's lease goes with the area it belongs to. A lease left behind has no area next to
+/// it - the residue a sweep exists to collect - and a repository that only ever takes local
+/// pushes never runs one, so it would collect one such file per transfer for its whole life.
+#[test]
+fn a_local_transfer_gives_up_the_area_it_staged_the_packs_in() {
+    let local_dir = TempDir::new().unwrap();
+    let local = Repository::init(local_dir.path()).unwrap();
+    local.create_technical_system("one").unwrap();
+    assert!(local.pack_arrivals().unwrap() > 0);
+
+    let remote_dir = TempDir::new().unwrap();
+    let remote = Repository::init(remote_dir.path()).unwrap();
+    assert!(remote.publish_packs_of(&local).unwrap() > 0);
+
+    let incoming = remote.dir().join("incoming");
+    let left: Vec<_> = if incoming.is_dir() {
+        fs::read_dir(&incoming)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        left.is_empty(),
+        "the transfer left {:?} in the staging directory",
+        left
+    );
+}
+
+/// The name a pack is stored under is the hash of the record set it holds, but the file
+/// under that name does not always hold it: a version that appended to a pack without
+/// renaming leaves a file whose name describes the set it grew from. So "a file of that
+/// name is there" is not "this repository holds that record set" - a transfer that read it
+/// that way would skip the set it came for, and the push or the fetch would report success
+/// over records that never arrived.
+#[test]
+fn a_pack_whose_name_describes_another_set_is_not_one_this_repository_holds() {
+    let local_dir = TempDir::new().unwrap();
+    let local = Repository::init(local_dir.path()).unwrap();
+    local.create_technical_system("one").unwrap();
+    assert!(local.pack_arrivals().unwrap() > 0);
+    let carried = local.find_by_qname("technical/one").unwrap();
+    let arriving = local.pack_files().unwrap();
+    assert_eq!(arriving.len(), 1);
+    let name = crate::pack::stored_name(&arriving[0]).unwrap();
+
+    let remote_dir = TempDir::new().unwrap();
+    let remote = Repository::init(remote_dir.path()).unwrap();
+    remote.create_technical_system("remote").unwrap();
+    assert!(remote.repack().unwrap() > 0);
+    let held = remote.pack_files().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_ne!(
+        crate::pack::stored_name(&held[0]).unwrap(),
+        name,
+        "the two repositories were taken to hold the same record set"
+    );
+    // The file of the arriving set's name holds another set - what a pack that was appended
+    // to without being renamed looks like.
+    let namesake = remote
+        .dir()
+        .join("packs")
+        .join(format!("{}.pack", name.to_hex()));
+    fs::rename(&held[0], &namesake).unwrap();
+
+    assert!(
+        remote.publish_packs_of(&local).unwrap() > 0,
+        "the set the transfer came for was skipped because a file of its name was there"
+    );
+    assert!(
+        remote
+            .has_packed_record(PackKind::Object, carried.0)
+            .unwrap(),
+        "the records of the arriving pack never arrived"
+    );
+}
+
 /// The fold is part of the same rule: a set that grows past `MAX_PACKS` is folded into one
 /// pack in the format the set was in, so a repository prepared for a server that cannot read
 /// the indexed pack stays one that server can read however long it is pushed to.

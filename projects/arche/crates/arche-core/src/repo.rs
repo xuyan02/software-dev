@@ -2066,12 +2066,16 @@ impl Repository {
     /// ([`Self::publish_incoming`]), which stores the record set under the name it earns
     /// and writes it in the format this repository holds.
     ///
-    /// Nothing is carried for a pack this repository already holds: a pack is stored
-    /// under the hash of the record set inside it ([`Self::publish_pack`],
-    /// [`Self::name_pack`]), so the file that name spells is that record set. Reading the
-    /// name is reading the pack's index, not its records
-    /// ([`crate::pack::stored_name`]) - the cost of a transfer stays the size of what the
-    /// two ends differ by.
+    /// Nothing is carried for a pack this repository already holds, and "holds" is
+    /// checked rather than assumed: a pack is stored under the hash of the record set
+    /// inside it ([`Self::publish_pack`], [`Self::name_pack`]), but a file of that name is
+    /// not always that set - a version that appended to a pack without renaming leaves one
+    /// whose name describes the set it grew from. So the file under the name is checked
+    /// against it, the way `arche_client`'s `local_record_exists` checks it; a name that
+    /// disagrees is carried, and publishing stores the set under the name it earns (and
+    /// moves the file that disagreed to its own). Reading the name is reading the pack's
+    /// index, not its records ([`crate::pack::stored_name`]) - the cost of a transfer
+    /// stays the size of what the two ends differ by.
     ///
     /// Returns how many records were published.
     pub fn publish_packs_of(&self, source: &Repository) -> Result<usize> {
@@ -2086,7 +2090,15 @@ impl Repository {
         for path in source.pack_files()? {
             let name = crate::pack::stored_name(&path)
                 .with_context(|| format!("read the record set {} holds", path.display()))?;
-            if !held.join(format!("{}.pack", name.to_hex())).is_file() {
+            // A file of that name existing is not this repository holding that record
+            // set: the name is checked against the file that carries it, so a pack whose
+            // name describes another set is not mistaken for one already here - that
+            // would skip the set the transfer came for, and both `push` and `fetch`
+            // would report success over records that never arrived.
+            let target = held.join(format!("{}.pack", name.to_hex()));
+            let already_held = target.is_file()
+                && crate::pack::stored_name(&target).is_ok_and(|stored| stored == name);
+            if !already_held {
                 arriving.push(path);
             }
         }
@@ -2096,18 +2108,29 @@ impl Repository {
         // A staging area of its own, leased like a fetch's: publishing moves the copy the
         // transfer wrote and leaves nothing behind for a reader to find in the record
         // trees before it is checked ([`Self::publish_incoming`]).
-        let (id, _lease) = self.lease_incoming_session(TRANSFER_SESSION_PREFIX)?;
-        let area = self.incoming_path(&id)?.join("packs");
-        fs::create_dir_all(&area).with_context(|| format!("create {}", area.display()))?;
-        for path in &arriving {
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            let target = area.join(name);
-            fs::copy(path, &target)
-                .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
-        }
-        self.publish_incoming(&id)
+        let (id, lease) = self.lease_incoming_session(TRANSFER_SESSION_PREFIX)?;
+        let published = (|| -> Result<usize> {
+            let area = self.incoming_path(&id)?.join("packs");
+            fs::create_dir_all(&area).with_context(|| format!("create {}", area.display()))?;
+            for path in &arriving {
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                let target = area.join(name);
+                fs::copy(path, &target)
+                    .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
+            }
+            self.publish_incoming(&id)
+        })();
+        // The session gives its area and its lease back as one pair, like a fetch
+        // (`FetchStaging::drop`): the lease goes first, because it is what says the area
+        // still has an owner, then the area - which publishing has usually moved already.
+        // Leaving the lease behind would leave `incoming/<id>.lock` with no area next to
+        // it, and only a sweep collects that; a same-machine transfer never runs one, so a
+        // repository that is only pushed to would collect one such file per transfer.
+        drop(lease);
+        let _ = self.discard_incoming(&id);
+        published
     }
 
     /// Gather loose object, symbol and commit records without touching packs.
