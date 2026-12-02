@@ -120,6 +120,12 @@ sudo ./deploy/install.sh target/release/arche /srv/arche
 `projects/arche/deploy/README.md`。然后配置 `arche_ssh_url`，默认是
 `ssh://foundry-arche@<宿主 IP>`，并重启控制平面。
 
+那份 `~/.foundry/arche-sshd/authorized_keys` 是控制平面写的：它每次启动都会重写一遍（一把 key
+都没有时也写出空文件），所以全新宿主上这个文件只在控制平面跑过一次之后才存在。装 sshd 配置
+（`deploy/install-sshd.sh`）会先确认「那是这份文件本身」和「`AuthorizedKeysCommandUser` 能读
+它」，文件还没生成时以退出码 64 结束并说明先启动一次控制平面（或先建一个空文件）；所以顺序是
+「先启动/重启一次控制平面 → 再装 sshd 配置」，反过来先配 sshd 会停在文件不存在这一步。
+
 控制平面需要用 `umask 002` 启动（systemd 下设置 `UMask=0002`），并给
 `foundry-arche` 服务账户授予 `arche_root` 的 ACL 读写权限。
 

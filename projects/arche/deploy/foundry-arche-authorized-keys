@@ -72,6 +72,13 @@ authorized_keys=${4:-}
 config_dir=${ARCHE_CONFIG_DIR:-/etc/arche}
 mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
 
+# The account sshd runs this command as - AuthorizedKeysCommandUser, a
+# low-privilege account, not the account that owns the key sources. Its own
+# permissions, not the owner's, decide whether any file below can be reached, so
+# the account is named in the messages about that: "which account do I have to
+# give access to" is the question those messages have to answer.
+run_user=$(id -un 2>/dev/null) || run_user=${USER:-unknown}
+
 # sshd reads only stdout, so anything an operator needs to see has to go
 # elsewhere: stderr when run by hand, the auth log when run by the daemon.
 #
@@ -162,12 +169,21 @@ if [ -n "$authorized_keys" ]; then
         warn "the fourth argument $authorized_keys is a directory, not the authorized_keys file: it is served with cat, which refuses a directory, so no key would be served; name the file itself, for instance $authorized_keys/authorized_keys"
         exit 0
     fi
-    if [ ! -f "$authorized_keys" ]; then
-        warn "the fourth argument $authorized_keys is not an existing regular file: AuthorizedKeysCommand has to name the authorized_keys file itself"
-        exit 0
-    fi
-    if [ ! -r "$authorized_keys" ]; then
-        warn "cannot read authorized keys file $authorized_keys"
+    # "This is not a regular file" and "this account cannot see a regular file
+    # here" are one judgement, because this side cannot tell them apart: `test -f`
+    # needs a successful stat, and stat needs search (x) permission on every
+    # parent directory. The command runs as AuthorizedKeysCommandUser
+    # (sshd_config.example names nobody) while the file lives under an operator's
+    # home, so HOME_MODE 0700 - the default on recent distributions - or a
+    # tightened ~/.foundry is enough to turn a file the operator reads without
+    # thinking into one this process cannot open. Concluding "not an existing
+    # regular file" from that would send the operator looking for a spelling
+    # mistake, and it would also make the readability answer ("cannot read
+    # authorized keys file") unreachable on exactly the deployment it exists for.
+    # The two causes are therefore reported together, with the account named, as
+    # the one state this process can observe.
+    if [ ! -f "$authorized_keys" ] || [ ! -r "$authorized_keys" ]; then
+        warn "cannot serve authorized keys file $authorized_keys: $run_user cannot see it as a regular file it can read. Either the fourth argument does not name the file itself (AuthorizedKeysCommand has to name the authorized_keys file, not the directory that holds it), or $run_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file. install-sshd.sh checks the same two things at install time (the file, and 'runuser -u <AuthorizedKeysCommandUser> -- test -r'), so AuthorizedKeysCommandUser has to be an account that can open this file"
         exit 0
     fi
     # This form serves a ready-made file and never reads the mapping file. Say
@@ -213,12 +229,13 @@ if [ -d "$mapping" ]; then
     warn "key mapping $mapping is a directory, not the mapping file itself: it is opened to read 'type blob repository [mode]' lines, so no key would be served; name the file"
     exit 0
 fi
-if [ ! -f "$mapping" ]; then
-    warn "key mapping $mapping is not an existing regular file: it has to be the mapping file with one 'type blob repository [mode]' line per key"
-    exit 0
-fi
-if [ ! -r "$mapping" ]; then
-    warn "cannot read key mapping $mapping"
+# The same one judgement as for the fourth argument, for the same reason: `test
+# -f` cannot see a mapping file this account may not traverse to, and a mapping
+# file under an operator's home (ARCHE_KEY_MAP) is the documented case for that.
+# "No mapping file there" and "not reachable by this account" are reported as the
+# two causes they are; $run_user is the account that has to be given access.
+if [ ! -f "$mapping" ] || [ ! -r "$mapping" ]; then
+    warn "cannot read key mapping $mapping: $run_user cannot see it as a regular file it can read. Either no mapping file is there (it has to be the file with one 'type blob repository [mode]' line per key, not the directory that holds it), or $run_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file, and the entries are read with a redirection whose failure sshd discards. Set ARCHE_KEY_MAP to a readable path, or give $run_user access to this one"
     exit 0
 fi
 
@@ -246,14 +263,42 @@ fi
 # failed write cannot empty it) or unreadable record refuses the login with the
 # file named, while the built-in default is only used when no record exists at
 # all. install.sh trims the CR of a CRLF-saved record for the same reason.
+#
+# The record is also judged as "the record file itself", the way both key sources
+# are, because it is read here with a redirection: `test -e` and `test -r` are
+# true for a directory, and a redirection read of a directory fails with EISDIR,
+# whose message the daemon discards. The value would then come out empty and be
+# reported as "the record is empty" - while install.sh, whose `cat` fails on the
+# same directory under `set -eu`, would have stopped with a shell-level
+# "Is a directory" and never reached its own repair. Both sides name it instead.
+#
+# "No record at all" is a different answer, and this account can only give it for
+# a record it could have seen: stat needs search permission on the directory
+# holding the record, so a record that is there but out of reach would otherwise
+# be read as "never installed" and the built-in default used for it.
 root_file=$config_dir/repos-root
 repos_root=${ARCHE_REPOS_ROOT:-}
 root_source="ARCHE_REPOS_ROOT"
 if [ -z "$repos_root" ]; then
-    if [ -e "$root_file" ] || [ -L "$root_file" ]; then
-        root_source=$root_file
+    root_source=$root_file
+    if [ -d "$root_file" ]; then
+        warn "$root_file is a directory, not the file that records the repository root: install.sh writes the root it installed as one line in that file, and this script reads it with a redirection, which fails on a directory ('Is a directory', discarded by sshd), so no forced command could be built; remove that directory (check it holds nothing to keep) and re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+        exit 0
+    fi
+    if [ ! -f "$root_file" ]; then
+        if [ -e "$root_file" ] || [ -L "$root_file" ]; then
+            warn "$root_file is not a regular file, so the repository root cannot be read from it: install.sh records the root as one line in a regular file and this script reads that file with a redirection; remove it and re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            exit 0
+        fi
+        if [ -d "$config_dir" ] && [ ! -x "$config_dir" ]; then
+            warn "cannot tell whether $root_file records a repository root: $run_user cannot search $config_dir, where install.sh writes that record, so a record that is there would be invisible here; give $run_user search permission on $config_dir and read permission on the record (or set ARCHE_REPOS_ROOT in sshd's environment), because the built-in /srv/arche is only used on a host with no record at all"
+            exit 0
+        fi
+        repos_root=/srv/arche
+        root_source="the built-in default"
+    else
         if [ ! -r "$root_file" ]; then
-            warn "cannot read $root_file, which records the repository root install.sh installed: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            warn "cannot read $root_file, which records the repository root install.sh installed: $run_user needs read permission on it; re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
             exit 0
         fi
         IFS= read -r repos_root < "$root_file" || true
@@ -264,9 +309,6 @@ if [ -z "$repos_root" ]; then
             warn "$root_file records no repository root (it is empty): that file is where install.sh writes the root it installed and every forced command is built from it, so the built-in /srv/arche is not used instead: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
             exit 0
         fi
-    else
-        repos_root=/srv/arche
-        root_source="the built-in default"
     fi
 fi
 

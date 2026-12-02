@@ -41,12 +41,21 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
   ```
 
+  **这个文件是控制平面写的**：它在每次启动时都会写一遍
+  `~/.foundry/arche-sshd/authorized_keys`（`refresh_authorized_keys` →
+  `write_atomic`，一把 key 都没有时也会写出一份空文件），所以全新宿主上它只在控制平面跑过一次
+  之后才存在。`install-sshd.sh` 要先确认「那是这份文件本身」和「`AuthorizedKeysCommandUser`
+  能读它」，所以在这个文件还不存在时会以退出码 64 结束，并明确说「还没生成，先启动一次控制平面，
+  或者先建一个空文件」（`sudo install -m 0600 /dev/null <path>`）；操作顺序因此是「先启动一次
+  控制平面（或先建空文件）→ 再装 drop-in」，照 `projects/foundry/docs/operations/runbook.md` 的
+  「重启控制平面」放在安装 sshd 之后时，第一次部署会停在这一步。
+
   它写出的 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 把控制平面那份
   `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
   原样交给 sshd。参数必须是绝对路径，且路径里不能有空白、引号或反斜杠：它原样进
   `AuthorizedKeysCommand` 那一行，sshd 按空白切分、并从自己的工作目录启动该命令，所以相对路径或
   带空白的路径会指向另一个文件（脚本在写 drop-in 之前拒绝，退出码 64）。它还必须**是那份文件
-  本身**——一个存在的普通文件，不能是它的目录（`~/.foundry/arche-sshd` 目录里既有
+  本身**——一个普通文件，不能是它的目录（`~/.foundry/arche-sshd` 目录里既有
   `authorized_keys` 也有 `admins`，很容易少写结尾的 `/authorized_keys`）：`-r` 对目录同样为真，
   而登录时 key 脚本是用 `cat` 读这个路径的，`cat` 对目录报 `Is a directory`、以非 0 退出，
   stderr 在 sshd 下被丢弃——安装会报告成功、`sshd -T` 也「校验通过」（它比的是参数字符串），
@@ -179,19 +188,31 @@ drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这�
 脚本默认使用 sudo 调用者（通常是操作员账户）。它**不需要**、也不应该被要求能穿过操作员主目录
 读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
 两个授权来源都必须是**文件本身**：`-r` 对目录同样为真，而映射文件是按重定向读、第四个参数是用
-`cat` 输出，二者对目录都会失败且 stderr 被 sshd 丢弃，所以 key 脚本先判「存在且是普通文件」，
+`cat` 输出，二者对目录都会失败且 stderr 被 sshd 丢弃，所以 key 脚本先判「是普通文件且可读」，
 不满足时往 auth 日志写一条点名路径的记录（安装侧同理：`install.sh` 只在 `keys` 是普通文件时才算它
 存在，`install-sshd.sh` 在写 drop-in 之前拒绝目录）。
+
+这条判据**不**把「`stat` 不到」报成「文件不存在」：`test -f` 要一次成功的 `stat`，而 `stat` 需要
+祖先目录每一级都有 `x`（可穿行）权限；`AuthorizedKeysCommandUser` 是低权限账户
+（`sshd_config.example` 里就是 `nobody`），那份 `authorized_keys` 又在操作员主目录下，
+`HOME_MODE` 0700（近年发行版的默认）或收紧过的 `~/.foundry` 就足以让它看不见——此时「文件不在」
+和「这个账户进不去」在脚本这一侧无法区分，于是脚本把两种成因合成一条、点名叫出它实际运行的账户
+（`id -un`），并说明要给它什么权限（祖先目录 `x`、文件可读），而不是让人去改一个拼写没问题的路径；
+`install-sshd.sh` 在安装期用 `runuser -u <AuthorizedKeysCommandUser> -- test -r` 判同一件事。
 
 脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
 `repos-root` 只在这条「映射模式」里读，因为只有这条路径的输出是由它生成的：Foundry 用第四个参数
 传入现成的 `authorized_keys`（根写在每一行 forced command 里），旧的 `%u %k <file>` 兼容出口也是
 直接输出一个别人写好的文件，两者都不需要这个记录——记录在这类宿主上通常是安装遗留（可能指向另一个
 根，或对 `AuthorizedKeysCommandUser` 不可读），因此记录损坏**不会**拦掉它们的登录，判据只落在真正
-消费这个值的那条路径上。在映射模式下，`repos-root` 存在却读不出根（空文件、只有换行、读不了）时
-脚本点名报错并拒绝输出授权行，而不是退回内置的 `/srv/arche`——内置默认只用于「这台宿主从来没装过」
-（记录文件不存在）的情形，否则同一个值的写侧和读侧会对「根是什么」给出不同答案。重跑一次
-`install.sh` 即可修好。
+消费这个值的那条路径上。在映射模式下，`repos-root` 存在却读不出根（是目录、空文件、只有换行、读不
+了）时脚本点名报错并拒绝输出授权行，而不是退回内置的 `/srv/arche`——内置默认只用于「这台宿主从来
+没装过」（记录文件不存在，且那个账户确实能看得到 `/etc/arche`）的情形，否则同一个值的写侧和读侧会
+对「根是什么」给出不同答案。这个记录也是按重定向读的第三个文件，所以同样要「是普通文件」：`-r` 对
+目录为真、而重定向读目录会以 `Is a directory` 失败（stderr 被丢弃），读出来的值会是空的、被报成
+「记录为空」——`install.sh` 一侧因此先判那个路径是不是目录，是目录就直接说明并停下（退出码 74），
+而不是在 `set -eu` 下抛一条 `cat: ...: Is a directory` 了事（`mv` 也会把它当成目录、把临时文件
+搬进去）。重跑一次 `install.sh` 即可修好。
 `ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境
 变量（sshd 的 `AuthorizedKeysCommand` 不按次收环境变量），只能设在 sshd 自己的环境里。
 

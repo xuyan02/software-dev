@@ -5,14 +5,17 @@
 #   sudo ./install-sshd.sh <authorized_keys> [command-user]
 #
 # <authorized_keys> is the control-plane-owned file generated under
-# ~/.foundry/arche-sshd/authorized_keys. It has to be that file itself - an
-# existing regular file, not the directory that holds it - because
-# AuthorizedKeysCommand reads it with cat: a directory passes a readability test
-# and then makes cat fail with the daemon discarding its stderr, so the install
-# would report success while every key fails to load and no auth log line is
-# written. sshd's AuthorizedKeysCommand runs as [command-user], which defaults
-# to the sudo caller and must be able to read the file. The Arche server itself
-# still runs as foundry-arche.
+# ~/.foundry/arche-sshd/authorized_keys. It has to be that file itself - a regular
+# file, not the directory that holds it - because AuthorizedKeysCommand reads it
+# with cat: a directory passes a readability test and then makes cat fail with the
+# daemon discarding its stderr, so the install would report success while every
+# key fails to load and no auth log line is written. The control plane creates that
+# file when it starts (even while no key is registered), so on a host that has
+# never run it the file is not there yet: start the control plane once, or create
+# the file empty, before installing (the script says so and stops otherwise).
+# sshd's AuthorizedKeysCommand runs as [command-user], which defaults to the sudo
+# caller and must be able to read the file. The Arche server itself still runs as
+# foundry-arche.
 #
 # This is the Foundry deployment: the file is passed as the fourth argument, so
 # foundry-arche-authorized-keys serves it as-is and /etc/arche/keys is not read.
@@ -79,8 +82,28 @@ if [ -d "$authorized_keys" ]; then
     exit 64
 fi
 if [ ! -f "$authorized_keys" ]; then
-    echo "authorized_keys is not an existing regular file: $authorized_keys" >&2
-    echo "the fourth argument has to name the control-plane authorized_keys file itself" >&2
+    # Two different states reach this point and they need different fixes. The
+    # path may name something that is not a regular file - or the file may not
+    # have been created yet, which is the normal state of a first install: this
+    # file is the control plane's, written at every start
+    # (services/control-plane/src/main.rs calls refresh_authorized_keys() ->
+    # write_authorized_keys() -> write_atomic, even while no key is registered
+    # yet), so on a fresh host it exists only after the control plane has run
+    # once. Reporting that as "the fourth argument has to name the file itself"
+    # would send the operator to fix a path that is exactly the documented one.
+    if [ -e "$authorized_keys" ] || [ -L "$authorized_keys" ]; then
+        echo "authorized_keys is not a regular file: $authorized_keys" >&2
+        echo "the fourth argument has to name the control-plane authorized_keys file itself," >&2
+        echo "which the control plane writes as a regular file" >&2
+        exit 64
+    fi
+    echo "authorized_keys does not exist yet: $authorized_keys" >&2
+    echo "that file belongs to the control plane, which writes it when it starts (even while it" >&2
+    echo "holds no key yet) under the operator's ~/.foundry/arche-sshd: start the control plane" >&2
+    echo "once - or create the file empty until it does," >&2
+    echo "  sudo install -m 0600 /dev/null $authorized_keys" >&2
+    echo "then re-run this script: the checks below (is it the file itself, can the command user" >&2
+    echo "read it) need the file to exist, while sshd reads it by name at every login." >&2
     exit 64
 fi
 if [ ! -r "$authorized_keys" ]; then

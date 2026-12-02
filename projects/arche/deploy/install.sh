@@ -102,6 +102,21 @@ fi
 # forced command will use cannot be passed per login: record the root created
 # here and let foundry-arche-authorized-keys read it back.
 record_file=$config_dir/repos-root
+# The record is read back here (to report a root that moved) and published by
+# rename below, so it has to be a file: a directory at that path - a
+# configuration-management template that "ensures" every path the docs mention is
+# a directory, or a repository root written into the record's name by mistake -
+# would make the `cat` below fail with a shell-level "Is a directory" under
+# `set -eu`, stopping the install with no statement of what is wrong, and the
+# rename would move the temporary file *into* that directory and leave the record
+# unreadable on the login path. It is judged here, before either.
+if [ -d "$record_file" ]; then
+    echo "$record_file is a directory, not the file that records the repository root" >&2
+    echo "foundry-arche-authorized-keys reads that file with a redirection, which fails on a directory," >&2
+    echo "so every SSH login would be refused; remove it (check it holds nothing to keep) and re-run" >&2
+    echo "this script, or point install.sh at the root you meant" >&2
+    exit 74
+fi
 if [ -r "$record_file" ]; then
     recorded=$(cat "$record_file")
     # A record saved with CRLF line endings carries a CR that the reader drops;
