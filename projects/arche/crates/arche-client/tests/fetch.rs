@@ -94,6 +94,24 @@ fn open_with_remote(root: &std::path::Path, url: &str) -> Repository {
 /// The maintenance lock is what a collection pass queues on, so it may only
 /// cover the local work that has to stay together - never a transfer whose
 /// duration the remote decides. A fetch stalled in a read must not stop `gc`.
+/// The names of a listing, as one owned sequence.
+///
+/// A listing is served page by page from one shared answer
+/// ([`arche_core::listing::RecordListing`]), and a test that compares names wants them
+/// as values: this is the only place they are copied, so nothing in the code under test
+/// can answer a transfer by copying a repository's names.
+trait ListingNames {
+    fn branch_names(&self, branch: &str) -> Option<Vec<String>>;
+}
+
+impl ListingNames for Repository {
+    fn branch_names(&self, branch: &str) -> Option<Vec<String>> {
+        self.branch_record_listing(branch)
+            .unwrap()
+            .map(|listing| listing.iter().map(str::to_owned).collect())
+    }
+}
+
 #[test]
 fn a_stalled_fetch_does_not_hold_a_collection_pass_off() {
     let (address, gate) = stalling_remote();
@@ -1024,8 +1042,7 @@ fn collecting_a_record_of(
     // them in: the commits of the branch before the objects of their snapshots.
     let entries: Arc<Vec<(String, Vec<u8>)>> = Arc::new(
         origin
-            .branch_record_files("main")
-            .unwrap()
+            .branch_names("main")
             .unwrap()
             .into_iter()
             .map(|relative| {
@@ -1863,7 +1880,7 @@ fn rewritten_under_the_transfer(
     // Both listings name every record of their history, in the order a server sorts
     // them: the commits of the chain before the objects of their snapshots.
     let records = |repo: &Repository| {
-        let mut names = repo.branch_record_files("main").unwrap().unwrap();
+        let mut names = repo.branch_names("main").unwrap();
         names.sort();
         names
     };
@@ -2062,7 +2079,7 @@ fn a_pull_fast_forwards_to_the_tip_the_transfer_carried() {
     origin.add_all().unwrap();
     let moved = origin.commit_index("pushed later", false).unwrap();
 
-    let listing = origin.branch_record_files("main").unwrap().unwrap();
+    let listing = origin.branch_names("main").unwrap();
     let mut served = BTreeMap::new();
     for relative in &listing {
         if let Some(bytes) = origin.record_bytes(relative).unwrap() {
@@ -2262,8 +2279,8 @@ fn a_branch_another_client_moved_under_the_walk_is_taken_again_on_its_own() {
     origin.add_all().unwrap();
     let moved = origin.commit_index("pushed later", false).unwrap();
 
-    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
-    listing.extend(origin.branch_record_files("other").unwrap().unwrap());
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names("other").unwrap());
     listing.sort();
     listing.dedup();
     let mut served = BTreeMap::new();
@@ -2274,10 +2291,7 @@ fn a_branch_another_client_moved_under_the_walk_is_taken_again_on_its_own() {
     }
     // What a transfer scoped to `other` is listed after the push: the records of the
     // tip it moved to.
-    let scoped = BTreeMap::from([(
-        "other".to_owned(),
-        origin.branch_record_files("other").unwrap().unwrap(),
-    )]);
+    let scoped = BTreeMap::from([("other".to_owned(), origin.branch_names("other").unwrap())]);
 
     let (address, first_pages) = moving_remote(
         vec![("main".to_owned(), main), ("other".to_owned(), other)],
@@ -2615,8 +2629,8 @@ fn a_fetch_completes_the_refs_from_the_whole_listing_a_server_without_a_branch_s
     origin.add_all().unwrap();
     let c_after = origin.commit_index("c after", false).unwrap();
 
-    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
-    listing.extend(origin.branch_record_files("c").unwrap().unwrap());
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names("c").unwrap());
     listing.sort();
     listing.dedup();
     let mut served = BTreeMap::new();
@@ -2731,7 +2745,7 @@ fn a_pull_completes_the_branch_from_the_whole_listing_a_server_without_a_branch_
     origin.add_all().unwrap();
     let after = origin.commit_index("pushed later", false).unwrap();
 
-    let listing = origin.branch_record_files("main").unwrap().unwrap();
+    let listing = origin.branch_names("main").unwrap();
     let mut served = BTreeMap::new();
     for relative in &listing {
         if let Some(bytes) = origin.record_bytes(relative).unwrap() {
@@ -2801,8 +2815,8 @@ fn a_clone_carries_every_branch_the_first_transfer_left() {
     origin.add_all().unwrap();
     let moved = origin.commit_index("pushed later", false).unwrap();
 
-    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
-    listing.extend(origin.branch_record_files("other").unwrap().unwrap());
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names("other").unwrap());
     listing.sort();
     listing.dedup();
     let mut served = BTreeMap::new();
@@ -2811,10 +2825,7 @@ fn a_clone_carries_every_branch_the_first_transfer_left() {
             served.insert(relative.clone(), bytes);
         }
     }
-    let scoped = BTreeMap::from([(
-        "other".to_owned(),
-        origin.branch_record_files("other").unwrap().unwrap(),
-    )]);
+    let scoped = BTreeMap::from([("other".to_owned(), origin.branch_names("other").unwrap())]);
     let (address, first_pages) = moving_remote(
         vec![("main".to_owned(), main), ("other".to_owned(), other)],
         vec![("main".to_owned(), main), ("other".to_owned(), moved)],
@@ -2882,8 +2893,8 @@ fn growing_remote(dir: &std::path::Path) -> GrowingRemote {
 
     // `fresh` is branched off the tip `other` was pushed to, so the records of `main` and
     // `fresh` are every record of the three branches.
-    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
-    listing.extend(origin.branch_record_files("fresh").unwrap().unwrap());
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names("fresh").unwrap());
     listing.sort();
     listing.dedup();
     let mut served = BTreeMap::new();
@@ -2893,14 +2904,8 @@ fn growing_remote(dir: &std::path::Path) -> GrowingRemote {
         }
     }
     let scoped = BTreeMap::from([
-        (
-            "other".to_owned(),
-            origin.branch_record_files("other").unwrap().unwrap(),
-        ),
-        (
-            "fresh".to_owned(),
-            origin.branch_record_files("fresh").unwrap().unwrap(),
-        ),
+        ("other".to_owned(), origin.branch_names("other").unwrap()),
+        ("fresh".to_owned(), origin.branch_names("fresh").unwrap()),
     ]);
     let (address, first_pages) = stepping_remote(
         vec![
@@ -3185,13 +3190,8 @@ fn growing_branch_set(dir: &std::path::Path) -> GrowingBranchSet {
         fresh.push((branch, hash));
     }
 
-    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
-    listing.extend(
-        origin
-            .branch_record_files(&fresh.last().unwrap().0)
-            .unwrap()
-            .unwrap(),
-    );
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names(&fresh.last().unwrap().0).unwrap());
     listing.sort();
     listing.dedup();
     let mut served = BTreeMap::new();
@@ -3202,10 +3202,7 @@ fn growing_branch_set(dir: &std::path::Path) -> GrowingBranchSet {
     }
     let mut scoped = BTreeMap::new();
     for branch in std::iter::once("other".to_owned()).chain(fresh.iter().map(|f| f.0.clone())) {
-        scoped.insert(
-            branch.clone(),
-            origin.branch_record_files(&branch).unwrap().unwrap(),
-        );
+        scoped.insert(branch.clone(), origin.branch_names(&branch).unwrap());
     }
 
     // The refs the remote names, in the order its pages are served: the first transfer
@@ -3390,7 +3387,7 @@ fn a_fetch_whose_remote_keeps_naming_branches_runs_out_of_transfers() {
     origin.create_technical_system("on-main").unwrap();
     origin.add_all().unwrap();
     let head = origin.commit_index("on main", false).unwrap();
-    let listing = origin.branch_record_files("main").unwrap().unwrap();
+    let listing = origin.branch_names("main").unwrap();
     let mut served = BTreeMap::new();
     for relative in &listing {
         if let Some(bytes) = origin.record_bytes(relative).unwrap() {

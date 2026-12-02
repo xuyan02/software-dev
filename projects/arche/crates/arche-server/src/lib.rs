@@ -6,6 +6,7 @@
 //! - HTTP: every repository under `root` is reachable at `/<repo>/...`.
 //! - Stdio: one repository, used by the SSH transport.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use arche_core::pack::{PackKind, PackRecord, decode_bundle};
+use arche_core::pack::{PackKind, PackRecord, PushBundle, decode_bundle};
 use arche_core::protocol::{
     BRANCH_NOT_FOUND, LISTING_PAGE_BYTES, decode_query_value, listing_page, valid_record_path,
     validate_branch_name,
@@ -260,6 +261,34 @@ fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     Ok(())
 }
 
+/// Write one listing answer, as the stdio transport frames it: the names, then the
+/// `END` line every stdio answer ends with.
+///
+/// The three stdio commands that read a listing (`PAGELIST`, `LIST`, `LIST <branch>`)
+/// share this, so the way a listing ends is written once instead of once per command;
+/// `PAGELIST` carries the page marker line already ([`listing_page`]).
+fn write_listing(output: &mut dyn Write, answer: ListingAnswer) -> Result<()> {
+    match answer {
+        // A page ends with its own marker line ([`listing_page`]), so it is written as
+        // it is; a whole listing is ended here, because that is the frame this
+        // transport gives every answer.
+        ListingAnswer::Page(body) => output.write_all(body.as_bytes())?,
+        ListingAnswer::Whole(body) => {
+            output.write_all(body.as_bytes())?;
+            output.write_all(b"END\n")?;
+        }
+        ListingAnswer::MissingBranch => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
+        ListingAnswer::InvalidBranch(error) => write_error(output, &anyhow!(error))?,
+        ListingAnswer::TooLarge => write_error(
+            output,
+            &anyhow!(
+                "the record listing is larger than {LISTING_PAGE_BYTES} bytes; read it a page at a time"
+            ),
+        )?,
+    }
+    Ok(())
+}
+
 fn repack_quiet(repo: &Repository, context: &str) {
     if let Err(error) = repo.repack() {
         eprintln!("arche-server: repack after {context} failed: {error:#}");
@@ -333,11 +362,33 @@ impl ServerOptions {
     }
 }
 
-#[derive(Debug)]
+/// One request: the line it carried, and the body that followed its head.
 struct Request {
     method: String,
     path: String,
-    body: Vec<u8>,
+    body: RequestBody,
+}
+
+/// The body of one request, as the bytes that came after the head.
+///
+/// The head and the body arrive together, so the body is already in the buffer the head
+/// was read into: it is that buffer, not a copy of its tail. Copying it out - which is
+/// what this used to do - gave every request a second allocation of its own size, and a
+/// push has no use for one: the bytes are read where they are (decoded as a bundle, or
+/// staged record by record) and nothing takes them over as an owned value.
+struct RequestBody {
+    bytes: Vec<u8>,
+}
+
+impl RequestBody {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The body as text, for the requests that carry lines rather than records.
+    fn as_str(&self) -> Result<&str> {
+        std::str::from_utf8(&self.bytes).context("request body is not UTF-8")
+    }
 }
 
 /// Serve every repository under `options.root` over HTTP. Blocks forever.
@@ -360,6 +411,17 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
     // number of threads - and of the buffers they hold - is decided here, not by whoever
     // connects.
     let connections = Arc::new(Connections::new(options.max_connections));
+    // The bodies being read right now, charged against one budget for the process: how
+    // much of the process a peer can take is this, and not the product of the connection
+    // limit and the body limits.
+    let context = Arc::new(ServeContext {
+        root: options.root.clone(),
+        token: options.token.clone(),
+        admin_token: options.admin_token.clone(),
+        protected: options.protected.clone(),
+        sessions,
+        bodies: Arc::new(BodyBudget::new()),
+    });
     loop {
         // An error from `accept` is about one attempt - a connection reset before it
         // became one, the fd limit of the process - and not about the listener: ending
@@ -388,23 +450,12 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
             eprintln!("arche-server: cannot set connection timeouts: {error}");
             continue;
         }
-        let root = options.root.clone();
-        let token = options.token.clone();
-        let admin_token = options.admin_token.clone();
-        let protected = options.protected.clone();
-        let sessions = Arc::clone(&sessions);
+        let context = Arc::clone(&context);
         thread::spawn(move || {
             // The guard of the connection is this thread: the count goes back down when
             // the thread ends, whether the request succeeded or not.
             let _connection = connection;
-            if let Err(error) = handle(
-                stream,
-                &root,
-                token.as_deref(),
-                admin_token.as_deref(),
-                &protected,
-                &sessions,
-            ) {
+            if let Err(error) = handle(stream, &context) {
                 eprintln!("{error:#}");
             }
         });
@@ -425,11 +476,11 @@ const MAX_CONNECTIONS: usize = 128;
 
 /// How long one read or write on a connection may wait, by default.
 ///
-/// `MAX_REQUEST_HEADERS` and `MAX_REQUEST_BODY` bound how much a connection may send, not
-/// how long it may take: a peer that sends one byte a minute holds a thread and a buffer
-/// for ever without exceeding either. The timeout is per operation, so a slow but moving
-/// transfer is not cut; a peer that stops moving gives its thread back. The body of a push
-/// arrives in one request, so what one read waits for is one chunk of it.
+/// `MAX_REQUEST_HEADERS` and the [`Body`] limits bound how much a connection may send,
+/// not how long it may take: a peer that sends one byte a minute holds a thread and a
+/// buffer for ever without exceeding either. The timeout is per operation, so a slow but
+/// moving transfer is not cut; a peer that stops moving gives its thread back. The body of
+/// a push arrives in one request, so what one read waits for is one chunk of it.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the accept loop waits before trying again after an error.
@@ -501,17 +552,42 @@ pub fn serve_stdio(root: impl AsRef<Path>) -> Result<()> {
     run_stdio(root.as_ref())
 }
 
-fn handle(
-    mut stream: TcpStream,
-    root: &Path,
-    token: Option<&str>,
-    admin_token: Option<&str>,
-    protected: &[String],
-    sessions: &PushSessions,
-) -> Result<()> {
+/// What every connection of one server is served with.
+///
+/// The root and the tokens are the policy; the session registry and the body budget are
+/// the state the connections share. They are one value because they belong to one
+/// server: a second copy of any of them - a second session registry, a second budget - is
+/// a second limit that does not limit what the first one does.
+struct ServeContext {
+    root: PathBuf,
+    token: Option<String>,
+    admin_token: Option<String>,
+    protected: Vec<String>,
+    sessions: Arc<PushSessions>,
+    bodies: Arc<BodyBudget>,
+}
+
+impl ServeContext {
+    /// Whether the request may move a protected branch.
+    fn admin(&self, authorization: Option<&str>) -> bool {
+        self.admin_token
+            .as_deref()
+            .is_some_and(|token| authorization == Some(&format!("Bearer {token}")))
+    }
+
+    /// Whether the request may be served at all.
+    fn permitted(&self, authorization: Option<&str>, admin: bool) -> bool {
+        match &self.token {
+            Some(token) => authorization == Some(&format!("Bearer {token}")) || admin,
+            None => true,
+        }
+    }
+}
+
+fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
     // The head comes first, and the token is judged on it: a peer that is not allowed to
-    // ask must not make this process hold the body it declared. The body is bounded
-    // (`MAX_REQUEST_BODY`), but reading it is still memory and a thread the request that
+    // ask must not make this process hold the body it declared. The body is bounded per
+    // kind (see [`Body`]), but reading it is still memory and a thread the request that
     // will be refused asked for - and a slow one holds both for as long as it likes.
     let head = match read_request_head(&mut stream) {
         Ok(head) => head,
@@ -528,14 +604,22 @@ fn handle(
         }
     };
     let authorization = head.authorization.as_deref();
-    let admin = admin_token.is_some_and(|token| authorization == Some(&format!("Bearer {token}")));
-    if let Some(token) = token
-        && authorization != Some(&format!("Bearer {token}"))
-        && !admin
-    {
+    let admin = context.admin(authorization);
+    if !context.permitted(authorization, admin) {
         write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
         return Ok(());
     }
+    // The body is charged against the process's budget before a byte of it is read: a
+    // server that has to abort on an allocation failure would lose everything it serves,
+    // so the answer to "no room right now" is `503` and a closed connection.
+    let Some(_reservation) = context.bodies.reserve(head.content_length) else {
+        write_response(
+            &mut stream,
+            "503 Service Unavailable",
+            format!("more than {MAX_IN_FLIGHT_BODIES} bytes of request body in flight").as_bytes(),
+        )?;
+        return Ok(());
+    };
     let request = match head.body(&mut stream) {
         Ok(request) => request,
         Err(error) => {
@@ -546,7 +630,7 @@ fn handle(
             );
         }
     };
-    let response = route(root, &request, admin, protected, sessions);
+    let response = route(context, &request, admin);
     match response {
         Ok((status, body)) => write_response(&mut stream, status, &body),
         Err(error) => write_response(
@@ -563,12 +647,129 @@ fn handle(
 /// itself needs a bound: the process serves every repository under the root.
 const MAX_REQUEST_HEADERS: usize = 64 * 1024;
 
-/// Most a request body may declare as its `Content-Length`.
+/// What one request body carries, which decides how much it may declare.
 ///
 /// A body is read into memory before it is routed, and its length is the client's
-/// statement: without this cap one request could ask the server - and Foundry,
-/// which embeds it - to hold as much as it likes.
-const MAX_REQUEST_BODY: usize = 128 * 1024 * 1024;
+/// statement: without a cap one request could ask the server - and Foundry, which
+/// embeds it - to hold as much as it likes. The cap is per kind, because the kinds
+/// differ by orders of magnitude and one number for all of them lets the smallest
+/// thing a client sends claim what the largest is allowed: a push carries a
+/// repository's worth of records in one body, a record write carries one record, and a
+/// ref update carries a few hundred bytes per branch.
+///
+/// These bound one request. What the process holds at once is bounded as well, and not
+/// by their product with [`MAX_CONNECTIONS`] - that would be `128 × 128 MiB ≈ 16 GiB`
+/// for bundles alone: see [`MAX_IN_FLIGHT_BODIES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Body {
+    /// One push: a whole bundle of records, or the ref lines of a push whose records
+    /// arrived one at a time.
+    Bundle,
+    /// One record, staged for a push that is completed by a later request.
+    Record,
+    /// One comment store, exported or imported whole.
+    Comments,
+}
+
+impl Body {
+    /// The most this kind of body may declare.
+    fn limit(self) -> usize {
+        match self {
+            Self::Bundle => MAX_BUNDLE_BODY,
+            Self::Record => MAX_RECORD_BODY,
+            Self::Comments => MAX_COMMENTS_BODY,
+        }
+    }
+
+    /// What the request line says this body is.
+    ///
+    /// The limit is chosen by what the request asks to do, never by what the peer
+    /// declares: a request that carries a record cannot borrow a bundle's budget by
+    /// sending more bytes. Anything the server does not route to a write is read under
+    /// the smallest bound and answered like any unknown path.
+    fn of(method: &str, path: &str) -> Self {
+        let path = path.split('?').next().unwrap_or(path);
+        let relative = path
+            .trim_start_matches('/')
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        match (method, relative) {
+            ("POST", "push") | ("PUT", "refs") => Self::Bundle,
+            ("PUT", "comments") => Self::Comments,
+            _ => Self::Record,
+        }
+    }
+}
+
+/// Most a whole push may declare: the records of one bundle, or the ref lines that
+/// publish records uploaded one at a time.
+const MAX_BUNDLE_BODY: usize = 128 * 1024 * 1024;
+
+/// Most one record may declare. A record is one object, symbol, commit or pack: it is
+/// read, checked against the hash it is named by, and moved, so it is one file's worth
+/// of bytes and not a repository's.
+const MAX_RECORD_BODY: usize = 32 * 1024 * 1024;
+
+/// Most one comment store may declare. The store is a table that travels whole, so its
+/// bound is a table's worth - larger than a record, smaller than a push.
+const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
+
+/// How much request body this process holds at once.
+///
+/// [`MAX_CONNECTIONS`] bounds how many peers are served at the same time, and the
+/// [`Body`] limits bound what one request may declare - but their product is what the
+/// process would hold if both bounds were reached: 128 connections each sending a
+/// maximum bundle is about 16 GiB, and allocation failure in Rust aborts the process,
+/// which for Foundry is the process running everything else. This is the bound that is
+/// actually kept: a body is read only after its declared length has been counted here,
+/// and the count goes back down when the request is answered. A peer that finds the
+/// process full is answered `503` and can try again; nothing is truncated and nothing
+/// is queued.
+const MAX_IN_FLIGHT_BODIES: usize = 2 * MAX_BUNDLE_BODY;
+
+/// How much body the requests being read right now are charged against
+/// [`MAX_IN_FLIGHT_BODIES`].
+struct BodyBudget {
+    charged: AtomicUsize,
+}
+
+impl BodyBudget {
+    fn new() -> Self {
+        Self {
+            charged: AtomicUsize::new(0),
+        }
+    }
+
+    /// Count `bytes` of body against the budget, or answer `None` when the process is
+    /// already holding its share.
+    ///
+    /// The count may pass the limit for an instant - two requests counting at once -
+    /// and is put back before the request is refused, exactly like [`Connections`].
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<BodyReservation> {
+        let charged = self.charged.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if charged > MAX_IN_FLIGHT_BODIES {
+            self.charged.fetch_sub(bytes, Ordering::AcqRel);
+            return None;
+        }
+        Some(BodyReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// One body the process has room for; dropping it gives the room back.
+struct BodyReservation {
+    budget: Arc<BodyBudget>,
+    bytes: usize,
+}
+
+impl Drop for BodyReservation {
+    fn drop(&mut self) {
+        self.budget.charged.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 /// One request as far as the end of its header block.
 ///
@@ -607,11 +808,16 @@ impl RequestHead {
             }
             self.buffer.extend_from_slice(&chunk[..read]);
         }
-        let body = self.buffer[self.body_start..body_end].to_vec();
+        // The body starts where the head ended, and the head is read once and used
+        // once: dropping it in place leaves the body as the buffer, so the request
+        // holds one allocation of its own size instead of two. Nothing below this
+        // keeps the head, so there is nothing the move would break.
+        self.buffer.truncate(body_end);
+        self.buffer.drain(..self.body_start);
         Ok(Request {
             method: self.method,
             path: self.path,
-            body,
+            body: RequestBody { bytes: self.buffer },
         })
     }
 }
@@ -656,8 +862,12 @@ fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead> {
             }
         }
     }
-    if content_length > MAX_REQUEST_BODY {
-        bail!("request body of {content_length} bytes exceeds {MAX_REQUEST_BODY}");
+    // The bound is the one this kind of request carries: the method and the path are
+    // known here, so a record cannot declare a bundle's worth of bytes, and the answer
+    // names which bound it was.
+    let limit = Body::of(&method, &path).limit();
+    if content_length > limit {
+        bail!("request body of {content_length} bytes exceeds {limit}");
     }
     Ok(RequestHead {
         method,
@@ -674,11 +884,9 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 fn route(
-    root: &Path,
+    context: &ServeContext,
     request: &Request,
     admin: bool,
-    protected: &[String],
-    sessions: &PushSessions,
 ) -> Result<(&'static str, Vec<u8>)> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let path = path.trim_start_matches('/');
@@ -689,7 +897,7 @@ fn route(
     match (request.method.as_str(), repo, rest) {
         ("GET", "repos", "") => {
             let mut names = Vec::new();
-            for entry in fs::read_dir(root)? {
+            for entry in fs::read_dir(&context.root)? {
                 let entry = entry?;
                 if entry.file_type()?.is_dir() && entry.path().join(".arche").is_dir() {
                     names.push(entry.file_name().to_string_lossy().to_string());
@@ -722,23 +930,16 @@ fn route(
             if name.contains('/') || name.contains("..") {
                 bail!("invalid repository name");
             }
-            Repository::init_with_source(root.join(&name), source.as_deref())?;
+            Repository::init_with_source(context.root.join(&name), source.as_deref())?;
             Ok(("201 Created", Vec::new()))
         }
         (method, _, _) => {
-            let repo_path = root.join(repo);
-            let repo = Repository::open(&repo_path)?;
+            let repo = Repository::open(context.root.join(repo))?;
             match (method, rest) {
-                ("GET", "refs") => {
-                    // One read per ref, and a branch another client deletes while
-                    // the listing is made is a branch this listing does not have:
-                    // see `Repository::branch_refs`.
-                    let mut body = String::new();
-                    for (branch, hash) in repo.branch_refs()? {
-                        body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
-                    }
-                    Ok(("200 OK", body.into_bytes()))
-                }
+                // The three read paths below are one implementation each, and the
+                // same ones the stdio commands run: what a transport adds is the
+                // encoding of the answer, never the rule that produced it.
+                ("GET", "refs") => Ok(("200 OK", ref_listing(&repo)?.into_bytes())),
                 ("GET", "source") => Ok((
                     "200 OK",
                     repo.source_url().unwrap_or_default().as_bytes().to_vec(),
@@ -746,9 +947,10 @@ fn route(
                 ("PUT", "refs") => {
                     // The session is taken out of the registry before anything is
                     // decided about the request, so the area it staged into is
-                    // given up whether this request publishes it or refuses it.
+                    // given up whether this request publishes it or refuses it. A
+                    // refusal below drops the session with the same effect.
                     let session = match push_id(&request.path) {
-                        Some(name) => match sessions.take(&repo, &name) {
+                        Some(name) => match context.sessions.take(&repo, &name) {
                             Ok(session) => session,
                             Err(error) => {
                                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
@@ -756,90 +958,68 @@ fn route(
                         },
                         None => None,
                     };
-                    let mut updates = Vec::new();
-                    for line in String::from_utf8(request.body.clone())?.lines() {
-                        let fields = line.split('\t').collect::<Vec<_>>();
-                        if fields.len() < 3 {
-                            continue;
+                    // The same line-by-line judgement the stdio block gets, from the
+                    // same code ([`RefUpdates`]): one push, whatever carries its refs.
+                    let body = match request.body.as_str() {
+                        Ok(body) => body,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                         }
-                        let update = match ref_update(&fields) {
-                            Ok(update) => update,
-                            Err(error) => {
-                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
-                            }
-                        };
-                        if !admin && protected.iter().any(|name| name == fields[0]) {
-                            return Ok((
-                                "403 Forbidden",
-                                b"protected branch requires admin token".to_vec(),
-                            ));
-                        }
-                        updates.push(update);
-                    }
-                    // The records a push published become reachable only when the
-                    // refs move, so the two steps are one critical section: see
-                    // `Repository::write_guard`. A record the bundle is not allowed
-                    // to store answer the request the same way a refused ref update
-                    // does: the push as a whole did not happen.
-                    let result = {
-                        let _records = repo.write_guard()?;
-                        let published = match &session {
-                            Some(session) => repo.publish_incoming(&session.area).map(|_| ()),
-                            None => Ok(()),
-                        };
-                        published.and_then(|()| repo.update_refs_transaction(&updates))
                     };
-                    drop(session);
-                    if let Err(error) = result {
-                        return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
+                    let mut refs = RefUpdates::default();
+                    for line in body.lines() {
+                        refs.line(line);
                     }
-                    repack_quiet(&repo, "HTTP push");
-                    Ok(("200 OK", Vec::new()))
+                    let updates = match refs.finish() {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    if let Err(error) = check_protected(&updates, &context.protected, admin) {
+                        return Ok(("403 Forbidden", format!("{error:#}").into_bytes()));
+                    }
+                    // Committing the push - publishing what the session staged and
+                    // moving the refs - is one implementation, shared with
+                    // `POST /push` and with both stdio commands that carry a push.
+                    match Push::new(session, updates, "HTTP ref push").commit(&repo) {
+                        Ok(()) => Ok(("200 OK", Vec::new())),
+                        Err(error) => Ok(("409 Conflict", format!("{error:#}").into_bytes())),
+                    }
                 }
                 ("POST", "push") => {
-                    let bundle = decode_bundle(&request.body)?;
-                    let mut updates = Vec::new();
-                    for command in &bundle.refs {
-                        if !admin && protected.iter().any(|branch| branch == &command.branch) {
-                            return Ok((
-                                "403 Forbidden",
-                                b"protected branch requires admin token".to_vec(),
-                            ));
+                    let bundle = match decode_bundle(request.body.as_bytes()) {
+                        Ok(bundle) => bundle,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                         }
-                        updates.push((
-                            format!("refs/heads/{}", command.branch),
-                            (!command.expected.is_zero()).then_some(command.expected),
-                            command.new,
-                            command.force,
-                        ));
+                    };
+                    let updates = match push_updates(&bundle) {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    if let Err(error) = check_protected(&updates, &context.protected, admin) {
+                        return Ok(("403 Forbidden", format!("{error:#}").into_bytes()));
                     }
                     // The bundle lands in a session of its own, so a bundle that
                     // fails half-way - and leaves the records it wrote behind -
                     // gives its area up instead of leaving it in `incoming/`.
                     let session = PushSession::open(&repo)?;
-                    for record in &bundle.records {
-                        let (relative, bytes) = bundle_record(record)?;
-                        session.stage(&relative, &bytes)?;
+                    if let Err(error) = stage_bundle(&session, &bundle) {
+                        return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                     }
-                    // Publishing the bundle and moving the refs is one critical
-                    // section for collection: the refs are satisfied by these very
-                    // records only after both steps. A record the bundle is not
-                    // allowed to store refuses the whole push.
-                    let result = {
-                        let _records = repo.write_guard()?;
-                        repo.publish_incoming(&session.area)
-                            .map(|_| ())
-                            .and_then(|()| repo.update_refs_transaction(&updates))
-                    };
-                    drop(session);
-                    if let Err(error) = result {
-                        return Ok(("409 Conflict", format!("{error:#}").into_bytes()));
+                    match Push::new(Some(session), updates, "HTTP push").commit(&repo) {
+                        Ok(()) => Ok(("200 OK", Vec::new())),
+                        Err(error) => Ok(("409 Conflict", format!("{error:#}").into_bytes())),
                     }
-                    repack_quiet(&repo, "HTTP push");
-                    Ok(("200 OK", Vec::new()))
                 }
                 ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
-                ("PUT", "comments") => Ok(("200 OK", repo.import_comments(&request.body, false)?)),
+                ("PUT", "comments") => Ok((
+                    "200 OK",
+                    repo.import_comments(request.body.as_bytes(), false)?,
+                )),
                 ("GET", "files") => {
                     let query = request
                         .path
@@ -858,61 +1038,40 @@ fn route(
                     // `after=` is what a client that pages asks with, and an empty
                     // cursor is the first page: the answer then says whether the
                     // listing goes on. A request without it is a client that reads
-                    // one listing, so it is answered with the whole listing, as
-                    // before.
-                    let after = after.map(|after| (!after.is_empty()).then_some(after));
-                    let files = match branch {
-                        Some(branch) if !branch.is_empty() => {
-                            // The branch name becomes `refs/heads/{branch}` on the
-                            // way to the ref it names.
-                            if let Err(error) = validate_branch_name(&branch) {
-                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
-                            }
-                            // A branch the repository does not have is an answer -
-                            // there is nothing of it to list - and not the `500` a
-                            // failed request gets. The listing reads the branch
-                            // itself and says so, so a branch another client deletes
-                            // while the ref listing was made cannot turn into a
-                            // failed request here. The body says which "not found"
-                            // this is, so a client can tell it apart from a server
-                            // that does not know `?branch=` at all.
-                            match repo.branch_record_listing(&branch)? {
-                                Some(files) => files,
-                                None => {
-                                    return Ok((
-                                        "404 Not Found",
-                                        BRANCH_NOT_FOUND.as_bytes().to_vec(),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => repo.all_record_listing()?,
+                    // one listing, so it is answered with the whole listing - under
+                    // the same bound a page has, and refused when it does not fit
+                    // one ([`listing_answer`]).
+                    let request = match after.as_deref() {
+                        Some(after) => ListingRequest::Page {
+                            after: (!after.is_empty()).then_some(after),
+                        },
+                        None => ListingRequest::Whole,
                     };
-                    let body = match after {
-                        Some(after) => {
-                            listing_page(files.iter(), after.as_deref(), LISTING_PAGE_BYTES).0
+                    match listing_answer(&repo, branch.as_deref(), request)? {
+                        // Over HTTP a page and a whole listing are the same bytes: the
+                        // page carries its marker line, and a client that does not page
+                        // reads the names it got.
+                        ListingAnswer::Page(body) | ListingAnswer::Whole(body) => {
+                            Ok(("200 OK", body.into_bytes()))
                         }
-                        None => {
-                            let mut body = String::new();
-                            for relative in files.iter() {
-                                body.push_str(relative);
-                                body.push('\n');
-                            }
-                            body
+                        // A branch the repository does not have is an answer -
+                        // there is nothing of it to list - and not the `500` a
+                        // failed request gets. The body says which "not found"
+                        // this is, so a client can tell it apart from a server
+                        // that does not know `?branch=` at all.
+                        ListingAnswer::MissingBranch => {
+                            Ok(("404 Not Found", BRANCH_NOT_FOUND.as_bytes().to_vec()))
                         }
-                    };
-                    Ok(("200 OK", body.into_bytes()))
+                        ListingAnswer::InvalidBranch(error) => {
+                            Ok(("400 Bad Request", error.into_bytes()))
+                        }
+                        ListingAnswer::TooLarge => {
+                            Ok(("413 Content Too Large", listing_too_large_body()))
+                        }
+                    }
                 }
                 (method, relative) if relative.starts_with("files/") => {
                     let relative = relative.trim_start_matches("files/");
-                    if relative.contains("..")
-                        || !(relative.starts_with("objects/")
-                            || relative.starts_with("symbols/")
-                            || relative.starts_with("commits/")
-                            || relative.starts_with("packs/"))
-                    {
-                        bail!("invalid record path");
-                    }
                     match method {
                         // A listing names the path a record is stored under, and a
                         // repack moves loose records into a pack and removes them -
@@ -920,9 +1079,12 @@ fn route(
                         // serves a packed record through that same path; reading
                         // the loose file alone answers 500 for every record the
                         // branch listing just named.
-                        "GET" => match repo.record_bytes(relative)? {
-                            Some(bytes) => Ok(("200 OK", bytes)),
-                            None => Ok(("404 Not Found", Vec::new())),
+                        "GET" => match record_answer(&repo, relative) {
+                            Ok(Some(bytes)) => Ok(("200 OK", bytes)),
+                            Ok(None) => Ok(("404 Not Found", Vec::new())),
+                            Err(error) => {
+                                Ok(("400 Bad Request", format!("{error:#}").into_bytes()))
+                            }
                         },
                         "PUT" => {
                             // A record written on its own is made reachable by a
@@ -941,7 +1103,7 @@ fn route(
                             // two uploads share must not put them in the same
                             // directory, or one would publish what the other is
                             // still writing.
-                            let area = match sessions.area(&repo, &name) {
+                            let area = match context.sessions.area(&repo, &name) {
                                 Ok(area) => area,
                                 Err(error) => {
                                     return Ok((
@@ -950,7 +1112,11 @@ fn route(
                                     ));
                                 }
                             };
-                            if let Err(error) = repo.stage_incoming(&area, relative, &request.body)
+                            if !valid_record_path(relative) {
+                                return Ok(("400 Bad Request", b"invalid record path".to_vec()));
+                            }
+                            if let Err(error) =
+                                repo.stage_incoming(&area, relative, request.body.as_bytes())
                             {
                                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                             }
@@ -963,6 +1129,241 @@ fn route(
             }
         }
     }
+}
+
+/// The message a client gets for a listing it asked for whole and does not fit.
+///
+/// The same body over both transports, because the answer is the same: a listing whose
+/// size is the repository's size is what paging exists to avoid, and the client that
+/// asked for it has to ask page by page instead.
+fn listing_too_large_body() -> Vec<u8> {
+    format!(
+        "the record listing is larger than {LISTING_PAGE_BYTES} bytes; read it a page at a time"
+    )
+    .into_bytes()
+}
+
+/// One push, from the records a client uploaded to the refs it asks to move.
+///
+/// This is the one implementation of "commit a push", and the four commands that carry
+/// one use it: HTTP `PUT refs` (records uploaded one at a time) and `POST /push` (one
+/// bundle), stdio `REFSET` and `BUNDLE`. A transport decodes what the client sent into
+/// this value and encodes the answer; how a push is committed - what is published, when
+/// the refs move, what is repacked - is not a transport's business, because every copy of
+/// it was a place where a rule could differ (a transaction on one transport and one ref
+/// at a time on another, a `409` on one and a plain error on the other).
+struct Push {
+    /// The area this push staged its records in; `None` for a push whose records
+    /// arrived in separate record writes.
+    session: Option<PushSession>,
+    /// One ref update per ref the client asked to move.
+    updates: Vec<RefUpdate>,
+    /// What the repack this push leaves behind is logged as having followed.
+    what: &'static str,
+}
+
+impl Push {
+    fn new(session: Option<PushSession>, updates: Vec<RefUpdate>, what: &'static str) -> Self {
+        Self {
+            session,
+            updates,
+            what,
+        }
+    }
+
+    /// Publish what the session staged, move the refs, and repack.
+    ///
+    /// The records a push published become reachable only when the refs move, so the two
+    /// steps are one critical section: see [`Repository::write_guard`]. A record the
+    /// bundle is not allowed to store refuses the push the same way a refused ref update
+    /// does - the push as a whole did not happen - and the session is given up either
+    /// way: published on success, dropped on failure.
+    fn commit(self, repo: &Repository) -> Result<()> {
+        let result = {
+            let _records = repo.write_guard()?;
+            let published = match &self.session {
+                Some(session) => repo.publish_incoming(&session.area).map(|_| ()),
+                None => Ok(()),
+            };
+            published.and_then(|()| repo.update_refs_transaction(&self.updates))
+        };
+        drop(self.session);
+        result?;
+        repack_quiet(repo, self.what);
+        Ok(())
+    }
+}
+
+/// Refuse a push that moves a branch only the admin token may move.
+///
+/// Protected branches are one rule of the server, checked once for every push that
+/// arrives with refs rather than once per command that carries one.
+fn check_protected(updates: &[RefUpdate], protected: &[String], admin: bool) -> Result<()> {
+    if admin {
+        return Ok(());
+    }
+    for (name, ..) in updates {
+        let Some(branch) = name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if protected.iter().any(|protected| protected == branch) {
+            bail!("{PROTECTED_REFUSAL}");
+        }
+    }
+    Ok(())
+}
+
+/// What a refused protected-branch push says, over both transports.
+const PROTECTED_REFUSAL: &str = "protected branch requires admin token";
+
+/// The ref commands of a bundle, as the updates the push carries.
+///
+/// A bundle's branch name becomes a ref path under `.arche`, exactly like a ref line's,
+/// so it is checked here - where a push is built - for every command that carries one.
+fn push_updates(bundle: &PushBundle) -> Result<Vec<RefUpdate>> {
+    bundle
+        .refs
+        .iter()
+        .map(|command| {
+            validate_branch_name(&command.branch)
+                .with_context(|| format!("invalid branch name {}", command.branch))?;
+            Ok((
+                format!("refs/heads/{}", command.branch),
+                (!command.expected.is_zero()).then_some(command.expected),
+                command.new,
+                command.force,
+            ))
+        })
+        .collect()
+}
+
+/// Stage the records of `bundle` in `session`, under the paths a record is stored
+/// under.
+///
+/// One implementation for the two transports that carry a bundle: what a bundle record
+/// is stored as is a property of the record format, not of the wire it arrived over.
+fn stage_bundle(session: &PushSession, bundle: &PushBundle) -> Result<()> {
+    for record in &bundle.records {
+        let (relative, bytes) = bundle_record(record)?;
+        session.stage(&relative, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The refs this repository names, one line per branch: `<branch>\t<hash>`.
+///
+/// The one implementation of the ref listing: HTTP answers it as the body, stdio adds
+/// its `END` line to it.
+fn ref_listing(repo: &Repository) -> Result<String> {
+    // One read per ref, and a branch another client deletes while the listing is made
+    // is a branch this listing does not have: see `Repository::branch_refs`.
+    let mut body = String::new();
+    for (branch, hash) in repo.branch_refs()? {
+        body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
+    }
+    Ok(body)
+}
+
+/// What one record-listing request asks for.
+#[derive(Debug, Clone, Copy)]
+enum ListingRequest<'a> {
+    /// One page of the listing: the names after the cursor (`None` for the first page),
+    /// and the marker that says whether the listing goes on.
+    Page { after: Option<&'a str> },
+    /// The whole listing, as a client that does not page reads it.
+    Whole,
+}
+
+/// The answer to one record-listing request.
+enum ListingAnswer {
+    /// One page: the names of it, then the marker line that says whether the listing
+    /// goes on ([`listing_page`]). The page is the whole answer, marker included, so
+    /// nothing after it belongs to it.
+    Page(String),
+    /// The whole listing: every name, and nothing after them. The transport frames it
+    /// (stdio ends it with `END`), because a client that reads a whole listing expects
+    /// to see the end of it.
+    Whole(String),
+    /// This repository has no such branch: there is nothing of it to list.
+    MissingBranch,
+    /// The branch name of the request is not one a repository can have.
+    InvalidBranch(String),
+    /// The request asked for the whole listing and it does not fit one answer.
+    TooLarge,
+}
+
+/// The one implementation of a record listing.
+///
+/// Both transports and all four commands that read a listing go through this: HTTP
+/// `GET /files` (a page when the client names a cursor, the whole listing when it does
+/// not) and stdio `PAGELIST` and `LIST`.
+///
+/// A listing names every record a repository can serve, so its size is the repository's
+/// and not the answer's: every answer here is bounded by [`LISTING_PAGE_BYTES`]. A page
+/// is cut from the shared listing ([`crate::listing`]), and a whole listing is answered
+/// only while it fits the same budget - the form exists for a client that does not page,
+/// and a listing that does not fit it is refused instead of being held and sent, so that
+/// no answer (on either transport) is bounded by the repository.
+fn listing_answer(
+    repo: &Repository,
+    branch: Option<&str>,
+    request: ListingRequest<'_>,
+) -> Result<ListingAnswer> {
+    listing_with(repo, branch, request, LISTING_PAGE_BYTES)
+}
+
+/// [`listing_answer`] under a budget the caller chooses, so a test can fill one.
+fn listing_with(
+    repo: &Repository,
+    branch: Option<&str>,
+    request: ListingRequest<'_>,
+    budget: usize,
+) -> Result<ListingAnswer> {
+    // A branch name is a path segment of a ref and a value that crossed the wire, so it
+    // is checked once here, for every transport that asks about one.
+    let branch = match branch.filter(|branch| !branch.is_empty()) {
+        Some(branch) => match validate_branch_name(branch) {
+            Ok(()) => Some(branch),
+            Err(error) => return Ok(ListingAnswer::InvalidBranch(format!("{error:#}"))),
+        },
+        None => None,
+    };
+    // The listing reads the branch itself and says so, so a branch another client
+    // deletes while the ref listing was made cannot turn into a failed request here.
+    let listing = match branch {
+        Some(branch) => match repo.branch_record_listing(branch)? {
+            Some(listing) => listing,
+            None => return Ok(ListingAnswer::MissingBranch),
+        },
+        None => repo.all_record_listing()?,
+    };
+    match request {
+        ListingRequest::Page { after } => Ok(ListingAnswer::Page(
+            listing_page(listing.iter(), after, budget).0,
+        )),
+        ListingRequest::Whole => {
+            let mut body = String::new();
+            for name in listing.iter() {
+                if body.len() + name.len() + 1 > budget {
+                    return Ok(ListingAnswer::TooLarge);
+                }
+                body.push_str(name);
+                body.push('\n');
+            }
+            Ok(ListingAnswer::Whole(body))
+        }
+    }
+}
+
+/// One record's bytes, or `None` when this repository does not have that name.
+///
+/// The name comes from the other end, and it is the last place before it becomes a path
+/// under `.arche`: checked here, once, for both transports.
+fn record_answer(repo: &Repository, relative: &str) -> Result<Option<Vec<u8>>> {
+    if !valid_record_path(relative) {
+        bail!("invalid record path");
+    }
+    repo.record_bytes(relative)
 }
 
 /// The `branch` and `after` a record listing was asked with, decoded.
@@ -1008,7 +1409,11 @@ fn push_id(path: &str) -> Option<String> {
 /// A bundle comes from a client, so both are checked before they become a path
 /// under the repository: the hash names the file, and an object payload carries
 /// the prefix its loose record is stored with.
-fn bundle_record(record: &PackRecord) -> Result<(String, Vec<u8>)> {
+///
+/// The bytes are borrowed from the record unless the record's own form has to be
+/// prefixed (an object payload), so staging a bundle does not copy every record a
+/// second time: the bundle it was decoded from already owns them.
+fn bundle_record<'a>(record: &'a PackRecord) -> Result<(String, Cow<'a, [u8]>)> {
     if record.hash.is_zero() {
         bail!("bundle contains a zero hash");
     }
@@ -1025,9 +1430,9 @@ fn bundle_record(record: &PackRecord) -> Result<(String, Vec<u8>)> {
         }
         let mut bytes = b"DSO2".to_vec();
         bytes.extend_from_slice(&record.payload);
-        bytes
+        Cow::Owned(bytes)
     } else {
-        record.payload.clone()
+        Cow::Borrowed(record.payload.as_slice())
     };
     Ok((relative, bytes))
 }
@@ -1138,40 +1543,74 @@ fn read_declared(input: &mut impl Read, declared: &str, limit: usize) -> Result<
 /// returned once the block ends. `None` means the client closed the session before
 /// `END`.
 fn read_refset(input: &mut impl BufRead) -> Result<Option<Vec<RefUpdate>>> {
-    let mut updates = Vec::new();
-    let mut refusal: Option<anyhow::Error> = None;
+    let mut refs = RefUpdates::default();
     loop {
         let line = match read_line_bounded(input, MAX_REF_LINE)? {
             StdioLine::End => return Ok(None),
             StdioLine::TooLong => {
-                refusal
-                    .get_or_insert_with(|| anyhow!("ref line is longer than {MAX_REF_LINE} bytes"));
+                refs.too_long();
                 continue;
             }
             StdioLine::Line(line) => line,
         };
         let line = line.trim_end_matches('\r');
         if line == "END" {
-            return match refusal {
-                Some(error) => Err(error),
-                None => Ok(Some(updates)),
-            };
+            return refs.finish().map(Some);
         }
-        if refusal.is_some() {
-            continue;
+        refs.line(line);
+    }
+}
+
+/// The ref updates one push asks for, as the lines of it make them.
+///
+/// Both transports read ref lines - HTTP `PUT refs` out of its body, stdio `REFSET` out
+/// of its block - and both have to judge every line the same way: skip what is not a ref
+/// line at all, refuse what is not a valid one, and bound how long a line and how many
+/// updates one push may carry. That judgement is here, once, so the two transports cannot
+/// disagree about which pushes they accept.
+#[derive(Default)]
+struct RefUpdates {
+    updates: Vec<RefUpdate>,
+    refusal: Option<anyhow::Error>,
+}
+
+impl RefUpdates {
+    /// Take one line of a push.
+    fn line(&mut self, line: &str) {
+        if self.refusal.is_some() {
+            return;
+        }
+        // A line is as bounded as a command line is: the block of one push is held in
+        // memory until the refs are checked, so one line may not choose the allocation.
+        if line.len() > MAX_REF_LINE {
+            return self.too_long();
         }
         let fields = line.split('\t').collect::<Vec<_>>();
         if fields.len() < 3 {
-            continue;
+            return;
         }
         match ref_update(&fields) {
-            Ok(update) if updates.len() < MAX_REF_UPDATES => updates.push(update),
+            Ok(update) if self.updates.len() < MAX_REF_UPDATES => self.updates.push(update),
             Ok(_) => {
-                refusal = Some(anyhow!(
-                    "REFSET carries more than {MAX_REF_UPDATES} updates"
+                self.refusal = Some(anyhow!(
+                    "a push carries more than {MAX_REF_UPDATES} ref updates"
                 ))
             }
-            Err(error) => refusal = Some(error),
+            Err(error) => self.refusal = Some(error),
+        }
+    }
+
+    /// Note a line the transport refused to read at all.
+    fn too_long(&mut self) {
+        self.refusal
+            .get_or_insert_with(|| anyhow!("ref line is longer than {MAX_REF_LINE} bytes"));
+    }
+
+    /// The refs of this push, or the reason it is refused.
+    fn finish(self) -> Result<Vec<RefUpdate>> {
+        match self.refusal {
+            Some(error) => Err(error),
+            None => Ok(self.updates),
         }
     }
 }
@@ -1200,7 +1639,7 @@ fn run_stdio(root: &Path) -> Result<()> {
         };
         let line = line.trim_end_matches('\r');
         if let Some(declared) = line.strip_prefix("BUNDLE ") {
-            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+            let bytes = match read_declared(&mut input, declared, Body::Bundle.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     // The declared length frames the rest of the stream, so a
@@ -1211,37 +1650,17 @@ fn run_stdio(root: &Path) -> Result<()> {
             };
             let result = (|| -> Result<()> {
                 let bundle = decode_bundle(&bytes)?;
+                let updates = push_updates(&bundle)?;
                 // The bundle lands in a session of its own, so a bundle that fails
                 // half-way gives the records it wrote up instead of leaving them
-                // in `incoming/`.
+                // in `incoming/`. Committing it - publishing the records and
+                // moving the refs under one guard - is the same step HTTP takes.
                 let session = PushSession::open(&repo)?;
-                for record in &bundle.records {
-                    let (relative, bytes) = bundle_record(record)?;
-                    session.stage(&relative, &bytes)?;
-                }
-                let updates = bundle
-                    .refs
-                    .iter()
-                    .map(|command| {
-                        (
-                            format!("refs/heads/{}", command.branch),
-                            (!command.expected.is_zero()).then_some(command.expected),
-                            command.new,
-                            command.force,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                // Publishing the bundle and moving the refs is one critical
-                // section for collection: see `Repository::write_guard`.
-                let _records = repo.write_guard()?;
-                repo.publish_incoming(&session.area)?;
-                repo.update_refs_transaction(&updates)
+                stage_bundle(&session, &bundle)?;
+                Push::new(Some(session), updates, "SSH bundle push").commit(&repo)
             })();
             match result {
-                Ok(()) => {
-                    repack_quiet(&repo, "SSH bundle push");
-                    output.write_all(b"OK\n")?;
-                }
+                Ok(()) => output.write_all(b"OK\n")?,
                 Err(error) => {
                     eprintln!("{error:#}");
                     write_error(&mut output, &error)?;
@@ -1259,7 +1678,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(&bytes)?;
             output.flush()?;
         } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
-            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+            let bytes = match read_declared(&mut input, declared, Body::Comments.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     write_error(&mut output, &error)?;
@@ -1271,89 +1690,53 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(&merged)?;
             output.flush()?;
         } else if line == "REFS" {
-            let mut body = String::new();
-            // As over HTTP: one read per ref, tolerant of a branch that is deleted
-            // while the listing is made.
-            for (branch, hash) in repo.branch_refs()? {
-                body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
-            }
+            // The same listing HTTP answers as its body; only the `END` line, the
+            // frame every stdio command ends with, belongs to this transport.
+            let mut body = ref_listing(&repo)?;
             body.push_str("END\n");
             output.write_all(body.as_bytes())?;
             output.flush()?;
         } else if let Some(rest) = line.strip_prefix("PAGELIST\t") {
-            // One page of the record listing: the names after a cursor, and
-            // whether the listing goes on. A listing names every record this
-            // repository holds, so its size belongs to the repository and not to
-            // one response: see `LISTING_PAGE_BYTES`.
+            // One page of the record listing: the names after a cursor, and whether
+            // the listing goes on - the answer HTTP gives to `?after=`, from the
+            // same implementation ([`listing_answer`]).
             let (branch, after) = rest.split_once('\t').unwrap_or((rest, ""));
-            let after = (!after.is_empty()).then_some(after);
-            let files = if branch.is_empty() {
-                match repo.all_record_listing() {
-                    Ok(files) => files,
-                    Err(error) => {
-                        write_error(&mut output, &error)?;
-                        output.flush()?;
-                        continue;
-                    }
-                }
-            } else {
-                if let Err(error) = validate_branch_name(branch) {
+            let answer = match listing_answer(
+                &repo,
+                (!branch.is_empty()).then_some(branch),
+                ListingRequest::Page {
+                    after: (!after.is_empty()).then_some(after),
+                },
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
                     write_error(&mut output, &error)?;
                     output.flush()?;
                     continue;
                 }
-                // The listing reads the branch itself: a branch that is gone is
-                // this answer and not a failed request, and reading it once means a
-                // branch another client deletes in between cannot turn into one.
-                match repo.branch_record_listing(branch) {
-                    Ok(Some(files)) => files,
-                    Ok(None) => {
-                        writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
-                        output.flush()?;
-                        continue;
-                    }
-                    Err(error) => {
-                        write_error(&mut output, &error)?;
-                        output.flush()?;
-                        continue;
-                    }
+            };
+            write_listing(&mut output, answer)?;
+            output.flush()?;
+        } else if line == "LIST" || line.starts_with("LIST ") {
+            // The whole listing, for a client that does not page. It goes through the
+            // same implementation as `PAGELIST` and HTTP's `GET /files`, and is
+            // answered only while it fits one answer's budget: a listing whose size is
+            // the repository's size is what paging exists to avoid, and a client that
+            // is told so has to ask page by page.
+            let branch = line.strip_prefix("LIST ").map(str::trim);
+            let answer = match listing_answer(
+                &repo,
+                branch.filter(|branch| !branch.is_empty()),
+                ListingRequest::Whole,
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    write_error(&mut output, &error)?;
+                    output.flush()?;
+                    continue;
                 }
             };
-            let (body, _) = listing_page(files.iter(), after, LISTING_PAGE_BYTES);
-            output.write_all(body.as_bytes())?;
-            output.flush()?;
-        } else if let Some(branch) = line.strip_prefix("LIST ") {
-            let branch = branch.trim();
-            if let Err(error) = validate_branch_name(branch) {
-                write_error(&mut output, &error)?;
-                output.flush()?;
-                continue;
-            }
-            // As `PAGELIST`: the answer HTTP gives as well - no such branch is not
-            // a failure, and the client has to be able to tell it from a server
-            // that does not know `LIST <branch>`.
-            match repo.branch_record_listing(branch) {
-                Ok(Some(files)) => {
-                    let mut body = String::new();
-                    for relative in files.iter() {
-                        body.push_str(relative);
-                        body.push('\n');
-                    }
-                    body.push_str("END\n");
-                    output.write_all(body.as_bytes())?;
-                }
-                Ok(None) => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
-                Err(error) => write_error(&mut output, &error)?,
-            }
-            output.flush()?;
-        } else if line == "LIST" {
-            let mut body = String::new();
-            for relative in repo.all_record_files()? {
-                body.push_str(&relative);
-                body.push('\n');
-            }
-            body.push_str("END\n");
-            output.write_all(body.as_bytes())?;
+            write_listing(&mut output, answer)?;
             output.flush()?;
         } else if line == "SOURCE" {
             let url = repo.source_url().unwrap_or_default();
@@ -1361,15 +1744,20 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(url.as_bytes())?;
             output.flush()?;
         } else if let Some(relative) = line.strip_prefix("GET ") {
-            if !valid_record_path(relative) {
-                writeln!(output, "ERR invalid record path")?;
-                output.flush()?;
-                continue;
-            }
-            let Some(bytes) = repo.record_bytes(relative)? else {
-                writeln!(output, "ERR record not found")?;
-                output.flush()?;
-                continue;
+            // `record_answer` is the read HTTP's `GET files/<record>` makes as well:
+            // the name is checked once, for both transports.
+            let bytes = match record_answer(&repo, relative) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    writeln!(output, "ERR record not found")?;
+                    output.flush()?;
+                    continue;
+                }
+                Err(error) => {
+                    write_error(&mut output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
             };
             writeln!(output, "OK {}", bytes.len())?;
             output.write_all(&bytes)?;
@@ -1382,7 +1770,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             };
             // The payload is read before anything else is decided about it, so the
             // stream stays in step with the client whatever the answer is.
-            let bytes = match read_declared(&mut input, declared, MAX_REQUEST_BODY) {
+            let bytes = match read_declared(&mut input, declared, Body::Record.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     write_error(&mut output, &error)?;
@@ -1423,29 +1811,14 @@ fn run_stdio(root: &Path) -> Result<()> {
                     continue;
                 }
             };
-            let area = session.as_ref().map(|session| session.area.clone());
-            let result = {
-                let _records = repo.write_guard()?;
-                let published = match &area {
-                    Some(area) => repo.publish_incoming(area).map(|_| ()),
-                    None => Ok(()),
-                };
-                // One `REFSET` is one ref update, exactly like the `PUT refs` and
-                // `BUNDLE` a push uses: all of the block or none of it, with the
-                // journal that makes a half-written update recoverable. Applying
-                // the refs one at a time would leave a client whose second ref was
-                // refused with a remote that moved its first one and no way to
-                // learn which.
-                published.and_then(|()| repo.update_refs_transaction(&updates))
-            };
-            // The staging area is done with either way: published on success,
-            // dropped on failure.
-            session = None;
-            match result {
-                Ok(()) => {
-                    repack_quiet(&repo, "SSH ref push");
-                    output.write_all(b"OK\n")?;
-                }
+            // One `REFSET` is one push: all of the block or none of it, with the
+            // records staged before it, through the same commit the HTTP commands
+            // and `BUNDLE` take ([`Push::commit`]). Applying the refs one at a time
+            // would leave a client whose second ref was refused with a remote that
+            // moved its first one and no way to learn which.
+            let push = Push::new(session.take(), updates, "SSH ref push");
+            match push.commit(&repo) {
+                Ok(()) => output.write_all(b"OK\n")?,
                 Err(error) => {
                     eprintln!("{error:#}");
                     write_error(&mut output, &error)?;
@@ -1490,6 +1863,64 @@ mod tests {
         assert!(!path.exists(), "the abandoned area was kept");
         assert!(!lease.exists(), "the abandoned lease was kept");
         assert!(sessions.lock().is_empty(), "the session was kept");
+    }
+
+    /// The whole-listing form is answered only while it fits one answer's budget, and
+    /// the page form answers the same names under the same budget: a listing whose size
+    /// is the repository's size is the one thing an answer must not be, so a client that
+    /// asks for it whole is refused and told to page instead of being sent it.
+    #[test]
+    fn a_listing_that_does_not_fit_one_answer_is_refused_whole() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("a symbol a listing names").unwrap();
+
+        let whole = listing_with(&repo, None, ListingRequest::Whole, 1).unwrap();
+        assert!(
+            matches!(whole, ListingAnswer::TooLarge),
+            "a listing larger than the budget was answered whole"
+        );
+
+        // The same listing, asked for one page at a time, is answered under the same
+        // budget: a page always carries at least one name, and the cursor moves.
+        let page = listing_with(&repo, None, ListingRequest::Page { after: None }, 1).unwrap();
+        let ListingAnswer::Page(body) = page else {
+            panic!("a page was not answered as one");
+        };
+        assert!(body.starts_with("commits/"), "{body:?}");
+        assert!(body.contains("\nMORE commits/"), "{body:?}");
+    }
+
+    /// A push is committed in one place, and both transports reach it: the HTTP and
+    /// stdio commands differ in what they decode, not in what they do. The test that
+    /// pins the shared step is the value it builds - one ref update per ref the client
+    /// asked for, refused when it names more than a push may carry.
+    #[test]
+    fn a_push_is_as_many_refs_as_the_client_named_and_no_more() {
+        let zero = "0".repeat(64);
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        let mut refs = RefUpdates::default();
+        refs.line(&format!("main\t{zero}\t{first}\t0"));
+        refs.line("not a ref line");
+        // A non-zero expectation is the value the client last saw the ref at.
+        refs.line(&format!("feature/x\t{first}\t{second}\t1"));
+        let updates = refs.finish().unwrap();
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(updates[0].0, "refs/heads/main");
+        assert_eq!(updates[0].1, None, "a zero expectation is no expectation");
+        assert!(updates[1].1.is_some());
+        assert!(updates[1].3, "the force flag was lost");
+
+        let mut too_many = RefUpdates::default();
+        let line = format!("main\t{zero}\t{first}\t0");
+        for _ in 0..=MAX_REF_UPDATES {
+            too_many.line(&line);
+        }
+        assert!(
+            too_many.finish().is_err(),
+            "a push carried more ref updates than one push may"
+        );
     }
 
     /// The area a live session stages into is not reaped: the deadline is about

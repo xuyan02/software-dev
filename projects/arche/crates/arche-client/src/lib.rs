@@ -1776,7 +1776,7 @@ fn listed_tip(refs: &[(String, CommitHash)], branch: &str) -> Option<CommitHash>
 /// Whether the branch a record listing was scoped to moved under its walk.
 ///
 /// A branch-scoped listing is computed from the branch's tip
-/// (`Repository::branch_record_files` names the commits the branch reaches and the
+/// (`Repository::branch_record_listing` names the commits the branch reaches and the
 /// objects of their snapshots), and it is answered one page at a time: the client
 /// asks for the names after a place in it ([`next_listing_cursor`]), and each answer
 /// is computed from the remote as it is then. The pages therefore form one listing
@@ -1791,7 +1791,7 @@ fn listed_tip(refs: &[(String, CommitHash)], branch: &str) -> Option<CommitHash>
 ///
 /// The listing of every record is deliberately not compared this way, because it is
 /// not computed from the refs: it is computed from the record trees
-/// (`Repository::all_record_files`) and names every record the remote holds. A branch
+/// (`Repository::all_record_listing`) and names every record the remote holds. A branch
 /// that appears or is fast-forwarded under such a walk takes nothing away from it:
 /// every name the listing had is still listed, and the pages that carry them are
 /// still read. The records a collection pass takes are the ones no ref reaches any
@@ -2972,7 +2972,7 @@ mod tests {
 
     /// What a pull decides before it reads a listing is only whether the remote has
     /// the branch at all; everything else - which of its records are here - is
-    /// answered by walking that branch's listing (`Repository::branch_record_files`
+    /// answered by walking that branch's listing (`Repository::branch_record_listing`
     /// names every commit of the chain and every object of their snapshots), one stat
     /// per name, asking only for what is missing. A judgement taken before the
     /// listing cannot answer for that set: walking the history instead decodes every

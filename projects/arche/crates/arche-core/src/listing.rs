@@ -143,12 +143,6 @@ impl RecordListing {
     pub fn contains(&self, name: &str) -> bool {
         self.iter().any(|listed| listed == name)
     }
-
-    /// The names as one owned sequence, for a caller that keeps a listing of its own
-    /// ([`Repository::all_record_files`]).
-    pub fn to_vec(&self) -> Vec<String> {
-        self.iter().map(str::to_owned).collect()
-    }
 }
 
 /// Which names one cache entry holds.

@@ -998,6 +998,51 @@ impl Reachable {
     }
 }
 
+/// The changes one pass makes to the record set, recorded as one change.
+///
+/// A pass - a publication of a staging area ([`Repository::publish_incoming`]), a
+/// repack ([`Repository::repack`]), a collection pass ([`Repository::gc`]) - moves
+/// many records, and each of them is a name a listing has to see. What the version
+/// has to answer is only whether it differs from the one a listing was computed at
+/// ([`crate::records`]), so the pass records one change when it settles instead of one
+/// per record: a push of ten thousand records otherwise pays a file open, a stat and a
+/// write for every one of them, and the record set's version file grows with every
+/// record the repository ever moved.
+///
+/// The pass notes the change as it goes ([`Self::note`]) and hands its own outcome to
+/// [`Self::settle`]: the records a pass that stopped half-way already moved are on
+/// disk either way, so a failed pass records its change too.
+pub struct RecordChanges<'a> {
+    repo: &'a Repository,
+    changed: bool,
+}
+
+impl<'a> RecordChanges<'a> {
+    /// Start counting the changes of one pass over `repo`.
+    pub fn new(repo: &'a Repository) -> Self {
+        Self {
+            repo,
+            changed: false,
+        }
+    }
+
+    /// Note that the pass wrote, moved or removed a record.
+    pub fn note(&mut self) {
+        self.changed = true;
+    }
+
+    /// Record the changes this pass made, and answer the pass's own outcome.
+    ///
+    /// One write of the version, whatever the number of records the pass moved; a pass
+    /// that changed nothing writes nothing.
+    pub fn settle<T>(self, outcome: Result<T>) -> Result<T> {
+        if self.changed {
+            self.repo.records_changed()?;
+        }
+        outcome
+    }
+}
+
 impl Repository {
     /// A repository whose stores point at `dir`, with no history.
     ///
@@ -1230,6 +1275,10 @@ impl Repository {
     /// repository calls it as well (`arche-client`). What the version is, and why
     /// the record trees cannot answer it themselves, is the subject of
     /// [`crate::records`].
+    ///
+    /// One call is one change, however many records the operation behind it moved: a
+    /// pass over many records ([`RecordChanges`]) records its changes once, when it
+    /// settles.
     pub fn records_changed(&self) -> Result<()> {
         crate::records::changed(&self.dir)
     }
@@ -1338,18 +1387,9 @@ impl Repository {
     ///
     /// The listing itself lives in [`crate::listing`], together with the version it
     /// is computed for: a transfer reads it one page at a time, and every page is a
-    /// slice of the same answer ([`Self::branch_record_listing`]).
-    pub fn branch_record_files(&self, branch: &str) -> Result<Option<Vec<String>>> {
-        Ok(self
-            .branch_record_listing(branch)?
-            .map(|names| names.to_vec()))
-    }
-
-    /// Transferable record paths needed by one branch, shared rather than copied.
-    ///
-    /// This is what a server answering one page of a listing uses: the pages of one
-    /// listing are slices of the same [`crate::listing::RecordListing`], so serving `n`
-    /// pages costs one walk of the branch ([`crate::listing`]).
+    /// slice of the same answer. That shared answer is the only form a listing has -
+    /// there is no owned copy of it ([`crate::listing::RecordListing`]) - so a caller
+    /// that keeps one cannot turn a listing back into "one `Vec` of every name".
     pub fn branch_record_listing(
         &self,
         branch: &str,
@@ -1361,12 +1401,9 @@ impl Repository {
     /// asked for.
     ///
     /// See [`crate::listing`] for what is listed and for the version the answer is
-    /// computed for.
-    pub fn all_record_files(&self) -> Result<Vec<String>> {
-        Ok(self.all_record_listing()?.to_vec())
-    }
-
-    /// Every record this repository can serve, shared rather than copied.
+    /// computed for; the answer is shared rather than copied, because an answer that
+    /// names every record of a repository is the repository's size, and a copy of it
+    /// is another allocation of that size ([`crate::listing::RecordListing`]).
     pub fn all_record_listing(&self) -> Result<Arc<crate::listing::RecordListing>> {
         crate::listing::all(self)
     }
@@ -1690,113 +1727,123 @@ impl Repository {
             return Ok(0);
         }
         let _write = self.write_guard()?;
-        let mut plan = Vec::new();
-        for path in list_files(&incoming)? {
-            let mut relative = path
-                .strip_prefix(&incoming)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !valid_record_path(&relative) {
-                bail!("invalid incoming record {relative}");
-            }
-            let (kind, mut hash) = record_path_name(&relative)?;
-            // A record of a snapshot is small enough to be read and checked as it
-            // is. A pack is a container - far too large to hold in memory for a
-            // check - so its shape is checked, and the name it earns is read from
-            // the record set inside it.
-            let bytes = if kind == PackKind::Pack {
-                crate::pack::check_file(&path).with_context(|| {
-                    format!("incoming record {relative} is not a pack this build can read")
-                })?;
-                // A pack, like every other record, is stored under the hash of what
-                // it holds - here the record set inside it. A pack that arrived
-                // under another name is stored under the name its records earn: a
-                // version that appended to a pack without renaming, or a sender
-                // that picked the name, cannot make this repository serve a name
-                // that describes other records, and the records themselves are not
-                // lost over it.
-                let named = crate::pack::stored_name(&path).with_context(|| {
-                    format!("incoming record {relative}: read the records it holds")
-                })?;
-                if named != hash {
-                    relative = format!("packs/{}.pack", named.to_hex());
-                    hash = named;
+        let mut changes = RecordChanges::new(self);
+        let outcome = (|| -> Result<usize> {
+            let mut plan = Vec::new();
+            for path in list_files(&incoming)? {
+                let mut relative = path
+                    .strip_prefix(&incoming)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !valid_record_path(&relative) {
+                    bail!("invalid incoming record {relative}");
                 }
-                None
-            } else {
-                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-                check_record_content(kind, hash, &bytes).with_context(|| {
+                let (kind, mut hash) = record_path_name(&relative)?;
+                // A record of a snapshot is small enough to be read and checked as it
+                // is. A pack is a container - far too large to hold in memory for a
+                // check - so its shape is checked, and the name it earns is read from
+                // the record set inside it.
+                let bytes =
+                    if kind == PackKind::Pack {
+                        crate::pack::check_file(&path).with_context(|| {
+                            format!("incoming record {relative} is not a pack this build can read")
+                        })?;
+                        // A pack, like every other record, is stored under the hash of what
+                        // it holds - here the record set inside it. A pack that arrived
+                        // under another name is stored under the name its records earn: a
+                        // version that appended to a pack without renaming, or a sender
+                        // that picked the name, cannot make this repository serve a name
+                        // that describes other records, and the records themselves are not
+                        // lost over it.
+                        let named = crate::pack::stored_name(&path).with_context(|| {
+                            format!("incoming record {relative}: read the records it holds")
+                        })?;
+                        if named != hash {
+                            relative = format!("packs/{}.pack", named.to_hex());
+                            hash = named;
+                        }
+                        None
+                    } else {
+                        let bytes =
+                            fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                        check_record_content(kind, hash, &bytes).with_context(|| {
                     format!("incoming record {relative} is not the content its name is the hash of")
                 })?;
-                Some(bytes)
-            };
-            let target = self.dir.join(&relative);
-            let replace = match &bytes {
-                // What this repository already stores under the name settles the
-                // move: identical bytes are already published, and a served record is
-                // never swapped for different ones.
-                Some(bytes) => match self.stored_record(kind, hash)? {
-                    Some(stored) if stored == *bytes => false,
-                    Some(stored) => {
-                        if check_record_content(kind, hash, &stored).is_ok() {
-                            // Two contents under one name mean that one of them is
-                            // not what the name says; the copy that is here is the
-                            // one that works, so the transfer that brought the other
-                            // is refused rather than allowed to overwrite it.
-                            bail!(
-                                "incoming record {relative} would replace a record this repository serves with different bytes"
-                            );
+                        Some(bytes)
+                    };
+                let target = self.dir.join(&relative);
+                let replace = match &bytes {
+                    // What this repository already stores under the name settles the
+                    // move: identical bytes are already published, and a served record is
+                    // never swapped for different ones.
+                    Some(bytes) => match self.stored_record(kind, hash)? {
+                        Some(stored) if stored == *bytes => false,
+                        Some(stored) => {
+                            if check_record_content(kind, hash, &stored).is_ok() {
+                                // Two contents under one name mean that one of them is
+                                // not what the name says; the copy that is here is the
+                                // one that works, so the transfer that brought the other
+                                // is refused rather than allowed to overwrite it.
+                                bail!(
+                                    "incoming record {relative} would replace a record this repository serves with different bytes"
+                                );
+                            }
+                            // What is stored cannot be served at all - it is not what
+                            // its name says - so the checked copy repairs it instead of
+                            // replacing content that worked.
+                            true
                         }
-                        // What is stored cannot be served at all - it is not what
-                        // its name says - so the checked copy repairs it instead of
-                        // replacing content that worked.
-                        true
+                        None => true,
+                    },
+                    None => {
+                        if !target.is_file() {
+                            true
+                        } else if crate::util::files_equal(&path, &target)? {
+                            false
+                        } else if crate::pack::stored_name(&target)
+                            .is_ok_and(|stored| stored == hash)
+                        {
+                            // The pack stored under the name holds exactly the records
+                            // the name stands for; how its bytes are laid out - what the
+                            // pack was appended to, in which order - is not what a pack
+                            // name says.
+                            false
+                        } else if crate::pack::check_file(&target).is_ok() {
+                            // The file under this name does not hold the records the
+                            // name spells - a pack written by a version that appended to
+                            // it without renaming. It keeps what it holds under the name
+                            // that content earns, and this name is left free for the pack
+                            // that arrived with the right one.
+                            self.name_pack(&target, &mut changes)?;
+                            !target.is_file()
+                        } else {
+                            true
+                        }
                     }
-                    None => true,
-                },
-                None => {
-                    if !target.is_file() {
-                        true
-                    } else if crate::util::files_equal(&path, &target)? {
-                        false
-                    } else if crate::pack::stored_name(&target).is_ok_and(|stored| stored == hash) {
-                        // The pack stored under the name holds exactly the records
-                        // the name stands for; how its bytes are laid out - what the
-                        // pack was appended to, in which order - is not what a pack
-                        // name says.
-                        false
-                    } else if crate::pack::check_file(&target).is_ok() {
-                        // The file under this name does not hold the records the
-                        // name spells - a pack written by a version that appended to
-                        // it without renaming. It keeps what it holds under the name
-                        // that content earns, and this name is left free for the pack
-                        // that arrived with the right one.
-                        self.name_pack(&target)?;
-                        !target.is_file()
-                    } else {
-                        true
-                    }
+                };
+                if replace {
+                    plan.push((path, target));
                 }
-            };
-            if replace {
-                plan.push((path, target));
             }
-        }
-        let mut count = 0;
-        for (path, target) in plan {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+            let mut count = 0;
+            for (path, target) in plan {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&path, &target)?;
+                // Every record that lands is one a listing has to name from now on, and
+                // the directory it landed in already existed in most cases: the record
+                // set's version is what says a listing computed before it is stale
+                // ([`crate::records`]). It moves once for the whole publication, not once
+                // per record: what the version has to say is that this area is published,
+                // not how many records it carried.
+                changes.note();
+                count += 1;
             }
-            fs::rename(&path, &target)?;
-            // Each record that lands is one a listing has to name from now on, and
-            // the directory it landed in already existed in most cases: the record
-            // set's version is what says a listing computed before it is stale
-            // ([`crate::records`]).
-            self.records_changed()?;
-            count += 1;
-        }
-        let _ = fs::remove_dir_all(&incoming);
-        Ok(count)
+            let _ = fs::remove_dir_all(&incoming);
+            Ok(count)
+        })();
+        changes.settle(outcome)
     }
 
     /// Give up the staging area `id`, records and all.
@@ -1914,7 +1961,12 @@ impl Repository {
     /// The index of the path is dropped: the file it described is replaced, and
     /// the record set can stay the same while the bytes - and with them the
     /// format the index was read from - do not.
-    fn publish_pack(&self, mut records: Vec<PackRecord>, legacy: bool) -> Result<PathBuf> {
+    fn publish_pack(
+        &self,
+        mut records: Vec<PackRecord>,
+        legacy: bool,
+        changes: &mut RecordChanges<'_>,
+    ) -> Result<PathBuf> {
         records.sort_by_key(|record| (record.kind.tag(), record.hash));
         let bytes = if legacy {
             crate::pack::encode(&records)
@@ -1930,7 +1982,7 @@ impl Repository {
         // The record set can only be read from a pack by reading the pack: the
         // files that named those records in the trees are gone (or were never
         // there), so this is a change a listing has to see.
-        self.records_changed()?;
+        changes.note();
         Ok(path)
     }
 
@@ -1954,7 +2006,15 @@ impl Repository {
         // it runs.
         let _write = self.write_guard()?;
         let _lock = self.lock_refs()?;
+        // However many records this pass moves - appended records, loose files, the
+        // packs it replaces - it is one change of the record set: what a listing has
+        // to see is that the pack set is a different one now.
+        let mut changes = RecordChanges::new(self);
+        let outcome = self.repack_records(legacy, &mut changes);
+        changes.settle(outcome)
+    }
 
+    fn repack_records(&self, legacy: bool, changes: &mut RecordChanges<'_>) -> Result<usize> {
         // Fast path: one indexed pack plus loose records. Append into the
         // existing pack instead of decoding and rewriting the whole pack.
         let pack_files = self.pack_files()?;
@@ -1965,9 +2025,9 @@ impl Repository {
                 // The pack holds more records under the name of the set it started
                 // with, and the files that named the appended ones are about to go:
                 // both are a change of the record set a listing has to see.
-                self.records_changed()?;
+                changes.note();
                 for path in loose_files {
-                    self.remove_record_file(&path)?;
+                    self.remove_record_file(&path, changes)?;
                 }
                 return Ok(loose_records.len());
             }
@@ -1976,7 +2036,7 @@ impl Repository {
                 // name: a pack written by a version that appended without renaming
                 // carries the name of the records it started with, and a fetch
                 // decides "these records are already here" from that name.
-                self.name_pack(&pack_files[0])?;
+                self.name_pack(&pack_files[0], changes)?;
                 return Ok(0);
             }
         }
@@ -2006,32 +2066,34 @@ impl Repository {
         }
 
         let count = records.len();
-        let published = self.publish_pack(records.into_values().collect(), legacy)?;
+        let published = self.publish_pack(records.into_values().collect(), legacy, changes)?;
         for old in old_packs {
             if old == published {
                 continue;
             }
-            self.remove_record_file(&old)?;
+            self.remove_record_file(&old, changes)?;
             // The packs this one replaces are gone; an index cached under one of
             // their paths holds the removed file open and can never be asked for
             // again.
             crate::pack::invalidate_pack(&old);
         }
         for path in loose {
-            self.remove_record_file(&path)?;
+            self.remove_record_file(&path, changes)?;
         }
         Ok(count)
     }
 
-    /// Remove the file that named a record, and record the change.
+    /// Remove the file that named a record, and note the change it makes.
     ///
     /// A listing names records by the files and pack entries that hold them, so a
     /// removal inside a fanout directory - or inside a pack - is invisible to the
     /// directories above it. The record set's own version is what says otherwise
-    /// ([`crate::records`]).
-    fn remove_record_file(&self, path: &Path) -> Result<()> {
+    /// ([`crate::records`]), and it is written once by the pass that removes
+    /// ([`RecordChanges`]) instead of once per file.
+    fn remove_record_file(&self, path: &Path, changes: &mut RecordChanges<'_>) -> Result<()> {
         fs::remove_file(path)?;
-        self.records_changed()
+        changes.note();
+        Ok(())
     }
 
     /// Store a pack under the name the record set it holds earns.
@@ -2045,7 +2107,7 @@ impl Repository {
     ///
     /// A pack that another writer moved first is not an error: the name it was
     /// under is what this call has to free, and it already is.
-    fn name_pack(&self, path: &Path) -> Result<()> {
+    fn name_pack(&self, path: &Path, changes: &mut RecordChanges<'_>) -> Result<()> {
         let name = crate::pack::stored_name(path)?;
         let named = path.with_file_name(format!("{}.pack", name.to_hex()));
         if named == path {
@@ -2055,7 +2117,7 @@ impl Repository {
             // Both files hold this record set; the one whose name does not
             // describe its content is the redundant copy.
             match fs::remove_file(path) {
-                Ok(()) => self.records_changed()?,
+                Ok(()) => changes.note(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2064,7 +2126,7 @@ impl Repository {
                 // The records are under their own name now, which is a change of the
                 // record set a listing reads: a pack the name no longer describes is
                 // not one a fetch can use.
-                Ok(()) => self.records_changed()?,
+                Ok(()) => changes.note(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2120,6 +2182,15 @@ impl Repository {
         let _worktree = self.lock_snapshot(SnapshotName::Worktree)?;
         let _refs = self.lock_refs()?;
 
+        // However many files and pack entries this pass removes, it is one change of
+        // the record set: a listing computed before it is stale, and one computed
+        // after it names what is left.
+        let mut changes = RecordChanges::new(self);
+        let outcome = self.collect(&mut changes);
+        changes.settle(outcome)
+    }
+
+    fn collect(&self, changes: &mut RecordChanges<'_>) -> Result<Collected> {
         let mut reachable = Reachable::default();
         let head = self.head_snapshot()?;
         let index = self.index_snapshot()?;
@@ -2273,7 +2344,7 @@ impl Repository {
                     continue;
                 };
                 if garbage.contains(&(kind, hash)) {
-                    self.remove_record_file(&path)?;
+                    self.remove_record_file(&path, changes)?;
                 }
             }
         }
@@ -2308,13 +2379,13 @@ impl Repository {
             let published = if kept.is_empty() {
                 None
             } else {
-                Some(self.publish_pack(kept, legacy)?)
+                Some(self.publish_pack(kept, legacy, changes)?)
             };
             for path in packs {
                 if published.as_deref() == Some(path.as_path()) {
                     continue;
                 }
-                self.remove_record_file(&path)?;
+                self.remove_record_file(&path, changes)?;
                 crate::pack::invalidate_pack(&path);
             }
         }
@@ -2514,7 +2585,7 @@ impl Repository {
     /// Every commit in that stretch is checked in full, not just `new`: the
     /// commits between `since` and `new` are what this request brought, they are
     /// as new to this repository as `new` itself, and a branch is read through its
-    /// whole history - [`Self::branch_record_files`] names the objects of every
+    /// whole history - [`Self::branch_record_listing`] names the objects of every
     /// commit in it, and a client fails the whole fetch of the first one that is
     /// missing. Reading only the commit record of a parent would let a push whose
     /// bundle was cut short move the ref onto a history no client can fetch - and a

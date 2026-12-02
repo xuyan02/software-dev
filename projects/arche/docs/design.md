@@ -1231,7 +1231,8 @@ TechnicalClass/usage#e5f60718
   packs/<pack-sha256>.pack
   comments                  # 独立评论存储，按分支记录并随 push/fetch 同步
   comments.lock             # 评论存储「读 → 改 → 写」的写者锁
-  records.version           # 记录集版本：首 8 字节是这份记录集的标识，之后每次记录增删追加一个字节
+  records.version           # 记录集版本：16 字节，前 8 字节是这份记录集的标识，后 8 字节是变更计数
+  records.lock              # 版本文件「读计数 → 写计数」这一步的写者锁
   remotes.lock              # 远端分支集「读清单 → 写 refs/remotes」这一步的传输锁
   incoming/                 # 服务端 quarantine
   tmp/
@@ -1453,7 +1454,18 @@ TCP 不发字节就能长期占住一个线程和一块缓冲区。所以 `Serve
 传输不会被打断，停住的对端交还线程）；`accept` 失败只记日志、退避后继续，不结束监听循环——
 一次连接在成为请求前被重置，或者进程的 fd 上限被占满，都不是「停止服务所有仓库」的理由。
 token 在读完头之后、读 body 之前判定：未认证的对端不能先让进程持有它声明大小的 body
-（body 的大小有 `MAX_REQUEST_BODY` 兜底，但时间与内存仍然是它要的）。
+（body 的大小有兜底，但时间与内存仍然是它要的）。
+
+body 的上限按**请求种类**分级（`arche_server::Body`）：整包 push 一个 bundle 是
+`MAX_BUNDLE_BODY`（128 MiB），一条记录是 `MAX_RECORD_BODY`（32 MiB），一份评论表是
+`MAX_COMMENTS_BODY`（64 MiB）；stdio 的 `BUNDLE` / `COMMENTS` / `PUT` 用同一组上限。一个数管
+所有种类会让「一条记录」花掉整包 push 的预算。这几个上限管的是**一个请求**，进程实际持有的
+量由 `MAX_IN_FLIGHT_BODIES`（2 × `MAX_BUNDLE_BODY`）单独限住，而不是
+`max_connections × 每个请求的上限`——那是 128 × 128 MiB ≈ 16 GiB，而 Rust 里分配失败是
+abort，Foundry 嵌进的是承载一切的进程。声明长度先计入这份进程级预算才被读取，超出的请求回
+`503`；请求回答完额度退回。body 也不再被复制：请求头与 body 本来就在同一块缓冲区里，body 就是
+那块缓冲区的尾部（`handle` 只把头部原地丢掉），整包 push 不会在 `buffer` 之外再持有一份同样大小
+的副本。
 
 HTTP API 保留：
 
@@ -1470,9 +1482,15 @@ POST /<repo>/push
 
 全量记录清单按页返回：`GET /<repo>/files?after=<cursor>`（`after=` 为空是第一页），
 结束页以 `END` 结尾，还有下一页时以 `MORE <cursor>` 结尾；不带 `after=` 的请求仍返回
-整份清单（旧客户端）。stdio 的对应命令是 `PAGELIST\t<branch|空>\t<cursor>`。
-清单每个记录一行，条数随仓库规模增长，所以一次应答的大小不能由仓库规模决定：
-客户端每读完一页就取这一页的记录，再要下一页。
+整份清单（旧客户端）。stdio 的对应命令是 `PAGELIST\t<branch|空>\t<cursor>`，旧客户端的
+`LIST` / `LIST <branch>` 也还认。清单每个记录一行，条数随仓库规模增长，所以一次应答的大小不能由
+仓库规模决定：客户端每读完一页就取这一页的记录，再要下一页。
+
+这四条读清单的入口（HTTP `GET /files`、stdio `PAGELIST`、`LIST`、`LIST <branch>`）走同一个实现
+（`arche_server::listing_answer`），规则只有一份：同一个上限 `LISTING_PAGE_BYTES`，同一次分支名校验，
+同一个「分支不存在」的答案。整份清单的形态（HTTP 不带游标、stdio `LIST`）只为不认识分页的客户端
+留着，并且只在这份清单整份放得进同一个上限时才回答：放不进就回 `413 Content Too Large`
+（stdio 是 `ERR ...`）并让对端按页取，而不是把一份大小由仓库决定的应答拼出来再发出去。
 
 分页的边界由对端命名，所以两端的循环都要有界：下一页的游标必须严格前进到上一页
 游标之后（清单有序，否则就是在重复同一页），并且一次清单最多读 `MAX_LISTING_PAGES`
@@ -1495,8 +1513,13 @@ POST /<repo>/push
 只存一份 `Arc`，N 个分支不再各存一份几乎相同的名字表。超过整份预算的清单不入缓存——按页重算，
 而不是让对端决定的大小在进程里常驻一整个生命周期。
 
-记录集的版本是一个只追加的文件（`.arche/records.version`：首 8 字节是这份记录集的标识，
-之后每条记录变更追加一个字节，版本 = 标识 + 变更数，`crate::records`），
+记录集的版本是一个定长文件（`.arche/records.version`：16 字节，前 8 字节是这份记录集的标识，
+后 8 字节是变更计数，版本 = 标识 + 计数，`crate::records`）。计数写在文件里而不是靠文件长度：
+版本只需要「与清单算出来时不同」，所以定长槽位就够了；按追加一个字节计数会让文件大小等于
+这份记录集历史上搬动过的记录总数，远大于它当前的记录数，而且只增不减。计数在
+`records.lock` 下「读 → 写」，两个写者因此拿到不同版本；文件整份原子发布，读到的要么是旧计数
+要么是新计数。一次**操作**记一次变更，不是一条记录一次：`publish_incoming`、`repack`、`gc`
+各自在收尾时记一次（`Repository::RecordChanges`，中途失败也记，因为已经搬走的记录就在盘上）。
 不能从目录时间戳读出来：记录存放在三层 fanout 路径下（`objects/<aa>/<bb>/<hash>`），
 在已有叶子目录里新增、删除或 rename 一条记录只改最里层目录的戳，`objects/` 自身的戳不变
 （256 个 `<aa>` 铺满之后就再也不变）；`packs/` 同样不行——repack 会往已有 pack 里追加并
@@ -1505,11 +1528,11 @@ POST /<repo>/push
 「gone, and a fresh listing still names it」失败，直到无关写入改了某个戳。所以每条写记录、
 移动记录、删除记录的路径都自己记一次变更（`Repository::records_changed`：三个 loose store、
 `publish_incoming`、`repack`、`name_pack`、`gc`，以及把记录树复制进本地远端的传输），读版本
-只要一次 `stat`。追加不落盘：这样丢掉的变更只随进程一起丢，而版本只被进程内缓存读取。
+只要一次 16 字节的读。
 
 游标只是「对端清单里的一个位置」，所以若干页只在对端清单的依据没变时才算同一份清单。
 分支清单的依据是这个分支的 tip
-（`Repository::branch_record_files` 走该分支的父链和这些提交快照里的 object）：分支在传输
+（`Repository::branch_record_listing` 走该分支的父链和这些提交快照里的 object）：分支在传输
 过程中被 `arche push --force` 改写到另一个提交（不是后代）时，下一页就会按新历史生成，旧历史
 里排在已读位置之后的名字一页都不会出现——既不会被请求，也不会回答「不存在」，而 `complete`
 只统计真正收到的名字，于是它仍为 true，ref 被指到那个只带了一半记录的提交上。所以一次分支
@@ -1518,7 +1541,7 @@ POST /<repo>/push
 而是不再指向任何 ref（`complete` 置假）并正常结束——分支正被并发 push 不是一个「读不出来的
 应答」。
 
-全量清单（`Repository::all_record_files`）的依据不是 ref 而是记录树：它列的是仓库里存着的每条
+全量清单（`Repository::all_record_listing`）的依据不是 ref 而是记录树：它列的是仓库里存着的每条
 记录，删分支、强推都不会让已经存下的记录从清单里消失，只有 gc 会删记录。所以分支在它的 walk
 期间出现或被快进，不会让清单少掉任何名字：原有的名字仍然列出，覆盖它们的那一页仍然会读到
 （游标是按名字分段、一直走到清单结束）。而 gc 收掉的记录只属于「已经没有任何 ref 指到的
@@ -1705,6 +1728,12 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 - bundle 先进入 `incoming/` quarantine；
 - 校验 hash、路径、对象闭包、ref expected-old；
 - 在 `flock` 保护的 ref 临界区发布并原子更新 ref；
+- 「提交一次 push」只有一份实现（`arche_server::Push::commit`）：发布 staging 区的记录、移动
+  ref、成功后 repack，都在同一处，四个入口（HTTP `PUT /refs`、`POST /push`、stdio `REFSET`、
+  `BUNDLE`）只是把客户端发来的东西解成同一种值、再把结果编码回去。ref 行的判定
+  （跳过不是 ref 行的行、校验分支名、单行长度与一次 push 的 ref 条数上限）也只有一份
+  （`RefUpdates`），受保护分支的判定一份（`check_protected`），所以「HTTP 上是事务、stdio 上
+  不是」或「一种传输 409、另一种 500」这类不一致没有第二个地方可以产生；
 - 失败不改变可见分支；SSH 返回 `ERR <原因>`，客户端显示原因；
 - ref CAS 失败（远端分支已变化）时提示先 `arche pull` 再重试；
 - 非 force 要求 fast-forward；

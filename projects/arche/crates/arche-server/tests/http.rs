@@ -708,7 +708,7 @@ fn a_fetch_after_a_push_carries_only_the_new_records() {
         Some("main"),
     )
     .unwrap();
-    let already = fetcher.all_record_files().unwrap();
+    let already = fetcher.all_record_listing().unwrap();
     assert!(!already.is_empty());
 
     let second = TempDir::new().unwrap();

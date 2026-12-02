@@ -8,7 +8,7 @@
 //! with its own set, its own counter and its own error text. The rules were
 //! copied per call site, which meant a fix to one of them (a missing bound, the
 //! sense of "too deep") did not reach the others, and the call sites already
-//! disagreed: [`crate::object::repo::Repository::branch_record_files`] walked a
+//! disagreed: [`crate::object::repo::Repository::branch_record_listing`] walked a
 //! chain with no bound at all, while a ref update refused one that was too deep.
 //!
 //! [`Ancestry`] is that walk. It owns the set of commits it has read and the

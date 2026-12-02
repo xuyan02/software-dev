@@ -1656,6 +1656,34 @@ fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
     assert!(repo.dir().join("tmp").is_dir());
 }
 
+/// A publication is one change of the record set, whatever it carries.
+///
+/// The version is what a listing is keyed on, so the only thing it has to say about a
+/// push is that the record set is a different one now: one record or ten thousand, the
+/// version moves once. Counting per record made the cost of a push follow its size in
+/// file system writes, and made the version file grow with every record the repository
+/// ever moved.
+#[test]
+fn a_publication_records_one_change_whatever_it_carries() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let before = crate::records::version(repo.dir()).changes();
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    for text in ["a staged symbol", "another staged symbol"] {
+        let relative = relative_record("symbols", SymbolHash::of(text).0);
+        repo.stage_incoming(&id, &relative, text.as_bytes())
+            .unwrap();
+    }
+    assert_eq!(repo.publish_incoming(&id).unwrap(), 2);
+    drop(lease);
+    assert_eq!(
+        crate::records::version(repo.dir()).changes(),
+        before + 1,
+        "a publication of two records moved the version {before} -> {}",
+        crate::records::version(repo.dir()).changes()
+    );
+}
+
 /// The check a transfer's records pass before they are stored rests on the
 /// record trees being content addressed: an object is stored under the hash of
 /// the bytes that store it. If that ever stops holding, every publish refuses
@@ -2109,7 +2137,7 @@ fn a_branch_listing_names_symbols_that_live_in_a_pack() {
     let qname = repo.intern("technical/packed-symbol").unwrap();
     let relative = relative_record("symbols", qname.0);
     let files = repo
-        .branch_record_files("main")
+        .branch_record_listing("main")
         .unwrap()
         .expect("the branch the repository has");
     assert!(files.contains(&relative));
@@ -2120,7 +2148,7 @@ fn a_branch_listing_names_symbols_that_live_in_a_pack() {
         "repack left loose symbols behind"
     );
     let files = repo
-        .branch_record_files("main")
+        .branch_record_listing("main")
         .unwrap()
         .expect("the branch the repository has");
     assert!(
@@ -2142,10 +2170,12 @@ fn a_listing_of_a_branch_that_is_not_there_is_an_empty_answer() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     assert!(
-        repo.branch_record_files("never-pushed").unwrap().is_none(),
+        repo.branch_record_listing("never-pushed")
+            .unwrap()
+            .is_none(),
         "a missing branch was reported as a listing, or as a failure"
     );
-    assert!(repo.branch_record_files("main").unwrap().is_some());
+    assert!(repo.branch_record_listing("main").unwrap().is_some());
 }
 
 /// The walk over a commit chain is there to check what one update brought, not
@@ -2218,7 +2248,7 @@ fn a_ref_update_walks_no_further_than_the_value_it_expected() {
 
 /// The commits between the value the update expected and `new` are what this
 /// request brought: they are as new to this repository as `new` itself, and a
-/// branch is read through its whole history - [`Repository::branch_record_files`]
+/// branch is read through its whole history - [`Repository::branch_record_listing`]
 /// names the objects of every commit in it, and a client fails the whole fetch
 /// of the first one that is gone. Checking the parent commits as records only
 /// would move the ref onto a history nobody can fetch, and `gc` keeps that

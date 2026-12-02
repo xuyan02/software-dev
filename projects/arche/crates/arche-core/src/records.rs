@@ -14,39 +14,64 @@
 //! under a new name or the same one, which is a change of the *file*, not of the
 //! directory it sits in.
 //!
-//! So the record set carries its own version: a file whose first eight bytes say
-//! which record set it belongs to (written once, when the file is made) and which
-//! every change appends one byte to. The version is that identity and the number of
-//! bytes after it, which only ever grows, so it is never handed out twice - and a
-//! repository removed and built again in the same directory starts a new file, so it
-//! is not read as the version of the one it replaced.
+//! So the record set carries its own version: a file of two numbers, the identity of
+//! the record set it describes (written when the file is made) and how many changes
+//! have been recorded on it. The identity is what keeps a repository that was
+//! removed and built again in the same directory from being read as the version of
+//! the one it replaced, and the count only ever grows, so the version is never
+//! handed out twice.
+//!
+//! The count is a number in the file, not the length of the file. What a version has
+//! to answer is "does this differ from the one a listing was computed at", and a
+//! count that lives in a fixed-size slot answers that for a file that never grows:
+//! counting by appending a byte would make the file's size the sum of every record
+//! a repository ever moved, which is far more than the number of records it holds
+//! and has no way back down.
+//!
+//! A change is one *operation*, not one record. A publication, a repack or a
+//! collection pass moves many records, and a listing computed before it is stale
+//! whatever the number moved, so the pass records one change when it settles
+//! ([`Repository::RecordChanges`](crate::object::repo::RecordChanges)) instead of one
+//! per record - which is what a push of ten thousand records used to pay, three
+//! system calls at a time.
 //!
 //! Every producer of records records its change through
 //! [`Repository::records_changed`](crate::object::repo::Repository::records_changed):
 //! the loose stores when they write a record, a publication of a staging area, a
-//! repack or a collection pass when it moves or removes one, and a transport that
+//! repack or a collection pass when it moves or removes any, and a transport that
 //! copies record trees into a local remote. A producer that forgets it leaves the
 //! version standing at a change that did not happen: nothing fails, and a listing
 //! computed before the change stays the answer for it - so this is where a new way
 //! of writing records has to look.
 //!
-//! The append is not flushed to disk. A change that is lost that way is lost with
-//! the process that made it (a machine crash), and the version is only read by
-//! in-process caches, which go with that process.
+//! Writing the version is a read and a write of the same slot, so it is one step: two
+//! writers that read the same count and both wrote it back would hand the same
+//! version out twice, and a listing computed before the second change would match it.
+//! The step is taken under a lock file of its own, and the file is published whole
+//! ([`crate::util::write_atomic`]), so a reader sees the old count or the new one.
 
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+use crate::util::{lock_file, write_atomic};
+
 /// The file that counts the changes to the record set of the same directory.
 const VERSION_FILE: &str = "records.version";
 
+/// The lock that makes one change out of two writers of that file.
+const VERSION_LOCK: &str = "records.lock";
+
 /// How many leading bytes identify one record set file.
 const IDENTITY_BYTES: usize = 8;
+
+/// How many bytes one record set file holds: its identity and its change count.
+///
+/// Fixed, so the file a long-lived repository keeps is the same size as the one a new
+/// repository writes, whatever either of them has been through.
+const VERSION_BYTES: usize = IDENTITY_BYTES + 8;
 
 fn version_path(dir: &Path) -> PathBuf {
     dir.join(VERSION_FILE)
@@ -81,49 +106,52 @@ pub fn version(dir: &Path) -> Version {
         identity: 0,
         changes: 0,
     };
-    let Ok(mut file) = std::fs::File::open(version_path(dir)) else {
+    // A file of another length is one a writer is inside of, one this build does not
+    // know, or the append-only form an earlier record set used: the version is not
+    // knowable from it, and zero is the answer that says "compute it again" rather
+    // than one a cache can match.
+    let Ok(bytes) = std::fs::read(version_path(dir)) else {
         return zero;
     };
-    let Ok(metadata) = file.metadata() else {
-        return zero;
-    };
-    let mut identity = [0u8; IDENTITY_BYTES];
-    // A file that is shorter than its own header is one a writer is inside of right
-    // now: the version of the record set is then not knowable from it, and zero is
-    // the answer that says "compute it again" rather than one a cache can match.
-    if metadata.len() < IDENTITY_BYTES as u64 || file.read_exact(&mut identity).is_err() {
+    if bytes.len() != VERSION_BYTES {
         return zero;
     }
     Version {
-        identity: u64::from_le_bytes(identity),
-        changes: metadata.len() - IDENTITY_BYTES as u64,
+        identity: u64::from_le_bytes(bytes[..IDENTITY_BYTES].try_into().expect("eight bytes")),
+        changes: u64::from_le_bytes(
+            bytes[IDENTITY_BYTES..]
+                .try_into()
+                .expect("eight bytes of change count"),
+        ),
     }
 }
 
 /// Record that the record set of `dir` changed.
+///
+/// One call is one change, however many records the operation behind it moved: see
+/// the module documentation for why that is the count a listing is keyed on. The count
+/// is read and written under [`VERSION_LOCK`] so two writers cannot hand the same
+/// version out twice, and the file is published whole, so a reader sees the old count
+/// or the new one and never a half-written number.
 pub fn changed(dir: &Path) -> Result<()> {
-    let path = version_path(dir);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let len = file
-        .metadata()
-        .with_context(|| format!("read {}", path.display()))?
-        .len();
-    let mut payload = Vec::with_capacity(IDENTITY_BYTES + 1);
-    if len == 0 {
-        // The first change names the record set it belongs to: this is the one write
-        // that makes the file, so the identity and the first change go out together.
-        // Two processes that see an empty file write two headers; the first one is
-        // the identity of the record set, the second only counts as a change.
-        payload.extend_from_slice(&identity().to_le_bytes());
-    }
-    payload.push(b'.');
-    file.write_all(&payload)
-        .with_context(|| format!("record a change of the record set in {}", path.display()))
+    let _lock = lock_file(&dir.join(VERSION_LOCK))?;
+    let current = version(dir);
+    let next = Version {
+        // A file that names no record set - a first change, or one whose count is not
+        // readable - starts one: a new identity is what keeps a listing computed over
+        // the record set before it from matching the version of one that replaced it.
+        identity: if current.identity == 0 {
+            identity()
+        } else {
+            current.identity
+        },
+        changes: current.changes.saturating_add(1),
+    };
+    let mut bytes = [0u8; VERSION_BYTES];
+    bytes[..IDENTITY_BYTES].copy_from_slice(&next.identity.to_le_bytes());
+    bytes[IDENTITY_BYTES..].copy_from_slice(&next.changes.to_le_bytes());
+    write_atomic(&version_path(dir), &bytes, &dir.join("tmp"))
+        .with_context(|| format!("record a change of the record set in {}", dir.display()))
 }
 
 /// A value no other record set file of this process gets.
@@ -205,5 +233,41 @@ mod tests {
                 changes: 0
             }
         );
+    }
+
+    /// The file does not grow with the number of changes: a repository that moves
+    /// records for years keeps the same small file, because the count is a number in
+    /// it and not its length.
+    #[test]
+    fn the_file_stays_the_size_of_its_two_numbers() {
+        let temp = TempDir::new().unwrap();
+        for _ in 0..64 {
+            changed(temp.path()).unwrap();
+        }
+        let bytes = std::fs::read(version_path(temp.path())).unwrap();
+        assert_eq!(bytes.len(), VERSION_BYTES);
+        assert_eq!(version(temp.path()).changes(), 64);
+    }
+
+    /// Two writers at once must not hand the same version out twice: a count that was
+    /// read and written back by both would leave a listing computed before the second
+    /// change matching the version it was computed at.
+    #[test]
+    fn concurrent_changes_get_a_version_each() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        let threads = 8;
+        let each = 16;
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let dir = dir.clone();
+                scope.spawn(move || {
+                    for _ in 0..each {
+                        changed(&dir).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(version(temp.path()).changes(), (threads * each) as u64);
     }
 }
