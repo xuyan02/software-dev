@@ -16,7 +16,7 @@ use arche_core::protocol::{
     BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, record_files,
     valid_record_path, validate_branch_name,
 };
-use arche_core::repo::TRANSFER_SESSION_PREFIX;
+use arche_core::repo::{ARCHE_DIR, TRANSFER_SESSION_PREFIX};
 use arche_core::snapshot::Snapshot;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
@@ -896,12 +896,67 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
+/// The directory a clone creates, while the clone may still fail.
+///
+/// A clone's first action is [`Repository::init`] (`init_with_source`), which makes
+/// `.arche` and refuses a root that already has one; the transfer, the branches it
+/// completes and the branches it points all follow it and can fail. Every one of those
+/// errors asks the caller to run the clone again, and a rerun only works in a directory
+/// that holds no repository: `init` answers `.arche already exists`, and the leftover
+/// opens as a repository ([`Repository::open`]), so nothing tells it apart from a clone
+/// that finished and the directory can only be cleaned by hand. What a failed clone
+/// created is therefore taken back.
+struct CloneCleanup {
+    /// The `.arche` directory, when the clone is the one that made it.
+    dir: Option<PathBuf>,
+    /// The root, when the clone made that too.
+    root: Option<PathBuf>,
+}
+
+impl CloneCleanup {
+    /// The directory `path` as it is before the clone creates anything.
+    fn before(path: &Path) -> Self {
+        let dir = path.join(ARCHE_DIR);
+        // `init` refuses a root that already has `.arche`, so a `.arche` that is not
+        // there now is the one this clone writes - also when `init` itself is what fails.
+        Self {
+            dir: (!dir.exists()).then_some(dir),
+            root: (!path.exists()).then(|| path.to_path_buf()),
+        }
+    }
+
+    /// Keeps what the clone created: it finished.
+    fn keep(mut self) {
+        self.dir = None;
+        self.root = None;
+    }
+}
+
+impl Drop for CloneCleanup {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        // The clone's own error is the one the caller reads: a directory that cannot be
+        // removed leaves what a failed clone left before this guard existed.
+        let _ = fs::remove_dir_all(&dir);
+        if let Some(root) = self.root.take() {
+            // Only removes a root the clone left empty.
+            let _ = fs::remove_dir(&root);
+        }
+    }
+}
+
 pub fn clone_from(
     remote_path: &str,
     dir: impl AsRef<Path>,
     branch: Option<&str>,
 ) -> Result<Repository> {
     let path = dir.as_ref().to_path_buf();
+    // Whatever this clone creates under `path` is dropped again unless it finishes:
+    // the directory it makes is not a repository anyone can use, and the error paths
+    // below tell the caller to run the same clone again.
+    let created = CloneCleanup::before(&path);
     if is_http(remote_path) || is_ssh(remote_path) {
         let repo = Repository::init(&path)?;
         repo.set_remote(remote_path)?;
@@ -964,7 +1019,9 @@ pub fn clone_from(
         repo.set_head(&branch)?;
         repo.adopt_commit(hash)?;
         repack_quiet(&repo, "clone");
-        return Repository::open(&path);
+        let cloned = Repository::open(&path)?;
+        created.keep();
+        return Ok(cloned);
     }
 
     let remote = Repository::open(remote_path)?;
@@ -972,6 +1029,10 @@ pub fn clone_from(
     // `branch` names `refs/heads/{branch}` below, and it comes from the command
     // line or from the other repository's HEAD.
     validate_branch_name(&branch)?;
+    // The branch is one ref of the other repository, and a branch it does not have is
+    // the mistake a clone is most often run with: read here, before the directory is
+    // made, so that answer has nothing to undo.
+    let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
     let repo = Repository::init_with_source(&path, remote.source_url())?;
     // Same window as a fetch: the trees are copied before the refs and the
     // index/worktree that make the records reachable are published.
@@ -979,7 +1040,6 @@ pub fn clone_from(
     for name in ["objects", "symbols", "commits", "packs"] {
         copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
     }
-    let remote_head = read_ref_file(remote.dir(), &format!("refs/heads/{branch}"))?;
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
     repo.import_comments(&remote.export_comments()?, true)?;
@@ -989,7 +1049,9 @@ pub fn clone_from(
     repo.adopt_commit(remote_head)?;
     repo.set_remote(remote_path)?;
     repack_quiet(&repo, "clone");
-    Repository::open(&path)
+    let cloned = Repository::open(&path)?;
+    created.keep();
+    Ok(cloned)
 }
 
 fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
@@ -1001,7 +1063,12 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         .send()?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().unwrap_or_default();
+        // The body of a failed push is the other end's text, kept only for the message
+        // below, and it is bounded like every other body read here: `Response::text`
+        // runs to EOF, so the peer would decide how much this process holds, and an
+        // allocation failure aborts after the push has already been sent. A body over
+        // the bound, or one that is not text, costs its detail, not the diagnosis.
+        let body = read_http_text(response, MAX_ERROR_BODY, "push").unwrap_or_default();
         let body = body.trim();
         if body.contains("ref refs/heads/") && body.contains("changed") {
             bail!(
@@ -1268,6 +1335,16 @@ const MAX_LISTING_BODY: usize = 64 * 1024 * 1024;
 
 /// Most bytes the remote's source URL may occupy.
 const MAX_SOURCE_BODY: usize = 64 * 1024;
+
+/// Most bytes of the answer that reports a failed request that the client keeps.
+///
+/// The body of a non-2xx answer is the other end's text: it is kept only for the
+/// message the caller reads (a failed push reports it, and looks in it for the answer
+/// about a branch that changed). It is bounded like every other body read here, because
+/// a body read without a bound runs to EOF and the peer would decide how much this
+/// process holds - an allocation failure in Rust aborts, which for a push is a process
+/// that dies after the ref update was already sent.
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Read the body declared by an `OK <len>` line.
 ///

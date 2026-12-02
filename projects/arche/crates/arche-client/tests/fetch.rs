@@ -1,7 +1,7 @@
 //! A transfer may not hold the maintenance lock while it waits on the remote.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -752,6 +752,84 @@ fn a_declared_body_beyond_the_limit_is_refused_before_it_is_allocated() {
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(staged, 0, "the refused transfer left a staging area");
+}
+
+/// A remote that answers every push with a failed status and a body of its own.
+///
+/// The request body is read before the answer is written: a client still writing its
+/// bundle to a connection this server closed would see a write error instead of the
+/// failed answer the test is about.
+fn failing_push_remote(answer: Vec<u8>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let answer = answer.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut bundle = vec![0u8; length];
+                if reader.read_exact(&mut bundle).is_err() {
+                    return;
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    answer.len()
+                );
+                let _ = stream.write_all(&answer);
+            });
+        }
+    });
+    address
+}
+
+/// The body of a failed answer is the other end's text, and a push reads it within a
+/// bound like every other answer of that boundary: reading it to EOF lets the remote -
+/// a taken-over `arche serve`, a proxy's error page, a server that echoes the bundle it
+/// was given - decide how much this process holds. An allocation failure there aborts,
+/// so the user gets a process that died after the ref update was sent instead of the
+/// failure the server answered, and a body of a size the process can hold is held for as
+/// long as the message lives.
+///
+/// The answer here is over the limit the client keeps, so the failure is reported from
+/// the status and the body is not read into the message.
+#[test]
+fn a_push_does_not_hold_a_failed_answer_past_the_limit() {
+    let temp = TempDir::new().unwrap();
+    let address = failing_push_remote(vec![b'x'; 1024 * 1024]);
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::push(&repo, false).unwrap_err();
+    let message = format!("{error:#}");
+
+    assert!(
+        message.contains("push: HTTP 500"),
+        "the failed push was not reported: {message}"
+    );
+    assert!(
+        !message.contains("xxxx"),
+        "the failed answer's body was read into the message: {message}"
+    );
 }
 
 /// A remote whose listing names `gone` and `kept`: the request for `gone` is
@@ -2922,6 +3000,72 @@ fn a_clone_carries_a_branch_the_remote_created_while_another_was_repaired() {
         "a branch the remote created while another was repaired got no local branch"
     );
     assert_eq!(repo.head_commit().unwrap(), remote.main);
+}
+
+/// A clone that fails leaves nothing behind: every error it returns asks for the same
+/// clone again, in the directory it was given, and `Repository::init` refuses a root that
+/// already has `.arche`. A repository left by a failed clone therefore turns every rerun
+/// into `.arche already exists`, and one that is opened again looks like a clone that
+/// finished - the user has to find and remove the directory.
+///
+/// The failure used here is the one a `--branch` typo gets, and it comes after the
+/// repository has been made: the stub names two branches, the clone asks for a third.
+#[test]
+fn a_clone_that_fails_leaves_no_repository_a_rerun_cannot_get_past() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    let main = origin.head_commit().unwrap();
+    let elsewhere = CommitHash(Hash32::sha256(b"a branch this clone does not ask for"));
+    let address = two_branch_remote(&main.to_hex(), &elsewhere.to_hex());
+    let url = format!("http://{address}/repo");
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+
+    let error = arche_client::clone_from(&url, &dir, Some("typo")).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("remote branch typo not found"),
+        "the clone failed for another reason: {error:#}"
+    );
+    assert!(
+        !dir.join(".arche").exists(),
+        "a failed clone left the repository it made behind"
+    );
+    // The rerun the error asks for: the same directory, and the same answer.
+    let again = arche_client::clone_from(&url, &dir, Some("typo")).unwrap_err();
+    assert!(
+        format!("{again:#}").contains("remote branch typo not found"),
+        "the rerun stopped at what the failed clone left behind: {again:#}"
+    );
+}
+
+/// The same, for a clone from a local repository: the branch is read from the other
+/// repository before the directory is made, so a branch it does not have costs nothing
+/// to undo.
+#[test]
+fn a_local_clone_of_a_branch_that_does_not_exist_leaves_nothing_behind() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("on main", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+
+    let error = arche_client::clone_from(&remote, &dir, Some("typo")).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("refs/heads/typo"),
+        "the clone failed for another reason: {error:#}"
+    );
+    assert!(
+        !dir.join(".arche").exists(),
+        "a failed clone left the repository it made behind"
+    );
+    let again = arche_client::clone_from(&remote, &dir, Some("typo")).unwrap_err();
+    assert!(
+        format!("{again:#}").contains("refs/heads/typo"),
+        "the rerun stopped at what the failed clone left behind: {again:#}"
+    );
 }
 
 /// The remote of a repository whose branch set grows under every repair, for more repairs
