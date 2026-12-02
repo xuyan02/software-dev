@@ -530,11 +530,28 @@ fn transfer_carrying(
 /// taking it again is exactly what [`fetch`] does with it.
 ///
 /// Every other repair is the branch's own, and a branch is taken again at most
-/// [`MAX_RELISTS`] times; so is a listing that keeps naming branches the one before it
-/// did not, because a remote whose branch set grows under every transfer would otherwise
-/// decide how long a fetch runs. Running out of any of those budgets is an error naming
-/// the branches that are still not the remote's: what is left there is a ref an earlier
-/// transfer wrote, or none at all, and neither is what the caller would read it as.
+/// [`MAX_RELISTS`] times. Every transfer is charged to the branch it was taken for, so
+/// what a caller pays is one transfer per branch, and one branch cannot cost more than
+/// [`MAX_RELISTS`]: the work is bounded per branch, and the only thing that can keep these
+/// repairs going is a remote that names more branches.
+///
+/// A branch the remote gained while the repairs ran is one of those, not a spent budget:
+/// it is named by the listing the last transfer read ([`FetchTransfer::refs`]), the next
+/// reading finds it pending like the branches the first transfer left, and the transfer
+/// taken for it completes it. So a branch another client creates under a repair costs that
+/// branch one transfer, however many of them a busy remote creates - which is the state
+/// this completion exists for, since a remote written to by other clients is the one whose
+/// refs an earlier transfer leaves behind. Counting the remote's growth against the budget
+/// failed transfers that were completing a branch per transfer (a Foundry workspace being
+/// prepared while other tasks push), and named branches as not carried that the next
+/// transfer would have carried.
+///
+/// Running out of a budget is therefore about this client, not about the remote: a branch
+/// taken [`MAX_RELISTS`] times and still not the remote's tip - it moved under every
+/// transfer taken for it - or a listing of every record walked that many times. That is an
+/// error naming the branches that are still not the remote's: what is left there is a ref
+/// an earlier transfer wrote, or none at all, and neither is what the caller would read it
+/// as.
 fn complete_refs(
     repo: &Repository,
     preserve_local_comments: bool,
@@ -555,10 +572,6 @@ fn complete_refs(
     // branch-scoped listing answers every request with one, and it answers for every
     // branch at once.
     let mut walks = 0;
-    // How many listings named a branch the listing before them did not: the branch set of
-    // the remote growing under these repairs, which is what the budget keeps from
-    // choosing how long a fetch runs.
-    let mut grown = 0;
     loop {
         let pending = refs_not_at_the_remote(repo, &listing, &left, only)?;
         if pending.is_empty() {
@@ -576,13 +589,11 @@ fn complete_refs(
         if !transfer.scoped {
             walks += 1;
         }
-        if transfer
-            .refs
-            .iter()
-            .any(|(name, _)| !listing.iter().any(|(seen, _)| seen == name))
-        {
-            grown += 1;
-        }
+        // The listing this transfer read is the work list: the branches the remote names
+        // now, the ones it gained under these repairs included. A branch it gained is a
+        // branch the next reading takes, not one of this client's failures: the budget is
+        // per branch and per walk, so what the remote's branch set costs is one transfer
+        // per branch it names, never the failure of a transfer that completed its own.
         listing = transfer.refs;
         let now = refs_not_at_the_remote(repo, &listing, &transfer.stale, only)?;
         if now.is_empty() {
@@ -590,7 +601,7 @@ fn complete_refs(
             // refs: what the budget counts is the work taken, not the work needed.
             return Ok(());
         }
-        if taken > MAX_RELISTS || walks > MAX_RELISTS || grown > MAX_RELISTS {
+        if taken > MAX_RELISTS || walks > MAX_RELISTS {
             return Err(not_carried(what, &now));
         }
         left = transfer.stale;
@@ -1193,8 +1204,11 @@ fn branch_named_by_the_remote(branch: Option<&str>, refs: &[(String, CommitHash)
 /// the ones [`transfer_carrying`] takes for the branch a caller is about to read a
 /// ref for ([`FetchTransfer::stale`], [`FetchTransfer::refs`]). It is per branch a
 /// repair costs, and per walk of the listing of every record when the remote has no
-/// branch-scoped one. Those callers are the only place that can ask again, because
-/// they are the ones that know which branch their answer is about.
+/// branch-scoped one. It is not charged for a branch the remote gained while the
+/// repairs ran: a branch is one transfer of that branch, and the budget is what one
+/// branch may cost, not how many branches a remote written to by other clients has.
+/// Those callers are the only place that can ask again, because they are the ones
+/// that know which branch their answer is about.
 const MAX_RELISTS: usize = 4;
 
 /// How many pages one record listing may have.

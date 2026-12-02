@@ -2923,3 +2923,141 @@ fn a_clone_carries_a_branch_the_remote_created_while_another_was_repaired() {
     );
     assert_eq!(repo.head_commit().unwrap(), remote.main);
 }
+
+/// The remote of a repository whose branch set grows under every repair, for more repairs
+/// than one branch may cost.
+///
+/// `main` is one branch, `other` is pushed to while the first transfer of a client reads,
+/// and `fresh0` .. `fresh5` are created one per repair: each repair's ref listing names the
+/// next one, which the repair itself neither points (it is scoped to its own branch) nor
+/// reports. That is the state a shared remote is in while other tasks are prepared - every
+/// `arche push` of a new `code/<task-id>` is one of these - and six of them is more than a
+/// branch may cost, so it is more than a transfer's budget may be spent on the remote.
+struct GrowingBranchSet {
+    address: SocketAddr,
+    first_pages: Arc<Mutex<Vec<Option<String>>>>,
+    main: CommitHash,
+    other_before: CommitHash,
+    other_after: CommitHash,
+    fresh: Vec<(String, CommitHash)>,
+}
+
+fn growing_branch_set(dir: &std::path::Path) -> GrowingBranchSet {
+    let origin = Repository::init(dir).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    origin.branch_create("other").unwrap();
+    origin.checkout("other", false).unwrap();
+    origin.create_technical_system("on-other").unwrap();
+    origin.add_all().unwrap();
+    let other_before = origin.commit_index("on other", false).unwrap();
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let other_after = origin.commit_index("pushed later", false).unwrap();
+
+    // One branch per repair the fetch is expected to take, each on top of the one before
+    // it, so the records of the last one reach every commit of the others.
+    let mut fresh = Vec::new();
+    for index in 0..6 {
+        let branch = format!("fresh{index}");
+        origin.branch_create(&branch).unwrap();
+        origin.checkout(&branch, false).unwrap();
+        let message = format!("on-{branch}");
+        origin.create_technical_system(&message).unwrap();
+        origin.add_all().unwrap();
+        let hash = origin.commit_index(&message, false).unwrap();
+        fresh.push((branch, hash));
+    }
+
+    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
+    listing.extend(
+        origin
+            .branch_record_files(&fresh.last().unwrap().0)
+            .unwrap()
+            .unwrap(),
+    );
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let mut scoped = BTreeMap::new();
+    for branch in std::iter::once("other".to_owned()).chain(fresh.iter().map(|f| f.0.clone())) {
+        scoped.insert(
+            branch.clone(),
+            origin.branch_record_files(&branch).unwrap().unwrap(),
+        );
+    }
+
+    // The refs the remote names, in the order its pages are served: the first transfer
+    // reads `other` before it is pushed to, the repair for `other` reads the first of the
+    // branches created while it runs, and each repair after that reads one more.
+    let mut states = vec![
+        vec![
+            ("main".to_owned(), main),
+            ("other".to_owned(), other_before),
+        ],
+        vec![("main".to_owned(), main), ("other".to_owned(), other_after)],
+    ];
+    for index in 1..=fresh.len() {
+        let mut state = vec![("main".to_owned(), main), ("other".to_owned(), other_after)];
+        state.extend(fresh[..index].iter().cloned());
+        states.push(state);
+    }
+    let (address, first_pages) = stepping_remote(states, listing, scoped, served);
+    GrowingBranchSet {
+        address,
+        first_pages,
+        main,
+        other_before,
+        other_after,
+        fresh,
+    }
+}
+
+/// A branch the remote creates under every repair is one transfer of that branch, not a
+/// spent budget: the fetch completed a branch per transfer and failed anyway, because the
+/// branch set of the remote grew more times than a branch may be taken again, and it named
+/// branches as "not carried" that the next transfer would have carried. The budget is per
+/// branch - how many times this client may take one branch again - so a remote that keeps
+/// creating branches costs one transfer each, and a fetch that completes every one of them
+/// succeeds.
+#[test]
+fn a_fetch_completes_the_branches_a_shared_remote_creates_under_its_repairs() {
+    let origin_dir = TempDir::new().unwrap();
+    let remote = growing_branch_set(origin_dir.path());
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{}/repo", remote.address);
+    let repo = open_with_remote(temp.path(), &url);
+    repo.set_ref("refs/remotes/origin/main", remote.main)
+        .unwrap();
+    repo.set_ref("refs/remotes/origin/other", remote.other_before)
+        .unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    let mut expected = vec![None, Some("other".to_owned())];
+    expected.extend(remote.fresh.iter().map(|(branch, _)| Some(branch.clone())));
+    assert_eq!(
+        *remote.first_pages.lock().unwrap(),
+        expected,
+        "the fetch did not take each branch the remote created under its repairs again"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        Some(remote.other_after),
+        "the branch the first transfer left was not taken again"
+    );
+    for (branch, hash) in &remote.fresh {
+        assert_eq!(
+            repo.ref_hash(&format!("refs/remotes/origin/{branch}"))
+                .unwrap(),
+            Some(*hash),
+            "{branch} was created by the remote while the repairs ran and was left without a ref"
+        );
+    }
+}
