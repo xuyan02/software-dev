@@ -108,17 +108,24 @@ printf '%s\n' <account-id> >> ~/.foundry/arche-sshd/admins
 不要手改 `~/.foundry/arche-sshd/authorized_keys`：它由控制平面从数据库整份重写，手写的行下一次
 就被抹掉。控制平面自己不需要管理员 key：它直接改宿主上的仓库目录，不经过 HTTP 和 SSH 两条传输。
 
-安装或更新（需要 root，操作幂等）：
+安装或更新（需要 root，操作幂等），按下面的顺序做：
 
 ```bash
 cd projects/arche
 sudo ./deploy/install.sh target/release/arche /srv/arche
 ```
 
-并在宿主 sshd 的 `Match User foundry-arche` 块中，把 `AuthorizedKeysCommand`
-指向 Foundry 生成的 `~/.foundry/arche-sshd/authorized_keys`。完整示例见
-`projects/arche/deploy/README.md`。然后配置 `arche_ssh_url`，默认是
-`ssh://foundry-arche@<宿主 IP>`，并重启控制平面。
+1. 在 `~/.foundry/foundry.toml` 里设置 `arche_ssh_url`，默认是
+   `ssh://foundry-arche@<宿主 IP>`，然后启动（或重启）一次控制平面。
+2. 控制平面启动时会写出 `~/.foundry/arche-sshd/authorized_keys`（见下一段），文件存在之后
+   再装 sshd 侧的配置：在宿主 sshd 的 `Match User foundry-arche` 块中把
+   `AuthorizedKeysCommand` 指向那份文件，例如
+
+   ```bash
+   sudo projects/arche/deploy/install-sshd.sh /home/<operator>/.foundry/arche-sshd/authorized_keys "$USER"
+   ```
+
+   （手工写入同一形式也可以，完整示例见 `projects/arche/deploy/README.md`），随后 reload sshd。
 
 那份 `~/.foundry/arche-sshd/authorized_keys` 是控制平面写的：它每次启动都会重写一遍（一把 key
 都没有时也写出空文件），所以全新宿主上这个文件只在控制平面跑过一次之后才存在。装 sshd 配置
@@ -126,8 +133,8 @@ sudo ./deploy/install.sh target/release/arche /srv/arche
 它」，文件还没生成时以退出码 64 结束并说明先启动一次控制平面（或先用操作员自己的身份、
 `install -D -m 0644 /dev/null <path>` 建一个空文件——`-D` 把控制平面建的 `~/.foundry/arche-sshd`
 目录（0755）也一并建出来，全新宿主上它和文件一起不存在，少了 `-D` 会以 `No such file or
-directory` 结束；`sudo` 建出来的 root 所有 0600 文件则过不了紧接着那条可读性判断）；所以顺序是
-「先启动/重启一次控制平面 → 再装 sshd 配置」，反过来先配 sshd 会停在文件不存在这一步。
+directory` 结束；`sudo` 建出来的 root 所有 0600 文件则过不了紧接着那条可读性判断）。这就是上面
+把「启动/重启控制平面」排在「装 sshd 配置」之前的原因：反过来先配 sshd 会停在文件不存在这一步。
 
 控制平面需要用 `umask 002` 启动（systemd 下设置 `UMask=0002`），并给
 `foundry-arche` 服务账户授予 `arche_root` 的 ACL 读写权限。

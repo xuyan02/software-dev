@@ -37,10 +37,14 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 
 `/etc/ssh/sshd_config.d` 目录本身也未必存在：`Include` 的通配匹配不到文件时 sshd 不报错（`sshd -t`
 照样通过），所以「有 `Include` 行、但没有这个目录」是合法的宿主状态（RHEL/CentOS 7、Debian 9 这类
-发行版默认不带 `sshd_config.d`）。两个脚本在写之前都保证它是目录：`install.sh` 与 `install-sshd.sh`
-用 `install -d -m 0755` 建出来；这个路径存在但不是目录时 `install-sshd.sh` 点名拒绝（退出码 65），
-不会把文件写穿过去。`install-sshd.sh` 因此建出来的目录如果最后因为「sshd 不读它」被撤销，目录也
-一起删掉，宿主保持原样。
+发行版默认不带 `sshd_config.d`）。两条部署里保证它存在的是不同的那一方：`install-sshd.sh` 在写之前
+自己用 `install -d -m 0755` 把它建出来（这个路径存在但不是目录时点名拒绝，退出码 65，不会把文件
+写穿过去），因为「sshd 不读这个文件」而撤销 drop-in 时把本次建的目录一并删掉，宿主保持原样；
+`install.sh` **不**碰这个目录（它的 `config_dir` 是 `/etc/arche`，`/etc/ssh/sshd_config.d` 在它那里
+只用于扫描已装配置和打印提示），所以 standalone 部署那一步的写入命令自己带 `-D`（`-D` 把缺失的
+目录按 0755 建出来，与 sshd 自己的目录一致；不带 `-D` 的 `install -m 0644` 会以
+`cannot create regular file ...: No such file or directory` 结束、什么都没装，而且这条 shell 错误
+不指向成因）。`install.sh` 的收尾报告在这类宿主上会点名「这个目录还不存在」以及该用哪条命令建。
 
 - **Foundry 部署**（控制平面写 key；`arche_root` 默认就是 `~/.foundry/arche`）：
 
@@ -58,9 +62,8 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   0644）；`-D` 是必需的，因为 `~/.foundry/arche-sshd` 目录也是控制平面建的（`ensure_dir`，0755），
   全新宿主上和文件一起不存在，带 `-D` 才能一并建出来，只写 `install -m 0644` 会以
   `No such file or directory` 结束、什么都不建；操作顺序因此是「先启动一次控制平面（或先建空文件）
-  → 再装 drop-in」，照
-  `projects/foundry/docs/operations/runbook.md` 的「重启控制平面」放在安装 sshd 之后时，第一次
-  部署会停在这一步。
+  → 再装 drop-in」，`projects/foundry/docs/operations/runbook.md` 的「安装或更新」一节给的是同一
+  顺序，反过来先配 sshd 会在第一次部署时停在这一步。
 
   它写出的 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 把控制平面那份
   `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
@@ -79,7 +82,17 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   写，管理员由 `~/.foundry/arche-sshd/admins` 决定（见「Foundry 集成」）。
 - **standalone 部署**（宿主自己维护 key 列表）：往 `/etc/arche/keys` 加 key（格式见「授权公钥」
   一节），再把 `sshd_config.example` 装成 `/etc/ssh/sshd_config.d/arche.conf`（**不带**第四个
-  参数）并 reload sshd；不要跑 `install-sshd.sh`。
+  参数）并 reload sshd；不要跑 `install-sshd.sh`。这条写入不用脚本，命令要自己带 `-D`——它建的
+  就是上面那个可能不存在的目录：
+
+  ```bash
+  sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+  sudo systemctl reload ssh   # 或 sshd
+  ```
+
+  `-D` 建出缺失的 `/etc/ssh/sshd_config.d`（0755，与 sshd 自己那个目录一致）；只写
+  `install -m 0644` 会以 `No such file or directory` 结束、什么都没装，而这正是「有 `Include` 行、
+  没有目录」的宿主上的第一次写入。
 
 不能两份都装：`sshd` 对同一个 `Match` 块里的每个参数只取它读到的第一份，
 `/etc/ssh/sshd_config.d/*.conf` 按文件名字典序读入，`20-foundry-arche.conf` 排在 `arche.conf`
@@ -184,12 +197,20 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 参数交给 key 脚本），校验配置并 reload；它发现已经有别的 sshd 配置点名
 `foundry-arche-authorized-keys` 时会拒绝（退出码 65），因为 `sshd` 只用它为 `Match` 块读到的
 第一条 `AuthorizedKeysCommand`，再装一份只会让其中一份空转。standalone 部署不跑它，而是把
-`sshd_config.example`（不带第四个参数）装成 `/etc/ssh/sshd_config.d/arche.conf`。
+`sshd_config.example`（不带第四个参数）装成 `/etc/ssh/sshd_config.d/arche.conf`，写入时用
+`sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf`（`-D` 建出
+宿主上可能还没有的 `sshd_config.d`）。
 
 `sshd -t` 只解析主配置和主配置 `Include` 的内容，所以它通过并不说明刚写的 drop-in 会被读到。
 `install-sshd.sh` 因此在 `sshd -t` 之后读回 sshd 的有效配置（`sshd -T -C user=foundry-arche,...`），
 只有拿到的 `AuthorizedKeysCommand` 正是它写出的那一条时才会 reload 并报告安装成功；否则删掉刚写的
 drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这个目录」和「别的文件先生效」两种原因。
+
+写入与 `sshd -t` 这两步同样有交代：drop-in 先写成临时名（`*.conf` 之外的拼写，sshd 的 `Include`
+不会读到）再改名，所以写失败（目录不可写、文件系统满或只读）不会截断已装的那一份，脚本以退出码
+65 结束并说明宿主未被改动；`sshd -t` 失败时（这次写的内容或别的文件被拒，`sshd -t` 解析的是整份
+配置）脚本同样以 65 结束、不 reload，并把这次写的 drop-in 撤回——这次之前该路径上已有的 drop-in
+会放回，本次新建的目录一并删掉，`sshd_config.d` 里不会留下一份 sshd 拒绝的配置。
 
 `AuthorizedKeysCommand` 必须用 `%u %t %k` 传参（用户、公钥算法、公钥 blob），
 公钥的两半都要传：脚本按 `算法 + blob` 和映射行比对，也按同样的两半输出授权行。

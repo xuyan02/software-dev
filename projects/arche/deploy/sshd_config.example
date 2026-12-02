@@ -1,6 +1,11 @@
 # Arche SSH access.
 #
-# Place this in /etc/ssh/sshd_config.d/arche.conf and reload sshd.
+# Place this in /etc/ssh/sshd_config.d/arche.conf and reload sshd:
+#   sudo install -D -m 0644 sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+# -D creates /etc/ssh/sshd_config.d when the host has none (several distributions
+# ship no such directory; sshd accepts an Include whose pattern matches nothing),
+# and the main configuration still needs its 'Include .../sshd_config.d/*.conf'
+# line for sshd to read what is put there.
 #
 # Only the service account is exposed. Each authorized key is limited to one
 # repository by foundry-arche-authorized-keys and foundry-arche-stdio.

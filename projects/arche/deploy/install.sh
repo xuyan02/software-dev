@@ -251,8 +251,12 @@ Installed Arche SSH service.
        ssh-ed25519 AAAA... project admin
      to $config_dir/keys (append "admin" after the repository name to make that
      key an admin, which may move a protected branch), then install
-     deploy/sshd_config.example (no fourth argument) under
-     /etc/ssh/sshd_config.d/ and reload sshd; do not run install-sshd.sh.
+     deploy/sshd_config.example (no fourth argument) as
+     /etc/ssh/sshd_config.d/arche.conf and reload sshd; do not run install-sshd.sh.
+     That directory does not exist on every host, so the copy creates it with -D:
+       sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+     (plain 'install -m 0644' stops with "cannot create regular file ...: No such
+     file or directory" and installs nothing.)
    sshd keeps the first AuthorizedKeysCommand it obtains for
    "Match User foundry-arche", and 20-foundry-arche.conf sorts before
    arche.conf, so installing both leaves one key source silently unread.
@@ -268,6 +272,21 @@ Installed Arche SSH service.
    client and in the auth log (journalctl -t foundry-arche-stdio); a session
    whose arche serve exits non-zero leaves its status there too.
 EOF
+
+# Which of the two installs above can be walked on this host depends on a
+# directory neither this script creates nor writes to: a main configuration whose
+# Include pattern matches nothing is accepted by sshd, so "Include line present,
+# no /etc/ssh/sshd_config.d" is a normal host state (RHEL/CentOS 7, Debian 9 ship
+# no such directory), and a copy into it would fail with a shell-level "No such
+# file or directory" that says nothing about the cause. install-sshd.sh creates
+# it before writing; the standalone copy needs -D to do the same.
+if [ ! -d /etc/ssh/sshd_config.d ]; then
+    echo
+    echo '/etc/ssh/sshd_config.d does not exist on this host yet, so both installs above have to'
+    echo 'create it: install-sshd.sh does that itself (install -d -m 0755), and the standalone'
+    echo 'copy does it with -D:'
+    echo '  sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf'
+fi
 
 if [ -n "$named_configs" ]; then
     echo

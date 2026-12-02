@@ -31,7 +31,12 @@
 # The drop-in is only read when /etc/ssh/sshd_config Includes sshd_config.d/*.conf;
 # the script asks sshd for the effective configuration (sshd -T -C
 # user=foundry-arche) after writing the file, and removes it again instead of
-# reporting a working install when sshd would not use it.
+# reporting a working install when sshd would not use it. The same accounting
+# covers the two steps before that check: a write that fails leaves nothing at
+# $config, and a configuration sshd -t rejects (the check covers every file sshd
+# reads, this run's drop-in included) puts back the drop-in that was at that path
+# before the run - or removes the file and the directory this run created - then
+# exits 65 with the reason named rather than with sshd's own status.
 
 set -eu
 
@@ -194,7 +199,51 @@ if [ ! -d "$config_dir" ]; then
     created_config_dir=yes
 fi
 
-cat > "$config" <<EOF
+# Two states from here on are as failure-prone as the checks above and have to be
+# accounted for the same way: a write that fails must not leave (or truncate) a
+# drop-in, and a configuration sshd -t rejects must not be left behind - the next
+# `systemctl reload sshd` would fail and take the host's SSH channel with it. The
+# file is therefore written under a temporary name, which the Include glob does
+# not pick up (it matches *.conf), and a drop-in already at $config is moved
+# aside until sshd -t accepts the new content. Every failure below puts back what
+# was there before this run and says what it did.
+config_tmp=$config.new-$$
+config_previous=
+if [ -e "$config" ] || [ -L "$config" ]; then
+    config_previous=$config.previous-$$
+fi
+
+# The drop-in directory is this run's own creation only when it did not exist
+# before; an empty one is removed again so that a failed install leaves the host
+# exactly as it was found, and says so.
+remove_created_config_dir() {
+    if [ "$created_config_dir" = yes ]; then
+        rmdir "$config_dir" 2>/dev/null || true
+        echo "$config_dir did not exist before this run and has been removed again (nothing was left in it)." >&2
+    fi
+}
+
+# Put back what was at $config before this run: the drop-in that was there, or
+# nothing - plus the directory, when this run created it and nothing else has
+# been put in it. It says which of the two it did.
+restore_drop_in() {
+    if [ -n "$config_previous" ]; then
+        rm -f "$config"
+        if mv -f "$config_previous" "$config" 2>/dev/null; then
+            echo "$config holds the drop-in that was there before this run again." >&2
+        else
+            echo "the drop-in that was at $config before this run could not be moved back to it;" >&2
+            echo "it is at $config_previous." >&2
+        fi
+        return 0
+    fi
+    rm -f "$config"
+    echo "$config was written by this run and has been removed again." >&2
+    remove_created_config_dir
+    return 0
+}
+
+if ! cat > "$config_tmp" <<EOF
 # Managed by Arche's arche sshd installer.
 #
 # Every key in the control-plane file carries a per-repository forced command
@@ -212,10 +261,52 @@ Match User foundry-arche
     PermitTunnel no
 Match all
 EOF
+then
+    rm -f "$config_tmp"
+    echo "cannot write $config_tmp, so nothing was written to $config:" >&2
+    echo "check that $config_dir is writable and that its filesystem is not full or mounted read-only," >&2
+    echo "then re-run this script. The configuration sshd reads is unchanged at this point." >&2
+    remove_created_config_dir
+    exit 65
+fi
+if ! chmod 0644 "$config_tmp"; then
+    rm -f "$config_tmp"
+    echo "cannot make $config_tmp readable (chmod 0644 failed), so nothing was written to $config" >&2
+    remove_created_config_dir
+    exit 65
+fi
+if [ -n "$config_previous" ]; then
+    if ! mv -f "$config" "$config_previous"; then
+        rm -f "$config_tmp"
+        echo "cannot move the drop-in that is already at $config aside, so it could not be moved back if" >&2
+        echo "this run failed; move it out of $config_dir yourself and re-run this script" >&2
+        exit 65
+    fi
+fi
+if ! mv -f "$config_tmp" "$config"; then
+    rm -f "$config_tmp"
+    echo "cannot put the new drop-in at $config" >&2
+    restore_drop_in
+    echo "sshd has not been reloaded." >&2
+    exit 65
+fi
 
-chmod 0644 "$config"
-
-sshd -t
+# sshd -t parses every file sshd reads, the drop-in written above included, so it
+# is also the check that decides whether the content this run wrote is usable
+# here - an older sshd may not know one of the keywords above. A host left with a
+# drop-in sshd rejects can no longer reload or restart sshd, and `set -eu` would
+# otherwise end this script with sshd's own status and no word about what it left
+# behind. The file (or the one it replaced) and the directory this run created
+# are therefore backed out, and the exit status is this script's 65.
+if ! sshd_t_output=$(sshd -t 2>&1); then
+    echo "sshd rejects the configuration that now includes $config (sshd -t failed):" >&2
+    printf '%s\n' "$sshd_t_output" >&2
+    echo "the check covers every file sshd reads, so the error above may name this run's drop-in or" >&2
+    echo "another file in the configuration." >&2
+    restore_drop_in
+    echo "sshd has not been reloaded. Fix the error above and re-run this script." >&2
+    exit 65
+fi
 
 # sshd -t parses /etc/ssh/sshd_config and the files that file Includes. A drop-in
 # under sshd_config.d is part of the configuration only when the main file has an
@@ -245,13 +336,19 @@ if ! effective_output=$(sshd -T -C "user=foundry-arche,host=localhost,addr=127.0
     if [ "$created_config_dir" = yes ]; then
         echo "$config_dir did not exist before this run and was created to hold that file." >&2
     fi
+    if [ -n "$config_previous" ]; then
+        # sshd -t above accepted the new content, so it is left in place; the copy
+        # of the drop-in it replaced is no longer needed.
+        rm -f "$config_previous"
+        echo "the drop-in that was at $config before this run has been replaced by this run's content" >&2
+        echo "(sshd -t accepted it above)." >&2
+    fi
     echo "sshd has not been reloaded. Check it with:" >&2
     echo "  sshd -T -C user=foundry-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
     exit 65
 fi
 effective=$(printf '%s\n' "$effective_output" | sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
 if [ "$effective" != "$expected" ]; then
-    rm -f "$config"
     echo "$config is not the AuthorizedKeysCommand sshd uses for foundry-arche:" >&2
     echo "  the drop-in names: $expected" >&2
     echo "  sshd reports:      ${effective:-<nothing>}" >&2
@@ -264,14 +361,8 @@ if [ "$effective" != "$expected" ]; then
         echo "read $config at all (sshd -t does not look at it either). Add that Include line to the main" >&2
         echo "configuration, before any 'Match' block, and re-run this script." >&2
     fi
-    echo "$config has been removed again and sshd has not been reloaded." >&2
-    if [ "$created_config_dir" = yes ]; then
-        # The directory only existed because of this run, and nothing else is in
-        # it: a host whose main configuration does not Include it is better left
-        # exactly as it was found.
-        rmdir "$config_dir" 2>/dev/null || true
-        echo "$config_dir did not exist before this run, held only this file, and has been removed too." >&2
-    fi
+    restore_drop_in
+    echo "sshd has not been reloaded." >&2
     exit 65
 fi
 
@@ -280,6 +371,10 @@ if systemctl list-unit-files | grep -q '^ssh\.service'; then
 else
     systemctl reload sshd
 fi
+
+# The new content is in place and sshd -t accepted it, so the drop-in it replaced
+# is no longer needed.
+rm -f "$config_previous"
 
 if [ "$created_config_dir" = yes ]; then
     echo "Created $config_dir (it did not exist; sshd -T above shows sshd reads the file from it)."
