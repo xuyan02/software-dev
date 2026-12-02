@@ -102,10 +102,17 @@ pub(crate) const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
 /// process would hold if both bounds were reached: 128 connections each sending a
 /// maximum bundle is about 16 GiB, and allocation failure in Rust aborts the process,
 /// which for Foundry is the process running everything else. This is the bound that is
-/// actually kept: a body is read only after its declared length has been counted here,
-/// and the count goes back down when the request is answered. A peer that finds the
-/// process full is answered `503` and can try again; nothing is truncated and nothing
-/// is queued.
+/// actually kept: the body of a request is counted here as it arrives, and the count
+/// goes back down when the request is answered. A peer that finds the process full is
+/// answered `503` and can try again; nothing is truncated and nothing is queued.
+///
+/// What is counted is the bytes that are here, not the bytes the peer said it would
+/// send: the count is a statement about what the process holds, and a peer that
+/// declares a body and then sends it slowly would otherwise hold a share of this budget
+/// without holding a byte of it - two such peers could take the whole budget and every
+/// push would be answered `503` for as long as they liked. Counting as the body arrives
+/// makes a request's share what it is actually holding; how long it may hold it is
+/// bounded by the request's own deadline ([`crate::http::Deadline`]).
 pub(crate) const MAX_IN_FLIGHT_BODIES: usize = 2 * MAX_BUNDLE_BODY;
 
 /// How much body the requests being read right now are charged against
@@ -121,32 +128,89 @@ impl BodyBudget {
         }
     }
 
-    /// Count `bytes` of body against the budget, or answer `None` when the process is
-    /// already holding its share.
-    ///
-    /// The count may pass the limit for an instant - two requests counting at once -
-    /// and is put back before the request is refused, exactly like [`Connections`].
-    pub(crate) fn reserve(self: &Arc<Self>, bytes: usize) -> Option<BodyReservation> {
-        let charged = self.charged.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        if charged > MAX_IN_FLIGHT_BODIES {
-            self.charged.fetch_sub(bytes, Ordering::AcqRel);
-            return None;
-        }
-        Some(BodyReservation {
+    /// The count of one request's body, which starts at nothing and grows as the body
+    /// arrives ([`BodyReservation::count`]).
+    pub(crate) fn watch(self: &Arc<Self>) -> BodyReservation {
+        BodyReservation {
             budget: Arc::clone(self),
-            bytes,
-        })
+            bytes: 0,
+        }
     }
 }
 
-/// One body the process has room for; dropping it gives the room back.
+/// One body as the process holds it; dropping it gives the room back.
 pub(crate) struct BodyReservation {
     budget: Arc<BodyBudget>,
     bytes: usize,
 }
 
+impl BodyReservation {
+    /// Count `bytes` more of body, or answer `false` when the process has no room -
+    /// in which case nothing was counted and the request's bytes so far are given back
+    /// when it is dropped.
+    ///
+    /// The count may pass the limit for an instant - two requests counting at once -
+    /// and is put back before the request is refused, exactly like
+    /// [`crate::http::Connections`].
+    pub(crate) fn count(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let charged = self.budget.charged.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if charged > MAX_IN_FLIGHT_BODIES {
+            self.budget.charged.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+}
+
 impl Drop for BodyReservation {
     fn drop(&mut self) {
         self.budget.charged.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the budget holds is what a request counted, and the whole of it is given
+    /// back when the request ends: a peer that stops sending mid-body does not leave its
+    /// share of the process behind.
+    #[test]
+    fn a_count_is_given_back_when_the_request_ends() {
+        let budget = Arc::new(BodyBudget::new());
+        {
+            let mut first = budget.watch();
+            assert!(first.count(1024));
+            assert!(first.count(1024));
+        }
+        let mut second = budget.watch();
+        assert!(
+            second.count(MAX_IN_FLIGHT_BODIES),
+            "the count was not returned"
+        );
+        assert!(!second.count(1), "the budget handed out more than it holds");
+    }
+
+    /// A declared length is not a byte: a request that has not read anything holds
+    /// nothing, so the peers that declared the largest body there is leave the whole
+    /// budget to the requests that do send one.
+    #[test]
+    fn a_request_that_has_read_nothing_holds_nothing() {
+        let budget = Arc::new(BodyBudget::new());
+        let mut declared = vec![budget.watch(), budget.watch(), budget.watch()];
+        for reservation in &mut declared {
+            assert!(reservation.count(0));
+        }
+        let mut arriving = budget.watch();
+        assert!(arriving.count(MAX_BUNDLE_BODY));
+        assert!(
+            arriving.count(MAX_BUNDLE_BODY),
+            "the declared requests took a share of the budget"
+        );
+        assert!(!arriving.count(1), "the limit was not kept");
     }
 }

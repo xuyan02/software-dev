@@ -163,10 +163,10 @@ where
 /// Remove the temporary files a writer was killed while filling.
 ///
 /// Every whole-file publish stages its content under `tmp/` and renames it onto
-/// its name, and a writer that is killed before the rename - the pack rewrite a
-/// push repacks into, the pack a fetch appends to, a staged record, a ref - leaves
-/// that file there. Nothing else looks inside `tmp/`, so without this the largest
-/// file one operation writes stays for the life of the repository.
+/// its name, and a writer that is killed before the rename - the pack a repack
+/// publishes, a pack a transfer staged, a record, a ref - leaves that file there.
+/// Nothing else looks inside `tmp/`, so without this the largest file one operation
+/// writes stays for the life of the repository.
 ///
 /// A temporary file is held by its writer ([`write_temporary`]) for as long as it
 /// exists, so a file under `tmp/` whose lock is free has no writer left and is

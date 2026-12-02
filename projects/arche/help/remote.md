@@ -125,10 +125,10 @@ pull：
 
 pack：
 
-  push、clone、fetch 成功后自动 repack；
-  自动 repack 会合并 loose records 和已有 pack，减少 inode；
-  已经只有一个 indexed pack 且没有 loose records 时不重写；
-  只有一个 indexed pack 时，新 loose records 会直接 append 到该 pack；
+  push、clone、fetch 成功后自动把新到的 loose records 发布成一个独立的 pack；
+  已有 pack 不会被重写，所以一次 push 的写代价是它带的差量，不是仓库规模；
+  一个仓库最多保留 32 个 pack，超过时合并成一个（去重后删除旧 pack）；
+  `arche repack` 主动把 loose records 和所有 pack 合并成一个；
   `arche repack --legacy` 写出旧版 v1 pack，供无法读取 v2 的服务端使用。
 
 fetch：
@@ -138,7 +138,7 @@ fetch：
   本地已存在 loose 或 packed record 时跳过下载；
   当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。
   记录清单按页返回，对端按记录集的版本缓存一次计算：每页是同一份清单的切片，
-  记录增删（含 repack 原地追加、gc 回收）都会让版本前进，所以缓存清单不会漏掉
+  记录增删（含 repack 发布新 pack、gc 回收）都会让版本前进，所以缓存清单不会漏掉
   新增的名字、也不会继续列出已被回收的名字。分支清单的依据是该分支 tip：
   分支在传输过程中被别的客户端 `arche push --force` 改写到另一条历史时，旧游标
   之后的页来自另一份清单，这次分支清单作废、按新 tip 重取（上限 `MAX_RELISTS`，

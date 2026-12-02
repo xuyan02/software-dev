@@ -65,6 +65,29 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `name` may be used as the name of a repository under a serve root.
+///
+/// A repository name is one directory under the server root, and - for the server that
+/// lists its repositories - one line of a newline-separated list. It arrives as a query
+/// parameter, so it is checked where it stops being text and becomes those two things:
+/// an empty name or `.` is the serve root itself, `/` or `..` leaves that directory, and a
+/// line break (or any other control character, or a backslash, which is a separator on
+/// some filesystems) makes one name into two lines of the list or into a directory no
+/// shell can name. Equal treatment on the reading side is what keeps a name that was
+/// accepted here addressable there.
+pub fn validate_repository_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_control)
+    {
+        bail!("invalid repository name {name:?}");
+    }
+    Ok(())
+}
+
 /// Percent-encode `value` so it can travel as one query component.
 ///
 /// A branch name is a path segment and a query value at once: `&`, `=`, `#` and
@@ -471,6 +494,29 @@ mod tests {
             None,
             "the end of a listing named a next page"
         );
+    }
+
+    /// A repository name is one path segment and one line of a listing at once, so the
+    /// names that are neither are refused: the serve root itself (empty, `.`), a path out
+    /// of it (`/`, `..`, a backslash on the filesystems that take one for a separator) and
+    /// anything that would be read as two lines (a control character, a newline above
+    /// all). Everything a shell can name is still a repository.
+    #[test]
+    fn repository_names_are_one_path_segment_and_one_line() {
+        for name in ["project", "a b", "project-2", "用户", "a.b"] {
+            assert!(
+                validate_repository_name(name).is_ok(),
+                "{name:?} was refused as a repository name"
+            );
+        }
+        for name in [
+            "", ".", "..", "../x", "a/b", "a\\b", "a\nb", "a\rb", "a\u{0}b",
+        ] {
+            assert!(
+                validate_repository_name(name).is_err(),
+                "{name:?} was accepted as a repository name"
+            );
+        }
     }
 
     #[test]

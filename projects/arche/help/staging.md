@@ -37,6 +37,8 @@
 
 Pack：
 
-  arche repack 把 loose records 和已有 pack 合并成一个 pack，减少 inode；
-  已经只有一个 pack 且没有 loose records 时不重写；
-  push、clone、fetch 成功后会自动 repack。
+  push、clone、fetch 成功后把新到的 loose records 发布成一个独立的 pack，
+  已有 pack 不重写（一次 push 的写代价是它带的差量，不是仓库规模）；
+  一个仓库最多保留 32 个 pack，超过时合并成一个；
+  arche repack 主动把 loose records 和所有 pack 合并成一个 pack，减少 inode；
+  已经只有一个 pack 且没有 loose records 时不重写。

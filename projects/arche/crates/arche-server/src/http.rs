@@ -7,18 +7,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use arche_core::Repository;
 use arche_core::pack::decode_bundle;
-use arche_core::protocol::{BRANCH_NOT_FOUND, decode_query_value, valid_record_path};
+use arche_core::protocol::{
+    BRANCH_NOT_FOUND, decode_query_value, valid_record_path, validate_repository_name,
+};
 
 use crate::answers::{
     ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_body,
     record_answer, ref_listing,
 };
-use crate::body::{Body, BodyBudget, MAX_IN_FLIGHT_BODIES, RequestBody};
+use crate::body::{Body, BodyBudget, BodyReservation, MAX_IN_FLIGHT_BODIES, RequestBody};
 use crate::options::ServerOptions;
 use crate::push::{Push, PushPolicy, RefUpdates, push_answer, push_updates, stage_bundle};
 use crate::session::{PushSession, PushSessions};
@@ -74,6 +76,8 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
         protected: options.protected.clone().into(),
         sessions,
         bodies: Arc::new(BodyBudget::new()),
+        io_timeout: options.io_timeout,
+        request_timeout: options.request_timeout,
     });
     loop {
         // An error from `accept` is about one attempt - a connection reset before it
@@ -192,6 +196,10 @@ pub(crate) struct ServeContext {
     protected: Arc<[String]>,
     sessions: Arc<PushSessions>,
     bodies: Arc<BodyBudget>,
+    /// How long one read on a connection may wait, and how long one whole request may
+    /// take; the deadline of each request is made from both.
+    io_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl ServeContext {
@@ -221,17 +229,22 @@ impl ServeContext {
 }
 
 pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
+    // The head and the body of one request are one piece of work, and the time it may
+    // take is counted from here: the timeouts on the connection bound one read, and a
+    // peer that moves one byte inside each window would otherwise hold this thread - and
+    // the share of the body budget its request counts - for as long as it liked.
+    let deadline = Deadline::new(context.io_timeout, context.request_timeout);
     // The head comes first, and the token is judged on it: a peer that is not allowed to
     // ask must not make this process hold the body it declared. The body is bounded per
     // kind (see [`Body`]), but reading it is still memory and a thread the request that
-    // will be refused asked for - and a slow one holds both for as long as it likes.
-    let head = match read_request_head(&mut stream) {
+    // will be refused asked for.
+    let head = match read_request_head(&mut stream, deadline) {
         Ok(head) => head,
         Err(error) => {
             // The request never became one - the connection ended, a declared
             // length was over the limit, the headers were malformed, the peer stopped
-            // sending - so there is no route to run and the answer can only name the
-            // request itself.
+            // sending, the request ran out of time - so there is no route to run and the
+            // answer can only name the request itself.
             return write_response(
                 &mut stream,
                 "400 Bad Request",
@@ -245,20 +258,23 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
         write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
         return Ok(());
     }
-    // The body is charged against the process's budget before a byte of it is read: a
-    // server that has to abort on an allocation failure would lose everything it serves,
-    // so the answer to "no room right now" is `503` and a closed connection.
-    let Some(_reservation) = context.bodies.reserve(head.content_length) else {
-        write_response(
-            &mut stream,
-            "503 Service Unavailable",
-            format!("more than {MAX_IN_FLIGHT_BODIES} bytes of request body in flight").as_bytes(),
-        )?;
-        return Ok(());
-    };
-    let request = match head.body(&mut stream) {
+    // The body is counted against the process's budget as it arrives, so what a request
+    // holds is what it actually sent: a server that has to abort on an allocation failure
+    // would lose everything it serves, and a count taken from the declared length would
+    // let a peer hold a share of the process without sending a byte of it.
+    let mut reservation = context.bodies.watch();
+    let request = match head.body(&mut stream, deadline, &mut reservation) {
         Ok(request) => request,
-        Err(error) => {
+        Err(BodyError::Busy) => {
+            write_response(
+                &mut stream,
+                "503 Service Unavailable",
+                format!("more than {MAX_IN_FLIGHT_BODIES} bytes of request body in flight")
+                    .as_bytes(),
+            )?;
+            return Ok(());
+        }
+        Err(BodyError::Failed(error)) => {
             return write_response(
                 &mut stream,
                 "400 Bad Request",
@@ -275,6 +291,72 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
             format!("{error:#}").as_bytes(),
         ),
     }
+}
+
+/// How long one request has left, and what one read of it may wait.
+///
+/// Every read on a connection is bounded by [`ServeContext::io_timeout`], which is per
+/// operation: a peer that sends one byte inside each window keeps a thread - and the
+/// share of the process's body budget its request has counted - for as long as it likes,
+/// without ever exceeding a body limit or the connection limit. The whole of one request
+/// is therefore bounded as well, by [`ServeContext::request_timeout`] counted from its
+/// first byte, and what is left of that is what caps each read as well.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    /// How long the whole request may take.
+    timeout: Duration,
+    /// The connection's own per-read wait, which no read may exceed.
+    io_timeout: Duration,
+    /// When the request runs out of time.
+    at: Instant,
+}
+
+impl Deadline {
+    /// The furthest a deadline is put: a request configured with more time than this is
+    /// bounded by the wait on each of its reads, which is a bound all the same, and the
+    /// clock cannot be asked for a moment it does not hold.
+    const FAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+    /// The time one request that starts now has.
+    pub(crate) fn new(io_timeout: Duration, timeout: Duration) -> Self {
+        Self {
+            timeout,
+            io_timeout,
+            at: Instant::now() + timeout.min(Self::FAR),
+        }
+    }
+
+    /// Read one chunk, waiting at most what the request has left.
+    ///
+    /// A request with no time left is refused here rather than read with what is left
+    /// of a zero wait: a zero timeout is not "give up now" at the socket, and reading
+    /// without one is exactly the unbounded wait this exists to rule out.
+    fn read(&self, stream: &mut TcpStream, chunk: &mut [u8]) -> Result<usize> {
+        let left = self
+            .at
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .with_context(|| {
+                format!(
+                    "the request took longer than the {:?} one request may take",
+                    self.timeout
+                )
+            })?;
+        stream.set_read_timeout(Some(left.min(self.io_timeout)))?;
+        Ok(stream.read(chunk)?)
+    }
+}
+
+/// Why the body of one request could not be read.
+///
+/// The two answers are the transport's, not the request's: the process having no room is
+/// a `503` the peer can retry, while a body that ended early or ran out of time is a
+/// `400` about that request.
+pub(crate) enum BodyError {
+    /// The process is holding as much request body as it may take.
+    Busy,
+    /// The request itself is broken, or took too long.
+    Failed(anyhow::Error),
 }
 
 /// One request as far as the end of its header block.
@@ -297,20 +379,35 @@ pub(crate) struct RequestHead {
 
 impl RequestHead {
     /// Read the body this head declares, and the request it completes.
-    pub(crate) fn body(mut self, stream: &mut TcpStream) -> Result<Request> {
+    ///
+    /// The bytes are counted against the process's budget as they arrive: what a request
+    /// holds is what it sent. A peer that finds the process full is answered `503` and
+    /// can try again, and the bytes it did send are given back when the request is
+    /// dropped.
+    pub(crate) fn body(
+        mut self,
+        stream: &mut TcpStream,
+        deadline: Deadline,
+        reservation: &mut BodyReservation,
+    ) -> std::result::Result<Request, BodyError> {
         let body_end = self.body_start + self.content_length;
         let mut chunk = [0u8; 4096];
         while self.buffer.len() < body_end {
-            let read = stream.read(&mut chunk)?;
+            let read = deadline
+                .read(stream, &mut chunk)
+                .map_err(BodyError::Failed)?;
             if read == 0 {
                 // The client declared more than it sent - it was killed, the network
                 // went away, a proxy cut the connection. There is no body to route, and
                 // the declared length must not be used to index a buffer that short.
-                bail!(
+                return Err(BodyError::Failed(anyhow::anyhow!(
                     "request body ended after {} of {} bytes",
                     self.buffer.len() - self.body_start,
                     self.content_length
-                );
+                )));
+            }
+            if !reservation.count(read) {
+                return Err(BodyError::Busy);
             }
             self.buffer.extend_from_slice(&chunk[..read]);
         }
@@ -330,14 +427,15 @@ impl RequestHead {
 
 /// Read a request up to the end of its header block.
 ///
-/// Every read here is bounded by the connection's timeout: `read` returns an error when
-/// the peer stops sending, which ends the request with a `400` instead of holding this
-/// thread for as long as the peer keeps the socket open.
-pub(crate) fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead> {
+/// Every read here is bounded by the connection's timeout and by what the request has
+/// left ([`Deadline`]): `read` returns an error when the peer stops sending, which ends
+/// the request with a `400` instead of holding this thread for as long as the peer keeps
+/// the socket open.
+pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> Result<RequestHead> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let (header_end, headers) = loop {
-        let read = stream.read(&mut chunk)?;
+        let read = deadline.read(stream, &mut chunk)?;
         if read == 0 {
             bail!("connection closed");
         }
@@ -397,16 +495,28 @@ pub(crate) fn route(
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let path = path.trim_start_matches('/');
     let (repo, rest) = path.split_once('/').unwrap_or((path, ""));
-    if repo.is_empty() || repo.contains("..") {
-        bail!("invalid repository");
+    // The first segment names the repository directory under the root, so it is held to
+    // the same rule a client's `?name=` is: a name this server would not create is not one
+    // it addresses either, and a request that tries is refused before it becomes a path.
+    if let Err(error) = validate_repository_name(repo) {
+        return Err(error).context("invalid repository");
     }
     match (request.method.as_str(), repo, rest) {
         ("GET", "repos", "") => {
             let mut names = Vec::new();
             for entry in fs::read_dir(&context.root)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() && entry.path().join(".arche").is_dir() {
-                    names.push(entry.file_name().to_string_lossy().to_string());
+                if !entry.file_type()?.is_dir() || !entry.path().join(".arche").is_dir() {
+                    continue;
+                }
+                // The answer is one name per line, so a directory name that is not one
+                // name - a line break in it is two repositories, a name that is not a path
+                // segment is none - is left out instead of breaking the list for every
+                // other name in it. Creation refuses such a name; what an older version
+                // left behind is what this covers.
+                let name = entry.file_name().to_string_lossy().to_string();
+                if validate_repository_name(&name).is_ok() {
+                    names.push(name);
                 }
             }
             names.sort();
@@ -424,17 +534,28 @@ pub(crate) fn route(
                 // often `?` and `&`: the value is decoded here, so the repository
                 // is created with what the client meant and not with what a URL
                 // escaping layer turned it into.
-                let value = decode_query_value(value)
-                    .with_context(|| format!("query parameter {key} is not correctly encoded"))?;
+                let Some(value) = decode_query_value(value) else {
+                    return Ok((
+                        "400 Bad Request",
+                        format!("query parameter {key} is not correctly encoded").into_bytes(),
+                    ));
+                };
                 match key {
                     "name" => name = Some(value),
                     "source" => source = Some(value),
                     _ => {}
                 }
             }
-            let name = name.context("missing name")?;
-            if name.contains('/') || name.contains("..") {
-                bail!("invalid repository name");
+            let Some(name) = name else {
+                return Ok(("400 Bad Request", b"missing name".to_vec()));
+            };
+            // The name is a directory under the root and a line of the listing
+            // [`Self::route`] answers for `GET /repos`, and it comes from a query
+            // parameter: empty or `.` names the serve root itself, `/` or `..` leaves it,
+            // and a line break is two repositories in a list that holds one per line. It
+            // is refused here, where it would become a path.
+            if let Err(error) = validate_repository_name(&name) {
+                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
             }
             Repository::init_with_source(context.root.join(&name), source.as_deref())?;
             Ok(("201 Created", Vec::new()))

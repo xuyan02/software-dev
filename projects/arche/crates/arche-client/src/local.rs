@@ -8,8 +8,13 @@ use anyhow::{Context, Result};
 use arche_core::pack::PackKind;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
 
+/// Put the records a transfer moved into packs, and say so if that fails.
+///
+/// What arrived is loose, and this is what makes it a pack: the records are published
+/// as a pack of their own, so the cost is what the transfer carried rather than what
+/// the repository holds ([`Repository::pack_arrivals`]).
 pub(crate) fn repack_quiet(repo: &Repository, context: &str) {
-    if let Err(error) = repo.repack() {
+    if let Err(error) = repo.pack_arrivals() {
         eprintln!("arche: repack after {context} failed: {error:#}");
     }
 }

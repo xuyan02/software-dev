@@ -78,8 +78,8 @@ impl ListingScope {
 /// written once under its own name - but the *set* of them changes with every
 /// publication, repack and collection pass, and none of the directories they live
 /// under says so: a record is added or removed inside a three-level fanout
-/// directory, and a repack appends to a pack and republishes it under the same or a
-/// new name, which leaves the pack directory's stamp alone. The record set
+/// directory, and a repack publishes a pack and removes the one it replaced, which
+/// leaves the pack directory's stamp alone. The record set
 /// therefore carries its own version, which every producer records ([`records`]),
 /// and reading it is one read of that file. For a branch the tip is part of it as well: the
 /// chain a branch listing names is the one that tip reaches, and a ref update is a
@@ -350,7 +350,7 @@ fn sort_names(names: &mut Vec<String>) {
 ///
 /// A record is named after its content - objects, symbols and commits by their
 /// hash - and a pack is only the file the records are stored in: every push
-/// repacks, which moves the records into the pack and removes the files they were
+/// repacks, which moves the records into a pack and removes the files they were
 /// stored under. A listing of the files on disk therefore names the pack rather
 /// than the records inside it, and a pack's name is the hash of the record *set* it
 /// holds, not a list of it - nothing can be asked whether one of its records is

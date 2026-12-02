@@ -44,8 +44,13 @@ pub(crate) fn ref_update(fields: &[&str]) -> Result<RefUpdate> {
     ))
 }
 
+/// Put the records a push moved into packs, and say so if that fails.
+///
+/// What a push leaves behind is loose records, and what this costs is what the push
+/// carried: the records are published as a pack of their own and the packs already in
+/// the repository are left where they are ([`Repository::pack_arrivals`]).
 pub(crate) fn repack_quiet(repo: &Repository, context: &str) {
-    if let Err(error) = repo.repack() {
+    if let Err(error) = repo.pack_arrivals() {
         eprintln!("arche-server: repack after {context} failed: {error:#}");
     }
 }

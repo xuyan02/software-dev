@@ -1348,8 +1348,9 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 - 读取方从文件尾部读 footer，定位索引区，用二分法查 hash；
 - 不需要读取整个 pack，也不需要把记录 payload 放入内存；
 - 旧版本 1 pack 仍可读取，读取时顺序扫描记录头建立临时 offset 表；
-- 追加新记录时，从旧索引区起始位置开始写新记录，再写新的完整索引和 footer；旧记录 offset 不变；
-- 追加后 pack 文件名中的哈希不再代表文件内容，需要按内容哈希重命名时执行 `repack`；
+- pack 不会被原地改写：新记录发布成自己的 pack，文件名是这个记录集的哈希（12.8）。已有 pack 原样
+  保留即可，读侧按名字在多个 pack 上查找（`pack::find`/`pack::contains`/`pack::hashes`），记录集
+  分布在多个 pack 上是读侧本来就支持的状态；文件名因此永远描述它实际持有的记录集；
 - 旧版 Arche 不能读取版本 2 pack，会报 unsupported pack version；新版可以读取版本 1 和版本 2。
 
 ### 12.6 原子写入
@@ -1382,10 +1383,18 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
   提交总数：可达集按提交去重，工作列表因此收敛，跨分支的总量不会让遍历停不下来，也不该
   让一个只是活得久的仓库永远回收不了（否则被拒绝的 push、被删除的分支、rebase 丢掉的提交
   再没有删除入口）；
-- repack 把 loose records 和已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose
-  records；已经只有一个 pack、没有 loose records、且格式就是本次要求的格式时不重写
-  （`repack --legacy` 遇到 v2 pack 会重写成 v1，`repack` 遇到 v1 pack 会重写成 v2）；
-- push、clone、fetch 成功后自动 repack；失败只记录日志，不影响已经完成的传输；
+- repack 有两种形态，写代价因此跟着「这次移动了什么」走，而不是跟着仓库规模走：
+  - 传输结束后（push、clone、fetch、pull）走 `Repository::pack_arrivals`：把本次新增的 loose
+    records 发布成一个**独立的 pack**，已有 pack 既不读也不重写。push 的收尾因此只写它带进来的
+    那部分记录，而不是整个仓库的 pack；
+  - 显式 `arche repack`（以及 pack 数超过 `MAX_PACKS`、或格式需要转换时）走合并：把 loose records
+    和所有已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose records。已经只有一个 pack、没有
+    loose records、且格式就是本次要求的格式时不重写（`repack --legacy` 遇到 v2 pack 会重写成 v1，
+    `repack` 遇到 v1 pack 会重写成 v2）；
+- 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
+  一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
+- push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，
+  不影响已经完成的传输；
 - 未引用但已校验的上传记录由 GC 回收。
 
 ## 13. 工作区、暂存和源码
@@ -1589,8 +1598,8 @@ POST /<repo>/push
 
 版本也不能从目录时间戳读出来：记录存放在三层 fanout 路径下（`objects/<aa>/<bb>/<hash>`），
 在已有叶子目录里新增、删除或 rename 一条记录只改最里层目录的戳，`objects/` 自身的戳不变
-（256 个 `<aa>` 铺满之后就再也不变）；`packs/` 同样不行——repack 会往已有 pack 里追加并
-按新名字或同名重新发布，改的是文件而不是目录。目录戳读错方向的后果是持久的：被删掉的名字仍留在
+（256 个 `<aa>` 铺满之后就再也不变）；`packs/` 同样不行——repack 发布新的 pack 并删除被它
+替换的 pack，改的是文件而不是目录。目录戳读错方向的后果是持久的：被删掉的名字仍留在
 缓存清单里，客户端取它得到 `404`，重取清单仍是同一份（版本没变），fetch 直接以
 「gone, and a fresh listing still names it」失败，直到无关写入改了某个戳。所以每条写记录、
 移动记录、删除记录的路径都在它所属的操作里记这次变更：三个 loose store 与 `publish_incoming`、

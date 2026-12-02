@@ -57,6 +57,32 @@ use crate::util::{FileLock, list_files, lock_file, lock_path, write_atomic};
 /// module, as it always has.
 pub use crate::maintenance::{PUSH_SESSION_PREFIX, TRANSFER_SESSION_PREFIX};
 
+/// How many pack files a repository may hold before a repack folds them into one.
+///
+/// What a transfer publishes is a pack of its own (see
+/// [`Repository::pack_arrivals`]), so without a bound every push, fetch and clone would
+/// leave one more file behind, and every lookup - which asks each pack in turn - would
+/// read one more index per file. Folding the set back into a single pack costs a write
+/// of the whole record set, so it is done once every `MAX_PACKS` passes rather than on
+/// each of them: the write side of a push then costs about its own difference plus, once
+/// in a while, the record set it was added to. The limit is where a push's share of that
+/// fold stays an order of magnitude under the set itself while the walk a lookup makes
+/// stays a handful of binary searches.
+pub const MAX_PACKS: usize = 32;
+
+/// What a repacking pass is asked to do with the packs it finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Packing {
+    /// Publish what is loose as a pack of its own, and leave the packs already there
+    /// alone. What a transport asks for once it has moved records in: its cost is
+    /// the size of what arrived, not the size of the repository.
+    Arrivals,
+    /// Fold every pack and every loose record into one pack, in the format the pass
+    /// asks for. What `arche repack` asks for, and what a repository whose pack set
+    /// grew past [`MAX_PACKS`], or whose format has to change, is given.
+    OnePack,
+}
+
 /// How many commits one walk of a history may visit.
 ///
 /// A parent chain is a straight line, so the commits a single request can make a
@@ -1242,8 +1268,8 @@ impl Repository {
         repo.recover_ref_transaction()?;
         repo.ensure_interaction_root()?;
         // A writer killed inside a whole-file publish leaves what it was filling
-        // under `tmp/` - a pack rewrite is the largest thing one operation writes -
-        // and nothing else looks there. A file that still has a writer is held, so
+        // under `tmp/` - a pack is the largest thing one operation writes - and
+        // nothing else looks there. A file that still has a writer is held, so
         // only what has no writer left is removed: see `util::sweep_temporary`.
         //
         // Sweeping is maintenance, not part of opening, so it is best effort here: a
@@ -2081,62 +2107,98 @@ impl Repository {
 
     /// Merge loose records and every existing pack into one pack.
     ///
-    /// Repacking is intentionally idempotent: a repository that already has a
-    /// single pack and no loose records is left untouched.
+    /// This is the maintenance form: it is what `arche repack` asks for, and it is
+    /// idempotent - a repository that already holds one pack in the format asked for,
+    /// with no loose records, is left untouched.
     pub fn repack(&self) -> Result<usize> {
-        self.repack_with_format(false)
+        self.repack_with(false, Packing::OnePack)
     }
 
     /// Repack using the legacy v1 format, for a server binary that cannot read
     /// the indexed v2 pack.
     pub fn repack_legacy(&self) -> Result<usize> {
-        self.repack_with_format(true)
+        self.repack_with(true, Packing::OnePack)
     }
 
-    fn repack_with_format(&self, legacy: bool) -> Result<usize> {
+    /// Publish the records that are loose in this repository, and nothing else.
+    ///
+    /// This is what a transport does when it has moved records into a repository -
+    /// a push a server accepted, a fetch, a clone: what arrived is loose, and a
+    /// lookup by name falls back to the packs that hold it ([`Self::record_bytes`]),
+    /// so it has to become a pack at some point. What it must not cost is the size of
+    /// the record set behind it, which is why the records that arrived are published
+    /// as a pack of their own (`Packing::Arrivals`) instead of being merged into the
+    /// packs already there.
+    ///
+    /// Returns how many records were published.
+    pub fn pack_arrivals(&self) -> Result<usize> {
+        self.repack_with(false, Packing::Arrivals)
+    }
+
+    fn repack_with(&self, legacy: bool, packing: Packing) -> Result<usize> {
         // Repacking moves records between files (a loose object becomes a pack
         // entry and is removed), so a collection pass must not read the tree while
         // it runs.
         let _write = self.write_guard()?;
         let _lock = self.lock_refs()?;
-        // However many records this pass moves - appended records, loose files, the
-        // packs it replaces - it is one change of the record set: what a listing has
-        // to see is that the pack set is a different one now, and the guard this pass
-        // holds records it for the first file that moves.
-        self.repack_records(legacy)
+        // However many records this pass moves - loose files, the packs it replaces -
+        // it is one change of the record set: what a listing has to see is that the
+        // pack set is a different one now, and the guard this pass holds records it
+        // for the first file that moves.
+        self.repack_records(legacy, packing)
     }
 
-    fn repack_records(&self, legacy: bool) -> Result<usize> {
-        // Fast path: one indexed pack plus loose records. Append into the
-        // existing pack instead of decoding and rewriting the whole pack.
-        let pack_files = self.pack_files()?;
-        if !legacy && pack_files.len() == 1 && crate::pack::is_indexed(&pack_files[0])? {
-            let (loose_records, loose_files) = self.collect_loose_records()?;
-            if !loose_records.is_empty() {
-                // The pack holds more records under the name of the set it started
-                // with, and the files that named the appended ones are about to go:
-                // both are a change of the record set a listing has to see, recorded
-                // before the pack that holds the new records is published.
-                let pack = &pack_files[0];
-                self.records
-                    .writing(|| crate::pack::append(pack, &loose_records, &self.tmp))?;
+    fn repack_records(&self, legacy: bool, packing: Packing) -> Result<usize> {
+        let packs = self.pack_files()?;
+        let (loose_records, loose_files) = self.collect_loose_records()?;
+
+        // The path a transfer takes, and the reason it is the fast one: the records
+        // that arrived are published as a pack of their own, and the packs this
+        // repository already holds are neither read nor rewritten. A pack is
+        // published under the name of the record set it holds and is never rewritten
+        // in place ([`Self::publish_pack`]), so growing an existing pack by the
+        // records that arrived means writing the whole of it again - which makes one
+        // push cost the size of the repository rather than the size of the push.
+        //
+        // A record set spread over several packs is one every reader already handles:
+        // a lookup asks each pack in turn ([`crate::pack::find`],
+        // [`crate::pack::contains`], [`crate::pack::hashes`]), which is what a
+        // listing, a push and a fetch do. What is bounded here is how many files that
+        // walk meets, because each one costs an index read: past [`MAX_PACKS`] the
+        // packs are folded into one.
+        if packing == Packing::Arrivals && packs.len() < MAX_PACKS {
+            if loose_records.is_empty() {
+                // Nothing arrived. What a transfer still depends on is the pack's
+                // name: a pack written by a version that appended to it without
+                // renaming carries the name of the record set it started with, and a
+                // fetch decides "these records are already here" from that name.
+                if packs.len() == 1 {
+                    self.name_pack(&packs[0])?;
+                }
+                return Ok(0);
+            }
+            // The repository is in the indexed format, which is the format a new
+            // pack of its own may be written in. A legacy pack means the records are
+            // being carried to a server that cannot read the indexed one, so the
+            // whole set is converted rather than a v2 pack being added next to it.
+            let mut indexed = true;
+            for path in &packs {
+                if !crate::pack::is_indexed(path)? {
+                    indexed = false;
+                    break;
+                }
+            }
+            if indexed {
+                let count = loose_records.len();
+                self.publish_pack(loose_records, false)?;
                 for path in loose_files {
                     self.remove_record_file(&path)?;
                 }
-                return Ok(loose_records.len());
-            }
-            if loose_files.is_empty() {
-                // Nothing to append. What a transfer still depends on is the pack's
-                // name: a pack written by a version that appended without renaming
-                // carries the name of the records it started with, and a fetch
-                // decides "these records are already here" from that name.
-                self.name_pack(&pack_files[0])?;
-                return Ok(0);
+                return Ok(count);
             }
         }
 
         let (mut records, old_packs) = self.stored_packs()?;
-        let (loose_records, loose) = self.collect_loose_records()?;
         for record in loose_records {
             records.insert((record.kind, record.hash), record);
         }
@@ -2144,7 +2206,7 @@ impl Repository {
         if records.is_empty() {
             return Ok(0);
         }
-        if loose.is_empty() && old_packs.len() <= 1 {
+        if loose_files.is_empty() && old_packs.len() <= 1 {
             // Nothing has to move when the one pack already holds the records in
             // the format this call asks for. The test is the format, not "is it
             // indexed": an indexed v2 pack is exactly what a legacy repack is
@@ -2171,7 +2233,7 @@ impl Repository {
             // again.
             crate::pack::invalidate_pack(&old);
         }
-        for path in loose {
+        for path in loose_files {
             self.remove_record_file(&path)?;
         }
         Ok(count)

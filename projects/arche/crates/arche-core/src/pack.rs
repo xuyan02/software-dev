@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -9,7 +9,6 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::hash::{CommitHash, Hash32};
-use crate::util::write_temporary;
 
 pub const PACK_MAGIC: &[u8; 4] = b"PAK2";
 /// Legacy transport format; still accepted by `decode`.
@@ -150,11 +149,10 @@ pub fn encode_indexed(records: &[PackRecord]) -> Vec<u8> {
 /// Check that `path` holds a pack this build can read.
 ///
 /// A pack is a container, not a record of a snapshot: its file name is the hash of
-/// the bytes it was written from, and appending to it leaves that name alone. What
-/// makes a pack usable is therefore its shape - the magic, the format version and a
-/// tail index that lies inside the file - rather than a hash of its content; the
-/// records it carries are named after their own content and are checked where they
-/// are read.
+/// the record set it holds, which is not the hash of its bytes. What makes a pack
+/// usable is therefore its shape - the magic, the format version and a tail index
+/// that lies inside the file - rather than a hash of its content; the records it
+/// carries are named after their own content and are checked where they are read.
 ///
 /// This is the check a transfer makes before a pack it brought replaces a pack this
 /// repository already serves: bytes that are not a pack at all would make every
@@ -420,10 +418,10 @@ impl PackIndex {
 
 /// Identity of the pack file contents at the time an index was read.
 ///
-/// A pack file is replaced as a whole - [`append`] publishes the file its records
-/// earn and removes the one it grew from - so an index belongs to one version of
-/// one file. Comparing the stamp is what makes the cache notice a replaced file
-/// instead of serving an index of the file it replaced.
+/// A pack file is replaced as a whole - a repack publishes a pack and removes the
+/// one it collects - so an index belongs to one version of one file. Comparing the
+/// stamp is what makes the cache notice a replaced file instead of serving an index
+/// of the file it replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PackStamp {
     len: u64,
@@ -616,9 +614,9 @@ fn pack_index(path: &Path) -> Result<Option<Arc<PackIndex>>> {
     let index = Arc::new(index);
     let mut cache = cache.lock().expect("pack cache poisoned");
     // An entry is a path, the index read from it and the file that index reads
-    // through. Paths move: [`append`] publishes a pack under the name its records
-    // earn, a repack replaces the packs it collected, and a collection pass removes
-    // what nothing points at - and a path that is gone is never asked for again.
+    // through. Paths move: a repack publishes a pack under the name its records
+    // earn, a collection pass replaces the packs it rewrote, and both remove what
+    // nothing points at - and a path that is gone is never asked for again.
     // An entry whose file is gone can therefore never be used, while it still holds
     // an open file, so it is dropped here: what the cache keeps is one entry per
     // pack that is there. Callers that move a pack also drop its entry themselves
@@ -662,14 +660,13 @@ const PACK_SET_DOMAIN: &[u8] = b"arche-pack-set-1";
 
 /// The name a pack is stored under: the hash of the record set it holds.
 ///
-/// The bytes of a pack depend on how it was built - which records were appended
-/// in which order, and whether it was appended to or rewritten - while the set of
-/// records it holds does not. Naming a pack after that set is what lets the name
-/// answer "are these records already here": two repositories that ended up with
-/// the same records give the pack the same name, and a different name means a
-/// different set. A name taken from the file's bytes would make the same records
-/// arrive under a fresh name every time a pack was rewritten, and would make an
-/// appended pack keep a name that no longer describes it.
+/// The bytes of a pack depend on how it was built - which records went into it in
+/// which order, and whether it was written whole or published as a segment of the
+/// record set - while the set of records it holds does not. Naming a pack after that
+/// set is what lets the name answer "are these records already here": two
+/// repositories that ended up with the same records give the pack the same name, and
+/// a different name means a different set. A name taken from the file's bytes would
+/// make the same records arrive under a fresh name every time a pack was rewritten.
 pub fn record_set_name(records: &[PackRecord]) -> Hash32 {
     set_name(records.iter().map(|record| (record.kind, record.hash)))
 }
@@ -698,9 +695,9 @@ fn set_name(entries: impl Iterator<Item = (PackKind, Hash32)>) -> Hash32 {
 ///
 /// The index is not taken from the cache [`contains`], [`find`] and [`hashes`]
 /// read packs through. What is named here is a file that is about to stop being
-/// that path's file - the temporary file [`append`] publishes, the pack a transfer
+/// that path's file - the temporary file a repack publishes, the pack a transfer
 /// staged - and the answer is wanted once; an entry keyed by such a path would hold
-/// the file open and never be asked for again, and `append` runs after every push.
+/// the file open and never be asked for again, and a repack runs after every push.
 pub fn stored_name(path: &Path) -> Result<Hash32> {
     let (_, index) = load_stable_index(path)?.with_context(|| {
         format!(
@@ -788,143 +785,6 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
     Ok(None)
 }
 
-fn write_record(file: &mut File, record: &PackRecord) -> Result<u64> {
-    let offset = file.stream_position()?;
-    let size = u32::try_from(record.payload.len()).context("pack record payload is too large")?;
-    let mut header = Vec::with_capacity(37);
-    header.push(record.kind.tag());
-    header.extend_from_slice(record.hash.as_bytes());
-    header.extend_from_slice(&size.to_le_bytes());
-    file.write_all(&header)?;
-    file.write_all(&record.payload)?;
-    Ok(offset)
-}
-
-/// Append records by publishing a new pack under the name those records earn.
-///
-/// The new content is written to `tmp` and renamed onto its final name, so a
-/// reader sees either the pack as it was or the pack with the new records - never
-/// the state between the two. It cannot be written in place: the old tail index
-/// is the end of the bytes a reader is looking at, and rewriting it under a reader
-/// made [`read_indexed_index`] read record bytes as index entries, which is an error
-/// no retry can recover from ([`pack_index`] only retries when the file changed,
-/// and an in-place append changes `mtime` and `len` at moments of its own).
-///
-/// The file is named after the record set it now holds ([`record_set_name`]), not
-/// after the bytes it was written from: the pack grew, so its old name no longer
-/// describes what is inside it, and that name is how the other end decides that a
-/// transfer has nothing to carry. A name that stayed the same while the records
-/// under it changed makes a fetch skip the records it was supposed to bring.
-///
-/// Duplicate `(kind, hash)` entries point at the newest record.
-pub fn append(path: &Path, records: &[PackRecord], tmp: &Path) -> Result<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    let mut source = File::open(path)?;
-    let len = source.metadata()?.len();
-    let mut header = [0u8; 9];
-    source.read_exact(&mut header)?;
-    if &header[..4] != PACK_MAGIC {
-        bail!("invalid pack magic");
-    }
-    if header[4] != PACK_INDEXED_VERSION {
-        bail!("pack has no tail index; repack it before appending");
-    }
-    let old_count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as usize;
-
-    if len < (9 + INDEX_FOOTER_SIZE) as u64 {
-        bail!("indexed pack is too short");
-    }
-    source.seek(SeekFrom::Start(len - INDEX_FOOTER_SIZE as u64))?;
-    let mut footer = [0u8; INDEX_FOOTER_SIZE];
-    source.read_exact(&mut footer)?;
-    if &footer[..4] != INDEX_FOOTER_MAGIC || footer[4] != INDEX_FOOTER_VERSION {
-        bail!("invalid pack index footer");
-    }
-    let index_offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
-    let index_count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as usize;
-    let index_len = index_count
-        .checked_mul(INDEX_ENTRY_SIZE)
-        .context("pack index size overflow")?;
-    if index_offset < 9
-        || index_offset
-            .checked_add(index_len as u64)
-            .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
-            != Some(len)
-    {
-        bail!("pack index bounds are inconsistent");
-    }
-
-    source.seek(SeekFrom::Start(index_offset))?;
-    let mut index_bytes = vec![0u8; index_len];
-    source.read_exact(&mut index_bytes)?;
-    let mut entries = BTreeMap::new();
-    for entry in index_bytes.chunks_exact(INDEX_ENTRY_SIZE) {
-        let entry = decode_index_entry(entry)?;
-        entries.insert(entry.key(), entry);
-    }
-
-    let new_count = old_count
-        .checked_add(records.len())
-        .context("pack record count overflow")?;
-    let new_count =
-        u32::try_from(new_count).context("pack holds more records than a pack can name")?;
-    let temp = write_temporary(tmp, |file| {
-        // The header and the record section are copied as they are; everything
-        // that follows the old index offset is rebuilt below.
-        source.seek(SeekFrom::Start(0))?;
-        std::io::copy(&mut (&mut source).take(index_offset), file)?;
-        for record in records {
-            let offset = write_record(file, record)?;
-            let entry = IndexEntry {
-                kind: record.kind,
-                hash: record.hash,
-                offset,
-            };
-            entries.insert(entry.key(), entry);
-        }
-        let new_index_offset = file.stream_position()?;
-        let entries = entries.into_values().collect::<Vec<_>>();
-        for entry in &entries {
-            let mut bytes = Vec::with_capacity(INDEX_ENTRY_SIZE);
-            encode_index_entry(&mut bytes, *entry);
-            file.write_all(&bytes)?;
-        }
-        let index_count = u32::try_from(entries.len())
-            .context("pack index has more entries than a footer can name")?;
-        file.write_all(INDEX_FOOTER_MAGIC)?;
-        file.write_all(&[INDEX_FOOTER_VERSION])?;
-        file.write_all(&new_index_offset.to_le_bytes())?;
-        file.write_all(&index_count.to_le_bytes())?;
-        file.seek(SeekFrom::Start(5))?;
-        file.write_all(&new_count.to_le_bytes())?;
-        Ok(())
-    })?;
-    // The new name comes from the file that was written, so the name and the
-    // records under it cannot disagree even if the append changed nothing but a
-    // duplicate entry.
-    let named = match stored_name(temp.path()) {
-        Ok(name) => path.with_file_name(format!("{}.pack", name.to_hex())),
-        Err(error) => {
-            return Err(error).context("name the appended pack");
-        }
-    };
-    temp.publish(&named)?;
-    invalidate_pack(&named);
-    if named != path {
-        // The records are under the new name now; the old one no longer describes
-        // them. A reader that already opened it keeps reading a whole pack.
-        invalidate_pack(path);
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("remove the pack the new one replaces"),
-        }
-    }
-    Ok(())
-}
-
 /// Whether a pack already carries the tail index.
 pub fn is_indexed(path: &Path) -> Result<bool> {
     let mut file = File::open(path)?;
@@ -1005,10 +865,10 @@ mod tests {
     }
 
     /// Naming a pack answers a question about a file that is about to stop being
-    /// that path's file - the temporary file `append` publishes, the pack a
+    /// that path's file - the temporary file a repack publishes, the pack a
     /// transfer staged - and the answer is wanted once. Caching it would leave an
-    /// entry, and the file it holds open, keyed by a path nothing asks for again;
-    /// `append` runs after every push.
+    /// entry, and the file it holds open, keyed by a path nothing asks for again,
+    /// and a repack runs after every push.
     #[test]
     fn naming_a_pack_does_not_put_its_path_in_the_cache() {
         let dir = TempDir::new().unwrap();
@@ -1022,47 +882,6 @@ mod tests {
         assert!(
             !cached.contains(&path),
             "naming a pack cached the path it was read from: {cached:?}"
-        );
-    }
-
-    /// A pack that is appended to is published under the name its records earn and
-    /// the pack it replaces is removed. The index a reader cached under the old path
-    /// holds the removed file open and can never be asked for again, so the entry
-    /// goes with the path.
-    #[test]
-    fn an_appended_pack_leaves_no_entry_for_the_path_it_replaced() {
-        let dir = TempDir::new().unwrap();
-        let first = record(PackKind::Commit, b"commit-one");
-        let second = record(PackKind::Commit, b"commit-two");
-        let packs = dir.path().join("packs");
-        fs::create_dir_all(&packs).unwrap();
-        let path = packs.join("start.pack");
-        fs::write(&path, encode_indexed(std::slice::from_ref(&first))).unwrap();
-        // A serving read, which is what fills the cache.
-        find(dir.path(), PackKind::Commit, first.hash).unwrap();
-        assert!(cached_paths().contains(&path), "the pack was never cached");
-        let tmp = dir.path().join("tmp");
-        fs::create_dir_all(&tmp).unwrap();
-        let temp = tmp.join("write-test.tmp");
-
-        append(&path, std::slice::from_ref(&second), &temp).unwrap();
-
-        let named = packs.join(format!(
-            "{}.pack",
-            record_set_name(&[first, second]).to_hex()
-        ));
-        assert!(
-            named.is_file(),
-            "the appended pack is not under the name its records earn"
-        );
-        assert!(
-            !path.exists(),
-            "the pack the append replaced is still there"
-        );
-        let cached = cached_paths();
-        assert!(
-            !cached.contains(&path),
-            "the pack that was replaced stayed in the pack cache: {cached:?}"
         );
     }
 
@@ -1179,140 +998,6 @@ mod tests {
             .unwrap()
             .expect("legacy record");
         assert_eq!(payload, b"legacy");
-    }
-
-    #[test]
-    fn append_keeps_both_records() {
-        let first = record(PackKind::Object, b"first");
-        let second = record(PackKind::Object, b"second");
-        let dir = TempDir::new().unwrap();
-        let path = write_pack(&dir, &encode_indexed(&[first.clone()]));
-        append(&path, &[second.clone()], &dir.path().join("tmp")).unwrap();
-
-        let bytes = fs::read(the_pack(&dir)).unwrap();
-        let decoded = decode(&bytes).unwrap();
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(
-            find(dir.path(), PackKind::Object, first.hash)
-                .unwrap()
-                .unwrap(),
-            b"first"
-        );
-        assert_eq!(
-            find(dir.path(), PackKind::Object, second.hash)
-                .unwrap()
-                .unwrap(),
-            b"second"
-        );
-    }
-
-    /// The one pack a directory holds.
-    fn the_pack(dir: &TempDir) -> PathBuf {
-        let files = fs::read_dir(dir.path().join("packs"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 1, "expected one pack, found {files:?}");
-        files.into_iter().next().unwrap()
-    }
-
-    /// A pack is named after the record set it holds, so an append changes its
-    /// name: the pack is published under the name the new set earns and the old
-    /// name - which no longer describes what is there - is removed. A name left
-    /// behind by an append tells a fetch that the records under it are already
-    /// here, which is exactly how a transfer skips the records it was meant to
-    /// carry.
-    #[test]
-    fn append_stores_the_pack_under_the_name_its_records_earn() {
-        let first = record(PackKind::Object, b"first");
-        let second = record(PackKind::Object, b"second");
-        let dir = TempDir::new().unwrap();
-        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&first)));
-        append(&path, &[second.clone()], &dir.path().join("tmp")).unwrap();
-
-        let named = the_pack(&dir);
-        let expected = record_set_name(&[first, second]);
-        assert_eq!(
-            named.file_name().and_then(|name| name.to_str()),
-            Some(format!("{}.pack", expected.to_hex()).as_str()),
-            "the appended pack is not stored under the name its records earn"
-        );
-        assert_eq!(stored_name(&named).unwrap(), expected);
-        assert!(
-            !path.exists(),
-            "the append kept the name its records no longer earn"
-        );
-    }
-
-    /// The tail index of the pack being appended to is the end of the bytes a
-    /// reader is looking at, so it may not be overwritten under one: the new
-    /// content is published under the new name by rename. A reader that opened
-    /// the pack before the append therefore still holds a whole pack.
-    #[test]
-    fn append_publishes_a_new_pack_instead_of_rewriting_the_open_one() {
-        let first = record(PackKind::Object, b"first");
-        let second = record(PackKind::Object, b"second");
-        let dir = TempDir::new().unwrap();
-        let path = write_pack(&dir, &encode_indexed(&[first]));
-        let mut held = File::open(&path).unwrap();
-
-        append(&path, &[second], &dir.path().join("tmp")).unwrap();
-
-        let mut opened_before = Vec::new();
-        held.read_to_end(&mut opened_before).unwrap();
-        assert_eq!(
-            decode(&opened_before).unwrap().len(),
-            1,
-            "the append rewrote the pack a reader already had open"
-        );
-        assert_eq!(decode(&fs::read(the_pack(&dir)).unwrap()).unwrap().len(), 2);
-    }
-
-    /// The publish either replaces the pack or leaves it alone: a temporary area
-    /// that cannot be used fails the append before the pack is touched.
-    #[test]
-    fn a_failed_append_leaves_the_pack_it_was_given() {
-        let first = record(PackKind::Object, b"first");
-        let second = record(PackKind::Object, b"second");
-        let dir = TempDir::new().unwrap();
-        let path = write_pack(&dir, &encode_indexed(&[first]));
-        let before = fs::read(&path).unwrap();
-        let blocked = dir.path().join("blocked");
-        fs::write(&blocked, b"a file where the temporary area should be").unwrap();
-
-        append(&path, &[second], &blocked).expect_err("append published without a temporary area");
-
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            before,
-            "a failed append changed the pack in place"
-        );
-    }
-
-    #[test]
-    fn append_makes_a_duplicate_key_point_at_the_new_record() {
-        let old = PackRecord {
-            kind: PackKind::Object,
-            hash: Hash32::sha256(b"same-key"),
-            payload: b"old".to_vec(),
-        };
-        let new = PackRecord {
-            kind: PackKind::Object,
-            hash: old.hash,
-            payload: b"new".to_vec(),
-        };
-        let dir = TempDir::new().unwrap();
-        let path = write_pack(&dir, &encode_indexed(&[old]));
-        append(&path, &[new], &dir.path().join("tmp")).unwrap();
-
-        assert_eq!(
-            find(dir.path(), PackKind::Object, Hash32::sha256(b"same-key"))
-                .unwrap()
-                .unwrap(),
-            b"new"
-        );
-        // The physical record is still present; only the index is deduplicated.
-        assert_eq!(decode(&fs::read(the_pack(&dir)).unwrap()).unwrap().len(), 2);
     }
 
     #[test]

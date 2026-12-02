@@ -10,9 +10,8 @@
 //! stored under a three-level fanout path (`objects/<aa>/<bb>/<hash>`), so adding,
 //! removing or renaming one inside a leaf directory changes that directory - and
 //! nothing above it, once the 256 first-level directories are there. The pack
-//! directory is no better: a repack appends to an existing pack and publishes it
-//! under a new name or the same one, which is a change of the *file*, not of the
-//! directory it sits in.
+//! directory is no better: a repack publishes a pack and removes the one it
+//! replaced, which is a change of the *file*, not of the directory it sits in.
 //!
 //! So the record set carries its own version: a file of two numbers, the identity of
 //! the record set it describes (written when the file is made) and how many changes

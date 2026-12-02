@@ -1008,3 +1008,158 @@ fn a_request_without_the_token_is_refused_before_its_body_is_read() {
         "the token was checked after the body: {answer:?}"
     );
 }
+
+/// One request may take one bounded amount of time, and the bound is the request's, not
+/// each read's: a peer that sends one byte inside every read window never trips the
+/// per-operation timeout, and without a deadline it would hold a thread - and the share of
+/// the process's body budget its request counted - for as long as it liked. What it gets
+/// instead is the answer that its request never became one.
+#[test]
+fn a_request_that_trickles_past_the_deadline_is_given_up() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            // One read may wait far longer than the whole request may take, so what ends
+            // the request is the deadline and not a stalled read.
+            .io_timeout(Duration::from_secs(5))
+            .request_timeout(Duration::from_millis(500)),
+    );
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"POST /project/push HTTP/1.1\r\nHost: test\r\nContent-Length: 1000\r\n\r\n")
+        .unwrap();
+    // One byte every 100 ms: inside every read window, and far past the deadline.
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(100));
+        if stream.write_all(b"x").is_err() {
+            break;
+        }
+    }
+    let mut answer = String::new();
+    let mut body = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut answer).unwrap();
+    reader.read_to_string(&mut body).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 400"),
+        "a request that never finished was not given up: {answer:?}"
+    );
+    assert!(
+        body.contains("took longer than"),
+        "the answer does not say the request ran out of time: {body:?}"
+    );
+}
+
+/// What the process holds is the body bytes that arrived, not the body bytes a peer said
+/// would arrive: peers that declare the largest body there is and then send nothing must
+/// not take the budget of the requests that do carry one. A count taken from the declared
+/// length let two of them take the whole budget - every push after them was answered
+/// `503`, for as long as they kept their connections open.
+#[test]
+fn a_declared_body_that_was_not_sent_does_not_take_the_budget() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            .io_timeout(Duration::from_secs(10))
+            .request_timeout(Duration::from_secs(30)),
+    );
+
+    // Three peers that declare a whole bundle each and send none of it.
+    let declared = (0..3)
+        .map(|_| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .write_all(
+                    b"POST /project/push HTTP/1.1\r\nHost: test\r\nContent-Length: 134217728\r\n\r\n",
+                )
+                .unwrap();
+            stream
+        })
+        .collect::<Vec<_>>();
+    // Give the server time to accept them and read their heads.
+    thread::sleep(Duration::from_millis(300));
+
+    // A request that does carry a body is served: the budget the peers declared is not
+    // held by anyone.
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"PUT /project/comments HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx")
+        .unwrap();
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).unwrap();
+    assert!(
+        !answer.starts_with("HTTP/1.1 503"),
+        "the budget was taken by bodies that were declared and never sent: {answer:?}"
+    );
+    drop(declared);
+}
+
+/// A repository name is a path segment under the serve root and one line of the list
+/// `GET /repos` answers, and it comes from a query parameter: a name that is neither is
+/// refused where it would become a path. An empty name or `.` is the root itself - which
+/// would put a `.arche` where the server's own directories are - and a name holding a line
+/// break is two repositories in a list that holds one per line.
+#[test]
+fn a_repository_name_that_is_not_one_path_segment_is_refused() {
+    let root = TempDir::new().unwrap();
+    let address = serve(&root);
+
+    for query in [
+        "name=",
+        "name=.",
+        "name=..",
+        "name=a%0Ab",
+        "name=..%2Fescape",
+        "name=a%2Fb",
+    ] {
+        let (status, body) = request_with_body(address, "POST", &format!("/repos?{query}"), b"");
+        assert_eq!(
+            status,
+            400,
+            "POST /repos?{query} was not refused: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(
+        !root.path().join(".arche").exists(),
+        "a refused name initialised the serve root as a repository"
+    );
+
+    let (status, _) = request_with_body(address, "POST", "/repos?name=project", b"");
+    assert_eq!(status, 201, "a valid name was refused");
+    assert!(root.path().join("project").join(".arche").is_dir());
+}
+
+/// The list is one name per line, so a directory under the root that does not name one
+/// repository is left out of it: a name written by a version that took anything would
+/// otherwise be read as two repositories, one of which does not exist, by every client that
+/// walks the list.
+#[test]
+fn a_repository_listing_names_one_repository_per_line() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    repo.create_technical_system("app").unwrap();
+    // What an older version could have left behind: a directory whose name is two lines.
+    let odd = root.path().join("first\nsecond");
+    Repository::init(&odd).unwrap();
+    let address = serve(&root);
+
+    let (status, body) = request_with_body(address, "GET", "/repos", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "project",
+        "the listing named a directory that is not one repository"
+    );
+}

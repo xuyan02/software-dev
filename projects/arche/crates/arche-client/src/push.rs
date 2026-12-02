@@ -116,9 +116,10 @@ pub(crate) fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBu
     // inside a pack, so the cost of a push is the difference it carries - the commits
     // and objects above - and not the size of the repository. Listing the record trees
     // and decoding every pack to filter it afterwards (what this did before) read the
-    // whole record set on every push: `repack_quiet` puts it in one pack after the first
-    // push, so each push read that pack end to end and decoded every record in it,
-    // holding the pack and its decoded records at once, to send a few of them.
+    // whole record set on every push: `repack_quiet` moves what arrived into packs
+    // after the first push, so each push read those packs end to end and decoded every
+    // record in them, holding the packs and their decoded records at once, to send a
+    // few of them.
     let mut records = Vec::new();
     for hash in &commits {
         records.push(push_record(

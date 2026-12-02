@@ -1341,29 +1341,50 @@ fn display_and_notification_functions_reject_effects() {
     );
 }
 
+/// The number of pack files one repository holds.
+fn pack_count(repo: &Repository) -> usize {
+    fs::read_dir(repo.dir().join("packs"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "pack")
+        })
+        .count()
+}
+
+/// A transfer publishes what arrived as a pack of its own, and the packs the
+/// repository already holds are not rewritten for it: a pack is published under the
+/// name of its record set and never grown in place, so merging the new records into an
+/// old pack would make each push write - and fsync - the whole of it. What a push
+/// costs on the writing side is what the push carried.
 #[test]
-fn repack_consolidates_loose_records_and_existing_packs() {
+fn pack_arrivals_publishes_what_arrived_without_rewriting_the_packs_there() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     repo.create_technical_system("one").unwrap();
-    assert!(repo.repack().unwrap() > 0);
-    let pack_count = || {
-        fs::read_dir(repo.dir().join("packs"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "pack")
-            })
-            .count()
-    };
-    assert_eq!(pack_count(), 1);
+    assert!(repo.pack_arrivals().unwrap() > 0);
+    let first = repo.pack_files().unwrap().remove(0);
+    let before = fs::read(&first).unwrap();
 
     repo.create_technical_system("two").unwrap();
-    assert!(repo.repack().unwrap() > 0);
-    assert_eq!(pack_count(), 1);
+    assert!(
+        repo.pack_arrivals().unwrap() > 0,
+        "the arrival is published"
+    );
+
+    assert_eq!(
+        pack_count(&repo),
+        2,
+        "each pass published a pack of its own"
+    );
+    assert_eq!(
+        fs::read(&first).unwrap(),
+        before,
+        "the pack the repository already held was written again"
+    );
     assert!(repo.find_by_qname("technical/one").is_ok());
     assert!(repo.find_by_qname("technical/two").is_ok());
 
@@ -1371,7 +1392,157 @@ fn repack_consolidates_loose_records_and_existing_packs() {
     let hex = hash.to_hex();
     let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
     let bytes = repo.record_bytes(&relative).unwrap().unwrap();
-    assert!(bytes.starts_with(b"DSO2"));
+    assert!(
+        bytes.starts_with(b"DSO2"),
+        "the record moved into the first pack"
+    );
+}
+
+/// A repository prepared for a server that cannot read the indexed pack is all v1: adding
+/// a v2 pack next to it would leave that server unreadable, so what arrived goes through the
+/// conversion instead - the whole set in one pack, in the format the pass asks for.
+#[test]
+fn pack_arrivals_converts_a_repository_of_legacy_packs() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    assert!(repo.repack_legacy().unwrap() > 0);
+    assert!(
+        !crate::pack::is_indexed(&repo.pack_files().unwrap()[0]).unwrap(),
+        "the repository is not prepared for a server that reads the v1 pack"
+    );
+
+    repo.create_technical_system("two").unwrap();
+    assert!(repo.pack_arrivals().unwrap() > 0);
+
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1, "a v2 pack was added next to the v1 one");
+    assert!(
+        crate::pack::is_indexed(&packs[0]).unwrap(),
+        "the pack is still one a legacy server cannot read"
+    );
+    assert!(repo.find_by_qname("technical/one").is_ok());
+    assert!(repo.find_by_qname("technical/two").is_ok());
+}
+
+/// A pass with nothing to publish still repairs the name of the one pack there is: a pack
+/// written by a version that appended to it without renaming carries the name of the set it
+/// started with, and a transfer decides "these records are already here" from that name.
+#[test]
+fn pack_arrivals_names_a_pack_its_records_no_longer_earn() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    assert!(repo.pack_arrivals().unwrap() > 0);
+    let earned = repo.pack_files().unwrap().remove(0);
+    let stale = earned.with_file_name("appended.pack");
+    fs::rename(&earned, &stale).unwrap();
+
+    assert_eq!(
+        repo.pack_arrivals().unwrap(),
+        0,
+        "a pass with nothing loose published something"
+    );
+
+    let packs = repo.pack_files().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(
+        packs[0], earned,
+        "the pack kept the name its records no longer earn"
+    );
+    assert!(!stale.exists());
+    assert!(repo.find_by_qname("technical/one").is_ok());
+}
+
+/// The maintenance form is the one that folds the set: `arche repack` answers "one
+/// pack holds everything", which is what a repository that has accumulated packs is
+/// asked to become.
+#[test]
+fn repack_folds_the_packs_into_one() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    repo.pack_arrivals().unwrap();
+    repo.create_technical_system("two").unwrap();
+    repo.pack_arrivals().unwrap();
+    assert_eq!(pack_count(&repo), 2);
+
+    assert!(repo.repack().unwrap() > 0, "the packs are folded");
+
+    assert_eq!(pack_count(&repo), 1, "the packs it replaced are gone");
+    assert!(repo.find_by_qname("technical/one").is_ok());
+    assert!(repo.find_by_qname("technical/two").is_ok());
+    let hash = repo.find_by_qname("technical/two").unwrap();
+    let hex = hash.to_hex();
+    let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+    assert!(repo.record_bytes(&relative).unwrap().is_some());
+}
+
+/// A pack of its own per transfer is bounded: past `MAX_PACKS` the set is folded into
+/// one pack again, so a repository that is pushed to for ever does not end up as one
+/// file - and one index read per lookup - per push.
+#[test]
+fn a_pack_set_that_grows_past_the_limit_is_folded_into_one() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let mut folded = false;
+    for index in 0..=MAX_PACKS {
+        repo.create_technical_system(&format!("system-{index}"))
+            .unwrap();
+        repo.pack_arrivals().unwrap();
+        assert!(
+            pack_count(&repo) <= MAX_PACKS,
+            "the pack set grew past the limit: {} packs",
+            pack_count(&repo)
+        );
+        folded |= pack_count(&repo) == 1;
+    }
+    assert!(folded, "the pack set was never folded into one");
+    // Every record is still readable, whichever pack holds it.
+    for index in 0..=MAX_PACKS {
+        assert!(
+            repo.find_by_qname(&format!("technical/system-{index}"))
+                .is_ok(),
+            "system-{index} was lost by the fold"
+        );
+    }
+}
+
+/// A publish that cannot write its temporary file leaves the records where they were:
+/// they are still loose, still readable, and the next pass publishes them. What is
+/// never left behind is a pack that holds half of them.
+#[test]
+fn a_failed_publish_leaves_the_arrivals_loose() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("kept").unwrap();
+    let hash = repo.find_by_qname("technical/kept").unwrap();
+
+    // The temporary area is a file, so the pack cannot be written.
+    let blocked = repo.dir().join("tmp");
+    let _ = fs::remove_dir_all(&blocked);
+    fs::write(&blocked, b"a file where the temporary area should be").unwrap();
+    repo.pack_arrivals()
+        .expect_err("a pack was published without a temporary area");
+
+    assert_eq!(
+        pack_count(&repo),
+        0,
+        "a pack was published from a failed pass"
+    );
+    let hex = hash.to_hex();
+    let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+    assert!(
+        repo.dir().join(&relative).is_file(),
+        "the record the pass could not publish was moved anyway"
+    );
+    assert!(repo.record_bytes(&relative).unwrap().is_some());
+
+    // Once the area can be used, the pass publishes them.
+    fs::remove_file(&blocked).unwrap();
+    assert!(repo.pack_arrivals().unwrap() > 0);
+    assert_eq!(pack_count(&repo), 1);
+    assert!(repo.find_by_qname("technical/kept").is_ok());
 }
 
 /// `repack --legacy` asks for the records in the v1 format, for a server that
@@ -2110,8 +2281,8 @@ fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
 
 /// A pack's name is the record set it holds, so the same records arranged in a
 /// different file are the same pack: what is already stored holds them, and the
-/// copy that arrived - appended to rather than rewritten - is not published
-/// again.
+/// copy that arrived - laid out differently from the one written here - is not
+/// published again.
 #[test]
 fn a_pack_that_holds_the_same_records_is_not_published_again() {
     let temp = TempDir::new().unwrap();
@@ -2128,25 +2299,11 @@ fn a_pack_that_holds_the_same_records_is_not_published_again() {
     };
     let whole = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
 
-    // The same record set built the way an append builds it: the file held one
-    // record, and the other was appended to it - twice, so the physical records
-    // are not laid out the way a rewrite lays them out, while the set the name
-    // spells is the same.
-    let source = TempDir::new().unwrap();
-    let partial = source.path().join("partial.pack");
-    fs::write(
-        &partial,
-        crate::pack::encode_indexed(std::slice::from_ref(&first)),
-    )
-    .unwrap();
-    crate::pack::append(&partial, &[second.clone(), first.clone()], source.path()).unwrap();
+    // The same record set in a file that was not built the way a rewrite builds it:
+    // one record is in it twice, so the bytes differ while the set the name spells is
+    // the same one.
+    let appended = crate::pack::encode_indexed(&[first.clone(), second.clone(), first.clone()]);
     let name = crate::pack::record_set_name(&[first, second]).to_hex();
-    let appended_path = source.path().join(format!("{name}.pack"));
-    assert!(
-        appended_path.is_file(),
-        "the append did not publish the pack under the name its records earn"
-    );
-    let appended = fs::read(&appended_path).unwrap();
     assert_ne!(
         appended, whole,
         "the test did not build a differently laid out pack"

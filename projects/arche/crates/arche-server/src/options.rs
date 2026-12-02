@@ -21,12 +21,29 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 
 /// How long one read or write on a connection may wait, by default.
 ///
-/// `MAX_REQUEST_HEADERS` and the [`Body`] limits bound how much a connection may send,
-/// not how long it may take: a peer that sends one byte a minute holds a thread and a
-/// buffer for ever without exceeding either. The timeout is per operation, so a slow but
-/// moving transfer is not cut; a peer that stops moving gives its thread back. The body of
-/// a push arrives in one request, so what one read waits for is one chunk of it.
+/// `MAX_REQUEST_HEADERS` and the [`crate::body::Body`] limits bound how much a
+/// connection may send, not how long it may take: a peer that sends one byte a minute
+/// holds a thread and a buffer for ever without exceeding either. The timeout is per
+/// operation, so a slow but moving transfer is not cut; a peer that stops moving gives
+/// its thread back. The body of a push arrives in one request, so what one read waits
+/// for is one chunk of it.
 pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one request may take, by default, counted from its first byte to its last.
+///
+/// Per-operation timeouts do not bound a request: a peer that sends one byte inside
+/// each window keeps a thread - and the share of the process's body budget its request
+/// counts - for as long as it likes, which is how two peers turn "no room right now"
+/// into "no room for the next peer, ever". The bound that ends such a request is the
+/// whole of it: the head and the body of one request have this long together, and what
+/// is left of it also caps each read.
+///
+/// The default is generous on purpose: it is the time a push of the largest bundle a
+/// request may declare (`MAX_BUNDLE_BODY`, 128 MiB) needs over a slow link - about
+/// 4 minutes at 500 KiB/s - because cutting a real transfer is worse than waiting out a
+/// peer that is merely slow. A peer that declares a body and does not send it waits
+/// against this number and nothing else.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -47,6 +64,9 @@ pub struct ServerOptions {
     /// How long one read or write on a connection may wait before the server gives the
     /// connection up (`CONNECTION_TIMEOUT`).
     pub io_timeout: Duration,
+    /// How long one whole request may take - its head and its body together - before the
+    /// server gives the connection up (`REQUEST_TIMEOUT`).
+    pub request_timeout: Duration,
 }
 
 impl ServerOptions {
@@ -59,6 +79,7 @@ impl ServerOptions {
             protected: vec!["main".to_owned()],
             max_connections: MAX_CONNECTIONS,
             io_timeout: CONNECTION_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -91,6 +112,12 @@ impl ServerOptions {
     /// Set how long one read or write on a connection may wait.
     pub fn io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
+        self
+    }
+
+    /// Set how long one whole request may take.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
