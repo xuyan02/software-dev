@@ -52,8 +52,14 @@
 //! lock on a file of its own, for as long as it writes: the kernel releases that lock when
 //! the holder ends however it ends, so a count that nothing holds the lease for is the
 //! count of an operation whose process is gone, and the reader that finds it clears it
-//! ([`settle`]). Nothing has to be reaped, and no reader queues: the lease is only
-//! *probed*, and only when the count says an operation is running.
+//! ([`settle`]). Nothing has to be reaped for that answer to be right, and no reader queues:
+//! the lease is only *probed*, and only when the count says an operation is running. The
+//! names collect themselves as well, without a pass of their own: an operation removes its
+//! own when it ends, a reader removes the ones whose count it cleared ([`clear`]), and one a
+//! kill left before the operation counted itself goes when the next operation begins
+//! ([`sweep_leases`]) - so a repository that is only ever read keeps them until its next
+//! write, and the single lease file an earlier version shared goes when the repository is
+//! opened ([`retire_legacy_lease`]).
 //!
 //! That probe is not how an operation is *detected* - the count is - and it is asked with
 //! the side that excludes nobody: each operation has a lease file of its own and holds it
@@ -107,6 +113,11 @@ const VERSION_LOCK: &str = "records.lock";
 /// The directory of the leases operations hold while they change the record set: one file
 /// per operation, named after the operation and held exclusively by it.
 const LEASES_DIR: &str = "records.leases";
+
+/// The one lease file an earlier version kept, shared by every operation of a record set.
+/// This version reads nothing from it and holds nothing on it: all that is left of it is the
+/// name to remove ([`retire_legacy_lease`]).
+const LEGACY_PASS_FILE: &str = "records.pass";
 
 /// One number of a record set file: its identity, its change count or its operation count.
 const NUMBER_BYTES: usize = 8;
@@ -480,10 +491,11 @@ impl Drop for InFlight<'_> {
 /// locking anything: "does anybody hold this" is the *shared* side, which a live operation's
 /// lease refuses and a lease nobody holds grants ([`probe`]).
 ///
-/// It lives with the process, so a killed operation leaves nothing to reclaim: the kernel
+/// It lives with the process, so a killed operation leaves nothing to repair: the kernel
 /// releases the lock, and the count left behind is one no operation holds the lease for,
-/// which is what [`settle`] clears on the way to its answer, and what [`sweep_leases`]
-/// removes from the directory. Nothing outside this module takes one, because the count and
+/// which is what [`settle`] clears on the way to its answer. The file it leaves is what
+/// [`sweep_leases`] removes from the directory - the next operation to begin collects it.
+/// Nothing outside this module takes one, because the count and
 /// the leases are only sound together.
 #[derive(Debug)]
 struct Pass {
@@ -683,6 +695,19 @@ fn sweep_leases(dir: &Path) {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// Remove the one lease file an earlier version of the record set shared.
+///
+/// A record set written before this version kept a single `records.pass` that every operation
+/// of the repository held *shared*; this version gives each operation a file of its own under
+/// [`LEASES_DIR`] and reads the old name nowhere. It is a leftover and nothing else, so it is
+/// removed when the record set is opened - which is also the only moment a repository that is
+/// never written to gets it collected, since no operation would come along to sweep it.
+pub(crate) fn retire_legacy_lease(dir: &Path) {
+    // Best effort, like the sweep of `tmp/` at open: a repository mounted or checked out
+    // read-only cannot remove it, and nothing but the file itself depends on the removal.
+    let _ = std::fs::remove_file(dir.join(LEGACY_PASS_FILE));
 }
 
 /// A value no other record set file of this process gets.
@@ -970,6 +995,27 @@ mod tests {
         );
         operation.close();
         assert!(leases(temp.path()).is_empty());
+    }
+
+    /// A record set written by an earlier version kept one lease file, shared by all of its
+    /// operations. This version reads nothing from it, so what is left of it is a name to
+    /// remove - and the removal is idempotent, because a record set that never had one (or
+    /// was already cleaned) has nothing to remove.
+    #[test]
+    fn the_lease_file_an_earlier_version_shared_is_removed() {
+        let temp = TempDir::new().unwrap();
+        let legacy = temp.path().join(LEGACY_PASS_FILE);
+        std::fs::write(&legacy, b"").unwrap();
+        retire_legacy_lease(temp.path());
+        assert!(
+            !legacy.exists(),
+            "the lease file an earlier version shared outlived it"
+        );
+        retire_legacy_lease(temp.path());
+        assert!(
+            !legacy.exists(),
+            "retiring a lease file that is gone made one"
+        );
     }
 
     /// An operation records one change for all the records it writes: what a listing has to

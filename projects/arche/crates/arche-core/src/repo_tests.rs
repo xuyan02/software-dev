@@ -25,6 +25,24 @@ fn init_creates_roots_and_commit() {
     assert!(repo.find_by_qname("concept").is_ok());
 }
 
+/// A record set written by an earlier version kept one lease file for all of its operations.
+/// This version reads nothing from it, so opening the repository takes the name away - which
+/// is the only moment a repository nobody writes to would lose it.
+#[test]
+fn opening_a_repository_removes_the_lease_file_an_earlier_version_shared() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let legacy = repo.dir().join("records.pass");
+    fs::write(&legacy, b"").unwrap();
+    drop(repo);
+
+    let reopened = Repository::open(temp.path()).unwrap();
+    assert!(
+        !reopened.dir().join("records.pass").exists(),
+        "the lease file an earlier version shared outlived the open"
+    );
+}
+
 /// The two answers a caller that has to undo a failed initialisation needs apart:
 /// "this call made the directory" and "somebody else did", from one atomic step.
 #[test]

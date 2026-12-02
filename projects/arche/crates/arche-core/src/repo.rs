@@ -1315,6 +1315,13 @@ impl Repository {
         repo.migrate_source_cache()?;
         repo.recover_ref_transaction()?;
         repo.ensure_interaction_root()?;
+        // A record set written by an earlier version held one lease file for all of its
+        // operations (`records.pass`); this version holds one file per operation under
+        // `records.leases/` and reads the old name nowhere, so what is left of it is a
+        // leftover whatever the repository does next. Best effort, like the sweep below: a
+        // read-only checkout cannot remove it, and that may not make the repository
+        // unreadable.
+        crate::records::retire_legacy_lease(&repo.dir);
         // A writer killed inside a whole-file publish leaves what it was filling
         // under `tmp/` - a pack is the largest thing one operation writes - and
         // nothing else looks there. A file that still has a writer is held, so
