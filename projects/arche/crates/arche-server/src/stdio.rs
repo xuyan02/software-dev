@@ -1,0 +1,434 @@
+//! The stdio transport: one session, its commands and their answers.
+
+use std::io::{BufRead, BufReader, Read, Write};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use arche_core::Repository;
+use arche_core::pack::decode_bundle;
+use arche_core::protocol::{BRANCH_NOT_FOUND, LISTING_PAGE_BYTES};
+
+use crate::answers::{ListingAnswer, ListingRequest, listing_answer, record_answer, ref_listing};
+use crate::body::Body;
+use crate::options::ServerOptions;
+use crate::push::{
+    MAX_REF_LINE, Push, PushPolicy, RefUpdate, RefUpdates, push_updates, stage_bundle,
+};
+use crate::session::PushSession;
+
+pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
+    let message = format!("{error:#}").replace(['\r', '\n'], " ");
+    writeln!(output, "ERR {message}")?;
+    output.flush()?;
+    Ok(())
+}
+
+/// Write one listing answer, as the stdio transport frames it: the names, then the
+/// `END` line every stdio answer ends with.
+///
+/// The three stdio commands that read a listing (`PAGELIST`, `LIST`, `LIST <branch>`)
+/// share this, so the way a listing ends is written once instead of once per command;
+/// `PAGELIST` carries the page marker line already ([`listing_page`]).
+pub(crate) fn write_listing(output: &mut dyn Write, answer: ListingAnswer) -> Result<()> {
+    match answer {
+        // A page ends with its own marker line ([`listing_page`]), so it is written as
+        // it is; a whole listing is ended here, because that is the frame this
+        // transport gives every answer.
+        ListingAnswer::Page(body) => output.write_all(body.as_bytes())?,
+        ListingAnswer::Whole(body) => {
+            output.write_all(body.as_bytes())?;
+            output.write_all(b"END\n")?;
+        }
+        ListingAnswer::MissingBranch => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
+        ListingAnswer::InvalidBranch(error) => write_error(output, &anyhow!(error))?,
+        ListingAnswer::TooLarge => write_error(
+            output,
+            &anyhow!(
+                "the record listing is larger than {LISTING_PAGE_BYTES} bytes; read it a page at a time"
+            ),
+        )?,
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioIdentity {
+    /// An ordinary client: a protected branch is theirs to read, not to move.
+    Client,
+    /// The admin: the same pushes the HTTP admin token allows.
+    Admin,
+}
+
+impl StdioIdentity {
+    /// How this session's identity is named in the line it starts with.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            StdioIdentity::Client => "client",
+            StdioIdentity::Admin => "admin",
+        }
+    }
+}
+
+/// Serve one repository over stdin/stdout, as `arche serve --stdio` does. Blocks until EOF.
+///
+/// The options are the same policy an HTTP server is started with - the root, and the
+/// branches only the admin may move - and `identity` says who this session is
+/// ([`StdioIdentity`]): the two transports are configured with one value and judged by one
+/// rule (`PushPolicy::check`).
+pub fn serve_stdio(options: &ServerOptions, identity: StdioIdentity) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    let mut output = std::io::stdout();
+    run_stdio(options, identity, &mut input, &mut output)
+}
+
+/// Most bytes one stdio command line may occupy.
+pub(crate) const MAX_COMMAND_LINE: usize = 4096;
+
+/// One line of stdio input.
+pub(crate) enum StdioLine {
+    /// The line, without its terminator.
+    Line(String),
+    /// A line longer than the limit; it was read to its newline and dropped so the
+    /// next command still starts where the client put it.
+    TooLong,
+    /// The stream ended.
+    End,
+}
+
+/// Read one line without letting the client decide how much memory the server
+/// holds.
+///
+/// `read_line` grows its buffer until it finds a newline, so a client that never
+/// sends one has the process - which serves every repository under the root - to
+/// itself. The bytes of a line that is over the limit are read and dropped for the
+/// same reason the line has to be read at all: the next command starts after it.
+pub(crate) fn read_line_bounded(input: &mut impl BufRead, limit: usize) -> Result<StdioLine> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                StdioLine::TooLong
+            } else if line.is_empty() {
+                StdioLine::End
+            } else {
+                StdioLine::Line(String::from_utf8_lossy(&line).into_owned())
+            });
+        }
+        let (take, terminated) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if line.len() + take > limit {
+                too_long = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        input.consume(take);
+        if terminated {
+            return Ok(if too_long {
+                StdioLine::TooLong
+            } else {
+                // The terminator is not part of the command.
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                StdioLine::Line(String::from_utf8_lossy(&line).into_owned())
+            });
+        }
+    }
+}
+
+/// Read the bytes a stdio command declared, up to `limit`.
+///
+/// The length comes from the client, so it is bounded before anything is
+/// allocated; the payload then has to arrive in full, because the declared length
+/// is what frames every command after it.
+pub(crate) fn read_declared(
+    input: &mut impl Read,
+    declared: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let len: usize = declared
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid byte count {declared:?}"))?;
+    if len > limit {
+        bail!("declared {len} bytes, more than {limit}");
+    }
+    let mut bytes = vec![0u8; len];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read one `REFSET` block, up to its `END`.
+///
+/// The block comes from the client and is held in memory until the refs are
+/// checked, so its line count and its line length are bounded: a client that keeps
+/// sending ref lines without an `END` would otherwise grow the process until it is
+/// killed. A refusal does not end the connection by itself - the rest of the block
+/// is read and dropped, so the stream stays in step with the client - and is
+/// returned once the block ends. `None` means the client closed the session before
+/// `END`.
+pub(crate) fn read_refset(input: &mut impl BufRead) -> Result<Option<Vec<RefUpdate>>> {
+    let mut refs = RefUpdates::default();
+    loop {
+        let line = match read_line_bounded(input, MAX_REF_LINE)? {
+            StdioLine::End => return Ok(None),
+            StdioLine::TooLong => {
+                refs.too_long();
+                continue;
+            }
+            StdioLine::Line(line) => line,
+        };
+        let line = line.trim_end_matches('\r');
+        if line == "END" {
+            return refs.finish().map(Some);
+        }
+        refs.line(line);
+    }
+}
+
+/// The commands of one stdio session, over a pair of streams.
+///
+/// Split from [`serve_stdio`] only so a session can be driven without owning the process's
+/// stdin and stdout (a test does); the commands, their answers and the rules behind them
+/// are the same either way.
+pub(crate) fn run_stdio(
+    options: &ServerOptions,
+    identity: StdioIdentity,
+    input: &mut impl BufRead,
+    output: &mut dyn Write,
+) -> Result<()> {
+    options.validate()?;
+    // A stdio session has no listening line to carry the policy, and its identity is the
+    // half of the rule an HTTP client states per request: both are said once, on stderr
+    // (stdout is the protocol), so "which branches are protected" and "who this session
+    // is" are readable from the session itself instead of inferred from the forced
+    // command that started it.
+    eprintln!(
+        "arche-server: stdio session as {} (protected branches: {})",
+        identity.name(),
+        options.protected_line()
+    );
+    let repo = Repository::open(&options.root)?;
+    // One branch rule for every push this session commits: the protected branches are the
+    // server's, and the identity is the process's ([`StdioIdentity`]), never a command's.
+    let policy = PushPolicy::new(options.protected.clone(), identity == StdioIdentity::Admin);
+    // The staging area of the push session this connection has open, if any. It is
+    // dropped with the connection, so a session that ends without `REFSET` gives
+    // its records up instead of leaving them in `incoming/`.
+    let mut session: Option<PushSession> = None;
+    loop {
+        let line = match read_line_bounded(input, MAX_COMMAND_LINE)? {
+            StdioLine::End => return Ok(()),
+            StdioLine::TooLong => {
+                writeln!(
+                    output,
+                    "ERR command line is longer than {MAX_COMMAND_LINE} bytes"
+                )?;
+                output.flush()?;
+                continue;
+            }
+            StdioLine::Line(line) => line,
+        };
+        let line = line.trim_end_matches('\r');
+        if let Some(declared) = line.strip_prefix("BUNDLE ") {
+            let bytes = match read_declared(input, declared, Body::Bundle.limit()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    // The declared length frames the rest of the stream, so a
+                    // session that got it wrong cannot be resynchronised.
+                    write_error(output, &error)?;
+                    return Ok(());
+                }
+            };
+            let result = (|| -> Result<()> {
+                let bundle = decode_bundle(&bytes)?;
+                let updates = push_updates(&bundle)?;
+                // The bundle lands in a session of its own, so a bundle that fails
+                // half-way gives the records it wrote up instead of leaving them
+                // in `incoming/`. Committing it - judging the branch rule,
+                // publishing the records and moving the refs under one guard - is
+                // the same step HTTP takes.
+                let session = PushSession::open(&repo)?;
+                stage_bundle(&session, &bundle)?;
+                Push::new(Some(session), updates, "SSH bundle push", policy.clone()).commit(&repo)
+            })();
+            match result {
+                Ok(()) => output.write_all(b"OK\n")?,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    write_error(output, &error)?;
+                }
+            }
+            output.flush()?;
+        } else if line.starts_with("PUSH ") {
+            // The name the client gives its session is not a path: the area is
+            // named here, so a second client cannot stage into it. A session that
+            // is still open is given up, records and all.
+            session = Some(PushSession::open(&repo)?);
+        } else if line == "COMMENTS" {
+            let bytes = repo.export_comments()?;
+            writeln!(output, "OK {}", bytes.len())?;
+            output.write_all(&bytes)?;
+            output.flush()?;
+        } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
+            let bytes = match read_declared(input, declared, Body::Comments.limit()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    return Ok(());
+                }
+            };
+            let merged = repo.import_comments(&bytes, false)?;
+            writeln!(output, "OK {}", merged.len())?;
+            output.write_all(&merged)?;
+            output.flush()?;
+        } else if line == "REFS" {
+            // The same listing HTTP answers as its body; only the `END` line, the
+            // frame every stdio command ends with, belongs to this transport.
+            let mut body = ref_listing(&repo)?;
+            body.push_str("END\n");
+            output.write_all(body.as_bytes())?;
+            output.flush()?;
+        } else if let Some(rest) = line.strip_prefix("PAGELIST\t") {
+            // One page of the record listing: the names after a cursor, and whether
+            // the listing goes on - the answer HTTP gives to `?after=`, from the
+            // same implementation ([`listing_answer`]).
+            let (branch, after) = rest.split_once('\t').unwrap_or((rest, ""));
+            let answer = match listing_answer(
+                &repo,
+                (!branch.is_empty()).then_some(branch),
+                ListingRequest::Page {
+                    after: (!after.is_empty()).then_some(after),
+                },
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
+            write_listing(output, answer)?;
+            output.flush()?;
+        } else if line == "LIST" || line.starts_with("LIST ") {
+            // The whole listing, for a client that does not page. It goes through the
+            // same implementation as `PAGELIST` and HTTP's `GET /files`, and is
+            // answered only while it fits one answer's budget: a listing whose size is
+            // the repository's size is what paging exists to avoid, and a client that
+            // is told so has to ask page by page.
+            let branch = line.strip_prefix("LIST ").map(str::trim);
+            let answer = match listing_answer(
+                &repo,
+                branch.filter(|branch| !branch.is_empty()),
+                ListingRequest::Whole,
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
+            write_listing(output, answer)?;
+            output.flush()?;
+        } else if line == "SOURCE" {
+            let url = repo.source_url().unwrap_or_default();
+            writeln!(output, "OK {}", url.len())?;
+            output.write_all(url.as_bytes())?;
+            output.flush()?;
+        } else if let Some(relative) = line.strip_prefix("GET ") {
+            // `record_answer` is the read HTTP's `GET files/<record>` makes as well:
+            // the name is checked once, for both transports.
+            let bytes = match record_answer(&repo, relative) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    writeln!(output, "ERR record not found")?;
+                    output.flush()?;
+                    continue;
+                }
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
+            writeln!(output, "OK {}", bytes.len())?;
+            output.write_all(&bytes)?;
+            output.flush()?;
+        } else if let Some(rest) = line.strip_prefix("PUT ") {
+            let Some((relative, declared)) = rest.rsplit_once(' ') else {
+                writeln!(output, "ERR invalid PUT command")?;
+                output.flush()?;
+                continue;
+            };
+            // The payload is read before anything else is decided about it, so the
+            // stream stays in step with the client whatever the answer is.
+            let bytes = match read_declared(input, declared, Body::Record.limit()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    return Ok(());
+                }
+            };
+            // Same as the HTTP write path: a record written outside a push
+            // session is made reachable by a later refs command, and no guard
+            // covers the window between the two.
+            let Some(session) = &session else {
+                writeln!(output, "ERR record writes require a push session")?;
+                output.flush()?;
+                continue;
+            };
+            match session.stage(relative, &bytes) {
+                Ok(()) => output.write_all(b"OK\n")?,
+                Err(error) => write_error(output, &error)?,
+            }
+            output.flush()?;
+        } else if line == "REFSET" {
+            // The refs are read to `END` before the maintenance lock is taken: how
+            // long a client takes to send them is decided by the client, and the
+            // lock is what a collection pass queues on, so the wait cannot be part
+            // of the critical section. Only publishing the records and moving the
+            // refs - the local work that has to stay together - is: see
+            // `Repository::write_guard`.
+            let updates = match read_refset(input) {
+                Ok(Some(updates)) => updates,
+                // The client ended the session before `END`, so its records were
+                // never published and there is nothing to make reachable.
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    // The block was read to its end, so the stream is back in step;
+                    // the session is not, and its staging area goes with the
+                    // records that will never be published.
+                    session = None;
+                    write_error(output, &error)?;
+                    continue;
+                }
+            };
+            // One `REFSET` is one push: all of the block or none of it, with the
+            // records staged before it, through the same commit - and the same branch
+            // rule - the HTTP commands and `BUNDLE` take ([`Push::commit`]). Applying
+            // the refs one at a time would leave a client whose second ref was refused
+            // with a remote that moved its first one and no way to learn which.
+            let push = Push::new(session.take(), updates, "SSH ref push", policy.clone());
+            match push.commit(&repo) {
+                Ok(()) => output.write_all(b"OK\n")?,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    write_error(output, &error)?;
+                }
+            }
+            output.flush()?;
+        } else {
+            writeln!(output, "ERR unknown command: {line}")?;
+            output.flush()?;
+        }
+    }
+}

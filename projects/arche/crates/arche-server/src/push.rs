@@ -1,0 +1,318 @@
+//! One push, committed once: the branch rule, the refs it moves, what it publishes.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use arche_core::pack::{PackKind, PackRecord, PushBundle};
+use arche_core::protocol::validate_branch_name;
+use arche_core::{CommitHash, Repository};
+
+use crate::session::PushSession;
+
+/// Most bytes one ref line of a push may occupy.
+///
+/// A line of a push comes from a client and the block of one push is held in memory until
+/// the refs are checked, so the line - and how many of them a push may carry - is bounded
+/// here, where both transports read them, and not by the transport that framed them.
+pub(crate) const MAX_REF_LINE: usize = 4096;
+
+/// Most ref updates one push may carry, however it framed them.
+pub(crate) const MAX_REF_UPDATES: usize = 4096;
+
+/// One ref update of a push, as `REFSET` and `PUT refs` carry it.
+pub(crate) type RefUpdate = (String, Option<CommitHash>, CommitHash, bool);
+
+/// Parse one ref line of a push: `branch<TAB>expected<TAB>new[<TAB>force]`.
+///
+/// The branch becomes `refs/heads/{branch}` under `.arche`, and both the line and
+/// the bundle commands it stands next to come from the client. `Path::join` keeps
+/// `..`, so a name holding one is refused here, where the line is parsed, rather
+/// than when it has already become a path out of the refs tree.
+pub(crate) fn ref_update(fields: &[&str]) -> Result<RefUpdate> {
+    let branch = fields[0];
+    validate_branch_name(branch).with_context(|| format!("invalid branch name {branch}"))?;
+    let expected = CommitHash::from_hex(fields[1])?;
+    let new = CommitHash::from_hex(fields[2])?;
+    let force = fields.get(3).is_some_and(|value| *value == "1");
+    Ok((
+        format!("refs/heads/{branch}"),
+        (!expected.is_zero()).then_some(expected),
+        new,
+        force,
+    ))
+}
+
+pub(crate) fn repack_quiet(repo: &Repository, context: &str) {
+    if let Err(error) = repo.repack() {
+        eprintln!("arche-server: repack after {context} failed: {error:#}");
+    }
+}
+
+/// One push, from the records a client uploaded to the refs it asks to move.
+///
+/// This is the one implementation of "commit a push", and the four commands that carry
+/// one use it: HTTP `PUT refs` (records uploaded one at a time) and `POST /push` (one
+/// bundle), stdio `REFSET` and `BUNDLE`. A transport decodes what the client sent into
+/// this value and encodes the answer; how a push is committed - what is published, when
+/// the refs move, what is repacked - is not a transport's business, because every copy of
+/// it was a place where a rule could differ (a transaction on one transport and one ref
+/// at a time on another, a `409` on one and a plain error on the other).
+pub(crate) struct Push {
+    /// The area this push staged its records in; `None` for a push whose records
+    /// arrived in separate record writes.
+    session: Option<PushSession>,
+    /// One ref update per ref the client asked to move.
+    updates: Vec<RefUpdate>,
+    /// What the repack this push leaves behind is logged as having followed.
+    what: &'static str,
+    /// The branch rule this push is judged by ([`PushPolicy`]).
+    policy: PushPolicy,
+}
+
+impl Push {
+    pub(crate) fn new(
+        session: Option<PushSession>,
+        updates: Vec<RefUpdate>,
+        what: &'static str,
+        policy: PushPolicy,
+    ) -> Self {
+        Self {
+            session,
+            updates,
+            what,
+            policy,
+        }
+    }
+
+    /// Judge the branch rule, publish what the session staged, move the refs, and repack.
+    ///
+    /// The records a push published become reachable only when the refs move, so the two
+    /// steps are one critical section: see [`Repository::write_guard`]. A record the
+    /// bundle is not allowed to store refuses the push the same way a refused ref update
+    /// does - the push as a whole did not happen - and the session is given up either
+    /// way: published on success, dropped on failure.
+    ///
+    /// The branch rule is judged first, and here: a push that may not move a branch must
+    /// not make the records it carried reachable either, and which transport decoded the
+    /// refs is not part of the rule ([`PushPolicy::check`]).
+    pub(crate) fn commit(self, repo: &Repository) -> Result<()> {
+        self.policy.check(&self.updates)?;
+        let result = {
+            let _records = repo.write_guard()?;
+            let published = match &self.session {
+                Some(session) => repo.publish_incoming(session.area()).map(|_| ()),
+                None => Ok(()),
+            };
+            published.and_then(|()| repo.update_refs_transaction(&self.updates))
+        };
+        drop(self.session);
+        result?;
+        repack_quiet(repo, self.what);
+        Ok(())
+    }
+}
+
+/// The branch-protection rule one push is judged by.
+///
+/// A push carries its policy with it, so the rule is evaluated where the push is committed
+/// ([`Push::commit`]) and not by whichever transport decoded it: the same ref updates are
+/// refused or allowed for the same reason whether they arrived over HTTP or over a stdio
+/// session, and there is no second place for the two to drift apart. What the transports
+/// supply differently is *who is pushing* - HTTP reads that from the bearer token of the
+/// request, a stdio session from the process that started it ([`StdioIdentity`]) - and
+/// that identity is the only thing the rule is given besides the refs.
+#[derive(Debug, Clone)]
+pub(crate) struct PushPolicy {
+    /// The branches only the admin may move; one value shared by every push of a server.
+    protected: Arc<[String]>,
+    /// Whether the client that sent this push is the admin.
+    admin: bool,
+}
+
+impl PushPolicy {
+    pub(crate) fn new(protected: impl Into<Arc<[String]>>, admin: bool) -> Self {
+        Self {
+            protected: protected.into(),
+            admin,
+        }
+    }
+
+    /// Refuse a push that moves a branch only the admin may move.
+    ///
+    /// The ref updates are the client's, so only a branch of `refs/heads/` can be a
+    /// protected name; a ref outside that tree is not a branch and is judged by the ref
+    /// checks of the transaction alone.
+    pub(crate) fn check(&self, updates: &[RefUpdate]) -> Result<()> {
+        if self.admin {
+            return Ok(());
+        }
+        for (name, ..) in updates {
+            let Some(branch) = name.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if self.protected.iter().any(|protected| protected == branch) {
+                return Err(ProtectedBranch(branch.to_owned()).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The push a protected branch refused.
+///
+/// A type of its own because the answer is decided by it and not by the error's text: HTTP
+/// answers a refused branch `403` - the client may push, just not there - and every other
+/// refusal `409` ([`push_answer`]), while stdio writes the same sentence in its one `ERR`
+/// frame. Both transports read the same value, so they cannot disagree about which
+/// refusal this was.
+#[derive(Debug)]
+pub(crate) struct ProtectedBranch(String);
+
+impl std::fmt::Display for ProtectedBranch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "protected branch {} may only be moved by the admin",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ProtectedBranch {}
+
+/// The answer to one push over HTTP.
+///
+/// A refused protected branch is `403` and every other refusal is `409`: the two are told
+/// apart by the error the shared commit returned, not by the command that carried it.
+pub(crate) fn push_answer(result: Result<()>) -> (&'static str, Vec<u8>) {
+    match result {
+        Ok(()) => ("200 OK", Vec::new()),
+        Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
+            ("403 Forbidden", format!("{error:#}").into_bytes())
+        }
+        Err(error) => ("409 Conflict", format!("{error:#}").into_bytes()),
+    }
+}
+
+/// The ref commands of a bundle, as the updates the push carries.
+///
+/// A bundle's branch name becomes a ref path under `.arche`, exactly like a ref line's,
+/// so it is checked here - where a push is built - for every command that carries one.
+pub(crate) fn push_updates(bundle: &PushBundle) -> Result<Vec<RefUpdate>> {
+    bundle
+        .refs
+        .iter()
+        .map(|command| {
+            validate_branch_name(&command.branch)
+                .with_context(|| format!("invalid branch name {}", command.branch))?;
+            Ok((
+                format!("refs/heads/{}", command.branch),
+                (!command.expected.is_zero()).then_some(command.expected),
+                command.new,
+                command.force,
+            ))
+        })
+        .collect()
+}
+
+/// Stage the records of `bundle` in `session`, under the paths a record is stored
+/// under.
+///
+/// One implementation for the two transports that carry a bundle: what a bundle record
+/// is stored as is a property of the record format, not of the wire it arrived over.
+pub(crate) fn stage_bundle(session: &PushSession, bundle: &PushBundle) -> Result<()> {
+    for record in &bundle.records {
+        let (relative, bytes) = bundle_record(record)?;
+        session.stage(&relative, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Relative record path, and the bytes stored under it, of one bundle record.
+///
+/// A bundle comes from a client, so both are checked before they become a path
+/// under the repository: the hash names the file, and an object payload carries
+/// the prefix its loose record is stored with.
+///
+/// The bytes are borrowed from the record unless the record's own form has to be
+/// prefixed (an object payload), so staging a bundle does not copy every record a
+/// second time: the bundle it was decoded from already owns them.
+pub(crate) fn bundle_record<'a>(record: &'a PackRecord) -> Result<(String, Cow<'a, [u8]>)> {
+    if record.hash.is_zero() {
+        bail!("bundle contains a zero hash");
+    }
+    let hex = record.hash.to_hex();
+    let relative = match record.kind {
+        PackKind::Object => format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Symbol => format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Commit => format!("commits/{}/{}/{}", &hex[..2], &hex[2..4], hex),
+        PackKind::Pack => format!("packs/{hex}.pack"),
+    };
+    let bytes = if record.kind == PackKind::Object {
+        if record.payload.len() < 2 {
+            bail!("object bundle record is too short");
+        }
+        let mut bytes = b"DSO2".to_vec();
+        bytes.extend_from_slice(&record.payload);
+        Cow::Owned(bytes)
+    } else {
+        Cow::Borrowed(record.payload.as_slice())
+    };
+    Ok((relative, bytes))
+}
+
+/// The ref updates one push asks for, as the lines of it make them.
+///
+/// Both transports read ref lines - HTTP `PUT refs` out of its body, stdio `REFSET` out
+/// of its block - and both have to judge every line the same way: skip what is not a ref
+/// line at all, refuse what is not a valid one, and bound how long a line and how many
+/// updates one push may carry. That judgement is here, once, so the two transports cannot
+/// disagree about which pushes they accept.
+#[derive(Default)]
+pub(crate) struct RefUpdates {
+    updates: Vec<RefUpdate>,
+    refusal: Option<anyhow::Error>,
+}
+
+impl RefUpdates {
+    /// Take one line of a push.
+    pub(crate) fn line(&mut self, line: &str) {
+        if self.refusal.is_some() {
+            return;
+        }
+        // A line is as bounded as a command line is: the block of one push is held in
+        // memory until the refs are checked, so one line may not choose the allocation.
+        if line.len() > MAX_REF_LINE {
+            return self.too_long();
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() < 3 {
+            return;
+        }
+        match ref_update(&fields) {
+            Ok(update) if self.updates.len() < MAX_REF_UPDATES => self.updates.push(update),
+            Ok(_) => {
+                self.refusal = Some(anyhow!(
+                    "a push carries more than {MAX_REF_UPDATES} ref updates"
+                ))
+            }
+            Err(error) => self.refusal = Some(error),
+        }
+    }
+
+    /// Note a line the transport refused to read at all.
+    pub(crate) fn too_long(&mut self) {
+        self.refusal
+            .get_or_insert_with(|| anyhow!("ref line is longer than {MAX_REF_LINE} bytes"));
+    }
+
+    /// The refs of this push, or the reason it is refused.
+    pub(crate) fn finish(self) -> Result<Vec<RefUpdate>> {
+        match self.refusal {
+            Some(error) => Err(error),
+            None => Ok(self.updates),
+        }
+    }
+}

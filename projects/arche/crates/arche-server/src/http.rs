@@ -1,0 +1,663 @@
+//! The HTTP transport: connections, requests, routes, and the answers they carry.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use arche_core::Repository;
+use arche_core::pack::decode_bundle;
+use arche_core::protocol::{BRANCH_NOT_FOUND, decode_query_value, valid_record_path};
+
+use crate::answers::{
+    ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_body,
+    record_answer, ref_listing,
+};
+use crate::body::{Body, BodyBudget, MAX_IN_FLIGHT_BODIES, RequestBody};
+use crate::options::ServerOptions;
+use crate::push::{Push, PushPolicy, RefUpdates, push_answer, push_updates, stage_bundle};
+use crate::session::{PushSession, PushSessions};
+
+/// Most a request's header block may occupy.
+///
+/// The end of the headers is only known once it has been read, so the block
+/// itself needs a bound: the process serves every repository under the root.
+pub(crate) const MAX_REQUEST_HEADERS: usize = 64 * 1024;
+
+/// One request: the line it carried, and the body that followed its head.
+pub(crate) struct Request {
+    method: String,
+    path: String,
+    body: RequestBody,
+}
+
+/// Serve every repository under `options.root` over HTTP. Blocks forever.
+pub fn serve(options: &ServerOptions) -> Result<()> {
+    fs::create_dir_all(&options.root)?;
+    let listener =
+        TcpListener::bind(&options.listen).with_context(|| format!("bind {}", options.listen))?;
+    serve_with_listener(options, listener)
+}
+
+/// Serve on an already-bound listener, so tests and embedders can choose the
+/// address before starting the loop.
+pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Result<()> {
+    fs::create_dir_all(&options.root)?;
+    options.validate()?;
+    // The branch rule is served here, so it is said here: a set that took effect only by
+    // default (or a `--protect` that replaced `main` instead of adding to it) is not
+    // something the operator has to guess or re-read the flag definitions for.
+    eprintln!(
+        "arche listening on {} (protected branches: {})",
+        listener.local_addr()?,
+        options.protected_line()
+    );
+    // One registry for the whole root: a push session spans requests, and the
+    // threads below are only the concurrency of the transport.
+    let sessions = Arc::new(PushSessions::default());
+    // The connections this server is serving, and the most it may serve at once: the
+    // number of threads - and of the buffers they hold - is decided here, not by whoever
+    // connects.
+    let connections = Arc::new(Connections::new(options.max_connections));
+    // The bodies being read right now, charged against one budget for the process: how
+    // much of the process a peer can take is this, and not the product of the connection
+    // limit and the body limits.
+    let context = Arc::new(ServeContext {
+        root: options.root.clone(),
+        token: options.token.clone(),
+        admin_token: options.admin_token.clone(),
+        protected: options.protected.clone().into(),
+        sessions,
+        bodies: Arc::new(BodyBudget::new()),
+    });
+    loop {
+        // An error from `accept` is about one attempt - a connection reset before it
+        // became one, the fd limit of the process - and not about the listener: ending
+        // the loop would stop serving every repository under the root because one
+        // connect failed. The pause keeps a listener that fails every time from spinning.
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("arche-server: accept failed: {error}");
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        // Counted before anything is read from it: what the limit bounds is what a peer
+        // has opened, not what it has sent.
+        let Some(connection) = connections.enter() else {
+            refuse_connection(stream);
+            continue;
+        };
+        // The timeout is per read and per write, not per request: a slow transfer that
+        // keeps moving is not cut, and a peer that stops moving gives its thread back.
+        if let Err(error) = stream
+            .set_read_timeout(Some(options.io_timeout))
+            .and_then(|()| stream.set_write_timeout(Some(options.io_timeout)))
+        {
+            eprintln!("arche-server: cannot set connection timeouts: {error}");
+            continue;
+        }
+        let context = Arc::clone(&context);
+        thread::spawn(move || {
+            // The guard of the connection is this thread: the count goes back down when
+            // the thread ends, whether the request succeeded or not.
+            let _connection = connection;
+            if let Err(error) = handle(stream, &context) {
+                eprintln!("{error:#}");
+            }
+        });
+    }
+}
+
+/// How long the accept loop waits before trying again after an error.
+///
+/// A listener whose `accept` fails every time - the fd limit exhausted, and then reached
+/// again as soon as a connection closes - would turn the loop into a busy one; the pause
+/// makes such a state a slow retry instead.
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The connections one server is serving, and the most it may serve at once.
+pub(crate) struct Connections {
+    live: AtomicUsize,
+    max: usize,
+}
+
+impl Connections {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Count one connection, or answer `None` when the server is already at its limit.
+    ///
+    /// A limit of zero is read as "serve nothing" rather than as "no limit": a bound that
+    /// does not bound is the state this exists to rule out. The count may pass the limit
+    /// for an instant - two threads counting at once - and is put back before the
+    /// connection is refused.
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<ConnectionGuard> {
+        let live = self.live.fetch_add(1, Ordering::AcqRel) + 1;
+        if live > self.max {
+            self.live.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(ConnectionGuard {
+            connections: Arc::clone(self),
+        })
+    }
+}
+
+/// One connection that is being served; dropping it hands the slot to the next peer.
+pub(crate) struct ConnectionGuard {
+    connections: Arc<Connections>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.connections.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Answer a peer the server has no slot for, and close.
+///
+/// The answer is the transport's own (nothing was read from it, so it is not an HTTP
+/// request that failed); saying so is what lets a client tell "busy, try again" from a
+/// connection that was dropped for another reason.
+pub(crate) fn refuse_connection(mut stream: TcpStream) {
+    let _ = write_response(
+        &mut stream,
+        "503 Service Unavailable",
+        b"too many connections",
+    );
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Who a stdio session is, as far as the push rules are concerned.
+///
+/// The HTTP server learns the identity of each request from the bearer token it carries. A
+/// stdio session has no request header to carry one: its identity is decided before it
+/// starts, by whoever started the process - in the deployed SSH access that is the `sshd`
+/// forced command, which is per authorized key (docs/design.md §14.4) - and never by a
+/// command the client sends. A client that could name itself the admin would have no
+/// protection at all.
+
+/// What every connection of one server is served with.
+///
+/// The root and the tokens are the policy; the session registry and the body budget are
+/// the state the connections share. They are one value because they belong to one
+/// server: a second copy of any of them - a second session registry, a second budget - is
+/// a second limit that does not limit what the first one does.
+pub(crate) struct ServeContext {
+    root: PathBuf,
+    token: Option<String>,
+    admin_token: Option<String>,
+    protected: Arc<[String]>,
+    sessions: Arc<PushSessions>,
+    bodies: Arc<BodyBudget>,
+}
+
+impl ServeContext {
+    /// Whether the request may move a protected branch.
+    pub(crate) fn admin(&self, authorization: Option<&str>) -> bool {
+        self.admin_token
+            .as_deref()
+            .is_some_and(|token| authorization == Some(&format!("Bearer {token}")))
+    }
+
+    /// The branch rule a push served for this identity is judged by.
+    ///
+    /// The identity is the request's own - the bearer token it carried - and the rule is
+    /// the same value a stdio session builds from the process that started it
+    /// ([`PushPolicy`]), so the two transports cannot judge the same refs differently.
+    pub(crate) fn policy(&self, admin: bool) -> PushPolicy {
+        PushPolicy::new(Arc::clone(&self.protected), admin)
+    }
+
+    /// Whether the request may be served at all.
+    pub(crate) fn permitted(&self, authorization: Option<&str>, admin: bool) -> bool {
+        match &self.token {
+            Some(token) => authorization == Some(&format!("Bearer {token}")) || admin,
+            None => true,
+        }
+    }
+}
+
+pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
+    // The head comes first, and the token is judged on it: a peer that is not allowed to
+    // ask must not make this process hold the body it declared. The body is bounded per
+    // kind (see [`Body`]), but reading it is still memory and a thread the request that
+    // will be refused asked for - and a slow one holds both for as long as it likes.
+    let head = match read_request_head(&mut stream) {
+        Ok(head) => head,
+        Err(error) => {
+            // The request never became one - the connection ended, a declared
+            // length was over the limit, the headers were malformed, the peer stopped
+            // sending - so there is no route to run and the answer can only name the
+            // request itself.
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                format!("{error:#}").as_bytes(),
+            );
+        }
+    };
+    let authorization = head.authorization.as_deref();
+    let admin = context.admin(authorization);
+    if !context.permitted(authorization, admin) {
+        write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
+        return Ok(());
+    }
+    // The body is charged against the process's budget before a byte of it is read: a
+    // server that has to abort on an allocation failure would lose everything it serves,
+    // so the answer to "no room right now" is `503` and a closed connection.
+    let Some(_reservation) = context.bodies.reserve(head.content_length) else {
+        write_response(
+            &mut stream,
+            "503 Service Unavailable",
+            format!("more than {MAX_IN_FLIGHT_BODIES} bytes of request body in flight").as_bytes(),
+        )?;
+        return Ok(());
+    };
+    let request = match head.body(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                format!("{error:#}").as_bytes(),
+            );
+        }
+    };
+    let response = route(context, &request, admin);
+    match response {
+        Ok((status, body)) => write_response(&mut stream, status, &body),
+        Err(error) => write_response(
+            &mut stream,
+            "500 Internal Server Error",
+            format!("{error:#}").as_bytes(),
+        ),
+    }
+}
+
+/// One request as far as the end of its header block.
+///
+/// The head is separated from the body because they are judged separately: what the
+/// request asks for and who it says it is come from the head, and the token is checked on
+/// it before the body - which the peer sized - is read ([`RequestHead::body`]). The bytes
+/// that followed the header block are kept, because they are already the start of the
+/// body.
+pub(crate) struct RequestHead {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    content_length: usize,
+    /// What was read past the end of the header block, which is the start of the body.
+    buffer: Vec<u8>,
+    /// Where the body starts in `buffer`.
+    body_start: usize,
+}
+
+impl RequestHead {
+    /// Read the body this head declares, and the request it completes.
+    pub(crate) fn body(mut self, stream: &mut TcpStream) -> Result<Request> {
+        let body_end = self.body_start + self.content_length;
+        let mut chunk = [0u8; 4096];
+        while self.buffer.len() < body_end {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                // The client declared more than it sent - it was killed, the network
+                // went away, a proxy cut the connection. There is no body to route, and
+                // the declared length must not be used to index a buffer that short.
+                bail!(
+                    "request body ended after {} of {} bytes",
+                    self.buffer.len() - self.body_start,
+                    self.content_length
+                );
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+        // The body starts where the head ended, and the head is read once and used
+        // once: dropping it in place leaves the body as the buffer, so the request
+        // holds one allocation of its own size instead of two. Nothing below this
+        // keeps the head, so there is nothing the move would break.
+        self.buffer.truncate(body_end);
+        self.buffer.drain(..self.body_start);
+        Ok(Request {
+            method: self.method,
+            path: self.path,
+            body: RequestBody { bytes: self.buffer },
+        })
+    }
+}
+
+/// Read a request up to the end of its header block.
+///
+/// Every read here is bounded by the connection's timeout: `read` returns an error when
+/// the peer stops sending, which ends the request with a `400` instead of holding this
+/// thread for as long as the peer keeps the socket open.
+pub(crate) fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (header_end, headers) = loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            bail!("connection closed");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = find_header_end(&buffer) {
+            break (end, String::from_utf8_lossy(&buffer[..end]).to_string());
+        }
+        if buffer.len() > MAX_REQUEST_HEADERS {
+            bail!("request headers exceed {MAX_REQUEST_HEADERS} bytes");
+        }
+    };
+    let mut lines = headers.lines();
+    let first = lines.next().context("missing request line")?;
+    let mut first_parts = first.split_whitespace();
+    let method = first_parts.next().context("missing method")?.to_owned();
+    let path = first_parts.next().context("missing path")?.to_owned();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid Content-Length {:?}", value.trim()))?;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
+            }
+        }
+    }
+    // The bound is the one this kind of request carries: the method and the path are
+    // known here, so a record cannot declare a bundle's worth of bytes, and the answer
+    // names which bound it was.
+    let limit = Body::of(&method, &path).limit();
+    if content_length > limit {
+        bail!("request body of {content_length} bytes exceeds {limit}");
+    }
+    Ok(RequestHead {
+        method,
+        path,
+        authorization,
+        content_length,
+        buffer,
+        body_start: header_end + 4,
+    })
+}
+
+pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+pub(crate) fn route(
+    context: &ServeContext,
+    request: &Request,
+    admin: bool,
+) -> Result<(&'static str, Vec<u8>)> {
+    let path = request.path.split('?').next().unwrap_or(&request.path);
+    let path = path.trim_start_matches('/');
+    let (repo, rest) = path.split_once('/').unwrap_or((path, ""));
+    if repo.is_empty() || repo.contains("..") {
+        bail!("invalid repository");
+    }
+    match (request.method.as_str(), repo, rest) {
+        ("GET", "repos", "") => {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&context.root)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() && entry.path().join(".arche").is_dir() {
+                    names.push(entry.file_name().to_string_lossy().to_string());
+                }
+            }
+            names.sort();
+            Ok(("200 OK", names.join("\n").into_bytes()))
+        }
+        ("POST", "repos", "") => {
+            let query = request.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut name = None;
+            let mut source = None;
+            for pair in query.split('&') {
+                let Some((key, value)) = pair.split_once('=') else {
+                    continue;
+                };
+                // Both are the client's text, and a source URL holds `://` and
+                // often `?` and `&`: the value is decoded here, so the repository
+                // is created with what the client meant and not with what a URL
+                // escaping layer turned it into.
+                let value = decode_query_value(value)
+                    .with_context(|| format!("query parameter {key} is not correctly encoded"))?;
+                match key {
+                    "name" => name = Some(value),
+                    "source" => source = Some(value),
+                    _ => {}
+                }
+            }
+            let name = name.context("missing name")?;
+            if name.contains('/') || name.contains("..") {
+                bail!("invalid repository name");
+            }
+            Repository::init_with_source(context.root.join(&name), source.as_deref())?;
+            Ok(("201 Created", Vec::new()))
+        }
+        (method, _, _) => {
+            let repo = Repository::open(context.root.join(repo))?;
+            match (method, rest) {
+                // The three read paths below are one implementation each, and the
+                // same ones the stdio commands run: what a transport adds is the
+                // encoding of the answer, never the rule that produced it.
+                ("GET", "refs") => Ok(("200 OK", ref_listing(&repo)?.into_bytes())),
+                ("GET", "source") => Ok((
+                    "200 OK",
+                    repo.source_url().unwrap_or_default().as_bytes().to_vec(),
+                )),
+                ("PUT", "refs") => {
+                    // The session is taken out of the registry before anything is
+                    // decided about the request, so the area it staged into is
+                    // given up whether this request publishes it or refuses it. A
+                    // refusal below drops the session with the same effect.
+                    let session = match push_id(&request.path) {
+                        Some(name) => match context.sessions.take(&repo, &name) {
+                            Ok(session) => session,
+                            Err(error) => {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            }
+                        },
+                        None => None,
+                    };
+                    // The same line-by-line judgement the stdio block gets, from the
+                    // same code ([`RefUpdates`]): one push, whatever carries its refs.
+                    let body = match request.body.as_str() {
+                        Ok(body) => body,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    let mut refs = RefUpdates::default();
+                    for line in body.lines() {
+                        refs.line(line);
+                    }
+                    let updates = match refs.finish() {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    // Committing the push - judging the branch rule, publishing what the
+                    // session staged and moving the refs - is one implementation, shared
+                    // with `POST /push` and with both stdio commands that carry a push.
+                    Ok(push_answer(
+                        Push::new(session, updates, "HTTP ref push", context.policy(admin))
+                            .commit(&repo),
+                    ))
+                }
+                ("POST", "push") => {
+                    let bundle = match decode_bundle(request.body.as_bytes()) {
+                        Ok(bundle) => bundle,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    let updates = match push_updates(&bundle) {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    // The bundle lands in a session of its own, so a bundle that
+                    // fails half-way - and leaves the records it wrote behind -
+                    // gives its area up instead of leaving it in `incoming/`.
+                    let session = PushSession::open(&repo)?;
+                    if let Err(error) = stage_bundle(&session, &bundle) {
+                        return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                    }
+                    Ok(push_answer(
+                        Push::new(Some(session), updates, "HTTP push", context.policy(admin))
+                            .commit(&repo),
+                    ))
+                }
+                ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
+                ("PUT", "comments") => Ok((
+                    "200 OK",
+                    repo.import_comments(request.body.as_bytes(), false)?,
+                )),
+                ("GET", "files") => {
+                    let query = request
+                        .path
+                        .split_once('?')
+                        .map(|(_, query)| query)
+                        .unwrap_or("");
+                    // Both values are the client's text: a branch name holds `&`,
+                    // `=` and `#` as well as `feat/x` does, so it is decoded before
+                    // it is compared against the branches this repository holds.
+                    let (branch, after) = match listing_query(query) {
+                        Ok(query) => query,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
+                    // `after=` is what a client that pages asks with, and an empty
+                    // cursor is the first page: the answer then says whether the
+                    // listing goes on. A request without it is a client that reads
+                    // one listing, so it is answered with the whole listing - under
+                    // the same bound a page has, and refused when it does not fit
+                    // one ([`listing_answer`]).
+                    let request = match after.as_deref() {
+                        Some(after) => ListingRequest::Page {
+                            after: (!after.is_empty()).then_some(after),
+                        },
+                        None => ListingRequest::Whole,
+                    };
+                    match listing_answer(&repo, branch.as_deref(), request)? {
+                        // Over HTTP a page and a whole listing are the same bytes: the
+                        // page carries its marker line, and a client that does not page
+                        // reads the names it got.
+                        ListingAnswer::Page(body) | ListingAnswer::Whole(body) => {
+                            Ok(("200 OK", body.into_bytes()))
+                        }
+                        // A branch the repository does not have is an answer -
+                        // there is nothing of it to list - and not the `500` a
+                        // failed request gets. The body says which "not found"
+                        // this is, so a client can tell it apart from a server
+                        // that does not know `?branch=` at all.
+                        ListingAnswer::MissingBranch => {
+                            Ok(("404 Not Found", BRANCH_NOT_FOUND.as_bytes().to_vec()))
+                        }
+                        ListingAnswer::InvalidBranch(error) => {
+                            Ok(("400 Bad Request", error.into_bytes()))
+                        }
+                        ListingAnswer::TooLarge => {
+                            Ok(("413 Content Too Large", listing_too_large_body()))
+                        }
+                    }
+                }
+                (method, relative) if relative.starts_with("files/") => {
+                    let relative = relative.trim_start_matches("files/");
+                    match method {
+                        // A listing names the path a record is stored under, and a
+                        // repack moves loose records into a pack and removes them -
+                        // which is what happens after every push. `record_bytes`
+                        // serves a packed record through that same path; reading
+                        // the loose file alone answers 500 for every record the
+                        // branch listing just named.
+                        "GET" => match record_answer(&repo, relative) {
+                            Ok(Some(bytes)) => Ok(("200 OK", bytes)),
+                            Ok(None) => Ok(("404 Not Found", Vec::new())),
+                            Err(error) => {
+                                Ok(("400 Bad Request", format!("{error:#}").into_bytes()))
+                            }
+                        },
+                        "PUT" => {
+                            // A record written on its own is made reachable by a
+                            // later, separate refs request, so no guard can cover
+                            // the window between the two and a collection pass
+                            // would delete the record inside it. Records therefore
+                            // only arrive in a push session, which publishes them
+                            // and moves the refs under one guard.
+                            let Some(name) = push_id(&request.path) else {
+                                return Ok((
+                                    "400 Bad Request",
+                                    b"record writes require a push session (?push=)".to_vec(),
+                                ));
+                            };
+                            // The area is the session's, not the client's: a name
+                            // two uploads share must not put them in the same
+                            // directory, or one would publish what the other is
+                            // still writing.
+                            let area = match context.sessions.area(&repo, &name) {
+                                Ok(area) => area,
+                                Err(error) => {
+                                    return Ok((
+                                        "400 Bad Request",
+                                        format!("{error:#}").into_bytes(),
+                                    ));
+                                }
+                            };
+                            if !valid_record_path(relative) {
+                                return Ok(("400 Bad Request", b"invalid record path".to_vec()));
+                            }
+                            if let Err(error) =
+                                repo.stage_incoming(&area, relative, request.body.as_bytes())
+                            {
+                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            }
+                            Ok(("200 OK", Vec::new()))
+                        }
+                        _ => Ok(("405 Method Not Allowed", Vec::new())),
+                    }
+                }
+                _ => Ok(("404 Not Found", Vec::new())),
+            }
+        }
+    }
+}
+
+/// The `?push=` session name of a request, decoded: it is the client's text and it
+/// only names a session, never a path.
+pub(crate) fn push_id(path: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some(("push", value)) = pair.split_once('=') {
+            return decode_query_value(value);
+        }
+    }
+    None
+}
+
+pub(crate) fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    Ok(())
+}

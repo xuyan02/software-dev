@@ -1,0 +1,126 @@
+//! What a server is configured with.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use arche_core::protocol::validate_branch_name;
+
+/// How many connections one server serves at the same time.
+///
+/// Every connection is a thread that may wait on the other end, and the number of them is
+/// the concurrency - and the memory - handed to whoever connects: without a bound, a peer
+/// that opens connections and sends nothing (or half a header) holds one thread and one
+/// buffer per connection until it closes them, and a few thousand of those reach the fd
+/// limit, after which no request at all is accepted. `MAX_PUSH_SESSIONS` bounds what one
+/// client can leave behind in a staging area; this bounds what it can hold of the process
+/// itself. The default is what `arche serve` gives one root; an embedder sets its own
+/// ([`ServerOptions::max_connections`]).
+pub(crate) const MAX_CONNECTIONS: usize = 128;
+
+/// How long one read or write on a connection may wait, by default.
+///
+/// `MAX_REQUEST_HEADERS` and the [`Body`] limits bound how much a connection may send,
+/// not how long it may take: a peer that sends one byte a minute holds a thread and a
+/// buffer for ever without exceeding either. The timeout is per operation, so a slow but
+/// moving transfer is not cut; a peer that stops moving gives its thread back. The body of
+/// a push arrives in one request, so what one read waits for is one chunk of it.
+pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Directory containing Arche repositories.
+    pub root: PathBuf,
+    /// HTTP listen address.
+    pub listen: String,
+    /// Optional bearer token for every HTTP request.
+    pub token: Option<String>,
+    /// Token allowed to move protected branches.
+    pub admin_token: Option<String>,
+    /// Branch names that only the admin token may update.
+    pub protected: Vec<String>,
+    /// How many connections the server serves at the same time
+    /// (`MAX_CONNECTIONS`); a connection offered over this is answered with `503`
+    /// and closed.
+    pub max_connections: usize,
+    /// How long one read or write on a connection may wait before the server gives the
+    /// connection up (`CONNECTION_TIMEOUT`).
+    pub io_timeout: Duration,
+}
+
+impl ServerOptions {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            listen: "127.0.0.1:7700".to_string(),
+            token: None,
+            admin_token: None,
+            protected: vec!["main".to_owned()],
+            max_connections: MAX_CONNECTIONS,
+            io_timeout: CONNECTION_TIMEOUT,
+        }
+    }
+
+    pub fn listen(mut self, listen: impl Into<String>) -> Self {
+        self.listen = listen.into();
+        self
+    }
+
+    pub fn token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub fn admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token;
+        self
+    }
+
+    pub fn protected(mut self, branches: Vec<String>) -> Self {
+        self.protected = branches;
+        self
+    }
+
+    /// Set how many connections the server serves at the same time.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
+    /// Set how long one read or write on a connection may wait.
+    pub fn io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Refuse a policy that cannot be applied as written.
+    ///
+    /// The branch rule compares branch names, so a protected value that is not a branch
+    /// name can never match one: it would protect nothing while looking like it did. That
+    /// is the same rule the tokens follow here (`--token` with `--stdio`, `--admin` with
+    /// HTTP): an option whose value cannot take effect is refused rather than dropped.
+    /// An empty set is a policy of its own - nothing is protected - and it is left to
+    /// [`ServerOptions::protected_line`] to say so out loud.
+    pub fn validate(&self) -> Result<()> {
+        for branch in &self.protected {
+            validate_branch_name(branch)
+                .with_context(|| format!("invalid protected branch name {branch:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// The protected branches as one line, for the startup output.
+    ///
+    /// The set that took effect is a fact about the running server, not something its
+    /// operator should have to infer from which flags were passed: `--protect` replaces
+    /// the default (`main`) instead of adding to it, so the only way to know what is
+    /// protected is to have the server say it.
+    pub fn protected_line(&self) -> String {
+        if self.protected.is_empty() {
+            "none".to_string()
+        } else {
+            self.protected.join(", ")
+        }
+    }
+}

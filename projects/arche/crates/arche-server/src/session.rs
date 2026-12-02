@@ -1,0 +1,225 @@
+//! The push sessions a server keeps: one staging area per client upload.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+use arche_core::Repository;
+use arche_core::repo::PUSH_SESSION_PREFIX;
+use arche_core::util::FileLock;
+
+/// One push session: the staging area a client uploads records into before it
+/// sends the refs that make them reachable.
+///
+/// The area is named here, never after the name the client used, and it is leased
+/// for as long as the session lives. Both follow from what the area is: it is the
+/// place where the records of one upload wait, so two uploads that happen to use
+/// the same client-side name must not read or publish each other's files, and
+/// [`Repository::sweep_incoming`] has to be able to tell an area whose owner is
+/// gone from one that is still being written.
+pub(crate) struct PushSession {
+    repo: Repository,
+    /// Name of the staging area under `.arche/incoming`.
+    area: String,
+    /// Held while the session exists; the kernel drops it with the process, which
+    /// is what makes the area of a killed server collectable.
+    _lease: FileLock,
+    /// When the client last addressed the session.
+    touched: Instant,
+}
+
+impl PushSession {
+    /// Open a session with a staging area of its own.
+    pub(crate) fn open(repo: &Repository) -> Result<Self> {
+        // The area is named and checked free here, not by the caller: the registry
+        // below opens sessions while holding its own lock, so a name that another
+        // session already holds must be another name rather than a wait on that
+        // session's lease.
+        let (area, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX)?;
+        Ok(Self {
+            repo: repo.clone(),
+            area,
+            _lease: lease,
+            touched: Instant::now(),
+        })
+    }
+
+    /// Put one record into the area this session publishes.
+    /// The staging area this session publishes, as the name it is leased under.
+    pub(crate) fn area(&self) -> &str {
+        &self.area
+    }
+
+    pub(crate) fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        self.repo.stage_incoming(&self.area, relative, bytes)
+    }
+}
+
+impl Drop for PushSession {
+    fn drop(&mut self) {
+        // The session gives its area up itself, lease included. A session the
+        // process did not get to drop - a killed server - leaves the area and the
+        // lease behind, and that pair is what `sweep_incoming` collects.
+        let _ = self.repo.discard_incoming(&self.area);
+    }
+}
+
+/// How many push sessions one server process keeps open at the same time.
+pub(crate) const MAX_PUSH_SESSIONS: usize = 256;
+
+/// How long a push session may stay idle before the server gives it up.
+///
+/// A client that stops sending without ever publishing leaves its records in the
+/// area it opened; without an upper bound one inactive client at a time could hold
+/// a copy of them for the life of the process. The session is dropped when it has
+/// not been addressed for this long, and the area goes with it, so the sweep sees
+/// the same garbage it collects after a kill.
+pub(crate) const PUSH_SESSION_IDLE: Duration = Duration::from_secs(600);
+
+/// How often a server looks for sessions past [`PUSH_SESSION_IDLE`].
+///
+/// The timeout is a promise about time, so it cannot be kept by the next request:
+/// a client that stops sending never makes one, and a server that hosts a
+/// repository nobody pushes to would keep the abandoned area - and the lease that
+/// makes `sweep_incoming` skip it - until it restarts. The registry therefore
+/// reaps on a timer of its own, and every request also expires on the way through
+/// so a session is never served after its deadline.
+pub(crate) const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Longest name a client may give a push session.
+pub(crate) const MAX_SESSION_NAME: usize = 200;
+
+/// The push sessions of one server process, by the name the client addresses one
+/// with.
+///
+/// An HTTP push spans requests, so the lease that keeps a sweep off an area has to
+/// outlive the request that opened it: the session lives here until the refs
+/// request publishes it, a later upload with the same name replaces it, or it has
+/// been idle for [`PUSH_SESSION_IDLE`]. The last of those is kept by this type on
+/// its own: the map is shared with a reaper thread, so an area a client abandoned
+/// is given up after its deadline whether or not another request ever arrives.
+pub(crate) struct PushSessions {
+    sessions: SharedSessions,
+    /// How long a session may go unaddressed.
+    ///
+    /// A field only so a test can observe the reaping; every server holds
+    /// [`PUSH_SESSION_IDLE`].
+    idle: Duration,
+}
+
+/// The session map, shared with the reaper thread that opens it up.
+pub(crate) type SharedSessions = Arc<Mutex<HashMap<SessionKey, PushSession>>>;
+
+/// The map itself, with a poisoned lock treated as a usable one.
+///
+/// The map holds no invariant a panic would leave broken, and a session is only a
+/// staging area plus a lease: a request thread that panicked must not take every
+/// later push with it.
+pub(crate) fn sessions_guard(
+    sessions: &Mutex<HashMap<SessionKey, PushSession>>,
+) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+    sessions.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SessionKey {
+    /// The repository of the root the session stages for.
+    repo: PathBuf,
+    /// The name the client chose for its upload; only a key, never a path.
+    name: String,
+}
+
+impl SessionKey {
+    pub(crate) fn new(repo: &Repository, name: &str) -> Result<Self> {
+        if name.is_empty() || name.len() > MAX_SESSION_NAME || name.chars().any(char::is_control) {
+            bail!("invalid push session name {name:?}");
+        }
+        Ok(Self {
+            repo: repo.dir().to_path_buf(),
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl Default for PushSessions {
+    fn default() -> Self {
+        Self::with_idle(PUSH_SESSION_IDLE)
+    }
+}
+
+impl PushSessions {
+    /// A registry that gives a session up once it has been idle for `idle`.
+    pub(crate) fn with_idle(idle: Duration) -> Self {
+        let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
+        Self::spawn_reaper(Arc::downgrade(&sessions), idle);
+        Self { sessions, idle }
+    }
+
+    /// Give up idle sessions on a timer, not on the next request.
+    ///
+    /// The reaper holds a [`Weak`] reference and ends with the registry: a server
+    /// that is dropped - or a test that made one - leaves nothing running.
+    pub(crate) fn spawn_reaper(
+        sessions: Weak<Mutex<HashMap<SessionKey, PushSession>>>,
+        idle: Duration,
+    ) {
+        let interval = (idle / 10).clamp(Duration::from_millis(1), PUSH_SESSION_REAP_INTERVAL);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(interval);
+                // Upgrading lasts for one pass: once every owner is gone the map
+                // is dropped and this returns `None` on the next turn.
+                let Some(sessions) = sessions.upgrade() else {
+                    return;
+                };
+                let mut sessions = sessions_guard(&sessions);
+                Self::expire(&mut sessions, idle);
+            }
+        });
+    }
+
+    /// The area of the session `name` stages into, opened when this is its first
+    /// request.
+    pub(crate) fn area(&self, repo: &Repository, name: &str) -> Result<String> {
+        let key = SessionKey::new(repo, name)?;
+        let mut sessions = self.lock();
+        Self::expire(&mut sessions, self.idle);
+        if let Some(session) = sessions.get_mut(&key) {
+            session.touched = Instant::now();
+            return Ok(session.area.clone());
+        }
+        if sessions.len() >= MAX_PUSH_SESSIONS {
+            bail!("too many push sessions");
+        }
+        let session = PushSession::open(repo)?;
+        let area = session.area.clone();
+        sessions.insert(key, session);
+        Ok(area)
+    }
+
+    /// Take the session `name` out, so the caller can publish what it staged.
+    ///
+    /// Dropping the session is what gives the area up: a publish has already moved
+    /// every record, and a caller that fails before publishing leaves the records
+    /// for the sweep instead of making them reachable. Sessions past their deadline
+    /// are given up here too, so a request that only carries the refs of an
+    /// abandoned upload still collects it instead of publishing it.
+    pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<Option<PushSession>> {
+        let key = SessionKey::new(repo, name)?;
+        let mut sessions = self.lock();
+        Self::expire(&mut sessions, self.idle);
+        Ok(sessions.remove(&key))
+    }
+
+    pub(crate) fn expire(sessions: &mut HashMap<SessionKey, PushSession>, idle: Duration) {
+        sessions.retain(|_, session| session.touched.elapsed() < idle);
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+        sessions_guard(&self.sessions)
+    }
+}
