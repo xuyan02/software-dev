@@ -1275,11 +1275,17 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 
 ### 12.8 GC / repack
 
-- GC 从 refs 和 Root 出发计算可达对象；
-- 删除不可达对象、符号、提交；
+- GC 从 refs、`index`、`worktree` 出发计算可达记录：ref 指向的提交及其历史、提交快照里的
+  对象、对象引用到的子对象，以及这些记录写下的符号；
+- 可达不等于「已经存在本仓库」：push 先发布记录、再由 ref 事务决定分支是否前移，所以被拒绝的
+  push、被删除的分支、rebase 丢掉的提交都会留下没有 ref 指向的记录，正是 GC 要回收的部分；
+- 删除不可达对象和提交，以及这些记录命名的符号；符号只随命名它的记录回收——`intern` 也是
+  「取名字哈希」的入口，没有记录命名的名字可能是别的操作刚写入、即将被命名的；
+- pack 里的记录按同一可达集回收：含不可达记录的 pack 重写为剩余记录集，旧 pack 随之删除；
 - 评论不在对象图中，不参与 GC；
 - repack 把 loose records 和已有 pack 合并成一个 pack，去重后删除旧 pack 和 loose
-  records；已经只有一个 pack 且没有 loose records 时不重写；
+  records；已经只有一个 pack、没有 loose records、且格式就是本次要求的格式时不重写
+  （`repack --legacy` 遇到 v2 pack 会重写成 v1，`repack` 遇到 v1 pack 会重写成 v2）；
 - push、clone、fetch 成功后自动 repack；失败只记录日志，不影响已经完成的传输；
 - 未引用但已校验的上传记录由 GC 回收。
 

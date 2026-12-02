@@ -220,6 +220,9 @@ struct InteractionSkeleton {
     interaction_hash: ObjectHash,
 }
 
+/// The records a repository stores, keyed by what each one is.
+type PackRecords = HashMap<(PackKind, Hash32), PackRecord>;
+
 pub const ARCHE_DIR: &str = ".arche";
 const MAIN_REF: &str = "refs/heads/main";
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -940,6 +943,57 @@ fn is_legacy_doc_field(object: &Object, field: &str, value: &Object) -> bool {
             Object::DocumentParagraphList(_)
         )
     )
+}
+
+/// What one collection pass removed, by table.
+///
+/// A record is counted once, whether it was stored as a loose file or as an entry
+/// inside a pack: what a caller asks is how much garbage was found, not how many
+/// files it took to hold it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Collected {
+    pub objects: usize,
+    pub symbols: usize,
+    pub commits: usize,
+}
+
+impl Collected {
+    fn from_records(removed: &HashSet<(PackKind, Hash32)>) -> Self {
+        let mut collected = Self::default();
+        for (kind, _) in removed {
+            match kind {
+                PackKind::Object => collected.objects += 1,
+                PackKind::Symbol => collected.symbols += 1,
+                PackKind::Commit => collected.commits += 1,
+                // A pack that holds packs is flattened before it is collected, so
+                // the set this counts never names one.
+                PackKind::Pack => {}
+            }
+        }
+        collected
+    }
+}
+
+/// The record names one collection pass keeps, by table.
+#[derive(Default)]
+struct Reachable {
+    objects: HashSet<ObjectHash>,
+    symbols: HashSet<Hash32>,
+    commits: HashSet<Hash32>,
+}
+
+impl Reachable {
+    /// Whether a record read out of a pack is one this pass keeps.
+    fn holds(&self, (kind, hash): (PackKind, Hash32)) -> bool {
+        match kind {
+            PackKind::Object => self.objects.contains(&ObjectHash(hash)),
+            PackKind::Symbol => self.symbols.contains(&hash),
+            PackKind::Commit => self.commits.contains(&hash),
+            // Packs are flattened into the records they hold before they are asked
+            // about, so this set never keeps or drops a pack.
+            PackKind::Pack => false,
+        }
+    }
 }
 
 impl Repository {
@@ -1946,6 +2000,80 @@ impl Repository {
         Ok((records, loose))
     }
 
+    /// The pack files of this repository.
+    fn pack_files(&self) -> Result<Vec<PathBuf>> {
+        let dir = self.dir.join("packs");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        Ok(list_files(&dir)?
+            .into_iter()
+            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("pack"))
+            .collect())
+    }
+
+    /// Every record stored inside the packs, keyed by what it is, and the pack
+    /// files that hold them.
+    ///
+    /// A pack is a container, and a container of containers: [`PackKind::Pack`]
+    /// holds the records of a pack that arrived from another end. What a caller
+    /// reasons about is the records, so a pack that holds packs is flattened here
+    /// and the whole set is deduplicated across files - the same record can be in
+    /// two packs while one of them is being replaced.
+    fn stored_packs(&self) -> Result<(PackRecords, Vec<PathBuf>)> {
+        let mut records = HashMap::new();
+        let mut packs = Vec::new();
+        for path in self.pack_files()? {
+            let bytes = fs::read(&path)?;
+            let packed = crate::pack::decode(&bytes)
+                .with_context(|| format!("decode pack {}", path.display()))?;
+            for record in packed {
+                if record.hash.is_zero() {
+                    continue;
+                }
+                if record.kind == PackKind::Pack {
+                    for inner in crate::pack::decode(&record.payload)
+                        .with_context(|| format!("decode nested pack {}", path.display()))?
+                    {
+                        if !inner.hash.is_zero() {
+                            records.insert((inner.kind, inner.hash), inner);
+                        }
+                    }
+                } else {
+                    records.insert((record.kind, record.hash), record);
+                }
+            }
+            packs.push(path);
+        }
+        Ok((records, packs))
+    }
+
+    /// Write `records` as one pack under the name the record set earns.
+    ///
+    /// The name is the record set, not the bytes written from it: a pack that was
+    /// appended to holds the same records as one that was rewritten, and both have
+    /// to be stored under the same name for "this pack is already here" to mean
+    /// "these records are".
+    ///
+    /// The index of the path is dropped: the file it described is replaced, and
+    /// the record set can stay the same while the bytes - and with them the
+    /// format the index was read from - do not.
+    fn publish_pack(&self, mut records: Vec<PackRecord>, legacy: bool) -> Result<PathBuf> {
+        records.sort_by_key(|record| (record.kind.tag(), record.hash));
+        let bytes = if legacy {
+            crate::pack::encode(&records)
+        } else {
+            crate::pack::encode_indexed(&records)
+        };
+        let name = crate::pack::record_set_name(&records);
+        let dir = self.dir.join("packs");
+        let path = dir.join(format!("{}.pack", name.to_hex()));
+        fs::create_dir_all(&dir)?;
+        write_atomic(&path, &bytes, &self.tmp)?;
+        crate::pack::invalidate_pack(&path);
+        Ok(path)
+    }
+
     /// Merge loose records and every existing pack into one pack.
     ///
     /// Repacking is intentionally idempotent: a repository that already has a
@@ -1966,18 +2094,10 @@ impl Repository {
         // it runs.
         let _write = self.write_guard()?;
         let _lock = self.lock_refs()?;
-        let packs_dir = self.dir.join("packs");
 
         // Fast path: one indexed pack plus loose records. Append into the
         // existing pack instead of decoding and rewriting the whole pack.
-        let pack_files = if packs_dir.is_dir() {
-            list_files(&packs_dir)?
-                .into_iter()
-                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("pack"))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let pack_files = self.pack_files()?;
         if !legacy && pack_files.len() == 1 && crate::pack::is_indexed(&pack_files[0])? {
             let (loose_records, loose_files) = self.collect_loose_records()?;
             if !loose_records.is_empty() {
@@ -1997,133 +2117,46 @@ impl Repository {
             }
         }
 
-        let mut old_packs = Vec::new();
-        let mut records: HashMap<(PackKind, Hash32), PackRecord> = HashMap::new();
-
-        if packs_dir.is_dir() {
-            for path in list_files(&packs_dir)? {
-                if path.extension().and_then(|value| value.to_str()) != Some("pack") {
-                    continue;
-                }
-                let bytes = fs::read(&path)?;
-                let packed = crate::pack::decode(&bytes)
-                    .with_context(|| format!("decode pack {}", path.display()))?;
-                for record in packed {
-                    if record.hash.is_zero() {
-                        continue;
-                    }
-                    if record.kind == PackKind::Pack {
-                        for inner in crate::pack::decode(&record.payload)
-                            .with_context(|| format!("decode nested pack {}", path.display()))?
-                        {
-                            if !inner.hash.is_zero() {
-                                records.insert((inner.kind, inner.hash), inner);
-                            }
-                        }
-                    } else {
-                        records.insert((record.kind, record.hash), record);
-                    }
-                }
-                old_packs.push(path);
-            }
-        }
-
-        let mut loose = Vec::new();
-        for path in list_files(&self.dir.join("objects"))? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(hash) = ObjectHash::from_hex(name) else {
-                continue;
-            };
-            let bytes = fs::read(&path)?;
-            if bytes.starts_with(b"DSO2") {
-                records.insert(
-                    (PackKind::Object, hash.0),
-                    PackRecord {
-                        kind: PackKind::Object,
-                        hash: hash.0,
-                        payload: bytes[4..].to_vec(),
-                    },
-                );
-                loose.push(path);
-            }
-        }
-        for path in list_files(&self.dir.join("symbols"))? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(hash) = SymbolHash::from_hex(name) else {
-                continue;
-            };
-            records.insert(
-                (PackKind::Symbol, hash.0),
-                PackRecord {
-                    kind: PackKind::Symbol,
-                    hash: hash.0,
-                    payload: fs::read(&path)?,
-                },
-            );
-            loose.push(path);
-        }
-        for path in list_files(&self.dir.join("commits"))? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(hash) = CommitHash::from_hex(name) else {
-                continue;
-            };
-            records.insert(
-                (PackKind::Commit, hash.0),
-                PackRecord {
-                    kind: PackKind::Commit,
-                    hash: hash.0,
-                    payload: fs::read(&path)?,
-                },
-            );
-            loose.push(path);
+        let (mut records, old_packs) = self.stored_packs()?;
+        let (loose_records, loose) = self.collect_loose_records()?;
+        for record in loose_records {
+            records.insert((record.kind, record.hash), record);
         }
 
         if records.is_empty() {
             return Ok(0);
         }
         if loose.is_empty() && old_packs.len() <= 1 {
-            if old_packs.is_empty() {
+            // Nothing has to move when the one pack already holds the records in
+            // the format this call asks for. The test is the format, not "is it
+            // indexed": an indexed v2 pack is exactly what a legacy repack is
+            // asked to replace, so `repack --legacy` on a repository that is in
+            // the state every clone and push leaves behind has to rewrite it
+            // instead of reporting that there was nothing to do.
+            let Some(existing) = old_packs.first() else {
                 return Ok(0);
-            }
-            if crate::pack::is_indexed(&old_packs[0])? {
+            };
+            if crate::pack::is_indexed(existing)? != legacy {
                 return Ok(0);
             }
         }
 
-        let mut records = records.into_values().collect::<Vec<_>>();
-        records.sort_by_key(|record| (record.kind.tag(), record.hash));
-        let bytes = if legacy {
-            crate::pack::encode(&records)
-        } else {
-            crate::pack::encode_indexed(&records)
-        };
-        // The name is the record set, not the bytes written from it: a pack that
-        // was appended to holds the same records as one that was rewritten, and
-        // both have to be stored under the same name for "this pack is already
-        // here" to mean "these records are".
-        let pack = crate::pack::record_set_name(&records);
-        let path = packs_dir.join(format!("{}.pack", pack.to_hex()));
-        fs::create_dir_all(&packs_dir)?;
-        write_atomic(&path, &bytes, &self.tmp)?;
+        let count = records.len();
+        let published = self.publish_pack(records.into_values().collect(), legacy)?;
         for old in old_packs {
-            if old != path {
-                fs::remove_file(&old)?;
-                // The packs this one replaces are gone; an index cached under one
-                // of their paths holds the removed file open and can never be
-                // asked for again.
-                crate::pack::invalidate_pack(&old);
+            if old == published {
+                continue;
             }
+            fs::remove_file(&old)?;
+            // The packs this one replaces are gone; an index cached under one of
+            // their paths holds the removed file open and can never be asked for
+            // again.
+            crate::pack::invalidate_pack(&old);
         }
         for path in loose {
             fs::remove_file(path)?;
         }
-        Ok(records.len())
+        Ok(count)
     }
 
     /// Store a pack under the name the record set it holds earns.
@@ -2167,7 +2200,27 @@ impl Repository {
         Ok(())
     }
 
-    pub fn gc(&self) -> Result<usize> {
+    /// Delete every record no reference reaches, and answer what was removed.
+    ///
+    /// The records a repository holds are those its refs and its three tables
+    /// name, and everything those reach: a commit's history, the snapshot it
+    /// records, the objects that snapshot names, the objects those point at, and
+    /// the symbols all of them spell. What nothing reaches is garbage, wherever it
+    /// lives - a loose file or an entry inside a pack.
+    ///
+    /// Being stored is not the same as being reachable. A push publishes its
+    /// records before the ref transaction decides whether the branch may move, so
+    /// every refused push - a stale expectation, a non-fast-forward, a record the
+    /// server cannot read back - leaves a commit and the snapshot it uploaded that
+    /// no ref will ever name. So does a deleted branch or a rebase that dropped a
+    /// commit. Those are what this pass collects, which is why the roots are the
+    /// refs and not the commits that happen to be stored here.
+    ///
+    /// A transfer repacks after every push, so those records are in a pack by the
+    /// time anyone collects them: the pass therefore rewrites a pack whose records
+    /// are not all reachable, and what it drops from it is gone the same way a
+    /// loose file is. A pack that holds only reachable records is left alone.
+    pub fn gc(&self) -> Result<Collected> {
         // An operation saves its new objects and records before it publishes the
         // entries and refs that point at them, so a pass that collects everything
         // no reference points at must not run between those two steps. The
@@ -2176,57 +2229,195 @@ impl Repository {
         // holds it exclusively, so no producer can be halfway through when the
         // reachable set is computed and the files are deleted. Both tables are
         // held as well, because reachability is a statement about the tables and
-        // they must not change while it is computed. Readers are unaffected;
+        // they must not change while it is computed, and the refs lock covers the
+        // other root: a ref update is the step that makes a whole history
+        // reachable, and it is read here as one state. Readers are unaffected;
         // writers queue for one maintenance command.
         let _collection = self.collection_guard()?;
         let _index = self.lock_snapshot(SnapshotName::Index)?;
         let _worktree = self.lock_snapshot(SnapshotName::Worktree)?;
-        let mut reachable = HashSet::new();
+        let _refs = self.lock_refs()?;
+
+        let mut reachable = Reachable::default();
         let head = self.head_snapshot()?;
         let index = self.index_snapshot()?;
         let worktree = self.worktree_snapshot()?;
         for snapshot in [&head, index.as_ref(), worktree.as_ref()] {
-            for (_, hash) in snapshot.entries() {
-                reachable.insert(*hash);
+            for (qname, hash) in snapshot.entries() {
+                reachable.symbols.insert(qname.0);
+                reachable.objects.insert(*hash);
+            }
+        }
+
+        // A commit is reached through a ref, and then through its history: a
+        // branch is its commit and every parent that commit was built on.
+        let mut commits = refs_under(&self.dir, "refs")?
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .filter(|hash| !hash.is_zero())
+            .collect::<Vec<_>>();
+        while let Some(hash) = commits.pop() {
+            if !reachable.commits.insert(hash.0) {
+                continue;
+            }
+            // The chain is records uploaded by another end, so it is walked with
+            // the same bound a ref update uses: a commit whose parent leads back
+            // into itself would otherwise keep this pass - and the maintenance
+            // lock it holds - going for ever.
+            if reachable.commits.len() > MAX_ANCESTRY_DEPTH {
+                bail!("commit history is too deep");
+            }
+            let commit = self
+                .commits
+                .read(hash)
+                .with_context(|| format!("read commit {}", hash.to_hex()))?;
+            reachable.objects.insert(commit.root);
+            for (qname, object) in &commit.objects {
+                reachable.symbols.insert(qname.0);
+                reachable.objects.insert(*object);
+            }
+            if let Some(parent) = commit.parent {
+                commits.push(parent);
+            }
+        }
+
+        // The objects a commit or a table names are entry points, not the whole
+        // set: an object points at its children, whose qnames and text live in
+        // the symbol table.
+        let mut objects = reachable.objects.iter().copied().collect::<Vec<_>>();
+        while let Some(hash) = objects.pop() {
+            let Ok(object) = self.read(hash) else {
+                continue;
+            };
+            for reference in object.references() {
+                if reachable.objects.insert(reference) {
+                    objects.push(reference);
+                }
+            }
+            for symbol in object.symbols()? {
+                reachable.symbols.insert(symbol.0);
+            }
+        }
+
+        // The records this pass collects: what no reference reaches, plus - for
+        // symbols only - what those records name.
+        let (stored, packs) = self.stored_packs()?;
+        let mut garbage: HashSet<(PackKind, Hash32)> = HashSet::new();
+        for path in list_files(&self.dir.join("objects"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(hash) = Hash32::from_hex(name) else {
+                continue;
+            };
+            if !reachable.objects.contains(&ObjectHash(hash)) {
+                garbage.insert((PackKind::Object, hash));
             }
         }
         for path in list_files(&self.dir.join("commits"))? {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let Ok(hash) = CommitHash::from_hex(name) else {
+            let Ok(hash) = Hash32::from_hex(name) else {
                 continue;
             };
-            let commit = self.commits.read(hash)?;
-            reachable.insert(commit.root);
-            for (_, object) in commit.objects {
-                reachable.insert(object);
+            if !reachable.commits.contains(&hash) {
+                garbage.insert((PackKind::Commit, hash));
             }
         }
-        let mut queue = reachable.iter().copied().collect::<Vec<_>>();
-        while let Some(hash) = queue.pop() {
-            let Ok(object) = self.read(hash) else {
+        // A record inside a pack is garbage on the same terms as a loose file, and
+        // the pack that holds it cannot be asked which of its entries is which
+        // without decoding it: the two sets are read here, before anything is
+        // removed, so a record that lives in both is counted once.
+        for key in stored.keys().copied() {
+            if matches!(key.0, PackKind::Object | PackKind::Commit) && !reachable.holds(key) {
+                garbage.insert(key);
+            }
+        }
+
+        // A symbol record is collected with the records that name it. What a
+        // symbol is, is its text: a record that is gone cannot be read back, while
+        // a symbol nothing names is indistinguishable from one another operation
+        // has just interned and is about to name - [`Self::intern`] is also how a
+        // caller asks for a name it only wants to compare with, and the producers
+        // that store a name intern it before they take the maintenance lock. So a
+        // name no record carries is left alone, and the pass only removes the names
+        // of the records it is removing.
+        let mut named = HashSet::new();
+        for (kind, hash) in garbage.iter().copied().collect::<Vec<_>>() {
+            match kind {
+                PackKind::Object => {
+                    let Ok(object) = self.read(ObjectHash(hash)) else {
+                        continue;
+                    };
+                    for symbol in object.symbols()? {
+                        named.insert(symbol.0);
+                    }
+                }
+                PackKind::Commit => {
+                    let Ok(commit) = self.read_commit(CommitHash(hash)) else {
+                        continue;
+                    };
+                    for (qname, _) in &commit.objects {
+                        named.insert(qname.0);
+                    }
+                }
+                PackKind::Symbol | PackKind::Pack => {}
+            }
+        }
+        for hash in named {
+            if reachable.symbols.contains(&hash) {
                 continue;
-            };
-            for reference in object.references() {
-                if reachable.insert(reference) {
-                    queue.push(reference);
+            }
+            let key = (PackKind::Symbol, hash);
+            // A name that was never stored is not a record this pass removed.
+            if self.symbols.path(SymbolHash(hash)).is_file() || stored.contains_key(&key) {
+                garbage.insert(key);
+            }
+        }
+
+        for (directory, kind) in [
+            ("objects", PackKind::Object),
+            ("symbols", PackKind::Symbol),
+            ("commits", PackKind::Commit),
+        ] {
+            for path in list_files(&self.dir.join(directory))? {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Ok(hash) = Hash32::from_hex(name) else {
+                    continue;
+                };
+                if garbage.contains(&(kind, hash)) {
+                    fs::remove_file(&path)?;
                 }
             }
         }
-        let mut removed = 0;
-        for path in list_files(&self.dir.join("objects"))? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
+
+        // The packs are rewritten as the record set that is left, and the packs
+        // they replace are removed with the index read from them. A pack whose
+        // records all survive is left where it is.
+        let stored_count = stored.len();
+        let kept = stored
+            .into_iter()
+            .filter(|(key, _)| !garbage.contains(key))
+            .map(|(_, record)| record)
+            .collect::<Vec<_>>();
+        if kept.len() < stored_count {
+            let published = if kept.is_empty() {
+                None
+            } else {
+                Some(self.publish_pack(kept, false)?)
             };
-            let Ok(hash) = ObjectHash::from_hex(name) else {
-                continue;
-            };
-            if !reachable.contains(&hash) {
-                fs::remove_file(path)?;
-                removed += 1;
+            for path in packs {
+                if published.as_deref() == Some(path.as_path()) {
+                    continue;
+                }
+                fs::remove_file(&path)?;
+                crate::pack::invalidate_pack(&path);
             }
         }
+
         // Staging areas left by killed transfers are garbage of the same kind and
         // no other path looks at them; a live transfer keeps its lease, so it is
         // not touched here even though it holds no maintenance lock while it waits
@@ -2236,7 +2427,7 @@ impl Repository {
         // rewrite is the largest file one operation writes. A live writer holds its
         // file, so what is removed here is only what has no writer left.
         crate::util::sweep_temporary(&self.tmp)?;
-        Ok(removed)
+        Ok(Collected::from_records(&garbage))
     }
 
     /// The commit a ref names, or `None` when this repository has no such ref.
@@ -2408,8 +2599,9 @@ impl Repository {
     /// half-way - a killed client, a dropped connection, a bundle whose records
     /// failed to land - leaves the commit record, or the objects its snapshot is
     /// made of, missing. Moving the ref anyway makes the branch unusable: the
-    /// commit cannot be read, its objects cannot be shown, and [`Self::gc`] keeps
-    /// the commit as a reachable root, so nothing ever repairs it.
+    /// commit cannot be read, its objects cannot be shown, and [`Self::gc`] only
+    /// collects what no ref names: the ref is what makes this history reachable, so
+    /// the missing records would be kept as they are instead of collected.
     ///
     /// The records therefore have to be here, and readable, before the ref that
     /// makes them part of this repository moves; "a file is there" is not enough
@@ -2431,8 +2623,9 @@ impl Repository {
     /// whole history - [`Self::branch_record_files`] names the objects of every
     /// commit in it, and a client fails the whole fetch of the first one that is
     /// missing. Reading only the commit record of a parent would let a push whose
-    /// bundle was cut short move the ref onto a history no client can fetch, and
-    /// [`Self::gc`] keeps that history as reachable roots.
+    /// bundle was cut short move the ref onto a history no client can fetch - and a
+    /// history a ref names is reachable by definition, so [`Self::gc`] would keep
+    /// that one rather than collect it.
     ///
     /// What it walks is still a chain of records the other end uploaded, and a
     /// record's name need not match its content, so the walk is bounded: a hash
@@ -8480,11 +8673,21 @@ mod tests {
 
         let removed = repo.gc().unwrap();
         assert_eq!(
-            removed, 1,
+            removed.objects, 1,
             "gc collected exactly the object no reference points at"
         );
+        assert!(
+            removed.symbols >= 2,
+            "the qname and the name of the collected object are collected with it"
+        );
+        assert_eq!(removed.commits, 0, "nothing was committed here");
         assert!(repo.read(abandoned).is_err());
         assert!(repo.find_by_qname("requirement/story").is_ok());
+        assert_eq!(
+            repo.resolve(SymbolHash::of("requirement/story")).unwrap(),
+            "requirement/story",
+            "the names of what is still reachable are readable"
+        );
     }
 
     /// A repository written by an older version converges to the cacheable
@@ -9021,6 +9224,197 @@ mod tests {
         let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
         let bytes = repo.record_bytes(&relative).unwrap().unwrap();
         assert!(bytes.starts_with(b"DSO2"));
+    }
+
+    /// `repack --legacy` asks for the records in the v1 format, for a server that
+    /// cannot read an indexed pack. The state a clone, a push or a plain
+    /// `arche repack` leaves behind is exactly one indexed pack and no loose
+    /// records, and that was the state the command did nothing on: the pass read
+    /// "this pack is already indexed" as "there is nothing to do", printed
+    /// `packed 0 records` and left the v2 pack where it was.
+    #[test]
+    fn repack_legacy_rewrites_a_pack_that_is_indexed() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("one").unwrap();
+        assert!(repo.repack().unwrap() > 0);
+        let packs = repo.pack_files().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert!(crate::pack::is_indexed(&packs[0]).unwrap());
+
+        let packed = repo.repack_legacy().unwrap();
+        assert!(
+            packed > 0,
+            "the same records are written in the other format"
+        );
+        let packs = repo.pack_files().unwrap();
+        assert_eq!(packs.len(), 1, "the pack that was replaced is gone");
+        assert!(
+            !crate::pack::is_indexed(&packs[0]).unwrap(),
+            "the pack is written in the format a server that cannot read v2 reads"
+        );
+        let records = crate::pack::decode(&fs::read(&packs[0]).unwrap()).unwrap();
+        assert!(!records.is_empty(), "the pack still holds the records");
+        let hash = repo.find_by_qname("technical/one").unwrap();
+        assert!(repo.read(hash).is_ok(), "the records are readable from it");
+    }
+
+    /// The other side of the same check: a pack already written in the format the
+    /// call asks for is left alone, so `repack` and `repack --legacy` both stay
+    /// idempotent.
+    #[test]
+    fn repack_leaves_a_pack_that_already_has_the_format_it_asks_for() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("one").unwrap();
+        assert!(repo.repack().unwrap() > 0);
+        assert_eq!(
+            repo.repack().unwrap(),
+            0,
+            "an indexed pack is what a repack writes"
+        );
+
+        assert!(repo.repack_legacy().unwrap() > 0);
+        assert_eq!(
+            repo.repack_legacy().unwrap(),
+            0,
+            "a v1 pack is what a legacy repack writes"
+        );
+        assert!(
+            repo.repack().unwrap() > 0,
+            "and the other format is rewritten"
+        );
+    }
+
+    /// What a push publishes before the ref transaction is asked whether the branch
+    /// may move: a commit and the snapshot it carries, with no ref naming either.
+    /// A refused push - a stale expectation, a non-fast-forward, a record the
+    /// server cannot read back - leaves exactly this behind.
+    fn an_upload_no_ref_names(repo: &Repository) -> Result<(CommitHash, ObjectHash)> {
+        let head = repo.head()?;
+        let qname = repo.intern("requirement/story/refused")?;
+        let object = repo.save_object(&Object::ObjectList(ObjectList {
+            qname,
+            name: repo.intern("refused")?,
+            parent: repo.intern("requirement/story")?,
+            items: Vec::new(),
+        }))?;
+        let mut snapshot = Snapshot::from_entries(head.objects.clone());
+        snapshot.insert(qname, object);
+        let commit = Commit {
+            parent: Some(repo.head_commit()?),
+            root: head.root,
+            message: "a push the server refused".to_owned(),
+            author: "client".to_owned(),
+            timestamp: 1,
+            objects: snapshot.entries().to_vec(),
+        };
+        let hash = repo.commits.write(&commit)?;
+        Ok((hash, object))
+    }
+
+    /// A commit is reachable from a ref, not from being stored here. A refused push
+    /// leaves a commit and the snapshot it uploaded behind with no ref naming them,
+    /// and while every stored commit was a root the pass collected nothing of it: a
+    /// shared server kept one full design snapshot per refused push, for ever.
+    #[test]
+    fn gc_collects_an_upload_no_ref_names() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+        assert!(repo.read_commit(commit).is_ok());
+        assert!(repo.read(object).is_ok());
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed.commits, 1, "the refused commit is collected");
+        assert!(removed.objects >= 1, "and the snapshot it carried");
+        assert!(removed.symbols >= 1, "and the names those records carry");
+        assert!(repo.read_commit(commit).is_err());
+        assert!(repo.read(object).is_err());
+        // What the refs name is untouched.
+        assert!(repo.log().is_ok());
+        assert!(repo.find_by_qname("requirement/story").is_ok());
+    }
+
+    /// A transfer repacks after every push, so on a shared server those records are
+    /// inside a pack by the time anyone collects them, where a file name cannot
+    /// tell them apart from the live ones. A pass that only removed loose files
+    /// reported `removed 0` there while the snapshot stayed on disk.
+    #[test]
+    fn gc_collects_an_upload_a_pack_holds() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+        assert!(repo.repack().unwrap() > 0);
+        assert!(
+            list_files(&repo.dir.join("objects")).unwrap().is_empty(),
+            "the repack moved every record into the pack"
+        );
+        assert!(
+            repo.read_commit(commit).is_ok(),
+            "the refused commit is in the pack"
+        );
+        let pack = repo.pack_files().unwrap().remove(0);
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed.commits, 1, "the refused commit is collected");
+        assert!(removed.objects >= 1, "and the snapshot it carried");
+        assert!(repo.read_commit(commit).is_err());
+        assert!(repo.read(object).is_err());
+        // The pack was rewritten as the record set that is left, under the name
+        // that set earns, and the branch is still read from it.
+        let packs = repo.pack_files().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_ne!(
+            packs[0], pack,
+            "the pack holds other records, so it is a different file"
+        );
+        assert!(repo.log().is_ok());
+        let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
+        for (_, object) in &head.objects {
+            repo.read(*object).unwrap();
+        }
+        // The pack it wrote holds only reachable records, so a second pass finds
+        // nothing left to do.
+        assert_eq!(repo.gc().unwrap(), Collected::default());
+    }
+
+    /// Refs are the roots, not the commits that are stored: a branch and the
+    /// history it was built on survive a pass, including a commit another branch
+    /// names.
+    #[test]
+    fn gc_keeps_every_commit_a_ref_names() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.branch_create("side").unwrap();
+        let side = repo.head_commit().unwrap();
+        repo.create_technical_system("kept").unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("keep it", false).unwrap();
+        assert_ne!(head, side);
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed.commits, 0, "every commit is on a branch");
+        assert_eq!(removed.objects, 0, "and every object is on a commit");
+        assert!(repo.read_commit(head).is_ok());
+        assert!(repo.read_commit(side).is_ok());
+        assert_eq!(repo.log().unwrap().len(), 2);
+    }
+
+    /// A name no record carries is not collected on its own: [`Repository::intern`]
+    /// is also how a caller asks for the hash of a name it only compares with, and
+    /// a producer interns the names of an object before it takes the maintenance
+    /// lock, so "stored but not named" is a state another operation can be in. What
+    /// the pass removes is the names of the records it removes.
+    #[test]
+    fn gc_leaves_a_name_no_record_carries() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let stray = repo.intern("a-name-no-object-carries").unwrap();
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed.symbols, 0);
+        assert_eq!(repo.resolve(stray).unwrap(), "a-name-no-object-carries");
     }
 
     #[test]

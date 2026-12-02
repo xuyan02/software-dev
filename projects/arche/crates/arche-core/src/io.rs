@@ -280,6 +280,85 @@ fn collect_legacy_topics(
     Ok(())
 }
 
+/// An [`OutputObject`] that keeps the symbol fields of a record and drops the
+/// rest.
+///
+/// What an object names is decided by the code that writes its record, so that is
+/// the code that enumerates its symbol fields: the sink is written by the same
+/// `save` implementations that write the file, and can therefore not name a
+/// different set than the record holds.
+struct SymbolSink {
+    kind: ObjectKind,
+    symbols: Vec<SymbolHash>,
+}
+
+impl SymbolSink {
+    fn new(kind: ObjectKind) -> Self {
+        Self {
+            kind,
+            symbols: Vec::new(),
+        }
+    }
+
+    fn into_symbols(self) -> Vec<SymbolHash> {
+        self.symbols
+    }
+}
+
+impl OutputObject for SymbolSink {
+    fn version(&self) -> u8 {
+        object_version(self.kind)
+    }
+
+    fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+
+    fn u8(&mut self, _value: u8) {}
+
+    fn u16(&mut self, _value: u16) {}
+
+    fn u32(&mut self, _value: u32) {}
+
+    fn u64(&mut self, _value: u64) {}
+
+    fn u128(&mut self, _value: u128) {}
+
+    fn i8(&mut self, _value: i8) {}
+
+    fn i16(&mut self, _value: i16) {}
+
+    fn i32(&mut self, _value: i32) {}
+
+    fn i64(&mut self, _value: i64) {}
+
+    fn i128(&mut self, _value: i128) {}
+
+    fn f32(&mut self, _value: f32) {}
+
+    fn f64(&mut self, _value: f64) {}
+
+    fn hash(&mut self, _value: Hash32) {}
+
+    fn object(&mut self, _value: ObjectHash) {}
+
+    fn text(&mut self, _value: &str) {}
+
+    fn objects(&mut self, _values: &[ObjectHash]) {}
+
+    fn symbol(&mut self, value: SymbolHash) {
+        self.symbols.push(value);
+    }
+
+    fn symbols(&mut self, values: &[SymbolHash]) {
+        self.symbols.extend_from_slice(values);
+    }
+
+    fn commit(self: Box<Self>, _hash: ObjectHash) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl Object {
     pub fn load(store: &dyn Store, hash: ObjectHash) -> Result<Self> {
         let mut input = store.open_object(hash)?;
@@ -345,60 +424,84 @@ impl Object {
 
     pub fn save(&mut self, store: &dyn Store) -> Result<ObjectHash> {
         let mut output = store.create_object(object_version(self.kind()), self.kind())?;
-        let object_hash = match self {
-            Self::TechnicalRoot(value) => value.save(output.as_mut())?,
-            Self::RequirementRoot(value) => value.save(output.as_mut())?,
-            Self::ConceptDirectory(value) => value.save(output.as_mut())?,
-            Self::TechnicalSystem(value) => value.save(output.as_mut())?,
-            Self::TechnicalModule(value) => value.save(output.as_mut())?,
-            Self::Root(value) => value.save(output.as_mut())?,
-            Self::ObjectList(value) => value.save(output.as_mut())?,
-            Self::DocumentText(value) => value.save(output.as_mut())?,
-            Self::DocumentList(value) => value.save(output.as_mut())?,
-            Self::DocumentParagraphList(value) => value.save(output.as_mut())?,
-            Self::DocumentTopic(value) => value.save(output.as_mut())?,
-            Self::DocumentCode(value) => value.save(output.as_mut())?,
-            Self::DocumentMermaid(value) => value.save(output.as_mut())?,
-            Self::DocumentHtml(value) => value.save(output.as_mut())?,
-            Self::DocumentImage(value) => value.save(output.as_mut())?,
-            Self::Concept(value) => value.save(output.as_mut())?,
-            Self::RequirementUser(value) => value.save(output.as_mut())?,
-            Self::RequirementStory(value) => value.save(output.as_mut())?,
-            Self::RequirementSystem(value) => value.save(output.as_mut())?,
-            Self::RequirementModule(value) => value.save(output.as_mut())?,
-            Self::RequirementFunction(value) => value.save(output.as_mut())?,
-            Self::TechnicalDirectory(value) => value.save(output.as_mut())?,
-            Self::TechnicalFile(value) => value.save(output.as_mut())?,
-            Self::TechnicalLayer(value) => value.save(output.as_mut())?,
-            Self::TechnicalNamespace(value) => value.save(output.as_mut())?,
-            Self::TechnicalClass(value) => value.save(output.as_mut())?,
-            Self::TechnicalStruct(value) => value.save(output.as_mut())?,
-            Self::TechnicalEnum(value) => value.save(output.as_mut())?,
-            Self::TechnicalInterface(value) => value.save(output.as_mut())?,
-            Self::TechnicalMethod(value) => value.save(output.as_mut())?,
-            Self::TechnicalFunction(value) => value.save(output.as_mut())?,
-            Self::TechnicalMixin(value) => value.save(output.as_mut())?,
-            Self::TechnicalPart(value) => value.save(output.as_mut())?,
-            Self::TechnicalVariable(value) => value.save(output.as_mut())?,
-            Self::TechnicalConstant(value) => value.save(output.as_mut())?,
-            Self::TechnicalMember(value) => value.save(output.as_mut())?,
-            Self::TechnicalProperty(value) => value.save(output.as_mut())?,
-            Self::TechnicalEnumValue(value) => value.save(output.as_mut())?,
-            Self::TechnicalArgument(value) => value.save(output.as_mut())?,
-            Self::TechnicalReturnValue(value) => value.save(output.as_mut())?,
-            Self::ProjectRoot(value) => value.save(output.as_mut())?,
-            Self::ProjectDocument(value) => value.save(output.as_mut())?,
-            Self::InteractionRoot(value) => value.save(output.as_mut())?,
-            Self::InteractionSystemRoot(value) => value.save(output.as_mut())?,
-            Self::InteractionFlowRoot(value) => value.save(output.as_mut())?,
-            Self::InteractionSystem(value) => value.save(output.as_mut())?,
-            Self::InteractionElement(value) => value.save(output.as_mut())?,
-            Self::InteractionFlow(value) => value.save(output.as_mut())?,
-            Self::InteractionFlowDirectory(value) => value.save(output.as_mut())?,
-        };
-        let hash = ObjectHash(object_hash);
+        let hash = ObjectHash(self.write(output.as_mut())?);
         output.commit(hash)?;
         Ok(hash)
+    }
+
+    /// Write the record fields of this object through `output`, and answer the
+    /// hash they earn at the version the output states.
+    ///
+    /// [`Self::save`] is this plus a store to publish into. A caller that wants
+    /// what the record holds without storing it - the collection pass reading out
+    /// the symbol fields - brings an output of its own.
+    pub fn write(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        Ok(match self {
+            Self::TechnicalRoot(value) => value.save(output)?,
+            Self::RequirementRoot(value) => value.save(output)?,
+            Self::ConceptDirectory(value) => value.save(output)?,
+            Self::TechnicalSystem(value) => value.save(output)?,
+            Self::TechnicalModule(value) => value.save(output)?,
+            Self::Root(value) => value.save(output)?,
+            Self::ObjectList(value) => value.save(output)?,
+            Self::DocumentText(value) => value.save(output)?,
+            Self::DocumentList(value) => value.save(output)?,
+            Self::DocumentParagraphList(value) => value.save(output)?,
+            Self::DocumentTopic(value) => value.save(output)?,
+            Self::DocumentCode(value) => value.save(output)?,
+            Self::DocumentMermaid(value) => value.save(output)?,
+            Self::DocumentHtml(value) => value.save(output)?,
+            Self::DocumentImage(value) => value.save(output)?,
+            Self::Concept(value) => value.save(output)?,
+            Self::RequirementUser(value) => value.save(output)?,
+            Self::RequirementStory(value) => value.save(output)?,
+            Self::RequirementSystem(value) => value.save(output)?,
+            Self::RequirementModule(value) => value.save(output)?,
+            Self::RequirementFunction(value) => value.save(output)?,
+            Self::TechnicalDirectory(value) => value.save(output)?,
+            Self::TechnicalFile(value) => value.save(output)?,
+            Self::TechnicalLayer(value) => value.save(output)?,
+            Self::TechnicalNamespace(value) => value.save(output)?,
+            Self::TechnicalClass(value) => value.save(output)?,
+            Self::TechnicalStruct(value) => value.save(output)?,
+            Self::TechnicalEnum(value) => value.save(output)?,
+            Self::TechnicalInterface(value) => value.save(output)?,
+            Self::TechnicalMethod(value) => value.save(output)?,
+            Self::TechnicalFunction(value) => value.save(output)?,
+            Self::TechnicalMixin(value) => value.save(output)?,
+            Self::TechnicalPart(value) => value.save(output)?,
+            Self::TechnicalVariable(value) => value.save(output)?,
+            Self::TechnicalConstant(value) => value.save(output)?,
+            Self::TechnicalMember(value) => value.save(output)?,
+            Self::TechnicalProperty(value) => value.save(output)?,
+            Self::TechnicalEnumValue(value) => value.save(output)?,
+            Self::TechnicalArgument(value) => value.save(output)?,
+            Self::TechnicalReturnValue(value) => value.save(output)?,
+            Self::ProjectRoot(value) => value.save(output)?,
+            Self::ProjectDocument(value) => value.save(output)?,
+            Self::InteractionRoot(value) => value.save(output)?,
+            Self::InteractionSystemRoot(value) => value.save(output)?,
+            Self::InteractionFlowRoot(value) => value.save(output)?,
+            Self::InteractionSystem(value) => value.save(output)?,
+            Self::InteractionElement(value) => value.save(output)?,
+            Self::InteractionFlow(value) => value.save(output)?,
+            Self::InteractionFlowDirectory(value) => value.save(output)?,
+        })
+    }
+
+    /// The symbol records this object's own record names: its qname and every
+    /// other symbol field it stores.
+    ///
+    /// The fields are read out of the record instead of being listed here: what
+    /// an object names is what its record writes, so a symbol field added to an
+    /// object is collected without this having to be kept in step with the
+    /// format. A symbol no record names cannot be reached from the object graph,
+    /// which is what [`crate::Repository::gc`] collects.
+    pub fn symbols(&self) -> Result<Vec<SymbolHash>> {
+        let mut sink = SymbolSink::new(self.kind());
+        let mut copy = self.clone();
+        copy.write(&mut sink)?;
+        Ok(sink.into_symbols())
     }
 
     pub fn compute_object_hash(&self) -> Hash32 {

@@ -1358,7 +1358,10 @@ fn main() -> Result<()> {
         Command::Gc => {
             let repo = Repository::open(".")?;
             let removed = repo.gc()?;
-            println!("removed {removed} unreachable objects");
+            println!(
+                "removed {} unreachable objects, {} symbols, {} commits",
+                removed.objects, removed.symbols, removed.commits
+            );
         }
         Command::Repack { legacy } => {
             let repo = Repository::open(".")?;
