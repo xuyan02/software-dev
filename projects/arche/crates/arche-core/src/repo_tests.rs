@@ -1439,6 +1439,70 @@ fn pack_arrivals_keeps_a_repository_of_legacy_packs_legacy() {
     assert!(repo.find_by_qname("technical/one").is_ok());
 }
 
+/// A transfer between two directories copies record trees file by file, and an object, a
+/// symbol and a commit survive that: a record is stored under the hash of its content, so
+/// the file that arrived under a name is that record. A pack is the exception - its format
+/// is the format of the repository that holds it - so a pack copied byte for byte from a
+/// repository prepared the other way would leave the receiving repository with a record it
+/// cannot serve, while the transfer reports success. It is published the way an arriving
+/// pack is published: in this repository's format, under the name its records earn.
+#[test]
+fn a_pack_of_another_repository_is_published_in_this_ones_format() {
+    // The sending repository holds the current (indexed) format, and the record it carries
+    // is one this test looks for in the other repository afterwards.
+    let local_dir = TempDir::new().unwrap();
+    let local = Repository::init(local_dir.path()).unwrap();
+    local.create_technical_system("one").unwrap();
+    assert!(local.pack_arrivals().unwrap() > 0);
+    assert!(
+        local
+            .pack_files()
+            .unwrap()
+            .iter()
+            .all(|path| crate::pack::is_indexed(path).unwrap()),
+        "the sending repository is not in the format this test starts from"
+    );
+    let carried = local.find_by_qname("technical/one").unwrap();
+
+    // The receiving repository is prepared for a server that reads only the v1 pack.
+    let remote_dir = TempDir::new().unwrap();
+    let remote = Repository::init(remote_dir.path()).unwrap();
+    remote.create_technical_system("remote").unwrap();
+    assert!(remote.repack_legacy().unwrap() > 0);
+    let held = remote.pack_files().unwrap();
+    assert!(
+        held.iter()
+            .all(|path| !crate::pack::is_indexed(path).unwrap())
+    );
+
+    assert!(remote.publish_packs_of(&local).unwrap() > 0);
+
+    assert!(
+        remote.has_record(PackKind::Object, carried.0).unwrap(),
+        "the records of the arriving pack are not served by the repository that took it"
+    );
+    assert!(
+        remote
+            .pack_files()
+            .unwrap()
+            .iter()
+            .all(|path| !crate::pack::is_indexed(path).unwrap()),
+        "a pack arrived in the other format and became a record this repository cannot serve"
+    );
+    assert!(
+        held.iter().all(|path| path.is_file()),
+        "the pack the repository already held was replaced by the arrival"
+    );
+    assert!(
+        local
+            .pack_files()
+            .unwrap()
+            .iter()
+            .all(|path| crate::pack::is_indexed(path).unwrap()),
+        "the transfer converted the sending repository instead of the arriving pack"
+    );
+}
+
 /// The fold is part of the same rule: a set that grows past `MAX_PACKS` is folded into one
 /// pack in the format the set was in, so a repository prepared for a server that cannot read
 /// the indexed pack stays one that server can read however long it is pushed to.

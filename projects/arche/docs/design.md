@@ -1399,6 +1399,13 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
     （`pack::write_in_format` 只搬记录段、补上或去掉尾部索引，不把整包读进内存），v1 与 v2 之间
     的转换发生在发布这一步，被写的是这次带来的那个 pack，仓库的格式不变；因此发送方准备的格式
     不会变成这个仓库的格式，仓库里也不会多出一个自己读不了的 pack，而 push 照常成功；
+  - 同机（本地路径）transport 的判据相同，它是同一个能力的第三个入口：记录树逐棵复制（record 的
+    文件名就是内容哈希，复制就是传输），但 pack 不按字节复制（`Repository::publish_packs_of`）——
+    它进入接收仓库的 staging area，走与「到达的 pack」相同的发布路径（校验形状、按记录集哈希
+    命名、写成本仓库的格式）。把一个用 `arche repack --legacy` 准备好的仓库当本地远端来
+    push / fetch / clone，因此不会把 v2 pack 复制进去（那会让它为只读得懂 v1 的服务端整体不可用，
+    而传输照常报成功），源仓库的格式也不会被这次传输改变；接收仓库已有的 pack 不读、不重写，
+    复制代价仍然是两端之差；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，
@@ -1546,7 +1553,8 @@ POST /<repo>/push
 指向同一个仓库——不这样，`/a%20b/refs` 会被读成仓库 `a`，静默地读写另一个仓库。解码后仍不是一个
 路径段（`/`、`..`、控制字符）或百分号编码本身不合法时回 `400`：那是请求的错，客户端才不会把
 「这个名字不行」读成「服务端坏了」。`GET /repos` 反过来只列出能读的目录：名字不是一个路径段的
-不列，被终止的 `arche init` / `arche clone` 留下的未完成初始化（`.arche` 里还有 `init.lock`，
+不列，名字不能无损转成 UTF-8 的不列（路径段解码到 UTF-8，这种名字没有任何请求能拼出来），被终止
+的 `arche init` / `arche clone` 留下的未完成初始化（`.arche` 里还有 `init.lock`，
 `Repository::open` 会拒绝）也不列——列举出来的名字必须都能用，否则列表里的仓库每个请求都失败。
 
 全量记录清单按页返回：`GET /<repo>/files?after=<cursor>`（`after=` 为空是第一页），

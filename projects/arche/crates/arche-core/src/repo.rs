@@ -2049,6 +2049,67 @@ impl Repository {
         crate::maintenance::discard(&self.dir, id)
     }
 
+    /// Publish the packs another repository holds into this one, in this repository's
+    /// format.
+    ///
+    /// A transfer between two directories copies record trees file by file, and that is
+    /// the whole transfer for an object, a symbol and a commit: a record is stored under
+    /// the hash of its content, so the file that arrived under a name *is* that record,
+    /// and which repository copied it says nothing about it.
+    ///
+    /// A pack is the one record where that holds for what it carries and not for the
+    /// file: its format is the repository's ([`Self::writes_legacy`]), and only the two
+    /// `repack` forms change it. A pack copied byte for byte from a repository prepared
+    /// the other way therefore adds a record this repository cannot serve - and the
+    /// transfer that carried it reports success. So a pack is not copied here: it is
+    /// staged and published the way a pack that arrived over a transport is published
+    /// ([`Self::publish_incoming`]), which stores the record set under the name it earns
+    /// and writes it in the format this repository holds.
+    ///
+    /// Nothing is carried for a pack this repository already holds: a pack is stored
+    /// under the hash of the record set inside it ([`Self::publish_pack`],
+    /// [`Self::name_pack`]), so the file that name spells is that record set. Reading the
+    /// name is reading the pack's index, not its records
+    /// ([`crate::pack::stored_name`]) - the cost of a transfer stays the size of what the
+    /// two ends differ by.
+    ///
+    /// Returns how many records were published.
+    pub fn publish_packs_of(&self, source: &Repository) -> Result<usize> {
+        if self.dir == source.dir {
+            // One repository publishing its own packs would move them through its own
+            // staging area and back; a transfer from a repository to itself has carried
+            // nothing either way.
+            return Ok(0);
+        }
+        let held = self.dir.join("packs");
+        let mut arriving = Vec::new();
+        for path in source.pack_files()? {
+            let name = crate::pack::stored_name(&path)
+                .with_context(|| format!("read the record set {} holds", path.display()))?;
+            if !held.join(format!("{}.pack", name.to_hex())).is_file() {
+                arriving.push(path);
+            }
+        }
+        if arriving.is_empty() {
+            return Ok(0);
+        }
+        // A staging area of its own, leased like a fetch's: publishing moves the copy the
+        // transfer wrote and leaves nothing behind for a reader to find in the record
+        // trees before it is checked ([`Self::publish_incoming`]).
+        let (id, _lease) = self.lease_incoming_session(TRANSFER_SESSION_PREFIX)?;
+        let area = self.incoming_path(&id)?.join("packs");
+        fs::create_dir_all(&area).with_context(|| format!("create {}", area.display()))?;
+        for path in &arriving {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let target = area.join(name);
+            fs::copy(path, &target)
+                .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
+        }
+        self.publish_incoming(&id)
+    }
+
     /// Gather loose object, symbol and commit records without touching packs.
     fn collect_loose_records(&self) -> Result<(Vec<PackRecord>, Vec<std::path::PathBuf>)> {
         let mut records = Vec::new();

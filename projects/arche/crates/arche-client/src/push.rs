@@ -20,9 +20,9 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         // reachable moves last, so a collection pass on the remote must not run
         // until the whole push is done: see `Repository::write_guard`.
         let _records = remote.write_guard()?;
-        for name in ["objects", "symbols", "commits", "packs"] {
-            copy_tree(&repo.dir().join(name), &remote.dir().join(name))?;
-        }
+        // The record trees are copied, and a pack is published in the remote's own format
+        // rather than copied: see [`copy_record_trees`].
+        copy_record_trees(repo, &remote)?;
         // The trees were copied by hand: no store of the remote saw these records
         // arrive, so the remote says so itself, or a listing computed before the push
         // stays the answer for it (`Repository::records_changed`).
@@ -223,7 +223,7 @@ fn record_pushed_branch_locked(repo: &Repository, branch: &str, tip: CommitHash)
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
 }
 
-use crate::local::copy_tree;
+use crate::local::copy_record_trees;
 use crate::local::repack_quiet;
 use crate::transport::http::http_push;
 use crate::transport::is_http;

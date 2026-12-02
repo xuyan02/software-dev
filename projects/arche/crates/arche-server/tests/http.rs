@@ -1193,6 +1193,39 @@ fn a_repository_listing_names_one_repository_per_line() {
     );
 }
 
+/// A repository name the listing cannot spell is not a repository any request opens: the
+/// first segment of a request path is decoded to UTF-8, so a directory whose name is not
+/// UTF-8 cannot be named by a request at all. Naming it after replacing its bytes with
+/// U+FFFD (`to_string_lossy`) would offer a repository that answers `500` to every request
+/// for it - "this name is not here" dressed up as a broken server - so the listing leaves it
+/// out instead.
+#[cfg(unix)]
+#[test]
+fn a_repository_listing_leaves_out_a_name_no_request_can_spell() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    // A name a filesystem accepts and this protocol cannot carry: no percent-encoded path
+    // segment decodes to it, because the decoder answers UTF-8.
+    let odd = root.path().join(OsStr::from_bytes(b"caf\xe9"));
+    Repository::init(&odd).unwrap();
+    assert!(
+        odd.join(".arche").is_dir(),
+        "the repository with the odd name is not there"
+    );
+    let address = serve(&root);
+
+    let (status, body) = request_with_body(address, "GET", "/repos", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "project",
+        "the listing named a repository no request can address"
+    );
+}
+
 /// The name a request path carries is decoded the way the `?name=` of `POST /repos` is, so
 /// what one creates is what the other addresses. A space and a `?` travel as `%20` and `%3F`
 /// in a path - a segment read as it stands would name the repository before the character, a

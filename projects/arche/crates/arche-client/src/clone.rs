@@ -222,9 +222,9 @@ pub fn clone_from(
     // Same window as a fetch: the trees are copied before the refs and the
     // index/worktree that make the records reachable are published.
     let _records = repo.write_guard()?;
-    for name in ["objects", "symbols", "commits", "packs"] {
-        copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
-    }
+    // The record trees are copied, and the remote's packs are published in this
+    // repository's own format rather than copied: see [`copy_record_trees`].
+    copy_record_trees(&remote, &repo)?;
     // Copied by hand, so the record set of this repository changed without a store
     // writing anything: see [`Repository::records_changed`].
     repo.records_changed()?;
@@ -262,7 +262,7 @@ pub fn clone_from(
 }
 
 use crate::fetch::complete_every_branch;
-use crate::local::copy_tree;
+use crate::local::copy_record_trees;
 use crate::local::repack_quiet;
 use crate::transport::http::http_fetch;
 use crate::transport::is_http;

@@ -84,6 +84,12 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
 /// name is a prefix of it. Refusing the characters a path cannot carry instead would put
 /// those names out of reach of the query parameter that accepts them, which is the
 /// disagreement this rule exists to prevent.
+///
+/// What a request carries is UTF-8, so a directory whose name is not UTF-8 is not a name
+/// this rule can judge and not one any request addresses: [`decode_query_value`] answers
+/// `None` for a segment that is not UTF-8, and replacing those bytes to judge them would
+/// judge a different name. The server's repository listing therefore leaves such a
+/// directory out rather than naming it after the replacement.
 pub fn validate_repository_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."

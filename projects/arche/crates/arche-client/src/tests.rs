@@ -438,6 +438,73 @@ fn a_local_push_records_the_tip_it_left_on_the_remote() {
     push(&repo, false).unwrap();
 }
 
+/// A push from a local path copies record trees, and a pack is the one file it must not
+/// copy: the pack's format belongs to the repository that holds it, so a workspace holding
+/// the current (indexed) packs pushing into a repository prepared with
+/// `arche repack --legacy` would leave that repository with a v2 pack its server cannot read,
+/// while the push reports success. What the push carries is published in the remote's format
+/// instead.
+#[test]
+fn a_local_push_writes_the_packs_it_carries_in_the_remotes_format() {
+    use tempfile::TempDir;
+
+    fn packs_of(repo: &Repository) -> Vec<PathBuf> {
+        let dir = repo.dir().join("packs");
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    let remote_dir = TempDir::new().unwrap();
+    let remote = Repository::init(remote_dir.path()).unwrap();
+    remote.create_technical_system("app").unwrap();
+    remote.add_all().unwrap();
+    remote.commit_index("init", true).unwrap();
+    // The remote is prepared for a server that cannot read the indexed pack.
+    assert!(remote.repack_legacy().unwrap() > 0);
+
+    let workspace = TempDir::new().unwrap();
+    let repo = clone_from(
+        remote_dir.path().to_str().unwrap(),
+        workspace.path().join("clone"),
+        Some("main"),
+    )
+    .unwrap();
+    // A clone holds the current format itself: a repository's packs are its own format, and
+    // reading a repository prepared the other way does not convert the reader either.
+    assert!(
+        packs_of(&repo)
+            .iter()
+            .all(|path| arche_core::pack::is_indexed(path).unwrap()),
+        "the clone was not written in the current format"
+    );
+
+    repo.create_technical_system("main").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("init", true).unwrap();
+    push(&repo, false).unwrap();
+
+    assert_eq!(
+        remote.ref_hash("refs/heads/main").unwrap(),
+        Some(head),
+        "the push did not move the remote branch"
+    );
+    let packs = packs_of(&remote);
+    assert!(!packs.is_empty());
+    assert!(
+        packs
+            .iter()
+            .all(|path| !arche_core::pack::is_indexed(path).unwrap()),
+        "the push carried the workspace's pack format onto a remote prepared for v1"
+    );
+    let carried = repo.find_by_qname("technical/main").unwrap();
+    assert!(
+        remote.has_record(PackKind::Object, carried.0).unwrap(),
+        "the object the push carried is not served by the remote"
+    );
+}
+
 /// The tip a push records is another answer about the remote's branch set, so it is
 /// written in the same step a transfer applies a listing: a lock held by a transfer
 /// from reading the refs to writing them keeps the push waiting, instead of letting

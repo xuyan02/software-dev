@@ -637,9 +637,9 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // the refs that make them reachable move after the last one, so a
         // concurrent collection pass has to wait: see `Repository::write_guard`.
         let _records = repo.write_guard()?;
-        for name in ["objects", "symbols", "commits", "packs"] {
-            copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
-        }
+        // The record trees are copied, and a pack is published in this repository's own
+        // format rather than copied: see [`copy_record_trees`].
+        copy_record_trees(&remote, repo)?;
         // The trees were copied by hand, so no store saw the records arrive: a
         // listing computed before this transfer would otherwise stay the answer for
         // this repository (`Repository::records_changed`).
@@ -1054,7 +1054,7 @@ pub(crate) fn fetch_over(
     })
 }
 
-use crate::local::copy_tree;
+use crate::local::copy_record_trees;
 use crate::local::local_record_exists;
 use crate::local::repack_quiet;
 use crate::progress::Progress;

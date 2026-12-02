@@ -539,7 +539,19 @@ pub(crate) fn route(
                 // not a repository a client may clone from or push to, and naming it here
                 // would offer a repository that cannot be used. The next `arche init`
                 // there fills it, and it is listed from then on.
-                let name = entry.file_name().to_string_lossy().to_string();
+                //
+                // The name has to be one a request can spell as well: the first segment
+                // of a request path is decoded to UTF-8 (`decode_query_value`), so a
+                // directory whose name is not UTF-8 is one no request addresses, and
+                // replacing its bytes with U+FFFD (`to_string_lossy`) would list a name
+                // that opens nothing - the request for it reaches `Repository::open` with
+                // a directory that is not there and answers `500`. Such a name is left
+                // out, like a name that is not one path segment.
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                let name = name.to_owned();
                 if validate_repository_name(&name).is_ok()
                     && !is_unfinished_initialisation(&entry.path())
                 {
