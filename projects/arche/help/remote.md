@@ -52,7 +52,10 @@ pull：
 
   - 先 fetch，然后把当前分支直接指向 origin/<branch>；
   - 丢弃本地分支提交、index 和 worktree 的改动；
-  - 用于准备阶段：pull 失败时强制回到远程状态。
+  - 用于准备阶段：pull 失败时强制回到远程状态；
+  - 远端已经删掉当前分支（Foundry 每次合并后都会删）时没有可回到的远程状态：
+    命令成功返回并提示是哪个分支，本地分支、index 和 worktree 保持不变，
+    需要重新上远端时用 `arche push`。
 
 手动 rebase：
 

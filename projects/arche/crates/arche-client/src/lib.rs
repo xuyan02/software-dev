@@ -16,7 +16,7 @@ use arche_core::protocol::{
     BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, record_files,
     valid_record_path, validate_branch_name,
 };
-use arche_core::repo::{MAX_ANCESTRY_DEPTH, TRANSFER_SESSION_PREFIX};
+use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::snapshot::Snapshot;
 use arche_core::util::FileLock;
 use arche_core::{CommitHash, Hash32, ObjectHash, Repository, SymbolHash};
@@ -142,75 +142,6 @@ fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
     repo.has_packed_record(kind, hash)
 }
 
-/// True when the commit and every object/symbol in the snapshot of every commit
-/// on its history already exist locally. In that case a pull for this branch needs
-/// no record transfer, and a remote-tracking ref may name the commit.
-///
-/// The set this answers for is the one the remote lists for a branch: a branch
-/// listing (`Repository::branch_record_files`) names every commit on the parent
-/// chain and every object of every one of their snapshots. A commit record that
-/// reads back says nothing about the objects it names - a transfer that stopped
-/// between the commits of a listing and its objects leaves exactly that state - so
-/// each commit of the history is checked with its whole snapshot, not only the tip:
-/// a check that stopped at the tip would call this repository complete for a
-/// branch whose ancestors cannot be read, and no later transfer would bring them.
-fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool> {
-    // History must be present too: pull may need ancestors for ff/rebase, and a
-    // commit record is what makes an ancestor reachable at all.
-    //
-    // The chain is a set of records another end uploaded, and [`Repository::read_commit`]
-    // reads a record by name and decodes it without checking that the name
-    // describes the content (only writing and moving a ref does that), so a commit
-    // whose `parent` leads back into the chain makes this walk loop: it is the
-    // first step of `pull`, and `publish_and_point_at` calls it while holding the
-    // maintenance lock, so a loop would never return and would keep `gc` queued
-    // for ever. The walk is therefore bounded the way every other walk in the core
-    // is - [`arche_core::repo::MAX_ANCESTRY_DEPTH`] commits of one chain, and a hash
-    // seen twice - and both are a refusal rather than an early answer, because a
-    // walk that stops before the end of the chain knows nothing about the part it
-    // did not check.
-    let mut seen = HashSet::new();
-    let mut cursor = Some(head);
-    loop {
-        let Some(hash) = cursor else {
-            return Ok(true);
-        };
-        if hash.is_zero() {
-            return Ok(true);
-        }
-        if !seen.insert(hash) {
-            bail!(
-                "the history of commit {} loops back to {}, so what a transfer must carry \
-                 cannot be decided",
-                head.to_hex(),
-                hash.to_hex()
-            );
-        }
-        if seen.len() > MAX_ANCESTRY_DEPTH {
-            bail!(
-                "the history of commit {} is deeper than {MAX_ANCESTRY_DEPTH} commits, so what a \
-                 transfer must carry cannot be decided",
-                head.to_hex()
-            );
-        }
-        if !repo.has_record(PackKind::Commit, hash.0)? {
-            return Ok(false);
-        }
-        let commit = match repo.read_commit(hash) {
-            Ok(commit) => commit,
-            Err(_) => return Ok(false),
-        };
-        for (qname, object) in &commit.objects {
-            if !repo.has_record(PackKind::Symbol, qname.0)?
-                || !repo.has_record(PackKind::Object, object.0)?
-            {
-                return Ok(false);
-            }
-        }
-        cursor = commit.parent;
-    }
-}
-
 struct FetchTransfer {
     source: Option<String>,
     downloaded: bool,
@@ -290,6 +221,25 @@ impl<'a> FetchStaging<'a> {
         self.repo.stage_incoming(&self.id, relative, bytes)
     }
 
+    /// Whether this transfer has already staged the record named `relative`.
+    ///
+    /// A listing taken again after a collection pass names records the earlier walk
+    /// already carried, and asking for them again would download what is already
+    /// here. Remembering their names to answer that would make the transfer hold
+    /// every name it carried - the whole repository for a `clone` - which is exactly
+    /// what the paged listing exists to avoid ([`extend_pending`]: "what is left is
+    /// the names of one page"). The staging area is itself the record of what this
+    /// transfer staged, so the answer is one stat of that name in it, and what the
+    /// transfer holds stays bounded by the page it is reading.
+    fn holds(&self, relative: &str) -> Result<bool> {
+        // The name came from a listing, so it is checked before it is joined: a name
+        // that is not a record path is one this transfer could not have staged.
+        if !valid_record_path(relative) {
+            return Ok(false);
+        }
+        Ok(self.repo.incoming_path(&self.id)?.join(relative).is_file())
+    }
+
     /// Move the staged records into the record trees and point the remote-tracking
     /// refs at them, as one critical section: a collection pass must not run with
     /// the records in place and the refs still pointing elsewhere.
@@ -308,18 +258,25 @@ impl<'a> FetchStaging<'a> {
     /// together.
     ///
     /// `complete` says whether the transfer carried every name its listings gave.
-    /// That is the only case in which "the commit record is here" is as strong as
-    /// "the whole branch is here": a branch listing names every commit of the
-    /// history and every object of their snapshots, so carrying all of it is what
-    /// makes the ref readable. When a name went missing under the transfer instead
-    /// (a collection pass removed it, and the listing taken again no longer named
-    /// it: see [`MAX_RELISTS`]), the commit record can be here on its own, carried
-    /// before the pass, while the objects its snapshot names were collected with
-    /// the branch that reached them. Such a commit cannot be checked out, shown or
-    /// diffed, and no later transfer would repair it: the branch is gone from the
-    /// ref listing, so nothing points the ref again. The ref is therefore left
-    /// where it is, and the judgement is the one a pull uses to decide it needs no
-    /// transfer ([`branch_snapshot_is_local`]).
+    /// That is what makes "the commit record is here" as strong as "the whole
+    /// branch is here": a branch listing names every commit of the history and
+    /// every object of their snapshots, so a transfer whose every listed name is
+    /// now here cannot have left a ref unreadable.
+    ///
+    /// When a name went missing under the transfer instead (a collection pass
+    /// removed it, and the listing taken again no longer named it: see
+    /// [`MAX_RELISTS`]), the commit record can be here on its own, carried before
+    /// the pass, while the objects its snapshot names were collected with the
+    /// branch that reached them - and "the commit record reads back" cannot tell
+    /// that apart from a commit this repository can serve. Deciding it per ref
+    /// would mean walking that ref's whole history and statting every entry of
+    /// every snapshot, which is a repository-scale read; this is the maintenance
+    /// lock, which a collection pass and every other writer queues on, so no such
+    /// read may happen here. The ref is therefore left where it is whenever the
+    /// transfer was not complete: the listing that follows such a transfer names
+    /// the records it no longer had, so the next transfer carries what is missing
+    /// and points the ref, and a branch the remote no longer lists loses its ref
+    /// instead ([`prune_remote_refs`]).
     ///
     /// The same ref listing is what says which branches the remote still has: a
     /// branch it no longer lists is one it deleted (Foundry deletes a branch after
@@ -337,12 +294,11 @@ impl<'a> FetchStaging<'a> {
             if scope.is_some_and(|scope| scope != branch) {
                 continue;
             }
-            let served = if complete {
-                self.repo.has_record(PackKind::Commit, hash.0)?
-            } else {
-                branch_snapshot_is_local(self.repo, *hash)?
-            };
-            if !served {
+            // A complete transfer carried every name the listing gave, so the
+            // commit record being here means the branch is readable; anything
+            // else is judged by the next transfer, not by a walk of this one
+            // while the maintenance lock is held.
+            if !complete || !self.repo.has_record(PackKind::Commit, hash.0)? {
                 continue;
             }
             self.repo
@@ -556,16 +512,39 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
     Ok(PullOutcome::Normal)
 }
 
+/// What `pull --discard` did, so the caller can say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardOutcome {
+    /// The local branch, index and worktree were reset to the remote tip.
+    Reset,
+    /// The remote does not have this branch, so there is no remote tip to reset
+    /// to and the local branch was left as it is.
+    NoRemoteBranch,
+}
+
 /// Fetch and move the current branch to the remote tip, discarding the local
 /// branch commit, index and worktree.
-pub fn pull_discard(repo: &Repository) -> Result<()> {
+///
+/// "The remote does not have this branch" is an answer, not a failed read: the
+/// fetch drops the remote-tracking ref of every branch the remote's ref listing no
+/// longer names ([`prune_remote_refs`]), because Foundry deletes a branch after
+/// every merge, so a `pull --discard` on such a branch finds no
+/// `refs/remotes/origin/<branch>` at all. There is then no remote state to discard
+/// the local branch for - the branch exists only here - so nothing is moved and the
+/// caller is told which branch it was ([`DiscardOutcome::NoRemoteBranch`]).
+/// Reading the ref as one that must exist would instead fail after `fetch` already
+/// changed the repository, with an error that says a ref is missing and not that
+/// the branch is gone.
+pub fn pull_discard(repo: &Repository) -> Result<DiscardOutcome> {
     fetch(repo)?;
     let branch = repo.current_branch()?;
-    let remote_head = read_ref_file(repo.dir(), &format!("refs/remotes/origin/{branch}"))?;
+    let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
+        return Ok(DiscardOutcome::NoRemoteBranch);
+    };
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.adopt_commit(remote_head)?;
     repack_quiet(repo, "pull --discard");
-    Ok(())
+    Ok(DiscardOutcome::Reset)
 }
 
 pub fn clone_from(
@@ -790,26 +769,28 @@ fn collect_packed_records(
     Ok(())
 }
 
-/// Whether this transfer has to ask the remote for a record listing.
+/// Whether the remote's ref listing names the branch this transfer was asked for.
 ///
-/// A transfer that carries one branch needs nothing when that branch's tip and
-/// everything it points at is already here. It needs nothing either when the
-/// remote's ref listing does not name that branch at all: a branch that was
-/// created locally and never pushed has no records on the remote to carry, and
-/// asking for its listing is what used to turn such a `pull` into a transfer of
-/// the whole repository.
-fn records_needed(
-    repo: &Repository,
-    branch: Option<&str>,
-    refs: &[(String, CommitHash)],
-) -> Result<bool> {
+/// A transfer that carries one branch needs nothing when the remote does not name
+/// that branch at all: a branch that was created locally and never pushed has no
+/// records on the remote to carry, and asking for its listing is what used to turn
+/// such a `pull` into a transfer of the whole repository.
+///
+/// When the branch is named, the transfer takes its listing and asks for the names
+/// it does not have - that walk *is* the judgement, and it is the only one that
+/// answers for what the remote lists: the listing names every commit of the parent
+/// chain and every object of every one of their snapshots, so a name this
+/// repository cannot serve - a record an ancestor lost - is a name the walk asks
+/// for, and a branch that is already all here costs one stat per listed name and no
+/// request. Deciding it beforehand by walking the history and reading every commit's
+/// snapshot answers the same question with more work (a commit decode plus two
+/// lookups per entry, entries repeated across commits, all of it before the listing
+/// exists), and it put that work on every `pull`.
+fn branch_named_by_the_remote(branch: Option<&str>, refs: &[(String, CommitHash)]) -> bool {
     let Some(branch) = branch else {
-        return Ok(true);
+        return true;
     };
-    match refs.iter().find(|(name, _)| name == branch) {
-        Some((_, head)) => Ok(!branch_snapshot_is_local(repo, *head)?),
-        None => Ok(false),
-    }
+    refs.iter().any(|(name, _)| name == branch)
 }
 
 /// How many fresh listings one transfer may take after names it was given turned
@@ -1204,7 +1185,10 @@ fn http_fetch(
     let branch = current_branch_only
         .then(|| repo.current_branch())
         .transpose()?;
-    let skip_records = !records_needed(repo, branch.as_deref(), &refs)?;
+    // A branch the ref listing does not name has no records here to carry; one it
+    // names is listed, and the names of that listing this repository cannot serve
+    // are the records the transfer asks for.
+    let carry_records = branch_named_by_the_remote(branch.as_deref(), &refs);
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     // What the reference pointing may cover: only a branch-scoped listing keeps
@@ -1215,7 +1199,7 @@ fn http_fetch(
     // collection pass removed, or a branch the record listing no longer has, leaves
     // what a branch listing defines incomplete: see `publish_and_point_at`.
     let mut complete = true;
-    if !skip_records {
+    if carry_records {
         // How many fresh listings this transfer has taken after names it was given
         // turned out to be gone: one collection pass can remove a batch of records
         // at once, so the budget counts listings taken, never names lost
@@ -1226,9 +1210,11 @@ fn http_fetch(
         // named, and it answers for all of them at once, so one collection pass
         // costs one re-listing rather than one per record it removed.
         let mut awaiting: HashSet<String> = HashSet::new();
-        // The names this transfer has already staged: a listing taken again names
-        // them, and their bytes are already here.
-        let mut staged: HashSet<String> = HashSet::new();
+        // A listing taken again names records this transfer already staged. Which
+        // ones is answered by the staging area itself, one stat per name
+        // ([`FetchStaging::holds`]): holding their names would make the transfer
+        // hold everything it carried.
+        //
         // Where the next page of the listing starts: `None` asks for the first
         // page, and a page that names no next one is the last of the listing.
         let mut after: Option<String> = None;
@@ -1280,10 +1266,7 @@ fn http_fetch(
                     // A name this listing gave: whatever the remote answers for it,
                     // this listing is not what lost it.
                     let listed_now = confirming.remove(&relative);
-                    if staged.contains(&relative) {
-                        continue;
-                    }
-                    if local_record_exists(repo, &relative)? {
+                    if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
                         continue;
                     }
                     let response = client.get(format!("{base}/files/{relative}")).send()?;
@@ -1317,7 +1300,6 @@ fn http_fetch(
                     }
                     let bytes = read_http_body(response, &format!("fetch {relative}"))?;
                     staging.stage(&relative, &bytes)?;
-                    staged.insert(relative);
                     downloaded = true;
                 }
                 match next_listing_cursor(after.as_deref(), next)? {
@@ -1656,7 +1638,9 @@ fn ssh_fetch(
     let branch = current_branch_only
         .then(|| repo.current_branch())
         .transpose()?;
-    let skip_records = !records_needed(repo, branch.as_deref(), &refs)?;
+    // As over HTTP: a branch the ref listing does not name has nothing to carry
+    // here (`branch_named_by_the_remote`).
+    let carry_records = branch_named_by_the_remote(branch.as_deref(), &refs);
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     // What the reference pointing may cover, as over HTTP: only a branch-scoped
@@ -1665,16 +1649,17 @@ fn ssh_fetch(
     // Whether the transfer carried every name the listings gave, as over HTTP:
     // see `publish_and_point_at`.
     let mut complete = true;
-    if !skip_records {
+    if carry_records {
         // As over HTTP: fresh listings taken after names turned out to be gone, not
         // names lost ([`MAX_RELISTS`]).
         let mut relists = 0;
         // The names the remote answered "not found" for since the listing now being
         // read was taken, and the fresh listing answers for all of them at once.
         let mut awaiting: HashSet<String> = HashSet::new();
-        // The names already staged by this transfer, as over HTTP.
-        let mut staged: HashSet<String> = HashSet::new();
-        // As over HTTP: one page at a time, `None` being the first one, and both
+        // Already staged names, as over HTTP: the staging area answers that, so
+        // nothing grows with what this transfer carried.
+        //
+        // One page at a time, `None` being the first one, and both
         // the pages of the listing and the place each names are bounded.
         let mut after: Option<String> = None;
         loop {
@@ -1718,10 +1703,7 @@ fn ssh_fetch(
                     // A name this listing gave: whatever the remote answers for it,
                     // this listing is not what lost it.
                     let listed_now = confirming.remove(&relative);
-                    if staged.contains(&relative) {
-                        continue;
-                    }
-                    if local_record_exists(repo, &relative)? {
+                    if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
                         continue;
                     }
                     writeln!(stdin, "GET {relative}")?;
@@ -1759,7 +1741,6 @@ fn ssh_fetch(
                     let bytes =
                         read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
                     staging.stage(&relative, &bytes)?;
-                    staged.insert(relative);
                     downloaded = true;
                 }
                 match next_listing_cursor(after.as_deref(), next)? {
@@ -2092,88 +2073,53 @@ mod tests {
         );
     }
 
-    /// A pull decides it needs no transfer from what the remote would list for the
-    /// branch, and that listing names every object of every snapshot on the history.
-    /// A check that validated only the tip therefore answered "nothing to carry" for
-    /// a branch with an ancestor whose snapshot record is missing - and the answer
-    /// was the same on every later pull, so the gap never healed.
+    /// What a pull decides before it reads a listing is only whether the remote has
+    /// the branch at all; everything else - which of its records are here - is
+    /// answered by walking that branch's listing (`Repository::branch_record_files`
+    /// names every commit of the chain and every object of their snapshots), one stat
+    /// per name, asking only for what is missing. A judgement taken before the
+    /// listing cannot answer for that set: walking the history instead decodes every
+    /// commit and looks up every entry of every snapshot, entries repeated across
+    /// commits included, on every pull.
     #[test]
-    fn a_branch_whose_history_lost_a_snapshot_record_needs_a_transfer() {
-        use tempfile::TempDir;
-
-        let temp = TempDir::new().unwrap();
-        let repo = Repository::init(temp.path()).unwrap();
-        repo.create_technical_system("main").unwrap();
-        repo.add_all().unwrap();
-        repo.commit_index("first", false).unwrap();
-
-        let (qname, dropped) = repo.create_technical_system("dropped").unwrap();
-        repo.add_all().unwrap();
-        repo.commit_index("add the dropped system", false).unwrap();
-
-        // The tip no longer names the object; only the commit before it does, so the
-        // tip's snapshot alone cannot show what the history lost.
-        repo.remove_objects(&[repo.resolve(qname).unwrap()], false, false)
-            .unwrap();
-        repo.add_all().unwrap();
-        let head = repo.commit_index("drop the system again", true).unwrap();
-        let hex = dropped.0.to_hex();
-        std::fs::remove_file(repo.dir().join(format!(
-            "objects/{}/{}/{}",
-            &hex[..2],
-            &hex[2..4],
-            hex
-        )))
-        .unwrap();
-
+    fn a_branch_the_remote_does_not_name_has_nothing_to_carry() {
+        let head = CommitHash(Hash32::sha256(b"a tip the remote lists"));
+        let refs = vec![("main".to_owned(), head)];
+        assert!(branch_named_by_the_remote(Some("main"), &refs));
         assert!(
-            !repo.has_record(PackKind::Object, dropped.0).unwrap(),
-            "the object record of the ancestor was not removed"
+            !branch_named_by_the_remote(Some("feature"), &refs),
+            "a branch the remote does not name was given a listing to read"
         );
         assert!(
-            !branch_snapshot_is_local(&repo, head).unwrap(),
-            "a branch whose history lost an object was called complete"
+            branch_named_by_the_remote(None, &refs),
+            "a transfer that asked for every record was told there is nothing to carry"
         );
     }
 
-    /// The history this check walks is a chain of records another end uploaded, and a
-    /// record's name need not describe its content - [`Repository::read_commit`] reads
-    /// a record by name and decodes it - so a commit whose `parent` leads back into the
-    /// chain used to make the walk run for ever. That walk is the first step of `pull`,
-    /// and `publish_and_point_at` calls it while holding the maintenance lock, where it
-    /// also keeps `gc` queued for ever. It is bounded like every other walk of a chain,
-    /// and the bound is a refusal, not an early answer.
+    /// A listing taken again after a collection pass names the records the earlier
+    /// walk already staged. Which ones is read from the staging area itself, one stat
+    /// per name: holding their names would make the transfer hold every name it
+    /// carried - the whole repository for a `clone` - which is what the paged listing
+    /// exists to avoid.
     #[test]
-    fn a_history_that_loops_is_a_refused_check_and_not_a_walk_for_ever() {
+    fn a_record_this_transfer_staged_is_not_asked_for_again() {
         use tempfile::TempDir;
 
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
-        repo.create_technical_system("main").unwrap();
-        repo.add_all().unwrap();
-        let first = repo.commit_index("first", false).unwrap();
-        repo.create_technical_system("second").unwrap();
-        repo.add_all().unwrap();
-        let head = repo.commit_index("second", false).unwrap();
-
-        // A record stored under the ancestor's name whose content names the commit
-        // after it as its parent: exactly the state a repository written by a version
-        // that did not check a record against its name can hold, and which no read
-        // path refuses.
-        let ancestor = repo.read_commit(first).unwrap();
-        let looping = arche_core::Commit {
-            parent: Some(head),
-            ..ancestor
-        };
-        std::fs::write(
-            arche_core::util::fanout_path(&repo.dir().join("commits"), first.0),
-            looping.encode(),
-        )
-        .unwrap();
-
-        let error = branch_snapshot_is_local(&repo, head)
-            .expect_err("a history that loops was walked as a whole chain");
-        assert!(format!("{error:#}").contains("loops"), "{error:#}");
+        let staging = FetchStaging::new(&repo).unwrap();
+        let relative = format!("symbols/ab/{}", "ab".repeat(32));
+        assert!(!staging.holds(&relative).unwrap(), "nothing was staged yet");
+        staging.stage(&relative, b"a staged record").unwrap();
+        assert!(
+            staging.holds(&relative).unwrap(),
+            "a record this transfer staged was asked for again"
+        );
+        assert!(!staging.holds("symbols/cd/cd").unwrap());
+        assert!(
+            !staging.holds("../config").unwrap(),
+            "a name outside the record trees was answered as staged"
+        );
     }
 
     /// A branch the remote deleted - Foundry deletes one after every merge - used to

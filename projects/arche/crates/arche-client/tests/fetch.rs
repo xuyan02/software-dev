@@ -1071,6 +1071,85 @@ fn a_fetch_does_not_point_a_ref_at_a_commit_a_pass_left_half_carried() {
     );
 }
 
+/// The copy of every file under `from` at `to`, so a test can hold one repository
+/// out as the remote of another and take a record out of the copy alone.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A branch this repository cannot serve is a branch whose listing names a record
+/// that is not here, and a pull answers from that listing: it walks the names the
+/// remote gives for the branch and asks for the ones it cannot find. A record an
+/// ancestor lost is therefore carried again - while a judgement taken before the
+/// listing (the tips are equal, or the tip's snapshot alone) answered "nothing to
+/// carry" on every later pull, so the gap never healed.
+#[test]
+fn a_pull_carries_a_record_an_ancestor_of_the_branch_lost() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("first").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("first", false).unwrap();
+    let (qname, dropped) = origin.create_technical_system("dropped").unwrap();
+    origin.add_all().unwrap();
+    origin
+        .commit_index("add the dropped system", false)
+        .unwrap();
+    // The tip no longer names the object, only the commit before it does: a check
+    // that stopped at the tip cannot see what the history lost.
+    origin
+        .remove_objects(&[origin.resolve(qname).unwrap()], false, false)
+        .unwrap();
+    origin.add_all().unwrap();
+    let head = origin.commit_index("drop the system again", true).unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let local = temp.path().join("local");
+    // `Repository::dir` is the `.arche` tree itself, and a copy of it is the
+    // repository of the directory that holds it.
+    let local_arche = local.join(".arche");
+    copy_dir(origin.dir(), &local_arche);
+    let hex = dropped.0.to_hex();
+    let record = object_record_path(dropped.0);
+    std::fs::remove_file(local_arche.join(&record)).unwrap();
+
+    // The remote serves every record `origin` lists for the branch, so the one the
+    // copy lost is the one the pull has to ask for: `dropped` names a path no
+    // listing carries, which leaves the remote with nothing to refuse.
+    let (address, _) = collecting_a_record_of(&origin, head, format!("objects/00/00/{hex}"));
+    let repo = Repository::open(&local).unwrap();
+    repo.set_remote(&format!("http://{address}/repo")).unwrap();
+    let repo = Repository::open(&local).unwrap();
+    assert!(
+        !repo
+            .has_record(arche_core::pack::PackKind::Object, dropped.0)
+            .unwrap(),
+        "the record the pull had to carry was never removed from the copy"
+    );
+
+    arche_client::pull(&repo, false, false).unwrap();
+
+    assert!(
+        repo.has_record(arche_core::pack::PackKind::Object, dropped.0)
+            .unwrap(),
+        "a pull answered that the branch was complete and never healed the history"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(head),
+        "the branch the pull carried is not pointed at its tip"
+    );
+}
+
 /// A remote that answers `/refs` with `refs`, the branch-scoped listing with
 /// `scoped` (status and body), and the unscoped one with `unscoped`; the flag it
 /// returns says whether the unscoped listing was asked for at all.

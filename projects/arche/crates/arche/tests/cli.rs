@@ -1763,6 +1763,80 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
     assert_eq!(local.trim(), remote.trim());
 }
 
+/// A branch the remote deleted - Foundry deletes one after every merge - has no
+/// remote tip to discard the local branch to. `fetch` drops the remote-tracking ref
+/// of a branch the remote no longer lists, so that ref being absent is the answer
+/// "the remote does not have this branch", not a failed read: `pull --discard` says
+/// which branch that was and leaves the local branch alone, instead of failing with
+/// "ref ... is not in this repository" after the fetch already changed the
+/// repository.
+#[test]
+fn pull_discard_on_a_branch_the_remote_deleted_keeps_the_local_branch() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
+    );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let client = TempDir::new().unwrap();
+    let client_repo = client.path().join("client");
+    run_in(
+        client.path(),
+        &[
+            "clone",
+            server_repo.to_str().unwrap(),
+            client_repo.to_str().unwrap(),
+        ],
+    );
+
+    run_in(&client_repo, &["branch", "create", "feature"]);
+    run_in(&client_repo, &["checkout", "feature"]);
+    run_in(&client_repo, &["push"]);
+    // The remote-tracking ref of the branch, so what the prune below removes is a
+    // ref this repository had.
+    run_in(&client_repo, &["fetch"]);
+    run_in(
+        &client_repo,
+        &["update", "technical/app", "--position", "只在本地的定位"],
+    );
+    run_in(&client_repo, &["add", "-A"]);
+    run_in(&client_repo, &["commit", "-m", "local only"]);
+    let local = fs::read_to_string(client_repo.join(".arche/refs/heads/feature")).unwrap();
+    run_in(&server_repo, &["branch", "delete", "feature"]);
+
+    let output = arche()
+        .current_dir(&client_repo)
+        .args(["pull", "--discard"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("does not have branch feature"),
+        "a pull --discard of a deleted branch said nothing about it: {stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(client_repo.join(".arche/refs/heads/feature")).unwrap(),
+        local,
+        "a branch the remote does not have was reset to something"
+    );
+    assert!(
+        !client_repo
+            .join(".arche/refs/remotes/origin/feature")
+            .exists(),
+        "the remote-tracking ref of a branch the remote deleted was kept"
+    );
+}
+
 #[test]
 fn pull_rebase_on_a_new_local_branch_is_a_noop() {
     let server = TempDir::new().unwrap();
