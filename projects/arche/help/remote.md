@@ -96,5 +96,8 @@ fetch：
   全量清单的依据是记录树、不是 ref，所以它不重取：任何一个分支在传输过程中出现
   或被快进都不会让清单少掉名字，只有 gc 会删掉名字。`refs/remotes/origin/<branch>`
   只在这个分支的 tip 就是本次清单所依据的 ref 清单给它列的那个 tip、且带齐了清单
-  给出的每个名字时才移动；没被移动的分支报给调用方（`FetchTransfer::stale`），
-  `pull --discard` 因此不会重置到旧值，`clone` 会重取一次再决定报错。
+  给出的每个名字时才移动；没被移动的分支报给调用方（`FetchTransfer::stale`）。
+  拿这条 ref 做决定的命令会先把分支补齐：`arche fetch` 把没带回来的分支各自按分支
+  清单再取一次（上限 `MAX_RELISTS`，仍然带不回来就报错），`pull` / `pull --discard`
+  在把 ref 当成远端 tip 之前同样先取这个分支，取不到就报错而不是按旧值决定；
+  `pull --discard` 自己只取当前分支的清单，`clone` 会重取一次再决定报错。

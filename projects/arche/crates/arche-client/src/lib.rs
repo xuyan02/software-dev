@@ -156,14 +156,28 @@ struct FetchTransfer {
     /// earlier transfer saw it, and nothing on disk says so: this is how it says so.
     /// A caller that reads the ref as the remote's current tip has to look here
     /// first, because it cannot tell a ref this transfer wrote from one an earlier
-    /// transfer left: [`pull_discard`] no longer resets the branch, index and
-    /// worktree on such a ref, and [`clone_from`] asks again instead of building a
-    /// repository around refs the remote no longer names.
+    /// transfer left: [`transfer_carrying`] takes the branch again until the ref is
+    /// the remote's own (which is what [`fetch`], [`pull`] and [`pull_discard`] ask
+    /// for before they decide anything), and [`clone_from`] asks again instead of
+    /// building a repository around refs the remote no longer names.
     ///
     /// The branches the remote no longer lists are not here: their remote-tracking
     /// refs are dropped ([`prune_remote_refs`]), which is an answer about the remote
     /// and not a transfer that fell short.
     stale: Vec<String>,
+    /// Whether the record listing this transfer read was the branch's own (`scope`)
+    /// rather than the listing of every record.
+    ///
+    /// That is what makes a branch one a caller can ask about: a branch-scoped listing
+    /// is computed from the branch's tip, so a transfer taken again for it answers for
+    /// that branch and carries only what it reaches ([`transfer_carrying`]). A server
+    /// that answers the branch-scoped request with the listing of every record - one
+    /// older than branch-scoped listing - has no such answer, and taking it again for
+    /// each branch a transfer left would read every record name of the remote once per
+    /// branch, which is the walk [`listing_branch_moved`] keeps out of a transfer. A
+    /// local remote copies the record trees instead of reading any listing and leaves
+    /// nothing behind, so the flag says nothing about it.
+    scoped: bool,
 }
 
 /// Drop the remote-tracking refs of branches a remote's listing no longer names.
@@ -387,32 +401,133 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Bring the remote-tracking refs to the tips the remote names for its branches.
+///
+/// One transfer reads one listing of every record and points a ref only at a tip that
+/// listing was computed under ([`FetchStaging::publish_and_point_at`]), so a branch
+/// another client pushed to under the walk - and every branch of a transfer that lost
+/// a record - is left where it was, and named in [`FetchTransfer::stale`].
+///
+/// A transfer that is done with the records is therefore not yet a fetch: what a fetch
+/// promises is the ref listing it read, and a ref it did not point either names the
+/// remote as an earlier transfer saw it or is not there at all. That is the state the
+/// callers read as the remote: `agent-runtime` prepares a Foundry task by testing
+/// whether `refs/remotes/origin/<branch>` exists, and [`pull`] and [`pull_discard`]
+/// take its value as the tip to rebase onto or reset to. So this is where the answer is
+/// completed - every branch the transfer left is taken again on its own
+/// ([`transfer_carrying`]) - and a branch that keeps moving under its own listing is an
+/// error here rather than a ref for someone else to read.
+///
+/// Taking it again per branch, and not once for the repository, is what keeps the walk
+/// from being paid for twice: a branch-scoped listing names the records that branch
+/// reaches, so a repair costs the branch it repairs (see [`listing_branch_moved`] for
+/// why a move is not worth a listing of the whole repository).
 pub fn fetch(repo: &Repository) -> Result<()> {
     let _progress = Progress::new("fetch");
-    fetch_with_comment_policy(repo, false, false)?;
+    let transfer = fetch_with_comment_policy(repo, false, None)?;
+    // The walk is not taken again for the whole listing here: the listing of every
+    // record is computed from the record trees, so a branch that merely moved took none
+    // of its names away, and taking it again would read every record name of the remote
+    // for one branch. What is taken again is the branch.
+    for branch in transfer.stale {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let again = fetch_with_comment_policy(repo, false, Some(&branch))?;
+            // A server that answers the branch-scoped request with the listing of every
+            // record has no per-branch answer at all: reading that walk again for each
+            // branch the transfer left would cost every record name of the remote once
+            // per branch, which is exactly what the listing of every record is not to be
+            // read for ([`listing_branch_moved`]). The refs it left are left as they are,
+            // and the next fetch reads its whole listing again.
+            if !again.scoped {
+                return Ok(());
+            }
+            if !again.stale.iter().any(|left| left == &branch) {
+                break;
+            }
+            if attempts > MAX_RELISTS {
+                return Err(branch_not_carried("fetch", &branch));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Take branch-scoped transfers until `refs/remotes/origin/<branch>` names the tip the
+/// remote has for it.
+///
+/// A ref is only pointed at a tip the transfer carried from a listing computed from
+/// that tip ([`FetchStaging::publish_and_point_at`]), so a transfer leaves a branch
+/// where it was when it moved under the walk, and every branch of a transfer that lost
+/// a record ([`FetchTransfer::stale`]). Reading such a ref as the remote's current tip
+/// is wrong in ways that do not report themselves: [`pull`] finds the local head equal
+/// to it and says it is in sync, fast-forwards to it, or rebases the local work onto a
+/// commit the remote is not at any more, and [`pull_discard`] throws the local branch,
+/// index and worktree away for it.
+///
+/// The answer taken here is the branch's own: a branch-scoped listing is computed from
+/// the branch's tip, so a collection pass on another branch - and the names of a
+/// deleted branch that such a pass collects - cannot make it incomplete, and what it
+/// carries is the records this branch needs rather than the repository's. A branch
+/// still moving under its own listing is taken again while [`MAX_RELISTS`] lasts, and
+/// then the caller is told which branch it could not read instead of being handed a ref
+/// to decide on: what it would decide is whether to rebase onto, fast-forward to or
+/// reset to a commit the remote is not at.
+///
+/// A branch the remote no longer lists is not an error here: the transfer drops its
+/// remote-tracking ref ([`prune_remote_refs`]), there is nothing to point, and what the
+/// caller then finds is a branch the remote does not have - which is what a
+/// `pull --discard` of a branch Foundry deleted after a merge is.
+fn transfer_carrying(
+    repo: &Repository,
+    preserve_local_comments: bool,
+    branch: &str,
+    what: &str,
+) -> Result<()> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        // The branch is named, so the walk is scoped to it and the refs the walk leaves
+        // are the refs of this branch (see `publish_and_point_at`).
+        let transfer = fetch_with_comment_policy(repo, preserve_local_comments, Some(branch))?;
+        if !transfer.stale.iter().any(|left| left == branch) {
+            return Ok(());
+        }
+        // A server whose branch-scoped listing is the whole repository's has no
+        // per-branch answer, and asking it again asks the same question: the branch is
+        // taken as not read, once.
+        if !transfer.scoped || attempts > MAX_RELISTS {
+            return Err(branch_not_carried(what, branch));
+        }
+    }
+}
+
+/// The answer a caller gets when the remote names a branch and no transfer it took
+/// could hand it a ref for that branch.
+///
+/// What is left there is a ref an earlier transfer wrote, or none at all, and neither
+/// is the remote: resetting, rebasing or fast-forwarding to it, or reading it as "the
+/// remote does not have the branch", all say something about the remote that this client
+/// did not read. So the caller is told which branch it was and what to run.
+fn branch_not_carried(what: &str, branch: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry origin/{branch} although the remote names \
+         it: the branch moved under every transfer taken for it, and the ref it would \
+         read is not the remote's tip; run it again"
+    )
 }
 
 fn fetch_with_comment_policy(
     repo: &Repository,
     preserve_local_comments: bool,
-    current_branch_only: bool,
+    branch: Option<&str>,
 ) -> Result<FetchTransfer> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     let transfer = if is_http(remote_url) {
-        http_fetch(
-            repo,
-            remote_url,
-            preserve_local_comments,
-            current_branch_only,
-        )?
+        http_fetch(repo, remote_url, preserve_local_comments, branch)?
     } else if is_ssh(remote_url) {
-        ssh_fetch(
-            repo,
-            remote_url,
-            preserve_local_comments,
-            current_branch_only,
-        )?
+        ssh_fetch(repo, remote_url, preserve_local_comments, branch)?
     } else {
         let remote = Repository::open(remote_url)?;
         // The fetched records are written into this repository tree by tree and
@@ -422,7 +537,13 @@ fn fetch_with_comment_policy(
         for name in ["objects", "symbols", "commits", "packs"] {
             copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
         }
-        let branch = repo.current_branch()?;
+        // A local remote is copied tree by tree, so the branch this transfer is taken
+        // for has all of its records here either way; `branch` names it when the
+        // caller asked for one branch and is the checked-out one otherwise.
+        let branch = match branch {
+            Some(branch) => branch.to_owned(),
+            None => repo.current_branch()?,
+        };
         if let Some(remote_head) = remote.ref_hash(&format!("refs/heads/{branch}"))? {
             repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
         }
@@ -443,6 +564,7 @@ fn fetch_with_comment_policy(
             // from the branch it names: there is no listing here that a transfer
             // could have read only part of, so no branch is left behind.
             stale: Vec::new(),
+            scoped: false,
         }
     };
     if transfer.downloaded {
@@ -495,12 +617,18 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
     if repo.index_snapshot()?.as_ref() != &head || repo.worktree_snapshot()?.as_ref() != &head {
         bail!("index or worktree has local changes; commit or reset first");
     }
+    let branch = repo.current_branch()?;
     let progress = Progress::new("pull (fetch)");
     // --rebase must not let the remote comment snapshot overwrite a local
     // resolve/clear that has not been pushed yet.
-    fetch_with_comment_policy(repo, rebase, true)?;
+    //
+    // What follows reads `refs/remotes/origin/<branch>` as the remote's tip, and a
+    // transfer that left the branch where it was has not read one: the ref is then the
+    // value an earlier transfer wrote, and "equal to the local head", "ancestor of it"
+    // and "descendant of it" all decide about a commit the remote is not at any more
+    // ([`transfer_carrying`]).
+    transfer_carrying(repo, rebase, &branch, "pull")?;
     progress.set_phase("pull (rebase)");
-    let branch = repo.current_branch()?;
     let local_head = read_ref_file(repo.dir(), &format!("refs/heads/{branch}"))?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
         // A new local branch has no remote counterpart yet; the later push
@@ -579,7 +707,7 @@ pub enum DiscardOutcome {
 /// changed the repository, with an error that says a ref is missing and not that
 /// the branch is gone.
 ///
-/// "The remote names this branch, and this transfer did not carry it" is a third
+/// "The remote names this branch, and the transfer did not carry it" is a third
 /// answer, and the one that has to be told apart: a ref is only pointed at a tip the
 /// transfer carried from a listing computed from that tip
 /// ([`FetchStaging::publish_and_point_at`]), so a branch that moved under the
@@ -589,15 +717,15 @@ pub enum DiscardOutcome {
 /// value would throw the local commits away and land on a commit the remote is not
 /// at any more, without saying anything - so this command fails instead, and says
 /// what to run again. Nothing in the repository is moved before that decision.
+///
+/// The transfer is also scoped to this branch ([`transfer_carrying`]): a discard
+/// reads one ref and moves one branch, so a listing of every record - whose
+/// `complete` answers for the repository rather than for this branch, and whose walk
+/// carries branches this command does not touch - would both judge it by the wrong
+/// listing and make one branch's reset pay for the whole repository.
 pub fn pull_discard(repo: &Repository) -> Result<DiscardOutcome> {
-    let transfer = fetch_with_comment_policy(repo, false, false)?;
     let branch = repo.current_branch()?;
-    if transfer.stale.iter().any(|stale| stale == &branch) {
-        bail!(
-            "pull --discard: this transfer did not carry origin/{branch}, so the ref it \
-             would reset to is not the remote's tip; run it again"
-        );
-    }
+    transfer_carrying(repo, false, &branch, "pull --discard")?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
         return Ok(DiscardOutcome::NoRemoteBranch);
     };
@@ -626,9 +754,9 @@ pub fn clone_from(
         let (branch, hash, branches) = loop {
             attempts += 1;
             let transfer = if is_http(remote_path) {
-                http_fetch(&repo, remote_path, false, false)?
+                http_fetch(&repo, remote_path, false, None)?
             } else {
-                ssh_fetch(&repo, remote_path, false, false)?
+                ssh_fetch(&repo, remote_path, false, None)?
             };
             if let Some(source) = transfer.source {
                 repo.set_source_url(&source)?;
@@ -908,9 +1036,12 @@ fn branch_named_by_the_remote(branch: Option<&str>, refs: &[(String, CommitHash)
 /// branch-scoped walk whose branch moved under it ([`listing_branch_moved`]), which
 /// then ends without pointing a ref rather than failing - a branch another client is
 /// pushing to is a normal state of a shared repository, not an unreadable answer -
-/// and the transfers [`clone_from`] takes while the branch it is to be built around
-/// was left where it was ([`FetchTransfer::stale`]), which is the only place that
-/// can ask again because the target directory already exists.
+/// and the branch-scoped transfers a caller takes on its own behalf: the ones
+/// [`clone_from`] takes while the branch it is to be built around was left where it
+/// was, and the ones [`transfer_carrying`] takes for the branch a caller is about to
+/// read a ref for ([`FetchTransfer::stale`]). Those callers are the only place that
+/// can ask again, because they are the ones that know which branch their answer is
+/// about.
 const MAX_RELISTS: usize = 4;
 
 /// How many pages one record listing may have.
@@ -1309,7 +1440,7 @@ fn http_fetch(
     repo: &Repository,
     url: &str,
     preserve_local_comments: bool,
-    current_branch_only: bool,
+    branch: Option<&str>,
 ) -> Result<FetchTransfer> {
     let client = http_client();
     let base = url.trim_end_matches('/');
@@ -1318,13 +1449,14 @@ fn http_fetch(
     // local work that has to stay together, never a transfer whose duration the
     // remote decides (see `Repository::write_guard`).
     let mut refs = remote_refs(url)?;
-    let branch = current_branch_only
-        .then(|| repo.current_branch())
-        .transpose()?;
+    // `branch` is the branch the caller took this transfer for, or `None` for one that
+    // reads every record: the branch a caller needs is not always the checked-out one
+    // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
+    // workspace is reset to another branch before it pulls).
     // A branch the ref listing does not name has no records here to carry; one it
     // names is listed, and the names of that listing this repository cannot serve
     // are the records the transfer asks for.
-    let carry_records = branch_named_by_the_remote(branch.as_deref(), &refs);
+    let carry_records = branch_named_by_the_remote(branch, &refs);
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     // What the reference pointing may cover: only a branch-scoped listing keeps
@@ -1378,29 +1510,25 @@ fn http_fetch(
             let mut pages = 0;
             loop {
                 count_listing_page(&mut pages)?;
-                let (listing, next, listed) = match http_record_listing(
-                    &client,
-                    base,
-                    branch.as_deref(),
-                    after.as_deref(),
-                )? {
-                    RecordListing::Names {
-                        listing,
-                        next,
-                        scoped: listed,
-                    } => (listing, next, listed),
-                    // The branch is gone between the ref listing and the record
-                    // listing: there is nothing of it to carry, and none of its
-                    // refs can be pointed at a commit this transfer did not bring.
-                    RecordListing::MissingBranch => {
-                        // A branch the ref listing named was not listed, so what
-                        // it defines was not carried either: the ref is only
-                        // pointed at a commit this repository can serve in full
-                        // (see `publish_and_point_at`).
-                        complete = false;
-                        (String::new(), None, scoped)
-                    }
-                };
+                let (listing, next, listed) =
+                    match http_record_listing(&client, base, branch, after.as_deref())? {
+                        RecordListing::Names {
+                            listing,
+                            next,
+                            scoped: listed,
+                        } => (listing, next, listed),
+                        // The branch is gone between the ref listing and the record
+                        // listing: there is nothing of it to carry, and none of its
+                        // refs can be pointed at a commit this transfer did not bring.
+                        RecordListing::MissingBranch => {
+                            // A branch the ref listing named was not listed, so what
+                            // it defines was not carried either: the ref is only
+                            // pointed at a commit this repository can serve in full
+                            // (see `publish_and_point_at`).
+                            complete = false;
+                            (String::new(), None, scoped)
+                        }
+                    };
                 scoped = listed;
                 let mut pending: VecDeque<String> = VecDeque::new();
                 let mut seen: HashSet<String> = HashSet::new();
@@ -1473,7 +1601,7 @@ fn http_fetch(
             refs = listed;
             if complete
                 && scoped
-                && let Some(branch) = branch.as_deref()
+                && let Some(branch) = branch
                 && listing_branch_moved(branch, &anchored, &refs)
             {
                 restarts += 1;
@@ -1510,7 +1638,7 @@ fn http_fetch(
         bail!("fetch comments: HTTP {}", comments.status());
     };
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
-    let scope = if scoped { branch.as_deref() } else { None };
+    let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
     if let Some(bytes) = comments {
         if preserve_local_comments {
@@ -1523,6 +1651,7 @@ fn http_fetch(
         source: http_source(url)?,
         downloaded,
         stale,
+        scoped,
     })
 }
 
@@ -1806,7 +1935,7 @@ fn ssh_fetch(
     repo: &Repository,
     url: &str,
     preserve_local_comments: bool,
-    current_branch_only: bool,
+    branch: Option<&str>,
 ) -> Result<FetchTransfer> {
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
@@ -1817,12 +1946,11 @@ fn ssh_fetch(
     let mut refs = listed_refs(ref_listing.lines())?;
     // The remote-tracking refs are set after the records land, not while the
     // session runs: see [`FetchStaging`].
-    let branch = current_branch_only
-        .then(|| repo.current_branch())
-        .transpose()?;
+    // As over HTTP, `branch` is the branch the caller took this transfer for, or `None`
+    // for one that reads every record.
     // As over HTTP: a branch the ref listing does not name has nothing to carry
     // here (`branch_named_by_the_remote`).
-    let carry_records = branch_named_by_the_remote(branch.as_deref(), &refs);
+    let carry_records = branch_named_by_the_remote(branch, &refs);
     let staging = FetchStaging::new(repo)?;
     let mut downloaded = false;
     // What the reference pointing may cover, as over HTTP: only a branch-scoped
@@ -1859,25 +1987,21 @@ fn ssh_fetch(
             let mut pages = 0;
             loop {
                 count_listing_page(&mut pages)?;
-                let (listing, next, listed) = match ssh_record_listing(
-                    &mut stdin,
-                    &mut stdout,
-                    branch.as_deref(),
-                    after.as_deref(),
-                )? {
-                    RecordListing::Names {
-                        listing,
-                        next,
-                        scoped: listed,
-                    } => (listing, next, listed),
-                    // The branch is gone between the ref listing and the record
-                    // listing, as over HTTP: nothing of it to carry, and what it
-                    // defines was not carried either.
-                    RecordListing::MissingBranch => {
-                        complete = false;
-                        (String::new(), None, scoped)
-                    }
-                };
+                let (listing, next, listed) =
+                    match ssh_record_listing(&mut stdin, &mut stdout, branch, after.as_deref())? {
+                        RecordListing::Names {
+                            listing,
+                            next,
+                            scoped: listed,
+                        } => (listing, next, listed),
+                        // The branch is gone between the ref listing and the record
+                        // listing, as over HTTP: nothing of it to carry, and what it
+                        // defines was not carried either.
+                        RecordListing::MissingBranch => {
+                            complete = false;
+                            (String::new(), None, scoped)
+                        }
+                    };
                 scoped = listed;
                 // A name from the remote is only used when it names a record: see
                 // `extend_pending` and `listed_record_paths`.
@@ -1951,7 +2075,7 @@ fn ssh_fetch(
             refs = listed_refs(listing.lines())?;
             if complete
                 && scoped
-                && let Some(branch) = branch.as_deref()
+                && let Some(branch) = branch
                 && listing_branch_moved(branch, &anchored, &refs)
             {
                 restarts += 1;
@@ -2003,7 +2127,7 @@ fn ssh_fetch(
     drop(stdin);
     let _ = child.wait();
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
-    let scope = if scoped { branch.as_deref() } else { None };
+    let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
     if preserve_local_comments {
         repo.import_comments_preserving_local(&comments)?;
@@ -2014,6 +2138,7 @@ fn ssh_fetch(
         source,
         downloaded,
         stale,
+        scoped,
     })
 }
 

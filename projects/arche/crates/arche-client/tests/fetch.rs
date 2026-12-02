@@ -936,6 +936,10 @@ fn collecting_a_record_of(
     origin: &Repository,
     head: CommitHash,
     dropped: String,
+    // Whether the pass took the branch with the record: what no ref reaches any more
+    // is what a pass collects, so a record of a branch that is still there is not one
+    // it takes.
+    branch_deleted: bool,
 ) -> (SocketAddr, Arc<Mutex<usize>>) {
     // In the order the server lists them, which is the order a transfer fetches
     // them in: the commits of the branch before the objects of their snapshots.
@@ -981,7 +985,15 @@ fn collecting_a_record_of(
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                 let route = path.split('?').next().unwrap_or_default();
                 let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
-                    ("200 OK", refs.into_bytes())
+                    // The pass takes the records a branch alone reached, so it takes
+                    // the branch with them: a branch the remote no longer names is not
+                    // listed again, and the transfer that reads the refs after it is the
+                    // one that answers for the branch being gone.
+                    if !branch_deleted || *listings.lock().unwrap() == 0 {
+                        ("200 OK", refs.clone().into_bytes())
+                    } else {
+                        ("200 OK", Vec::new())
+                    }
                 } else if route.ends_with("/files") {
                     let mut count = listings.lock().unwrap();
                     *count += 1;
@@ -1026,9 +1038,12 @@ fn collecting_a_record_of(
 /// record is then here without the objects its snapshot names. `has_record(Commit)`
 /// cannot tell that apart from a commit this repository can serve, and pointing
 /// `refs/remotes/origin/<branch>` at it would name a commit nothing can check out,
-/// show or diff - and no later transfer repairs it, because the branch is gone from
-/// the listing that would point the ref again. The ref is left where it was, and the
-/// next transfer is what brings the records and the ref together.
+/// show or diff. Nothing that is left of the branch says it, either: what a pass takes
+/// is what no ref reaches any more, so the branch that lost the record is one the
+/// remote has moved away from or deleted, and the ref listing read at the end of the
+/// walk is what says so. The ref is therefore not pointed at the half-carried commit -
+/// and the branch taken again on its own finds it gone, so what is left is no ref at
+/// all.
 #[test]
 fn a_fetch_does_not_point_a_ref_at_a_commit_a_pass_left_half_carried() {
     let origin_dir = TempDir::new().unwrap();
@@ -1053,7 +1068,7 @@ fn a_fetch_does_not_point_a_ref_at_a_commit_a_pass_left_half_carried() {
                 .unwrap()
         })
         .expect("the origin's snapshot names an object the fetching repository lacks");
-    let (address, _) = collecting_a_record_of(&origin, head, object_record_path(dropped.0));
+    let (address, _) = collecting_a_record_of(&origin, head, object_record_path(dropped.0), true);
     let url = format!("http://{address}/repo");
     repo.set_remote(&url).unwrap();
     let repo = Repository::open(temp.path()).unwrap();
@@ -1126,7 +1141,7 @@ fn a_pull_carries_a_record_an_ancestor_of_the_branch_lost() {
     // The remote serves every record `origin` lists for the branch, so the one the
     // copy lost is the one the pull has to ask for: `dropped` names a path no
     // listing carries, which leaves the remote with nothing to refuse.
-    let (address, _) = collecting_a_record_of(&origin, head, format!("objects/00/00/{hex}"));
+    let (address, _) = collecting_a_record_of(&origin, head, format!("objects/00/00/{hex}"), false);
     let repo = Repository::open(&local).unwrap();
     repo.set_remote(&format!("http://{address}/repo")).unwrap();
     let repo = Repository::open(&local).unwrap();
@@ -1156,10 +1171,15 @@ fn a_pull_carries_a_record_an_ancestor_of_the_branch_lost() {
 /// returns says whether the unscoped listing was asked for at all.
 fn listing_remote(
     refs: String,
+    refs_after: Option<String>,
     scoped: (&'static str, Vec<u8>),
     unscoped: Vec<u8>,
 ) -> (SocketAddr, Arc<AtomicBool>) {
     let unscoped_asked = Arc::new(AtomicBool::new(false));
+    // Whether the remote answered the branch as gone from its record listing: a branch
+    // a remote deletes is one its ref listing stops naming, and the transfer that reads
+    // the refs next is the one that answers for it.
+    let named_absent = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let flag = Arc::clone(&unscoped_asked);
@@ -1167,7 +1187,9 @@ fn listing_remote(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let flag = Arc::clone(&flag);
+            let named_absent = Arc::clone(&named_absent);
             let refs = refs.clone();
+            let refs_after = refs_after.clone();
             let (scoped_status, scoped_body) = (scoped.0, scoped.1.clone());
             let unscoped = unscoped.clone();
             thread::spawn(move || {
@@ -1190,8 +1212,15 @@ fn listing_remote(
                 // the route is what is matched and the query what is read.
                 let route = path.split('?').next().unwrap_or_default();
                 let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
-                    ("200 OK", refs.into_bytes())
+                    let named = match &refs_after {
+                        Some(after) if named_absent.load(Ordering::SeqCst) => after,
+                        _ => &refs,
+                    };
+                    ("200 OK", named.clone().into_bytes())
                 } else if path.contains("/files?branch=") {
+                    if scoped_status == "404 Not Found" && !scoped_body.is_empty() {
+                        named_absent.store(true, Ordering::SeqCst);
+                    }
                     (scoped_status, scoped_body)
                 } else if route.ends_with("/files") {
                     flag.store(true, Ordering::SeqCst);
@@ -1231,6 +1260,7 @@ fn a_pull_of_a_branch_the_remote_does_not_have_carries_nothing() {
     let elsewhere = CommitHash(Hash32::sha256(b"a branch this pull does not touch"));
     let (address, unscoped_asked) = listing_remote(
         format!("other\t{}\n", elsewhere.to_hex()),
+        None,
         ("404 Not Found", b"branch not found".to_vec()),
         format!("{}\n", served_record()).into_bytes(),
     );
@@ -1257,13 +1287,18 @@ fn a_pull_of_a_branch_the_remote_does_not_have_carries_nothing() {
 
 /// "This repository has no such branch" is an answer, not a failed request: the
 /// client may not read it as "an older server, ask for everything", which would
-/// transfer the whole repository and point every origin ref.
+/// transfer the whole repository and point every origin ref. A remote that deletes a
+/// branch answers its ref listing with the branch for a moment after its records are
+/// gone, so the transfer that read the records says the branch was left behind and the
+/// branch is taken again: the ref listing read then no longer names it, its ref is
+/// dropped, and the pull finds the branch the remote does not have.
 #[test]
 fn a_branch_the_remote_says_it_does_not_have_is_not_a_full_transfer() {
     let temp = TempDir::new().unwrap();
     let remote_tip = CommitHash(Hash32::sha256(b"a tip this repository does not have"));
     let (address, unscoped_asked) = listing_remote(
         format!("main\t{}\n", remote_tip.to_hex()),
+        Some(format!("other\t{}\n", remote_tip.to_hex())),
         ("404 Not Found", b"branch not found".to_vec()),
         format!("{}\n", served_record()).into_bytes(),
     );
@@ -1287,20 +1322,33 @@ fn a_branch_the_remote_says_it_does_not_have_is_not_a_full_transfer() {
 /// without branch-scoped listing answers the path as unknown, without the body that
 /// says the branch is absent, and the transfer still gets its records from the
 /// unscoped listing.
+///
+/// That listing is read for the whole repository and not for the branch, so what it
+/// carried is not what the branch's tip names: here the tip is one whose records this
+/// stub never served, and the ref is not pointed at it. The pull says which branch it
+/// could not read instead of deciding from a ref that names an earlier tip or no commit
+/// at all - the records are published either way, which is what a fallback listing is
+/// good for.
 #[test]
 fn an_older_server_without_a_branch_scoped_listing_still_serves_the_records() {
     let temp = TempDir::new().unwrap();
     let remote_tip = CommitHash(Hash32::sha256(b"a tip this repository does not have"));
     let (address, unscoped_asked) = listing_remote(
         format!("main\t{}\n", remote_tip.to_hex()),
+        None,
         ("404 Not Found", Vec::new()),
         format!("{}\n", served_record()).into_bytes(),
     );
     let url = format!("http://{address}/repo");
     let repo = open_pulling(temp.path(), &url);
 
-    arche_client::pull(&repo, false, false).unwrap();
+    let error = arche_client::pull(&repo, false, false)
+        .expect_err("a branch whose tip records were never carried was read as a sync");
 
+    assert!(
+        format!("{error:#}").contains("did not carry"),
+        "the pull did not say why it refused: {error:#}"
+    );
     assert!(
         unscoped_asked.load(Ordering::SeqCst),
         "a server without branch-scoped listing was not asked for the records"
@@ -1311,6 +1359,11 @@ fn an_older_server_without_a_branch_scoped_listing_still_serves_the_records() {
         repo.has_record(arche_core::pack::PackKind::Symbol, hash)
             .unwrap(),
         "the fallback listing's records never arrived"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        None,
+        "the ref was pointed at a tip whose records the transfer never carried"
     );
 }
 
@@ -1323,6 +1376,7 @@ fn a_listing_name_longer_than_the_limit_is_refused() {
     let huge = format!("objects/{}", "a".repeat(8 * 1024));
     let (address, _) = listing_remote(
         String::new(),
+        None,
         ("404 Not Found", Vec::new()),
         format!("{huge}\n").into_bytes(),
     );
@@ -1846,28 +1900,18 @@ fn rewritten_under_the_transfer(
 /// the old history had after the place the page ended at appear in no page: they are
 /// never asked for, and no answer says they are missing. `complete` counts only the
 /// names the transfer received, so it still says "everything this listing gave is
-/// here" - and the ref is pointed at a commit whose snapshot the transfer never
-/// carried, the state `publish_and_point_at` promises cannot happen and no later
-/// transfer repairs, because the rewritten history no longer lists those names. The
-/// refs the listing is computed from are therefore read again when the walk ends, and
-/// a walk whose basis moved is no listing at all: it is taken again from the refs read
-/// now.
-/// A record listing of every record is computed from the record trees, not from the
-/// refs, so a branch rewritten by another client under the walk takes none of the
-/// names the walk was given away: the pages still cover every name the listing had.
-/// What the transfer may not do is point that branch: the names its new history had
-/// before the place a page ended at are in no page at all, never asked for and never
-/// answered missing, while `complete` counts only the names the transfer received.
-/// The ref is therefore left where it was - and the transfer says so
-/// (`FetchTransfer::stale`) - instead of naming a commit whose snapshot was never
-/// carried, which is the state `publish_and_point_at` promises cannot happen and no
-/// later transfer repairs, because the rewritten history no longer lists those names.
-/// The walk is not taken again either: taking it again would pay for every page of
-/// the repository again for a branch this transfer is not about to point, and a
-/// second transfer - the one that reads a listing computed from the tip the branch
-/// has now - carries it and points the ref.
+/// here" - and a walk whose basis moved is no listing of that branch at all. The refs
+/// the listing is computed from are therefore read again when the walk ends, and no
+/// ref whose tip is not the one the pages were computed under is pointed from it.
+///
+/// What a fetch promises is the ref listing, though, and a ref left at an earlier
+/// transfer's value - or never written - is what its callers read as the remote: the
+/// branch is then taken again on its own ([`arche_client::fetch`] does that for every
+/// branch a transfer left). The pages of that transfer are computed from the tip the
+/// branch has now, so the ref names a commit the transfer read to the end of, and the
+/// listing of every record is not walked a second time for it.
 #[test]
-fn a_fetch_that_finds_the_branch_rewritten_under_it_points_no_ref() {
+fn a_fetch_takes_the_branch_again_when_it_moved_under_the_walk() {
     // The history the rewrite drops.
     let dropped_dir = TempDir::new().unwrap();
     let dropped = Repository::init(dropped_dir.path()).unwrap();
@@ -1894,40 +1938,119 @@ fn a_fetch_that_finds_the_branch_rewritten_under_it_points_no_ref() {
 
     assert_eq!(
         repo.ref_hash("refs/remotes/origin/main").unwrap(),
-        None,
-        "the ref names a tip whose listing the transfer read only half of"
+        Some(head),
+        "the branch moved under the walk and was not taken again from the tip it has now"
+    );
+    // The tip the ref names is one the transfer read to the end of: every object of
+    // its snapshot is here, which is what a walk whose pages came from another history
+    // cannot promise.
+    for (_, object) in repo.read_commit(head).unwrap().objects {
+        assert!(
+            repo.has_record(arche_core::pack::PackKind::Object, object.0)
+                .unwrap(),
+            "the ref names a commit whose snapshot was never carried"
+        );
+    }
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        2,
+        "the listing of every record was walked again because a branch moved, or the \
+         branch that moved was not taken again on its own"
+    );
+}
+
+/// `pull` reads `refs/remotes/origin/<branch>` as the remote's tip and decides "already
+/// in sync", fast-forward, rebase or reset from it. A branch that moved under the
+/// transfer is one the transfer does not point (`FetchTransfer::stale`), so the ref
+/// still names the commit an earlier transfer carried - and that is exactly the value a
+/// local head that is in sync used to hold: the pull said "in sync" while the remote was
+/// ahead, and `--rebase` rewrote the local work onto a commit the remote was not at any
+/// more. The branch is taken again on its own, and the local branch is fast-forwarded to
+/// the tip that transfer read.
+#[test]
+fn a_pull_fast_forwards_to_the_tip_the_transfer_carried() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let earlier = origin.commit_index("on main", false).unwrap();
+    // The workspace of the pulling client, as the remote is before the push.
+    let temp = TempDir::new().unwrap();
+    copy_dir(origin_dir.path(), temp.path());
+    let repo = Repository::open(temp.path()).unwrap();
+    // The push that lands while the transfer reads.
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let moved = origin.commit_index("pushed later", false).unwrap();
+
+    let listing = origin.branch_record_files("main").unwrap().unwrap();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let scoped = BTreeMap::from([("main".to_owned(), listing)]);
+    let (address, first_pages) = moving_remote(
+        vec![("main".to_owned(), earlier)],
+        vec![("main".to_owned(), moved)],
+        Vec::new(),
+        scoped,
+        served,
+    );
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    repo.set_ref("refs/remotes/origin/main", earlier).unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+    assert_eq!(
+        repo.head_commit().unwrap(),
+        earlier,
+        "the pull did not start from the tip the ref named"
+    );
+
+    assert_eq!(
+        arche_client::pull(&repo, false, false).unwrap(),
+        arche_client::PullOutcome::Normal
+    );
+
+    assert_eq!(
+        repo.head_commit().unwrap(),
+        moved,
+        "the pull read a ref the transfer left where it was and reported the branch as \
+         in sync"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(moved),
+        "the branch the pull read is not the one the transfer carried"
     );
     assert_eq!(
         *first_pages.lock().unwrap(),
-        1,
-        "the listing of every record was taken again because a branch moved, for \
-         every page of the repository"
-    );
-
-    // The next transfer reads a listing computed from the tip the branch has now,
-    // and points the ref at it.
-    arche_client::fetch(&repo).unwrap();
-    assert_eq!(
-        repo.ref_hash("refs/remotes/origin/main").unwrap(),
-        Some(head),
-        "a branch that had stopped moving was still not pointed"
+        vec![Some("main".to_owned()), Some("main".to_owned())],
+        "the pull did not take the branch again on its own"
     );
 }
 
 /// A remote whose record listing is one page of `listing`, and whose refs change
 /// from `before` to `after` as soon as the first page has been asked - what another
-/// client's `arche push` looks like to a transfer that is reading. `served` is every
-/// record the stub answers for, so a test can put the records of the tip a branch
-/// moved to on offer and leave the pinning rule as the only thing that keeps the ref
-/// where it is. The counter says how many first pages the transfer asked for.
+/// client's `arche push` looks like to a transfer that is reading. `scoped` is what it
+/// lists for a branch-scoped request, by branch name, and `listing` is what it lists
+/// for one that asks for every record. `served` is every record the stub answers for,
+/// so a test can put the records of the tip a branch moved to on offer and leave the
+/// pinning rule as the only thing that decides which ref is pointed.
+///
+/// The counter names the branch of every first page the stub was asked for, in order,
+/// and `None` for a page of the listing of every record: a test says with it which walk
+/// was taken and which was not.
 fn moving_remote(
     before: Vec<(String, CommitHash)>,
     after: Vec<(String, CommitHash)>,
     listing: Vec<String>,
+    scoped: BTreeMap<String, Vec<String>>,
     served: BTreeMap<String, Vec<u8>>,
-) -> (SocketAddr, Arc<Mutex<usize>>) {
+) -> (SocketAddr, Arc<Mutex<Vec<Option<String>>>>) {
     let moved = Arc::new(AtomicBool::new(false));
-    let first_pages = Arc::new(Mutex::new(0usize));
+    let first_pages: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let remote_moved = Arc::clone(&moved);
@@ -1940,6 +2063,7 @@ fn moving_remote(
             let before = before.clone();
             let after = after.clone();
             let listing = listing.clone();
+            let scoped = scoped.clone();
             let served = served.clone();
             thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1958,13 +2082,21 @@ fn moving_remote(
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                 let route = path.split('?').next().unwrap_or_default();
-                let after_cursor = path
+                let query = path
                     .split_once('?')
                     .map(|(_, query)| query)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let after_cursor = query
                     .split('&')
                     .find_map(|pair| pair.strip_prefix("after="))
                     .filter(|after| !after.is_empty());
+                // Which branch the listing was scoped to, if any: the page this stub
+                // answers is the one that branch's history names.
+                let asked_branch = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("branch="))
+                    .filter(|branch| !branch.is_empty())
+                    .map(str::to_owned);
                 let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
                     let refs = if moved.load(Ordering::SeqCst) {
                         &after
@@ -1978,10 +2110,14 @@ fn moving_remote(
                     ("200 OK", body.into_bytes())
                 } else if route.ends_with("/files") {
                     if after_cursor.is_none() {
-                        *first_pages.lock().unwrap() += 1;
+                        first_pages.lock().unwrap().push(asked_branch.clone());
                     }
+                    let names: &[String] = match &asked_branch {
+                        Some(branch) => scoped.get(branch).map(Vec::as_slice).unwrap_or(&listing),
+                        None => &listing,
+                    };
                     let (page, _) = arche_core::protocol::listing_page(
-                        listing.iter().map(String::as_str),
+                        names.iter().map(String::as_str),
                         after_cursor,
                         4096,
                     );
@@ -2018,18 +2154,20 @@ fn moving_remote(
 /// repository whose tasks push their own branches all the time, so that protection
 /// turned the common case into the slow path and into failed tasks.
 ///
-/// A branch that moved is a branch this transfer cannot vouch for - the pages that
-/// named its records were computed from the tip it no longer has - so it is left where
-/// it was, per branch, and the walk is not taken again:
+/// A branch that moved is a branch that walk cannot vouch for - the pages that named
+/// its records were computed from the tip it no longer has - so no ref is pointed from
+/// it. What a fetch promises is the ref listing it read, though: a ref left at the
+/// value an earlier transfer wrote tells its caller that the remote is at a commit it
+/// is not at, and one that was never written tells it that the remote does not have the
+/// branch (`agent-runtime` prepares a Foundry task by testing for that file). The
+/// branch is therefore taken again on its own:
 ///
-/// - the walk is read once, although `other` moved;
-/// - `main`, whose tip stayed put, is pointed even though its records and `other`'s
-///   were read in the same transfer;
-/// - `other` keeps the ref an earlier transfer wrote, although the records of the tip
-///   it moved to were carried as well, because a ref names a branch the pages were
-///   computed from and not a commit that happens to be here.
+/// - the listing of every record is read once, although `other` moved;
+/// - `main`, whose tip stayed put, is pointed from that walk;
+/// - `other` is pointed from a transfer scoped to it, whose pages were computed from
+///   the tip it moved to - and not by walking every record name of the remote again.
 #[test]
-fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
+fn a_branch_another_client_moved_under_the_walk_is_taken_again_on_its_own() {
     let origin_dir = TempDir::new().unwrap();
     let origin = Repository::init(origin_dir.path()).unwrap();
     origin.create_technical_system("on-main").unwrap();
@@ -2040,8 +2178,7 @@ fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
     origin.create_technical_system("on-other").unwrap();
     origin.add_all().unwrap();
     let other = origin.commit_index("on other", false).unwrap();
-    // The commit `other` is pushed to while the transfer reads: its records are on
-    // offer, so only the pinning rule keeps the ref off it.
+    // The commit `other` is pushed to while the transfer reads.
     origin.create_technical_system("pushed-later").unwrap();
     origin.add_all().unwrap();
     let moved = origin.commit_index("pushed later", false).unwrap();
@@ -2056,11 +2193,18 @@ fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
             served.insert(relative.clone(), bytes);
         }
     }
+    // What a transfer scoped to `other` is listed after the push: the records of the
+    // tip it moved to.
+    let scoped = BTreeMap::from([(
+        "other".to_owned(),
+        origin.branch_record_files("other").unwrap().unwrap(),
+    )]);
 
     let (address, first_pages) = moving_remote(
         vec![("main".to_owned(), main), ("other".to_owned(), other)],
         vec![("main".to_owned(), main), ("other".to_owned(), moved)],
         listing,
+        scoped,
         served,
     );
     let temp = TempDir::new().unwrap();
@@ -2072,8 +2216,9 @@ fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
 
     assert_eq!(
         *first_pages.lock().unwrap(),
-        1,
-        "the listing of every record was taken again because another branch moved"
+        vec![None, Some("other".to_owned())],
+        "the listing of every record was taken again because another branch moved, or \
+         the branch that moved was not taken again on its own"
     );
     assert_eq!(
         repo.ref_hash("refs/remotes/origin/main").unwrap(),
@@ -2082,9 +2227,9 @@ fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
     );
     assert_eq!(
         repo.ref_hash("refs/remotes/origin/other").unwrap(),
-        Some(other),
-        "a branch that moved under the walk was pointed at a commit whose pages were \
-         computed from another tip"
+        Some(moved),
+        "a branch that moved under the walk was left at the tip an earlier transfer \
+         wrote, or pointed at a commit whose pages were computed from another tip"
     );
 }
 
@@ -2093,8 +2238,14 @@ fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
 /// last transfer wrote that ref or left it where an earlier one put it. A branch that
 /// moved under the transfer is one it does not point, so the ref still names the
 /// commit the earlier transfer carried: resetting to it drops the local commits and
-/// lands on a commit the remote is not at any more, silently. The command refuses
-/// instead, and moves nothing.
+/// lands on a commit the remote is not at any more, silently. The transfer is taken
+/// again for the branch while that is worth something, and then the command refuses
+/// and moves nothing.
+///
+/// The transfer is also the branch's own: a discard reads one ref and moves one
+/// branch, so the pages it reads are the ones that branch's history names, and a
+/// collection pass on another branch - which leaves `complete` false for the whole
+/// listing of every record - cannot make it refuse a reset it could carry out.
 #[test]
 fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
     let origin_dir = TempDir::new().unwrap();
@@ -2110,7 +2261,7 @@ fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
     repo.create_technical_system("local-work").unwrap();
     repo.add_all().unwrap();
     let local_head = repo.commit_index("local work", false).unwrap();
-    let (address, _) = moving_remote(
+    let (address, first_pages) = moving_remote(
         vec![("main".to_owned(), remote_tip)],
         // The remote's branch moves to a commit this transfer is not given.
         vec![(
@@ -2120,6 +2271,7 @@ fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
         // The earlier transfer carried everything the branch had, so nothing is asked
         // for and the only question left is whether the ref may be reset to.
         Vec::new(),
+        BTreeMap::new(),
         BTreeMap::new(),
     );
     let url = format!("http://{address}/repo");
@@ -2138,5 +2290,10 @@ fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
         repo.head_commit().unwrap(),
         local_head,
         "the local commit was thrown away for a tip the transfer never carried"
+    );
+    let pages = first_pages.lock().unwrap().clone();
+    assert!(
+        pages.iter().all(|page| page.as_deref() == Some("main")),
+        "a discard of one branch listed every record of the repository: {pages:?}"
     );
 }
