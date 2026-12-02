@@ -40,7 +40,7 @@ cat > "$config" <<EOF
 # that runs /usr/local/bin/foundry-arche-stdio. Do not set ForceCommand here:
 # it would override that per-key command.
 Match User foundry-arche
-    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %k $authorized_keys
+    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k $authorized_keys
     AuthorizedKeysCommandUser $command_user
     PasswordAuthentication no
     KbdInteractiveAuthentication no

@@ -39,7 +39,10 @@ ssh-ed25519 AAAAC3Nza... project-a
 ssh-ed25519 AAAAC3Nza... project-b
 ```
 
-每行一个公钥和一个仓库名。
+每行一个公钥和一个仓库名：公钥按 `算法 blob` 写（与 `authorized_keys` 一致），后面跟仓库名。
+映射未命中时脚本不会静默：它会向 stderr（sshd 下是 auth 日志）写一条
+`foundry-arche-authorized-keys: no entry ...`，可用 `journalctl -t foundry-arche-authorized-keys`
+或 `grep foundry-arche-authorized-keys /var/log/auth.log` 查原因。
 
 `foundry-arche-authorized-keys` 会输出：
 
@@ -53,6 +56,10 @@ command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a",no-port-forwar
 
 `install-sshd.sh` 会写入 `/etc/ssh/sshd_config.d/20-foundry-arche.conf`，
 校验配置并 reload。也可以手工参考 `sshd_config.example`。
+
+`AuthorizedKeysCommand` 必须用 `%u %t %k` 传参（用户、公钥算法、公钥 blob），
+公钥的两半都要传：脚本按 `算法 + blob` 和映射行比对，也按同样的两半输出授权行。
+少了 `%t`（例如仍写着 `%u %k`）脚本会在 auth 日志里报参数不对，而不是静默不授权。
 
 `AuthorizedKeysCommandUser` 需要对控制面生成的文件有读权限；脚本默认使用
 sudo 调用者（通常是操作员账户）。不要把 `AuthorizedKeysCommandUser` 设为
@@ -98,7 +105,7 @@ SSH 公钥。接入宿主 sshd 时：
 
    ```text
    Match User foundry-arche
-       AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %k /home/<operator>/.foundry/arche-sshd/authorized_keys
+       AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k /home/<operator>/.foundry/arche-sshd/authorized_keys
        AuthorizedKeysCommandUser <authorized keys user>
        PasswordAuthentication no
    ```

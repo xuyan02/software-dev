@@ -2,49 +2,103 @@
 # AuthorizedKeysCommand for Arche SSH access.
 #
 # sshd_config:
-#   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %k
+#   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k
 #   AuthorizedKeysCommandUser nobody
+#
+# %t and %k are the two halves of the key sshd is asking about - the algorithm
+# and the base64 blob - because that is what an authorized_keys line carries.
 #
 # Mapping file /etc/arche/keys:
 #   ssh-ed25519 AAAAC3... project
 #
-# Each line grants one public key access to one repository. The forced
-# command embeds the repository so the client cannot request another one.
+# Each line grants one public key (algorithm, blob) access to one repository.
+# Anything after the repository name is ignored, so a line may carry a comment.
+# The forced command embeds the repository so the client cannot request another
+# one.
 #
 # Foundry manages keys in a ready-made authorized_keys file. Pass it as the
-# third argument to serve that file directly:
-#   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %k /home/<operator>/.foundry/arche-sshd/authorized_keys
+# fourth argument to serve that file directly:
+#   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k /home/<operator>/.foundry/arche-sshd/authorized_keys
 
 set -eu
 
 user=${1:-}
-key=${2:-}
-authorized_keys=${3:-}
+key_type=${2:-}
+key=${3:-}
+authorized_keys=${4:-}
 mapping=${ARCHE_KEY_MAP:-/etc/arche/keys}
 repos_root=${ARCHE_REPOS_ROOT:-/srv/arche}
 
+# sshd reads only stdout, so anything an operator needs to see has to go
+# elsewhere: stderr when run by hand, the auth log when run by the daemon.
+warn() {
+    printf 'foundry-arche-authorized-keys: %s\n' "$1" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t foundry-arche-authorized-keys -p auth.warning "$1" 2>/dev/null || true
+    fi
+}
+
 if [ -n "$authorized_keys" ]; then
-    [ -r "$authorized_keys" ] || exit 0
+    if [ ! -r "$authorized_keys" ]; then
+        warn "cannot read authorized keys file $authorized_keys"
+        exit 0
+    fi
     exec /bin/cat "$authorized_keys"
 fi
 
-if [ "$user" != "foundry-arche" ] || [ -z "$key" ] || [ ! -r "$mapping" ]; then
+if [ "$user" != "foundry-arche" ]; then
     exit 0
 fi
 
-while IFS=' ' read -r allowed_key repo rest; do
-    [ -z "$allowed_key" ] && continue
-    case "$allowed_key" in \#*) continue ;; esac
-    if [ "$allowed_key" = "$key" ]; then
-        case "$repo" in
-            ""|*/*|*..*)
-                continue
-                ;;
-        esac
-        printf 'command="/usr/local/bin/foundry-arche-stdio %s %s",no-port-forwarding,no-agent-forwarding,no-pty %s\n' \
-            "$repos_root" "$repo" "$key"
+# Both halves must arrive: a configuration still written as "%u %k" hands over
+# the blob where the algorithm belongs, and nothing below would ever match.
+case "$key_type" in
+    ssh-*|ecdsa-*|sk-*) ;;
+    "")
+        warn "sshd passed no key algorithm; AuthorizedKeysCommand should be: %u %t %k"
         exit 0
+        ;;
+    *)
+        if [ -n "$key" ] && [ -r "$key" ] && [ -f "$key" ]; then
+            warn "AuthorizedKeysCommand is still written as %u %k; it should be %u %t %k"
+            exec /bin/cat "$key"
+        fi
+        warn "sshd passed '$key_type' where the key algorithm belongs; AuthorizedKeysCommand should be: %u %t %k"
+        exit 0
+        ;;
+esac
+
+if [ -z "$key" ]; then
+    warn "sshd passed no public key for the $key_type key; AuthorizedKeysCommand should be: %u %t %k"
+    exit 0
+fi
+
+if [ ! -r "$mapping" ]; then
+    warn "cannot read key mapping $mapping"
+    exit 0
+fi
+
+# A hand-edited file may lack a final newline, which read reports as EOF while
+# still filling the fields: take that last line too.
+while read -r entry_type entry_key repo comment || [ -n "$entry_type" ]; do
+    case "$entry_type" in
+        ""|\#*) continue ;;
+    esac
+    if [ "$entry_type" != "$key_type" ] || [ "$entry_key" != "$key" ]; then
+        continue
     fi
+    # The repository name becomes a path under repos_root and a word in the
+    # forced command, so it may not escape its directory or carry spaces.
+    case "$repo" in
+        ""|*/*|*..*)
+            warn "ignoring the mapping entry for the $entry_type key: '$repo' is not a repository name"
+            continue
+            ;;
+    esac
+    printf 'command="/usr/local/bin/foundry-arche-stdio %s %s",no-port-forwarding,no-agent-forwarding,no-pty %s %s\n' \
+        "$repos_root" "$repo" "$entry_type" "$entry_key"
+    exit 0
 done < "$mapping"
 
+warn "no entry for the $key_type key in $mapping"
 exit 0

@@ -6,7 +6,8 @@
 # repository by foundry-arche-authorized-keys and foundry-arche-stdio.
 
 Match User foundry-arche
-    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %k
+    # %t and %k are the key algorithm and blob, the two halves of a key line.
+    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k
     AuthorizedKeysCommandUser nobody
     PasswordAuthentication no
     PermitTTY no
