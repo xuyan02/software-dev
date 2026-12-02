@@ -89,3 +89,9 @@ fetch：
   服务端不再列出 pack 文件，pack 内对象通过虚拟 loose 路径按需读取；
   本地已存在 loose 或 packed record 时跳过下载；
   当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。
+  记录清单按页返回，每页都由对端按当时的 ref 现算，所以一次传输走完清单后
+  复核一次 ref 清单（HTTP `GET /refs`，stdio `REFS`）：分支在传输过程中被别的
+  客户端 `arche push --force` 改写到另一条历史时，旧游标之后的页来自另一份清单，
+  这次清单作废、按新 ref 重取（上限 `MAX_RELISTS`，超出则传输失败）；
+  `refs/remotes/origin/<branch>` 只在这份清单的依据未变、且带齐了它给出的每个
+  名字时才移动。

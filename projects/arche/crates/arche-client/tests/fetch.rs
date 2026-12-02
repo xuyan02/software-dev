@@ -1,5 +1,6 @@
 //! A transfer may not hold the maintenance lock while it waits on the remote.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1709,5 +1710,183 @@ fn a_listing_whose_cursor_does_not_move_is_a_failed_fetch() {
     assert!(
         format!("{error:#}").contains("not past"),
         "the fetch did not say why it stopped: {error:#}"
+    );
+}
+
+/// A remote whose record listing is computed from its refs at the moment it is
+/// asked, and whose branch another client rewrites (`arche push --force`) between
+/// the first page and the next one. The pages of that walk then come from two
+/// different histories - the cursor is the remote's place in a listing, and the
+/// listing is no longer the one it was read from - so the names the old history had
+/// after the page it ended at are in no page at all.
+///
+/// `dropped` is the history the first page is listed from and `kept` the one the
+/// branch is rewritten to; the counters say how many first pages and ref listings the
+/// transfer asked for.
+fn rewritten_under_the_transfer(
+    dropped: &Repository,
+    kept: &Repository,
+) -> (SocketAddr, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
+    // Both listings name every record of their history, in the order a server sorts
+    // them: the commits of the chain before the objects of their snapshots.
+    let records = |repo: &Repository| {
+        let mut names = repo.branch_record_files("main").unwrap().unwrap();
+        names.sort();
+        names
+    };
+    let old_names = records(dropped);
+    let new_names = records(kept);
+    let mut served: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for relative in old_names.iter().chain(new_names.iter()) {
+        // The two histories share what content addressing makes equal (the symbols
+        // of a qname, the root), so a record is served by whichever holds it.
+        let bytes = match kept.record_bytes(relative).unwrap() {
+            Some(bytes) => Some(bytes),
+            None => dropped.record_bytes(relative).unwrap(),
+        };
+        if let Some(bytes) = bytes {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let head = kept.ref_hash("refs/heads/main").unwrap().unwrap();
+    let started_from = dropped.ref_hash("refs/heads/main").unwrap().unwrap();
+
+    let rewritten = Arc::new(AtomicBool::new(false));
+    let first_pages = Arc::new(Mutex::new(0usize));
+    let refs_asked = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_rewritten = Arc::clone(&rewritten);
+    let remote_first_pages = Arc::clone(&first_pages);
+    let remote_refs_asked = Arc::clone(&refs_asked);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let rewritten = Arc::clone(&remote_rewritten);
+            let first_pages = Arc::clone(&remote_first_pages);
+            let refs_asked = Arc::clone(&remote_refs_asked);
+            let old_names = old_names.clone();
+            let new_names = new_names.clone();
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let after = path
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or_default()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .filter(|after| !after.is_empty());
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    *refs_asked.lock().unwrap() += 1;
+                    let tip = if rewritten.load(Ordering::SeqCst) {
+                        head
+                    } else {
+                        started_from
+                    };
+                    ("200 OK", format!("main\t{}\n", tip.0.to_hex()).into_bytes())
+                } else if route.ends_with("/files") {
+                    // Every page is computed from the refs the remote has when it is
+                    // asked, so the first page is listed from the history before the
+                    // rewrite and the pages after it from the history it was rewritten
+                    // to.
+                    let names = if rewritten.load(Ordering::SeqCst) {
+                        &new_names
+                    } else {
+                        &old_names
+                    };
+                    if after.is_none() {
+                        *first_pages.lock().unwrap() += 1;
+                    }
+                    let (page, _) = arche_core::protocol::listing_page(
+                        names.iter().map(String::as_str),
+                        after,
+                        512,
+                    );
+                    rewritten.store(true, Ordering::SeqCst);
+                    ("200 OK", page.into_bytes())
+                } else if let Some(relative) = route.split("/files/").nth(1) {
+                    match served.get(relative) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, first_pages, refs_asked)
+}
+
+/// A record listing is answered one page at a time, and each page is computed from
+/// the remote's refs as they are then. A branch rewritten by `arche push --force`
+/// under the walk is listed from its new history from the next page on, and the names
+/// the old history had after the place the page ended at appear in no page: they are
+/// never asked for, and no answer says they are missing. `complete` counts only the
+/// names the transfer received, so it still says "everything this listing gave is
+/// here" - and the ref is pointed at a commit whose snapshot the transfer never
+/// carried, the state `publish_and_point_at` promises cannot happen and no later
+/// transfer repairs, because the rewritten history no longer lists those names. The
+/// refs the listing is computed from are therefore read again when the walk ends, and
+/// a walk whose basis moved is no listing at all: it is taken again from the refs read
+/// now.
+#[test]
+fn a_fetch_that_finds_the_branch_rewritten_under_it_takes_the_listing_again() {
+    // The history the rewrite drops.
+    let dropped_dir = TempDir::new().unwrap();
+    let dropped = Repository::init(dropped_dir.path()).unwrap();
+    dropped
+        .create_technical_system("dropped-by-the-rewrite")
+        .unwrap();
+    dropped.add_all().unwrap();
+    dropped
+        .commit_index("dropped by the rewrite", false)
+        .unwrap();
+    // The history the branch is rewritten to.
+    let kept_dir = TempDir::new().unwrap();
+    let kept = Repository::init(kept_dir.path()).unwrap();
+    kept.create_technical_system("kept-by-the-rewrite").unwrap();
+    kept.add_all().unwrap();
+    let head = kept.commit_index("kept by the rewrite", false).unwrap();
+
+    let (address, first_pages, _) = rewritten_under_the_transfer(&dropped, &kept);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(head),
+        "the ref names the tip the abandoned pages started from, whose snapshot was \
+         never carried, instead of the tip the transfer took the listing again from"
+    );
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        2,
+        "the pages of two listings were spliced into one transfer"
     );
 }
