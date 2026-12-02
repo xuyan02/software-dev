@@ -9,11 +9,32 @@ use crate::commit::Commit;
 use crate::data::{InputObject, OutputObject};
 use crate::hash::{CommitHash, Hash32, ObjectHash, SymbolHash};
 use crate::object::{Object, ObjectKind};
+use crate::pack::PackKind;
 use crate::records::Operation;
 
 /// Magic of a loose object file. Pack readers do not add one per object.
 const LOOSE_MAGIC: &[u8; 4] = b"DSO2";
 use crate::util::{fanout_path, list_files, write_atomic};
+
+/// Whether the record `hash` of `kind` is already stored in the record tree at `root`.
+///
+/// The loose file is only half of that answer: a record tree's ordinary state is the packed
+/// one - every push, fetch and clone ends in a repack, which moves the loose files of the
+/// three trees into a pack - so the files under `objects/`, `symbols/` and `commits/` are
+/// empty for a repository that has been through a transfer. A writer that asks the loose
+/// path alone answers "not here" for a record the repository holds, and re-publishes it: a
+/// second copy beside the pack until the next repack, an fsync per record, and a change of
+/// the record set's version each time, which drops every listing a client may be reading.
+/// The pack is therefore asked as well - the same judgement
+/// [`Repository::has_record`](crate::object::repo::Repository::has_record) makes, and the
+/// read paths already fall back to the pack the same way.
+pub(crate) fn stored_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
+    if fanout_path(root, hash).is_file() {
+        return Ok(true);
+    }
+    let base = root.parent().context("record tree has no parent")?;
+    crate::pack::contains(base, kind, hash)
+}
 
 /// Storage for design objects and symbols.
 pub trait Store {
@@ -300,13 +321,14 @@ impl LooseObjectStore {
 
     fn write_record(&self, hash: ObjectHash, bytes: &[u8]) -> Result<()> {
         let path = fanout_path(&self.root, hash.0);
-        // A record is content addressed, so a name this store already holds is these
-        // bytes - a write of it publishes nothing a listing does not already name. It is
-        // not written again either: what publishing a record the repository already has
-        // would cost is a second fsync of the same bytes and a change of the version every
-        // listing is keyed on, which is what makes re-saving an unchanged object
+        // A record is content addressed, so a name the repository already holds - loose or
+        // in a pack - is these bytes: a write of it publishes nothing a listing does not
+        // already name. It is not written again either: what publishing a record the
+        // repository already has would cost is a second fsync of the same bytes, a loose
+        // copy beside the pack it is in, and a change of the version every listing is keyed
+        // on, which is what makes re-saving an unchanged object
         // ([`crate::object::repo::Repository::save_object`]) a no-op here.
-        if path.is_file() {
+        if stored_record(&self.root, PackKind::Object, hash.0)? {
             return Ok(());
         }
         // A record the store gains is a change of the record set a listing is computed
@@ -440,12 +462,12 @@ impl CommitStore {
         let bytes = commit.encode();
         let hash = CommitHash(Hash32::sha256(&bytes));
         let path = fanout_path(&self.root, hash.0);
-        // A commit is content addressed like every other record: the name this store
-        // already holds is this commit, and rewriting it would be a change of the record
-        // set that publishes nothing. A commit the store gains is one a listing has to see,
-        // and the operation that writes it records that once for all of its records
-        // ([`crate::records::Operation`]).
-        if !path.is_file() {
+        // A commit is content addressed like every other record: a name the repository
+        // already holds - loose or in a pack - is this commit, and rewriting it would be a
+        // change of the record set that publishes nothing. A commit the store gains is one
+        // a listing has to see, and the operation that writes it records that once for all
+        // of its records ([`crate::records::Operation`]).
+        if !stored_record(&self.root, PackKind::Commit, hash.0)? {
             self.records
                 .writing(|| write_atomic(&path, &bytes, &self.tmp))?;
         }
@@ -473,6 +495,8 @@ impl CommitStore {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
 
     fn record_with_count(count: u32) -> LooseInputObject {
@@ -507,6 +531,56 @@ mod tests {
         assert_eq!(
             input.objects().unwrap(),
             vec![ObjectHash(Hash32::sha256(b"only"))]
+        );
+    }
+
+    /// A packed record is a record the store holds. After a repack the tree of loose files
+    /// is empty and the pack is the whole of the store, so a write of a record the pack
+    /// carries publishes nothing: no loose copy beside the pack, no fsync of it, and no
+    /// change of the version every listing is keyed on.
+    #[test]
+    fn a_commit_a_pack_holds_is_not_written_again() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("repository");
+        fs::create_dir_all(dir.join("commits")).unwrap();
+        fs::create_dir_all(dir.join("packs")).unwrap();
+
+        let commit = Commit {
+            parent: None,
+            root: ObjectHash(Hash32::sha256(b"root")),
+            message: "packed".to_owned(),
+            author: "tester".to_owned(),
+            timestamp: 7,
+            objects: Vec::new(),
+        };
+        let bytes = commit.encode();
+        let hash = CommitHash(Hash32::sha256(&bytes));
+        let packed = [crate::pack::PackRecord {
+            kind: PackKind::Commit,
+            hash: hash.0,
+            payload: bytes,
+        }];
+        fs::write(
+            dir.join("packs").join("packed.pack"),
+            crate::pack::encode_indexed(&packed),
+        )
+        .unwrap();
+        assert!(
+            crate::pack::contains(&dir, PackKind::Commit, hash.0).unwrap(),
+            "the pack does not carry the commit this case is about"
+        );
+
+        let records = Arc::new(Operation::new(&dir));
+        let store = CommitStore::new(dir.join("commits"), dir.join("tmp"), records);
+        assert_eq!(store.write(&commit).unwrap(), hash);
+        assert!(
+            !fanout_path(&dir.join("commits"), hash.0).is_file(),
+            "a commit the pack holds was written again as a loose file"
+        );
+        assert_eq!(
+            crate::records::version(&dir).changes(),
+            0,
+            "a commit the pack holds was published as a change of the record set"
         );
     }
 }

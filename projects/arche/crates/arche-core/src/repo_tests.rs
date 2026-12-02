@@ -2798,6 +2798,50 @@ fn an_edit_records_one_change_of_the_record_set() {
     );
 }
 
+/// A record a pack holds is a record the repository has. A repository is in that state after
+/// any push, fetch or clone - each ends in a repack - and the trees it keeps its records in
+/// are then empty, so an edit that asks only the loose tree reads every record it needs as
+/// one the repository does not have: it rewrites them (a loose copy beside the pack, one
+/// fsync each) and moves the version every cached listing is keyed on, for a publication of
+/// nothing.
+#[test]
+fn an_edit_writes_no_record_a_pack_already_holds() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let qname = repo.intern("requirement/story/packed").unwrap();
+    let object = Object::ObjectList(ObjectList {
+        qname,
+        name: repo.intern("packed").unwrap(),
+        parent: repo.intern("requirement/story").unwrap(),
+        items: Vec::new(),
+    });
+    let hash = repo.save_object(&object).unwrap();
+    repo.repack().unwrap();
+    assert!(
+        repo.has_packed_record(PackKind::Object, hash.0).unwrap(),
+        "the repack did not move the object into a pack"
+    );
+    let loose = || fanout_path(&repo.dir().join("objects"), hash.0);
+    assert!(!loose().is_file(), "the repack left a loose object");
+
+    let before = records::version(&repo.dir).changes();
+    {
+        let _write = repo.write_guard().unwrap();
+        // The object and every name it carries are records the pack already has.
+        assert_eq!(repo.intern("requirement/story/packed").unwrap(), qname);
+        assert_eq!(repo.save_object(&object).unwrap(), hash);
+    }
+    assert_eq!(
+        records::version(&repo.dir).changes(),
+        before,
+        "an edit that publishes records the pack already holds moved the version"
+    );
+    assert!(
+        !loose().is_file(),
+        "the edit published a loose copy of a record the pack holds"
+    );
+}
+
 /// An operation that writes no record leaves the version where it was: a listing computed
 /// before it stays the answer, which is what saving a record the repository already has
 /// byte for byte has to cost - nothing.

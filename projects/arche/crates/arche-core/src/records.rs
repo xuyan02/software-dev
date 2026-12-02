@@ -45,6 +45,11 @@
 //! collection pass would leave a re-read listing naming the records it has just removed,
 //! which is exactly what a transfer asks a fresh listing to repair.
 //!
+//! The lease is held past the last guard of an operation for as long as one of the writes
+//! it covers is still landing ([`Operation::writing`]): the version names a record set that
+//! does not hold that record yet, so the record set is not settled - and no listing is kept
+//! for the version - until the last record the operation covers is in the tree.
+//!
 //! The lease needs no collector: it lives with the process, so an operation that is killed
 //! leaves the record set settled again when the kernel releases it.
 //!
@@ -201,7 +206,10 @@ pub fn changed(dir: &Path) -> Result<()> {
 /// Two operations of one repository share the state only when two threads share the
 /// `Repository` they were opened on: the lease is held until the last of them closes and
 /// the change is recorded once, which is the same answer for both - neither a version nor
-/// a listing can tell their writes apart.
+/// a listing can tell their writes apart. A write one of them covers is part of the
+/// operation until it has landed, not until the guard that started it closes ([`Self::writing`]):
+/// the version names a record set that does not hold that record yet, so the last guard may
+/// close while it is still on its way to the tree and the lease is held until it arrives.
 #[derive(Debug)]
 pub struct Operation {
     dir: PathBuf,
@@ -212,10 +220,26 @@ pub struct Operation {
 struct State {
     /// How many guards of this operation are open; the outermost one owns the lease.
     open: usize,
+    /// How many writes this operation covers that have not landed yet.
+    landing: usize,
     /// The lease, taken with the operation's one change and released with the last guard.
     lease: Option<Pass>,
     /// Whether this operation has already recorded its change.
     noted: bool,
+}
+
+impl State {
+    /// Whether this operation is still changing the record set: a guard is open, or a write
+    /// it covers is on its way to the tree.
+    fn running(&self) -> bool {
+        self.open > 0 || self.landing > 0
+    }
+
+    /// End the operation: release the lease and make the next guard a new operation.
+    fn end(&mut self) {
+        self.noted = false;
+        self.lease = None;
+    }
 }
 
 impl Operation {
@@ -241,13 +265,19 @@ impl Operation {
         self.lock().open += 1;
     }
 
-    /// Close one guard; the last one ends the operation and releases its lease.
+    /// Close one guard; the last one ends the operation once its writes have landed.
     pub fn close(&self) {
         let mut state = self.lock();
         state.open = state.open.saturating_sub(1);
-        if state.open == 0 {
-            state.noted = false;
-            state.lease = None;
+        // A guard can close while a write this operation covers is still landing - the two
+        // threads of one `Repository` handle - and the change that write is covered by names
+        // a record set that does not hold it yet. Releasing the lease there would let a
+        // listing computed in that window be kept as the answer for the version, with the
+        // record missing from it for as long as nothing else moves the version. So the
+        // operation ends when the last write lands ([`InFlight`]), not when the last guard
+        // closes.
+        if !state.running() {
+            state.end();
         }
     }
 
@@ -258,7 +288,7 @@ impl Operation {
     /// change, and outside one the write is a change of its own.
     pub fn note(&self) -> Result<()> {
         let mut state = self.lock();
-        if state.open == 0 {
+        if !state.running() {
             drop(state);
             return changed(&self.dir);
         }
@@ -273,6 +303,10 @@ impl Operation {
     /// for a set that no longer is. Every later record of the same operation costs one lock
     /// of this handle and nothing on disk.
     ///
+    /// The lease outlives the write as well as the guards: an operation is still changing
+    /// the record set while one of its records is on its way to the tree, so the last guard
+    /// closing in another thread does not end it before that record has landed ([`InFlight`]).
+    ///
     /// A write outside any operation is an operation of its own, and it records its change
     /// once the record is there: nothing else is part of it, so no lease has to be held
     /// across the write, and a listing computed before it is one the new version no longer
@@ -280,18 +314,24 @@ impl Operation {
     pub fn writing(&self, write: impl FnOnce() -> Result<()>) -> Result<()> {
         let covered = {
             let mut state = self.lock();
-            if state.open == 0 {
+            if !state.running() {
                 false
             } else {
                 self.record(&mut state)?;
+                state.landing += 1;
                 true
             }
         };
-        if covered {
-            return write();
+        if !covered {
+            write()?;
+            return changed(&self.dir);
         }
-        write()?;
-        changed(&self.dir)
+        // The count is given back by the drop, so a write that fails - or panics - still
+        // ends the operation it belonged to.
+        let landing = InFlight { operation: self };
+        let result = write();
+        drop(landing);
+        result
     }
 
     /// Record this operation's one change, if it has not been recorded yet.
@@ -316,6 +356,28 @@ impl Operation {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// One write an operation covers, until it lands.
+///
+/// The change an operation records names the record set its records are landing in, so the
+/// lease has to outlive every one of them and not only the guards that are open. Dropping
+/// this is what gives the write back: a write that was the last thing the operation had to
+/// do ends it, and one that was not leaves the operation running as it was - including a
+/// write that failed, because the change it was covered by is still recorded (an extra
+/// change costs a recomputed listing, a missing one would serve a stale answer).
+struct InFlight<'a> {
+    operation: &'a Operation,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.operation.lock();
+        state.landing = state.landing.saturating_sub(1);
+        if !state.running() {
+            state.end();
+        }
     }
 }
 
@@ -381,6 +443,8 @@ fn identity() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+
     use tempfile::TempDir;
 
     use super::*;
@@ -581,6 +645,50 @@ mod tests {
             version(temp.path()).changes(),
             2,
             "the second operation reused the change of the first"
+        );
+    }
+
+    /// A write still on its way to the tree is part of the operation: the last guard of a
+    /// handle can close in another thread (two threads sharing one `Repository`) while the
+    /// record lands, and the change that covers it names a record set the record is not in
+    /// yet. Releasing the lease there would leave the record set settled at a version that
+    /// does not describe it, and a listing computed in that window would answer for the
+    /// version without ever naming that record.
+    #[test]
+    fn a_write_in_flight_keeps_the_lease_until_it_lands() {
+        let temp = TempDir::new().unwrap();
+        let operation = Arc::new(Operation::new(temp.path()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (land_tx, land_rx) = mpsc::channel();
+        operation.open();
+        std::thread::scope(|scope| {
+            let writing = Arc::clone(&operation);
+            scope.spawn(move || {
+                writing
+                    .writing(|| {
+                        started_tx.send(()).unwrap();
+                        land_rx.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            started_rx.recv().unwrap();
+            // The only guard of this handle closes while that write is still landing.
+            operation.close();
+            assert!(
+                !settled(temp.path()),
+                "the operation ended before the record it covered landed"
+            );
+            land_tx.send(()).unwrap();
+        });
+        assert!(
+            settled(temp.path()),
+            "the record set stayed unsettled after the last write landed"
+        );
+        assert_eq!(
+            version(temp.path()).changes(),
+            1,
+            "the write was not covered by the operation's one change"
         );
     }
 

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::hash::SymbolHash;
+use crate::pack::PackKind;
 use crate::records::Operation;
+use crate::store::stored_record;
 use crate::util::{fanout_path, write_atomic};
 
 #[derive(Debug, Clone)]
@@ -26,10 +28,18 @@ impl SymbolStore {
         SymbolHash::of(text)
     }
 
+    /// The name `text` is stored under, or [`SymbolHash::ZERO`] when this repository does
+    /// not hold it.
+    ///
+    /// A symbol the record set has is one, wherever it is stored: in its own file, or as a
+    /// record of a pack after a repack. Asking the loose tree alone reads every packed name
+    /// as a name the repository does not hold, and makes [`Self::intern`] write it again -
+    /// a loose copy beside the pack, one fsync per name per edit, and a change of the
+    /// record set's version for a publication of nothing
+    /// ([`crate::store`] has the same judgement for objects and commits).
     pub fn find(&self, text: &str) -> Result<SymbolHash> {
         let hash = Self::hash(text);
-        let path = fanout_path(&self.root, hash.0);
-        if path.is_file() {
+        if stored_record(&self.root, PackKind::Symbol, hash.0)? {
             Ok(hash)
         } else {
             Ok(SymbolHash::ZERO)
