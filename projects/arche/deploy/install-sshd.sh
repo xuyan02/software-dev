@@ -11,10 +11,12 @@
 # daemon discarding its stderr, so the install would report success while every
 # key fails to load and no auth log line is written. The control plane creates that
 # file when it starts (even while no key is registered), so on a host that has
-# never run it the file is not there yet: start the control plane once, or create
-# the file empty as the operator with mode 0644 (a root-owned 0600 file would not
-# be readable by [command-user]), before installing (the script says so and stops
-# otherwise).
+# never run it neither the file nor the ~/.foundry/arche-sshd directory holding it
+# exists yet: start the control plane once, or create the file empty as the
+# operator with `install -D -m 0644 /dev/null <path>` (D creates that directory
+# with the 0755 the control plane gives it, while 0644 keeps the file readable by
+# [command-user]; a root-owned 0600 file would not be), before installing (the
+# script says so and stops otherwise).
 # sshd's AuthorizedKeysCommand runs as [command-user], which defaults to the sudo
 # caller and must be able to read the file. The Arche server itself still runs as
 # foundry-arche.
@@ -106,7 +108,11 @@ if [ ! -f "$authorized_keys" ]; then
     echo "To get past this before the control plane has ever run, create the file empty the way the" >&2
     echo "control plane would - as the account that owns that directory, readable by all 0644, not" >&2
     echo "root-owned 0600, because the check below reads it as $command_user:" >&2
-    echo "  install -m 0644 /dev/null $authorized_keys   # as the operator, without sudo" >&2
+    echo "  install -D -m 0644 /dev/null $authorized_keys   # as the operator, without sudo" >&2
+    echo "That directory is the control plane's too (it creates it 0755 before writing the file), so" >&2
+    echo "on a host that has never run the control plane it does not exist either: plain 'install -m" >&2
+    echo "0644' would only report 'cannot create regular file ...: No such file or directory' and" >&2
+    echo "create nothing, while -D creates the missing directory on the way." >&2
     echo "then re-run this script: the checks below (is it the file itself, can the command user" >&2
     echo "read it) need the file to exist, while sshd reads it by name at every login." >&2
     exit 64
@@ -162,6 +168,32 @@ for other in "$main_config" "$config_dir"/*.conf; do
     fi
 done
 
+# $config_dir has been used as a name until here ($config, the glob above,
+# includes_drop_in_dir); writing the drop-in is the first thing that needs it to
+# be a directory. A main configuration with an Include line whose glob matches
+# nothing is accepted by sshd - include patterns that match no file are not an
+# error and sshd -t passes - so "the Include line is there, the directory is not"
+# is a reachable host state: packages on several distributions (RHEL/CentOS 7,
+# Debian 9) ship no sshd_config.d. Without this judgement the redirection below
+# would fail with a bare shell-level "No such file or directory", dash would leave
+# on `set -eu` with an exit code that is none of this script's, and the sshd -T
+# check and diagnostics further down - the part that decides whether sshd reads
+# the file at all - would never run. The directory is therefore created (0755, the
+# mode sshd's own directory has) and a path that exists as anything else is named
+# instead of being written through.
+created_config_dir=no
+if [ ! -d "$config_dir" ]; then
+    if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
+        echo "$config_dir exists but is not a directory, so no drop-in can be installed there" >&2
+        echo "that path has to be the directory sshd reads drop-ins from: move whatever is at it" >&2
+        echo "aside, create the directory, and re-run this script (the main configuration also needs" >&2
+        echo "an 'Include $config_dir/*.conf' line for sshd to read what is put in it)" >&2
+        exit 65
+    fi
+    install -d -m 0755 "$config_dir"
+    created_config_dir=yes
+fi
+
 cat > "$config" <<EOF
 # Managed by Arche's arche sshd installer.
 #
@@ -210,6 +242,9 @@ if ! effective_output=$(sshd -T -C "user=foundry-arche,host=localhost,addr=127.0
     echo "cannot check which configuration sshd would use: sshd -T failed:" >&2
     printf '%s\n' "$effective_output" >&2
     echo "$config is left in place, but nothing below this script supports that sshd reads it." >&2
+    if [ "$created_config_dir" = yes ]; then
+        echo "$config_dir did not exist before this run and was created to hold that file." >&2
+    fi
     echo "sshd has not been reloaded. Check it with:" >&2
     echo "  sshd -T -C user=foundry-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
     exit 65
@@ -230,6 +265,13 @@ if [ "$effective" != "$expected" ]; then
         echo "configuration, before any 'Match' block, and re-run this script." >&2
     fi
     echo "$config has been removed again and sshd has not been reloaded." >&2
+    if [ "$created_config_dir" = yes ]; then
+        # The directory only existed because of this run, and nothing else is in
+        # it: a host whose main configuration does not Include it is better left
+        # exactly as it was found.
+        rmdir "$config_dir" 2>/dev/null || true
+        echo "$config_dir did not exist before this run, held only this file, and has been removed too." >&2
+    fi
     exit 65
 fi
 
@@ -239,6 +281,9 @@ else
     systemctl reload sshd
 fi
 
+if [ "$created_config_dir" = yes ]; then
+    echo "Created $config_dir (it did not exist; sshd -T above shows sshd reads the file from it)."
+fi
 echo "Installed $config and reloaded sshd."
 echo "sshd reports this for foundry-arche: AuthorizedKeysCommand $expected"
 echo "Keys come from $authorized_keys now; /etc/arche/keys is not read on this host."

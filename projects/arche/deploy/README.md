@@ -35,6 +35,13 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 `Include` 还是别的文件先生效，而不是报告一次成功的安装；`install.sh` 收尾同样用这条命令报告 sshd
 实际生效的那一条，一条都没有时明确说「这些文件 sshd 一个都不读」。
 
+`/etc/ssh/sshd_config.d` 目录本身也未必存在：`Include` 的通配匹配不到文件时 sshd 不报错（`sshd -t`
+照样通过），所以「有 `Include` 行、但没有这个目录」是合法的宿主状态（RHEL/CentOS 7、Debian 9 这类
+发行版默认不带 `sshd_config.d`）。两个脚本在写之前都保证它是目录：`install.sh` 与 `install-sshd.sh`
+用 `install -d -m 0755` 建出来；这个路径存在但不是目录时 `install-sshd.sh` 点名拒绝（退出码 65），
+不会把文件写穿过去。`install-sshd.sh` 因此建出来的目录如果最后因为「sshd 不读它」被撤销，目录也
+一起删掉，宿主保持原样。
+
 - **Foundry 部署**（控制平面写 key；`arche_root` 默认就是 `~/.foundry/arche`）：
 
   ```bash
@@ -46,9 +53,12 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   `write_atomic`，一把 key 都没有时也会写出一份空文件），所以全新宿主上它只在控制平面跑过一次
   之后才存在。`install-sshd.sh` 要先确认「那是这份文件本身」和「`AuthorizedKeysCommandUser`
   能读它」，所以在这个文件还不存在时会以退出码 64 结束，并明确说「还没生成，先启动一次控制平面，
-  或者用**操作员自己的身份**建一个空文件」（`install -m 0644 /dev/null <path>`，不要加 `sudo`：
+  或者用**操作员自己的身份**建一个空文件」（`install -D -m 0644 /dev/null <path>`，不要加 `sudo`：
   root 建出来的 0600 文件后面那条 `runuser -u "$USER" -- test -r` 过不了，而控制平面自己写出的是
-  0644）；操作顺序因此是「先启动一次控制平面（或先建空文件）→ 再装 drop-in」，照
+  0644）；`-D` 是必需的，因为 `~/.foundry/arche-sshd` 目录也是控制平面建的（`ensure_dir`，0755），
+  全新宿主上和文件一起不存在，带 `-D` 才能一并建出来，只写 `install -m 0644` 会以
+  `No such file or directory` 结束、什么都不建；操作顺序因此是「先启动一次控制平面（或先建空文件）
+  → 再装 drop-in」，照
   `projects/foundry/docs/operations/runbook.md` 的「重启控制平面」放在安装 sshd 之后时，第一次
   部署会停在这一步。
 
