@@ -1852,8 +1852,22 @@ fn rewritten_under_the_transfer(
 /// refs the listing is computed from are therefore read again when the walk ends, and
 /// a walk whose basis moved is no listing at all: it is taken again from the refs read
 /// now.
+/// A record listing of every record is computed from the record trees, not from the
+/// refs, so a branch rewritten by another client under the walk takes none of the
+/// names the walk was given away: the pages still cover every name the listing had.
+/// What the transfer may not do is point that branch: the names its new history had
+/// before the place a page ended at are in no page at all, never asked for and never
+/// answered missing, while `complete` counts only the names the transfer received.
+/// The ref is therefore left where it was - and the transfer says so
+/// (`FetchTransfer::stale`) - instead of naming a commit whose snapshot was never
+/// carried, which is the state `publish_and_point_at` promises cannot happen and no
+/// later transfer repairs, because the rewritten history no longer lists those names.
+/// The walk is not taken again either: taking it again would pay for every page of
+/// the repository again for a branch this transfer is not about to point, and a
+/// second transfer - the one that reads a listing computed from the tip the branch
+/// has now - carries it and points the ref.
 #[test]
-fn a_fetch_that_finds_the_branch_rewritten_under_it_takes_the_listing_again() {
+fn a_fetch_that_finds_the_branch_rewritten_under_it_points_no_ref() {
     // The history the rewrite drops.
     let dropped_dir = TempDir::new().unwrap();
     let dropped = Repository::init(dropped_dir.path()).unwrap();
@@ -1880,13 +1894,249 @@ fn a_fetch_that_finds_the_branch_rewritten_under_it_takes_the_listing_again() {
 
     assert_eq!(
         repo.ref_hash("refs/remotes/origin/main").unwrap(),
-        Some(head),
-        "the ref names the tip the abandoned pages started from, whose snapshot was \
-         never carried, instead of the tip the transfer took the listing again from"
+        None,
+        "the ref names a tip whose listing the transfer read only half of"
     );
     assert_eq!(
         *first_pages.lock().unwrap(),
-        2,
-        "the pages of two listings were spliced into one transfer"
+        1,
+        "the listing of every record was taken again because a branch moved, for \
+         every page of the repository"
+    );
+
+    // The next transfer reads a listing computed from the tip the branch has now,
+    // and points the ref at it.
+    arche_client::fetch(&repo).unwrap();
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(head),
+        "a branch that had stopped moving was still not pointed"
+    );
+}
+
+/// A remote whose record listing is one page of `listing`, and whose refs change
+/// from `before` to `after` as soon as the first page has been asked - what another
+/// client's `arche push` looks like to a transfer that is reading. `served` is every
+/// record the stub answers for, so a test can put the records of the tip a branch
+/// moved to on offer and leave the pinning rule as the only thing that keeps the ref
+/// where it is. The counter says how many first pages the transfer asked for.
+fn moving_remote(
+    before: Vec<(String, CommitHash)>,
+    after: Vec<(String, CommitHash)>,
+    listing: Vec<String>,
+    served: BTreeMap<String, Vec<u8>>,
+) -> (SocketAddr, Arc<Mutex<usize>>) {
+    let moved = Arc::new(AtomicBool::new(false));
+    let first_pages = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_moved = Arc::clone(&moved);
+    let remote_first_pages = Arc::clone(&first_pages);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let moved = Arc::clone(&remote_moved);
+            let first_pages = Arc::clone(&remote_first_pages);
+            let before = before.clone();
+            let after = after.clone();
+            let listing = listing.clone();
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let after_cursor = path
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or_default()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .filter(|after| !after.is_empty());
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    let refs = if moved.load(Ordering::SeqCst) {
+                        &after
+                    } else {
+                        &before
+                    };
+                    let mut body = String::new();
+                    for (branch, hash) in refs {
+                        body.push_str(&format!("{branch}\t{}\n", hash.0.to_hex()));
+                    }
+                    ("200 OK", body.into_bytes())
+                } else if route.ends_with("/files") {
+                    if after_cursor.is_none() {
+                        *first_pages.lock().unwrap() += 1;
+                    }
+                    let (page, _) = arche_core::protocol::listing_page(
+                        listing.iter().map(String::as_str),
+                        after_cursor,
+                        4096,
+                    );
+                    // The push lands while this page is being read.
+                    moved.store(true, Ordering::SeqCst);
+                    ("200 OK", page.into_bytes())
+                } else if let Some(relative) = route.split("/files/").nth(1) {
+                    match served.get(relative) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, first_pages)
+}
+
+/// A listing of every record is computed from the record trees and not from the refs,
+/// so a branch another client pushes to under the walk takes none of the names the
+/// walk was given away: the pages still cover every name the listing had. The
+/// transfer used to read such a move as "the listing I am reading is no longer the
+/// one I started from" - the listing of the whole repository was taken again, page by
+/// page and name by name, and the transfer failed once that had happened `MAX_RELISTS`
+/// times. Foundry prepares every task with a `clone` or a `fetch` of a project
+/// repository whose tasks push their own branches all the time, so that protection
+/// turned the common case into the slow path and into failed tasks.
+///
+/// A branch that moved is a branch this transfer cannot vouch for - the pages that
+/// named its records were computed from the tip it no longer has - so it is left where
+/// it was, per branch, and the walk is not taken again:
+///
+/// - the walk is read once, although `other` moved;
+/// - `main`, whose tip stayed put, is pointed even though its records and `other`'s
+///   were read in the same transfer;
+/// - `other` keeps the ref an earlier transfer wrote, although the records of the tip
+///   it moved to were carried as well, because a ref names a branch the pages were
+///   computed from and not a commit that happens to be here.
+#[test]
+fn a_branch_another_client_moved_under_the_walk_does_not_restart_it() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    origin.branch_create("other").unwrap();
+    origin.checkout("other", false).unwrap();
+    origin.create_technical_system("on-other").unwrap();
+    origin.add_all().unwrap();
+    let other = origin.commit_index("on other", false).unwrap();
+    // The commit `other` is pushed to while the transfer reads: its records are on
+    // offer, so only the pinning rule keeps the ref off it.
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let moved = origin.commit_index("pushed later", false).unwrap();
+
+    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
+    listing.extend(origin.branch_record_files("other").unwrap().unwrap());
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+
+    let (address, first_pages) = moving_remote(
+        vec![("main".to_owned(), main), ("other".to_owned(), other)],
+        vec![("main".to_owned(), main), ("other".to_owned(), moved)],
+        listing,
+        served,
+    );
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    repo.set_ref("refs/remotes/origin/other", other).unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        1,
+        "the listing of every record was taken again because another branch moved"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(main),
+        "a branch whose own tip stayed put was not pointed"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        Some(other),
+        "a branch that moved under the walk was pointed at a commit whose pages were \
+         computed from another tip"
+    );
+}
+
+/// `pull --discard` throws the local branch commit, index and worktree away and moves
+/// them to what it reads as the remote's tip, and nothing on disk says whether the
+/// last transfer wrote that ref or left it where an earlier one put it. A branch that
+/// moved under the transfer is one it does not point, so the ref still names the
+/// commit the earlier transfer carried: resetting to it drops the local commits and
+/// lands on a commit the remote is not at any more, silently. The command refuses
+/// instead, and moves nothing.
+#[test]
+fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let remote_tip = origin.commit_index("on main", false).unwrap();
+
+    // A checkout of the branch as the earlier transfer left it, with work of its own.
+    let temp = TempDir::new().unwrap();
+    copy_dir(origin_dir.path(), temp.path());
+    let repo = Repository::open(temp.path()).unwrap();
+    repo.create_technical_system("local-work").unwrap();
+    repo.add_all().unwrap();
+    let local_head = repo.commit_index("local work", false).unwrap();
+    let (address, _) = moving_remote(
+        vec![("main".to_owned(), remote_tip)],
+        // The remote's branch moves to a commit this transfer is not given.
+        vec![(
+            "main".to_owned(),
+            CommitHash(Hash32::sha256(b"pushed while reading")),
+        )],
+        // The earlier transfer carried everything the branch had, so nothing is asked
+        // for and the only question left is whether the ref may be reset to.
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    repo.set_ref("refs/remotes/origin/main", remote_tip)
+        .unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    let error = arche_client::pull_discard(&repo).expect_err("a tip the transfer did not carry");
+
+    assert!(
+        format!("{error:#}").contains("did not carry"),
+        "the command did not say why it refused: {error:#}"
+    );
+    assert_eq!(
+        repo.head_commit().unwrap(),
+        local_head,
+        "the local commit was thrown away for a tip the transfer never carried"
     );
 }

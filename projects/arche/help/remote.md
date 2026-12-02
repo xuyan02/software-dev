@@ -89,9 +89,12 @@ fetch：
   服务端不再列出 pack 文件，pack 内对象通过虚拟 loose 路径按需读取；
   本地已存在 loose 或 packed record 时跳过下载；
   当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。
-  记录清单按页返回，每页都由对端按当时的 ref 现算，所以一次传输走完清单后
-  复核一次 ref 清单（HTTP `GET /refs`，stdio `REFS`）：分支在传输过程中被别的
-  客户端 `arche push --force` 改写到另一条历史时，旧游标之后的页来自另一份清单，
-  这次清单作废、按新 ref 重取（上限 `MAX_RELISTS`，超出则传输失败）；
-  `refs/remotes/origin/<branch>` 只在这份清单的依据未变、且带齐了它给出的每个
-  名字时才移动。
+  记录清单按页返回，每页都由对端按当时的仓库现算。分支清单的依据是该分支 tip：
+  分支在传输过程中被别的客户端 `arche push --force` 改写到另一条历史时，旧游标
+  之后的页来自另一份清单，这次分支清单作废、按新 tip 重取（上限 `MAX_RELISTS`，
+  用尽后不再失败，而是不指向任何 ref 并正常结束）。
+  全量清单的依据是记录树、不是 ref，所以它不重取：任何一个分支在传输过程中出现
+  或被快进都不会让清单少掉名字，只有 gc 会删掉名字。`refs/remotes/origin/<branch>`
+  只在这个分支的 tip 就是本次清单所依据的 ref 清单给它列的那个 tip、且带齐了清单
+  给出的每个名字时才移动；没被移动的分支报给调用方（`FetchTransfer::stale`），
+  `pull --discard` 因此不会重置到旧值，`clone` 会重取一次再决定报错。
