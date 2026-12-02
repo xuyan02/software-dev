@@ -118,6 +118,18 @@ pub(crate) fn is_claim(dir: &Path) -> bool {
     dir.is_dir() && occupancy(dir) == Occupancy::Unfinished
 }
 
+/// Whether `root` holds the `.arche` an initialisation claimed and never filled.
+///
+/// This is what a killed `arche init` or `arche clone` leaves behind (see
+/// [`Initialisation`]), and it is the one directory [`Repository::open`] refuses for what
+/// it is rather than for what is missing from it. A caller that offers a repository to
+/// someone else - a serve root listing the repositories it holds - asks this before it
+/// names one, so that what it offers is what a request for it can open: the same
+/// directory is filled by the next initialisation there and is a repository from then on.
+pub fn is_unfinished_initialisation(root: &Path) -> bool {
+    is_claim(&root.join(ARCHE_DIR))
+}
+
 /// The `.arche` directory an initialisation made, while that initialisation may
 /// still fail.
 ///

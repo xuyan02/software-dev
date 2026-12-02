@@ -1394,6 +1394,11 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
     一个 pack、没有 loose records、且格式就是本次要求的格式时不重写（`repack --legacy` 遇到 v2 pack
     会重写成 v1，`repack` 遇到 v1 pack 会重写成 v2）；pack 数超过上限的合并沿用已有格式，
     格式只由这两条显式命令改变；
+  - push 也可以直接带来一个 pack（bundle 里的 pack record，或
+    `PUT /<repo>/files/packs/<hash>.pack?push=<id>`）：它落地时同样按这个仓库的格式写
+    （`pack::write_in_format` 只搬记录段、补上或去掉尾部索引，不把整包读进内存），v1 与 v2 之间
+    的转换发生在发布这一步，被写的是这次带来的那个 pack，仓库的格式不变；因此发送方准备的格式
+    不会变成这个仓库的格式，仓库里也不会多出一个自己读不了的 pack，而 push 照常成功；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，
@@ -1534,6 +1539,15 @@ GET  /<repo>/files/<relative>
 PUT  /<repo>/files/<relative>
 POST /<repo>/push
 ```
+
+`/<repo>` 这一段是仓库名，`POST /repos?name=` 写下的名字与请求路径里的名字按同一条规则判
+（`validate_repository_name`）：路径段先按 `decode_query_value` 解码再判，所以带空格、`?`、`#` 或
+非 ASCII 字符的名字在 query 里照写、在路径里写成 `%20` / `%3F` / `%23` / UTF-8 百分号编码，两侧
+指向同一个仓库——不这样，`/a%20b/refs` 会被读成仓库 `a`，静默地读写另一个仓库。解码后仍不是一个
+路径段（`/`、`..`、控制字符）或百分号编码本身不合法时回 `400`：那是请求的错，客户端才不会把
+「这个名字不行」读成「服务端坏了」。`GET /repos` 反过来只列出能读的目录：名字不是一个路径段的
+不列，被终止的 `arche init` / `arche clone` 留下的未完成初始化（`.arche` 里还有 `init.lock`，
+`Repository::open` 会拒绝）也不列——列举出来的名字必须都能用，否则列表里的仓库每个请求都失败。
 
 全量记录清单按页返回：`GET /<repo>/files?after=<cursor>`（`after=` 为空是第一页），
 结束页以 `END` 结尾，还有下一页时以 `MORE <cursor>` 结尾；不带 `after=` 的请求仍返回

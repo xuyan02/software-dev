@@ -69,12 +69,21 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
 ///
 /// A repository name is one directory under the server root, and - for the server that
 /// lists its repositories - one line of a newline-separated list. It arrives as a query
-/// parameter, so it is checked where it stops being text and becomes those two things:
-/// an empty name or `.` is the serve root itself, `/` or `..` leaves that directory, and a
-/// line break (or any other control character, or a backslash, which is a separator on
-/// some filesystems) makes one name into two lines of the list or into a directory no
-/// shell can name. Equal treatment on the reading side is what keeps a name that was
-/// accepted here addressable there.
+/// parameter or as one segment of a request path, and both are decoded before this
+/// judgement ([`decode_query_value`]), so it is checked where it stops being text and
+/// becomes those two things: an empty name or `.` is the serve root itself, `/` or `..`
+/// leaves that directory, and a line break (or any other control character, or a
+/// backslash, which is a separator on some filesystems) makes one name into two lines of
+/// the list or into a directory no shell can name.
+///
+/// What is judged is the name, not the way a request happened to spell it. A name a shell
+/// can give a directory is therefore a name this server both creates and addresses: a
+/// space, a `?`, a `#` or a character outside ASCII travels as `%20`, `%3F`, `%23` and its
+/// UTF-8 bytes, and the segment a request names it in is decoded before it is judged - so
+/// `GET /<name>/refs` reads the repository `POST /repos?name=` created and not one whose
+/// name is a prefix of it. Refusing the characters a path cannot carry instead would put
+/// those names out of reach of the query parameter that accepts them, which is the
+/// disagreement this rule exists to prevent.
 pub fn validate_repository_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -175,19 +175,7 @@ pub fn check_file(path: &Path) -> Result<()> {
             if len < (9 + INDEX_FOOTER_SIZE) as u64 {
                 bail!("indexed pack is too short");
             }
-            file.seek(SeekFrom::End(-(INDEX_FOOTER_SIZE as i64)))
-                .with_context(|| format!("seek in {}", path.display()))?;
-            let mut footer = [0u8; INDEX_FOOTER_SIZE];
-            file.read_exact(&mut footer)
-                .with_context(|| format!("read the index footer of {}", path.display()))?;
-            if &footer[..4] != INDEX_FOOTER_MAGIC {
-                bail!("invalid pack index footer");
-            }
-            if footer[4] != INDEX_FOOTER_VERSION {
-                bail!("unsupported pack index version {}", footer[4]);
-            }
-            let offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
-            let count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as u64;
+            let (offset, count) = read_footer(&mut file)?;
             let index_len = count * INDEX_ENTRY_SIZE as u64;
             if offset < 9
                 || offset
@@ -201,6 +189,143 @@ pub fn check_file(path: &Path) -> Result<()> {
         }
         other => bail!("unsupported pack version {other}"),
     }
+}
+
+/// The tail index of a v2 pack, as its footer gives it: where the index starts, and how
+/// many entries it holds.
+fn read_footer(file: &mut File) -> Result<(u64, u64)> {
+    file.seek(SeekFrom::End(-(INDEX_FOOTER_SIZE as i64)))
+        .context("seek in the pack index footer")?;
+    let mut footer = [0u8; INDEX_FOOTER_SIZE];
+    file.read_exact(&mut footer)
+        .context("read the pack index footer")?;
+    if &footer[..4] != INDEX_FOOTER_MAGIC {
+        bail!("invalid pack index footer");
+    }
+    if footer[4] != INDEX_FOOTER_VERSION {
+        bail!("unsupported pack index version {}", footer[4]);
+    }
+    let offset = u64::from_le_bytes(footer[5..13].try_into().expect("eight bytes"));
+    let count = u32::from_le_bytes(footer[13..17].try_into().expect("four bytes")) as u64;
+    Ok((offset, count))
+}
+
+/// Write the pack at `source` to `target` in the format `indexed` names: the indexed v2
+/// pack, or the legacy v1 one.
+///
+/// The two formats hold the same records in the same layout - a v2 pack is the record
+/// section of a v1 pack followed by the tail index that says where each record is - so
+/// turning one into the other is copying the records and writing, or dropping, that
+/// index. What this holds is the index (one entry per record) and one record header at a
+/// time, never the records: a pack arrives as a whole pack and its size belongs to the
+/// other end, so a transfer publishes it in the format its repository holds without
+/// reading it through ([`check_file`] checks a pack's shape for the same reason).
+///
+/// The record section is checked as it is copied - the kind, the hash and the size of
+/// every record, and that the records end where the header and the index say - because
+/// what this writes is a pack the repository serves from then on: a conversion that meets
+/// a record section it cannot read fails, and the caller publishes nothing.
+pub fn write_in_format(source: &Path, mut target: impl Write, indexed: bool) -> Result<()> {
+    let mut file = File::open(source).with_context(|| format!("open {}", source.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("read {}", source.display()))?
+        .len();
+    let mut header = [0u8; 9];
+    file.read_exact(&mut header)
+        .with_context(|| format!("read the header of {}", source.display()))?;
+    if &header[..4] != PACK_MAGIC {
+        bail!("invalid pack magic");
+    }
+    let count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as u64;
+    // Where the records end: a v1 pack ends with its last record, and a v2 pack follows
+    // them with the index whose offset the footer names.
+    let record_end = match header[4] {
+        PACK_VERSION => len,
+        PACK_INDEXED_VERSION => {
+            if len < (9 + INDEX_FOOTER_SIZE) as u64 {
+                bail!("indexed pack is too short");
+            }
+            let (offset, entries) = read_footer(&mut file)?;
+            if offset < 9
+                || offset
+                    .checked_add(entries * INDEX_ENTRY_SIZE as u64)
+                    .and_then(|end| end.checked_add(INDEX_FOOTER_SIZE as u64))
+                    != Some(len)
+            {
+                bail!("pack index bounds are inconsistent");
+            }
+            offset
+        }
+        other => bail!("unsupported pack version {other}"),
+    };
+    // A record occupies at least its 37-byte header, so a count the record section cannot
+    // hold fails here instead of reserving entries that cannot exist: the count comes from
+    // the other end.
+    if count > record_end.saturating_sub(9) / 37 {
+        bail!(
+            "pack record count {count} exceeds the {} record bytes",
+            record_end.saturating_sub(9)
+        );
+    }
+    let mut written_header = header;
+    written_header[4] = if indexed {
+        PACK_INDEXED_VERSION
+    } else {
+        PACK_VERSION
+    };
+    target
+        .write_all(&written_header)
+        .context("write the pack header")?;
+    file.seek(SeekFrom::Start(9))?;
+    let mut entries = Vec::with_capacity(count as usize);
+    let mut position = 9u64;
+    let mut record_header = [0u8; 37];
+    while position < record_end {
+        if record_end - position < 37 {
+            bail!("unexpected end of pack record");
+        }
+        file.read_exact(&mut record_header)?;
+        let kind = PackKind::from_tag(record_header[0])?;
+        let hash = Hash32::from_bytes(record_header[1..33].try_into().expect("32 bytes"));
+        let size = u32::from_le_bytes(record_header[33..37].try_into().expect("four bytes")) as u64;
+        let end = position
+            .checked_add(37 + size)
+            .context("pack record offset overflow")?;
+        if end > record_end {
+            bail!("unexpected end of pack record");
+        }
+        entries.push(IndexEntry {
+            kind,
+            hash,
+            offset: position,
+        });
+        target.write_all(&record_header)?;
+        let copied = std::io::copy(&mut (&mut file).take(size), &mut target)?;
+        if copied != size {
+            bail!("unexpected end of pack record");
+        }
+        position = end;
+    }
+    if entries.len() as u64 != count {
+        bail!(
+            "pack record count {count} does not match the {} records it holds",
+            entries.len()
+        );
+    }
+    if indexed {
+        entries.sort_by_key(|entry| entry.key());
+        let mut bytes = Vec::with_capacity(entries.len() * INDEX_ENTRY_SIZE + INDEX_FOOTER_SIZE);
+        for entry in &entries {
+            encode_index_entry(&mut bytes, *entry);
+        }
+        bytes.extend_from_slice(INDEX_FOOTER_MAGIC);
+        bytes.push(INDEX_FOOTER_VERSION);
+        bytes.extend_from_slice(&record_end.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        target.write_all(&bytes).context("write the pack index")?;
+    }
+    Ok(())
 }
 
 /// Read the footer and validate that the index covers the tail exactly.
@@ -842,6 +967,57 @@ mod tests {
             check_file(&path).is_err(),
             "bytes that are no pack checked out"
         );
+    }
+
+    /// The two formats hold the same records, so a pack can be published in the format a
+    /// repository holds whichever one it arrived in: what is written reads back as the
+    /// same record set as the pack it was converted from, and the name that set earns is
+    /// the same either way.
+    #[test]
+    fn a_pack_written_in_the_other_format_holds_the_same_records() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![
+            record(PackKind::Commit, b"commit-one"),
+            record(PackKind::Object, b"object-one"),
+            record(PackKind::Symbol, b"symbol-one"),
+        ];
+        let legacy = write_pack(&dir, &encode(&records));
+        let indexed = dir.path().join("packs").join("indexed.pack");
+        write_in_format(&legacy, File::create(&indexed).unwrap(), true).unwrap();
+        check_file(&indexed).unwrap();
+        assert!(is_indexed(&indexed).unwrap(), "the pack was not written v2");
+
+        let back = dir.path().join("packs").join("legacy-again.pack");
+        write_in_format(&indexed, File::create(&back).unwrap(), false).unwrap();
+        check_file(&back).unwrap();
+        assert!(!is_indexed(&back).unwrap(), "the pack was not written v1");
+
+        let mut expected: Vec<(PackKind, Hash32)> = records
+            .iter()
+            .map(|record| (record.kind, record.hash))
+            .collect();
+        expected.sort_by_key(|entry| (entry.1, entry.0.tag()));
+        for path in [&indexed, &back] {
+            let bytes = fs::read(path).unwrap();
+            let mut written: Vec<(PackKind, Hash32)> = decode(&bytes)
+                .unwrap()
+                .iter()
+                .map(|record| (record.kind, record.hash))
+                .collect();
+            written.sort_by_key(|entry| (entry.1, entry.0.tag()));
+            assert_eq!(
+                written,
+                expected,
+                "{} does not hold the records",
+                path.display()
+            );
+            assert_eq!(
+                stored_name(path).unwrap(),
+                record_set_name(&records),
+                "{} does not earn the name of the set it holds",
+                path.display()
+            );
+        }
     }
 
     #[test]

@@ -103,6 +103,21 @@ pub(crate) enum Packing {
     OnePack,
 }
 
+/// One staged record, as publishing it takes it.
+///
+/// The file that arrived is published under the name its content earns; a pack that
+/// arrived in the other format is written again in the repository's while it is
+/// published, so what a repository holds is one format ([`crate::pack::write_in_format`]).
+struct Landing {
+    /// The staged file.
+    path: PathBuf,
+    /// The name under the record trees it lands under.
+    target: PathBuf,
+    /// Whether `path` has to be written again in the repository's pack format instead of
+    /// being renamed as it arrived.
+    convert: bool,
+}
+
 /// How many commits one walk of a history may visit.
 ///
 /// A parent chain is a straight line, so the commits a single request can make a
@@ -1863,6 +1878,12 @@ impl Repository {
     /// Returns how many records were written. A record the repository already
     /// stores byte for byte is not one of them: it goes with the area.
     ///
+    /// A pack is published in the format this repository's packs are in, whether or not it
+    /// arrived in it ([`Self::writes_legacy`]): the format of a record set is the
+    /// repository's, and only [`Self::repack`] and [`Self::repack_legacy`] change it, so a
+    /// push carrying a pack from a repository prepared the other way adds a pack this one
+    /// can serve instead of one it cannot ([`crate::pack::write_in_format`]).
+    ///
     /// Collection stays off for the import - the commit that makes a bundle's
     /// objects reachable may be the last record to move, and a pass must not run
     /// with the objects in place and the commit still in `incoming/`.
@@ -1873,6 +1894,10 @@ impl Repository {
         }
         let _write = self.write_guard()?;
         (|| -> Result<usize> {
+            // What this repository writes its packs in: both ends of a transfer carry
+            // packs, and what one of them prepared its repository for is not what this
+            // repository is prepared for.
+            let legacy = self.writes_legacy(Format::Unchanged, &self.pack_files()?)?;
             let mut plan = Vec::new();
             for path in list_files(&incoming)? {
                 let mut relative = path
@@ -1883,6 +1908,10 @@ impl Repository {
                     bail!("invalid incoming record {relative}");
                 }
                 let (kind, mut hash) = record_path_name(&relative)?;
+                // Whether the file that arrived has to be written again in this
+                // repository's format while it is published. Only a pack can need it, and
+                // only when the sender prepared its own repository for the other format.
+                let mut convert = false;
                 // A record of a snapshot is small enough to be read and checked as it
                 // is. A pack is a container - far too large to hold in memory for a
                 // check - so its shape is checked, and the name it earns is read from
@@ -1906,6 +1935,14 @@ impl Repository {
                             relative = format!("packs/{}.pack", named.to_hex());
                             hash = named;
                         }
+                        // A pack holds the same record set in either format, but this
+                        // repository reads one of them: what arrived in the other is written
+                        // again in this one while it is published
+                        // ([`Self::writes_legacy`]). `legacy` says what is written here -
+                        // the v1 pack when it is `true` - and `is_indexed` says what arrived,
+                        // so the two agree exactly when the pack has to be converted: a v1
+                        // pack in an indexed repository, or an indexed pack in a legacy one.
+                        convert = crate::pack::is_indexed(&path)? == legacy;
                         None
                     } else {
                         let bytes =
@@ -1966,12 +2003,16 @@ impl Repository {
                     }
                 };
                 if replace {
-                    plan.push((path, target));
+                    plan.push(Landing {
+                        path,
+                        target,
+                        convert,
+                    });
                 }
             }
             let mut count = 0;
-            for (path, target) in plan {
-                if let Some(parent) = target.parent() {
+            for landing in plan {
+                if let Some(parent) = landing.target.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 // Every record that lands is one a listing has to name from now on, and
@@ -1981,7 +2022,21 @@ impl Repository {
                 // ([`crate::records`]). It moves once for the whole publication and before
                 // the first record lands, not once per record: what has to be visible is
                 // that this area is being published, not how many records it carries.
-                self.records.writing(|| Ok(fs::rename(&path, &target)?))?;
+                self.records.writing(|| {
+                    if landing.convert {
+                        // Written under the name it earned, in the format this repository
+                        // holds: a conversion that fails publishes nothing, and the file
+                        // it was writing goes with the guard
+                        // ([`crate::util::write_atomic_with`]).
+                        Ok(crate::util::write_atomic_with(
+                            &landing.target,
+                            &self.tmp,
+                            |file| crate::pack::write_in_format(&landing.path, file, !legacy),
+                        )?)
+                    } else {
+                        Ok(fs::rename(&landing.path, &landing.target)?)
+                    }
+                })?;
                 count += 1;
             }
             let _ = fs::remove_dir_all(&incoming);

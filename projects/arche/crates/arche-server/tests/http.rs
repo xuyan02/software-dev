@@ -1192,3 +1192,87 @@ fn a_repository_listing_names_one_repository_per_line() {
         "the listing named a directory that is not one repository"
     );
 }
+
+/// The name a request path carries is decoded the way the `?name=` of `POST /repos` is, so
+/// what one creates is what the other addresses. A space and a `?` travel as `%20` and `%3F`
+/// in a path - a segment read as it stands would name the repository before the character, a
+/// different repository, whose refs the request would answer - and a segment that is not
+/// valid percent-encoding names no repository at all instead of some other one.
+#[test]
+fn a_repository_name_in_the_path_is_the_name_the_query_created() {
+    let root = TempDir::new().unwrap();
+    let address = serve(&root);
+
+    for (query, path, directory) in [
+        ("name=a%20b", "/a%20b/refs", "a b"),
+        ("name=a%3Fb", "/a%3Fb/refs", "a?b"),
+        (
+            "name=%E7%94%A8%E6%88%B7",
+            "/%E7%94%A8%E6%88%B7/refs",
+            "用户",
+        ),
+    ] {
+        let (status, body) = request_with_body(address, "POST", &format!("/repos?{query}"), b"");
+        assert_eq!(
+            status,
+            201,
+            "POST /repos?{query} was refused: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            root.path().join(directory).join(".arche").is_dir(),
+            "the query created no repository named {directory:?}"
+        );
+        // Nothing under the root is named by a prefix of that name, so a request read as
+        // the segment as it stands would be answered as a repository that is not there.
+        let (status, body) = request_with_body(address, "GET", path, b"");
+        assert_eq!(
+            status,
+            200,
+            "GET {path} did not reach the repository the query created: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // The listing names the repository, and it names it as a path decodes to it.
+    let (status, body) = request_with_body(address, "GET", "/repos", b"");
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8(body).unwrap(), "a b\na?b\n用户");
+
+    for path in ["/a%zzb/refs", "/a%2/refs"] {
+        let (status, body) = request_with_body(address, "GET", path, b"");
+        assert_eq!(
+            status,
+            400,
+            "GET {path} was not refused as a badly encoded name: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+/// A listing offers what a request for it can read, so a directory an initialisation
+/// claimed and never filled - what a killed `arche init` or `arche clone` leaves - is not
+/// one of them: every request for it answers with the error `Repository::open` gives, so a
+/// client that took the name from the listing would see a repository it cannot use.
+#[test]
+fn a_repository_listing_leaves_out_an_initialisation_that_never_finished() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let half = root.path().join("half");
+    fs::create_dir_all(half.join(".arche")).unwrap();
+    fs::write(half.join(".arche").join("init.lock"), b"").unwrap();
+    let address = serve(&root);
+
+    let (status, body) = request_with_body(address, "GET", "/repos", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "project",
+        "the listing named an initialisation that never finished"
+    );
+
+    // It is what the listing leaves out, not a repository: a request for it fails on this
+    // end, which is why offering it would offer nothing a client could use.
+    let (status, _) = request_with_body(address, "GET", "/half/refs", b"");
+    assert_eq!(status, 500);
+}

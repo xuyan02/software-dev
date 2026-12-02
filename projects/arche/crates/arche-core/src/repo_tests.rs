@@ -2328,6 +2328,88 @@ fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
     drop(lease);
 }
 
+/// A pack travels between two repositories prepared for different readers, and the format
+/// of a record set belongs to the repository it lands in: a v1 pack published into a
+/// repository whose packs are indexed is written as an indexed pack, and an indexed pack
+/// published into a legacy repository as a v1 one. Elsewhere the sender would decide what
+/// this repository is read with - a push reporting success and leaving a repository an
+/// older server cannot read, which is what `arche repack --legacy` exists to prevent - and
+/// the pack it could not read would stay there under a name a lookup then fails on.
+#[test]
+fn an_arrived_pack_is_published_in_the_format_the_repository_holds() {
+    for (repository_legacy, arriving_legacy) in [(false, true), (true, false)] {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("here").unwrap();
+        if repository_legacy {
+            repo.repack_legacy().unwrap();
+        } else {
+            repo.repack().unwrap();
+        }
+        assert_eq!(
+            repo.pack_files()
+                .unwrap()
+                .iter()
+                .map(|path| crate::pack::is_indexed(path).unwrap())
+                .collect::<Vec<_>>(),
+            vec![!repository_legacy],
+            "the repository was not prepared the way the test asks"
+        );
+
+        // What the other end would have pushed: one pack of its own, in its own format.
+        let other = TempDir::new().unwrap();
+        let other_repo = Repository::init(other.path()).unwrap();
+        other_repo.create_technical_system("arrived").unwrap();
+        if arriving_legacy {
+            other_repo.repack_legacy().unwrap();
+        } else {
+            other_repo.repack().unwrap();
+        }
+        let arriving = other_repo.pack_files().unwrap().remove(0);
+        let arrived = fs::read(&arriving).unwrap();
+        let name = crate::pack::stored_name(&arriving).unwrap();
+        let relative = format!("packs/{}.pack", name.to_hex());
+
+        let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+        repo.stage_incoming(&id, &relative, &arrived).unwrap();
+        assert_eq!(
+            repo.publish_incoming(&id).unwrap(),
+            1,
+            "the pack that arrived was not published"
+        );
+        drop(lease);
+
+        let published = repo.dir().join(&relative);
+        assert_eq!(
+            crate::pack::is_indexed(&published).unwrap(),
+            !repository_legacy,
+            "a pack arrived in the other format and was published as it came \
+             (repository legacy: {repository_legacy})"
+        );
+        assert_eq!(
+            crate::pack::stored_name(&published).unwrap(),
+            name,
+            "the pack published under this name no longer holds the records that earn it"
+        );
+        assert!(
+            crate::pack::decode(&arrived)
+                .unwrap()
+                .iter()
+                .all(|record| repo.has_packed_record(record.kind, record.hash).unwrap()),
+            "the records the arrived pack holds are not readable here"
+        );
+        assert_eq!(
+            repo.pack_files()
+                .unwrap()
+                .iter()
+                .map(|path| crate::pack::is_indexed(path).unwrap())
+                .collect::<Vec<_>>(),
+            vec![!repository_legacy, !repository_legacy],
+            "the arrival left the repository in two formats"
+        );
+    }
+}
+
 /// A pack's name is the record set it holds, so the same records arranged in a
 /// different file are the same pack: what is already stored holds them, and the
 /// copy that arrived - laid out differently from the one written here - is not

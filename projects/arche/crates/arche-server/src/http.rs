@@ -10,11 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use arche_core::Repository;
 use arche_core::pack::decode_bundle;
 use arche_core::protocol::{
     BRANCH_NOT_FOUND, decode_query_value, valid_record_path, validate_repository_name,
 };
+use arche_core::{Repository, is_unfinished_initialisation};
 
 use crate::answers::{
     ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_body,
@@ -494,14 +494,27 @@ pub(crate) fn route(
 ) -> Result<(&'static str, Vec<u8>)> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let path = path.trim_start_matches('/');
-    let (repo, rest) = path.split_once('/').unwrap_or((path, ""));
-    // The first segment names the repository directory under the root, so it is held to
-    // the same rule a client's `?name=` is: a name this server would not create is not one
-    // it addresses either, and a request that tries is refused before it becomes a path.
-    // The refusal is the request's, not this server's: `POST /repos` answers the same name
-    // with `400`, and a client reads a `500` as "the server is broken" rather than as
-    // "this name is not one a repository can have" - a remote configured with such a name
-    // would look like a failing server.
+    let (segment, rest) = path.split_once('/').unwrap_or((path, ""));
+    // The first segment names the repository directory under the root. It is decoded here,
+    // by the same rule the `?name=` of `POST /repos` is read with, so that a name is
+    // addressed as the name it is: a space, a `?`, a `#` or a character outside ASCII is
+    // `%20`, `%3F`, `%23` or its UTF-8 bytes in a path, and a segment read as it stands
+    // would name a repository whose name is that text - or, for a `?`, only the part of it
+    // before the query. A segment that is not valid percent-encoding names no repository
+    // this server has, and reading it as some other name would open the wrong one.
+    let Some(repo) = decode_query_value(segment) else {
+        return Ok((
+            "400 Bad Request",
+            format!("repository name {segment:?} in the request path is not correctly encoded")
+                .into_bytes(),
+        ));
+    };
+    let repo = repo.as_str();
+    // A name this server would not create is not one it addresses either, and a request
+    // that tries is refused before it becomes a path. The refusal is the request's, not
+    // this server's: `POST /repos` answers the same name with `400`, and a client reads a
+    // `500` as "the server is broken" rather than as "this name is not one a repository
+    // can have" - a remote configured with such a name would look like a failing server.
     if let Err(error) = validate_repository_name(repo) {
         return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
     }
@@ -518,8 +531,18 @@ pub(crate) fn route(
                 // segment is none - is left out instead of breaking the list for every
                 // other name in it. Creation refuses such a name; what an older version
                 // left behind is what this covers.
+                //
+                // What the listing offers has to be what a request for it can read. A
+                // directory holding an initialisation that never finished is one every
+                // request for it answers with the error `Repository::open` gives - the
+                // lease says a killed `arche init` or `arche clone` left it - so it is
+                // not a repository a client may clone from or push to, and naming it here
+                // would offer a repository that cannot be used. The next `arche init`
+                // there fills it, and it is listed from then on.
                 let name = entry.file_name().to_string_lossy().to_string();
-                if validate_repository_name(&name).is_ok() {
+                if validate_repository_name(&name).is_ok()
+                    && !is_unfinished_initialisation(&entry.path())
+                {
                     names.push(name);
                 }
             }
