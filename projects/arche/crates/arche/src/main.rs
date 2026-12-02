@@ -11,7 +11,7 @@ use arche_core::{
     function_type_slug, parse_frequency, parse_function_type, parse_priority, priority_display,
     priority_slug,
 };
-use arche_server::{ServerOptions, serve, serve_stdio};
+use arche_server::{ServerOptions, StdioIdentity, serve, serve_stdio};
 use clap::{Parser, Subcommand, ValueEnum};
 
 mod help;
@@ -304,6 +304,13 @@ enum Command {
         /// Serve one repository over stdin/stdout for SSH.
         #[arg(long)]
         stdio: bool,
+        /// This stdio session is the admin, so it may move a protected branch.
+        ///
+        /// Not a client credential: whoever starts the process decides it - in the
+        /// deployed SSH access, the per-key `sshd` forced command - and no command of the
+        /// session can change it.
+        #[arg(long)]
+        admin: bool,
     },
     /// Remote operations.
     Remote {
@@ -808,17 +815,41 @@ fn main() -> Result<()> {
             admin_token,
             protect,
             stdio,
+            admin,
         } => {
+            // One set of options for both transports: the policy - which branches only
+            // the admin may move - is the same value either way, so a push is judged by
+            // one rule; a stdio session adds who it is, because it has no request header
+            // to carry a token in.
+            let options = ServerOptions::new(root)
+                .listen(listen)
+                .token(token)
+                .admin_token(admin_token)
+                .protected(protect);
             if stdio {
-                serve_stdio(&root)?;
+                // A stdio session has no request header to present a token in: its
+                // identity is the process that started it (`--admin`, the per-key forced
+                // command in the deployed SSH access). A token configured here could
+                // never be presented, so it is refused rather than silently dropped - a
+                // policy that is not applied must not look applied.
+                if options.token.is_some() || options.admin_token.is_some() {
+                    bail!(
+                        "--token and --admin-token are HTTP credentials; a stdio session's identity is the account that started it (--admin)"
+                    );
+                }
+                let identity = if admin {
+                    StdioIdentity::Admin
+                } else {
+                    StdioIdentity::Client
+                };
+                serve_stdio(&options, identity)?;
             } else {
-                serve(
-                    &ServerOptions::new(root)
-                        .listen(listen)
-                        .token(token)
-                        .admin_token(admin_token)
-                        .protected(protect),
-                )?;
+                if admin {
+                    bail!(
+                        "--admin is a stdio session's identity; over HTTP the admin is the bearer token (--admin-token)"
+                    );
+                }
+                serve(&options)?;
             }
         }
         Command::Remote { command } => {

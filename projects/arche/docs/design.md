@@ -1458,15 +1458,26 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 arche serve --root <repos-root>
 arche serve --root <repos-root> --listen 0.0.0.0:7700
 arche serve --root <repos-root> --token <token>
+arche serve --root <repos-root> --protect main --admin-token <token>
 arche serve --stdio --root <repo-dir>
+arche serve --stdio --root <repo-dir> --protect main --admin   # 由 forced command 决定
 ```
 
 库接口：
 
 ```rust
 arche_server::serve(&arche_server::ServerOptions::new(root).listen(addr).token(token))?;
-arche_server::serve_stdio(repo_root)?;
+arche_server::serve_stdio(
+    &arche_server::ServerOptions::new(repo_root).protected(vec!["main".to_owned()]),
+    arche_server::StdioIdentity::Client,
+)?;
 ```
+
+两条传输用同一个 `ServerOptions` 表达策略（root 与「只有 admin 能移动的分支」），并各自提供
+「谁在推」：HTTP 是每个请求的 bearer token，stdio 是启动进程时给定的 `StdioIdentity`
+（`Client` / `Admin`），见 §14.3。stdio 会话没有请求头可以携带 token，所以
+`--token` / `--admin-token` 与 `--stdio` 一起用会被拒绝（`--admin` 反过来只属于 stdio）——一个
+配置了却不会生效的策略不允许看起来生效。
 
 接受连接这一层也要有界，因为它是最容易被无成本打满的一层：一个常驻、默认无 token、
 服务 root 下所有仓库的进程（Foundry 还把 `arche_server` 嵌进控制面进程），对端只建立
@@ -1789,29 +1800,41 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   并不能说明记录内部命名的符号存在，而缺一条符号就让这个分支上所有按 qname 的读取失败，
   且 ref 让 `gc` 永远保留它；
 - 在 `flock` 保护的 ref 临界区发布并原子更新 ref；
-- 「提交一次 push」只有一份实现（`arche_server::Push::commit`）：发布 staging 区的记录、移动
-  ref、成功后 repack，都在同一处，四个入口（HTTP `PUT /refs`、`POST /push`、stdio `REFSET`、
-  `BUNDLE`）只是把客户端发来的东西解成同一种值、再把结果编码回去。ref 行的判定
-  （跳过不是 ref 行的行、校验分支名、单行长度与一次 push 的 ref 条数上限）也只有一份
-  （`RefUpdates`），受保护分支的判定一份（`check_protected`），所以「HTTP 上是事务、stdio 上
-  不是」或「一种传输 409、另一种 500」这类不一致没有第二个地方可以产生；
+- 「提交一次 push」只有一份实现（`arche_server::Push::commit`）：判定分支保护规则、发布
+  staging 区的记录、移动 ref、成功后 repack，都在同一处，四个入口（HTTP `PUT /refs`、
+  `POST /push`、stdio `REFSET`、`BUNDLE`）只是把客户端发来的东西解成同一种值、再把结果编码
+  回去。ref 行的判定（跳过不是 ref 行的行、校验分支名、单行长度与一次 push 的 ref 条数上限）
+  也只有一份（`RefUpdates`）。受保护分支的判定是 push 值的一部分（`PushPolicy::check`，在
+  `Push::commit` 里第一个跑，先于任何记录被发布），两条传输的差别只有「谁在推」这一个输入：
+  HTTP 从请求的 bearer token 读，stdio 从启动进程的 `StdioIdentity` 读。所以同一个 ref 更新
+  不论从 HTTP 还是 SSH 到达都由同一条规则判定，「HTTP 上是事务、stdio 上不是」或「一种传输
+  409、另一种 500」这类不一致没有第二个地方可以产生；
+- 拒绝了分支保护的错误有自己的类型（`ProtectedBranch`）：HTTP 回 `403`，push 的其他拒绝回
+  `409`，stdio 把同一个句子写进唯一的 `ERR` 帧，所以两种传输不会对「这一次是不是分支保护
+  拒绝」给出不同答案；
 - 失败不改变可见分支；SSH 返回 `ERR <原因>`，客户端显示原因；
 - ref CAS 失败（远端分支已变化）时提示先 `arche pull` 再重试；
 - 非 force 要求 fast-forward；
-- 管理员可移动受保护分支；
+- 管理员可移动受保护分支（HTTP 携带 admin token；SSH 会话由 forced command 以 `--admin` 启动），
+  普通客户端在两条传输上都被拒成同一句话；
 - `repo.toml` 不进入 push。
 
 ### 14.4 认证
 
 - HTTP：Bearer token；控制平面使用 admin token；智能体不使用 bearer token；
 - SSH：使用宿主 sshd 和服务账户 `foundry-arche`；
+- SSH 会话的身份由启动它的进程决定，不由客户端命令决定：`/usr/local/bin/foundry-arche-stdio`
+  对普通 key 启动 `arche serve --stdio --root ...`（`StdioIdentity::Client`，受保护分支只读），
+  对 admin key 再加上 `--admin`（`StdioIdentity::Admin`）。客户端发来的 `SSH_ORIGINAL_COMMAND`
+  只用来选仓库，不能给自己加 `--admin`——能自名的 admin 等于没有保护；
 - 智能体通过 `AuthorizedKeysCommand` 读取授权 key；
 - forced command：
 
 ```text
-/usr/local/bin/foundry-arche-stdio <allowlist> <repos-root>
+/usr/local/bin/foundry-arche-stdio <allowlist> <repos-root> [admin]
 ```
 
+- 第三个参数是 `admin` 时，这把 key 是管理员，wrapper 为它启动的 stdio 会话加上 `--admin`；
 - 只允许指定仓库；
 - 仓库 ACL 使用 POSIX ACL 和 `umask 0002`；
 - 客户端使用 host known_hosts；

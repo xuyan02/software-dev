@@ -82,10 +82,25 @@ fn serve(root: &TempDir) -> SocketAddr {
 
 /// One request, one connection: the status code the server answered with.
 fn request(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> u16 {
+    request_with(address, method, path, body, None)
+}
+
+/// The same request, with a bearer token when the client presents one.
+fn request_with(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    authorization: Option<&str>,
+) -> u16 {
     let mut stream = TcpStream::connect(address).unwrap();
+    let authorization = match authorization {
+        Some(value) => format!("Authorization: {value}\r\n"),
+        None => String::new(),
+    };
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n{authorization}\r\n",
         body.len()
     )
     .unwrap();
@@ -96,6 +111,57 @@ fn request(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> u16 {
         .nth(1)
         .and_then(|status| status.parse().ok())
         .unwrap_or(0)
+}
+
+/// A ref update that moves a protected branch is refused unless the request carries the
+/// admin token - and the refusal is the same rule a stdio session is judged by, because
+/// both transports reach it through the shared push commit.
+#[test]
+fn refuses_a_protected_branch_without_the_admin_token() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    // A commit on another branch, so the ref update moves `main` onto a commit this
+    // repository can serve: what decides it is then the branch rule and nothing else.
+    repo.branch_create("feature").unwrap();
+    repo.checkout("feature", false).unwrap();
+    repo.create_technical_system("second").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("second", true).unwrap();
+    let tip = repo.ref_hash("refs/heads/feature").unwrap().unwrap();
+    // The value the client last saw `main` at: the expectation a push carries.
+    let base = repo.ref_hash("refs/heads/main").unwrap().unwrap();
+    drop(repo);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let options = ServerOptions::new(root.path()).admin_token(Some("admin-secret".to_owned()));
+    thread::spawn(move || {
+        let _ = serve_with_listener(&options, listener);
+    });
+
+    let body = format!("main\t{}\t{}\t1\n", base.to_hex(), tip.to_hex());
+    assert_eq!(
+        request_with(address, "PUT", "/project/refs", body.as_bytes(), None),
+        403,
+        "a protected branch was moved without the admin token"
+    );
+    assert_eq!(
+        request_with(
+            address,
+            "PUT",
+            "/project/refs",
+            body.as_bytes(),
+            Some("Bearer admin-secret")
+        ),
+        200,
+        "the admin token did not move a protected branch"
+    );
+
+    let repo = Repository::open(root.path().join("project")).unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/main").unwrap(), Some(tip));
 }
 
 /// A record written on its own becomes reachable only through a later, separate

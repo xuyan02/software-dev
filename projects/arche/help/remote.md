@@ -26,7 +26,8 @@ HTTP：
 SSH：
 
   arche remote add ssh://foundry-arche@host/<repo>
-  arche serve --stdio --root <repo>
+  arche serve --stdio --root <repo>            # 普通会话：受保护分支只读
+  arche serve --stdio --root <repo> --admin    # 管理员会话，由 forced command 决定
 
 push：
 
@@ -41,12 +42,17 @@ push：
     的分支删掉；
   - 非 force 要求 fast-forward；
   - 服务端支持多 ref 的 refs.transaction；
-  - 受保护分支只能由 admin token 更新；
+  - 受保护分支只能由管理员更新：HTTP 带 admin token（`--admin-token`），SSH 会话由启动它的
+    forced command 决定（`--admin`）；两者是同一处判定（服务端提交一次 push 的那一步），
+    普通客户端在两条传输上得到同一句拒绝——SSH 上不再有绕过保护的通道；
   - bundle 只带这次发布的提交可达的 commit/object 加上全部符号，按名字逐条读取（loose 或
     pack 内的记录同一个名字），所以一次 push 的代价是它带的差量，不是仓库的大小。
 
 serve：
 
+  - `--protect <branch>`（默认 `main`）在 HTTP 和 stdio 上都生效；stdio 的受保护分支判定需要
+    身份，而 stdio 会话没有请求头可以带 token，所以 `--token` / `--admin-token` 与 `--stdio`
+    一起用会被拒绝，`--admin` 只属于 stdio；
   - `max_connections`（默认 128）：同时在服务的连接数上限，超出的连接回 `503` 并关闭；
   - `io_timeout`（默认 60s）：单次读写的超时，按操作而不是按请求计，停住的对端交还线程；
   - `accept` 失败只记日志并退避重试，不结束监听循环；

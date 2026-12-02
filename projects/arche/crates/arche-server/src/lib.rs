@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
@@ -418,7 +418,7 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
         root: options.root.clone(),
         token: options.token.clone(),
         admin_token: options.admin_token.clone(),
-        protected: options.protected.clone(),
+        protected: options.protected.clone().into(),
         sessions,
         bodies: Arc::new(BodyBudget::new()),
     });
@@ -547,9 +547,33 @@ fn refuse_connection(mut stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Serve one repository over stdin/stdout. Blocks until EOF.
-pub fn serve_stdio(root: impl AsRef<Path>) -> Result<()> {
-    run_stdio(root.as_ref())
+/// Who a stdio session is, as far as the push rules are concerned.
+///
+/// The HTTP server learns the identity of each request from the bearer token it carries. A
+/// stdio session has no request header to carry one: its identity is decided before it
+/// starts, by whoever started the process - in the deployed SSH access that is the `sshd`
+/// forced command, which is per authorized key (docs/design.md §14.4) - and never by a
+/// command the client sends. A client that could name itself the admin would have no
+/// protection at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioIdentity {
+    /// An ordinary client: a protected branch is theirs to read, not to move.
+    Client,
+    /// The admin: the same pushes the HTTP admin token allows.
+    Admin,
+}
+
+/// Serve one repository over stdin/stdout, as `arche serve --stdio` does. Blocks until EOF.
+///
+/// The options are the same policy an HTTP server is started with - the root, and the
+/// branches only the admin may move - and `identity` says who this session is
+/// ([`StdioIdentity`]): the two transports are configured with one value and judged by one
+/// rule ([`PushPolicy::check`]).
+pub fn serve_stdio(options: &ServerOptions, identity: StdioIdentity) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    let mut output = std::io::stdout();
+    run_stdio(options, identity, &mut input, &mut output)
 }
 
 /// What every connection of one server is served with.
@@ -562,7 +586,7 @@ struct ServeContext {
     root: PathBuf,
     token: Option<String>,
     admin_token: Option<String>,
-    protected: Vec<String>,
+    protected: Arc<[String]>,
     sessions: Arc<PushSessions>,
     bodies: Arc<BodyBudget>,
 }
@@ -573,6 +597,15 @@ impl ServeContext {
         self.admin_token
             .as_deref()
             .is_some_and(|token| authorization == Some(&format!("Bearer {token}")))
+    }
+
+    /// The branch rule a push served for this identity is judged by.
+    ///
+    /// The identity is the request's own - the bearer token it carried - and the rule is
+    /// the same value a stdio session builds from the process that started it
+    /// ([`PushPolicy`]), so the two transports cannot judge the same refs differently.
+    fn policy(&self, admin: bool) -> PushPolicy {
+        PushPolicy::new(Arc::clone(&self.protected), admin)
     }
 
     /// Whether the request may be served at all.
@@ -976,16 +1009,13 @@ fn route(
                             return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                         }
                     };
-                    if let Err(error) = check_protected(&updates, &context.protected, admin) {
-                        return Ok(("403 Forbidden", format!("{error:#}").into_bytes()));
-                    }
-                    // Committing the push - publishing what the session staged and
-                    // moving the refs - is one implementation, shared with
-                    // `POST /push` and with both stdio commands that carry a push.
-                    match Push::new(session, updates, "HTTP ref push").commit(&repo) {
-                        Ok(()) => Ok(("200 OK", Vec::new())),
-                        Err(error) => Ok(("409 Conflict", format!("{error:#}").into_bytes())),
-                    }
+                    // Committing the push - judging the branch rule, publishing what the
+                    // session staged and moving the refs - is one implementation, shared
+                    // with `POST /push` and with both stdio commands that carry a push.
+                    Ok(push_answer(
+                        Push::new(session, updates, "HTTP ref push", context.policy(admin))
+                            .commit(&repo),
+                    ))
                 }
                 ("POST", "push") => {
                     let bundle = match decode_bundle(request.body.as_bytes()) {
@@ -1000,9 +1030,6 @@ fn route(
                             return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                         }
                     };
-                    if let Err(error) = check_protected(&updates, &context.protected, admin) {
-                        return Ok(("403 Forbidden", format!("{error:#}").into_bytes()));
-                    }
                     // The bundle lands in a session of its own, so a bundle that
                     // fails half-way - and leaves the records it wrote behind -
                     // gives its area up instead of leaving it in `incoming/`.
@@ -1010,10 +1037,10 @@ fn route(
                     if let Err(error) = stage_bundle(&session, &bundle) {
                         return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                     }
-                    match Push::new(Some(session), updates, "HTTP push").commit(&repo) {
-                        Ok(()) => Ok(("200 OK", Vec::new())),
-                        Err(error) => Ok(("409 Conflict", format!("{error:#}").into_bytes())),
-                    }
+                    Ok(push_answer(
+                        Push::new(Some(session), updates, "HTTP push", context.policy(admin))
+                            .commit(&repo),
+                    ))
                 }
                 ("GET", "comments") => Ok(("200 OK", repo.export_comments()?)),
                 ("PUT", "comments") => Ok((
@@ -1160,25 +1187,38 @@ struct Push {
     updates: Vec<RefUpdate>,
     /// What the repack this push leaves behind is logged as having followed.
     what: &'static str,
+    /// The branch rule this push is judged by ([`PushPolicy`]).
+    policy: PushPolicy,
 }
 
 impl Push {
-    fn new(session: Option<PushSession>, updates: Vec<RefUpdate>, what: &'static str) -> Self {
+    fn new(
+        session: Option<PushSession>,
+        updates: Vec<RefUpdate>,
+        what: &'static str,
+        policy: PushPolicy,
+    ) -> Self {
         Self {
             session,
             updates,
             what,
+            policy,
         }
     }
 
-    /// Publish what the session staged, move the refs, and repack.
+    /// Judge the branch rule, publish what the session staged, move the refs, and repack.
     ///
     /// The records a push published become reachable only when the refs move, so the two
     /// steps are one critical section: see [`Repository::write_guard`]. A record the
     /// bundle is not allowed to store refuses the push the same way a refused ref update
     /// does - the push as a whole did not happen - and the session is given up either
     /// way: published on success, dropped on failure.
+    ///
+    /// The branch rule is judged first, and here: a push that may not move a branch must
+    /// not make the records it carried reachable either, and which transport decoded the
+    /// refs is not part of the rule ([`PushPolicy::check`]).
     fn commit(self, repo: &Repository) -> Result<()> {
+        self.policy.check(&self.updates)?;
         let result = {
             let _records = repo.write_guard()?;
             let published = match &self.session {
@@ -1194,27 +1234,87 @@ impl Push {
     }
 }
 
-/// Refuse a push that moves a branch only the admin token may move.
+/// The branch-protection rule one push is judged by.
 ///
-/// Protected branches are one rule of the server, checked once for every push that
-/// arrives with refs rather than once per command that carries one.
-fn check_protected(updates: &[RefUpdate], protected: &[String], admin: bool) -> Result<()> {
-    if admin {
-        return Ok(());
-    }
-    for (name, ..) in updates {
-        let Some(branch) = name.strip_prefix("refs/heads/") else {
-            continue;
-        };
-        if protected.iter().any(|protected| protected == branch) {
-            bail!("{PROTECTED_REFUSAL}");
-        }
-    }
-    Ok(())
+/// A push carries its policy with it, so the rule is evaluated where the push is committed
+/// ([`Push::commit`]) and not by whichever transport decoded it: the same ref updates are
+/// refused or allowed for the same reason whether they arrived over HTTP or over a stdio
+/// session, and there is no second place for the two to drift apart. What the transports
+/// supply differently is *who is pushing* - HTTP reads that from the bearer token of the
+/// request, a stdio session from the process that started it ([`StdioIdentity`]) - and
+/// that identity is the only thing the rule is given besides the refs.
+#[derive(Debug, Clone)]
+struct PushPolicy {
+    /// The branches only the admin may move; one value shared by every push of a server.
+    protected: Arc<[String]>,
+    /// Whether the client that sent this push is the admin.
+    admin: bool,
 }
 
-/// What a refused protected-branch push says, over both transports.
-const PROTECTED_REFUSAL: &str = "protected branch requires admin token";
+impl PushPolicy {
+    fn new(protected: impl Into<Arc<[String]>>, admin: bool) -> Self {
+        Self {
+            protected: protected.into(),
+            admin,
+        }
+    }
+
+    /// Refuse a push that moves a branch only the admin may move.
+    ///
+    /// The ref updates are the client's, so only a branch of `refs/heads/` can be a
+    /// protected name; a ref outside that tree is not a branch and is judged by the ref
+    /// checks of the transaction alone.
+    fn check(&self, updates: &[RefUpdate]) -> Result<()> {
+        if self.admin {
+            return Ok(());
+        }
+        for (name, ..) in updates {
+            let Some(branch) = name.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if self.protected.iter().any(|protected| protected == branch) {
+                return Err(ProtectedBranch(branch.to_owned()).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The push a protected branch refused.
+///
+/// A type of its own because the answer is decided by it and not by the error's text: HTTP
+/// answers a refused branch `403` - the client may push, just not there - and every other
+/// refusal `409` ([`push_answer`]), while stdio writes the same sentence in its one `ERR`
+/// frame. Both transports read the same value, so they cannot disagree about which
+/// refusal this was.
+#[derive(Debug)]
+struct ProtectedBranch(String);
+
+impl std::fmt::Display for ProtectedBranch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "protected branch {} may only be moved by the admin",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ProtectedBranch {}
+
+/// The answer to one push over HTTP.
+///
+/// A refused protected branch is `403` and every other refusal is `409`: the two are told
+/// apart by the error the shared commit returned, not by the command that carried it.
+fn push_answer(result: Result<()>) -> (&'static str, Vec<u8>) {
+    match result {
+        Ok(()) => ("200 OK", Vec::new()),
+        Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
+            ("403 Forbidden", format!("{error:#}").into_bytes())
+        }
+        Err(error) => ("409 Conflict", format!("{error:#}").into_bytes()),
+    }
+}
 
 /// The ref commands of a bundle, as the updates the push carries.
 ///
@@ -1615,17 +1715,27 @@ impl RefUpdates {
     }
 }
 
-fn run_stdio(root: &Path) -> Result<()> {
-    let repo = Repository::open(root)?;
-    let stdin = std::io::stdin();
-    let mut input = BufReader::new(stdin.lock());
-    let mut output = std::io::stdout();
+/// The commands of one stdio session, over a pair of streams.
+///
+/// Split from [`serve_stdio`] only so a session can be driven without owning the process's
+/// stdin and stdout (a test does); the commands, their answers and the rules behind them
+/// are the same either way.
+fn run_stdio(
+    options: &ServerOptions,
+    identity: StdioIdentity,
+    input: &mut impl BufRead,
+    output: &mut dyn Write,
+) -> Result<()> {
+    let repo = Repository::open(&options.root)?;
+    // One branch rule for every push this session commits: the protected branches are the
+    // server's, and the identity is the process's ([`StdioIdentity`]), never a command's.
+    let policy = PushPolicy::new(options.protected.clone(), identity == StdioIdentity::Admin);
     // The staging area of the push session this connection has open, if any. It is
     // dropped with the connection, so a session that ends without `REFSET` gives
     // its records up instead of leaving them in `incoming/`.
     let mut session: Option<PushSession> = None;
     loop {
-        let line = match read_line_bounded(&mut input, MAX_COMMAND_LINE)? {
+        let line = match read_line_bounded(input, MAX_COMMAND_LINE)? {
             StdioLine::End => return Ok(()),
             StdioLine::TooLong => {
                 writeln!(
@@ -1639,12 +1749,12 @@ fn run_stdio(root: &Path) -> Result<()> {
         };
         let line = line.trim_end_matches('\r');
         if let Some(declared) = line.strip_prefix("BUNDLE ") {
-            let bytes = match read_declared(&mut input, declared, Body::Bundle.limit()) {
+            let bytes = match read_declared(input, declared, Body::Bundle.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     // The declared length frames the rest of the stream, so a
                     // session that got it wrong cannot be resynchronised.
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     return Ok(());
                 }
             };
@@ -1653,17 +1763,18 @@ fn run_stdio(root: &Path) -> Result<()> {
                 let updates = push_updates(&bundle)?;
                 // The bundle lands in a session of its own, so a bundle that fails
                 // half-way gives the records it wrote up instead of leaving them
-                // in `incoming/`. Committing it - publishing the records and
-                // moving the refs under one guard - is the same step HTTP takes.
+                // in `incoming/`. Committing it - judging the branch rule,
+                // publishing the records and moving the refs under one guard - is
+                // the same step HTTP takes.
                 let session = PushSession::open(&repo)?;
                 stage_bundle(&session, &bundle)?;
-                Push::new(Some(session), updates, "SSH bundle push").commit(&repo)
+                Push::new(Some(session), updates, "SSH bundle push", policy.clone()).commit(&repo)
             })();
             match result {
                 Ok(()) => output.write_all(b"OK\n")?,
                 Err(error) => {
                     eprintln!("{error:#}");
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                 }
             }
             output.flush()?;
@@ -1678,10 +1789,10 @@ fn run_stdio(root: &Path) -> Result<()> {
             output.write_all(&bytes)?;
             output.flush()?;
         } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
-            let bytes = match read_declared(&mut input, declared, Body::Comments.limit()) {
+            let bytes = match read_declared(input, declared, Body::Comments.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     return Ok(());
                 }
             };
@@ -1710,12 +1821,12 @@ fn run_stdio(root: &Path) -> Result<()> {
             ) {
                 Ok(answer) => answer,
                 Err(error) => {
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     output.flush()?;
                     continue;
                 }
             };
-            write_listing(&mut output, answer)?;
+            write_listing(output, answer)?;
             output.flush()?;
         } else if line == "LIST" || line.starts_with("LIST ") {
             // The whole listing, for a client that does not page. It goes through the
@@ -1731,12 +1842,12 @@ fn run_stdio(root: &Path) -> Result<()> {
             ) {
                 Ok(answer) => answer,
                 Err(error) => {
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     output.flush()?;
                     continue;
                 }
             };
-            write_listing(&mut output, answer)?;
+            write_listing(output, answer)?;
             output.flush()?;
         } else if line == "SOURCE" {
             let url = repo.source_url().unwrap_or_default();
@@ -1754,7 +1865,7 @@ fn run_stdio(root: &Path) -> Result<()> {
                     continue;
                 }
                 Err(error) => {
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     output.flush()?;
                     continue;
                 }
@@ -1770,10 +1881,10 @@ fn run_stdio(root: &Path) -> Result<()> {
             };
             // The payload is read before anything else is decided about it, so the
             // stream stays in step with the client whatever the answer is.
-            let bytes = match read_declared(&mut input, declared, Body::Record.limit()) {
+            let bytes = match read_declared(input, declared, Body::Record.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     return Ok(());
                 }
             };
@@ -1787,7 +1898,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             };
             match session.stage(relative, &bytes) {
                 Ok(()) => output.write_all(b"OK\n")?,
-                Err(error) => write_error(&mut output, &error)?,
+                Err(error) => write_error(output, &error)?,
             }
             output.flush()?;
         } else if line == "REFSET" {
@@ -1797,7 +1908,7 @@ fn run_stdio(root: &Path) -> Result<()> {
             // of the critical section. Only publishing the records and moving the
             // refs - the local work that has to stay together - is: see
             // `Repository::write_guard`.
-            let updates = match read_refset(&mut input) {
+            let updates = match read_refset(input) {
                 Ok(Some(updates)) => updates,
                 // The client ended the session before `END`, so its records were
                 // never published and there is nothing to make reachable.
@@ -1807,21 +1918,21 @@ fn run_stdio(root: &Path) -> Result<()> {
                     // the session is not, and its staging area goes with the
                     // records that will never be published.
                     session = None;
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                     continue;
                 }
             };
             // One `REFSET` is one push: all of the block or none of it, with the
-            // records staged before it, through the same commit the HTTP commands
-            // and `BUNDLE` take ([`Push::commit`]). Applying the refs one at a time
-            // would leave a client whose second ref was refused with a remote that
-            // moved its first one and no way to learn which.
-            let push = Push::new(session.take(), updates, "SSH ref push");
+            // records staged before it, through the same commit - and the same branch
+            // rule - the HTTP commands and `BUNDLE` take ([`Push::commit`]). Applying
+            // the refs one at a time would leave a client whose second ref was refused
+            // with a remote that moved its first one and no way to learn which.
+            let push = Push::new(session.take(), updates, "SSH ref push", policy.clone());
             match push.commit(&repo) {
                 Ok(()) => output.write_all(b"OK\n")?,
                 Err(error) => {
                     eprintln!("{error:#}");
-                    write_error(&mut output, &error)?;
+                    write_error(output, &error)?;
                 }
             }
             output.flush()?;
@@ -1834,6 +1945,8 @@ fn run_stdio(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -1937,5 +2050,58 @@ mod tests {
             assert_eq!(sessions.area(&repo, "running").unwrap(), area);
         }
         assert_eq!(sessions.lock().len(), 1);
+    }
+
+    /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
+    /// and that is the transport the server used to leave unjudged, so a client that
+    /// presents no admin identity must not be able to move `main` - while a session the
+    /// process started as the admin moves the same refs, exactly like a request carrying
+    /// the admin token.
+    #[test]
+    fn a_stdio_session_is_judged_by_the_same_branch_rule() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        // A commit on another branch, so the ref update below moves `main` onto a commit
+        // the repository can serve: what refuses it is then the branch rule and nothing
+        // else.
+        repo.branch_create("feature").unwrap();
+        repo.checkout("feature", false).unwrap();
+        repo.create_technical_system("second").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("second", true).unwrap();
+        let tip = repo.ref_hash("refs/heads/feature").unwrap().unwrap();
+        // The value the client last saw `main` at: the expectation a push carries.
+        let base = repo.ref_hash("refs/heads/main").unwrap().unwrap();
+        let refset = format!(
+            "REFSET\nmain\t{}\t{}\t1\nEND\n",
+            base.to_hex(),
+            tip.to_hex()
+        );
+
+        let client = stdio_session(temp.path(), StdioIdentity::Client, &refset);
+        assert!(
+            client.contains("ERR protected branch main may only be moved by the admin"),
+            "a client moved a protected branch over stdio: {client:?}"
+        );
+
+        let admin = stdio_session(temp.path(), StdioIdentity::Admin, &refset);
+        assert_eq!(admin, "OK\n", "the admin was refused: {admin:?}");
+        assert_eq!(
+            repo.ref_hash("refs/heads/main").unwrap(),
+            Some(tip),
+            "the admin's push did not move the branch"
+        );
+    }
+
+    /// One stdio session over a script, and the answer it wrote.
+    fn stdio_session(root: &Path, identity: StdioIdentity, commands: &str) -> String {
+        let options = ServerOptions::new(root);
+        let mut input = BufReader::new(commands.as_bytes());
+        let mut output = Vec::new();
+        run_stdio(&options, identity, &mut input, &mut output).unwrap();
+        String::from_utf8(output).unwrap()
     }
 }

@@ -4,6 +4,12 @@
 # The authorized_keys entry embeds the allowed repository:
 #   command="/usr/local/bin/foundry-arche-stdio /srv/arche project",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
 #
+# A third argument "admin" makes the key an admin key: the session it starts may move a
+# protected branch, the same pushes the HTTP admin token allows. It is the only way an
+# SSH session can be the admin - the client's command is checked below and cannot ask for
+# it - so the entry that carries it is a policy decision that belongs to the host:
+#   command="/usr/local/bin/foundry-arche-stdio /srv/arche project admin",... ssh-ed25519 AAAA...
+#
 # The client sends:
 #   arche serve --stdio --root <repo-path>
 
@@ -11,6 +17,7 @@ set -eu
 
 repos_root=${1:-}
 allowed_repo=${2:-}
+mode=${3:-}
 if [ -z "$repos_root" ] || [ -z "$allowed_repo" ]; then
     echo "foundry-arche-stdio: missing repos root or repository" >&2
     exit 64
@@ -35,4 +42,11 @@ if [ "$repo" != "$allowed_repo" ]; then
     exit 77
 fi
 
-exec /usr/local/bin/arche serve --stdio --root "$repos_root/$allowed_repo"
+case "$mode" in
+    "") exec /usr/local/bin/arche serve --stdio --root "$repos_root/$allowed_repo" ;;
+    admin) exec /usr/local/bin/arche serve --stdio --root "$repos_root/$allowed_repo" --admin ;;
+    *)
+        echo "foundry-arche-stdio: unknown mode $mode" >&2
+        exit 64
+        ;;
+esac

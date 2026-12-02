@@ -2964,6 +2964,14 @@ fn a_refset_that_never_ends_does_not_stop_a_collection_pass() {
     assert!(init.status.success(), "{init:?}");
     let head = fs::read_to_string(temp.path().join(".arche/refs/heads/main")).unwrap();
     let head = head.trim().to_owned();
+    // An ordinary branch: `main` is protected, and what this test is about is the lock,
+    // not the branch rule.
+    let created = arche()
+        .current_dir(temp.path())
+        .args(["branch", "create", "other"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
 
     let mut server = arche()
         .args(["serve", "--stdio", "--root"])
@@ -2976,7 +2984,7 @@ fn a_refset_that_never_ends_does_not_stop_a_collection_pass() {
     let mut stdout = BufReader::new(server.stdout.take().unwrap());
     writeln!(stdin, "REFSET").unwrap();
     // One ref, then silence: the session does not reach `END`.
-    writeln!(stdin, "main\t{head}\t{head}").unwrap();
+    writeln!(stdin, "other\t{head}\t{head}").unwrap();
     stdin.flush().unwrap();
 
     let mut collection = arche().current_dir(temp.path()).arg("gc").spawn().unwrap();
@@ -3117,6 +3125,49 @@ fn a_push_session_that_ends_before_its_refs_leaves_no_staging_area() {
     );
 }
 
+/// A stdio session has no request header to carry a bearer token in, so a token
+/// configured for one could never be presented: the CLI refuses the combination instead
+/// of accepting a policy that is silently not applied. `--admin` is the stdio side of the
+/// same split - it is the identity of the process, not a credential of a request.
+#[test]
+fn a_stdio_server_refuses_a_token_it_could_not_apply() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    for flag in ["--token", "--admin-token"] {
+        let refused = arche()
+            .args(["serve", "--stdio", "--root"])
+            .arg(temp.path())
+            .args([flag, "secret"])
+            .output()
+            .unwrap();
+        assert!(
+            !refused.status.success(),
+            "{flag} was accepted for a stdio session: {refused:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("HTTP credentials"),
+            "{flag}: {refused:?}"
+        );
+    }
+
+    let refused = arche()
+        .args(["serve", "--root"])
+        .arg(temp.path())
+        .arg("--admin")
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "--admin was accepted for an HTTP server: {refused:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("stdio session's identity"),
+        "{refused:?}"
+    );
+}
+
 /// One `REFSET` block is one ref update, like the `PUT refs` and `BUNDLE` a push
 /// uses: a block whose second ref is refused must not leave the first one moved,
 /// because the client is told the block failed and has no way to learn which of
@@ -3146,7 +3197,10 @@ fn a_refset_block_moves_all_its_refs_or_none_of_them() {
         .trim()
         .to_owned();
     assert_ne!(base, tip, "the second commit did not move the branch");
+    // Two ordinary branches: `main` is protected, and what this test is about is the
+    // transaction, not the branch rule.
     run(&["branch", "create", "other"]);
+    run(&["branch", "create", "third"]);
 
     let mut server = arche()
         .args(["serve", "--stdio", "--root"])
@@ -3158,28 +3212,32 @@ fn a_refset_block_moves_all_its_refs_or_none_of_them() {
     let mut stdin = server.stdin.take().unwrap();
     let mut stdout = BufReader::new(server.stdout.take().unwrap());
 
-    // The first ref would move `main` back to `base`; the second is stale, so the
+    // The first ref would move `other` back to `base`; the second is stale, so the
     // block as a whole is refused.
     writeln!(stdin, "REFSET").unwrap();
-    writeln!(stdin, "main\t{tip}\t{base}\t1").unwrap();
-    writeln!(stdin, "other\t{base}\t{tip}").unwrap();
+    writeln!(stdin, "other\t{tip}\t{base}\t1").unwrap();
+    writeln!(stdin, "third\t{base}\t{tip}").unwrap();
     writeln!(stdin, "END").unwrap();
     stdin.flush().unwrap();
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     assert!(line.starts_with("ERR"), "{line}");
+    assert!(
+        !line.contains("protected branch"),
+        "the block was refused by the branch rule, not by the stale ref: {line}"
+    );
     drop(stdin);
     let _ = server.wait();
 
     assert_eq!(
-        fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
+        fs::read_to_string(temp.path().join(".arche/refs/heads/other"))
             .unwrap()
             .trim(),
         tip,
         "a refused ref block moved the ref before the one that was refused"
     );
     assert_eq!(
-        fs::read_to_string(temp.path().join(".arche/refs/heads/other"))
+        fs::read_to_string(temp.path().join(".arche/refs/heads/third"))
             .unwrap()
             .trim(),
         tip,
