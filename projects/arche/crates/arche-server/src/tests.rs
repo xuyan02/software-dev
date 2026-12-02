@@ -1,199 +1,197 @@
-mod tests {
-    use std::io::BufReader;
-    use std::path::Path;
-    use std::thread;
-    use std::time::{Duration, Instant};
+use std::io::BufReader;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
-    use tempfile::TempDir;
+use tempfile::TempDir;
 
-    use arche_core::Repository;
+use arche_core::Repository;
 
-    use crate::answers::{ListingAnswer, ListingRequest, listing_with};
-    use crate::options::ServerOptions;
-    use crate::push::{MAX_REF_UPDATES, RefUpdates};
-    use crate::session::PushSessions;
-    use crate::stdio::{StdioIdentity, run_stdio};
+use crate::answers::{ListingAnswer, ListingRequest, listing_with};
+use crate::options::ServerOptions;
+use crate::push::{MAX_REF_UPDATES, RefUpdates};
+use crate::session::PushSessions;
+use crate::stdio::{StdioIdentity, run_stdio};
 
-    /// A session a client stopped addressing has to be given up by the server on
-    /// its own: the client that abandoned it never makes another request, so an
-    /// expiry that only runs when a request arrives keeps the area - and the lease
-    /// that tells a sweep its owner is still there - for the life of the process.
-    #[test]
-    fn a_session_past_its_deadline_is_given_up_without_another_request() {
-        let temp = TempDir::new().unwrap();
-        let repo = Repository::init(temp.path()).unwrap();
-        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+/// A session a client stopped addressing has to be given up by the server on
+/// its own: the client that abandoned it never makes another request, so an
+/// expiry that only runs when a request arrives keeps the area - and the lease
+/// that tells a sweep its owner is still there - for the life of the process.
+#[test]
+fn a_session_past_its_deadline_is_given_up_without_another_request() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let sessions = PushSessions::with_idle(Duration::from_millis(50));
 
-        let area = sessions.area(&repo, "abandoned").unwrap();
-        repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
-            .unwrap();
-        let path = repo.incoming_path(&area).unwrap();
-        let lease = path.with_extension("lock");
-        assert!(path.is_dir());
-        assert!(lease.is_file());
+    let area = sessions.area(&repo, "abandoned").unwrap();
+    repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
+        .unwrap();
+    let path = repo.incoming_path(&area).unwrap();
+    let lease = path.with_extension("lock");
+    assert!(path.is_dir());
+    assert!(lease.is_file());
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (path.exists() || lease.exists()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!path.exists(), "the abandoned area was kept");
-        assert!(!lease.exists(), "the abandoned lease was kept");
-        assert!(sessions.lock().is_empty(), "the session was kept");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (path.exists() || lease.exists()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
     }
+    assert!(!path.exists(), "the abandoned area was kept");
+    assert!(!lease.exists(), "the abandoned lease was kept");
+    assert!(sessions.lock().is_empty(), "the session was kept");
+}
 
-    /// The whole-listing form is answered only while it fits one answer's budget, and
-    /// the page form answers the same names under the same budget: a listing whose size
-    /// is the repository's size is the one thing an answer must not be, so a client that
-    /// asks for it whole is refused and told to page instead of being sent it.
-    #[test]
-    fn a_listing_that_does_not_fit_one_answer_is_refused_whole() {
-        let temp = TempDir::new().unwrap();
-        let repo = Repository::init(temp.path()).unwrap();
-        repo.intern("a symbol a listing names").unwrap();
+/// The whole-listing form is answered only while it fits one answer's budget, and
+/// the page form answers the same names under the same budget: a listing whose size
+/// is the repository's size is the one thing an answer must not be, so a client that
+/// asks for it whole is refused and told to page instead of being sent it.
+#[test]
+fn a_listing_that_does_not_fit_one_answer_is_refused_whole() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.intern("a symbol a listing names").unwrap();
 
-        let whole = listing_with(&repo, None, ListingRequest::Whole, 1).unwrap();
-        assert!(
-            matches!(whole, ListingAnswer::TooLarge),
-            "a listing larger than the budget was answered whole"
-        );
+    let whole = listing_with(&repo, None, ListingRequest::Whole, 1).unwrap();
+    assert!(
+        matches!(whole, ListingAnswer::TooLarge),
+        "a listing larger than the budget was answered whole"
+    );
 
-        // The same listing, asked for one page at a time, is answered under the same
-        // budget: a page always carries at least one name, and the cursor moves.
-        let page = listing_with(&repo, None, ListingRequest::Page { after: None }, 1).unwrap();
-        let ListingAnswer::Page(body) = page else {
-            panic!("a page was not answered as one");
-        };
-        assert!(body.starts_with("commits/"), "{body:?}");
-        assert!(body.contains("\nMORE commits/"), "{body:?}");
+    // The same listing, asked for one page at a time, is answered under the same
+    // budget: a page always carries at least one name, and the cursor moves.
+    let page = listing_with(&repo, None, ListingRequest::Page { after: None }, 1).unwrap();
+    let ListingAnswer::Page(body) = page else {
+        panic!("a page was not answered as one");
+    };
+    assert!(body.starts_with("commits/"), "{body:?}");
+    assert!(body.contains("\nMORE commits/"), "{body:?}");
+}
+
+/// A push is committed in one place, and both transports reach it: the HTTP and
+/// stdio commands differ in what they decode, not in what they do. The test that
+/// pins the shared step is the value it builds - one ref update per ref the client
+/// asked for, refused when it names more than a push may carry.
+#[test]
+fn a_push_is_as_many_refs_as_the_client_named_and_no_more() {
+    let zero = "0".repeat(64);
+    let first = "1".repeat(64);
+    let second = "2".repeat(64);
+    let mut refs = RefUpdates::default();
+    refs.line(&format!("main\t{zero}\t{first}\t0"));
+    refs.line("not a ref line");
+    // A non-zero expectation is the value the client last saw the ref at.
+    refs.line(&format!("feature/x\t{first}\t{second}\t1"));
+    let updates = refs.finish().unwrap();
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0].0, "refs/heads/main");
+    assert_eq!(updates[0].1, None, "a zero expectation is no expectation");
+    assert!(updates[1].1.is_some());
+    assert!(updates[1].3, "the force flag was lost");
+
+    let mut too_many = RefUpdates::default();
+    let line = format!("main\t{zero}\t{first}\t0");
+    for _ in 0..=MAX_REF_UPDATES {
+        too_many.line(&line);
     }
+    assert!(
+        too_many.finish().is_err(),
+        "a push carried more ref updates than one push may"
+    );
+}
 
-    /// A push is committed in one place, and both transports reach it: the HTTP and
-    /// stdio commands differ in what they decode, not in what they do. The test that
-    /// pins the shared step is the value it builds - one ref update per ref the client
-    /// asked for, refused when it names more than a push may carry.
-    #[test]
-    fn a_push_is_as_many_refs_as_the_client_named_and_no_more() {
-        let zero = "0".repeat(64);
-        let first = "1".repeat(64);
-        let second = "2".repeat(64);
-        let mut refs = RefUpdates::default();
-        refs.line(&format!("main\t{zero}\t{first}\t0"));
-        refs.line("not a ref line");
-        // A non-zero expectation is the value the client last saw the ref at.
-        refs.line(&format!("feature/x\t{first}\t{second}\t1"));
-        let updates = refs.finish().unwrap();
-        assert_eq!(updates.len(), 2, "{updates:?}");
-        assert_eq!(updates[0].0, "refs/heads/main");
-        assert_eq!(updates[0].1, None, "a zero expectation is no expectation");
-        assert!(updates[1].1.is_some());
-        assert!(updates[1].3, "the force flag was lost");
+/// The area a live session stages into is not reaped: the deadline is about
+/// being unaddressed, not about existing.
+#[test]
+fn a_session_that_is_still_addressed_keeps_its_area() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let sessions = PushSessions::with_idle(Duration::from_millis(50));
 
-        let mut too_many = RefUpdates::default();
-        let line = format!("main\t{zero}\t{first}\t0");
-        for _ in 0..=MAX_REF_UPDATES {
-            too_many.line(&line);
-        }
-        assert!(
-            too_many.finish().is_err(),
-            "a push carried more ref updates than one push may"
-        );
+    let area = sessions.area(&repo, "running").unwrap();
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(sessions.area(&repo, "running").unwrap(), area);
     }
+    assert_eq!(sessions.lock().len(), 1);
+}
 
-    /// The area a live session stages into is not reaped: the deadline is about
-    /// being unaddressed, not about existing.
-    #[test]
-    fn a_session_that_is_still_addressed_keeps_its_area() {
-        let temp = TempDir::new().unwrap();
-        let repo = Repository::init(temp.path()).unwrap();
-        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+/// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
+/// and that is the transport the server used to leave unjudged, so a client that
+/// presents no admin identity must not be able to move `main` - while a session the
+/// process started as the admin moves the same refs, exactly like a request carrying
+/// the admin token.
+#[test]
+fn a_stdio_session_is_judged_by_the_same_branch_rule() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    // A commit on another branch, so the ref update below moves `main` onto a commit
+    // the repository can serve: what refuses it is then the branch rule and nothing
+    // else.
+    repo.branch_create("feature").unwrap();
+    repo.checkout("feature", false).unwrap();
+    repo.create_technical_system("second").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("second", true).unwrap();
+    let tip = repo.ref_hash("refs/heads/feature").unwrap().unwrap();
+    // The value the client last saw `main` at: the expectation a push carries.
+    let base = repo.ref_hash("refs/heads/main").unwrap().unwrap();
+    let refset = format!(
+        "REFSET\nmain\t{}\t{}\t1\nEND\n",
+        base.to_hex(),
+        tip.to_hex()
+    );
 
-        let area = sessions.area(&repo, "running").unwrap();
-        for _ in 0..10 {
-            thread::sleep(Duration::from_millis(20));
-            assert_eq!(sessions.area(&repo, "running").unwrap(), area);
-        }
-        assert_eq!(sessions.lock().len(), 1);
-    }
+    let client = stdio_session(temp.path(), StdioIdentity::Client, &refset);
+    assert!(
+        client.contains("ERR protected branch main may only be moved by the admin"),
+        "a client moved a protected branch over stdio: {client:?}"
+    );
 
-    /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
-    /// and that is the transport the server used to leave unjudged, so a client that
-    /// presents no admin identity must not be able to move `main` - while a session the
-    /// process started as the admin moves the same refs, exactly like a request carrying
-    /// the admin token.
-    #[test]
-    fn a_stdio_session_is_judged_by_the_same_branch_rule() {
-        let temp = TempDir::new().unwrap();
-        let repo = Repository::init(temp.path()).unwrap();
-        repo.create_technical_system("app").unwrap();
-        repo.add_all().unwrap();
-        repo.commit_index("init", true).unwrap();
-        // A commit on another branch, so the ref update below moves `main` onto a commit
-        // the repository can serve: what refuses it is then the branch rule and nothing
-        // else.
-        repo.branch_create("feature").unwrap();
-        repo.checkout("feature", false).unwrap();
-        repo.create_technical_system("second").unwrap();
-        repo.add_all().unwrap();
-        repo.commit_index("second", true).unwrap();
-        let tip = repo.ref_hash("refs/heads/feature").unwrap().unwrap();
-        // The value the client last saw `main` at: the expectation a push carries.
-        let base = repo.ref_hash("refs/heads/main").unwrap().unwrap();
-        let refset = format!(
-            "REFSET\nmain\t{}\t{}\t1\nEND\n",
-            base.to_hex(),
-            tip.to_hex()
-        );
+    let admin = stdio_session(temp.path(), StdioIdentity::Admin, &refset);
+    assert_eq!(admin, "OK\n", "the admin was refused: {admin:?}");
+    assert_eq!(
+        repo.ref_hash("refs/heads/main").unwrap(),
+        Some(tip),
+        "the admin's push did not move the branch"
+    );
+}
 
-        let client = stdio_session(temp.path(), StdioIdentity::Client, &refset);
-        assert!(
-            client.contains("ERR protected branch main may only be moved by the admin"),
-            "a client moved a protected branch over stdio: {client:?}"
-        );
+/// One stdio session over a script, and the answer it wrote.
+fn stdio_session(root: &Path, identity: StdioIdentity, commands: &str) -> String {
+    let options = ServerOptions::new(root);
+    let mut input = BufReader::new(commands.as_bytes());
+    let mut output = Vec::new();
+    run_stdio(&options, identity, &mut input, &mut output).unwrap();
+    String::from_utf8(output).unwrap()
+}
 
-        let admin = stdio_session(temp.path(), StdioIdentity::Admin, &refset);
-        assert_eq!(admin, "OK\n", "the admin was refused: {admin:?}");
-        assert_eq!(
-            repo.ref_hash("refs/heads/main").unwrap(),
-            Some(tip),
-            "the admin's push did not move the branch"
-        );
-    }
+/// The branch rule is a policy that has to be readable back, and one that cannot be
+/// mistyped into silence: a protected value that is not a branch name matches no
+/// branch and would protect nothing, so it is refused when the server starts instead
+/// of being carried along. What did take effect is what the startup line names -
+/// including the empty set (only a library caller can ask for it), which is a policy
+/// too and is named as such rather than looking like a default.
+#[test]
+fn a_protected_branch_rule_is_validated_and_named() {
+    let default = ServerOptions::new("root");
+    default.validate().unwrap();
+    assert_eq!(default.protected_line(), "main");
 
-    /// One stdio session over a script, and the answer it wrote.
-    fn stdio_session(root: &Path, identity: StdioIdentity, commands: &str) -> String {
-        let options = ServerOptions::new(root);
-        let mut input = BufReader::new(commands.as_bytes());
-        let mut output = Vec::new();
-        run_stdio(&options, identity, &mut input, &mut output).unwrap();
-        String::from_utf8(output).unwrap()
-    }
+    let misspelt = ServerOptions::new("root").protected(vec!["release branch".to_owned()]);
+    let error = format!("{:#}", misspelt.validate().unwrap_err());
+    assert!(
+        error.contains("invalid protected branch name"),
+        "a name that can never match a branch was accepted: {error}"
+    );
 
-    /// The branch rule is a policy that has to be readable back, and one that cannot be
-    /// mistyped into silence: a protected value that is not a branch name matches no
-    /// branch and would protect nothing, so it is refused when the server starts instead
-    /// of being carried along. What did take effect is what the startup line names -
-    /// including the empty set (only a library caller can ask for it), which is a policy
-    /// too and is named as such rather than looking like a default.
-    #[test]
-    fn a_protected_branch_rule_is_validated_and_named() {
-        let default = ServerOptions::new("root");
-        default.validate().unwrap();
-        assert_eq!(default.protected_line(), "main");
+    // `--protect release` protects `release` and no longer `main`: the set is the
+    // flags', not the flags plus the default, and this is the value the server says.
+    let replaced = ServerOptions::new("root").protected(vec!["release".to_owned()]);
+    assert_eq!(replaced.protected_line(), "release");
 
-        let misspelt = ServerOptions::new("root").protected(vec!["release branch".to_owned()]);
-        let error = format!("{:#}", misspelt.validate().unwrap_err());
-        assert!(
-            error.contains("invalid protected branch name"),
-            "a name that can never match a branch was accepted: {error}"
-        );
-
-        // `--protect release` protects `release` and no longer `main`: the set is the
-        // flags', not the flags plus the default, and this is the value the server says.
-        let replaced = ServerOptions::new("root").protected(vec!["release".to_owned()]);
-        assert_eq!(replaced.protected_line(), "release");
-
-        let nothing = ServerOptions::new("root").protected(Vec::new());
-        nothing.validate().unwrap();
-        assert_eq!(nothing.protected_line(), "none");
-    }
+    let nothing = ServerOptions::new("root").protected(Vec::new());
+    nothing.validate().unwrap();
+    assert_eq!(nothing.protected_line(), "none");
 }

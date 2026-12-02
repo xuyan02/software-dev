@@ -179,15 +179,6 @@ pub(crate) fn refuse_connection(mut stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Who a stdio session is, as far as the push rules are concerned.
-///
-/// The HTTP server learns the identity of each request from the bearer token it carries. A
-/// stdio session has no request header to carry one: its identity is decided before it
-/// starts, by whoever started the process - in the deployed SSH access that is the `sshd`
-/// forced command, which is per authorized key (docs/design.md §14.4) - and never by a
-/// command the client sends. A client that could name itself the admin would have no
-/// protection at all.
-
 /// What every connection of one server is served with.
 ///
 /// The root and the tokens are the policy; the session registry and the body budget are
