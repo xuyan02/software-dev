@@ -2,16 +2,24 @@
 # Forced command for Arche SSH access.
 #
 # The authorized_keys entry embeds the allowed repository:
-#   command="/usr/local/bin/foundry-arche-stdio /srv/arche project",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
+#   command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project'",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
 #
 # A third argument "admin" makes the key an admin key: the session it starts may move a
 # protected branch, the same pushes the HTTP admin token allows. It is the only way an
 # SSH session can be the admin - the client's command is checked below and cannot ask for
 # it - so the entry that carries it is a policy decision that belongs to the host:
-#   command="/usr/local/bin/foundry-arche-stdio /srv/arche project admin",... ssh-ed25519 AAAA...
+#   command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project' admin",... ssh-ed25519 AAAA...
 #
 # The client sends:
 #   arche serve --stdio --root <repo-path>
+#
+# The repository is checked here, as the service account this command runs as and
+# right before the server opens it: "the directory exists" is not enough (an empty
+# directory passes that and then fails to open), and the producer of the key line
+# cannot judge it - AuthorizedKeysCommandUser is a different, low-privilege
+# account (deploy/foundry-arche-authorized-keys). The message goes to stderr,
+# which sshd forwards to the client and records in the auth log, so a
+# misconfiguration names itself instead of ending in a closed connection.
 
 set -eu
 
@@ -42,9 +50,18 @@ if [ "$repo" != "$allowed_repo" ]; then
     exit 77
 fi
 
+# The server opens the repository with `Repository::open`, which needs `.arche/`:
+# judge the directory the way it will be used, the same way the control plane does
+# before it writes a key line (services/control-plane/src/arche_ssh.rs).
+repository=$repos_root/$allowed_repo
+if [ ! -d "$repository/.arche" ]; then
+    echo "foundry-arche-stdio: $repository is not an Arche repository (no .arche directory); create it with: arche init $repository" >&2
+    exit 78
+fi
+
 case "$mode" in
-    "") exec /usr/local/bin/arche serve --stdio --root "$repos_root/$allowed_repo" ;;
-    admin) exec /usr/local/bin/arche serve --stdio --root "$repos_root/$allowed_repo" --admin ;;
+    "") exec /usr/local/bin/arche serve --stdio --root "$repository" ;;
+    admin) exec /usr/local/bin/arche serve --stdio --root "$repository" --admin ;;
     *)
         echo "foundry-arche-stdio: unknown mode $mode" >&2
         exit 64

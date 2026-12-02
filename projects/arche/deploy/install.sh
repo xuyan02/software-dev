@@ -5,8 +5,10 @@
 #   sudo ./install.sh /path/to/arche [repos-root]
 #
 # [repos-root] is the directory the repositories live in (default /srv/arche).
-# It is recorded in /etc/arche/repos-root, which foundry-arche-authorized-keys
-# reads to build the forced command, so the root used at install time is the
+# It must be an absolute path (it is resolved to the real directory it names
+# before it is used): it is recorded in /etc/arche/repos-root, which
+# foundry-arche-authorized-keys reads in another process and another working
+# directory to build the forced command, so the root install.sh names is the
 # root agent logins get.
 #
 # The script does not modify sshd_config. Review and install
@@ -28,6 +30,33 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 77
 fi
 
+# The root is handed to another process and embedded in the forced command, so
+# its spelling has to be settled here: a relative path would be resolved against
+# whatever directory that process runs in, and a quote or backslash cannot be
+# carried in the command line sshd gives the account's shell. Both are refused
+# where the operator can still change the argument.
+case "$repos_root" in
+    /*) ;;
+    *)
+        echo "repos-root must be an absolute path: $repos_root" >&2
+        exit 64
+        ;;
+esac
+case "$repos_root" in
+    *\'*|*\"*|*\\*)
+        echo "repos-root cannot contain a quote or backslash: $repos_root" >&2
+        exit 64
+        ;;
+esac
+
+# Keep the operator as owner when the repository root already exists under
+# their home; the service account gets access through ACLs below.
+install -d -m 2775 "$repos_root"
+# Name the directory the servers will open, not the link used to reach it:
+# every later reader of this value (the ACLs below, /etc/arche/repos-root, the
+# forced command sshd builds from it) runs with its own working directory.
+repos_root=$(cd "$repos_root" && pwd -P)
+
 if ! id "$service_user" >/dev/null 2>&1; then
     useradd --system --home-dir "$repos_root" --shell /bin/sh "$service_user"
 fi
@@ -39,9 +68,6 @@ install -m 0755 "$(dirname "$0")/foundry-arche-stdio" /usr/local/bin/foundry-arc
 install -m 0755 "$(dirname "$0")/foundry-arche-authorized-keys" /usr/local/bin/foundry-arche-authorized-keys
 install -m 0755 "$arche_bin" /usr/local/bin/arche
 
-# Keep the operator as owner when the repository root already exists under
-# their home; the service account gets access through ACLs below.
-install -d -m 2775 "$repos_root"
 install -d -m 0755 "$config_dir"
 if [ ! -f "$config_dir/keys" ]; then
     install -m 0644 /dev/null "$config_dir/keys"
@@ -52,6 +78,11 @@ fi
 # here and let foundry-arche-authorized-keys read it back.
 if [ -r "$config_dir/repos-root" ]; then
     recorded=$(cat "$config_dir/repos-root")
+    # Compare the directory each path names, not the way it is spelled: an
+    # earlier install may have recorded a link or an unnormalised path.
+    if [ -n "$recorded" ] && [ -d "$recorded" ]; then
+        recorded=$(cd "$recorded" && pwd -P)
+    fi
     if [ "$recorded" != "$repos_root" ]; then
         echo "repository root moves from $recorded to $repos_root" >&2
         echo "(a repository root set through ARCHE_REPOS_ROOT in sshd's environment still wins)" >&2
@@ -90,5 +121,8 @@ Installed Arche SSH service.
 
 3. Repositories live under $repos_root, which is recorded in
    $config_dir/repos-root: foundry-arche-authorized-keys reads it there because
-   sshd does not pass the root to an AuthorizedKeysCommand.
+   sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
+   initialised (arche init $repos_root/project) before a key can use it:
+   foundry-arche-stdio reports a directory that is not a repository on the
+   client and in the auth log.
 EOF

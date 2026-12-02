@@ -25,6 +25,16 @@
 # in /etc/arche/repos-root, because sshd starts AuthorizedKeysCommand with its
 # own environment and nothing else reaches this script per login.
 #
+# This script does not check that the root or the repository exists. It runs as
+# AuthorizedKeysCommandUser - a low-privilege account - while the repository
+# belongs to the service account the forced command runs as, so "can this
+# process stat it" is not "can the session open it": on a deployment where the
+# service account has the access it needs, the answer here would still be no,
+# and every login would be refused. The check that the directory is a
+# repository is made by foundry-arche-stdio, which runs as the account that
+# opens it and reports the failure on stderr (to the client and to the auth
+# log).
+#
 # Foundry manages keys in a ready-made authorized_keys file. Pass it as the
 # fourth argument to serve that file directly:
 #   AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k /home/<operator>/.foundry/arche-sshd/authorized_keys
@@ -57,6 +67,19 @@ warn() {
     if command -v logger >/dev/null 2>&1; then
         logger -t foundry-arche-authorized-keys -p auth.warning "$1" 2>/dev/null || true
     fi
+}
+
+# The forced command is a shell command line: sshd runs it through the account's
+# shell, which splits arguments on whitespace, and sshd itself wraps the whole
+# value in double quotes. Each argument is therefore written as a single-quoted
+# shell word, and a value that cannot be written that way (a quote or a
+# backslash) is refused here instead of producing a line whose arguments are
+# split somewhere else.
+command_argument() {
+    case "$1" in
+        ""|*\'*|*\"*|*\\*) return 1 ;;
+    esac
+    printf "'%s'" "$1"
 }
 
 if [ -n "$authorized_keys" ]; then
@@ -99,6 +122,13 @@ if [ ! -r "$mapping" ]; then
     exit 0
 fi
 
+# A root that cannot appear in the forced command makes every entry unusable, so
+# say which value is wrong instead of emitting a line that names another path.
+if ! root_argument=$(command_argument "$repos_root"); then
+    warn "repository root '$repos_root' cannot be written into an SSH forced command: it is empty or contains a quote or backslash"
+    exit 0
+fi
+
 # A hand-edited file may lack a final newline, which read reports as EOF while
 # still filling the fields: take that last line too.
 while read -r entry_type entry_key repo mode comment || [ -n "$entry_type" ]; do
@@ -108,8 +138,8 @@ while read -r entry_type entry_key repo mode comment || [ -n "$entry_type" ]; do
     if [ "$entry_type" != "$key_type" ] || [ "$entry_key" != "$key" ]; then
         continue
     fi
-    # The repository name becomes a path under repos_root and a word in the
-    # forced command, so it may not escape its directory or carry spaces.
+    # The repository name becomes a path under repos_root, so it may not escape
+    # that directory.
     case "$repo" in
         ""|*/*|*..*)
             warn "ignoring the mapping entry for the $entry_type key: '$repo' is not a repository name"
@@ -127,18 +157,12 @@ while read -r entry_type entry_key repo mode comment || [ -n "$entry_type" ]; do
             continue
             ;;
     esac
-    # The forced command names paths the server must open; a root that is not
-    # the one install.sh created is the failure this check makes visible.
-    if [ ! -d "$repos_root" ]; then
-        warn "repository root $repos_root does not exist; install.sh records the root it created in $config_dir/repos-root"
-        exit 0
-    fi
-    if [ ! -d "$repos_root/$repo" ]; then
-        warn "no repository $repos_root/$repo; add it under the root install.sh created"
-        exit 0
+    if ! repo_argument=$(command_argument "$repo"); then
+        warn "ignoring the mapping entry for the $entry_type key: '$repo' cannot be written into an SSH forced command"
+        continue
     fi
     printf 'command="/usr/local/bin/foundry-arche-stdio %s %s%s",no-port-forwarding,no-agent-forwarding,no-pty %s %s\n' \
-        "$repos_root" "$repo" "$mode_argument" "$entry_type" "$entry_key"
+        "$root_argument" "$repo_argument" "$mode_argument" "$entry_type" "$entry_key"
     exit 0
 done < "$mapping"
 

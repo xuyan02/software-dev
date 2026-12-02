@@ -30,14 +30,23 @@ sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
 - 创建仓库根和 `/etc/arche/keys`；
 - 把仓库根记录到 `/etc/arche/repos-root`：`sshd` 启动 `AuthorizedKeysCommand` 时带的是
   sshd 自己的环境，仓库根没有别的传递方式，`foundry-arche-authorized-keys` 从这里读回安装时
-  用的那个根，forced command 因此指向同一个目录；
+  用的那个根，forced command 因此指向同一个目录。仓库根必须是绝对路径（脚本会 `pwd -P`
+  规范化成它指的真实目录再使用）：这个值要被另一个进程在另一个工作目录里读，相对路径在那里
+  必然解析成别的地方；
 - 在可用时设置 POSIX ACL，包括让服务账户穿过操作员主目录的 ACL。
 
-仓库根与 `/etc/arche/repos-root` 不一致时登录会失败：脚本会在 auth 日志里写出
-`repository root ... does not exist`，重跑 `install.sh` 换根即可。要改根也可以设
-`ARCHE_REPOS_ROOT`，但它必须出现在 sshd 进程的环境里（例如
+要改根就重跑 `install.sh`（它会报出「root moves from ... to ...」），或者设
+`ARCHE_REPOS_ROOT`——但它必须出现在 sshd 进程的环境里（例如
 `systemctl edit ssh` 加 `Environment=ARCHE_REPOS_ROOT=...`），因为 sshd 没有按次传环境变量的
 机制；这个值与 `repos-root` 文件里的根应保持一致。
+
+仓库根或仓库目录不对时，**不**在 key 阶段判定：`foundry-arche-authorized-keys` 用的是
+`AuthorizedKeysCommandUser`（低权限账户），仓库却属于服务账户 `foundry-arche`，以它的身份
+「看不到这个目录」并不等于会话打不开它——在权限本来正确的部署上那样判会把全部登录拒掉。
+判定放在 `foundry-arche-stdio`（由服务账户运行、就在 `arche serve` 之前）：它要求
+`<repos-root>/<repo>/.arche` 存在，否则把原因写到 stderr——客户端和 auth 日志都能看到，
+例如 `foundry-arche-stdio: /srv/arche/project-a is not an Arche repository (no .arche
+directory); create it with: arche init /srv/arche/project-a`。
 
 ## 授权公钥
 
@@ -57,16 +66,20 @@ ssh-ed25519 AAAAC3Nza... project-a admin
 
 映射未命中时脚本不会静默：它会向 stderr（sshd 下是 auth 日志）写一条
 `foundry-arche-authorized-keys: no entry ...`，可用 `journalctl -t foundry-arche-authorized-keys`
-或 `grep foundry-arche-authorized-keys /var/log/auth.log` 查原因。仓库根或授权仓库不存在时同样会
-留下一条日志（`repository root ... does not exist` / `no repository ...`）：仓库目录要先存在，
-例如 `arche init /srv/arche/project-a`，或由 Foundry 在 `arche_root` 下创建。
+或 `grep foundry-arche-authorized-keys /var/log/auth.log` 查原因。仓库目录必须先是一个 Arche 仓库
+（`arche init /srv/arche/project-a`，或由 Foundry 在 `arche_root` 下创建）：这条检查由
+`foundry-arche-stdio` 做，原因见上一节，它的 stderr 既到客户端也进 auth 日志。
 
 `foundry-arche-authorized-keys` 会输出：
 
 ```text
-command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
-command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a admin",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
+command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a'",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
+command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
 ```
+
+仓库根和仓库名都按壳层单词引用（单引号）：这条 command 是交给账户 shell 执行的命令串，
+路径里有空格也不会被切成别的参数。因此含单引号、双引号或反斜杠的仓库根/仓库名会被拒绝并报错，
+而不是写出一条按别的意思执行的授权行。
 
 因此客户端无法请求授权之外的仓库，也无法自己请求管理员身份：模式来自映射文件这一行。
 
@@ -79,9 +92,10 @@ command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a admin",no-port-
 公钥的两半都要传：脚本按 `算法 + blob` 和映射行比对，也按同样的两半输出授权行。
 少了 `%t`（例如仍写着 `%u %k`）脚本会在 auth 日志里报参数不对，而不是静默不授权。
 
-`AuthorizedKeysCommandUser` 需要对控制面生成的文件有读权限；脚本默认使用
-sudo 调用者（通常是操作员账户）。不要把 `AuthorizedKeysCommandUser` 设为
-不能穿过操作员主目录的服务账户。
+`AuthorizedKeysCommandUser` 只需要能读授权来源：映射文件 `/etc/arche/keys`，或 Foundry 生成的
+`~/.foundry/arche-sshd/authorized_keys`（后者在操作员主目录下，所以该账户要能读到那个文件）。
+脚本默认使用 sudo 调用者（通常是操作员账户）。它**不需要**、也不应该被要求能穿过操作员主目录
+读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
 
 脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
 `ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境

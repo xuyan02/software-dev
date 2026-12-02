@@ -1864,9 +1864,17 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   人——`deploy/foundry-arche-authorized-keys` 读取的 `/etc/arche/keys` 就是以行的第四段表达这个
   决定（`算法 blob 仓库 [admin]`），所以 standalone 部署不会因为「没有地方写 admin」而只能只读；
 - `<repos-root>` 与「仓库实际放在哪」必须是同一个根：`sshd` 启动 `AuthorizedKeysCommand` 时带的
-  是 sshd 进程自己的环境，没有按次传参的机制，所以 `deploy/install.sh` 把安装时给的根写进
-  `/etc/arche/repos-root`，`foundry-arche-authorized-keys` 从那里读回它（`ARCHE_REPOS_ROOT`
-  作为进程级覆盖），forced command 因此不会指向一个安装时并不存在的默认根；
+  是 sshd 进程自己的环境，没有按次传参的机制，所以 `deploy/install.sh` 把安装时给的根（要求绝对路径，
+  按 `pwd -P` 规范化成真实目录后）写进 `/etc/arche/repos-root`，`foundry-arche-authorized-keys`
+  从那里读回它（`ARCHE_REPOS_ROOT` 作为进程级覆盖），forced command 因此不会指向一个安装时并不存在的
+  默认根；
+- 「这个目录能不能当仓库用」由 `foundry-arche-stdio` 在 `arche serve` 之前判定（`.arche` 是否存在，
+  与控制平面写 key 行前的判定一致），不由 key 脚本判：`AuthorizedKeysCommandUser` 是低权限账户，
+  仓库却属于服务账户，以它的身份 stat 同一路径的结论不成立——正确部署上也会判成不可见，从而把全部
+  登录拒掉。判定放在消费者这一侧才会用对身份，且失败信息（stderr）同时到客户端和 auth 日志；
+- forced command 里 `<repos-root>` 与 `<repo>` 都按壳层单词引用（`'<repos-root>' '<repo>'`），
+  与控制平面写出的行一致：这条 command 由账户 shell 执行，参数边界必须由产生方钉住，而不是依赖
+  路径里不出现空白；含单引号、双引号或反斜杠的路径在两个产生方都被拒绝，而不是写出一条会被切分的行；
 - 没有 admin 身份的 SSH 会话改不了受保护分支（`PushPolicy`，§14.3）。控制平面自己不需要它：
   它通过本地路径直接改仓库，不经过两条传输；
 - 只允许指定仓库；
