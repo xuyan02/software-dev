@@ -751,7 +751,15 @@ impl Comment {
     /// `updated_at` is the merge's judgement - which copy of a comment was written
     /// last - so it is the field that has to be bounded: a copy stamped `i64::MAX`
     /// would otherwise win every merge for ever. It is floored at the creation, because
-    /// an update that predates the creation of the comment is read as the creation.
+    /// an update that predates the creation of the comment is read as the creation -
+    /// but only while the creation is itself a time that could have happened. A
+    /// creation beyond the ceiling is not, and it cannot be the floor either: flooring
+    /// at it would read every `updated_at` at the ceiling, so the field would stop
+    /// answering "which copy was written last" for that comment - a conclusion, a
+    /// `clear` or a `restore` written elsewhere could never win the merge again, and
+    /// writing the result back would not help, because every later read lifts it to
+    /// that read's ceiling again. The floor a creation beyond the ceiling can claim is
+    /// the epoch, the same floor every stamp has.
     ///
     /// `created_at` is *not* bounded by the read clock, because it is part of the
     /// record's [`CommentIdentity`] - what makes two copies of one comment the same
@@ -762,7 +770,13 @@ impl Comment {
     /// answer for the same bytes, and a creation before the epoch is not a time.
     fn sanitized(mut self, read_at: i64) -> Comment {
         self.created_at = self.created_at.max(0);
-        self.updated_at = sane_stamp(self.updated_at.max(self.created_at), 0, read_at);
+        let ceiling = read_at.saturating_add(MAX_CLOCK_SKEW);
+        let floor = if self.created_at <= ceiling {
+            self.created_at
+        } else {
+            0
+        };
+        self.updated_at = sane_stamp(self.updated_at, floor, read_at);
         self
     }
 }
@@ -1041,6 +1055,50 @@ mod tests {
             comments.len(),
             1,
             "a merge duplicated the comment: {comments:?}"
+        );
+    }
+
+    /// A creation stamp is kept as it came because it is the comment's identity, but it
+    /// cannot floor the state's stamp: a floor at the ceiling reads `updated_at` at
+    /// "now plus the skew" on every read, so the field says nothing about which copy was
+    /// written last and a state written later anywhere - a conclusion, a `clear`, a
+    /// `restore` - never wins a merge again. Reproduced against a real store, a copy
+    /// whose creation is far ahead is merged once (which normalises its `updated_at`),
+    /// and the state written next is the newer one.
+    #[test]
+    fn a_creation_beyond_the_read_clock_cannot_hold_the_state_forever() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut ahead = comment(1, "shared", false);
+        ahead.created_at = now() + MAX_CLOCK_SKEW * 100;
+        ahead.updated_at = ahead.created_at;
+        store
+            .merge(&encode_comments(std::slice::from_ref(&ahead)), true)
+            .unwrap();
+        let stored = fs::read(&store.path).unwrap();
+
+        let read_now = decode_comments_at(&stored, now()).unwrap();
+        let read_later = decode_comments_at(&stored, now() + MAX_CLOCK_SKEW).unwrap();
+        assert_eq!(
+            read_now[0].created_at, ahead.created_at,
+            "decode rewrote the stamp it identifies the comment by"
+        );
+        assert_eq!(
+            read_now[0].updated_at, read_later[0].updated_at,
+            "the state's stamp moved with the clock it was read at: {:?} vs {:?}",
+            read_now[0], read_later[0]
+        );
+
+        // A state written later on another end wins, as `next_stamp` makes it.
+        let mut elsewhere = read_later[0].clone();
+        elsewhere.resolved = true;
+        elsewhere.conclusion = "已修复".to_owned();
+        elsewhere.resolved_by = "agent".to_owned();
+        elsewhere.updated_at = read_later[0].updated_at + 1;
+        let (merged, _) = merge_comments(read_later, std::slice::from_ref(&elsewhere), true);
+        assert!(
+            merged[0].resolved,
+            "a state written later lost to a stamp pinned at the ceiling: {merged:?}"
         );
     }
 

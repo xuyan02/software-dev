@@ -1159,9 +1159,14 @@ record:
   相同：秒级时间戳下两个 workspace 可能在同一秒写入，而丢掉 tombstone 是看不出来的（被清掉的
   评论会重新出现在 `list` 里），所以平手时保留 tombstone；
 - `updated_at` 来自另一端，按「对某个时间的声明」读取而不是按「决定未来的数字」读取：早于
-  epoch 或早于 `created_at` 的戳被夹到边界，超前本地时钟超过 `MAX_CLOCK_SKEW`（5 分钟）的戳
-  夹到该边界，所以一个写坏时钟或用 `i64::MAX` 拼出来的副本可以赢过几分钟，不能永远赢过所有
-  后续写入；
+  epoch 的戳被夹到 epoch，早于 `created_at` 的戳被夹到 `created_at`（更新的写入不会早于它
+  所写的那条评论的创建），超前本地时钟超过 `MAX_CLOCK_SKEW`（5 分钟）的戳夹到该边界，所以一个
+  写坏时钟或用 `i64::MAX` 拼出来的副本可以赢过几分钟，不能永远赢过所有后续写入；
+- 下界只在 `created_at` 本身是「可能发生过的时间」时生效（`created_at <= 读时钟 + MAX_CLOCK_SKEW`）。
+  `created_at` 超过天花板时它仍是记录的身份字段（原样保留），但不能当下界：以下界身份去 floor 会
+  让每次读取都把 `updated_at` 抬成「那次读时钟 + 5 分钟」，这个字段于是不再回答「哪一份后写入」，
+  别的副本后写的结论 / clear / restore 永远赢不了合并，落盘也修不回来（下一次读取又抬到新的天花板）。
+  这种记录的下界退回 epoch，与其它戳一样；
 - 只有决定合并新旧的那个 `updated_at` 按读到的时刻夹：`created_at` 是评论 identity 的一部分
   （`CommentIdentity`：分支 + 目标 + 正文 + 作者 + `created_at`），identity 必须由内容决定，
   否则同一份内容每次读出来都是另一条评论——两条副本按 identity 配不上对，合并就把它当作只在对端
@@ -1622,7 +1627,10 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 提示的 `arche pull` 之所以能修好，只是因为它顺手 fetch 更新了这条 ref；分支已经落地而评论那
 一步失败的 push 也一样，重试永远失败。写这条 ref 的时机就是「分支已经在远端」这一刻：服务端
 一次事务应用整个 bundle 的 ref 命令，非 2xx 表示一条都没落地，成功即对端到了那份 `new`，所以
-它写在评论上传之前。
+它写在评论上传之前。这条写入与「一次传输把 ref 清单落到 `refs/remotes/origin/*`」是同一类事实，
+所以它也在同一把锁（`.arche/remotes.lock`）里完成：否则一次并发的 fetch/pull 可以用它先读到的
+旧清单把 push 刚记录的 tip 覆盖回 push 之前的值，或在清单不含该分支时把这条 ref prune 掉——结果
+正是这一轮要修的那个 409。
 
 
 删除也是「用一份清单写一批 ref」的操作，所以「读 ref 清单 + 按它写 `refs/remotes/origin/*`

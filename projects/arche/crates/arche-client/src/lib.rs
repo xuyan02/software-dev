@@ -1307,17 +1307,33 @@ fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBundle> {
 /// one transaction, so a non-2xx answer means none of them landed and a success means
 /// the branch is at that command's `new`. The caller therefore records it as soon as
 /// the branch has landed, and not after the comments.
+///
+/// The write is one step with the listing a transfer applies, so it takes
+/// [`Repository::lock_remote_refs`] like [`FetchStaging::publish_and_point_at`] does: a
+/// transfer holds that lock from reading the remote's branch set to writing the refs it
+/// implies (including the prune of the branches it does not name), so a tip recorded
+/// outside it can be overwritten with the value the listing had before this push, or
+/// pruned as if the remote did not have the branch - which is the stale `expected` this
+/// function exists to remove.
 fn record_pushed_refs(repo: &Repository, bundle: &PushBundle) -> Result<()> {
+    let _remotes = repo.lock_remote_refs()?;
     for command in &bundle.refs {
-        record_pushed_branch(repo, &command.branch, command.new)?;
+        record_pushed_branch_locked(repo, &command.branch, command.new)?;
     }
     Ok(())
 }
 
 /// Record one branch a push just published ([`record_pushed_refs`]). The local
 /// transport does not build a bundle - it copies the record trees and moves the ref
-/// itself - but the tip it leaves on the remote is the same fact.
+/// itself - but the tip it leaves on the remote is the same fact, recorded under the
+/// same lock.
 fn record_pushed_branch(repo: &Repository, branch: &str, tip: CommitHash) -> Result<()> {
+    let _remotes = repo.lock_remote_refs()?;
+    record_pushed_branch_locked(repo, branch, tip)
+}
+
+/// [`record_pushed_branch`] with the remote-ref lock already held.
+fn record_pushed_branch_locked(repo: &Repository, branch: &str, tip: CommitHash) -> Result<()> {
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
 }
 
@@ -3078,6 +3094,45 @@ mod tests {
         // A second push with no fetch in between publishes nothing and is not refused.
         repo.comment_add("technical/main", "一条评论").unwrap();
         push(&repo, false).unwrap();
+    }
+
+    /// The tip a push records is another answer about the remote's branch set, so it is
+    /// written in the same step a transfer applies a listing: a lock held by a transfer
+    /// from reading the refs to writing them keeps the push waiting, instead of letting
+    /// the transfer overwrite (or prune) a tip the push has already published.
+    #[test]
+    fn recording_a_pushed_tip_waits_for_the_lock_the_refs_are_read_under() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+
+        // A transfer holds the lock from the moment it reads the remote's refs.
+        let remotes = repo.lock_remote_refs().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = repo.clone();
+        let push = std::thread::spawn(move || {
+            let result = record_pushed_branch(&writer, "code/task", head);
+            done.send(()).unwrap();
+            result
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the pushed tip was recorded while a transfer held the lock it reads refs under"
+        );
+        drop(remotes);
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pushed tip was never recorded once the lock was released");
+        push.join().unwrap().unwrap();
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/code/task").unwrap(),
+            Some(head),
+            "the tip the push published was not recorded"
+        );
     }
 
     #[test]

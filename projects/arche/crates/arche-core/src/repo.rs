@@ -1209,7 +1209,12 @@ impl Repository {
     /// Only a transfer takes it, and only for that step: the remote-tracking refs are
     /// a client's copy of another repository's branch set, so a local ref edit
     /// ([`Self::update_ref_checked`], [`Self::branch_create`]) has nothing to do with
-    /// it and does not queue on it.
+    /// it and does not queue on it. A push is the other writer of the same fact: it
+    /// records the tip it left on the remote as `refs/remotes/origin/<branch>`, which
+    /// is another answer about that branch set, so it takes this lock for that write
+    /// too - a tip recorded outside it can be overwritten (or pruned) by a transfer
+    /// applying a listing read before the push, which is exactly the stale `expected`
+    /// the push records to prevent.
     pub fn lock_remote_refs(&self) -> Result<FileLock> {
         lock_file(&self.dir.join("remotes.lock"))
     }

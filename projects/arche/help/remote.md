@@ -35,7 +35,10 @@ push：
   - ref 使用 expected-old CAS；
   - push 成功后把 `refs/remotes/origin/<branch>` 写成这次发布的 tip：这条 ref 正是下一次
     push 的 expected，所以同一工作区连续 push（中间没有 fetch/pull）不会被自己上一次 push
-    留下的旧值判成「远端分支变了」；分支已经落地、评论上传失败时也一样，重试能继续；
+    留下的旧值判成「远端分支变了」；分支已经落地、评论上传失败时也一样，重试能继续。这次
+    写入与「传输把 ref 清单落到这些 ref 上」在同一把锁（`.arche/remotes.lock`）里完成，
+    否则并发的 fetch/pull 会用旧清单把它覆盖回 push 之前的值、或把这条 ref 当成远端没有
+    的分支删掉；
   - 非 force 要求 fast-forward；
   - 服务端支持多 ref 的 refs.transaction；
   - 受保护分支只能由 admin token 更新。
@@ -57,8 +60,9 @@ pull：
     不能凭一个不可能的时间戳永久赢过后续写入；夹的是决定合并新旧的那个 `updated_at`，
     `created_at` 不按读到的时刻夹——它是评论 identity 的一部分（`branch` + `target` + 正文 +
     作者 + `created_at`），按读到的时刻改写它会让同一份内容每次读出来都是另一条评论，合并
-    于是不断把同一条评论复制一份；每条记录还带 `updated_by`，合并结果可以归因到
-    写下那份状态的智能体；
+    于是不断把同一条评论复制一份；`created_at` 也不能当下界：它超过 5 分钟天花板时若仍用来
+    floor `updated_at`，每次读取都会把这个字段抬到天花板，别的副本后写的结论 / clear / restore
+    就永远赢不了合并；每条记录还带 `updated_by`，合并结果可以归因到写下那份状态的智能体；
   - 合并结果与本地相同就不写本地评论存储（不取写锁、不落盘），只读检出上的 fetch 也能导入
     一份没有变化的评论表；
   - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
@@ -131,7 +135,8 @@ fetch：
   而 clone 已经结束，没有别的传输会纠正它。
   远端不再列出的分支，其 `refs/remotes/origin/<branch>` 会被删掉；「读这一份
   ref 清单」和「按它写这些 ref」是一步（`.arche/remotes.lock`），所以并发传输
-  不会用一份旧清单删掉另一个传输刚按新清单写下的分支 ref。
+  不会用一份旧清单删掉另一个传输刚按新清单写下的分支 ref。push 写自己发布的 tip
+  也在这把锁里，原因相同（见上面的 push 一节）。
   对端若没有按分支的清单（更老的版本，只会回全量清单），它就没有「某个分支」的
   答案，补的是全量清单再走一遍（一次回答所有留在原处的分支，同样按 `MAX_RELISTS`
   计）；`fetch` 与 `pull` / `pull --discard` 在这一支上走同一条路。走完仍然对不上
