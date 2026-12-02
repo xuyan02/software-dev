@@ -3275,3 +3275,159 @@ fn a_fetch_completes_the_branches_a_shared_remote_creates_under_its_repairs() {
         );
     }
 }
+
+/// A remote whose ref listing names one more branch on every answer it gives.
+///
+/// Every branch names `head`, and `head` is the one commit the stub serves the records of:
+/// the first transfer carries them, so each transfer of a completion pass after that
+/// completes the branch it was taken for without carrying anything - and the ref listing
+/// that pass reads next names one branch more than the one before it. `refs_reads` counts
+/// the answers to a ref request, so a test says how long the pass ran.
+struct NamingRefsRemote {
+    address: SocketAddr,
+    refs_reads: Arc<AtomicUsize>,
+}
+
+fn naming_refs_remote(
+    listing: Vec<String>,
+    served: BTreeMap<String, Vec<u8>>,
+    head: CommitHash,
+) -> NamingRefsRemote {
+    let refs_reads = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_reads = Arc::clone(&refs_reads);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let reads = Arc::clone(&remote_reads);
+            let listing = listing.clone();
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let cursor = path
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or_default()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .filter(|after| !after.is_empty())
+                    .map(str::to_owned);
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    // The n-th answer names one branch more than the one before it.
+                    let seen = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut body = format!("main\t{}\n", head.0.to_hex());
+                    for index in 0..seen {
+                        body.push_str(&format!("fresh{index}\t{}\n", head.0.to_hex()));
+                    }
+                    ("200 OK", body.into_bytes())
+                } else if route.ends_with("/files") {
+                    // Every branch names the same commit, so every branch-scoped listing
+                    // names the same records.
+                    let (page, _) = arche_core::protocol::listing_page(
+                        listing.iter().map(String::as_str),
+                        cursor.as_deref(),
+                        4096,
+                    );
+                    ("200 OK", page.into_bytes())
+                } else if let Some(relative) = route.split("/files/").nth(1) {
+                    match served.get(relative) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    NamingRefsRemote {
+        address,
+        refs_reads,
+    }
+}
+
+/// A completion pass whose work list the remote keeps extending is bounded as a whole.
+///
+/// Every transfer of this pass completes the branch it was taken for - the records are
+/// all carried by the first transfer - so the per-branch budget is never spent: what keeps
+/// the pass going is that the ref listing it reads next names a branch it has not taken.
+/// A remote that does that - a `serve` whose refs are recomputed per request, a
+/// third-party implementation, or a shared remote whose other clients keep creating
+/// branches - decides how long `fetch` / `clone` runs, and the pass never returns: `fetch`
+/// is a step of every Foundry prepare, and a `clone` that never returns also never drops
+/// `CloneCleanup`, the only thing that reclaims the directory it made.
+///
+/// The pass therefore has a budget of its own, and running out of it is an error naming the
+/// branches that are still not the remote's - a caller can run it again - rather than a
+/// fetch that never ends.
+#[test]
+fn a_fetch_whose_remote_keeps_naming_branches_runs_out_of_transfers() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let head = origin.commit_index("on main", false).unwrap();
+    let listing = origin.branch_record_files("main").unwrap().unwrap();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let remote = naming_refs_remote(listing, served, head);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{}/repo", remote.address);
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::fetch(&repo).expect_err("a remote that never stops naming branches");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("did not carry origin/"),
+        "the fetch did not name the branches it could not read: {message}"
+    );
+    assert!(
+        message.contains("still naming branches"),
+        "the fetch did not say why the pass ran out: {message}"
+    );
+    assert_eq!(
+        message.matches("origin/").count(),
+        4,
+        "the error named every branch the remote had left, not a few: {message}"
+    );
+    // The pass did not end because one branch kept moving: ten branches were completed one
+    // transfer each, and the remote was still naming new ones.
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/fresh9").unwrap(),
+        Some(head),
+        "a transfer of the pass did not complete the branch it was taken for"
+    );
+    let reads = remote.refs_reads.load(Ordering::SeqCst);
+    assert!(
+        reads > 20,
+        "the pass read the refs {reads} times: it ended before its own budget rather than \
+         running it out"
+    );
+}

@@ -542,28 +542,31 @@ fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> Result<()> 
 /// taking it again is exactly what [`fetch`] does with it.
 ///
 /// Every other repair is the branch's own, and a branch is taken again at most
-/// [`MAX_RELISTS`] times. Every transfer is charged to the branch it was taken for, so
-/// what a caller pays is one transfer per branch, and one branch cannot cost more than
-/// [`MAX_RELISTS`]: the work is bounded per branch, and the only thing that can keep these
-/// repairs going is a remote that names more branches.
+/// [`MAX_RELISTS`] times. Every transfer is charged to the branch it was taken for, so one
+/// branch cannot cost more than [`MAX_RELISTS`]; the pass as a whole is bounded by the
+/// branches it was handed plus [`MAX_COMPLETION_GROWTH`], which is what keeps a remote that
+/// keeps naming branches from deciding how long it runs.
 ///
-/// A branch the remote gained while the repairs ran is one of those, not a spent budget:
-/// it is named by the listing the last transfer read ([`FetchTransfer::refs`]), the next
-/// reading finds it pending like the branches the first transfer left, and the transfer
+/// A branch the remote gained while the repairs ran is one of those, not a spent per-branch
+/// budget: it is named by the listing the last transfer read ([`FetchTransfer::refs`]), the
+/// next reading finds it pending like the branches the first transfer left, and the transfer
 /// taken for it completes it. So a branch another client creates under a repair costs that
-/// branch one transfer, however many of them a busy remote creates - which is the state
-/// this completion exists for, since a remote written to by other clients is the one whose
-/// refs an earlier transfer leaves behind. Counting the remote's growth against the budget
-/// failed transfers that were completing a branch per transfer (a Foundry workspace being
-/// prepared while other tasks push), and named branches as not carried that the next
-/// transfer would have carried.
+/// branch one transfer, which is the state this completion exists for, since a remote
+/// written to by other clients is the one whose refs an earlier transfer leaves behind.
+/// Counting each of them against [`MAX_RELISTS`] failed transfers that were completing a
+/// branch per transfer (a Foundry workspace being prepared while other tasks push), and
+/// named branches as not carried that the next transfer would have carried. What is counted
+/// instead is the pass: many more branches than a busy remote gains under one, and a remote
+/// that names more than that is one that does not settle.
 ///
 /// Running out of a budget is therefore about this client, not about the remote: a branch
 /// taken [`MAX_RELISTS`] times and still not the remote's tip - it moved under every
 /// transfer taken for it - or a listing of every record walked that many times. That is an
 /// error naming the branches that are still not the remote's: what is left there is a ref
 /// an earlier transfer wrote, or none at all, and neither is what the caller would read it
-/// as.
+/// as. The pass has a budget of its own for that same reason
+/// ([`MAX_COMPLETION_GROWTH`]): a remote that keeps naming branches under it would
+/// otherwise decide how long the pass runs, so it ends with the same kind of error instead.
 fn complete_refs(
     repo: &Repository,
     what: &str,
@@ -577,21 +580,40 @@ fn complete_refs(
     // commit went missing under the walk names the remote's tip and is still not usable,
     // which no comparison of refs can tell.
     let mut left = first.stale;
+    // How many branches this pass was handed: every one of them may be a transfer of its
+    // own, because a transfer that could not carry every name it was given marks every
+    // branch of its listing as left
+    // ([`FetchStaging::publish_and_point_at`]).
+    let handed = listing.len();
     // How many transfers were taken for one branch.
     let mut attempts: HashMap<String, usize> = HashMap::new();
     // How many walks of the listing of every record were taken: a remote without a
     // branch-scoped listing answers every request with one, and it answers for every
     // branch at once.
     let mut walks = 0;
+    // How many transfers this pass may take, all branches together: the branches it was
+    // handed, plus the ones that may appear while it repairs them. A pass whose work list
+    // the remote keeps extending is bounded here, not by the per-branch budget
+    // ([`MAX_COMPLETION_GROWTH`]).
+    let budget = handed + MAX_COMPLETION_GROWTH;
+    // How many transfers this pass has taken, all branches together.
+    let mut transfers = 0;
     loop {
         let pending = refs_not_at_the_remote(repo, &listing, &left, only)?;
         if pending.is_empty() {
             return Ok(());
         }
+        // A branch this pass has not taken yet was named on every answer: the work list
+        // grew as fast as the pass retired it, so what is left here is not a branch that
+        // moved under its own transfers but a remote that will not stop naming branches.
+        if transfers >= budget {
+            return Err(completion_out_of_transfers(what, &pending, budget));
+        }
         // The first branch left: a walk that answers for every branch is taken because of
         // one of them, and its answer is judged for all of them.
         let branch = pending[0].clone();
         let transfer = fetch_branches(repo, Some(&branch))?;
+        transfers += 1;
         let taken = {
             let taken = attempts.entry(branch.clone()).or_insert(0);
             *taken += 1;
@@ -677,12 +699,56 @@ fn not_carried(what: &str, branches: &[String]) -> anyhow::Error {
         "{what}: the transfer did not carry {} although the remote names them: after \
          {MAX_RELISTS} transfers the refs they would be read as are still not the \
          remote's tips; run it again",
-        branches
-            .iter()
-            .map(|branch| format!("origin/{branch}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        named_branches(branches)
     )
+}
+
+/// The answer a caller gets when a completion pass has taken as many transfers as it may.
+///
+/// Each transfer completes the branch it was taken for, and the ref listing it reads is
+/// where the next branch comes from, so the pass retires one branch per transfer and the
+/// remote names the rest. A remote that names a branch this pass has not taken on every
+/// answer is a work list that grows as fast as the pass retires it: the pass cannot end by
+/// itself, and what is left after it is stopped is the same ref an earlier transfer wrote
+/// or no ref at all - neither is the remote. So the caller is told which branches are
+/// still not the remote's, what the remote was doing, and that running it again starts
+/// over from a fresh listing.
+fn completion_out_of_transfers(what: &str, branches: &[String], budget: usize) -> anyhow::Error {
+    if let [branch] = branches {
+        return anyhow::anyhow!(
+            "{what}: the transfer did not carry origin/{branch} although the remote names \
+             it: {budget} transfers were taken, one per branch, and the remote was still \
+             naming branches this pass had not taken; run it again"
+        );
+    }
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry {} although the remote names them: {budget} \
+         transfers were taken, one per branch, and the remote was still naming branches \
+         this pass had not taken; the refs they would be read as are not the remote's \
+         tips; run it again",
+        named_branches(branches)
+    )
+}
+
+/// The branches an error names, as a caller reads them.
+///
+/// A pass can be stopped with thousands of branches still left, and what a caller can act
+/// on is that a remote would not stop naming them: the first few are named and the rest
+/// counted, so the message says which branch to look at without becoming as long as the
+/// remote's branch set.
+fn named_branches(branches: &[String]) -> String {
+    // How many branches an error names before it counts the rest.
+    const NAMED: usize = 4;
+    let mut named = branches
+        .iter()
+        .take(NAMED)
+        .map(|branch| format!("origin/{branch}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if branches.len() > NAMED {
+        named.push_str(&format!(", and {} more", branches.len() - NAMED));
+    }
+    named
 }
 
 fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
@@ -1424,8 +1490,42 @@ fn branch_named_by_the_remote(branch: Option<&str>, refs: &[(String, CommitHash)
 /// repairs ran: a branch is one transfer of that branch, and the budget is what one
 /// branch may cost, not how many branches a remote written to by other clients has.
 /// Those callers are the only place that can ask again, because they are the ones
-/// that know which branch their answer is about.
+/// that know which branch their answer is about. Per branch is not a bound on the pass
+/// itself - its work list is the ref listing the remote answers with, and a remote that
+/// keeps naming branches extends it - so the pass has [`MAX_COMPLETION_GROWTH`].
 const MAX_RELISTS: usize = 4;
+
+/// How many branches a completion pass may take beyond the ones its first listing named.
+///
+/// The pass takes the first branch a fresh ref listing names that this repository's refs
+/// do not, and its work list is always the listing the last transfer read. A budget per
+/// branch ([`MAX_RELISTS`]) is therefore not a budget for the pass: a remote that names
+/// one more branch on every answer - a `serve` whose refs are recomputed per request, a
+/// third-party implementation, or a shared remote whose other clients keep creating
+/// branches - extends that list faster than the pass retires it, and the pass never
+/// returns. Each transfer it takes is a ref listing, the listing of a branch, its records
+/// and the pointing of a ref, not a cheap check, so that is a remote deciding how long
+/// `fetch` / `clone` runs: `fetch` is a step of every Foundry prepare, and a `clone` that
+/// never returns also never drops [`CloneCleanup`], the only thing that reclaims the
+/// directory it made.
+///
+/// What the pass is given is the branches its first ref listing named, and each of those
+/// may be a transfer of its own: a transfer that could not carry every name marks every
+/// branch of its listing as left ([`FetchStaging::publish_and_point_at`]), so one pass can
+/// have to repair the whole branch set. This is how many branches it may take *beyond*
+/// those: the ones that are created or moved while it repairs the others. A shared remote
+/// gains branches under a pass - Foundry creates one per task - and each of them is one
+/// more transfer of that pass, so the allowance is many times the branches that appear
+/// under one pass in practice; a remote that keeps naming more than this is not a busy
+/// remote but one that will not settle.
+///
+/// A pass that reaches it ends with an error naming the branches that are still not the
+/// remote's ([`completion_out_of_transfers`]) instead of running for ever: what is left
+/// there is a ref an earlier transfer wrote, or none at all, and neither is what the caller
+/// would read it as. Running it again starts from a ref listing that no longer names what a
+/// collection pass removed, so a pass that ran out because of a pass of `gc` under it
+/// converges on the next try.
+const MAX_COMPLETION_GROWTH: usize = 32;
 
 /// How many pages one record listing may have.
 ///
