@@ -17,24 +17,37 @@
 # right before the server opens it: "the directory exists" is not enough (an empty
 # directory passes that and then fails to open), and the producer of the key line
 # cannot judge it - AuthorizedKeysCommandUser is a different, low-privilege
-# account (deploy/foundry-arche-authorized-keys). The message goes to stderr,
-# which sshd forwards to the client and records in the auth log, so a
-# misconfiguration names itself instead of ending in a closed connection.
+# account (deploy/foundry-arche-authorized-keys).
 
 set -eu
+
+# This command is the account's shell running after authentication, so its stderr
+# goes down the session to the client - sshd does not write session output to
+# syslog. An operator looking at the host after an agent reports "cannot
+# connect" would find nothing, so every failure is also written to the auth log,
+# with the same mechanism foundry-arche-authorized-keys uses (that script runs in
+# sshd's log path by nature of being AuthorizedKeysCommand; this one does not).
+# Look it up with `journalctl -t foundry-arche-stdio` or
+# `grep foundry-arche-stdio /var/log/auth.log`.
+warn() {
+    printf 'foundry-arche-stdio: %s\n' "$1" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t foundry-arche-stdio -p auth.warning "$1" 2>/dev/null || true
+    fi
+}
 
 repos_root=${1:-}
 allowed_repo=${2:-}
 mode=${3:-}
 if [ -z "$repos_root" ] || [ -z "$allowed_repo" ]; then
-    echo "foundry-arche-stdio: missing repos root or repository" >&2
+    warn "missing repos root or repository"
     exit 64
 fi
 
 original=${SSH_ORIGINAL_COMMAND:-}
 set -- $original
 if [ "$#" -ne 5 ] || [ "$1" != "arche" ] || [ "$2" != "serve" ] || [ "$3" != "--stdio" ] || [ "$4" != "--root" ]; then
-    echo "foundry-arche-stdio: unsupported command" >&2
+    warn "unsupported command: $original"
     exit 64
 fi
 
@@ -46,7 +59,7 @@ case "$requested" in
 esac
 
 if [ "$repo" != "$allowed_repo" ]; then
-    echo "foundry-arche-stdio: repository not allowed" >&2
+    warn "repository not allowed: $requested (this key is for '$allowed_repo')"
     exit 77
 fi
 
@@ -55,7 +68,7 @@ fi
 # before it writes a key line (services/control-plane/src/arche_ssh.rs).
 repository=$repos_root/$allowed_repo
 if [ ! -d "$repository/.arche" ]; then
-    echo "foundry-arche-stdio: $repository is not an Arche repository (no .arche directory); create it with: arche init $repository" >&2
+    warn "$repository is not an Arche repository (no .arche directory); create it with: arche init $repository"
     exit 78
 fi
 
@@ -63,7 +76,7 @@ case "$mode" in
     "") exec /usr/local/bin/arche serve --stdio --root "$repository" ;;
     admin) exec /usr/local/bin/arche serve --stdio --root "$repository" --admin ;;
     *)
-        echo "foundry-arche-stdio: unknown mode $mode" >&2
+        warn "unknown mode '$mode'; the forced command carries 'admin' or nothing"
         exit 64
         ;;
 esac

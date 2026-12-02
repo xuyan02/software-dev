@@ -1867,14 +1867,21 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   是 sshd 进程自己的环境，没有按次传参的机制，所以 `deploy/install.sh` 把安装时给的根（要求绝对路径，
   按 `pwd -P` 规范化成真实目录后）写进 `/etc/arche/repos-root`，`foundry-arche-authorized-keys`
   从那里读回它（`ARCHE_REPOS_ROOT` 作为进程级覆盖），forced command 因此不会指向一个安装时并不存在的
-  默认根；
+  默认根；这条契约两侧都要成立，因为「交给另一个进程的值」是规范化后的那个：`install.sh` 的
+  绝对路径/无引号/无反斜杠/无换行校验对**参数**和 `pwd -P` 之后的真实路径各做一次（符号链接可以
+  指向一个名字不合规的目录），读侧只对拼写做同一条检查（绝对路径），不合规时点名它是从
+  `ARCHE_REPOS_ROOT` 还是 `/etc/arche/repos-root` 读到的——相对拼写会以服务账户的工作目录为基准
+  解析成另一个根，而读侧不能去 stat 仓库（见下一条）；
 - 「这个目录能不能当仓库用」由 `foundry-arche-stdio` 在 `arche serve` 之前判定（`.arche` 是否存在，
   与控制平面写 key 行前的判定一致），不由 key 脚本判：`AuthorizedKeysCommandUser` 是低权限账户，
   仓库却属于服务账户，以它的身份 stat 同一路径的结论不成立——正确部署上也会判成不可见，从而把全部
-  登录拒掉。判定放在消费者这一侧才会用对身份，且失败信息（stderr）同时到客户端和 auth 日志；
+  登录拒掉。判定放在消费者这一侧才会用对身份；失败信息同时写两处：stderr 走会话通道到客户端，
+  再用 `logger -t foundry-arche-stdio -p auth.warning` 记入 auth 日志——它是认证之后的会话命令，
+  sshd 不会把它的输出写进 syslog，不显式 `logger` 的话宿主侧一条都查不到；
 - forced command 里 `<repos-root>` 与 `<repo>` 都按壳层单词引用（`'<repos-root>' '<repo>'`），
   与控制平面写出的行一致：这条 command 由账户 shell 执行，参数边界必须由产生方钉住，而不是依赖
-  路径里不出现空白；含单引号、双引号或反斜杠的路径在两个产生方都被拒绝，而不是写出一条会被切分的行；
+  路径里不出现空白；含单引号、双引号、反斜杠或换行的路径在两个产生方都被拒绝，而不是写出一条会被
+  切分（或断成两行）的行；
 - 没有 admin 身份的 SSH 会话改不了受保护分支（`PushPolicy`，§14.3）。控制平面自己不需要它：
   它通过本地路径直接改仓库，不经过两条传输；
 - 只允许指定仓库；

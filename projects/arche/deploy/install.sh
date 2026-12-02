@@ -5,11 +5,11 @@
 #   sudo ./install.sh /path/to/arche [repos-root]
 #
 # [repos-root] is the directory the repositories live in (default /srv/arche).
-# It must be an absolute path (it is resolved to the real directory it names
-# before it is used): it is recorded in /etc/arche/repos-root, which
-# foundry-arche-authorized-keys reads in another process and another working
-# directory to build the forced command, so the root install.sh names is the
-# root agent logins get.
+# It must be an absolute path, without quotes, backslashes or newlines, and the
+# real directory it names is checked the same way after `pwd -P`: it is recorded
+# in /etc/arche/repos-root, which foundry-arche-authorized-keys reads in another
+# process and another working directory to build the forced command, so the root
+# install.sh names is the root agent logins get.
 #
 # The script does not modify sshd_config. Review and install
 # sshd_config.example yourself.
@@ -32,22 +32,29 @@ fi
 
 # The root is handed to another process and embedded in the forced command, so
 # its spelling has to be settled here: a relative path would be resolved against
-# whatever directory that process runs in, and a quote or backslash cannot be
-# carried in the command line sshd gives the account's shell. Both are refused
-# where the operator can still change the argument.
-case "$repos_root" in
-    /*) ;;
-    *)
-        echo "repos-root must be an absolute path: $repos_root" >&2
-        exit 64
-        ;;
-esac
-case "$repos_root" in
-    *\'*|*\"*|*\\*)
-        echo "repos-root cannot contain a quote or backslash: $repos_root" >&2
-        exit 64
-        ;;
-esac
+# whatever directory that process runs in, a quote, backslash or newline cannot
+# be carried in the command line sshd gives the account's shell, and a newline
+# cannot even be recorded (the reader takes the first line of
+# /etc/arche/repos-root). The checks run on the argument first, where the
+# operator can still change it, and again on the resolved path below.
+newline=$(printf '\nx')
+newline=${newline%x}
+root_problem=
+describe_root_problem() {
+    case "$1" in
+        "") root_problem="is empty" ;;
+        *"$newline"*) root_problem="contains a newline, which /etc/arche/repos-root cannot record: its reader takes the first line" ;;
+        *\'*|*\"*|*\\*) root_problem="cannot be written into an SSH forced command: it contains a quote or backslash: $1" ;;
+        /*) root_problem= ;;
+        *) root_problem="is not an absolute path: $1" ;;
+    esac
+}
+
+describe_root_problem "$repos_root"
+if [ -n "$root_problem" ]; then
+    printf 'repos-root %s\n' "$root_problem" >&2
+    exit 64
+fi
 
 # Keep the operator as owner when the repository root already exists under
 # their home; the service account gets access through ACLs below.
@@ -55,7 +62,18 @@ install -d -m 2775 "$repos_root"
 # Name the directory the servers will open, not the link used to reach it:
 # every later reader of this value (the ACLs below, /etc/arche/repos-root, the
 # forced command sshd builds from it) runs with its own working directory.
-repos_root=$(cd "$repos_root" && pwd -P)
+resolved_root=$(cd "$repos_root" && pwd -P)
+# The resolved path is the value that crosses into another process, so it is the
+# one that must pass the same checks: /srv/arche-link pointing at
+# "/srv/bob's-arche" has a clean argument and an unusable root, and the file
+# written below would carry the unusable spelling.
+describe_root_problem "$resolved_root"
+if [ -n "$root_problem" ]; then
+    printf 'the directory %s names resolves to a path that %s\n' "$repos_root" "$root_problem" >&2
+    printf 'that resolved path is what %s would record and the forced command uses; install.sh stops before recording it\n' "$config_dir/repos-root" >&2
+    exit 64
+fi
+repos_root=$resolved_root
 
 if ! id "$service_user" >/dev/null 2>&1; then
     useradd --system --home-dir "$repos_root" --shell /bin/sh "$service_user"
@@ -124,5 +142,5 @@ Installed Arche SSH service.
    sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
    initialised (arche init $repos_root/project) before a key can use it:
    foundry-arche-stdio reports a directory that is not a repository on the
-   client and in the auth log.
+   client and in the auth log (journalctl -t foundry-arche-stdio).
 EOF

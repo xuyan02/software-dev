@@ -32,8 +32,11 @@
 # service account has the access it needs, the answer here would still be no,
 # and every login would be refused. The check that the directory is a
 # repository is made by foundry-arche-stdio, which runs as the account that
-# opens it and reports the failure on stderr (to the client and to the auth
-# log).
+# opens it and reports the failure both on the session's stderr and in the auth
+# log (logger -t foundry-arche-stdio). What this script does judge about the
+# root is its spelling, which no account needs access to see: it must be the
+# absolute path install.sh recorded, because sshd's forced command is executed
+# from another process and another working directory.
 #
 # Foundry manages keys in a ready-made authorized_keys file. Pass it as the
 # fourth argument to serve that file directly:
@@ -52,12 +55,18 @@ mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
 # starts this command with its own environment, so there is no per-login way to
 # pass it. install.sh writes the root it created into $config_dir/repos-root;
 # ARCHE_REPOS_ROOT overrides that for a host that keeps the root elsewhere.
+# root_source is carried along so a bad value is reported with the place it was
+# read from - an operator who set Environment= in sshd's unit and one with an old
+# repos-root file need different fixes.
 repos_root=${ARCHE_REPOS_ROOT:-}
+root_source="ARCHE_REPOS_ROOT"
 if [ -z "$repos_root" ] && [ -r "$config_dir/repos-root" ]; then
+    root_source=$config_dir/repos-root
     IFS= read -r repos_root < "$config_dir/repos-root" || true
 fi
 if [ -z "$repos_root" ]; then
     repos_root=/srv/arche
+    root_source="the built-in default"
 fi
 
 # sshd reads only stdout, so anything an operator needs to see has to go
@@ -71,13 +80,15 @@ warn() {
 
 # The forced command is a shell command line: sshd runs it through the account's
 # shell, which splits arguments on whitespace, and sshd itself wraps the whole
-# value in double quotes. Each argument is therefore written as a single-quoted
-# shell word, and a value that cannot be written that way (a quote or a
-# backslash) is refused here instead of producing a line whose arguments are
-# split somewhere else.
+# value in double quotes and keeps it on one line. Each argument is therefore
+# written as a single-quoted shell word, and a value that cannot be written that
+# way (a quote, a backslash, a newline) is refused here instead of producing a
+# line whose arguments are split somewhere else.
+newline=$(printf '\nx')
+newline=${newline%x}
 command_argument() {
     case "$1" in
-        ""|*\'*|*\"*|*\\*) return 1 ;;
+        ""|*\'*|*\"*|*\\*|*"$newline"*) return 1 ;;
     esac
     printf "'%s'" "$1"
 }
@@ -122,10 +133,26 @@ if [ ! -r "$mapping" ]; then
     exit 0
 fi
 
+# The root reaches this script from another process and is used from another
+# working directory, so only its spelling can be judged here (the repository
+# itself is judged by foundry-arche-stdio, as the account that opens it): an
+# absolute path is the contract install.sh records, and a relative one - or a
+# `~` that sshd's Environment= never expanded - would be resolved against the
+# service account's home directory instead of the root the operator meant. The
+# value is named together with where it was read from, because the fix differs
+# between ARCHE_REPOS_ROOT in sshd's unit and an old repos-root file.
+case "$repos_root" in
+    /*) ;;
+    *)
+        warn "repository root '$repos_root' from $root_source is not an absolute path; the forced command would resolve it against the service account's home directory: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+        exit 0
+        ;;
+esac
+
 # A root that cannot appear in the forced command makes every entry unusable, so
 # say which value is wrong instead of emitting a line that names another path.
 if ! root_argument=$(command_argument "$repos_root"); then
-    warn "repository root '$repos_root' cannot be written into an SSH forced command: it is empty or contains a quote or backslash"
+    warn "repository root '$repos_root' from $root_source cannot be written into an SSH forced command: it is empty or contains a quote, backslash or newline"
     exit 0
 fi
 
