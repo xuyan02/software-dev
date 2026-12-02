@@ -1,0 +1,1071 @@
+//! The read direction: read a listing, carry the records it names, publish and point the
+//! refs - one implementation for both transports.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::{Context, Result, bail};
+use arche_core::pack::PackKind;
+use arche_core::protocol::valid_record_path;
+use arche_core::repo::TRANSFER_SESSION_PREFIX;
+use arche_core::util::FileLock;
+use arche_core::{CommitHash, Repository};
+
+pub(crate) struct FetchTransfer {
+    pub(crate) source: Option<String>,
+    downloaded: bool,
+    /// The branches whose `refs/remotes/origin/<branch>` this transfer left at the
+    /// value an earlier transfer wrote, although the remote's ref listing named a
+    /// tip for them.
+    ///
+    /// A ref is only pointed at a commit the transfer carried and whose listing was
+    /// read against the tip the ref is pointed to ([`FetchStaging::publish_and_point_at`]),
+    /// so a branch that moved under the transfer - and every branch of a transfer
+    /// that lost a name - keeps its old value. That ref then names the remote as an
+    /// earlier transfer saw it, and nothing on disk says so: this is how it says so.
+    /// A caller that reads the ref as the remote's current tip has to look here
+    /// first, because it cannot tell a ref this transfer wrote from one an earlier
+    /// transfer left: [`complete_every_branch`] takes every branch a transfer left again
+    /// until each ref is the remote's own (which is what [`fetch`] and [`clone_from`]
+    /// ask for before anything reads the refs they wrote), [`transfer_carrying`] does
+    /// the same for the one branch [`pull`] and [`pull_discard`] decide on, and a
+    /// branch that is still left after that is an error naming it rather than a ref
+    /// for someone else to read.
+    ///
+    /// The branches the remote no longer lists are not here: their remote-tracking
+    /// refs are dropped ([`prune_remote_refs`]), which is an answer about the remote
+    /// and not a transfer that fell short.
+    pub(crate) stale: Vec<String>,
+    /// Whether the record listing this transfer read was the branch's own (`scope`)
+    /// rather than the listing of every record.
+    ///
+    /// That is what makes a branch one a caller can ask about: a branch-scoped listing
+    /// is computed from the branch's tip, so a transfer taken again for it answers for
+    /// that branch and carries only what it reaches ([`transfer_carrying`]). A server
+    /// that answers the branch-scoped request with the listing of every record - one
+    /// older than branch-scoped listing - has no such answer, and taking it again for
+    /// each branch a transfer left would read every record name of the remote once per
+    /// branch, which is the walk [`listing_branch_moved`] keeps out of a transfer. What
+    /// is taken again there is that walk, once for every branch left rather than once
+    /// per branch ([`complete_every_branch`]), so the flag also says which of the two
+    /// walks the caller may take. A local remote copies the record trees instead of
+    /// reading a record listing at all, so a retake of it is not branch-scoped either:
+    /// the flag is `false` there as well, and what such a transfer can leave behind is a
+    /// branch whose commit record the copy did not bring (`copy_tree` is per tree, not
+    /// atomic).
+    pub(crate) scoped: bool,
+    /// The ref listing this transfer last read: every branch the remote had when it read
+    /// it after the walk, and the tip it named for each.
+    ///
+    /// What a caller reads as the remote is those tips, so this is what the refs on disk
+    /// are judged against ([`refs_not_at_the_remote`]): a branch this listing names whose
+    /// `refs/remotes/origin/<branch>` is not at that tip was not carried by this client
+    /// yet - it moved under the walk ([`FetchTransfer::stale`]), or the transfer was
+    /// taken for another branch and skipped it, or another client created it while a
+    /// branch was being repaired, which is a branch no earlier listing named at all.
+    pub(crate) refs: Vec<(String, CommitHash)>,
+}
+
+/// Drop the remote-tracking refs of branches a remote's listing no longer names.
+///
+/// `refs/remotes/origin/<branch>` is not only what a `checkout` of a branch the
+/// repository has not worked on starts from; it is also what a push sends as the
+/// value the remote branch must still have ([`build_push_bundle`] gives it as the
+/// update's `expected`), and the remote compares that value strictly
+/// (`update_ref_checked`): a branch the remote deleted leaves a ref here that no
+/// push can satisfy, and `force` does not skip the comparison either. The error a
+/// push reports for it asks for `arche pull`, and a pull that does not carry the
+/// branch's records cannot change it - so the ref is dropped by the transfer that
+/// reads the ref listing, which is the only place the remote's branch set is known.
+///
+/// The listing is the whole remote, never a slice of it: a filtered listing passed
+/// here would turn every branch it left out into "the remote deleted this".
+pub(crate) fn prune_remote_refs<'a>(
+    repo: &Repository,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let listed: HashSet<&str> = listed.into_iter().collect();
+    for (branch, _) in repo.remote_branches()? {
+        if listed.contains(branch.as_str()) {
+            continue;
+        }
+        repo.delete_ref(&format!("refs/remotes/origin/{branch}"))?;
+    }
+    Ok(())
+}
+
+/// Where a transfer puts the records it downloaded until it publishes them.
+///
+/// A transfer may not hold [`Repository::write_guard`] while it waits on the
+/// remote: the guard is what a collection pass queues on, and how long a transfer
+/// takes is decided by the other end, not by this repository. The records still
+/// have to be in place before the refs that make them reachable, so they are
+/// written into the repository's `incoming/` area during the transfer - where a
+/// collection pass does not look - and moved into the record trees under the
+/// guard, in one critical section with the refs.
+pub(crate) struct FetchStaging<'a> {
+    repo: &'a Repository,
+    id: String,
+    /// Held for as long as the transfer runs: it is what tells a sweep that this
+    /// area still has an owner. Dropping it hands the area over to
+    /// [`Repository::sweep_incoming`], the way a killed process does.
+    lease: Option<FileLock>,
+}
+
+impl<'a> FetchStaging<'a> {
+    /// A staging area of its own, so two concurrent transfers do not publish each
+    /// other's records.
+    pub(crate) fn new(repo: &'a Repository) -> Result<Self> {
+        // A killed transfer leaves its records behind unpublished and cannot
+        // remove them itself, so every transfer first reclaims the areas of the
+        // transfers that are gone. A transfer still running keeps its lease, so
+        // its area is not touched.
+        repo.sweep_incoming()?;
+        // The name is leased, not chosen: two transfers in one process can read
+        // the same clock tick, and one of them waiting on the other's lease would
+        // hold the lock the caller took to get here for the whole transfer.
+        let (id, lease) = repo.lease_incoming_session(TRANSFER_SESSION_PREFIX)?;
+        Ok(Self {
+            repo,
+            id,
+            lease: Some(lease),
+        })
+    }
+
+    pub(crate) fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        // The name came from the remote listing, and this is the last place before
+        // it becomes a path under the repository: the repository refuses a name
+        // that is not a record path, and writes the bytes through a temporary file
+        // and a rename so a half-written record is never visible under its name.
+        self.repo.stage_incoming(&self.id, relative, bytes)
+    }
+
+    /// Whether this transfer has already staged the record named `relative`.
+    ///
+    /// A listing taken again after a collection pass names records the earlier walk
+    /// already carried, and asking for them again would download what is already
+    /// here. Remembering their names to answer that would make the transfer hold
+    /// every name it carried - the whole repository for a `clone` - which is exactly
+    /// what the paged listing exists to avoid ([`extend_pending`]: "what is left is
+    /// the names of one page"). The staging area is itself the record of what this
+    /// transfer staged, so the answer is one stat of that name in it, and what the
+    /// transfer holds stays bounded by the page it is reading.
+    pub(crate) fn holds(&self, relative: &str) -> Result<bool> {
+        // The name came from a listing, so it is checked before it is joined: a name
+        // that is not a record path is one this transfer could not have staged.
+        if !valid_record_path(relative) {
+            return Ok(false);
+        }
+        Ok(self.repo.incoming_path(&self.id)?.join(relative).is_file())
+    }
+
+    /// Move the staged records into the record trees and point the remote-tracking
+    /// refs at them, as one critical section: a collection pass must not run with
+    /// the records in place and the refs still pointing elsewhere.
+    ///
+    /// `scope` is the branch the record listing was scoped to, or `None` when the
+    /// transfer asked for every record. The ref listing names every branch either
+    /// way, so a transfer that carried one branch must not point the refs of the
+    /// others: their tips are not here, and `refs/remotes/origin/<branch>` would
+    /// then name a commit nothing can read. A later `checkout` of such a branch
+    /// creates `refs/heads/<branch>` from the remote-tracking ref and only then
+    /// fails to read it, leaving a branch that no command can use.
+    ///
+    /// A ref whose commit is missing is left where it is rather than pointed at a
+    /// commit that is not here: the listing can be older or newer than the
+    /// record listing, and the next transfer brings the records and the ref
+    /// together.
+    ///
+    /// `complete` says whether the transfer carried every name its listings gave.
+    /// That is what makes "the commit record is here" as strong as "the whole
+    /// branch is here": a listing of a branch names every commit of the history and
+    /// every object of their snapshots, so a transfer whose every listed name is
+    /// now here cannot have left a ref unreadable.
+    ///
+    /// It counts the names of one listing, so the listing has to be one listing, and
+    /// `anchored` is what says so: it is the remote's ref listing the pages of this
+    /// walk were computed under. A branch whose tip is not the one `anchored` names
+    /// moved under the walk, and the pages of a listing of that branch come from two
+    /// histories from then on - the names the old history had after the place a page
+    /// ended at are in no page at all, never asked for and never answered missing
+    /// (see [`listing_branch_moved`]). Such a branch is not pointed, whatever
+    /// `complete` says about the names that did arrive. A transfer therefore leaves
+    /// a ref where it is, and says so ([`FetchTransfer::stale`]), when
+    ///
+    /// - a name went missing under it (a collection pass removed it, and the
+    ///   listing taken again no longer named it: see [`MAX_RELISTS`]), or
+    /// - the branch moved under the walk, or
+    /// - the commit record is not here.
+    ///
+    /// For the first two, the commit record can be here on its own - carried before
+    /// the pass, or listed from a history the branch no longer has - while the
+    /// objects its snapshot names went with the branch that reached them, and "the
+    /// commit record reads back" cannot tell that apart from a commit this
+    /// repository can serve. Deciding it per ref would mean walking that ref's whole
+    /// history and statting every entry of every snapshot, which is a
+    /// repository-scale read; this is the maintenance lock, which a collection pass
+    /// and every other writer queues on, so no such read may happen here. The listing
+    /// that follows such a transfer names the records it no longer had, so the next
+    /// transfer carries what is missing and points the ref, and a branch the remote
+    /// no longer lists loses its ref instead ([`prune_remote_refs`]).
+    ///
+    /// The same ref listing is what says which branches the remote still has: a
+    /// branch it no longer lists is one it deleted (Foundry deletes a branch after
+    /// every merge), so its remote-tracking ref goes with it instead of staying
+    /// here for ever ([`prune_remote_refs`]).
+    ///
+    /// `_remotes` is the guard of [`Repository::lock_remote_refs`], held since before
+    /// `refs` was read: the listing is applied as one step with the read, so no
+    /// branch this listing does not name can be a ref another transfer wrote from a
+    /// newer listing. It is held for as long as this call is, which is why it is a
+    /// parameter and not something this function takes itself - the read it has to
+    /// cover happened in the caller.
+    pub(crate) fn publish_and_point_at(
+        &self,
+        _remotes: &FileLock,
+        refs: &[(String, CommitHash)],
+        anchored: &[(String, CommitHash)],
+        scope: Option<&str>,
+        complete: bool,
+    ) -> Result<Vec<String>> {
+        let _records = self.repo.write_guard()?;
+        self.repo.publish_incoming(&self.id)?;
+        point_at_listing(self.repo, refs, anchored, scope, complete)
+    }
+}
+
+/// Point `refs/remotes/origin/*` at the tips one ref listing names, and drop the refs it
+/// no longer names.
+///
+/// This is the one rule for what a remote-tracking ref may name, and it is the same for
+/// every transport: a ref is pointed only at a tip the listing being applied names *and*
+/// whose commit record this repository can read. Both halves matter, and they are checked
+/// here rather than once per transport:
+///
+/// - the listing (`refs`) is the remote's branch set, so a branch it does not name is one
+///   the remote deleted ([`prune_remote_refs`], and Foundry deletes a branch after every
+///   merge);
+/// - `anchored` is the same listing as the transfer read it - for a paged transfer, the
+///   ref listing the pages of the record walk were computed under. A branch whose tip is
+///   not `anchored`'s moved under the walk, so its records were not all named by the
+///   listing that was read;
+/// - `complete` says the transfer carried every name its listing gave: with it, "the
+///   commit record is here" is as strong as "the whole branch is here";
+/// - `has_record` is what makes the ref readable at all. A ref is pointed at a commit the
+///   rest of the client then reads - `pull` rebases onto it, `checkout` creates a local
+///   branch from it, `agent-runtime` decides from it that the remote has the branch -, and
+///   pointing one at a commit this repository cannot read leaves a branch no command can
+///   use. It is the state [`publish_and_point_at`] documents as the one to avoid.
+///
+/// A branch that fails this is left where it is and named in the return value
+/// ([`FetchTransfer::stale`]); the caller takes it again and, when no transfer can satisfy
+/// it, reports it ([`complete_refs`]) instead of leaving a ref that names the remote as an
+/// earlier transfer saw it. `scope` narrows the write to the branch a branch-scoped
+/// transfer was taken for; a transfer whose record listing is not scoped carries the
+/// records of every branch of the listing, so it may point all of them.
+///
+/// The caller holds [`Repository::lock_remote_refs`] and, over [`FetchStaging`],
+/// [`Repository::write_guard`]: the listing is applied as one step with the read that
+/// produced it, and the records the refs point at are published before they are named.
+pub(crate) fn point_at_listing(
+    repo: &Repository,
+    refs: &[(String, CommitHash)],
+    anchored: &[(String, CommitHash)],
+    scope: Option<&str>,
+    complete: bool,
+) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    for (branch, hash) in refs {
+        if scope.is_some_and(|scope| scope != branch) {
+            continue;
+        }
+        // A complete transfer carried every name the listing it read gave, and `anchored`
+        // names this tip: the pages that named the branch's records were computed from
+        // the branch as it is now. Anything else is judged by the next transfer, not by a
+        // walk of this one while the maintenance lock is held.
+        if !complete
+            || listed_tip(anchored, branch) != Some(*hash)
+            || !repo.has_record(PackKind::Commit, hash.0)?
+        {
+            stale.push(branch.clone());
+            continue;
+        }
+        repo.set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
+    }
+    // The ref listing is the whole remote, also for a branch-scoped transfer: what it no
+    // longer names is what the remote no longer has.
+    prune_remote_refs(repo, refs.iter().map(|(branch, _)| branch.as_str()))?;
+    Ok(stale)
+}
+
+impl Drop for FetchStaging<'_> {
+    fn drop(&mut self) {
+        // The lease goes first: it is the only thing that says the area still has
+        // an owner, so the area is given up before it is removed.
+        self.lease.take();
+        // A failed or skipped transfer leaves unpublished records behind.
+        let _ = self.repo.discard_incoming(&self.id);
+    }
+}
+
+/// Bring the remote-tracking refs to the tips the remote names for its branches.
+///
+/// One transfer reads one listing of every record and points a ref only at a tip that
+/// listing was computed under (`FetchStaging::publish_and_point_at`), so a branch
+/// another client pushed to under the walk - and every branch of a transfer that lost
+/// a record - is left where it was, and named in `FetchTransfer::stale`. A transfer
+/// taken for one branch also skips the refs of the others
+/// (`FetchTransfer::refs`): what it read there names no ref it may move.
+///
+/// A transfer that is done with the records is therefore not yet a fetch: what a fetch
+/// promises is the ref listing it read, and a ref it did not point either names the
+/// remote as an earlier transfer saw it or is not there at all. That is the state the
+/// callers read as the remote: `agent-runtime` prepares a Foundry task by testing
+/// whether `refs/remotes/origin/<branch>` exists, and `pull` and `pull_discard`
+/// take its value as the tip to rebase onto or reset to. So this is where the answer is
+/// completed (`complete_every_branch`) - and a branch that cannot be read is an error
+/// here rather than a ref for someone else to read.
+///
+/// Taking it again per branch, and not once for the repository, is what keeps the walk
+/// from being paid for twice: a branch-scoped listing names the records that branch
+/// reaches, so a repair costs the branch it repairs (see `listing_branch_moved` for
+/// why a move is not worth a listing of the whole repository).
+pub fn fetch(repo: &Repository) -> Result<()> {
+    let _progress = Progress::new("fetch");
+    let transfer = fetch_branches(repo, None)?;
+    complete_every_branch(repo, "fetch", transfer)
+}
+
+/// Complete a transfer's refs: take every branch it left until its remote-tracking ref
+/// names the remote's tip, and name the branches that cannot be read.
+///
+/// A transfer points a ref only at a tip it carried from a listing computed from that
+/// tip ([`FetchStaging::publish_and_point_at`]), so after it returns some branches are
+/// not at the remote, and nothing on disk distinguishes them from the remote's own:
+///
+/// - the branch that moved under the walk, and every branch of a transfer that lost a
+///   name ([`FetchTransfer::stale`]);
+/// - every branch a transfer taken for one of them skipped, because a branch-scoped
+///   transfer moves only its own refs - and a branch another client created while such
+///   a repair ran is in no earlier listing at all, so a work list of "what the last
+///   transfer left" is not enough on its own ([`FetchTransfer::refs`]);
+/// - a branch a repair transfer itself left behind, because it moved under that repair.
+///
+/// Whoever reads such a ref - `agent-runtime` prepares a Foundry task by testing whether
+/// that file exists at all, [`pull`] rebases onto its value, [`pull_discard`] resets to
+/// it, and [`clone_from`] builds a repository around it - reads the remote as an earlier
+/// transfer saw it, and nothing on disk says so. The answer is therefore completed here,
+/// before any of them decides anything, rather than handed on.
+///
+/// What is taken again is the branch, not the listing of every record: the listing of
+/// every record is computed from the record trees, so a branch that merely moved took
+/// none of its names away, and re-reading it would cost every record name of the remote
+/// (see [`listing_branch_moved`]). A remote that has no branch-scoped listing has no
+/// per-branch answer at all - it answers the request with the listing of every record,
+/// which is the question a whole fetch already asked - so what is taken again there is
+/// that listing, bounded by [`MAX_RELISTS`], and one walk answers for all of them at
+/// once.
+///
+/// A branch still left after that is an error naming it. Both states it would otherwise
+/// be read as - a ref an earlier transfer wrote, or no ref at all - say something about
+/// the remote that this client did not read: [`pull`] would rebase onto it,
+/// [`pull_discard`] would reset to it, and `agent-runtime` would decide the remote does
+/// not have the branch. None of that is worth a retry that hides which branch it is.
+pub(crate) fn complete_every_branch(
+    repo: &Repository,
+    what: &str,
+    first: FetchTransfer,
+) -> Result<()> {
+    complete_refs(repo, what, None, first)
+}
+
+/// Take the transfer a caller starts from and complete the ref of the branch it reads.
+///
+/// A caller that reads one ref - [`pull`] rebases onto it, [`pull_discard`] resets to
+/// it - is answered by [`complete_refs`] for that branch alone: a branch it does not
+/// touch is not work it asked for, and a repair costs the branch it repairs.
+///
+/// A branch the remote no longer lists is not an error here: the transfer drops its
+/// remote-tracking ref ([`prune_remote_refs`]), there is nothing to point, and what the
+/// caller then finds is a branch the remote does not have - which is what a
+/// `pull --discard` of a branch Foundry deleted after a merge is.
+pub(crate) fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> Result<()> {
+    let transfer = fetch_branches(repo, Some(branch))?;
+    complete_refs(repo, what, Some(branch), transfer)
+}
+
+/// Take transfers until every ref the caller is about to read names the tip the remote's
+/// last ref listing names for it.
+///
+/// `only` is the branch whose ref one caller reads ([`transfer_carrying`]), or `None`
+/// when it reads every ref the remote names ([`complete_every_branch`], which is
+/// [`fetch`] and [`clone_from`]).
+///
+/// The judgement is the ref listing the last transfer read against the refs on disk
+/// ([`refs_not_at_the_remote`]), taken again after every transfer: the branches that
+/// moved under a walk, the ones a transfer taken for another branch skipped, and the
+/// ones another client created while these repairs ran are all in that listing, and all
+/// of them are either pointed or named in the error. A work list of the branches a
+/// transfer left is not enough for the last two: a repair taken for one branch leaves
+/// the branches the remote gained outside the transfer's `scope`, which is neither
+/// pointed nor reported.
+///
+/// A remote without a branch-scoped listing answers every request with the listing of
+/// every record, so one walk there answers for every branch at once: it is taken again
+/// while [`MAX_RELISTS`] lasts, whether this is a `fetch` of every branch or a `pull` of
+/// one, and the same one walk of that listing is what makes the next answer complete -
+/// taking it again is exactly what [`fetch`] does with it.
+///
+/// Every other repair is the branch's own, and a branch is taken again at most
+/// [`MAX_RELISTS`] times. Every transfer is charged to the branch it was taken for, so one
+/// branch cannot cost more than [`MAX_RELISTS`]; the pass as a whole is bounded by the
+/// branches it was handed plus [`MAX_COMPLETION_GROWTH`], which is what keeps a remote that
+/// keeps naming branches from deciding how long it runs.
+///
+/// A branch the remote gained while the repairs ran is one of those, not a spent per-branch
+/// budget: it is named by the listing the last transfer read ([`FetchTransfer::refs`]), the
+/// next reading finds it pending like the branches the first transfer left, and the transfer
+/// taken for it completes it. So a branch another client creates under a repair costs that
+/// branch one transfer, which is the state this completion exists for, since a remote
+/// written to by other clients is the one whose refs an earlier transfer leaves behind.
+/// Counting each of them against [`MAX_RELISTS`] failed transfers that were completing a
+/// branch per transfer (a Foundry workspace being prepared while other tasks push), and
+/// named branches as not carried that the next transfer would have carried. What is counted
+/// instead is the pass: many more branches than a busy remote gains under one, and a remote
+/// that names more than that is one that does not settle.
+///
+/// Running out of a budget is therefore about this client, not about the remote: a branch
+/// taken [`MAX_RELISTS`] times and still not the remote's tip - it moved under every
+/// transfer taken for it - or a listing of every record walked that many times. That is an
+/// error naming the branches that are still not the remote's: what is left there is a ref
+/// an earlier transfer wrote, or none at all, and neither is what the caller would read it
+/// as. The pass has a budget of its own for that same reason
+/// ([`MAX_COMPLETION_GROWTH`]): a remote that keeps naming branches under it would
+/// otherwise decide how long the pass runs, so it ends with the same kind of error instead.
+fn complete_refs(
+    repo: &Repository,
+    what: &str,
+    only: Option<&str>,
+    first: FetchTransfer,
+) -> Result<()> {
+    // The newest ref listing this client read: the branches the remote had at that
+    // moment, and the tip each of them must have here.
+    let mut listing = first.refs;
+    // What the transfer that read it could not point, in its own words: a branch whose
+    // commit went missing under the walk names the remote's tip and is still not usable,
+    // which no comparison of refs can tell.
+    let mut left = first.stale;
+    // How many branches this pass was handed: every one of them may be a transfer of its
+    // own, because a transfer that could not carry every name it was given marks every
+    // branch of its listing as left
+    // ([`FetchStaging::publish_and_point_at`]).
+    let handed = listing.len();
+    // How many transfers were taken for one branch.
+    let mut attempts: HashMap<String, usize> = HashMap::new();
+    // How many walks of the listing of every record were taken: a remote without a
+    // branch-scoped listing answers every request with one, and it answers for every
+    // branch at once.
+    let mut walks = 0;
+    // How many transfers this pass may take, all branches together: the branches it was
+    // handed, plus the ones that may appear while it repairs them. A pass whose work list
+    // the remote keeps extending is bounded here, not by the per-branch budget
+    // ([`MAX_COMPLETION_GROWTH`]).
+    let budget = handed + MAX_COMPLETION_GROWTH;
+    // How many transfers this pass has taken, all branches together.
+    let mut transfers = 0;
+    loop {
+        let pending = refs_not_at_the_remote(repo, &listing, &left, only)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // A branch this pass has not taken yet was named on every answer: the work list
+        // grew as fast as the pass retired it, so what is left here is not a branch that
+        // moved under its own transfers but a remote that will not stop naming branches.
+        if transfers >= budget {
+            return Err(completion_out_of_transfers(what, &pending, budget));
+        }
+        // The first branch left: a walk that answers for every branch is taken because of
+        // one of them, and its answer is judged for all of them.
+        let branch = pending[0].clone();
+        let transfer = fetch_branches(repo, Some(&branch))?;
+        transfers += 1;
+        let taken = {
+            let taken = attempts.entry(branch.clone()).or_insert(0);
+            *taken += 1;
+            *taken
+        };
+        if !transfer.scoped {
+            walks += 1;
+        }
+        // The listing this transfer read is the work list: the branches the remote names
+        // now, the ones it gained under these repairs included. A branch it gained is a
+        // branch the next reading takes, not one of this client's failures: the budget is
+        // per branch and per walk, so what the remote's branch set costs is one transfer
+        // per branch it names, never the failure of a transfer that completed its own.
+        listing = transfer.refs;
+        let now = refs_not_at_the_remote(repo, &listing, &transfer.stale, only)?;
+        if now.is_empty() {
+            // The transfer that spent the last of a budget is the one that completed the
+            // refs: what the budget counts is the work taken, not the work needed.
+            return Ok(());
+        }
+        if taken > MAX_RELISTS || walks > MAX_RELISTS {
+            return Err(not_carried(what, &now));
+        }
+        left = transfer.stale;
+    }
+}
+
+/// The branches a ref listing names whose `refs/remotes/origin/<branch>` is not the tip
+/// the listing names for them.
+///
+/// This is the state a caller reads as the remote: a ref pointed by an earlier transfer,
+/// no ref at all, and a ref a transfer taken for another branch skipped all read the same
+/// way, and only the listing says which ones they are. `left` adds what the transfer that
+/// read the listing could not point - a branch whose commit went missing under the walk
+/// keeps its old ref even when that ref already names the remote's tip - and `only`
+/// narrows the answer to the branch one caller reads.
+fn refs_not_at_the_remote(
+    repo: &Repository,
+    listing: &[(String, CommitHash)],
+    left: &[String],
+    only: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut pending = Vec::new();
+    for (branch, hash) in listing {
+        if only.is_some_and(|only| only != branch) {
+            continue;
+        }
+        if repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? != Some(*hash)
+            || left.iter().any(|left| left == branch)
+        {
+            pending.push(branch.clone());
+        }
+    }
+    Ok(pending)
+}
+
+/// The answer a caller gets when the remote names a branch and no transfer it took could
+/// hand it a ref for that branch.
+///
+/// What is left there is a ref an earlier transfer wrote, or none at all, and neither
+/// is the remote: resetting, rebasing or fast-forwarding to it, or reading it as "the
+/// remote does not have the branch", all say something about the remote that this client
+/// did not read. So the caller is told which branch it was and what to run.
+fn branch_not_carried(what: &str, branch: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry origin/{branch} although the remote names \
+         it: after {MAX_RELISTS} transfers the ref it would read is still not the \
+         remote's tip; run it again"
+    )
+}
+
+/// The same answer for the branches a caller reads together.
+///
+/// [`fetch`] and [`clone_from`] complete every ref the remote names, so it is the repair
+/// that ran out and not one branch: naming every branch still not the remote says what
+/// is left here, and the refs of the ones it did point are the remote's. One branch -
+/// what a caller that reads one ref asks for - is named by [`branch_not_carried`].
+fn not_carried(what: &str, branches: &[String]) -> anyhow::Error {
+    if let [branch] = branches {
+        return branch_not_carried(what, branch);
+    }
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry {} although the remote names them: after \
+         {MAX_RELISTS} transfers the refs they would be read as are still not the \
+         remote's tips; run it again",
+        named_branches(branches)
+    )
+}
+
+/// The answer a caller gets when a completion pass has taken as many transfers as it may.
+///
+/// Each transfer completes the branch it was taken for, and the ref listing it reads is
+/// where the next branch comes from, so the pass retires one branch per transfer and the
+/// remote names the rest. A remote that names a branch this pass has not taken on every
+/// answer is a work list that grows as fast as the pass retires it: the pass cannot end by
+/// itself, and what is left after it is stopped is the same ref an earlier transfer wrote
+/// or no ref at all - neither is the remote. So the caller is told which branches are
+/// still not the remote's, what the remote was doing, and that running it again starts
+/// over from a fresh listing.
+fn completion_out_of_transfers(what: &str, branches: &[String], budget: usize) -> anyhow::Error {
+    if let [branch] = branches {
+        return anyhow::anyhow!(
+            "{what}: the transfer did not carry origin/{branch} although the remote names \
+             it: {budget} transfers were taken, one per branch, and the remote was still \
+             naming branches this pass had not taken; run it again"
+        );
+    }
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry {} although the remote names them: {budget} \
+         transfers were taken, one per branch, and the remote was still naming branches \
+         this pass had not taken; the refs they would be read as are not the remote's \
+         tips; run it again",
+        named_branches(branches)
+    )
+}
+
+/// The branches an error names, as a caller reads them.
+///
+/// A pass can be stopped with thousands of branches still left, and what a caller can act
+/// on is that a remote would not stop naming them: the first few are named and the rest
+/// counted, so the message says which branch to look at without becoming as long as the
+/// remote's branch set.
+fn named_branches(branches: &[String]) -> String {
+    // How many branches an error names before it counts the rest.
+    const NAMED: usize = 4;
+    let mut named = branches
+        .iter()
+        .take(NAMED)
+        .map(|branch| format!("origin/{branch}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if branches.len() > NAMED {
+        named.push_str(&format!(", and {} more", branches.len() - NAMED));
+    }
+    named
+}
+
+fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
+    let remote_url = repo.remote_url().context("no remote configured")?;
+    let transfer = if is_http(remote_url) {
+        http_fetch(repo, remote_url, branch)?
+    } else if is_ssh(remote_url) {
+        ssh_fetch(repo, remote_url, branch)?
+    } else {
+        let remote = Repository::open(remote_url)?;
+        // The fetched records are written into this repository tree by tree and
+        // the refs that make them reachable move after the last one, so a
+        // concurrent collection pass has to wait: see `Repository::write_guard`.
+        let _records = repo.write_guard()?;
+        for name in ["objects", "symbols", "commits", "packs"] {
+            copy_tree(&remote.dir().join(name), &repo.dir().join(name))?;
+        }
+        // The trees were copied by hand, so no store saw the records arrive: a
+        // listing computed before this transfer would otherwise stay the answer for
+        // this repository (`Repository::records_changed`).
+        repo.records_changed()?;
+        // A local remote is copied tree by tree, so every branch it names has all of
+        // its records here either way - also the branch a caller asked for with
+        // `branch`: what a checkout of any branch starts from is the ref, so the refs of
+        // the whole branch set are pointed.
+        // One read of the branch set, not one per name: a listing of a repository being
+        // written is read as the branches it has ([`Repository::branch_refs`]), and the
+        // refs below are pointed from the same read.
+        //
+        // Read under the lock that also covers writing them, so a transfer that reads a
+        // newer branch set is applied after this one and not under it
+        // (`Repository::lock_remote_refs`).
+        //
+        // What may be pointed is decided by the same rule as over HTTP and SSH
+        // ([`point_at_listing`]): the copy is a transfer that carried every name (the
+        // trees are here), and the listing it applies is the ref listing it just read, so
+        // the one thing left to check is that the commit record of each tip is here. It
+        // is not always: `copy_tree` copies the record trees one after another and is not
+        // atomic, so a copy that was killed left a remote - or this repository from an
+        // earlier transfer - with a branch whose commit record is missing. Pointing the
+        // ref at it anyway made `fetch` succeed and the failure appear later, in `pull`
+        // or `checkout`, which is the state `publish_and_point_at` rules out; such a
+        // branch is now left where it is and named in `stale`, so `complete_refs` takes
+        // it again or reports it.
+        let held = repo.lock_remote_refs()?;
+        let listing = remote.branch_refs()?;
+        let stale = point_at_listing(repo, &listing, &listing, None, true)?;
+        drop(held);
+        // One merge rule for every transport: a comment both sides have keeps the
+        // state written last, so a local resolve/clear that has not been pushed yet
+        // is not reverted by the fetch, and a resolution another workspace wrote is
+        // carried in here (`Repository::import_comments`).
+        repo.import_comments(&remote.export_comments()?, true)?;
+        FetchTransfer {
+            source: None,
+            downloaded: true,
+            stale,
+            scoped: false,
+            refs: listing,
+        }
+    };
+    if transfer.downloaded {
+        repack_quiet(repo, "fetch");
+    }
+    Ok(transfer)
+}
+
+pub(crate) fn branch_named_by_the_remote(
+    branch: Option<&str>,
+    refs: &[(String, CommitHash)],
+) -> bool {
+    let Some(branch) = branch else {
+        return true;
+    };
+    refs.iter().any(|(name, _)| name == branch)
+}
+
+/// How many fresh listings one transfer may take after names it was given turned
+/// out to be gone.
+///
+/// A listing and the records it names are read at two moments, and both things
+/// that move records change the names: a repack writes a new pack and removes the
+/// old file, and a collection pass (`Repository::gc`) removes the records no ref
+/// and no table reaches, loose ones and entries inside a pack alike. A name the
+/// remote no longer holds when it is asked for is therefore not a failed transfer
+/// (what the pass collects is by definition not needed to point a ref), and the
+/// listing taken again names what is left.
+///
+/// The count is of listings taken, not of names lost: a pass collects a set of
+/// records at once - the commits of a deleted branch, the objects of their
+/// snapshots, the qnames only they name - and every one of them was in the listing
+/// that came before it. One fresh listing answers for all of them, so a transfer
+/// that loses a batch costs one re-listing; charging each lost name would fail a
+/// transfer whose only problem was a pass that ran while it was reading.
+///
+/// The budget exists so a remote whose records keep disappearing under the
+/// transfer cannot turn a fetch into a loop: it may take the listing again this
+/// many times, and a transfer that still has names the remote says it does not
+/// have after that fails. The same number of pages is not a limit on what a
+/// repository may hold: a page carries [`arche_core::protocol::LISTING_PAGE_BYTES`]
+/// of names, and a pass that outlasts this many walks of the listing across a
+/// whole transfer is not one a transfer can follow.
+///
+/// It is also what bounds the two other things a transfer may take again: a
+/// branch-scoped walk whose branch moved under it ([`listing_branch_moved`]), which
+/// then ends without pointing a ref rather than failing - a branch another client is
+/// pushing to is a normal state of a shared repository, not an unreadable answer -
+/// and the transfers a caller takes on its own behalf ([`complete_refs`]): the ones
+/// [`complete_every_branch`] takes for every branch a transfer left or skipped, and
+/// the ones [`transfer_carrying`] takes for the branch a caller is about to read a
+/// ref for ([`FetchTransfer::stale`], [`FetchTransfer::refs`]). It is per branch a
+/// repair costs, and per walk of the listing of every record when the remote has no
+/// branch-scoped one. It is not charged for a branch the remote gained while the
+/// repairs ran: a branch is one transfer of that branch, and the budget is what one
+/// branch may cost, not how many branches a remote written to by other clients has.
+/// Those callers are the only place that can ask again, because they are the ones
+/// that know which branch their answer is about. Per branch is not a bound on the pass
+/// itself - its work list is the ref listing the remote answers with, and a remote that
+/// keeps naming branches extends it - so the pass has [`MAX_COMPLETION_GROWTH`].
+pub(crate) const MAX_RELISTS: usize = 4;
+
+/// How many branches a completion pass may take beyond the ones its first listing named.
+///
+/// The pass takes the first branch a fresh ref listing names that this repository's refs
+/// do not, and its work list is always the listing the last transfer read. A budget per
+/// branch ([`MAX_RELISTS`]) is therefore not a budget for the pass: a remote that names
+/// one more branch on every answer - a `serve` whose refs are recomputed per request, a
+/// third-party implementation, or a shared remote whose other clients keep creating
+/// branches - extends that list faster than the pass retires it, and the pass never
+/// returns. Each transfer it takes is a ref listing, the listing of a branch, its records
+/// and the pointing of a ref, not a cheap check, so that is a remote deciding how long
+/// `fetch` / `clone` runs: `fetch` is a step of every Foundry prepare, and a `clone` that
+/// never returns also never drops [`CloneCleanup`], the only thing that reclaims the
+/// directory it made.
+///
+/// What the pass is given is the branches its first ref listing named, and each of those
+/// may be a transfer of its own: a transfer that could not carry every name marks every
+/// branch of its listing as left ([`FetchStaging::publish_and_point_at`]), so one pass can
+/// have to repair the whole branch set. This is how many branches it may take *beyond*
+/// those: the ones that are created or moved while it repairs the others. A shared remote
+/// gains branches under a pass - Foundry creates one per task - and each of them is one
+/// more transfer of that pass, so the allowance is many times the branches that appear
+/// under one pass in practice; a remote that keeps naming more than this is not a busy
+/// remote but one that will not settle.
+///
+/// A pass that reaches it ends with an error naming the branches that are still not the
+/// remote's ([`completion_out_of_transfers`]) instead of running for ever: what is left
+/// there is a ref an earlier transfer wrote, or none at all, and neither is what the caller
+/// would read it as. Running it again starts from a ref listing that no longer names what a
+/// collection pass removed, so a pass that ran out because of a pass of `gc` under it
+/// converges on the next try.
+const MAX_COMPLETION_GROWTH: usize = 32;
+
+/// Whether the branch a record listing was scoped to moved under its walk.
+///
+/// A branch-scoped listing is computed from the branch's tip
+/// (`Repository::branch_record_listing` names the commits the branch reaches and the
+/// objects of their snapshots), and it is answered one page at a time: the client
+/// asks for the names after a place in it ([`next_listing_cursor`]), and each answer
+/// is computed from the remote as it is then. The pages therefore form one listing
+/// only while that tip stays put. A branch rewritten under the walk (a commit that is
+/// not a descendant) is listed from its new history from the next page on, and the
+/// names the old history had after the place the page ended at are in no page at all:
+/// never asked for, and never answered "not found" either. `complete` would then
+/// say the transfer carried every name its listing gave while a ref it points at
+/// cannot be served, which is exactly what it exists to rule out: see
+/// [`FetchStaging::publish_and_point_at`]. Such a walk is taken again, from the tip
+/// the branch has now.
+///
+/// The listing of every record is deliberately not compared this way, because it is
+/// not computed from the refs: it is computed from the record trees
+/// (`Repository::all_record_listing`) and names every record the remote holds. A branch
+/// that appears or is fast-forwarded under such a walk takes nothing away from it:
+/// every name the listing had is still listed, and the pages that carry them are
+/// still read. The records a collection pass takes are the ones no ref reaches any
+/// more, which are the records of a branch that moved away or went: the very
+/// branches this transfer must not point. Comparing the refs here would restart a
+/// whole walk of the repository every time another client pushed, and fail the
+/// transfer once that happened often enough, for pages that are just as valid as
+/// before.
+pub(crate) fn listing_branch_moved(
+    branch: &str,
+    before: &[(String, CommitHash)],
+    after: &[(String, CommitHash)],
+) -> bool {
+    listed_tip(before, branch) != listed_tip(after, branch)
+}
+
+pub(crate) fn fetch_over(
+    repo: &Repository,
+    branch: Option<&str>,
+    transport: &mut dyn Transport,
+) -> Result<FetchTransfer> {
+    // Everything that waits on the remote runs before the write guard is taken:
+    // the guard is what a collection pass queues on, so it may only cover the
+    // local work that has to stay together, never a transfer whose duration the
+    // remote decides (see `Repository::write_guard`).
+    let mut refs = transport.refs()?;
+    // `branch` is the branch the caller took this transfer for, or `None` for one that
+    // reads every record: the branch a caller needs is not always the checked-out one
+    // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
+    // workspace is reset to another branch before it pulls).
+    // A branch the ref listing does not name has no records here to carry; one it
+    // names is listed, and the names of that listing this repository cannot serve
+    // are the records the transfer asks for.
+    let carry_records = branch_named_by_the_remote(branch, &refs);
+    let staging = FetchStaging::new(repo)?;
+    let mut downloaded = false;
+    // What this transfer reads from the remote besides its records is read here:
+    // the refs it applies are read last, under the lock that also covers writing
+    // them ([`Repository::lock_remote_refs`]), and what waits on the remote should
+    // not sit inside that step.
+    let source = transport.source()?;
+    let comments = transport.comments()?;
+    // What the reference pointing may cover: only a branch-scoped listing keeps
+    // the transfer to one branch, and a server that answered the unscoped listing
+    // as a fallback handed over every record instead.
+    let mut scoped = true;
+    // Whether the transfer carried every name the listings gave. A record a
+    // collection pass removed, or a branch the record listing no longer has, leaves
+    // what a branch listing defines incomplete: see `publish_and_point_at`.
+    let mut complete = true;
+    // The refs the pages of the listing this transfer read were computed under: a
+    // ref is pointed only at the tip this listing named for it, so a branch that
+    // moved under the walk stays where it was (see `publish_and_point_at`).
+    let mut anchored = refs.clone();
+    // The lock the last ref listing is read under, kept until the refs it implies
+    // are written: a listing and the refs written from it are one step
+    // ([`Repository::lock_remote_refs`]). It is taken for the last read only, so a
+    // walk taken again releases it before it starts.
+    let mut remotes: Option<FileLock> = None;
+    if carry_records {
+        // How many fresh listings this transfer has taken after names it was given
+        // turned out to be gone: one collection pass can remove a batch of records
+        // at once, so the budget counts listings taken, never names lost
+        // ([`MAX_RELISTS`]).
+        let mut relists = 0;
+        // How many times a branch-scoped walk found its branch moved under it, so
+        // the listing was taken again from the tip it has now: the same bound as
+        // [`MAX_RELISTS`] and for the same reason - a transfer that cannot follow a
+        // remote moving under it ends without pointing, instead of looping.
+        let mut restarts = 0;
+        // The names the remote answered "not found" for since the listing now being
+        // read was taken. The listing taken next is what says whether they are still
+        // named, and it answers for all of them at once, so one collection pass
+        // costs one re-listing rather than one per record it removed.
+        let mut awaiting: HashSet<String> = HashSet::new();
+        // A listing taken again names records this transfer already staged. Which
+        // ones is answered by the staging area itself, one stat per name
+        // ([`FetchStaging::holds`]): holding their names would make the transfer
+        // hold everything it carried.
+        //
+        // Where the next page of the listing starts: `None` asks for the first
+        // page, and a page that names no next one is the last of the listing.
+        let mut after: Option<String> = None;
+        loop {
+            // The refs this walk's pages are computed under, kept for the pointing
+            // decision at the end of the transfer.
+            anchored.clone_from(&refs);
+            // The listing read by this walk answers for every name the previous one
+            // lost. One it no longer names is what a collection pass took, and it is
+            // not asked for again; one it does name is a name the remote still
+            // claims to have, so a 404 for it fails the transfer below.
+            let mut confirming = std::mem::take(&mut awaiting);
+            // How many pages of one listing this transfer has read: the remote
+            // decides where a page ends, so how many pages there are has a budget of
+            // its own ([`MAX_LISTING_PAGES`]).
+            let mut pages = 0;
+            loop {
+                count_listing_page(&mut pages)?;
+                let (listing, next, listed) = match transport.listing(branch, after.as_deref())? {
+                    RecordListing::Names {
+                        listing,
+                        next,
+                        scoped: listed,
+                    } => (listing, next, listed),
+                    // The branch is gone between the ref listing and the record
+                    // listing: there is nothing of it to carry, and none of its
+                    // refs can be pointed at a commit this transfer did not bring.
+                    RecordListing::MissingBranch => {
+                        // A branch the ref listing named was not listed, so what
+                        // it defines was not carried either: the ref is only
+                        // pointed at a commit this repository can serve in full
+                        // (see `publish_and_point_at`).
+                        complete = false;
+                        (String::new(), None, scoped)
+                    }
+                };
+                scoped = listed;
+                let mut pending: VecDeque<String> = VecDeque::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                extend_pending(
+                    &mut pending,
+                    &mut seen,
+                    listed_record_paths(&listing),
+                    after.as_deref(),
+                )?;
+                while let Some(relative) = pending.pop_front() {
+                    // A name this listing gave: whatever the remote answers for it,
+                    // this listing is not what lost it.
+                    let listed_now = confirming.remove(&relative);
+                    if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
+                        continue;
+                    }
+                    // The one step that talks to the other end for a record. The
+                    // transport answers `None` for "the remote does not have that
+                    // name" and an error for anything else, and the judgement below
+                    // is the same over both protocols: a name from the listing can
+                    // be gone by the time it is asked for (a repack replaces the
+                    // pack that held it, a collection pass removes what no ref and
+                    // no table reaches), and only that answer may be followed with a
+                    // fresh listing. A 500, a 403 or a refused path is about the
+                    // request, and treating it as a stale name would drop the
+                    // records it carried and let the transfer end as if it had
+                    // succeeded.
+                    let Some(bytes) = transport.record(&relative)? else {
+                        // The listing taken again still names it: nothing a
+                        // collection pass took is named by the listing that
+                        // follows it, so this is a listing no transfer can
+                        // satisfy. Asking again would never end, and dropping it
+                        // would end the transfer as if it had carried everything
+                        // it was given.
+                        if listed_now {
+                            bail!("fetch {relative}: gone, and a fresh listing still names it");
+                        }
+                        // One fresh listing answers for every name lost under
+                        // this one, so the walk goes on and the listing is taken
+                        // again after it ends.
+                        complete = false;
+                        awaiting.insert(relative);
+                        continue;
+                    };
+                    staging.stage(&relative, &bytes)?;
+                    downloaded = true;
+                }
+                match next_listing_cursor(after.as_deref(), next)? {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
+                }
+            }
+            // What the remote's refs say now, read under the lock that also covers
+            // writing them: the branches this transfer prunes are the ones this
+            // listing does not name, and a listing read before another transfer wrote
+            // the ref of a branch the remote gained would delete that branch's ref
+            // (`Repository::lock_remote_refs`).
+            //
+            // The pages of a branch-scoped listing
+            // are computed from the branch's tip, so a branch that moved under the
+            // walk gave it two listings: the walk is taken again from the tip the
+            // branch has now, while the budget lasts, and ends without pointing
+            // when it does not - never as a failed transfer, because a branch
+            // another client is pushing to is not an unreadable answer.
+            //
+            // The listing of every record is not read against the refs at all: it
+            // is computed from the record trees, and a branch that moved under it
+            // takes none of its names away - see [`listing_branch_moved`]. Such a
+            // branch is simply not pointed, which the pages the walk did read say
+            // (`publish_and_point_at` reads each tip against the listing they were
+            // computed under), so the walk is never taken again because another
+            // client pushed.
+            let held = repo.lock_remote_refs()?;
+            refs = transport.refs()?;
+            if complete
+                && scoped
+                && let Some(branch) = branch
+                && listing_branch_moved(branch, &anchored, &refs)
+            {
+                restarts += 1;
+                if restarts > MAX_RELISTS {
+                    // No ref can be pointed at a tip whose listing this transfer could
+                    // not read to the end, and the records it did carry are still
+                    // worth having: the transfer ends, says which branches it left, and
+                    // the next one carries what is missing.
+                    complete = false;
+                    remotes = Some(held);
+                    break;
+                }
+                // A walk taken again reads the remote's refs again, so this listing
+                // is not the one that gets written: the lock goes with it.
+                after = None;
+                continue;
+            }
+            if awaiting.is_empty() {
+                remotes = Some(held);
+                break;
+            }
+            relists += 1;
+            if relists > MAX_RELISTS {
+                bail!(
+                    "fetch: names the listing gave were gone, and the listing was taken \
+                     again {MAX_RELISTS} times"
+                );
+            }
+            after = None;
+        }
+    }
+    if remotes.is_none() {
+        // Nothing was carried, so no ref listing was read after a walk: read it here,
+        // under the same lock, because the refs written from it are one step with it
+        // (`Repository::lock_remote_refs`).
+        let held = repo.lock_remote_refs()?;
+        refs = transport.refs()?;
+        remotes = Some(held);
+    }
+    // The session is done before the maintenance guard is taken: waiting on the
+    // remote must not be part of the critical section a collection pass queues on.
+    // It is inside the ref lock, which only another transfer queues on and which
+    // covers the ref listing being written. Over HTTP the session has nothing to
+    // close; a stdio child is waited for here.
+    transport.finish()?;
+    let Some(held) = remotes.as_ref() else {
+        bail!("fetch: the refs were not read under the lock that writes them");
+    };
+    // Only what this transfer carried may move a ref: see `publish_and_point_at`.
+    let scope = if scoped { branch } else { None };
+    let stale = staging.publish_and_point_at(held, &refs, &anchored, scope, complete)?;
+    // The refs the remote's branch set implies are written: another transfer may read
+    // that branch set and apply it now.
+    drop(remotes);
+    if let Some(bytes) = comments {
+        repo.import_comments(&bytes, true)?;
+    }
+    Ok(FetchTransfer {
+        source,
+        downloaded,
+        stale,
+        scoped,
+        refs,
+    })
+}
+
+use crate::local::copy_tree;
+use crate::local::local_record_exists;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+use crate::transport::RecordListing;
+use crate::transport::Transport;
+use crate::transport::count_listing_page;
+use crate::transport::extend_pending;
+use crate::transport::http::http_fetch;
+use crate::transport::is_http;
+use crate::transport::is_ssh;
+use crate::transport::listed_record_paths;
+use crate::transport::listed_tip;
+use crate::transport::next_listing_cursor;
+use crate::transport::ssh::ssh_fetch;

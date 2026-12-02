@@ -1,0 +1,449 @@
+//! The SSH transport: one `ssh` child process per transfer, its commands on stdin and its
+//! answers on stdout.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use arche_core::pack::encode_bundle;
+use arche_core::protocol::BRANCH_NOT_FOUND;
+use arche_core::{CommitHash, Repository};
+
+pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
+    let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
+    let bundle = build_push_bundle(repo, force)?;
+    let bytes = encode_bundle(&bundle);
+    writeln!(stdin, "BUNDLE {}", bytes.len())?;
+    stdin.write_all(&bytes)?;
+    stdin.flush()?;
+    let Some(line) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push")? else {
+        bail!("ssh push failed: connection closed before response");
+    };
+    if line != "OK" {
+        let error = line.strip_prefix("ERR").map(str::trim).unwrap_or(&line);
+        return Err(push_failure("ssh push failed: ".to_owned(), error));
+    }
+    // As over HTTP: the branch has landed, so this workspace's remote-tracking ref
+    // names it now, before the comments whose failure says nothing about the branch
+    // ([`record_pushed_refs`]).
+    record_pushed_refs(repo, &bundle)?;
+    let comments = repo.export_comments()?;
+    writeln!(stdin, "COMMENTS {}", comments.len())?;
+    stdin.write_all(&comments)?;
+    stdin.flush()?;
+    let Some(header) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push comments")? else {
+        bail!("ssh push comments: connection closed before response");
+    };
+    let len = header
+        .strip_prefix("OK ")
+        .with_context(|| format!("ssh push comments: {header}"))?;
+    let bytes = read_ssh_declared(&mut stdout, len, "ssh push comments")?;
+    // As over HTTP: the answer assigns the ids, and a comment added while the push
+    // was in flight is not in it, so it is merged into the local store rather than
+    // replacing it.
+    repo.import_comments(&bytes, true)?;
+    drop(stdin);
+    let _ = child.wait();
+    Ok(())
+}
+
+/// The record listing of `branch` after `after`, or of every record when it is
+/// `None`, one page at a time.
+///
+/// `PAGELIST` takes the branch (empty for every record) and the cursor, and answers
+/// one page. The first answer is either the page, or which of the two answers that
+/// are not a listing this is: a server that has no such branch says so
+/// ([`BRANCH_NOT_FOUND`]), and a server that does not know `PAGELIST` answers an
+/// unknown command - the one case that falls back to the whole listing, the way
+/// that server has always answered `LIST`. Any other error is the server saying the
+/// listing failed, and following it as a fallback would carry the whole repository
+/// past it.
+fn ssh_record_listing(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    branch: Option<&str>,
+    after: Option<&str>,
+) -> Result<RecordListing> {
+    writeln!(
+        stdin,
+        "PAGELIST\t{}\t{}",
+        branch.unwrap_or_default(),
+        after.unwrap_or_default()
+    )?;
+    stdin.flush()?;
+    let Some(first) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch file list")? else {
+        bail!("ssh fetch: connection closed while reading file list");
+    };
+    if first == format!("ERR {BRANCH_NOT_FOUND}") {
+        return Ok(RecordListing::MissingBranch);
+    }
+    if first.starts_with("ERR unknown command") {
+        // Older server without paged listings.
+        return ssh_record_listing_whole(stdin, stdout, branch);
+    }
+    if first.starts_with("ERR") {
+        bail!("ssh fetch: {first}");
+    }
+    let (listing, next) = read_ssh_page(
+        stdout,
+        Some(&first),
+        MAX_LISTING_BODY,
+        "ssh fetch file list",
+    )?;
+    Ok(RecordListing::Names {
+        listing,
+        next,
+        scoped: branch.is_some(),
+    })
+}
+
+/// The whole record listing, for a server that does not page.
+fn ssh_record_listing_whole(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    branch: Option<&str>,
+) -> Result<RecordListing> {
+    let Some(branch) = branch else {
+        writeln!(stdin, "LIST")?;
+        stdin.flush()?;
+        let listing = read_ssh_file_list(stdout)?;
+        return Ok(RecordListing::Names {
+            listing,
+            next: None,
+            scoped: false,
+        });
+    };
+    writeln!(stdin, "LIST {branch}")?;
+    stdin.flush()?;
+    let Some(first) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch file list")? else {
+        bail!("ssh fetch: connection closed while reading file list");
+    };
+    if first == format!("ERR {BRANCH_NOT_FOUND}") {
+        return Ok(RecordListing::MissingBranch);
+    }
+    if first.starts_with("ERR unknown command") {
+        // Older server without branch-scoped listing.
+        writeln!(stdin, "LIST")?;
+        stdin.flush()?;
+        let listing = read_ssh_file_list(stdout)?;
+        return Ok(RecordListing::Names {
+            listing,
+            next: None,
+            scoped: false,
+        });
+    }
+    if first.starts_with("ERR") {
+        bail!("ssh fetch: {first}");
+    }
+    let listing = read_ssh_file_list_after(stdout, Some(&first))?;
+    Ok(RecordListing::Names {
+        listing,
+        next: None,
+        scoped: true,
+    })
+}
+
+/// Read one page of a stdio listing.
+///
+/// A page ends with `END` on the last of them and `MORE <cursor>` when the listing
+/// goes on, so what the caller gets is the names of this page and where the next
+/// one starts. The names come from the other end, and one page is held before the
+/// first record of it is fetched: one line may not be longer than
+/// [`MAX_LISTED_NAME`] and the page as a whole not larger than `bytes`.
+fn read_ssh_page(
+    stdout: &mut impl BufRead,
+    first: Option<&str>,
+    bytes: usize,
+    what: &str,
+) -> Result<(String, Option<String>)> {
+    let mut listing = String::new();
+    let mut pending_line = first.map(str::to_owned);
+    loop {
+        let line = match pending_line.take() {
+            Some(line) => Some(line),
+            None => read_ssh_line(stdout, MAX_LISTED_NAME, what)?,
+        };
+        let Some(line) = line else {
+            bail!("{what}: connection closed before END");
+        };
+        if line == "END" {
+            return Ok((listing, None));
+        }
+        if let Some(cursor) = line.strip_prefix("MORE ") {
+            return Ok((listing, Some(cursor.to_owned())));
+        }
+        if listing.len() + line.len() + 1 > bytes {
+            bail!("{what}: listing is larger than {bytes} bytes");
+        }
+        listing.push_str(&line);
+        listing.push('\n');
+    }
+}
+
+/// Read a stdio record listing up to its `END`.
+///
+/// This is the whole listing, which is what a server that does not page answers:
+/// one that does is asked page by page ([`read_ssh_page`]).
+pub(crate) fn read_ssh_file_list(stdout: &mut impl BufRead) -> Result<String> {
+    read_ssh_file_list_after(stdout, None)
+}
+
+/// Read a stdio listing to its `END`, with `first` (when given) already read.
+///
+/// One name may not be longer than [`MAX_LISTED_NAME`] and the listing as a whole
+/// not larger than [`MAX_LISTING_BODY`]: the names come from the other end, and the
+/// transfer holds all of them before it fetches the first record.
+fn read_ssh_file_list_after(stdout: &mut impl BufRead, first: Option<&str>) -> Result<String> {
+    read_ssh_listing(stdout, first, MAX_LISTING_BODY, "ssh fetch file list")
+}
+
+/// Read an `END`-terminated stdio listing within `bytes` bytes.
+///
+/// The per-name bound keeps one line from choosing an allocation, and the byte
+/// bound keeps a peer that sends many short names from choosing how much this
+/// process holds - the way [`MAX_LISTING_BODY`] bounds a listing that arrives over
+/// HTTP.
+pub(crate) fn read_ssh_listing(
+    stdout: &mut impl BufRead,
+    first: Option<&str>,
+    bytes: usize,
+    what: &str,
+) -> Result<String> {
+    let mut listing = String::new();
+    let mut pending_line = first.map(str::to_owned);
+    loop {
+        let name = match pending_line.take() {
+            Some(name) => Some(name),
+            None => read_ssh_line(stdout, MAX_LISTED_NAME, what)?,
+        };
+        let Some(name) = name else {
+            bail!("{what}: connection closed before END");
+        };
+        if name == "END" {
+            break;
+        }
+        if listing.len() + name.len() + 1 > bytes {
+            bail!("{what}: listing is larger than {bytes} bytes");
+        }
+        listing.push_str(&name);
+        listing.push('\n');
+    }
+    Ok(listing)
+}
+
+/// The SSH (stdio) side of a transfer.
+///
+/// The session is a child process speaking `REFS` / `PAGELIST` / `GET` / `SOURCE` /
+/// `COMMENTS`; the transfer above asks the same questions over it as over HTTP, and
+/// what differs is only how one answer is encoded.
+struct SshTransport {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl SshTransport {
+    fn connect(url: &str) -> Result<Self> {
+        let (child, stdin, stdout) = ssh_connect(url)?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        })
+    }
+}
+
+impl Transport for SshTransport {
+    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+        {
+            let stdin = self.stdin.as_mut().context("ssh session closed")?;
+            writeln!(stdin, "REFS")?;
+            stdin.flush()?;
+        }
+        // A ref listing is a listing like the record one: the same bounds keep the
+        // other end from choosing how much this process holds for it.
+        let listing = read_ssh_listing(&mut self.stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
+        listed_refs(listing.lines())
+    }
+
+    fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        ssh_record_listing(stdin, stdout, branch, after)
+    }
+
+    fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        let what = format!("ssh fetch {relative}");
+        writeln!(stdin, "GET {relative}")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, &what)? else {
+            bail!("{what}: connection closed before response");
+        };
+        let Some(len) = header.strip_prefix("OK ") else {
+            if header == "ERR record not found" {
+                return Ok(None);
+            }
+            bail!("{what}: {header}");
+        };
+        Ok(Some(read_ssh_declared(stdout, len, &what)?))
+    }
+
+    fn source(&mut self) -> Result<Option<String>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "SOURCE")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch source")? else {
+            bail!("ssh fetch: connection closed before source response");
+        };
+        let len = header
+            .strip_prefix("OK ")
+            .with_context(|| format!("ssh fetch source: {header}"))?;
+        let bytes = read_ssh_declared(stdout, len, "ssh fetch source")?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            String::from_utf8(bytes).context("ssh source URL is not UTF-8")?,
+        ))
+    }
+
+    fn comments(&mut self) -> Result<Option<Vec<u8>>> {
+        let Self { stdin, stdout, .. } = self;
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "COMMENTS")?;
+        stdin.flush()?;
+        let Some(header) = read_ssh_line(stdout, MAX_LISTED_NAME, "ssh fetch comments")? else {
+            bail!("ssh fetch comments: connection closed before response");
+        };
+        let len = header
+            .strip_prefix("OK ")
+            .with_context(|| format!("ssh fetch comments: {header}"))?;
+        Ok(Some(read_ssh_declared(stdout, len, "ssh fetch comments")?))
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        // Closing the session is what lets the child finish; the transfer does not
+        // wait on the other end while it holds the maintenance guard.
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+/// And the entry point every caller uses for an SSH remote.
+pub(crate) fn ssh_fetch(
+    repo: &Repository,
+    url: &str,
+    branch: Option<&str>,
+) -> Result<FetchTransfer> {
+    let mut transport = SshTransport::connect(url)?;
+    fetch_over(repo, branch, &mut transport)
+}
+
+fn ssh_connect(url: &str) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
+    let (authority, port, path) = parse_ssh_url(url)?;
+    let mut command = Command::new("ssh");
+    if let Some(port) = port {
+        command.args(["-p", &port]);
+    }
+    command
+        .arg(authority)
+        .arg("arche")
+        .arg("serve")
+        .arg("--stdio")
+        .arg("--root")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().context("spawn ssh")?;
+    let stdin = child.stdin.take().context("ssh stdin")?;
+    let stdout = child.stdout.take().context("ssh stdout")?;
+    Ok((child, stdin, BufReader::new(stdout)))
+}
+
+fn parse_ssh_url(url: &str) -> Result<(String, Option<String>, String)> {
+    let rest = url.strip_prefix("ssh://").context("invalid ssh url")?;
+    let (authority, path) = rest.split_once('/').context("ssh url has no path")?;
+    if path.is_empty() {
+        bail!("ssh url has an empty path");
+    }
+    let (authority, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+        (host.to_owned(), Some(port.to_owned()))
+    } else {
+        (authority.to_owned(), None)
+    };
+    Ok((authority, port, format!("/{path}")))
+}
+
+use crate::fetch::FetchTransfer;
+use crate::fetch::fetch_over;
+use crate::push::build_push_bundle;
+use crate::push::push_failure;
+use crate::push::record_pushed_refs;
+use crate::transport::MAX_LISTED_NAME;
+use crate::transport::MAX_LISTING_BODY;
+use crate::transport::MAX_RESPONSE_BODY;
+use crate::transport::RecordListing;
+use crate::transport::Transport;
+use crate::transport::http::listed_refs;
+/// Read the body declared by an `OK <len>` line.
+///
+/// `declared` is the other end's number, so it is bounded before it is turned
+/// into an allocation; the device then has to deliver all of it, because the
+/// declared length frames everything the session reads after the body.
+fn read_ssh_declared(stdout: &mut impl Read, declared: &str, what: &str) -> Result<Vec<u8>> {
+    let len: usize = declared
+        .trim()
+        .parse()
+        .with_context(|| format!("{what}: invalid byte count {declared:?}"))?;
+    if len > MAX_RESPONSE_BODY {
+        bail!("{what}: declared {len} bytes, more than {MAX_RESPONSE_BODY}");
+    }
+    let mut bytes = vec![0u8; len];
+    stdout
+        .read_exact(&mut bytes)
+        .with_context(|| format!("{what}: expected {len} bytes"))?;
+    Ok(bytes)
+}
+
+/// Read one line of a stdio listing without letting the other end decide how much
+/// this process holds.
+///
+/// `read_line` grows its buffer until it finds a newline, so a peer that never
+/// sends one - or sends a name of any length - chooses the allocation. The line
+/// is read through the buffer instead, and a line over `limit` is an error: the
+/// stream is out of step and what follows cannot be read as protocol.
+fn read_ssh_line(stdout: &mut impl BufRead, limit: usize, what: &str) -> Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = stdout.fill_buf()?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                bail!("{what}: connection closed inside a line");
+            };
+        }
+        let (take, terminated) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + take > limit {
+            bail!("{what}: line is longer than {limit} bytes");
+        }
+        line.extend_from_slice(&available[..take]);
+        stdout.consume(take);
+        if terminated {
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+    }
+}

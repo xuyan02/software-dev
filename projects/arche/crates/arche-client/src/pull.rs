@@ -1,0 +1,179 @@
+//! Bringing this branch up to date with the remote: the three answers a pull can give.
+
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use arche_core::protocol::read_ref_file;
+use arche_core::snapshot::Snapshot;
+use arche_core::{CommitHash, Repository, SymbolHash};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    Normal,
+    /// The current branch was reset to the remote tip. Local work is preserved
+    /// on `backup`; the caller should reapply it manually and commit.
+    ManualRebase {
+        backup: String,
+        /// Qnames that differ between the common ancestor and the local tip.
+        local_changes: Vec<String>,
+    },
+}
+
+fn local_snapshot_changes(
+    repo: &Repository,
+    local: CommitHash,
+    remote: CommitHash,
+) -> Result<Vec<String>> {
+    let base = repo
+        .common_ancestor(local, remote)?
+        .context("local and remote have no common ancestor")?;
+    let base = Snapshot::from_entries(repo.read_commit(base)?.objects);
+    let local = Snapshot::from_entries(repo.read_commit(local)?.objects);
+    let mut qnames = BTreeSet::new();
+    qnames.extend(base.entries().iter().map(|(qname, _)| *qname));
+    qnames.extend(local.entries().iter().map(|(qname, _)| *qname));
+    let root = SymbolHash::of("root");
+    let mut changes = Vec::new();
+    for qname in qnames {
+        if qname == root || base.get(qname) == local.get(qname) {
+            continue;
+        }
+        changes.push(repo.resolve(qname).unwrap_or_else(|_| qname.to_hex()));
+    }
+    Ok(changes)
+}
+
+pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome> {
+    if manual && !rebase {
+        bail!("--manual requires --rebase");
+    }
+    let head = repo.head_snapshot()?;
+    if repo.index_snapshot()?.as_ref() != &head || repo.worktree_snapshot()?.as_ref() != &head {
+        bail!("index or worktree has local changes; commit or reset first");
+    }
+    let branch = repo.current_branch()?;
+    let progress = Progress::new("pull (fetch)");
+    // The fetch merges the remote comment snapshot instead of installing it, so a
+    // resolve/clear that has not been pushed yet survives the pull, and one another
+    // workspace wrote comes in with it ([`Repository::import_comments`]).
+    //
+    // What follows reads `refs/remotes/origin/<branch>` as the remote's tip, and a
+    // transfer that left the branch where it was has not read one: the ref is then the
+    // value an earlier transfer wrote, and "equal to the local head", "ancestor of it"
+    // and "descendant of it" all decide about a commit the remote is not at any more
+    // ([`transfer_carrying`]).
+    transfer_carrying(repo, &branch, "pull")?;
+    progress.set_phase("pull (rebase)");
+    let local_head = read_ref_file(repo.dir(), &format!("refs/heads/{branch}"))?;
+    let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
+        // A new local branch has no remote counterpart yet; the later push
+        // creates it.
+        return Ok(PullOutcome::Normal);
+    };
+    if local_head == remote_head {
+        return Ok(PullOutcome::Normal);
+    }
+    if rebase {
+        if manual {
+            if repo.is_ancestor(remote_head, local_head)? {
+                return Ok(PullOutcome::Normal);
+            }
+            if repo.is_ancestor(local_head, remote_head)? {
+                repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+                repo.adopt_commit(remote_head)?;
+                return Ok(PullOutcome::Normal);
+            }
+            let seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default();
+            let local_changes = local_snapshot_changes(repo, local_head, remote_head)?;
+            let backup = format!("rebase-backup/{branch}-{seconds}");
+            repo.branch_create(&backup)?;
+            repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+            repo.adopt_commit(remote_head)?;
+            repack_quiet(repo, "manual rebase");
+            return Ok(PullOutcome::ManualRebase {
+                backup,
+                local_changes,
+            });
+        }
+        repo.rebase_onto(remote_head)?;
+        repack_quiet(repo, "pull --rebase");
+        return Ok(PullOutcome::Normal);
+    }
+    if repo.is_ancestor(remote_head, local_head)? {
+        // Local has commits the remote does not have yet. Keep them; a later
+        // push will fast-forward the remote.
+        return Ok(PullOutcome::Normal);
+    }
+    if !repo.is_ancestor(local_head, remote_head)? {
+        bail!(
+            "local branch {branch} and origin/{branch} have diverged; \
+             rebase or reset before pulling"
+        );
+    }
+    repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+    repo.adopt_commit(remote_head)?;
+    Ok(PullOutcome::Normal)
+}
+
+/// Fetch and move the current branch to the remote tip, discarding the local
+/// branch commit, index and worktree.
+///
+/// "The remote does not have this branch" is an answer, not a failed read: the
+/// fetch drops the remote-tracking ref of every branch the remote's ref listing no
+/// longer names (`prune_remote_refs`), because Foundry deletes a branch after
+/// every merge, so a `pull --discard` on such a branch finds no
+/// `refs/remotes/origin/<branch>` at all. There is then no remote state to discard
+/// the local branch for - the branch exists only here - so nothing is moved, and the
+/// answer says which branch it was and that it is the remote that does not have it.
+///
+/// Reading the ref as one that must exist would instead fail after `fetch` already
+/// changed the repository, with an error that says a ref is missing and not that
+/// the branch is gone.
+///
+/// That answer is still a failure and not a second kind of success: the exit code of
+/// `arche pull --discard` is how its caller knows the workspace is at the remote again
+/// (`agent-runtime::arche_prepare::pull_before_work` runs it as the last resort for a
+/// workspace `pull --rebase` could not bring there), and a command that exits 0 after
+/// doing nothing hands it a workspace that is still on the local branch commit, index
+/// and worktree changes. The caller is the one that can decide what to do with "the
+/// remote does not have the branch" - create it again or report it - so it is told,
+/// rather than being told the discard happened.
+///
+/// "The remote names this branch, and the transfer did not carry it" is a third
+/// answer, and the one that has to be told apart: a ref is only pointed at a tip the
+/// transfer carried from a listing computed from that tip
+/// (`FetchStaging::publish_and_point_at`), so a branch that moved under the
+/// transfer, and every branch of a transfer that lost a record, leave
+/// `refs/remotes/origin/<branch>` at the value an earlier transfer wrote
+/// (`FetchTransfer::stale`). Resetting the local branch, index and worktree to that
+/// value would throw the local commits away and land on a commit the remote is not
+/// at any more, without saying anything - so this command fails instead, and says
+/// what to run again. Nothing in the repository is moved before that decision.
+///
+/// The transfer is also scoped to this branch (`transfer_carrying`): a discard
+/// reads one ref and moves one branch, so a listing of every record - whose
+/// `complete` answers for the repository rather than for this branch, and whose walk
+/// carries branches this command does not touch - would both judge it by the wrong
+/// listing and make one branch's reset pay for the whole repository.
+pub fn pull_discard(repo: &Repository) -> Result<()> {
+    let branch = repo.current_branch()?;
+    transfer_carrying(repo, &branch, "pull --discard")?;
+    let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
+        bail!(
+            "pull --discard: the remote does not have branch {branch}, so there is no remote \
+             tip to reset to; the local branch, index and worktree are unchanged"
+        );
+    };
+    repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+    repo.adopt_commit(remote_head)?;
+    repack_quiet(repo, "pull --discard");
+    Ok(())
+}
+
+use crate::fetch::transfer_carrying;
+use crate::local::repack_quiet;
+use crate::progress::Progress;

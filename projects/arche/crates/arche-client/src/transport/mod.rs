@@ -1,0 +1,272 @@
+//! What a transport is: the two steps that talk to the other end - one page of a
+//! listing, one record - and the encoding rules both transports share.
+//!
+//! The transfer above them (`crate::fetch::fetch_over`) walks the listing, decides what
+//! to carry, publishes and points the refs, and asks a transport only for those two steps,
+//! so a protocol cannot grow a second copy of the rules that decide what a transfer does.
+//! A transport is `http` or `ssh`; what is here is what both of them answer with: how a
+//! page is counted and cut, how a listing names its records, and the bounds on what one
+//! answer may cost.
+
+use std::collections::{HashSet, VecDeque};
+
+use anyhow::{Result, bail};
+use arche_core::CommitHash;
+use arche_core::protocol::{encode_query_value, valid_record_path};
+
+pub(crate) mod http;
+pub(crate) mod ssh;
+
+/// How many pages one record listing may have.
+///
+/// A page is bounded, but how many of them a listing has is the remote's answer as
+/// well: the transfer asks for the page the last one named, so a remote that keeps
+/// answering "there is more" - an older version, a third-party implementation of
+/// `?after=`/`PAGELIST`, a buggy `serve` - would otherwise decide how long a
+/// `fetch`, `pull` or `clone` runs, and the transfer would never return. Like
+/// [`MAX_RELISTS`], the budget is not a limit on the repositories a remote may
+/// hold: a page carries up to `LISTING_PAGE_BYTES` of names, so this many pages is
+/// far more names than a repository of records has, and it is only reached by a
+/// remote that does not end its listing.
+pub(crate) const MAX_LISTING_PAGES: usize = 1024;
+
+/// The largest body the client accepts from the other end.
+///
+/// Every framed answer declares its length - `OK <len>` on stdio, a
+/// `Content-Length` over HTTP - and that length belongs to the other end: a
+/// server whose framing is buggy, an older version, a proxy that rewrites a
+/// response or a corrupted stream can name an amount unrelated to the bytes that
+/// follow. The declared number must not become an allocation before it is
+/// bounded: over-allocating either waits for bytes that never come, or fails the
+/// allocation, and an allocation failure in Rust aborts the process - no error is
+/// returned, so `FetchStaging::drop` never runs and the staging area and its
+/// lease stay behind until a later `sweep_incoming`.
+///
+/// The limit is the one the server puts on a request body
+/// (`MAX_REQUEST_BODY`), because one push bundle is the largest thing the two
+/// sides exchange.
+pub(crate) const MAX_RESPONSE_BODY: usize = 128 * 1024 * 1024;
+
+/// Most bytes one record or branch name in a listing may occupy.
+///
+/// A recorded name is a hash and a fanout directory - under a hundred bytes - and
+/// a branch name is bounded by [`validate_branch_name`] and the ref path it
+/// becomes. The limit is what keeps one line from deciding how much memory the
+/// client holds while it reads a listing; a longer line is a peer that is not
+/// speaking the protocol, not a name to carry.
+pub(crate) const MAX_LISTED_NAME: usize = 4 * 1024;
+
+/// Most bytes one listing answer may carry.
+///
+/// A listing names every record the remote can serve, so how long it is belongs to
+/// the remote's repository: a clone of a big repository lists more names than a
+/// small one. This is therefore not a limit on the repositories a remote may hold -
+/// a server answers one page of a listing at a time, each bounded by
+/// [`arche_core::protocol::LISTING_PAGE_BYTES`], and the transfer fetches the
+/// records of a page before asking for the next. What is bounded here is one
+/// answer: a page, or the whole listing from a server that does not page.
+///
+/// The answer comes from the other end, and this process holds it before it fetches
+/// the first record of it, so an answer over this is refused instead of being read
+/// into memory - an allocation failure in Rust aborts, no error is returned, and
+/// [`FetchStaging::drop`] never runs.
+pub(crate) const MAX_LISTING_BODY: usize = 64 * 1024 * 1024;
+
+/// Most bytes the remote's source URL may occupy.
+pub(crate) const MAX_SOURCE_BODY: usize = 64 * 1024;
+
+/// Most bytes of the answer that reports a failed request that the client keeps.
+///
+/// The body of a non-2xx answer is the other end's text: it is kept only for the
+/// message the caller reads (a failed push reports it, and looks in it for the answer
+/// about a branch that changed). It is bounded like every other body read here, because
+/// a body read without a bound runs to EOF and the peer would decide how much this
+/// process holds - an allocation failure in Rust aborts, which for a push is a process
+/// that dies after the ref update was already sent.
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Count one page against the pages one listing may have.
+///
+/// Running out of the budget is a failed transfer, as with [`MAX_RELISTS`]: a
+/// remote that does not end its listing is one this transfer cannot finish, and a
+/// transfer that stopped reading pages would end "successfully" with refs it was
+/// supposed to move left where they were.
+pub(crate) fn count_listing_page(pages: &mut usize) -> Result<()> {
+    *pages += 1;
+    if *pages > MAX_LISTING_PAGES {
+        bail!("fetch: the listing did not end after {MAX_LISTING_PAGES} pages");
+    }
+    Ok(())
+}
+
+/// Where the next page of a listing starts, checked against the page just read.
+///
+/// The cursor is the remote's name for a place in its listing, and a listing is
+/// sorted: the next cursor has to be past the one the page was asked with, or the
+/// page names nothing new and the transfer would ask for it again for ever. A page
+/// whose cursor does not move is therefore a peer that is not ending its listing,
+/// and the transfer fails instead of following it. See [`MAX_LISTING_PAGES`].
+pub(crate) fn next_listing_cursor(
+    after: Option<&str>,
+    next: Option<String>,
+) -> Result<Option<String>> {
+    let Some(cursor) = next else {
+        return Ok(None);
+    };
+    if let Some(after) = after
+        && cursor.as_str() <= after
+    {
+        bail!(
+            "fetch: the remote answered the page after {after:?} with the cursor {cursor:?}, \
+             which is not past it"
+        );
+    }
+    Ok(Some(cursor))
+}
+
+/// The tip a ref listing names for `branch`, or `None` when it does not name the
+/// branch at all.
+pub(crate) fn listed_tip(refs: &[(String, CommitHash)], branch: &str) -> Option<CommitHash> {
+    refs.iter()
+        .find(|(listed, _)| listed.as_str() == branch)
+        .map(|(_, hash)| *hash)
+}
+
+/// Add the names of a listing page to what the transfer still has to fetch.
+///
+/// A name that reached this queue once in the page is never queued twice from it,
+/// so a server that lists the same record twice in one page cannot make one
+/// transfer fetch it twice; a name that does not reach into a record tree is
+/// dropped, as in [`listed_record_paths`], because the remote chose it. A listing
+/// is sorted and a page names the names after the cursor it was asked for, so a
+/// name at or before `after` is one this transfer has already passed - fetched, or
+/// decided it has it - and is dropped as well: a page that repeats the names of an
+/// earlier page cannot make the transfer download them again. What is left is the
+/// names of one page - bounded because the page that brought them is bounded - and
+/// one name may not be longer than [`MAX_LISTED_NAME`].
+pub(crate) fn extend_pending<'a>(
+    pending: &mut VecDeque<String>,
+    seen: &mut HashSet<String>,
+    names: impl IntoIterator<Item = &'a str>,
+    after: Option<&str>,
+) -> Result<()> {
+    for name in names {
+        if !valid_record_path(name) {
+            continue;
+        }
+        if name.len() > MAX_LISTED_NAME {
+            bail!("remote listed a record name longer than {MAX_LISTED_NAME} bytes");
+        }
+        if let Some(after) = after
+            && name <= after
+        {
+            continue;
+        }
+        if seen.insert(name.to_owned()) {
+            pending.push_back(name.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The record paths a listing names, in the order the remote listed them.
+///
+/// Every name in a listing is both the URL of a record and the path that record
+/// is written to, so a name that does not reach into one of the record trees is
+/// dropped rather than fetched or written: a transfer stages inside `.arche`, and
+/// a `..` in a name would otherwise let the other end choose the file a fetch
+/// overwrites - a ref, a table, `config`, or anything outside the repository.
+pub(crate) fn listed_record_paths(listing: &str) -> impl Iterator<Item = &str> {
+    listing
+        .lines()
+        .map(str::trim)
+        .filter(|relative| valid_record_path(relative))
+}
+
+/// What a record listing request came back with.
+pub(crate) enum RecordListing {
+    /// The names of one page of the listing, where the next page starts, and
+    /// whether the listing covered a single branch.
+    Names {
+        listing: String,
+        next: Option<String>,
+        scoped: bool,
+    },
+    /// The remote does not have that branch: there is nothing of it to carry.
+    MissingBranch,
+}
+
+/// The path of one page of the record listing, or of every record without
+/// `branch`.
+///
+/// The branch name is the one value here that the user chose, and `&`, `=`, `#`
+/// and `%` are all legal in one while meaning something in a URL: concatenated
+/// into `?branch=`, `a&b` asks about the branch `a`, `feat#x` sends everything
+/// after `#` as a fragment the server never reads, and `100%` is not a valid
+/// encoding at all. The name is therefore percent-encoded
+/// ([`arche_core::protocol::encode_query_value`]) and decoded by the server, so a
+/// listing is about the branch that was asked for. The cursor needs no encoding:
+/// it is a record name the remote itself put in the listing (a path of hex under
+/// `objects/`, `symbols/` or `commits/`), and sending it as it came keeps a server
+/// that reads `?after=` verbatim working.
+pub(crate) fn listing_path(base: &str, branch: Option<&str>, after: Option<&str>) -> String {
+    let cursor = after.unwrap_or_default();
+    match branch {
+        Some(branch) => format!(
+            "{base}/files?branch={}&after={cursor}",
+            encode_query_value(branch)
+        ),
+        None => format!("{base}/files?after={cursor}"),
+    }
+}
+
+/// What a transfer asks a transport for.
+///
+/// One `fetch` is read the refs, read a listing page by page, carry the records a
+/// page names, read the refs again to see whether a branch moved under the walk,
+/// read the source URL and the comment store, then publish the staged records and
+/// point the refs. Only two of those steps talk to the other end - a page of the
+/// listing, and one record - so those are what a transport provides, and everything
+/// above them is [`fetch_over`].
+///
+/// The two protocols used to carry their own copy of the whole transfer: the paging
+/// rules, the re-list budget, the "branch moved under the walk" restart and the
+/// "gone, and a fresh listing still names it" judgement were written once over HTTP
+/// and once over stdio, line for line. A rule fixed in one of them stayed broken in
+/// the other, and neither copy could be read as "the rule".
+pub(crate) trait Transport {
+    /// The refs the remote names right now.
+    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>>;
+
+    /// The record listing of `branch` after `after`, or of every record when
+    /// `branch` is `None`, one page at a time.
+    fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing>;
+
+    /// The bytes of one record, or `None` when the remote answers that it does not
+    /// have that name.
+    ///
+    /// The two "not here" answers are the transport's: a `404` over HTTP and
+    /// `ERR record not found` on stdio. Anything else is an error, because a
+    /// transfer that read a failed request as "the name is gone" would drop the
+    /// records it carried.
+    fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>>;
+
+    /// The source URL the remote records for the repository, if any.
+    fn source(&mut self) -> Result<Option<String>>;
+
+    /// The remote's comment store, if it has one.
+    fn comments(&mut self) -> Result<Option<Vec<u8>>>;
+
+    /// End the session, before the records are published.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn is_http(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+pub(crate) fn is_ssh(url: &str) -> bool {
+    url.starts_with("ssh://")
+}
