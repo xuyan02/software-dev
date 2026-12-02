@@ -1458,8 +1458,14 @@ remote-tracking ref 指着一个不是远端当前 tip 的提交（或根本没�
 新建分支再 push——所以它把本次没带回来的每个分支各自再取一次（按分支的清单，上限
 `MAX_RELISTS`；仍然带不回来就报错并说明是这次传输没带回来，而不是让调用方从一条旧 ref 推断
 远端状态）。按分支取只列这个分支到得了的记录，代价是这个分支而不是整仓，正是全量清单不按
-ref 重取要保住的东西；对端若没有按分支的清单（更老的版本，只会回全量清单），重取就等于把
-全量清单再走一遍，于是 `fetch` 只保留本次结果，不再逐分支重取。`pull` 与 `pull --discard`
+ref 重取要保住的东西。对端若没有按分支的清单（更老的版本，只会回全量清单），那它就没有
+「某个分支」的答案：补的是它唯一会给的答案——把全量清单再走一遍，一次回答这一次留在原处的
+全部（而不是每个分支各走一遍，那才是全量清单不按 ref 重取要避免的代价），同样按
+`MAX_RELISTS` 计；走完仍然留在原处就报错并把这些分支逐个点名。`clone` 用的是同一套补齐
+（`take_every_branch`）：建仓的分支被带回来之后，其余没被带回来的分支同样在把仓库建在这些
+ref 之上以前补齐——新目录里没有 `refs/remotes/origin/<branch>`、也不在本地分支里，与「远端
+没有这个分支」再也分不开，`arche checkout <branch>` 会把一个远端确实有的分支说成不存在，
+而 clone 已经结束，没有别的传输会纠正它。`pull` 与 `pull --discard`
 在把 ref 当成远端 tip 之前做同一件事（`transfer_carrying`）：`pull` 否则会在本地 head 恰好
 等于那条旧 ref 时报「已同步」、或 fast-forward / rebase 到一个远端已经不在的提交上，
 `pull --discard` 否则会把本地分支、index 和 worktree 重置过去。`pull --discard` 的传输本身
@@ -1482,10 +1488,12 @@ ref 清单同时也是「远端还有哪些分支」的唯一来源：远端删�
 仍然存在的分支，永远修不上。因此读取 ref 清单的传输会把清单不再列出的分支的 remote-tracking
 ref 删掉（`prune_remote_refs`，HTTP、SSH、本地传输同一规则）；之后下一次 `pull` 把该分支
 当作「远端没有」，`push` 以 expected 为空重新创建它。`pull --discard` 对这样的分支没有可回到
-的远程 tip：命令成功返回并说明是哪个分支，本地分支、index 和 worktree 保持不变
-（`DiscardOutcome::NoRemoteBranch`），而不是把「ref 不存在」当成读失败。（「ref 存在，但这次
-传输没有把它指向远端 tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
-`pull --discard` 失败，而不是重置到旧值。）
+的远程 tip：命令失败并说明是哪个分支、本地分支、index 和 worktree 保持不变（而不是把「ref
+不存在」当成读失败，也不是退出码 0 却什么都没做——退出码是它唯一的调用方
+`agent-runtime` 的准备阶段用来判断「工作区已经回到远端」的通道，一个什么都没做的成功会让
+准备阶段把一份 pull 不下来的工作区交给 agent）。（「ref 存在，但这次传输没有把它指向远端
+tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下 `pull --discard` 同样失败，
+而不是重置到旧值。）
 
 查询串里的值按百分号编码传输：分支名里 `&`、`=`、`#`、`%` 都是合法字符（
 `validate_branch_name` 不拒绝它们），直接拼进 `?branch=` 会让请求问到另一个分支、

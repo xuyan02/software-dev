@@ -156,10 +156,12 @@ struct FetchTransfer {
     /// earlier transfer saw it, and nothing on disk says so: this is how it says so.
     /// A caller that reads the ref as the remote's current tip has to look here
     /// first, because it cannot tell a ref this transfer wrote from one an earlier
-    /// transfer left: [`transfer_carrying`] takes the branch again until the ref is
-    /// the remote's own (which is what [`fetch`], [`pull`] and [`pull_discard`] ask
-    /// for before they decide anything), and [`clone_from`] asks again instead of
-    /// building a repository around refs the remote no longer names.
+    /// transfer left: [`take_every_branch`] takes every branch a transfer left again
+    /// until each ref is the remote's own (which is what [`fetch`] and [`clone_from`]
+    /// ask for before anything reads the refs they wrote), [`transfer_carrying`] does
+    /// the same for the one branch [`pull`] and [`pull_discard`] decide on, and a
+    /// branch that is still left after that is an error naming it rather than a ref
+    /// for someone else to read.
     ///
     /// The branches the remote no longer lists are not here: their remote-tracking
     /// refs are dropped ([`prune_remote_refs`]), which is an answer about the remote
@@ -174,9 +176,11 @@ struct FetchTransfer {
     /// that answers the branch-scoped request with the listing of every record - one
     /// older than branch-scoped listing - has no such answer, and taking it again for
     /// each branch a transfer left would read every record name of the remote once per
-    /// branch, which is the walk [`listing_branch_moved`] keeps out of a transfer. A
-    /// local remote copies the record trees instead of reading any listing and leaves
-    /// nothing behind, so the flag says nothing about it.
+    /// branch, which is the walk [`listing_branch_moved`] keeps out of a transfer. What
+    /// is taken again there is that walk, once for every branch left rather than once
+    /// per branch ([`take_every_branch`]), so the flag also says which of the two walks
+    /// the caller may take. A local remote copies the record trees instead of reading
+    /// any listing and leaves nothing behind, so the flag says nothing about it.
     scoped: bool,
 }
 
@@ -414,9 +418,8 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
 /// callers read as the remote: `agent-runtime` prepares a Foundry task by testing
 /// whether `refs/remotes/origin/<branch>` exists, and [`pull`] and [`pull_discard`]
 /// take its value as the tip to rebase onto or reset to. So this is where the answer is
-/// completed - every branch the transfer left is taken again on its own
-/// ([`transfer_carrying`]) - and a branch that keeps moving under its own listing is an
-/// error here rather than a ref for someone else to read.
+/// completed ([`take_every_branch`]) - and a branch that keeps moving under its own
+/// listing is an error here rather than a ref for someone else to read.
 ///
 /// Taking it again per branch, and not once for the repository, is what keeps the walk
 /// from being paid for twice: a branch-scoped listing names the records that branch
@@ -425,29 +428,75 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
 pub fn fetch(repo: &Repository) -> Result<()> {
     let _progress = Progress::new("fetch");
     let transfer = fetch_with_comment_policy(repo, false, None)?;
-    // The walk is not taken again for the whole listing here: the listing of every
-    // record is computed from the record trees, so a branch that merely moved took none
-    // of its names away, and taking it again would read every record name of the remote
-    // for one branch. What is taken again is the branch.
-    for branch in transfer.stale {
+    take_every_branch(repo, false, "fetch", transfer.stale)
+}
+
+/// Complete a transfer's refs: take every branch it left until its remote-tracking ref
+/// names the remote's tip, and name the branch that cannot be read.
+///
+/// A transfer points a ref only at a tip it carried from a listing computed from that
+/// tip ([`FetchStaging::publish_and_point_at`]), so the branches in
+/// [`FetchTransfer::stale`] are exactly the ones whose `refs/remotes/origin/<branch>`
+/// does not name the remote: a branch that moved under the walk, and every branch of a
+/// transfer that lost a record. Whoever reads such a ref - `agent-runtime` prepares a
+/// Foundry task by testing whether that file exists at all, [`pull`] rebases onto its
+/// value, [`pull_discard`] resets to it, and [`clone_from`] builds a repository around
+/// it - reads the remote as an earlier transfer saw it, and nothing on disk says so. The
+/// answer is therefore completed here, before any of them decides anything, rather than
+/// handed on.
+///
+/// What is taken again is the branch, not the listing of every record: the listing of
+/// every record is computed from the record trees, so a branch that merely moved took
+/// none of its names away, and re-reading it would cost every record name of the remote
+/// (see [`listing_branch_moved`]). A remote that has no branch-scoped listing has no
+/// per-branch answer at all - it answers the request with the listing of every record,
+/// which is the question a whole fetch already asked - so what is taken again there is
+/// that listing, once for every branch left and bounded by [`MAX_RELISTS`], and one walk
+/// answers for all of them at once.
+///
+/// A branch still left after that is an error naming it. Both states it would otherwise
+/// be read as - a ref an earlier transfer wrote, or no ref at all - say something about
+/// the remote that this client did not read: [`pull`] would rebase onto it,
+/// [`pull_discard`] would reset to it, and `agent-runtime` would decide the remote does
+/// not have the branch. None of that is worth a retry that hides which branch it is.
+fn take_every_branch(
+    repo: &Repository,
+    preserve_local_comments: bool,
+    what: &str,
+    mut left: Vec<String>,
+) -> Result<()> {
+    // How many times the listing of every record was taken again: a remote without a
+    // branch-scoped listing answers every request with it, so it is bounded like the
+    // other re-listings of a transfer ([`MAX_RELISTS`]) rather than per branch.
+    let mut walks = 0;
+    while let Some(branch) = left.first().cloned() {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let again = fetch_with_comment_policy(repo, false, Some(&branch))?;
-            // A server that answers the branch-scoped request with the listing of every
-            // record has no per-branch answer at all: reading that walk again for each
-            // branch the transfer left would cost every record name of the remote once
-            // per branch, which is exactly what the listing of every record is not to be
-            // read for ([`listing_branch_moved`]). The refs it left are left as they are,
-            // and the next fetch reads its whole listing again.
+            let again = fetch_with_comment_policy(repo, preserve_local_comments, Some(&branch))?;
             if !again.scoped {
-                return Ok(());
+                // The remote answered the branch-scoped request with the listing of
+                // every record: what came back answers for every branch the transfer
+                // left, and taking it again for each of them would read every record
+                // name of the remote once per branch.
+                walks += 1;
+                if again.stale.is_empty() {
+                    return Ok(());
+                }
+                if walks > MAX_RELISTS {
+                    return Err(branches_not_carried(what, &again.stale));
+                }
+                left = again.stale;
+                break;
             }
+            // A branch-scoped transfer names only the branch it was taken for, so what
+            // it left is the answer for that branch and no other.
             if !again.stale.iter().any(|left| left == &branch) {
+                left.remove(0);
                 break;
             }
             if attempts > MAX_RELISTS {
-                return Err(branch_not_carried("fetch", &branch));
+                return Err(branch_not_carried(what, &branch));
             }
         }
     }
@@ -515,6 +564,24 @@ fn branch_not_carried(what: &str, branch: &str) -> anyhow::Error {
         "{what}: the transfer did not carry origin/{branch} although the remote names \
          it: the branch moved under every transfer taken for it, and the ref it would \
          read is not the remote's tip; run it again"
+    )
+}
+
+/// The same answer for the branches a remote that lists every record left together.
+///
+/// Such a remote answers for all of them in one walk ([`take_every_branch`]), so it is
+/// the walk that ran out and not one branch: naming every branch it left says what is
+/// still not the remote here, and the refs of the ones it did point are the remote's.
+fn branches_not_carried(what: &str, branches: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: the transfer did not carry {} although the remote names them: the refs \
+         moved under every transfer taken for them, and the refs it would read are not \
+         the remote's tips; run it again",
+        branches
+            .iter()
+            .map(|branch| format!("origin/{branch}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -683,16 +750,6 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
     Ok(PullOutcome::Normal)
 }
 
-/// What `pull --discard` did, so the caller can say it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscardOutcome {
-    /// The local branch, index and worktree were reset to the remote tip.
-    Reset,
-    /// The remote does not have this branch, so there is no remote tip to reset
-    /// to and the local branch was left as it is.
-    NoRemoteBranch,
-}
-
 /// Fetch and move the current branch to the remote tip, discarding the local
 /// branch commit, index and worktree.
 ///
@@ -701,11 +758,21 @@ pub enum DiscardOutcome {
 /// longer names ([`prune_remote_refs`]), because Foundry deletes a branch after
 /// every merge, so a `pull --discard` on such a branch finds no
 /// `refs/remotes/origin/<branch>` at all. There is then no remote state to discard
-/// the local branch for - the branch exists only here - so nothing is moved and the
-/// caller is told which branch it was ([`DiscardOutcome::NoRemoteBranch`]).
+/// the local branch for - the branch exists only here - so nothing is moved, and the
+/// answer says which branch it was and that it is the remote that does not have it.
+///
 /// Reading the ref as one that must exist would instead fail after `fetch` already
 /// changed the repository, with an error that says a ref is missing and not that
 /// the branch is gone.
+///
+/// That answer is still a failure and not a second kind of success: the exit code of
+/// `arche pull --discard` is how its caller knows the workspace is at the remote again
+/// (`agent-runtime::arche_prepare::pull_before_work` runs it as the last resort for a
+/// workspace `pull --rebase` could not bring there), and a command that exits 0 after
+/// doing nothing hands it a workspace that is still on the local branch commit, index
+/// and worktree changes. The caller is the one that can decide what to do with "the
+/// remote does not have the branch" - create it again or report it - so it is told,
+/// rather than being told the discard happened.
 ///
 /// "The remote names this branch, and the transfer did not carry it" is a third
 /// answer, and the one that has to be told apart: a ref is only pointed at a tip the
@@ -723,16 +790,19 @@ pub enum DiscardOutcome {
 /// `complete` answers for the repository rather than for this branch, and whose walk
 /// carries branches this command does not touch - would both judge it by the wrong
 /// listing and make one branch's reset pay for the whole repository.
-pub fn pull_discard(repo: &Repository) -> Result<DiscardOutcome> {
+pub fn pull_discard(repo: &Repository) -> Result<()> {
     let branch = repo.current_branch()?;
     transfer_carrying(repo, false, &branch, "pull --discard")?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
-        return Ok(DiscardOutcome::NoRemoteBranch);
+        bail!(
+            "pull --discard: the remote does not have branch {branch}, so there is no remote \
+             tip to reset to; the local branch, index and worktree are unchanged"
+        );
     };
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.adopt_commit(remote_head)?;
     repack_quiet(repo, "pull --discard");
-    Ok(DiscardOutcome::Reset)
+    Ok(())
 }
 
 pub fn clone_from(
@@ -751,14 +821,14 @@ pub fn clone_from(
         // that are not the remote's is worse than a transfer taken again. Bounded
         // like the transfer's own re-listings ([`MAX_RELISTS`]).
         let mut attempts = 0;
-        let (branch, hash, branches) = loop {
+        let branch = loop {
             attempts += 1;
             let transfer = if is_http(remote_path) {
                 http_fetch(&repo, remote_path, false, None)?
             } else {
                 ssh_fetch(&repo, remote_path, false, None)?
             };
-            if let Some(source) = transfer.source {
+            if let Some(source) = transfer.source.clone() {
                 repo.set_source_url(&source)?;
             }
             let branches = repo.remote_branches()?;
@@ -766,11 +836,21 @@ pub fn clone_from(
                 Some(branch) => branches
                     .iter()
                     .find(|(name, _)| name == branch)
-                    .map(|(name, hash)| (name.clone(), *hash)),
-                None => branches.first().map(|(name, hash)| (name.clone(), *hash)),
+                    .map(|(name, _)| name.clone()),
+                None => branches.first().map(|(name, _)| name.clone()),
             };
-            if let Some((wanted, hash)) = wanted {
-                break (wanted, hash, branches);
+            if let Some(wanted) = wanted {
+                // The transfer is the listing of every record, so it named every
+                // branch the remote has and pointed a ref only at the ones it carried.
+                // The others are taken again here, before this repository is built
+                // around those refs: a branch left behind has no
+                // `refs/remotes/origin/<branch>` and is not in `remote_branches`, and
+                // nothing in a fresh directory tells that apart from a branch the
+                // remote does not have - a `checkout` of it would then say "branch
+                // <name> does not exist" about a branch the remote has, and only
+                // another `arche fetch` would correct it.
+                take_every_branch(&repo, false, "clone", transfer.stale)?;
+                break wanted;
             }
             if transfer.stale.is_empty() || attempts > MAX_RELISTS {
                 // Nothing was left behind, so the remote really does not have it;
@@ -789,6 +869,19 @@ pub fn clone_from(
                     None => bail!("remote has no branches"),
                 }
             }
+        };
+        // The branches the refs name now, after the transfers completed them: every one
+        // of them is the remote's tip, which is what the local branches are pointed at.
+        let branches = repo.remote_branches()?;
+        let Some(hash) = branches
+            .iter()
+            .find(|(name, _)| name == &branch)
+            .map(|(_, hash)| *hash)
+        else {
+            bail!(
+                "clone: the remote stopped naming branch {branch} while the clone ran; \
+                 run `arche clone` again"
+            );
         };
         // Repository::init creates a bootstrap main branch. Point every local
         // branch at the remote commit so a subsequent push does not send a
@@ -1036,12 +1129,13 @@ fn branch_named_by_the_remote(branch: Option<&str>, refs: &[(String, CommitHash)
 /// branch-scoped walk whose branch moved under it ([`listing_branch_moved`]), which
 /// then ends without pointing a ref rather than failing - a branch another client is
 /// pushing to is a normal state of a shared repository, not an unreadable answer -
-/// and the branch-scoped transfers a caller takes on its own behalf: the ones
-/// [`clone_from`] takes while the branch it is to be built around was left where it
-/// was, and the ones [`transfer_carrying`] takes for the branch a caller is about to
-/// read a ref for ([`FetchTransfer::stale`]). Those callers are the only place that
-/// can ask again, because they are the ones that know which branch their answer is
-/// about.
+/// and the transfers a caller takes on its own behalf: the ones [`clone_from`] takes
+/// while the branch it is to be built around was left where it was, the ones
+/// [`take_every_branch`] takes for every branch a transfer left (per branch, and per
+/// walk of the listing of every record when the remote has no branch-scoped one), and
+/// the ones [`transfer_carrying`] takes for the branch a caller is about to read a ref
+/// for ([`FetchTransfer::stale`]). Those callers are the only place that can ask
+/// again, because they are the ones that know which branch their answer is about.
 const MAX_RELISTS: usize = 4;
 
 /// How many pages one record listing may have.

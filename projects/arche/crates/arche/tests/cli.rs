@@ -1767,9 +1767,10 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
 /// remote tip to discard the local branch to. `fetch` drops the remote-tracking ref
 /// of a branch the remote no longer lists, so that ref being absent is the answer
 /// "the remote does not have this branch", not a failed read: `pull --discard` says
-/// which branch that was and leaves the local branch alone, instead of failing with
-/// "ref ... is not in this repository" after the fetch already changed the
-/// repository.
+/// which branch that was instead of failing with "ref ... is not in this repository"
+/// after the fetch already changed the repository - and it fails, because nothing was
+/// discarded. The exit code is what its caller in the prepare stage reads as "the
+/// workspace is at the remote again", and it is not here.
 #[test]
 fn pull_discard_on_a_branch_the_remote_deleted_keeps_the_local_branch() {
     let server = TempDir::new().unwrap();
@@ -1818,11 +1819,18 @@ fn pull_discard_on_a_branch_the_remote_deleted_keeps_the_local_branch() {
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
-        stdout.contains("does not have branch feature"),
-        "a pull --discard of a deleted branch said nothing about it: {stdout}"
+        !output.status.success(),
+        "a pull --discard that discarded nothing reported success: {output:?}"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("does not have branch feature"),
+        "a pull --discard of a deleted branch did not say which branch it was: {stderr}"
+    );
+    assert!(
+        stderr.contains("unchanged"),
+        "a pull --discard of a deleted branch did not say nothing was moved: {stderr}"
     );
     assert_eq!(
         fs::read_to_string(client_repo.join(".arche/refs/heads/feature")).unwrap(),

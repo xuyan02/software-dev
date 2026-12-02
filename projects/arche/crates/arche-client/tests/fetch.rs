@@ -2297,3 +2297,292 @@ fn pull_discard_does_not_reset_to_a_tip_the_transfer_did_not_carry() {
         "a discard of one branch listed every record of the repository: {pages:?}"
     );
 }
+
+/// A server older than branch-scoped listing - it answers `?branch=` with `404` and no
+/// body, and every listing request with a page of the listing of every record - whose ref
+/// listing moves on with every page it serves.
+///
+/// `states` is what its refs name, in order: the first is what they name before the first
+/// page of a walk, and every page served moves them to the next state (the last one
+/// stays). The counter names the branch of every first page of the listing of every
+/// record the stub was asked for, which for this server is always `None`: the walk it
+/// answers is the whole repository's.
+fn whole_listing_moving_remote(
+    states: Vec<Vec<(String, CommitHash)>>,
+    listing: Vec<String>,
+    served: BTreeMap<String, Vec<u8>>,
+) -> (SocketAddr, Arc<Mutex<Vec<Option<String>>>>) {
+    let state = Arc::new(Mutex::new(0usize));
+    let first_pages: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_first_pages = Arc::clone(&first_pages);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let state = Arc::clone(&state);
+            let first_pages = Arc::clone(&remote_first_pages);
+            let states = states.clone();
+            let listing = listing.clone();
+            let served = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let cursor = path
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or_default()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .filter(|after| !after.is_empty())
+                    .map(str::to_owned);
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    let index = (*state.lock().unwrap()).min(states.len() - 1);
+                    let mut body = String::new();
+                    for (branch, hash) in &states[index] {
+                        body.push_str(&format!("{branch}\t{}\n", hash.0.to_hex()));
+                    }
+                    ("200 OK", body.into_bytes())
+                } else if path.contains("/files?branch=") {
+                    // Older than branch-scoped listing: the path is unknown, and the
+                    // body is the one a `404` about a branch does not have.
+                    ("404 Not Found", Vec::new())
+                } else if route.ends_with("/files") {
+                    if cursor.is_none() {
+                        first_pages.lock().unwrap().push(None);
+                        // The push lands while the first page of this walk is being read.
+                        let mut index = state.lock().unwrap();
+                        *index = (*index + 1).min(states.len() - 1);
+                    }
+                    let (page, _) = arche_core::protocol::listing_page(
+                        listing.iter().map(String::as_str),
+                        cursor.as_deref(),
+                        4096,
+                    );
+                    ("200 OK", page.into_bytes())
+                } else if let Some(relative) = route.split("/files/").nth(1) {
+                    match served.get(relative) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, first_pages)
+}
+
+/// A remote that only answers with the listing of every record - one older than
+/// branch-scoped listing - gives no per-branch answer, and the fetch used to stop there:
+/// the walk it took for the first branch it left returned `Ok` and the branches behind
+/// that one were never taken again at all, so they kept the value an earlier transfer wrote
+/// (or had no ref at all). Both are read as the remote by `agent-runtime`, which prepares a
+/// Foundry task by testing whether `refs/remotes/origin/<branch>` exists: a ref left behind
+/// says the remote is at that commit, and no ref says the remote does not have the branch.
+///
+/// The listing of every record is still not walked once for each branch: one walk answers
+/// for every branch left, so what is taken again is that walk, bounded like the transfer's
+/// own re-listings. Here `b` moves under the first walk and `c` under the second, so both
+/// are left behind at some point and the walk taken for one of them answers for the other.
+#[test]
+fn a_fetch_completes_the_refs_from_the_whole_listing_a_server_without_a_branch_scope_has() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-b").unwrap();
+    origin.add_all().unwrap();
+    let b_before = origin.commit_index("b before", false).unwrap();
+    origin.create_technical_system("on-b-again").unwrap();
+    origin.add_all().unwrap();
+    let b_after = origin.commit_index("b after", false).unwrap();
+    origin.branch_create("c").unwrap();
+    origin.checkout("c", false).unwrap();
+    origin.create_technical_system("on-c").unwrap();
+    origin.add_all().unwrap();
+    let c_before = origin.commit_index("c before", false).unwrap();
+    origin.create_technical_system("on-c-again").unwrap();
+    origin.add_all().unwrap();
+    let c_after = origin.commit_index("c after", false).unwrap();
+
+    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
+    listing.extend(origin.branch_record_files("c").unwrap().unwrap());
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+
+    let (address, first_pages) = whole_listing_moving_remote(
+        vec![
+            vec![("b".to_owned(), b_before), ("c".to_owned(), c_before)],
+            // `b` is pushed to while the first walk reads.
+            vec![("b".to_owned(), b_after), ("c".to_owned(), c_before)],
+            // `c` is pushed to while the walk taken for `b` reads.
+            vec![("b".to_owned(), b_after), ("c".to_owned(), c_after)],
+        ],
+        listing,
+        served,
+    );
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    repo.set_ref("refs/remotes/origin/b", b_before).unwrap();
+    repo.set_ref("refs/remotes/origin/c", c_before).unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        vec![None, None, None],
+        "the fetch did not take the listing of every record again for the branches the \
+         walks left, or asked for a branch the server cannot answer for"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/b").unwrap(),
+        Some(b_after),
+        "a branch that moved under the first walk was left at the value an earlier \
+         transfer wrote"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/c").unwrap(),
+        Some(c_after),
+        "a branch that moved under the walk taken for another branch was left at the \
+         value an earlier transfer wrote"
+    );
+}
+
+/// The same server, with a branch that moves under every walk of the listing of every
+/// record. One walk answers for every branch, so the budget is walks and not branches, and
+/// when it is spent the fetch says which branches are still not the remote instead of
+/// returning success with refs an earlier transfer wrote. A ref left at the old value is
+/// read by `agent-runtime` as "the remote is at this commit", and one never written as
+/// "the remote does not have the branch".
+#[test]
+fn a_fetch_names_the_branches_a_server_without_a_branch_scope_keeps_moving() {
+    let states: Vec<Vec<(String, CommitHash)>> = (0..7)
+        .map(|index| {
+            vec![(
+                "other".to_owned(),
+                CommitHash(Hash32::sha256(
+                    format!("pushed while reading {index}").as_bytes(),
+                )),
+            )]
+        })
+        .collect();
+    let (address, first_pages) = whole_listing_moving_remote(states, Vec::new(), BTreeMap::new());
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::fetch(&repo).expect_err("a branch that never stopped moving");
+
+    assert!(
+        format!("{error:#}").contains("did not carry origin/other"),
+        "the fetch did not name the branch it could not read: {error:#}"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        None,
+        "a ref was pointed at a tip no transfer carried"
+    );
+    assert_eq!(
+        first_pages.lock().unwrap().len(),
+        6,
+        "the walk of the listing of every record was not taken again within its budget"
+    );
+}
+
+/// A clone asks until the branch it is to be built around is here, and the branches the
+/// transfer left were dropped at that point: they then had no
+/// `refs/remotes/origin/<branch>`, were not in `remote_branches`, and got no local branch,
+/// so `arche checkout <branch>` said "branch <branch> does not exist" about a branch the
+/// remote has - and a clone, unlike a fetch, is over: nothing corrects it afterwards.
+///
+/// Every branch the first transfer left is taken again on its own (its listing, not the
+/// whole repository's) before the local branches are written, so the repository is built
+/// around the remote's refs and not around a subset of them.
+#[test]
+fn a_clone_carries_every_branch_the_first_transfer_left() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    origin.branch_create("other").unwrap();
+    origin.checkout("other", false).unwrap();
+    origin.create_technical_system("on-other").unwrap();
+    origin.add_all().unwrap();
+    let other = origin.commit_index("on other", false).unwrap();
+    // The commit `other` is pushed to while the clone reads.
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let moved = origin.commit_index("pushed later", false).unwrap();
+
+    let mut listing = origin.branch_record_files("main").unwrap().unwrap();
+    listing.extend(origin.branch_record_files("other").unwrap().unwrap());
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let scoped = BTreeMap::from([(
+        "other".to_owned(),
+        origin.branch_record_files("other").unwrap().unwrap(),
+    )]);
+    let (address, first_pages) = moving_remote(
+        vec![("main".to_owned(), main), ("other".to_owned(), other)],
+        vec![("main".to_owned(), main), ("other".to_owned(), moved)],
+        listing,
+        scoped,
+        served,
+    );
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let dir = temp.path().join("clone");
+
+    let repo = arche_client::clone_from(&url, &dir, Some("main")).unwrap();
+
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        vec![None, Some("other".to_owned())],
+        "the branch the transfer left was not taken again on its own"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        Some(moved),
+        "a branch the first transfer left got no remote-tracking ref"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/heads/other").unwrap(),
+        Some(moved),
+        "a branch the first transfer left got no local branch"
+    );
+    assert_eq!(repo.head_commit().unwrap(), main);
+}

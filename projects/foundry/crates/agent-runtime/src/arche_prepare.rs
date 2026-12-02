@@ -347,6 +347,13 @@ async fn run_ok(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, 
 /// Prepared workspaces are disposable. If pulling fails, take the remote
 /// branch as-is and discard the local branch commit, index and worktree
 /// changes.
+///
+/// Each command reports with its exit code, and one exit code means one thing: the
+/// workspace is at the remote. `arche pull --discard` fails instead of exiting 0 when
+/// the remote no longer has the branch (Foundry deletes a branch after every merge), so
+/// a discard that moved nothing is not taken here for a workspace that was reset - the
+/// preparation fails and says the remote does not have the branch, and running it again
+/// recomputes `remote_exists` and takes the branch to be created.
 async fn pull_before_work(shell: &Arc<dyn Shell>, arche_workspace: &str) -> Result<(), NodeError> {
     let output = arche(shell, arche_workspace, "pull --rebase".to_owned()).await?;
     if output.exit_code == Some(0) {

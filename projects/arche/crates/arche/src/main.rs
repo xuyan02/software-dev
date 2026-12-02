@@ -850,20 +850,10 @@ fn main() -> Result<()> {
                 if rebase || manual {
                     bail!("--discard cannot be combined with --rebase or --manual");
                 }
-                if arche_client::pull_discard(&repo)?
-                    == arche_client::DiscardOutcome::NoRemoteBranch
-                {
-                    // The fetch dropped the remote-tracking ref because the remote
-                    // no longer lists the branch (Foundry deletes one after every
-                    // merge). There is nothing to reset this branch to, and saying
-                    // so is what keeps `--discard` from looking like it discarded
-                    // something.
-                    println!(
-                        "the remote does not have branch {}; nothing to discard to and the \
-                         local branch is unchanged",
-                        repo.current_branch()?
-                    );
-                }
+                // One exit code, one answer: the command fails when the remote does not
+                // have this branch, because nothing was discarded in that case (see
+                // `arche_client::pull_discard`).
+                arche_client::pull_discard(&repo)?;
             } else {
                 let outcome = arche_client::pull(&repo, rebase, manual)?;
                 if let arche_client::PullOutcome::ManualRebase {
