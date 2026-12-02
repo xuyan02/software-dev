@@ -1008,19 +1008,58 @@ impl Reachable {
 /// on it says whether the claim still has an owner. See [`Initialisation`].
 const INITIALISATION_LEASE: &str = "init.lock";
 
-/// Whether `dir` holds what a finished initialisation leaves.
+/// What a `.arche` that is already there holds for an initialisation.
 ///
-/// A completed initialisation ends with the bootstrap commit - the head ref that
-/// names it - and the two snapshot tables published after it, so every filled
-/// `.arche` has at least one of the three. A claim killed before that commit has
-/// none, which is what makes the two apart. All three are looked at so that a
-/// damaged repository is never mistaken for a claim: a repository that lost its
-/// head ref still has its tables, and one that lost a table still has its head,
-/// and neither is something an initialisation may take over.
-fn holds_a_repository(dir: &Path) -> bool {
-    if dir.join("index").is_file() || dir.join("worktree").is_file() {
-        return true;
+/// A finished build ends with the bootstrap commit - the head ref that names what
+/// it wrote - and the two snapshot tables published after it, and only then does
+/// it take its lease down ([`Initialisation::fill`]). That order is what makes the
+/// lease the evidence a kill cannot fake: a directory that still carries its lease
+/// and does not hold all three is an initialisation that never finished, whichever
+/// of the three it was writing when the process ended. It is also why a kill
+/// between the commit and the tables - head ref and objects written, `index` and
+/// `worktree` still missing - does not have to be confused with a repository: a
+/// build that got that far had not taken its lease down yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occupancy {
+    /// The repository a finished initialisation left: head ref, `index` and
+    /// `worktree`, nothing a killed build leaves behind. Filling it again would take
+    /// its history with it, whether or not a lease file outlived the build that
+    /// failed to remove it.
+    Repository,
+    /// The leftover of an initialisation that never finished. Its lease is the
+    /// marker; a directory with nothing in it at all - a kill between `create_dir`
+    /// and the lease - has no history to lose and is filled the same way.
+    Unfinished,
+    /// A repository that lost part of what a finished build publishes - a head ref
+    /// or a snapshot table - after that build took its lease down. Nothing says it
+    /// is a claim, so no initialisation may fill it: what is gone is not the
+    /// leftover of a build but damage to a repository.
+    Damaged,
+}
+
+fn occupancy(dir: &Path) -> Occupancy {
+    let head = head_ref(dir);
+    let index = dir.join("index").is_file();
+    let worktree = dir.join("worktree").is_file();
+    if head && index && worktree {
+        return Occupancy::Repository;
     }
+    if dir.join(INITIALISATION_LEASE).is_file() {
+        // The build takes its lease down after the tables, so a lease that is
+        // still here is a build that never got that far.
+        return Occupancy::Unfinished;
+    }
+    if head || index || worktree {
+        Occupancy::Damaged
+    } else {
+        // Nothing at all, and no lease to say why: nothing to lose either, so a
+        // rerun may fill it.
+        Occupancy::Unfinished
+    }
+}
+
+/// Whether `dir` names a branch head, the first thing a finished build publishes.
+fn head_ref(dir: &Path) -> bool {
     let Ok(text) = fs::read_to_string(dir.join("HEAD")) else {
         return false;
     };
@@ -1028,6 +1067,11 @@ fn holds_a_repository(dir: &Path) -> bool {
         return false;
     };
     dir.join("refs/heads").join(branch).is_file()
+}
+
+/// Whether an `.arche` that is already there is a claim an initialisation may fill.
+fn is_claim(dir: &Path) -> bool {
+    dir.is_dir() && occupancy(dir) == Occupancy::Unfinished
 }
 
 /// The `.arche` directory an initialisation made, while that initialisation may
@@ -1052,13 +1096,14 @@ fn holds_a_repository(dir: &Path) -> bool {
 ///
 /// The lease is also what makes a claim its process never came back for
 /// recognisable: it is an operating-system lock, so the kernel releases it when the
-/// process ends, however it ends. A `.arche` whose lease is free and which holds
-/// nothing a finished build leaves ([`holds_a_repository`]) is therefore a claim
-/// that was never filled - an initialisation killed (`SIGKILL`, an out-of-memory
-/// kill, a stopped container) between its claim and its bootstrap commit - and
-/// [`Self::claim`] fills it again, which is the rerun the caller is asked for.
-/// [`Repository::open`] reports the same directory as an unfinished initialisation
-/// instead of failing on a head that was never written.
+/// process ends, however it ends. A `.arche` whose lease is free and which is not
+/// a finished repository ([`occupancy`]) is therefore a claim that was never filled.
+/// That is what an initialisation killed (`SIGKILL`, an out-of-memory kill, a
+/// stopped container) at any point of [`Self::fill`] leaves, the window between its
+/// bootstrap commit and the two tables included, and [`Self::claim`] fills it again:
+/// the rerun the caller is asked for. [`Repository::open`] reports the same
+/// directory as an unfinished initialisation instead of failing on a head that was
+/// never written.
 struct Initialisation {
     /// The `.arche` directory this initialisation claimed.
     dir: PathBuf,
@@ -1074,10 +1119,16 @@ impl Initialisation {
     ///
     /// A directory that is already there is taken over only as the one thing that
     /// is nobody's: a claim whose lease is free - the process that held it is gone -
-    /// and which holds nothing a finished initialisation leaves
-    /// ([`holds_a_repository`]), which is what a killed initialisation leaves. A
-    /// repository is answered `Ok(None)` and not touched, and so is a claim another
-    /// initialisation is still holding.
+    /// and which never became a repository ([`occupancy`]), which is what a killed
+    /// initialisation leaves. A repository is answered `Ok(None)` and not touched,
+    /// and so is a claim another initialisation is still holding.
+    ///
+    /// The directory is looked at before anything is written in it, so a repository
+    /// this initialisation is not going to fill answers `already exists` even when it
+    /// cannot be written - a read-only checkout, a shared mirror - instead of failing
+    /// to open a lease next to a store nobody was going to change. The look is
+    /// repeated once the lease is held, because the initialisation that was filling
+    /// the directory may have finished in between.
     fn claim(root: &Path) -> Result<Option<Self>> {
         let dir = root.join(ARCHE_DIR);
         let lease_path = dir.join(INITIALISATION_LEASE);
@@ -1086,9 +1137,9 @@ impl Initialisation {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(error) => return Err(error).with_context(|| format!("create {}", dir.display())),
         };
-        if !made && !dir.is_dir() {
-            // The name is taken by something that is not a directory at all: not a
-            // claim an initialisation may fill, and not a repository either.
+        if !made && !is_claim(&dir) {
+            // Either a repository this claim may not fill, or something that is not
+            // a directory at all.
             return Ok(None);
         }
         let leased = lease_path.is_file();
@@ -1106,7 +1157,9 @@ impl Initialisation {
                 return Err(error);
             }
         };
-        if !made && holds_a_repository(&dir) {
+        if !made && !is_claim(&dir) {
+            // The owner gave the directory up as a repository while this claim was
+            // waiting for the lease.
             drop(lease);
             if !leased {
                 // The lease file is this attempt's; it does not belong in a
@@ -1151,9 +1204,11 @@ impl Initialisation {
             remote_url: None,
         };
         repo.bootstrap()?;
-        // The directory is a repository now, not a claim on one: the lease goes, and
-        // a claim that holds what a finished build leaves is a repository to every
-        // later initialisation even if this removal fails.
+        // The build is finished, and the directory is a repository from here on: the
+        // bootstrap commit and both tables are published, which is what
+        // [`occupancy`] reads as a repository even if removing the lease below fails.
+        // The lease is taken down only after that, so a kill anywhere earlier leaves
+        // a directory that carries it and stays a claim.
         self.finished = true;
         let _ = fs::remove_file(dir.join(INITIALISATION_LEASE));
         Ok(repo)
@@ -1206,10 +1261,12 @@ impl Repository {
     /// directory that a rerun cannot get past.
     ///
     /// The one `.arche` an initialisation does take over is the leftover of an
-    /// initialisation that was killed before its bootstrap commit: its lease is free
-    /// (the kernel released it with the process) and it holds nothing a finished
-    /// build leaves, so it is nobody's repository. Filling it again is the rerun the
-    /// killed command's caller is asked for; see [`Initialisation`].
+    /// initialisation that was killed before it finished: its lease is free (the
+    /// kernel released it with the process) and it is not a finished repository
+    /// ([`occupancy`]), so it is nobody's repository - whether the kill came before
+    /// its bootstrap commit or between that commit and the tables published after it.
+    /// Filling it again is the rerun the killed command's caller is asked for; see
+    /// [`Initialisation`].
     pub fn init_claiming(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Option<Self>> {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)
@@ -1228,9 +1285,12 @@ impl Repository {
         }
         // An initialisation that was killed leaves the `.arche` it claimed but never
         // filled, and opening that as a repository reports a head that was never
-        // written from every command. Say what the directory is once, here: rerunning
-        // the initialisation fills it (`Initialisation::claim`).
-        if !holds_a_repository(&dir) {
+        // written from every command - or reads the tables it never published as
+        // empty. Say what the directory is once, here: rerunning the initialisation
+        // fills it (`Initialisation::claim`). A repository that lost part of itself
+        // is opened as before - it is not a claim, and the commands that need what is
+        // gone say so.
+        if is_claim(&dir) {
             bail!(
                 "{} holds an initialisation that never finished; run arche init or arche clone there again",
                 root.display()
@@ -4813,6 +4873,13 @@ impl Repository {
     }
 
     /// Import a remote comment snapshot. Returns the merged store.
+    ///
+    /// `remote_authoritative` is true when the snapshot is the server's answer to
+    /// a push (its id assignment is the one to keep) and false when it is another
+    /// repository's store being merged in. A push writes its answer back with this
+    /// call rather than replacing the table: a comment added while the request was
+    /// in flight is not in that answer, and a whole-table replacement would drop it
+    /// from both sides. The merge keeps it, so a later push sends it.
     pub fn import_comments(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         self.comments.merge(bytes, remote_authoritative)
     }
@@ -4820,11 +4887,6 @@ impl Repository {
     /// Import remote comments while keeping every local comment unchanged.
     pub fn import_comments_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         self.comments.merge_preserving_local(bytes)
-    }
-
-    /// Replace the comment store with an authoritative server snapshot.
-    pub fn replace_comments(&self, bytes: &[u8]) -> Result<Vec<Comment>> {
-        self.comments.replace(bytes)
     }
 
     pub fn concept_mkdir(&self, qname_text: &str) -> Result<(SymbolHash, ObjectHash)> {
@@ -8775,6 +8837,71 @@ mod tests {
         assert!(Repository::init(temp.path()).is_ok());
     }
 
+    /// The window a claim has to cover does not end at the bootstrap commit:
+    /// `bootstrap` publishes that commit first and the two snapshot tables after it,
+    /// so a kill in between leaves a directory holding a head ref, the objects the
+    /// commit names and no tables. It is still a claim - the build takes its lease
+    /// down only after the tables - so the rerun fills it instead of answering
+    /// `already exists`, and opening it says what it is instead of reading the
+    /// missing tables as an empty repository.
+    #[test]
+    fn a_claim_killed_after_the_bootstrap_commit_is_filled_by_the_rerun() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(ARCHE_DIR);
+        let repo = Repository::init(temp.path()).unwrap();
+        drop(repo);
+        // What the kill leaves: the commit and its objects are published, the tables
+        // are not, and the lease is still there with nobody holding it.
+        fs::remove_file(dir.join("index")).unwrap();
+        fs::remove_file(dir.join("worktree")).unwrap();
+        fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+
+        let error = Repository::open(temp.path()).expect_err("a half-published build was opened");
+        assert!(
+            format!("{error:#}").contains("never finished"),
+            "the leftover of a half-published build was reported as something else: {error:#}"
+        );
+
+        let repo = Repository::init(temp.path()).expect("the rerun the leftover asks for");
+        assert!(repo.head_commit().is_ok(), "the rerun left no head");
+        assert!(
+            !repo.index_snapshot().unwrap().is_empty(),
+            "the rerun left the tables unpublished"
+        );
+        assert!(
+            !dir.join(INITIALISATION_LEASE).exists(),
+            "a finished initialisation left its lease behind"
+        );
+        assert!(Repository::open(temp.path()).is_ok());
+    }
+
+    /// `arche init` in a directory that already holds a repository is answered
+    /// `already exists` whatever state that repository is in, and it writes nothing to
+    /// find that out: a read-only checkout - the source of a local `arche clone`, a
+    /// shared mirror - has no lease to take and no `init.lock` to create, so a claim
+    /// that looked only after locking would answer with the lock file's error instead
+    /// of the repository's answer.
+    #[test]
+    fn a_repository_that_cannot_be_written_is_answered_already_exists() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        drop(repo);
+        // What a lease this process cannot open looks like: the ordering is the point,
+        // nothing may try to open it in a repository at all.
+        fs::create_dir(temp.path().join(ARCHE_DIR).join(INITIALISATION_LEASE)).unwrap();
+
+        let error = Repository::init(temp.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists"),
+            "a repository was not answered `already exists`: {error:#}"
+        );
+        assert!(
+            !format!("{error:#}").contains("lock"),
+            "a claim wrote into a repository it may not fill: {error:#}"
+        );
+        assert!(Repository::open(temp.path()).is_ok());
+    }
+
     /// A claim another initialisation still holds is not taken over: the lease says
     /// the directory has an owner, and that owner is filling it right now.
     #[test]
@@ -8798,10 +8925,9 @@ mod tests {
         );
     }
 
-    /// A repository is not a claim, even when its head cannot be read: the tables
-    /// the build published are enough to tell the two apart, and an initialisation
-    /// that filled a repository whose head ref is gone would take its history with
-    /// it.
+    /// A repository whose head ref is gone still has the tables its build published
+    /// and no lease: that is damage to a repository, not the leftover of a build, and
+    /// an initialisation that filled it would take its history with it.
     #[test]
     fn a_repository_whose_head_ref_is_gone_is_not_taken_over() {
         let temp = TempDir::new().unwrap();

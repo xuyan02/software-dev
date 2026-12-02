@@ -407,8 +407,12 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         let head = repo.head_commit()?;
         let expected = remote.ref_hash(&name)?;
         remote.update_ref_checked(&name, expected, head, force)?;
+        // The answer is the remote's store after the merge, and the ids in it are
+        // the ones the remote assigned. It is merged rather than installed: a comment
+        // added here while the push was in flight is not in that answer and has to
+        // survive (see `Repository::import_comments`).
         let merged = remote.import_comments(&repo.export_comments()?, false)?;
-        repo.replace_comments(&merged)?;
+        repo.import_comments(&merged, true)?;
         repack_quiet(&remote, "local push");
     }
     repack_quiet(repo, "push");
@@ -1147,7 +1151,10 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     if !comments.status().is_success() {
         bail!("push comments: HTTP {}", comments.status());
     }
-    repo.replace_comments(&read_http_body(comments, "push comments")?)?;
+    // The server's answer assigns the ids; merging it keeps a comment added while
+    // the push was in flight, which the whole-table replacement this used to be
+    // would have dropped from both sides.
+    repo.import_comments(&read_http_body(comments, "push comments")?, true)?;
     Ok(())
 }
 
@@ -2049,7 +2056,10 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         .strip_prefix("OK ")
         .with_context(|| format!("ssh push comments: {header}"))?;
     let bytes = read_ssh_declared(&mut stdout, len, "ssh push comments")?;
-    repo.replace_comments(&bytes)?;
+    // As over HTTP: the answer assigns the ids, and a comment added while the push
+    // was in flight is not in it, so it is merged into the local store rather than
+    // replacing it.
+    repo.import_comments(&bytes, true)?;
     drop(stdin);
     let _ = child.wait();
     Ok(())

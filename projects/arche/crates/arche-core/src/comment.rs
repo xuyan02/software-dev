@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::codec::{Reader, Writer};
-use crate::util::write_atomic;
+use crate::util::{lock_file, lock_path, write_atomic};
 
 const COMMENT_MAGIC: &[u8; 4] = b"CMT1";
 const COMMENT_VERSION: u8 = 5;
@@ -35,40 +35,53 @@ pub struct Comment {
     pub deleted: bool,
 }
 
+/// The comment store of one repository.
+///
+/// `.arche/comments` is published whole (`write_atomic`), so a reader always sees
+/// a complete table but a change is a `load` → modify → `save` sequence that is
+/// only correct when no other change interleaves: two writers that each read
+/// before the other published theirs both write a table computed from the same
+/// state, so the later one drops what the earlier one added, and both hand out
+/// the same `next_id` - two comments under one id, of which `resolve` can only
+/// reach the first. Every change therefore goes through [`Self::update`], which
+/// holds the store's writer lock around the whole sequence; reads do not take it,
+/// because a published table is always complete.
 #[derive(Debug, Clone)]
 pub struct CommentStore {
     path: PathBuf,
+    lock: PathBuf,
     tmp: PathBuf,
 }
 
 impl CommentStore {
     pub fn new(dir: &Path, tmp: PathBuf) -> Self {
+        let path = dir.join("comments");
         Self {
-            path: dir.join("comments"),
+            lock: lock_path(&path),
+            path,
             tmp,
         }
     }
 
     pub fn add(&self, branch: &str, target: &str, body: &str, created_by: &str) -> Result<Comment> {
-        let mut comments = self.load()?;
-        let id = next_id(&comments);
         let now = now();
-        let comment = Comment {
-            id,
-            branch: branch.to_owned(),
-            target: target.to_owned(),
-            body: body.to_owned(),
-            conclusion: String::new(),
-            resolved_by: String::new(),
-            resolved: false,
-            created_by: created_by.to_owned(),
-            created_at: now,
-            updated_at: now,
-            deleted: false,
-        };
-        comments.push(comment.clone());
-        self.save(&comments)?;
-        Ok(comment)
+        self.update(|comments| {
+            let comment = Comment {
+                id: next_id(comments),
+                branch: branch.to_owned(),
+                target: target.to_owned(),
+                body: body.to_owned(),
+                conclusion: String::new(),
+                resolved_by: String::new(),
+                resolved: false,
+                created_by: created_by.to_owned(),
+                created_at: now,
+                updated_at: now,
+                deleted: false,
+            };
+            comments.push(comment.clone());
+            Ok(comment)
+        })
     }
 
     pub fn list(
@@ -119,22 +132,22 @@ impl CommentStore {
     /// Remove comments for one target on a branch, or every comment on the
     /// branch when `target` is `None`.
     pub fn clear(&self, branch: &str, target: Option<&str>) -> Result<usize> {
-        let mut comments = self.load()?;
         let now = now();
-        let mut cleared = 0;
-        for comment in &mut comments {
-            if comment.deleted
-                || !comment_on_branch(comment, branch)
-                || target.is_some_and(|target| comment.target != target)
-            {
-                continue;
+        self.update(|comments| {
+            let mut cleared = 0;
+            for comment in comments.iter_mut() {
+                if comment.deleted
+                    || !comment_on_branch(comment, branch)
+                    || target.is_some_and(|target| comment.target != target)
+                {
+                    continue;
+                }
+                comment.deleted = true;
+                comment.updated_at = now;
+                cleared += 1;
             }
-            comment.deleted = true;
-            comment.updated_at = now;
-            cleared += 1;
-        }
-        self.save(&comments)?;
-        Ok(cleared)
+            Ok(cleared)
+        })
     }
 
     pub fn resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
@@ -146,31 +159,23 @@ impl CommentStore {
         if agent.is_empty() {
             bail!("comment resolver agent must not be empty");
         }
-        let mut comments = self.load()?;
-        let comment = comments
-            .iter_mut()
-            .find(|comment| comment.id == id)
-            .with_context(|| format!("comment {id} not found"))?;
-        comment.resolved = true;
-        comment.conclusion = conclusion.to_owned();
-        comment.resolved_by = agent.to_owned();
-        comment.updated_at = now();
-        let comment = comment.clone();
-        self.save(&comments)?;
-        Ok(comment)
+        let now = now();
+        self.update(|comments| {
+            let comment = comments
+                .iter_mut()
+                .find(|comment| comment.id == id)
+                .with_context(|| format!("comment {id} not found"))?;
+            comment.resolved = true;
+            comment.conclusion = conclusion.to_owned();
+            comment.resolved_by = agent.to_owned();
+            comment.updated_at = now;
+            Ok(comment.clone())
+        })
     }
 
     /// Serialize every branch's comments for transfer.
     pub fn export(&self) -> Result<Vec<u8>> {
         Ok(encode_comments(&self.load()?))
-    }
-
-    /// Replace the local store with a complete remote snapshot. Used after a
-    /// push, when the server returns the authoritative id assignment.
-    pub fn replace(&self, bytes: &[u8]) -> Result<Vec<Comment>> {
-        let comments = decode_comments(bytes)?;
-        self.save(&comments)?;
-        Ok(comments)
     }
 
     /// Merge a remote comment snapshot into the local store and return the
@@ -203,26 +208,42 @@ impl CommentStore {
         remote_authoritative: bool,
     ) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
-        let mut store = MergeStore::new(self.load()?);
-        for mut remote in incoming {
-            match store.find_same(&remote) {
-                Some(position) if duplicates == Duplicate::KeepLocal => continue,
-                Some(position) => store.remove(position),
-                None => {}
-            }
-            if let Some(position) = store.find_id(remote.id) {
-                if remote_authoritative {
-                    let id = store.next_id();
-                    store.renumber(position, id);
-                } else {
-                    remote.id = store.next_id();
+        self.update(|comments| {
+            let mut store = MergeStore::new(std::mem::take(comments));
+            for mut remote in incoming {
+                match store.find_same(&remote) {
+                    Some(position) if duplicates == Duplicate::KeepLocal => continue,
+                    Some(position) => store.remove(position),
+                    None => {}
                 }
+                if let Some(position) = store.find_id(remote.id) {
+                    if remote_authoritative {
+                        let id = store.next_id();
+                        store.renumber(position, id);
+                    } else {
+                        remote.id = store.next_id();
+                    }
+                }
+                store.push(remote);
             }
-            store.push(remote);
-        }
-        let comments = store.into_comments();
+            *comments = store.into_comments();
+            Ok(encode_comments(comments))
+        })
+    }
+
+    /// Change the store: `load`, `change`, `save`, with the writer lock held for
+    /// the whole sequence.
+    ///
+    /// This is the only place `.arche/comments` is written, so a change cannot be
+    /// computed from a table another change has already replaced, and `next_id`
+    /// cannot be handed to two comments. Reads (`load`) skip the lock: a published
+    /// table is complete, and a missing writer lock is not a reason to refuse a read.
+    fn update<T>(&self, change: impl FnOnce(&mut Vec<Comment>) -> Result<T>) -> Result<T> {
+        let _writing = lock_file(&self.lock)?;
+        let mut comments = self.load()?;
+        let outcome = change(&mut comments)?;
         self.save(&comments)?;
-        Ok(encode_comments(&comments))
+        Ok(outcome)
     }
 
     fn load(&self) -> Result<Vec<Comment>> {
@@ -678,6 +699,78 @@ mod tests {
                 "local {local:?} incoming {incoming:?}"
             );
         }
+    }
+
+    /// Every change to the store is a read-modify-write of one whole file, so
+    /// two changes that each read before the other published theirs would publish
+    /// two tables computed from the same state: the later one drops the comment the
+    /// earlier added, and both hand out the same `next_id`, leaving two comments
+    /// under one id. The writer lock is what makes each change one step, so every
+    /// add is in the table and every id is used once.
+    #[test]
+    fn concurrent_adds_keep_every_comment_and_every_id() {
+        let temp = TempDir::new().unwrap();
+        let tmp = temp.path().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let dir = temp.path().to_path_buf();
+                let tmp = tmp.clone();
+                std::thread::spawn(move || {
+                    // A store per thread, as a process per `arche comment add` would:
+                    // they share nothing but the files.
+                    let store = CommentStore::new(&dir, tmp);
+                    for index in 0..10 {
+                        store
+                            .add(
+                                "main",
+                                "technical/app",
+                                &format!("{writer}-{index}"),
+                                "reviewer",
+                            )
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let comments = store(&temp).load().unwrap();
+        assert_eq!(comments.len(), 40, "a concurrent add lost a comment");
+        let ids: std::collections::BTreeSet<u64> =
+            comments.iter().map(|comment| comment.id).collect();
+        assert_eq!(ids.len(), 40, "two comments were given the same id");
+    }
+
+    /// A push answers with the remote store, and a comment added while the request
+    /// was in flight is not in that answer. Writing the answer back is therefore a
+    /// merge, not a replacement of the table: a replacement would drop that comment
+    /// from both sides.
+    #[test]
+    fn an_answer_written_back_keeps_a_comment_added_meanwhile() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let pushed = store
+            .add("main", "technical/app", "before the push", "reviewer")
+            .unwrap();
+        // What the server answers: the store it merged the push into.
+        let answer = encode_comments(&[pushed]);
+        // A comment added while that request was in flight.
+        let meanwhile = store
+            .add("main", "technical/app", "during the push", "reviewer")
+            .unwrap();
+
+        store.merge(&answer, true).unwrap();
+
+        let comments = store.load().unwrap();
+        assert!(
+            comments
+                .iter()
+                .any(|comment| comment.id == meanwhile.id && comment.body == "during the push"),
+            "the answer dropped a comment added while the push was in flight: {comments:?}"
+        );
     }
 
     #[test]
