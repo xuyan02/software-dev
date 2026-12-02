@@ -2857,6 +2857,51 @@ fn a_clone_carries_every_branch_the_first_transfer_left() {
     assert_eq!(repo.head_commit().unwrap(), main);
 }
 
+/// The local-path transport carries every branch the remote repository has, as the others
+/// do after a transfer that carried every name: the copy brings every record tree, so a
+/// branch the remote has is one this clone can name. A branch left out here is one
+/// `arche checkout <branch>` says does not exist (it starts from
+/// `refs/remotes/origin/<branch>`), and one an agent's preparation reads as "the remote has
+/// no such branch" - and answers by creating it on the current commit, which the remote
+/// then refuses as a non-fast-forward.
+#[test]
+fn a_local_clone_carries_every_branch_the_remote_has() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main = origin.commit_index("on main", false).unwrap();
+    origin.branch_create("other").unwrap();
+    origin.checkout("other", false).unwrap();
+    origin.create_technical_system("on-other").unwrap();
+    origin.add_all().unwrap();
+    let other = origin.commit_index("on other", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+
+    let repo = arche_client::clone_from(&remote, &dir, Some("main")).unwrap();
+
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        Some(other),
+        "a branch of the remote repository got no remote-tracking ref"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/heads/other").unwrap(),
+        Some(other),
+        "a branch of the remote repository got no local branch"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(main)
+    );
+    assert_eq!(repo.head_commit().unwrap(), main);
+    // And it can be checked out, which is the answer the ref is there for.
+    repo.checkout("other", false).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), other);
+}
+
 /// The remote of a repository whose branches grow while a transfer repairs one of them.
 ///
 /// `main` is one branch, `other` is pushed to while the first transfer of a client reads,
@@ -3083,9 +3128,9 @@ fn a_clone_takes_back_the_leftover_of_a_clone_that_was_killed() {
         "the clone that took its leftover back did not point the remote-tracking ref"
     );
 
-    // A clone that finished says so before it takes the lease down, so a lease file
-    // that outlived the clone (a removal that failed) does not make the directory a
-    // leftover either: the repository stays as the clone left it.
+    // A clone that finished took its lease down, so a lease file that outlived the clone
+    // (a removal that failed) says `finished` - the directory is not a leftover either: the
+    // repository stays as the clone left it.
     std::fs::write(dir.join(".arche/clone.lock"), b"finished").unwrap();
     let again = arche_client::clone_from(&remote, &dir, None).unwrap_err();
     assert!(
@@ -3093,7 +3138,20 @@ fn a_clone_takes_back_the_leftover_of_a_clone_that_was_killed() {
         "a finished clone was taken apart by a rerun: {again:#}"
     );
     assert_eq!(Repository::open(&dir).unwrap().head_commit().unwrap(), main);
-    assert!(dir.join(".arche/clone.lock").is_file());
+    // The lease answers for a clone, so opening the repository takes the marker down: a
+    // directory a command is working in is not the unfinished work of the clone that made
+    // it, and the next clone has to answer `already exists` about it instead of taking it
+    // back.
+    assert!(
+        !dir.join(".arche/clone.lock").exists(),
+        "the marker of a finished clone outlived the command that opened the repository"
+    );
+    let after = arche_client::clone_from(&remote, &dir, None).unwrap_err();
+    assert!(
+        format!("{after:#}").contains("already exists"),
+        "a rerun took the repository apart after the marker was taken down: {after:#}"
+    );
+    assert_eq!(Repository::open(&dir).unwrap().head_commit().unwrap(), main);
 }
 
 /// The same, for a clone from a local repository: the branch is read from the other

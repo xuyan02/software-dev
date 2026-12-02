@@ -1238,7 +1238,8 @@ TechnicalClass/usage#e5f60718
   incoming/                 # 服务端 quarantine
   tmp/
   init.lock                 # 初始化认领的租约，只在建立过程中存在
-  clone.lock                # clone 的租约，覆盖整个 clone（传输、补齐、指向、导入）
+  clone.lock                # clone 的租约，覆盖整个 clone（传输、补齐、指向、导入）；clone 结束、
+                            # 或目录被其它命令接管时取下
 ```
 
 - 不设 `docs/`：文档内容全部是对象；
@@ -1273,10 +1274,19 @@ TechnicalClass/usage#e5f60718
   留下的目录是 `Occupancy::Repository`（head ref、`index`、`worktree` 俱全）且没有 `init.lock`，
   与一个建成的 clone 在磁盘上完全一样。所以 clone 用这份租约回答那个目录自己回答不了的问题：
   仍持有它的 clone 还在跑（并发的重跑回 `already exists`、什么都不删）；它空闲而租约文件里没有
-  `finished` 就是被 kill 的 clone 的残留，重跑把它连同目录一起收回再重建；clone 成功时先把
-  `finished` 写进租约再删除，所以「删除失败留下的租约」也不会被读成残留。两种答案都是关于
-  clone 的，而不是关于仓库的：不论哪一种，那个仓库都能正常 `open`，这正是目录本身说不出答案的
-  原因。
+  `finished` 就是被 kill 的 clone 的残留，重跑把它连同目录一起收回再重建；clone 成功时删除租约
+  （只有删不掉时才把 `finished` 写进留下的文件），所以「删除失败留下的租约」也不会被读成残留。
+  两种答案都是关于 clone 的，而不是关于仓库的：不论哪一种，那个仓库都能正常 `open`，这正是目录
+  本身说不出答案的原因。
+- 因为 `clone.lock` 回答的是「那次 clone 走没走完」，而不是「这个仓库是不是没人要」，所以它只
+  在那个 clone 还是目录的唯一主人时成立：目录一旦被接管，标记就被取下——`arche init` 填完被 kill
+  的 clone 的认领、任何命令 `open` 仓库（`arche fetch` / `arche pull` / `arche commit push` /
+  `arche status` / `gc`）都会取下一个没人持有的 `clone.lock`（`forget_clone_leftover`，尽力而为，
+  只读仓库也能打开）。否则一次被 kill 的 clone 留下的标记会跨越之后所有正常使用，把
+  「`arche clone` 指向该目录」变成「删掉这个仓库」——本地分支、未 push 的提交、index 与 worktree
+  一起静默消失，而 CLI 的目标目录默认就是 `.`。反过来，仍被 clone 持有的租约不会被取下，新 clone
+  拿到的租约也从「不声称自己完成」开始（被接管的一律清空），所以「被 kill」与「已完成」两种答案
+  始终只有一个含义。
 
 ### 12.2 DSO2
 
@@ -1645,9 +1655,17 @@ index 和 worktree，否则失败并说明是这次传输没带回来——把�
 自己的租约（`clone.lock`，`CloneLease`），在建立过程发布任何东西之前取到、到整个 clone 结束
 才取下：仍持有它的 clone 还在跑（并发重跑回 `already exists`、什么都不删）；它空闲而文件里没有
 `finished` 就是被 kill 的 clone 的残留，重跑（`Repository::clone_claiming`）把目录收回再重建；
-clone 成功时先把 `finished` 写进租约再删除，所以删除失败留下的租约也不会被读成残留。
+clone 成功时删除租约（删不掉才把 `finished` 写进留下的文件），所以删除失败留下的租约也不会被读成
+残留。这个标记回答的是 clone 而非仓库，所以目录被接管时它必须被取下：`arche init` 填完被 kill 的
+clone 的认领、任何命令 `open` 仓库都会清掉一个没人持有的 `clone.lock`
+（`forget_clone_leftover`）——否则一次被 kill 的 clone 会让之后每一次正常使用都变成「下次
+`arche clone` 可以删掉它」，而 `arche clone` 的目标目录默认就是 `.`。
 本地路径的 clone 还先把分支从远端仓库读出来再建
-目录：一个写错的 `--branch` 因此什么都不用撤销。
+目录：一个写错的 `--branch` 因此什么都不用撤销；复制完记录树之后它按远端仓库的分支集把每个分支的
+`refs/heads/<branch>` 与 `refs/remotes/origin/<branch>` 都写出来（只指向 `has_record(Commit)` 成立
+的分支，与传输分支同一条规则），否则同一个 clone 的两种传输会对「远端有哪些分支」给出不同答案：
+一个远端确实有的分支在本地 clone 里既没有本地分支也没有 remote-tracking ref，`arche checkout` 会
+说它不存在，而准备阶段正是靠这条 ref 判断远端有没有该分支。
 
 留在原处的每一条 ref 都由「拿它做决定」的调用方在决定之前补齐，而不是留给后来读它的人：
 `arche fetch` 承诺的就是它读到的那份 ref 清单——`agent-runtime` 的准备阶段正是靠

@@ -1245,6 +1245,23 @@ pub fn clone_from(
     // Copied by hand, so the record set of this repository changed without a store
     // writing anything: see [`Repository::records_changed`].
     repo.records_changed()?;
+    // Every branch of the remote repository, as the transport branch gets them from a
+    // transfer that carried every name: `copy_tree` carried every record tree, so a branch
+    // left out here is one this repository has the commits of but does not name - no
+    // `refs/heads`, no `refs/remotes/origin/<branch>` - which makes `arche checkout` say
+    // "branch <name> does not exist" about a branch the remote has, and makes the
+    // `refs/remotes/origin/<branch>` check an agent's preparation makes answer that the
+    // remote does not have it. The one rule for what a ref may name holds here too
+    // ([`point_at_listing`]): a branch is pointed at only when its commit record is here.
+    for (name, hash) in remote.branch_refs()? {
+        if !repo.has_record(PackKind::Commit, hash.0)? {
+            continue;
+        }
+        repo.set_ref(&format!("refs/heads/{name}"), hash)?;
+        repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
+    }
+    // The branch this clone was asked for is read before the copy, so its tip is the one
+    // the listing above may have moved past since: it is what the caller asked for.
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
     repo.import_comments(&remote.export_comments()?, true)?;

@@ -36,14 +36,21 @@ pub(crate) const INITIALISATION_LEASE: &str = "init.lock";
 /// holds a repository ([`Occupancy::Repository`]) and carries no `init.lock`, which is
 /// the longest and most killable part of a clone. This lease is what tells that window
 /// apart from a finished clone. See [`CloneLease`].
+///
+/// It speaks for a clone, not for a directory, so it is taken down by the clone that
+/// holds it ([`CloneLease::finish`]) and by whatever adopts the directory afterwards
+/// ([`forget_clone_leftover`]): a marker that outlived the clone is not evidence that the
+/// repository around it is nobody's.
 pub(crate) const CLONE_LEASE: &str = "clone.lock";
 
 /// What a clone writes into its lease once its repository is published, before taking
 /// the lease down.
 ///
 /// It is the clone's answer to the one question a repository directory cannot answer on
-/// its own: whether the clone that built it finished. See [`CloneLease::finish`].
-const CLONE_FINISHED: &[u8] = b"finished";
+/// its own: whether the clone that built it finished. Every other content - and no file
+/// at all - is taken to mean that no clone is filling the directory any more, so
+/// [`CloneLease::take`] empties the file it takes over. See [`CloneLease::finish`].
+pub(crate) const CLONE_FINISHED: &[u8] = b"finished";
 
 /// What a `.arche` that is already there holds for an initialisation.
 ///
@@ -223,6 +230,14 @@ impl Initialisation {
     /// guard up - and with it the lease that marked the directory as a claim.
     pub(crate) fn fill(mut self, root: &Path, source_url: Option<&str>) -> Result<Repository> {
         let dir = self.dir().to_path_buf();
+        // A directory this build took over may still carry the lease of a clone that was
+        // killed before it finished - a kill between the clone's claim and its `bootstrap`
+        // leaves both leases, and only `init.lock` says the build never ended. What is
+        // built here is a repository of this build's making, so the clone's marker stops
+        // speaking for the directory ([`forget_clone_leftover`]); a clone that is filling
+        // the directory right now (this very build, under
+        // [`Repository::clone_claiming`]) holds that lease and is left alone.
+        forget_clone_leftover(&dir);
         for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
             fs::create_dir_all(dir.join(child))
                 .with_context(|| format!("create {}", dir.join(child).display()))?;
@@ -274,8 +289,11 @@ impl Drop for Initialisation {
 ///   `already exists` and removes nothing;
 /// * a clone that was killed leaves it free - an operating-system lock is released by
 ///   the kernel however the process ends - and [`clone_leftover`] is that answer;
-/// * a clone that finished writes [`CLONE_FINISHED`] into it before taking it down, so
-///   a removal that fails leaves a lease that still says the clone finished.
+/// * a clone that finished takes it down, and a removal that fails leaves a lease that
+///   still says the clone finished ([`CLONE_FINISHED`]);
+/// * a directory that is used after a kill - opened by any command, filled by an
+///   `arche init` - loses the marker instead ([`forget_clone_leftover`]), because the lease
+///   answers for a clone and not for the repository that outlived it.
 ///
 /// Both answers are about the clone, not about the repository: the repository a clone
 /// published is complete enough to open in every one of them, which is why the
@@ -295,31 +313,70 @@ impl CloneLease {
     /// for the file before it opens it).
     pub(crate) fn take(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(CLONE_LEASE);
-        match try_lock_file(&path)? {
-            Some(lease) => Ok(Some(Self {
-                path,
-                lease: Some(lease),
-            })),
-            None => Ok(None),
+        let Some(lease) = try_lock_file(&path)? else {
+            return Ok(None);
+        };
+        // The file has to start as this clone's own marker, and an empty file is the one
+        // content that does not claim the clone finished: one taken over from a clone whose
+        // removal failed still holds [`CLONE_FINISHED`], and a kill of this clone would then
+        // be read as a clone that finished - the answer this lease exists to tell apart.
+        if says_finished(&path) {
+            fs::write(&path, b"").with_context(|| format!("write {}", path.display()))?;
         }
-    }
-
-    /// Whether the clone that held this lease finished before it was taken down.
-    fn finished(&self) -> bool {
-        fs::read(&self.path).is_ok_and(|content| content == CLONE_FINISHED)
+        Ok(Some(Self {
+            path,
+            lease: Some(lease),
+        }))
     }
 
     /// End the clone: the repository it published is the one that stays.
     ///
-    /// The lease says the clone finished before it is taken down, in the same order
-    /// [`Initialisation::fill`] takes its own lease down after publishing: a removal
-    /// that fails then leaves a lease that names a finished clone, and no rerun reads
-    /// it as the leftover of one that was killed.
+    /// Taking the name down is the finish: a marker that is not there says nothing about a
+    /// clone, and that is what a rerun has to find. Only a removal that fails leaves the
+    /// file behind, so only then does its content have to say [`CLONE_FINISHED`] - a
+    /// directory that refuses the removal of a file still lets the file itself be written,
+    /// so the fallback is the case that survives. Where both are refused the directory is
+    /// one whose contents a rerun cannot remove either, and it answers with that error
+    /// instead of taking the repository back.
     pub fn finish(mut self) {
-        let _ = fs::write(&self.path, CLONE_FINISHED);
-        let _ = fs::remove_file(&self.path);
+        if fs::remove_file(&self.path).is_err() {
+            let _ = fs::write(&self.path, CLONE_FINISHED);
+        }
         self.lease = None;
     }
+}
+
+/// Take down a clone's marker that no clone holds any more, when `dir` is being adopted.
+///
+/// [`clone_leftover`] reads a free lease that does not say [`CLONE_FINISHED`] as "the
+/// clone that made this directory was killed and the directory is still its work". That is
+/// an answer about a clone, so it stops being true as soon as the directory is something
+/// else's: a build that fills it ([`Initialisation::fill`]), or any command that opens the
+/// repository in it ([`Repository::open`] - `arche fetch`, `arche pull`,
+/// `arche commit push`, `arche status`, `gc`). Nothing else takes the marker down, so
+/// without this the marker of one killed clone outlives every later use of the directory,
+/// and the next `arche clone` pointed at it takes the whole repository back as that
+/// leftover: local branches, unpushed commits, index and worktree, silently. The CLI's
+/// target directory defaults to `.`, so that `arche clone` is one command away.
+///
+/// The lock is what makes this safe: a clone that is still running holds its lease, so a
+/// marker that can be locked here has no clone left and is removed; another clone's marker
+/// is never touched. Best effort, like the sweep on open: a repository mounted or checked
+/// out read-only can be opened, and its being unreadable is not the price of a marker that
+/// could not be taken down.
+pub(crate) fn forget_clone_leftover(dir: &Path) {
+    let path = dir.join(CLONE_LEASE);
+    if !path.is_file() {
+        // Nothing to take down, and nothing written to find that out.
+        return;
+    }
+    let Ok(Some(lease)) = try_lock_file(&path) else {
+        // A clone is running right now, or the file cannot be looked at.
+        return;
+    };
+    // The name goes while the lock is held, as [`CloneLease::finish`] takes it down.
+    let _ = fs::remove_file(&path);
+    drop(lease);
 }
 
 /// The lease a killed clone left in `dir`, when `dir` holds that leftover.
@@ -329,20 +386,35 @@ impl CloneLease {
 /// still holding, and the lease of a clone that finished - which is a clone, not
 /// something a rerun may take back.
 ///
+/// The answer is about a clone, so it only holds while the marker does: a directory that
+/// was adopted after the kill - an `arche init` that filled it, a command that opened it
+/// ([`forget_clone_leftover`]) - no longer carries one, and a rerun then answers
+/// `already exists` about it as it does about any repository. Taking the directory back
+/// on the strength of a marker that outlived its clone would delete a repository somebody
+/// has been working in.
+///
 /// The lease returned here is the caller's claim on the directory: it is free, so the
 /// clone that left it is gone, and the rerun is the one asked for. Holding it keeps the
 /// next clone out while the directory is taken back.
 pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLease>> {
-    if !dir.is_dir() || !dir.join(CLONE_LEASE).is_file() {
+    let path = dir.join(CLONE_LEASE);
+    if !dir.is_dir() || !path.is_file() {
+        return Ok(None);
+    }
+    // Read before the lease is taken: taking it over makes the file the marker of the clone
+    // taking it, and a marker that names a finished clone is left exactly as it is - the
+    // second look at this directory has to get the same answer.
+    if says_finished(&path) {
         return Ok(None);
     }
     let Some(lease) = CloneLease::take(dir)? else {
         // The clone that took this lease is running right now.
         return Ok(None);
     };
-    if lease.finished() {
-        drop(lease);
-        return Ok(None);
-    }
     Ok(Some(lease))
+}
+
+/// Whether the marker at `path` names a clone that finished.
+fn says_finished(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|content| content == CLONE_FINISHED)
 }

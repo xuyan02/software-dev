@@ -7,7 +7,10 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
-use crate::lifecycle::{INITIALISATION_LEASE, Initialisation};
+use crate::lifecycle::{
+    CLONE_FINISHED, CLONE_LEASE, CloneLease, INITIALISATION_LEASE, Initialisation, clone_leftover,
+    forget_clone_leftover,
+};
 
 #[test]
 fn init_creates_roots_and_commit() {
@@ -250,6 +253,135 @@ fn a_repository_whose_head_ref_is_gone_is_not_taken_over() {
     assert!(
         Repository::open(temp.path()).is_ok(),
         "a repository that lost its head ref was reported as an unfinished initialisation"
+    );
+}
+
+/// The lease a clone holds says whether the clone that made the directory finished, which
+/// is an answer about that clone: once the directory is a repository somebody works in -
+/// here the last thing a killed clone's directory is used for, opening it - the marker is
+/// taken down and the next `clone_claiming` answers "already exists" instead of taking the
+/// repository back as the killed clone's leftover.
+#[test]
+fn a_repository_that_was_used_after_a_killed_clone_is_not_its_leftover() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("kept").unwrap();
+    repo.add_all().unwrap();
+    let kept = repo.commit_index("kept", false).unwrap();
+    drop(repo);
+    let dir = temp.path().join(ARCHE_DIR);
+    // What a clone killed in its transfer leaves: the repository its build published and
+    // a lease nobody holds any more.
+    fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+    assert!(
+        clone_leftover(&dir).unwrap().is_some(),
+        "the state a killed clone leaves was not read as one"
+    );
+
+    // Any command starts here.
+    let used = Repository::open(temp.path()).unwrap();
+    assert_eq!(used.head_commit().unwrap(), kept);
+    assert!(
+        !dir.join(CLONE_LEASE).exists(),
+        "opening a repository left the marker that makes it a killed clone's leftover"
+    );
+    assert!(
+        Repository::clone_claiming(temp.path(), None)
+            .unwrap()
+            .is_none(),
+        "a rerun took back a repository that had been opened since the kill"
+    );
+    assert_eq!(
+        Repository::open(temp.path())
+            .unwrap()
+            .head_commit()
+            .unwrap(),
+        kept,
+        "the repository built after the kill went with the directory"
+    );
+}
+
+/// A build that fills the claim of a clone killed before its bootstrap is the repository
+/// that stays, so the clone's marker does not survive the build: a rerun must not read the
+/// directory an `arche init` filled as that clone's leftover.
+#[test]
+fn a_build_that_fills_a_killed_clones_claim_takes_its_marker_down() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    // A kill between the clone's claim and its bootstrap: both leases are free and nothing
+    // is published yet.
+    fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+    fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+
+    // `arche init` takes the claim over and fills it.
+    let filled = Repository::init_claiming(temp.path(), None)
+        .unwrap()
+        .expect("an initialisation did not take over the claim it was asked to fill");
+    assert!(filled.head_commit().is_ok());
+    assert!(
+        !dir.join(CLONE_LEASE).exists(),
+        "the marker of a killed clone outlived the build that filled its claim"
+    );
+    assert!(
+        Repository::clone_claiming(temp.path(), None)
+            .unwrap()
+            .is_none(),
+        "a rerun took back a repository an initialisation had just built"
+    );
+}
+
+/// Only a marker no clone holds is taken down: the lease of a clone that is still running
+/// is that clone's own answer, and taking it away would hand the directory to the next
+/// clone while the first one is filling it.
+#[test]
+fn the_marker_of_a_running_clone_is_left_alone() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let lease = CloneLease::take(&dir).unwrap().expect("the lease was free");
+    forget_clone_leftover(&dir);
+    assert!(
+        dir.join(CLONE_LEASE).is_file(),
+        "the marker of a running clone was taken away"
+    );
+    assert!(
+        clone_leftover(&dir).unwrap().is_none(),
+        "a running clone's lease was read as a leftover"
+    );
+    lease.finish();
+    assert!(
+        !dir.join(CLONE_LEASE).exists(),
+        "a finished clone did not take its marker down"
+    );
+    assert!(clone_leftover(&dir).unwrap().is_none());
+}
+
+/// A lease taken over from a clone whose removal failed stops saying the clone finished:
+/// otherwise a kill of the clone that holds it now would be read as a clone that finished,
+/// and the repository it left would never be taken back.
+#[test]
+fn a_lease_taken_over_stops_saying_the_clone_finished() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(CLONE_LEASE), CLONE_FINISHED).unwrap();
+    assert!(
+        clone_leftover(&dir).unwrap().is_none(),
+        "a lease that names a finished clone was read as a leftover"
+    );
+
+    let lease = CloneLease::take(&dir).unwrap().expect("the lease was free");
+    assert_eq!(
+        fs::read(dir.join(CLONE_LEASE)).unwrap(),
+        b"",
+        "the lease this clone holds still says the clone before it finished"
+    );
+    // Killed: dropped without being finished.
+    drop(lease);
+    assert!(
+        clone_leftover(&dir).unwrap().is_some(),
+        "a killed clone was not read as a leftover"
     );
 }
 

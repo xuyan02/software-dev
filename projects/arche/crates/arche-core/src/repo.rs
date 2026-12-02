@@ -1148,6 +1148,13 @@ impl Repository {
     /// clone again - the transfer a killed run did not finish is worth less than the one
     /// clean clone the caller asked for - and a directory whose clone finished is never
     /// touched, whatever lease file outlived the clone that wrote it.
+    ///
+    /// The lease speaks for a clone only while it is still that clone's: a directory
+    /// that was used after the kill - an `arche init` that filled it, any command that
+    /// opened it ([`Self::open`]) - does not carry the marker any more, so a rerun here
+    /// answers `Ok(None)` (`already exists`) about a repository rather than taking it
+    /// back. Without that, one killed clone would make every later use of the directory
+    /// deletable by the next `arche clone`.
     pub fn clone_claiming(
         path: impl AsRef<Path>,
         source_url: Option<&str>,
@@ -1193,6 +1200,13 @@ impl Repository {
                 root.display()
             );
         }
+        // A repository somebody opens is somebody's repository, not the unfinished work of
+        // the clone that made it: a clone's marker that no clone holds is taken down here,
+        // so a later `arche clone` in this directory is answered `already exists` instead
+        // of taking the branches, commits, index and worktree built since the kill with it.
+        // The clone's own opens happen while it holds that lease, and a running clone's
+        // marker is left alone. Best effort: see `lifecycle::forget_clone_leftover`.
+        crate::lifecycle::forget_clone_leftover(&dir);
         let tmp = dir.join("tmp");
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();
         let source_url = config
