@@ -4,6 +4,11 @@
 # Usage:
 #   sudo ./install.sh /path/to/arche [repos-root]
 #
+# [repos-root] is the directory the repositories live in (default /srv/arche).
+# It is recorded in /etc/arche/repos-root, which foundry-arche-authorized-keys
+# reads to build the forced command, so the root used at install time is the
+# root agent logins get.
+#
 # The script does not modify sshd_config. Review and install
 # sshd_config.example yourself.
 
@@ -12,6 +17,7 @@ set -eu
 arche_bin=${1:-}
 repos_root=${2:-/srv/arche}
 service_user=foundry-arche
+config_dir=/etc/arche
 
 if [ -z "$arche_bin" ] || [ ! -x "$arche_bin" ]; then
     echo "usage: $0 /path/to/arche [repos-root]" >&2
@@ -36,10 +42,23 @@ install -m 0755 "$arche_bin" /usr/local/bin/arche
 # Keep the operator as owner when the repository root already exists under
 # their home; the service account gets access through ACLs below.
 install -d -m 2775 "$repos_root"
-install -d -m 0755 /etc/arche
-if [ ! -f /etc/arche/keys ]; then
-    install -m 0644 /dev/null /etc/arche/keys
+install -d -m 0755 "$config_dir"
+if [ ! -f "$config_dir/keys" ]; then
+    install -m 0644 /dev/null "$config_dir/keys"
 fi
+
+# sshd starts AuthorizedKeysCommand with its own environment, so the root the
+# forced command will use cannot be passed per login: record the root created
+# here and let foundry-arche-authorized-keys read it back.
+if [ -r "$config_dir/repos-root" ]; then
+    recorded=$(cat "$config_dir/repos-root")
+    if [ "$recorded" != "$repos_root" ]; then
+        echo "repository root moves from $recorded to $repos_root" >&2
+        echo "(a repository root set through ARCHE_REPOS_ROOT in sshd's environment still wins)" >&2
+    fi
+fi
+printf '%s\n' "$repos_root" > "$config_dir/repos-root"
+chmod 0644 "$config_dir/repos-root"
 
 if command -v setfacl >/dev/null 2>&1; then
     # The service account must be able to traverse the parent directories of
@@ -60,11 +79,16 @@ fi
 cat <<EOF
 Installed Arche SSH service.
 
-1. Add public keys and repositories to /etc/arche/keys:
+1. Add public keys and repositories to $config_dir/keys:
      ssh-ed25519 AAAA... project
+     ssh-ed25519 AAAA... project admin
+   Append "admin" after the repository name to make that key an admin (it may
+   move a protected branch); leave it out for a normal client key.
 
 2. Review deploy/sshd_config.example, install it under
    /etc/ssh/sshd_config.d/, and reload sshd.
 
-3. Repositories live under $repos_root.
+3. Repositories live under $repos_root, which is recorded in
+   $config_dir/repos-root: foundry-arche-authorized-keys reads it there because
+   sshd does not pass the root to an AuthorizedKeysCommand.
 EOF

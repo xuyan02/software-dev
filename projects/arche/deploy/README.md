@@ -28,7 +28,16 @@ sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
 - 创建 `foundry-arche` 服务账户（shell 为 `/bin/sh`，forced command 仍受限）；
 - 安装 `arche` 和两个包装脚本到 `/usr/local/bin`；
 - 创建仓库根和 `/etc/arche/keys`；
+- 把仓库根记录到 `/etc/arche/repos-root`：`sshd` 启动 `AuthorizedKeysCommand` 时带的是
+  sshd 自己的环境，仓库根没有别的传递方式，`foundry-arche-authorized-keys` 从这里读回安装时
+  用的那个根，forced command 因此指向同一个目录；
 - 在可用时设置 POSIX ACL，包括让服务账户穿过操作员主目录的 ACL。
+
+仓库根与 `/etc/arche/repos-root` 不一致时登录会失败：脚本会在 auth 日志里写出
+`repository root ... does not exist`，重跑 `install.sh` 换根即可。要改根也可以设
+`ARCHE_REPOS_ROOT`，但它必须出现在 sshd 进程的环境里（例如
+`systemctl edit ssh` 加 `Environment=ARCHE_REPOS_ROOT=...`），因为 sshd 没有按次传环境变量的
+机制；这个值与 `repos-root` 文件里的根应保持一致。
 
 ## 授权公钥
 
@@ -37,20 +46,29 @@ sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
 ```text
 ssh-ed25519 AAAAC3Nza... project-a
 ssh-ed25519 AAAAC3Nza... project-b
+ssh-ed25519 AAAAC3Nza... project-a admin
 ```
 
 每行一个公钥和一个仓库名：公钥按 `算法 blob` 写（与 `authorized_keys` 一致），后面跟仓库名。
+可选的第四段是这把 key 的模式：写 `admin` 就是管理员 key（可以移动受保护分支，
+`foundry-arche-stdio <repos-root> <repo> admin`，见 `docs/design.md` §14.4），不写则是普通客户端。
+第四段写了别的东西（例如 `Admin` 或其它字样）时脚本会拒绝该行并在 auth 日志里报错，而不是把它当
+注释静默降级成普通客户端。
+
 映射未命中时脚本不会静默：它会向 stderr（sshd 下是 auth 日志）写一条
 `foundry-arche-authorized-keys: no entry ...`，可用 `journalctl -t foundry-arche-authorized-keys`
-或 `grep foundry-arche-authorized-keys /var/log/auth.log` 查原因。
+或 `grep foundry-arche-authorized-keys /var/log/auth.log` 查原因。仓库根或授权仓库不存在时同样会
+留下一条日志（`repository root ... does not exist` / `no repository ...`）：仓库目录要先存在，
+例如 `arche init /srv/arche/project-a`，或由 Foundry 在 `arche_root` 下创建。
 
 `foundry-arche-authorized-keys` 会输出：
 
 ```text
 command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
+command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a admin",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza...
 ```
 
-因此客户端无法请求授权之外的仓库。
+因此客户端无法请求授权之外的仓库，也无法自己请求管理员身份：模式来自映射文件这一行。
 
 ## sshd
 
@@ -64,6 +82,10 @@ command="/usr/local/bin/foundry-arche-stdio /srv/arche project-a",no-port-forwar
 `AuthorizedKeysCommandUser` 需要对控制面生成的文件有读权限；脚本默认使用
 sudo 调用者（通常是操作员账户）。不要把 `AuthorizedKeysCommandUser` 设为
 不能穿过操作员主目录的服务账户。
+
+脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
+`ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境
+变量（sshd 的 `AuthorizedKeysCommand` 不按次收环境变量），只能设在 sshd 自己的环境里。
 
 ## 客户端
 

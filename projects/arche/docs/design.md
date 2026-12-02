@@ -1861,7 +1861,12 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
   `~/.foundry/arche-sshd/admins`（每行一个 account id）：控制平面为名单里的账户写出带 `admin`
   的那一行，改完不需要手改 `authorized_keys`——手改也不是办法，它会被下一次重写覆盖
   （`docs/operations/runbook.md`）。宿主自己维护 key 列表时同理：能决定第三参数的只有写这份列表的
-  人；
+  人——`deploy/foundry-arche-authorized-keys` 读取的 `/etc/arche/keys` 就是以行的第四段表达这个
+  决定（`算法 blob 仓库 [admin]`），所以 standalone 部署不会因为「没有地方写 admin」而只能只读；
+- `<repos-root>` 与「仓库实际放在哪」必须是同一个根：`sshd` 启动 `AuthorizedKeysCommand` 时带的
+  是 sshd 进程自己的环境，没有按次传参的机制，所以 `deploy/install.sh` 把安装时给的根写进
+  `/etc/arche/repos-root`，`foundry-arche-authorized-keys` 从那里读回它（`ARCHE_REPOS_ROOT`
+  作为进程级覆盖），forced command 因此不会指向一个安装时并不存在的默认根；
 - 没有 admin 身份的 SSH 会话改不了受保护分支（`PushPolicy`，§14.3）。控制平面自己不需要它：
   它通过本地路径直接改仓库，不经过两条传输；
 - 只允许指定仓库；

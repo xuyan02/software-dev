@@ -10,11 +10,20 @@
 #
 # Mapping file /etc/arche/keys:
 #   ssh-ed25519 AAAAC3... project
+#   ssh-ed25519 AAAAC3... project admin
 #
 # Each line grants one public key (algorithm, blob) access to one repository.
-# Anything after the repository name is ignored, so a line may carry a comment.
 # The forced command embeds the repository so the client cannot request another
-# one.
+# one. The optional fourth field is the key's mode: "admin" starts the session
+# as the admin (it may move a protected branch), leaving it out makes a normal
+# client key. Anything else in that field is refused with a warning instead of
+# being read as a comment - a key that was meant to be the admin must not
+# silently connect as a client. A comment after the mode is ignored; whole-line
+# comments start with '#'.
+#
+# The repository root is the one install.sh created: it records that directory
+# in /etc/arche/repos-root, because sshd starts AuthorizedKeysCommand with its
+# own environment and nothing else reaches this script per login.
 #
 # Foundry manages keys in a ready-made authorized_keys file. Pass it as the
 # fourth argument to serve that file directly:
@@ -26,8 +35,20 @@ user=${1:-}
 key_type=${2:-}
 key=${3:-}
 authorized_keys=${4:-}
-mapping=${ARCHE_KEY_MAP:-/etc/arche/keys}
-repos_root=${ARCHE_REPOS_ROOT:-/srv/arche}
+config_dir=${ARCHE_CONFIG_DIR:-/etc/arche}
+mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
+
+# Both ways of naming the repository root are process-level settings: sshd
+# starts this command with its own environment, so there is no per-login way to
+# pass it. install.sh writes the root it created into $config_dir/repos-root;
+# ARCHE_REPOS_ROOT overrides that for a host that keeps the root elsewhere.
+repos_root=${ARCHE_REPOS_ROOT:-}
+if [ -z "$repos_root" ] && [ -r "$config_dir/repos-root" ]; then
+    IFS= read -r repos_root < "$config_dir/repos-root" || true
+fi
+if [ -z "$repos_root" ]; then
+    repos_root=/srv/arche
+fi
 
 # sshd reads only stdout, so anything an operator needs to see has to go
 # elsewhere: stderr when run by hand, the auth log when run by the daemon.
@@ -80,7 +101,7 @@ fi
 
 # A hand-edited file may lack a final newline, which read reports as EOF while
 # still filling the fields: take that last line too.
-while read -r entry_type entry_key repo comment || [ -n "$entry_type" ]; do
+while read -r entry_type entry_key repo mode comment || [ -n "$entry_type" ]; do
     case "$entry_type" in
         ""|\#*) continue ;;
     esac
@@ -95,8 +116,29 @@ while read -r entry_type entry_key repo comment || [ -n "$entry_type" ]; do
             continue
             ;;
     esac
-    printf 'command="/usr/local/bin/foundry-arche-stdio %s %s",no-port-forwarding,no-agent-forwarding,no-pty %s %s\n' \
-        "$repos_root" "$repo" "$entry_type" "$entry_key"
+    # The mode is the only thing that can grant the admin, so an unrecognised
+    # one refuses the entry (a loud failure in the auth log) rather than
+    # connecting with less authority than the operator asked for.
+    case "$mode" in
+        "") mode_argument= ;;
+        admin) mode_argument=' admin' ;;
+        *)
+            warn "refusing the mapping entry for the $entry_type key: '$mode' is not a key mode; leave it out or write 'admin'"
+            continue
+            ;;
+    esac
+    # The forced command names paths the server must open; a root that is not
+    # the one install.sh created is the failure this check makes visible.
+    if [ ! -d "$repos_root" ]; then
+        warn "repository root $repos_root does not exist; install.sh records the root it created in $config_dir/repos-root"
+        exit 0
+    fi
+    if [ ! -d "$repos_root/$repo" ]; then
+        warn "no repository $repos_root/$repo; add it under the root install.sh created"
+        exit 0
+    fi
+    printf 'command="/usr/local/bin/foundry-arche-stdio %s %s%s",no-port-forwarding,no-agent-forwarding,no-pty %s %s\n' \
+        "$repos_root" "$repo" "$mode_argument" "$entry_type" "$entry_key"
     exit 0
 done < "$mapping"
 
