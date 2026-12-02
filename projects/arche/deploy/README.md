@@ -45,7 +45,14 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   `authorized_keys` 作为**第四个参数**交给 `foundry-arche-authorized-keys`，脚本把这份文件
   原样交给 sshd。参数必须是绝对路径，且路径里不能有空白、引号或反斜杠：它原样进
   `AuthorizedKeysCommand` 那一行，sshd 按空白切分、并从自己的工作目录启动该命令，所以相对路径或
-  带空白的路径会指向另一个文件（脚本在写 drop-in 之前拒绝，退出码 64）。这条形式**不读**
+  带空白的路径会指向另一个文件（脚本在写 drop-in 之前拒绝，退出码 64）。它还必须**是那份文件
+  本身**——一个存在的普通文件，不能是它的目录（`~/.foundry/arche-sshd` 目录里既有
+  `authorized_keys` 也有 `admins`，很容易少写结尾的 `/authorized_keys`）：`-r` 对目录同样为真，
+  而登录时 key 脚本是用 `cat` 读这个路径的，`cat` 对目录报 `Is a directory`、以非 0 退出，
+  stderr 在 sshd 下被丢弃——安装会报告成功、`sshd -T` 也「校验通过」（它比的是参数字符串），
+  但每一把 key 都不可用且宿主侧没有任何记录。所以脚本对目录或非普通文件同样在写 drop-in 之前
+  拒绝（退出码 64），key 脚本自己在第四个参数不是文件时也会往 auth 日志写一条点名该路径的记录。
+  这条形式**不读**
   `/etc/arche/keys`：往里面加 key 不会有任何效果（这个文件在
   那种宿主上留有条目时，脚本会在 auth 日志里点名「那些条目不被读取」）。key 由控制平面按项目
   写，管理员由 `~/.foundry/arche-sshd/admins` 决定（见「Foundry 集成」）。
@@ -171,6 +178,10 @@ drop-in、不 reload、退出码 65，并区分「主配置没有 `Include` 这�
 `~/.foundry/arche-sshd/authorized_keys`（后者在操作员主目录下，所以该账户要能读到那个文件）。
 脚本默认使用 sudo 调用者（通常是操作员账户）。它**不需要**、也不应该被要求能穿过操作员主目录
 读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
+两个授权来源都必须是**文件本身**：`-r` 对目录同样为真，而映射文件是按重定向读、第四个参数是用
+`cat` 输出，二者对目录都会失败且 stderr 被 sshd 丢弃，所以 key 脚本先判「存在且是普通文件」，
+不满足时往 auth 日志写一条点名路径的记录（安装侧同理：`install.sh` 只在 `keys` 是普通文件时才算它
+存在，`install-sshd.sh` 在写 drop-in 之前拒绝目录）。
 
 脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
 `repos-root` 只在这条「映射模式」里读，因为只有这条路径的输出是由它生成的：Foundry 用第四个参数

@@ -151,6 +151,21 @@ if [ "$user" != "foundry-arche" ]; then
 fi
 
 if [ -n "$authorized_keys" ]; then
+    # The fourth argument is served with cat, so it has to be the file itself:
+    # a readability test is true for a directory as well, and `cat` then exits
+    # non-zero with its stderr discarded by the daemon - sshd gets an empty key
+    # list, the client only sees "Permission denied (publickey)" and the host
+    # keeps no record, the exact shape this script exists to make visible.
+    # install-sshd.sh refuses such a value before writing the drop-in; this is
+    # the same judgement for a configuration written by hand.
+    if [ -d "$authorized_keys" ]; then
+        warn "the fourth argument $authorized_keys is a directory, not the authorized_keys file: it is served with cat, which refuses a directory, so no key would be served; name the file itself, for instance $authorized_keys/authorized_keys"
+        exit 0
+    fi
+    if [ ! -f "$authorized_keys" ]; then
+        warn "the fourth argument $authorized_keys is not an existing regular file: AuthorizedKeysCommand has to name the authorized_keys file itself"
+        exit 0
+    fi
     if [ ! -r "$authorized_keys" ]; then
         warn "cannot read authorized keys file $authorized_keys"
         exit 0
@@ -191,6 +206,17 @@ if [ -z "$key" ]; then
     exit 0
 fi
 
+# Readability is not the whole contract here either: `test -r` is true for a
+# directory, and the loop below opens $mapping with a redirection, whose failure
+# message the daemon discards - every login refused, nothing in the auth log.
+if [ -d "$mapping" ]; then
+    warn "key mapping $mapping is a directory, not the mapping file itself: it is opened to read 'type blob repository [mode]' lines, so no key would be served; name the file"
+    exit 0
+fi
+if [ ! -f "$mapping" ]; then
+    warn "key mapping $mapping is not an existing regular file: it has to be the mapping file with one 'type blob repository [mode]' line per key"
+    exit 0
+fi
 if [ ! -r "$mapping" ]; then
     warn "cannot read key mapping $mapping"
     exit 0

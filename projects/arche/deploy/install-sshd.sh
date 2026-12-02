@@ -5,9 +5,14 @@
 #   sudo ./install-sshd.sh <authorized_keys> [command-user]
 #
 # <authorized_keys> is the control-plane-owned file generated under
-# ~/.foundry/arche-sshd/authorized_keys. sshd's AuthorizedKeysCommand runs as
-# [command-user], which defaults to the sudo caller and must be able to read
-# the file. The Arche server itself still runs as foundry-arche.
+# ~/.foundry/arche-sshd/authorized_keys. It has to be that file itself - an
+# existing regular file, not the directory that holds it - because
+# AuthorizedKeysCommand reads it with cat: a directory passes a readability test
+# and then makes cat fail with the daemon discarding its stderr, so the install
+# would report success while every key fails to load and no auth log line is
+# written. sshd's AuthorizedKeysCommand runs as [command-user], which defaults
+# to the sudo caller and must be able to read the file. The Arche server itself
+# still runs as foundry-arche.
 #
 # This is the Foundry deployment: the file is passed as the fourth argument, so
 # foundry-arche-authorized-keys serves it as-is and /etc/arche/keys is not read.
@@ -57,6 +62,27 @@ case "$authorized_keys" in
         exit 64
         ;;
 esac
+# Being spellable into that line is not enough: the value also has to name the
+# authorized_keys file itself. `test -r` is true for a directory, so with a
+# directory (the sibling of `authorized_keys` in ~/.foundry/arche-sshd, or the
+# directory itself when the trailing /authorized_keys is left off) everything
+# above and the sshd -T comparison below pass - it compares the argument string,
+# and that string is spelled as intended - the install reports success, and at
+# login time `exec /bin/cat <dir>` exits non-zero with its stderr dropped by the
+# daemon: sshd gets an empty key list, the client only sees "Permission denied
+# (publickey)", and no line reaches the auth log. The argument is therefore
+# judged for being a regular file here, next to the spelling checks.
+if [ -d "$authorized_keys" ]; then
+    echo "authorized_keys is a directory, not the file itself: $authorized_keys" >&2
+    echo "AuthorizedKeysCommand reads this path with cat, which refuses a directory and whose" >&2
+    echo "message sshd discards: pass the file it contains, e.g. $authorized_keys/authorized_keys" >&2
+    exit 64
+fi
+if [ ! -f "$authorized_keys" ]; then
+    echo "authorized_keys is not an existing regular file: $authorized_keys" >&2
+    echo "the fourth argument has to name the control-plane authorized_keys file itself" >&2
+    exit 64
+fi
 if [ ! -r "$authorized_keys" ]; then
     echo "cannot read authorized_keys: $authorized_keys" >&2
     exit 66
