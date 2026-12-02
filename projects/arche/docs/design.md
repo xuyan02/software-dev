@@ -1162,6 +1162,11 @@ record:
   epoch 或早于 `created_at` 的戳被夹到边界，超前本地时钟超过 `MAX_CLOCK_SKEW`（5 分钟）的戳
   夹到该边界，所以一个写坏时钟或用 `i64::MAX` 拼出来的副本可以赢过几分钟，不能永远赢过所有
   后续写入；
+- 只有决定合并新旧的那个 `updated_at` 按读到的时刻夹：`created_at` 是评论 identity 的一部分
+  （`CommentIdentity`：分支 + 目标 + 正文 + 作者 + `created_at`），identity 必须由内容决定，
+  否则同一份内容每次读出来都是另一条评论——两条副本按 identity 配不上对，合并就把它当作只在对端
+  存在的新评论再加一条，每同步一轮评论表多一份。因此 `created_at` 只保留与读取时刻无关的
+  epoch 下界；
 - 每条记录的 `updated_by` 是写下 `updated_at` 那份状态的智能体，合并时随胜出的那份一起走：
   合并结果因此可以归因到写它的智能体（谁 resolve、谁 clear、谁 restore），而不是只看到一个
   无法追溯的状态；
@@ -1599,13 +1604,25 @@ ref 清单同时也是「远端还有哪些分支」的唯一来源：远端删�
 所以过期的 ref 会让这个分支之后每次 push 都失败，而错误提示的 `arche pull` 只移动清单里
 仍然存在的分支，永远修不上。因此读取 ref 清单的传输会把清单不再列出的分支的 remote-tracking
 ref 删掉（`prune_remote_refs`，HTTP、SSH、本地传输同一规则）；之后下一次 `pull` 把该分支
-当作「远端没有」，`push` 以 expected 为空重新创建它。`pull --discard` 对这样的分支没有可回到
+当作「远端没有」，`push` 以 expected 为空重新创建它。
+
+`pull --discard` 对这样的分支没有可回到
 的远程 tip：命令失败并说明是哪个分支、本地分支、index 和 worktree 保持不变（而不是把「ref
 不存在」当成读失败，也不是退出码 0 却什么都没做——退出码是它唯一的调用方
 `agent-runtime` 的准备阶段用来判断「工作区已经回到远端」的通道，一个什么都没做的成功会让
 准备阶段把一份 pull 不下来的工作区交给 agent）。（「ref 存在，但这次传输没有把它指向远端
 tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下 `pull --discard` 同样失败，
 而不是重置到旧值。）
+
+这条 ref 也是 push 自己的记录：push 是唯一移动远端分支、却不是一次传输的操作，所以它把
+`refs/remotes/origin/<branch>` 写成这次发布的 tip（`record_pushed_refs`，HTTP、SSH、本地
+传输同一规则）。不写的话这条 ref 只由 clone/fetch/pull 更新，push 之后仍停在自己 push 之前
+的值：分支自己的移动被读成「别的客户端动了它」，同一工作区连续两次 push（Foundry 一个评审轮
+每个阶段都会 push 一次，中间没有 fetch）第二次必被服务端以 `ref ... changed` 拒绝，错误里
+提示的 `arche pull` 之所以能修好，只是因为它顺手 fetch 更新了这条 ref；分支已经落地而评论那
+一步失败的 push 也一样，重试永远失败。写这条 ref 的时机就是「分支已经在远端」这一刻：服务端
+一次事务应用整个 bundle 的 ref 命令，非 2xx 表示一条都没落地，成功即对端到了那份 `new`，所以
+它写在评论上传之前。
 
 
 删除也是「用一份清单写一批 ref」的操作，所以「读 ref 清单 + 按它写 `refs/remotes/origin/*`

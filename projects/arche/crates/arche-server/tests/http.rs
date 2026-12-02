@@ -197,6 +197,61 @@ fn a_push_session_publishes_its_records_with_the_refs() {
     assert_eq!(pushed.head_commit().unwrap(), head);
 }
 
+/// A push publishes a branch and says so here: `refs/remotes/origin/<branch>` is what
+/// the next push sends as the branch's `expected`, and the remote compares it strictly.
+/// One Foundry workspace pushes once per stage with no fetch in between, so a workspace
+/// that kept the pre-push value was answered with a 409 against its own previous push -
+/// and a retry after a push that landed its branch but failed on the comments could
+/// never succeed.
+#[test]
+fn a_second_push_from_the_same_workspace_is_not_refused() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    let repo = Repository::init(&server_repo).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    drop(repo);
+
+    let address = serve(&root);
+    let url = format!("http://{address}/project");
+    let workspace = TempDir::new().unwrap();
+    let clone = arche_client::clone_from(&url, workspace.path(), Some("main")).unwrap();
+
+    clone.comment_add("technical/app", "补充错误码").unwrap();
+    clone.create_technical_system("second").unwrap();
+    clone.add_all().unwrap();
+    clone.commit_index("add second", true).unwrap();
+    arche_client::push(&clone, false).unwrap();
+
+    // The same tip, only the comment store changed: this push publishes no ref, so it
+    // must not be judged against a branch value the first push made stale.
+    clone.comment_add("technical/app", "再补一条").unwrap();
+    arche_client::push(&clone, false).unwrap();
+
+    // And a push that does carry a new commit, still without a fetch in between.
+    clone.create_technical_system("third").unwrap();
+    clone.add_all().unwrap();
+    let head = clone.commit_index("add third", true).unwrap();
+    arche_client::push(&clone, false).unwrap();
+
+    assert_eq!(
+        clone.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(head),
+        "the push did not record the tip it left on the remote"
+    );
+
+    let pushed = Repository::open(&server_repo).unwrap();
+    assert_eq!(pushed.ref_hash("refs/heads/main").unwrap(), Some(head));
+    let bodies: Vec<String> = pushed
+        .comment_list_on("main", None, CommentFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|comment| comment.body)
+        .collect();
+    assert_eq!(bodies, ["补充错误码", "再补一条"]);
+}
+
 /// A ref only moves to a commit the server can serve: a push that stopped
 /// half-way leaves the commit or its snapshot records missing, and a ref written
 /// to it anyway makes the branch unusable for every later clone.

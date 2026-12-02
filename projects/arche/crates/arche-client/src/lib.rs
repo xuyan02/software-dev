@@ -419,6 +419,12 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         let head = repo.head_commit()?;
         let expected = remote.ref_hash(&name)?;
         remote.update_ref_checked(&name, expected, head, force)?;
+        // The branch has moved on the remote, so this workspace has to record that
+        // move: the next push sends this ref as the branch's `expected`. It is written
+        // here - before the comments, whose failure says nothing about the branch -
+        // because a push that landed its branch and then failed would otherwise leave
+        // a stale value no retry can satisfy ([`record_pushed_refs`]).
+        record_pushed_branch(repo, &branch, head)?;
         // The answer is the remote's store after the merge, and the ids in it are
         // the ones the remote assigned. It is merged rather than installed: a comment
         // added, or a `resolve`/`clear` written, here while the push was in flight is
@@ -1148,7 +1154,8 @@ fn push_failure(context: String, answer: &str) -> anyhow::Error {
 }
 
 fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
-    let body = encode_bundle(&build_push_bundle(repo, force)?);
+    let bundle = build_push_bundle(repo, force)?;
+    let body = encode_bundle(&bundle);
     let base = url.trim_end_matches('/');
     let response = http_client()
         .post(format!("{base}/push"))
@@ -1164,6 +1171,10 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         let body = read_http_text(response, MAX_ERROR_BODY, "push").unwrap_or_default();
         return Err(push_failure(format!("push: HTTP {status}: "), body.trim()));
     }
+    // The branch has landed, so what this workspace reads as the remote tip is now
+    // this bundle's `new` - including when the comments below fail, which says nothing
+    // about the branch ([`record_pushed_refs`]).
+    record_pushed_refs(repo, &bundle)?;
     let comments = http_client()
         .put(format!("{base}/comments"))
         .body(repo.export_comments()?)
@@ -1276,6 +1287,38 @@ fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBundle> {
         records: records.into_values().collect(),
         refs,
     })
+}
+
+/// Record the tips a push left on the remote as this workspace's remote-tracking refs.
+///
+/// `refs/remotes/origin/<branch>` is not only what a `checkout` of a branch this
+/// repository has not worked on starts from: it is also the value a push sends as the
+/// branch's `expected` ([`build_push_bundle`]), which the remote compares strictly. It
+/// was written by clone/fetch/pull alone, so a push left it at the tip the branch had
+/// *before* that push - and the branch's own move then looked like a move by another
+/// client: the next push in the same workspace sent that stale value as `expected` and
+/// was refused with `ref ... changed`, which the answer tells to repair with a
+/// `pull` that only helps because the fetch it runs writes this ref. Two pushes with
+/// no fetch between them are the normal case for one Foundry workspace (a review round
+/// pushes once per stage), and a push whose branch landed but whose comment step failed
+/// could not be retried at all.
+///
+/// What a push knows is exactly this: the remote applies the bundle's ref commands in
+/// one transaction, so a non-2xx answer means none of them landed and a success means
+/// the branch is at that command's `new`. The caller therefore records it as soon as
+/// the branch has landed, and not after the comments.
+fn record_pushed_refs(repo: &Repository, bundle: &PushBundle) -> Result<()> {
+    for command in &bundle.refs {
+        record_pushed_branch(repo, &command.branch, command.new)?;
+    }
+    Ok(())
+}
+
+/// Record one branch a push just published ([`record_pushed_refs`]). The local
+/// transport does not build a bundle - it copies the record trees and moves the ref
+/// itself - but the tip it leaves on the remote is the same fact.
+fn record_pushed_branch(repo: &Repository, branch: &str, tip: CommitHash) -> Result<()> {
+    repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
 }
 
 fn collect_packed_records(
@@ -2178,9 +2221,10 @@ fn listed_refs<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<(Stri
 
 fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
-    let bundle = encode_bundle(&build_push_bundle(repo, force)?);
-    writeln!(stdin, "BUNDLE {}", bundle.len())?;
-    stdin.write_all(&bundle)?;
+    let bundle = build_push_bundle(repo, force)?;
+    let bytes = encode_bundle(&bundle);
+    writeln!(stdin, "BUNDLE {}", bytes.len())?;
+    stdin.write_all(&bytes)?;
     stdin.flush()?;
     let Some(line) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push")? else {
         bail!("ssh push failed: connection closed before response");
@@ -2189,6 +2233,10 @@ fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
         let error = line.strip_prefix("ERR").map(str::trim).unwrap_or(&line);
         return Err(push_failure("ssh push failed: ".to_owned(), error));
     }
+    // As over HTTP: the branch has landed, so this workspace's remote-tracking ref
+    // names it now, before the comments whose failure says nothing about the branch
+    // ([`record_pushed_refs`]).
+    record_pushed_refs(repo, &bundle)?;
     let comments = repo.export_comments()?;
     writeln!(stdin, "COMMENTS {}", comments.len())?;
     stdin.write_all(&comments)?;
@@ -2989,6 +3037,47 @@ mod tests {
             Some(head),
             "the branch the remote names was not pointed"
         );
+    }
+
+    /// A push publishes a branch and records the tip it left on the remote: that ref is
+    /// what the next push sends as the branch's `expected`, so a workspace that pushed
+    /// and did not fetch in between would otherwise judge its own move as another
+    /// client's and be refused.
+    #[test]
+    fn a_local_push_records_the_tip_it_left_on_the_remote() {
+        use tempfile::TempDir;
+
+        let remote_dir = TempDir::new().unwrap();
+        let remote = Repository::init(remote_dir.path()).unwrap();
+        remote.create_technical_system("app").unwrap();
+        remote.add_all().unwrap();
+        remote.commit_index("init", true).unwrap();
+        let workspace = TempDir::new().unwrap();
+        let repo = clone_from(
+            remote_dir.path().to_str().unwrap(),
+            workspace.path().join("clone"),
+            Some("main"),
+        )
+        .unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("init", true).unwrap();
+
+        push(&repo, false).unwrap();
+        assert_eq!(
+            remote.ref_hash("refs/heads/main").unwrap(),
+            Some(head),
+            "the push did not move the remote branch"
+        );
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/main").unwrap(),
+            Some(head),
+            "the push did not record the tip it left on the remote"
+        );
+
+        // A second push with no fetch in between publishes nothing and is not refused.
+        repo.comment_add("technical/main", "一条评论").unwrap();
+        push(&repo, false).unwrap();
     }
 
     #[test]

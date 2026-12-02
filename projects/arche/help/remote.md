@@ -33,6 +33,9 @@ push：
   - 只推送当前分支，工作区里其他本地分支不会一起推送；
   - 记录先进入 incoming/ quarantine；
   - ref 使用 expected-old CAS；
+  - push 成功后把 `refs/remotes/origin/<branch>` 写成这次发布的 tip：这条 ref 正是下一次
+    push 的 expected，所以同一工作区连续 push（中间没有 fetch/pull）不会被自己上一次 push
+    留下的旧值判成「远端分支变了」；分支已经落地、评论上传失败时也一样，重试能继续；
   - 非 force 要求 fast-forward；
   - 服务端支持多 ref 的 refs.transaction；
   - 受保护分支只能由 admin token 更新。
@@ -51,7 +54,10 @@ pull：
     智能体），restore 需要的 id 就来自那里，别的 workspace 清空、经 fetch/pull 合并进来的评论
     也一样；
   - 时间戳来自另一端，超前本地时钟超过 5 分钟的值按 5 分钟计，所以写坏时钟或手拼载荷的副本
-    不能凭一个不可能的时间戳永久赢过后续写入；每条记录还带 `updated_by`，合并结果可以归因到
+    不能凭一个不可能的时间戳永久赢过后续写入；夹的是决定合并新旧的那个 `updated_at`，
+    `created_at` 不按读到的时刻夹——它是评论 identity 的一部分（`branch` + `target` + 正文 +
+    作者 + `created_at`），按读到的时刻改写它会让同一份内容每次读出来都是另一条评论，合并
+    于是不断把同一条评论复制一份；每条记录还带 `updated_by`，合并结果可以归因到
     写下那份状态的智能体；
   - 合并结果与本地相同就不写本地评论存储（不取写锁、不落盘），只读检出上的 fetch 也能导入
     一份没有变化的评论表；

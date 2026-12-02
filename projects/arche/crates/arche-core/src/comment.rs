@@ -664,6 +664,13 @@ fn encode_comments(comments: &[Comment]) -> Vec<u8> {
 }
 
 fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+    decode_comments_at(bytes, now())
+}
+
+/// [`decode_comments`] with the read clock named, so a test can read the same bytes at
+/// two different moments and see that what it gets back is the same comment
+/// ([`Comment::sanitized`]).
+fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
     let mut reader = Reader::new(bytes);
     if reader.bytes(4)? != COMMENT_MAGIC {
         bail!("invalid comment store magic");
@@ -678,7 +685,6 @@ fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     // count the remaining bytes cannot hold.
     let count = reader.bounded_count(26)?;
     let mut comments = Vec::with_capacity(count);
-    let read_at = now();
     for _ in 0..count {
         let id = reader.u64()?;
         let branch = if version >= 4 {
@@ -729,21 +735,34 @@ fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
 /// A timestamp a comment claims, read as a claim about a time.
 ///
 /// The value arrives from another end, so it is bounded before it becomes a
-/// judgement: a stamp before the epoch is read as the epoch, a stamp ahead of this
-/// machine's clock by more than [`MAX_CLOCK_SKEW`] is read as that boundary, and an
-/// update that predates its own creation is read as the creation. What is left is a
-/// time that could have happened - never one that wins every merge for ever
-/// ([`MAX_CLOCK_SKEW`]).
+/// judgement: a stamp before the epoch is read as the epoch, and a stamp ahead of this
+/// machine's clock by more than [`MAX_CLOCK_SKEW`] is read as that boundary. What is
+/// left is a time that could have happened - never one that wins every merge for ever
+/// ([`MAX_CLOCK_SKEW`]). Only what decides a merge is read this way (see
+/// [`Comment::sanitized`]).
 fn sane_stamp(stamp: i64, floor: i64, read_at: i64) -> i64 {
     stamp.clamp(floor, read_at.saturating_add(MAX_CLOCK_SKEW))
 }
 
 impl Comment {
-    /// The record with every timestamp it claims bounded by what could have
+    /// The record with the timestamp a merge reads bounded by what could have
     /// happened ([`sane_stamp`]).
+    ///
+    /// `updated_at` is the merge's judgement - which copy of a comment was written
+    /// last - so it is the field that has to be bounded: a copy stamped `i64::MAX`
+    /// would otherwise win every merge for ever. It is floored at the creation, because
+    /// an update that predates the creation of the comment is read as the creation.
+    ///
+    /// `created_at` is *not* bounded by the read clock, because it is part of the
+    /// record's [`CommentIdentity`] - what makes two copies of one comment the same
+    /// comment - and an identity has to be decided by the bytes: clamping it to
+    /// `read_at + MAX_CLOCK_SKEW` gives each read of the same bytes a different value,
+    /// so a copy whose author's clock is ahead no longer pairs with the copy next to
+    /// it, and every merge adds a duplicate. Its epoch floor is kept: it is the same
+    /// answer for the same bytes, and a creation before the epoch is not a time.
     fn sanitized(mut self, read_at: i64) -> Comment {
-        self.created_at = sane_stamp(self.created_at, 0, read_at);
-        self.updated_at = sane_stamp(self.updated_at, self.created_at, read_at);
+        self.created_at = self.created_at.max(0);
+        self.updated_at = sane_stamp(self.updated_at.max(self.created_at), 0, read_at);
         self
     }
 }
@@ -983,6 +1002,45 @@ mod tests {
         assert!(
             store.load().unwrap()[0].resolved,
             "a newer local write lost to a stamp written before it"
+        );
+    }
+
+    /// The creation stamp is part of what identifies a comment, so it cannot depend on
+    /// when the bytes were read: a copy whose author's clock is ahead would name a
+    /// different comment at every read, and a merge - which reads the two copies at two
+    /// different moments - would add another copy of it instead of pairing it.
+    #[test]
+    fn a_creation_stamp_from_a_clock_ahead_identifies_the_same_comment() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut ahead = comment(1, "shared", false);
+        ahead.created_at = now() + MAX_CLOCK_SKEW * 4;
+        ahead.updated_at = ahead.created_at;
+        let bytes = encode_comments(std::slice::from_ref(&ahead));
+
+        let read_now = decode_comments_at(&bytes, now()).unwrap();
+        let read_later = decode_comments_at(&bytes, now() + 600).unwrap();
+        assert_eq!(
+            read_now[0].created_at, ahead.created_at,
+            "decode rewrote the stamp it identifies the comment by"
+        );
+        assert!(
+            same_comment(&read_now[0], &read_later[0]),
+            "the same bytes named two comments: {:?} vs {:?}",
+            read_now[0],
+            read_later[0]
+        );
+
+        // The copy the later read named merges into the store as the comment it already
+        // holds. It is the creation stamp that pairs them: the copies' `updated_at` are
+        // bounded by what could have happened, which is a different number at each read.
+        store.merge(&bytes, true).unwrap();
+        store.merge(&encode_comments(&read_later), true).unwrap();
+        let comments = store.load().unwrap();
+        assert_eq!(
+            comments.len(),
+            1,
+            "a merge duplicated the comment: {comments:?}"
         );
     }
 
