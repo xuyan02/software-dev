@@ -1418,7 +1418,7 @@ fn main() -> Result<()> {
         }
         Command::Log { limit } => {
             let repo = Repository::open(".")?;
-            for (hash, commit) in repo.log()?.into_iter().take(limit) {
+            for (hash, commit) in repo.log(Some(limit))? {
                 println!("commit {}", hash.to_hex());
                 println!("Author: {}", commit.author);
                 println!("Date:   {}", commit.timestamp);

@@ -77,6 +77,9 @@ pub struct Ancestry<'a> {
     /// The commit the walk stops before reading, when the caller is only
     /// interested in what came after it.
     stop: Option<CommitHash>,
+    /// How many commits the walk may read, when the caller asked for the first
+    /// few rather than for the whole chain.
+    limit: Option<usize>,
     depth: usize,
     repeat: Repeat,
 }
@@ -94,6 +97,7 @@ impl<'a> Ancestry<'a> {
             seen,
             next: (!start.is_zero()).then_some(start),
             stop: None,
+            limit: None,
             depth: 0,
             repeat,
         }
@@ -106,6 +110,19 @@ impl<'a> Ancestry<'a> {
     /// - checked when the ref first reached it - so it is not read again.
     pub fn until(mut self, stop: Option<CommitHash>) -> Self {
         self.stop = stop;
+        self
+    }
+
+    /// End the walk once it has read `limit` commits.
+    ///
+    /// This is the "the first few of a history" form: a caller that answers with
+    /// the tip - or with the first N commits - never needs the rest of the chain,
+    /// so the bound belongs to the walk. A chain that is longer than `limit` is
+    /// then a normal end, not [`ChainError::Depth`] and not
+    /// [`ChainError::Loop`]: what lies below the last commit the caller asked for
+    /// is not read, so it cannot be judged either.
+    pub fn at_most(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
         self
     }
 
@@ -162,6 +179,11 @@ impl<'a> Ancestry<'a> {
             return Ok(None);
         };
         if Some(hash) == self.stop || hash.is_zero() {
+            return Ok(None);
+        }
+        if self.limit.is_some_and(|limit| self.depth >= limit) {
+            // The caller asked for fewer commits than the chain holds, so the walk
+            // ends here: nothing below the last one it asked for is read.
             return Ok(None);
         }
         self.depth += 1;
@@ -261,5 +283,37 @@ mod tests {
         assert_eq!(first.0, top);
         assert!(walk.next_commit().unwrap().is_none());
         assert!(!seen.contains(&base), "the stop commit was read");
+    }
+
+    /// A walk told to read at most a few commits ends there, and ends normally:
+    /// what lies below the last commit it was asked for is not read, so it is not
+    /// judged either - not for looping, and not for being deeper than one request
+    /// may walk.
+    #[test]
+    fn a_walk_of_a_few_commits_does_not_read_the_rest() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let second = commit(&repo, Some(base));
+        let third = commit(&repo, Some(second));
+
+        let mut seen = HashSet::new();
+        {
+            let mut walk = Ancestry::new(&repo, third, &mut seen, Repeat::Refuse).at_most(2);
+            let first = walk.next_commit().unwrap().unwrap();
+            assert_eq!(first.0, third);
+            let next = walk.next_commit().unwrap().unwrap();
+            assert_eq!(next.0, second);
+            assert!(walk.next_commit().unwrap().is_none());
+            assert!(!walk.seen().contains(&base), "the walk read past its limit");
+            assert_eq!(walk.depth(), 2, "the limit was counted as depth");
+        }
+        assert!(!seen.contains(&base));
+
+        // Nothing is read at all when nothing is asked for.
+        let mut seen = HashSet::new();
+        let mut walk = Ancestry::new(&repo, third, &mut seen, Repeat::Refuse).at_most(0);
+        assert!(walk.next_commit().unwrap().is_none());
+        assert!(seen.is_empty());
     }
 }

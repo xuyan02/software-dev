@@ -1746,7 +1746,11 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 - 符号集合是仓库级的：`Repository::symbol_record_listing` 与清单共用同一份缓存，push 不再
   自己扫一遍符号存储；
 - bundle 先进入 `incoming/` quarantine；
-- 校验 hash、路径、对象闭包、ref expected-old；
+- 校验 hash、路径、对象闭包、ref expected-old；一条 ref 只能移到「本仓库能完整服务」的
+  提交上：链上的每个 commit 与它快照里的每个 object 都能读回、名字与内容一致，object 记录
+  写下的每个符号（`Object::symbols()`）也能读回且名字与内容一致——记录名与它的内容一致
+  并不能说明记录内部命名的符号存在，而缺一条符号就让这个分支上所有按 qname 的读取失败，
+  且 ref 让 `gc` 永远保留它；
 - 在 `flock` 保护的 ref 临界区发布并原子更新 ref；
 - 「提交一次 push」只有一份实现（`arche_server::Push::commit`）：发布 staging 区的记录、移动
   ref、成功后 repack，都在同一处，四个入口（HTTP `PUT /refs`、`POST /push`、stdio `REFSET`、
@@ -1872,6 +1876,11 @@ arche branch delete
 arche log
 arche show
 ```
+
+`arche log --limit <n>` 的 `<n>` 限的是**遍历**而不是输出：只要前 n 条就结束，第 n 条之后的
+父链既不打开也不解码（`Ancestry::at_most`），所以历史多长都不影响 `arche log --limit 1` 的
+代价，也不会在历史超过 `MAX_ANCESTRY_DEPTH` 时失败——把「一次请求最多读多少」施加到一条
+本就只需要 tip 的请求上，只会让健康检查把活得好好的仓库判成不可读。
 
 ### 17.2 对象
 

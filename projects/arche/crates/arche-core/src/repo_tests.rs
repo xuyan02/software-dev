@@ -757,13 +757,57 @@ fn create_system_updates_worktree_then_commits() {
     let (qname, _) = repo.create_technical_system("app").unwrap();
     assert_eq!(repo.resolve(qname).unwrap(), "technical/app");
     assert!(repo.find_by_qname("technical/app").is_ok());
-    assert_eq!(repo.log().unwrap().len(), 1);
+    assert_eq!(repo.log(None).unwrap().len(), 1);
 
     repo.add_all().unwrap();
     repo.commit_index("add app", false).unwrap();
-    let log = repo.log().unwrap();
+    let log = repo.log(None).unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(log[0].1.message, "add app");
+}
+
+/// A request that asks for the first commits of a history is asking for a part
+/// that does not depend on how long the rest is, so the walk stops there: what
+/// lies below the last commit it printed is not read - and a history that loops
+/// below that point is therefore not refused by a request that never reaches it.
+#[test]
+fn a_log_that_asks_for_a_few_commits_reads_no_further() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let head_commit = repo.read_commit(head).unwrap();
+
+    // A commit on top of the branch, and then the branch's own record rewritten
+    // to point at it: `head -> second -> head` is a chain that never ends.
+    let second = CommitHash(Hash32::sha256(b"the second commit of a loop"));
+    let commit = Commit {
+        parent: Some(head),
+        root: head_commit.root,
+        message: "second".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: head_commit.objects.clone(),
+    };
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), second.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+    let looped = Commit {
+        parent: Some(second),
+        ..head_commit
+    };
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), head.0);
+    fs::write(&path, looped.encode()).unwrap();
+
+    let tip = repo.log(Some(1)).unwrap();
+    assert_eq!(tip.len(), 1, "asking for one commit read more than one");
+    assert_eq!(tip[0].0, head);
+    let first_two = repo.log(Some(2)).unwrap();
+    assert_eq!(first_two.len(), 2);
+    assert_eq!(first_two[1].0, second);
+
+    // The whole history still refuses a chain that leads back into itself.
+    let error = repo.log(None).unwrap_err();
+    assert!(format!("{error:#}").contains("loops back"), "{error:#}");
 }
 
 #[test]
@@ -771,6 +815,8 @@ fn comments_are_stored_outside_object_graph() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     repo.create_technical_system("app").unwrap();
+    repo.set_document_text("technical/app", "position", "定位")
+        .unwrap();
     repo.add_all().unwrap();
     repo.commit_index("add app", false).unwrap();
     let before = repo.find_by_qname("technical/app").unwrap();
@@ -945,6 +991,8 @@ fn a_ref_that_is_gone_while_it_is_listed_is_not_a_failed_listing() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     repo.create_technical_system("app").unwrap();
+    repo.set_document_text("technical/app", "position", "定位")
+        .unwrap();
     repo.add_all().unwrap();
     let head = repo.commit_index("init", true).unwrap();
     // The entry is there and the file it names is not: what a ref deleted
@@ -1304,7 +1352,7 @@ fn gc_collects_an_upload_no_ref_names() {
     assert!(repo.read_commit(commit).is_err());
     assert!(repo.read(object).is_err());
     // What the refs name is untouched.
-    assert!(repo.log().is_ok());
+    assert!(repo.log(None).is_ok());
     assert!(repo.find_by_qname("requirement/story").is_ok());
 }
 
@@ -1341,7 +1389,7 @@ fn gc_collects_an_upload_a_pack_holds() {
         packs[0], pack,
         "the pack holds other records, so it is a different file"
     );
-    assert!(repo.log().is_ok());
+    assert!(repo.log(None).is_ok());
     let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
     for (_, object) in &head.objects {
         repo.read(*object).unwrap();
@@ -1382,7 +1430,7 @@ fn gc_keeps_the_legacy_format_of_the_pack_it_rewrites() {
         !crate::pack::is_indexed(&packs[0]).unwrap(),
         "the collection wrote the pack back in the current format"
     );
-    assert!(repo.log().is_ok());
+    assert!(repo.log(None).is_ok());
     let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
     for (_, object) in &head.objects {
         repo.read(*object).unwrap();
@@ -1409,7 +1457,7 @@ fn gc_keeps_every_commit_a_ref_names() {
     assert_eq!(removed.objects, 0, "and every object is on a commit");
     assert!(repo.read_commit(head).is_ok());
     assert!(repo.read_commit(side).is_ok());
-    assert_eq!(repo.log().unwrap().len(), 2);
+    assert_eq!(repo.log(None).unwrap().len(), 2);
 }
 
 /// The pass walks every ref's parent chain, and a chain is made of records
@@ -2193,6 +2241,93 @@ fn a_ref_is_not_moved_to_a_symbol_that_is_not_its_name() {
         "{error:#}"
     );
     assert_eq!(repo.ref_hash("refs/heads/broken-symbol").unwrap(), None);
+}
+
+/// An object writes a symbol field even when it has no name in it - a story
+/// without a protagonist, a field an older version of the format did not carry -
+/// and no record is stored under zero. So a zero symbol is "no name", not a
+/// record the branch cannot be served: a commit carrying such an object is
+/// accepted.
+#[test]
+fn a_zero_symbol_is_a_field_an_object_does_not_have() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let (_, story) = repo.create_requirement_story("bare").unwrap();
+    let object = repo.read(story).unwrap();
+    assert!(
+        object
+            .symbols()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol.is_zero()),
+        "the story names a field it does not have"
+    );
+
+    let commit = Commit {
+        parent: None,
+        root: story,
+        message: "a story without a protagonist".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: Vec::new(),
+    };
+    let hash = commit.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+
+    repo.update_ref_checked("refs/heads/unserved", None, hash, true)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/unserved").unwrap(), Some(hash));
+}
+
+/// An object record can be here, decode, and agree with the name it is stored
+/// under, and still name a symbol this repository does not have: that is what a
+/// push leaves behind when it carried the objects and every name but one. The
+/// record-level check - name against content - cannot see it, while a read
+/// through the branch resolves those names.
+#[test]
+fn a_ref_is_not_moved_to_a_commit_whose_object_names_a_missing_symbol() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let root = repo.find_by_qname("technical").unwrap();
+
+    // One of the names the object writes, removed from the store the way an
+    // upload that never carried it would leave it.
+    let object = repo.read(root).unwrap();
+    let named = object.symbols().unwrap();
+    assert!(!named.is_empty(), "the root object names no symbol");
+    let missing = named
+        .into_iter()
+        .find(|symbol| crate::util::fanout_path(&repo.dir().join("symbols"), symbol.0).is_file())
+        .expect("the root object names a stored symbol");
+    fs::remove_file(crate::util::fanout_path(
+        &repo.dir().join("symbols"),
+        missing.0,
+    ))
+    .unwrap();
+    assert!(repo.resolve(missing).is_err());
+
+    // A history of its own, so nothing but this commit is walked: the object is
+    // servable under its own name, it is the name inside it that is not.
+    let commit = Commit {
+        parent: None,
+        root,
+        message: "an object whose name never arrived".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: Vec::new(),
+    };
+    let hash = commit.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+
+    let error = repo
+        .update_ref_checked("refs/heads/unserved", None, hash, true)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    assert_eq!(repo.ref_hash("refs/heads/unserved").unwrap(), None);
 }
 
 /// A branch listing is what a fetch asks for, and a push repacks: afterwards

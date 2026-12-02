@@ -2672,7 +2672,8 @@ impl Repository {
     /// The commit and the objects of its snapshot are what a branch is made of; a
     /// record that cannot be served here makes every read of the branch fail, so
     /// each of them is read back through [`Self::verify_record`] before a ref is
-    /// allowed to depend on it.
+    /// allowed to depend on it - together with every symbol those objects name,
+    /// which is the second half of the same question ([`Self::verify_record`]).
     fn check_commit_served(
         &self,
         name: &str,
@@ -2721,8 +2722,10 @@ impl Repository {
     /// an object payload a client cut short, a symbol file whose two halves
     /// disagree. A ref moved onto such a record leaves a branch that no read can
     /// open and that [`Self::gc`] keeps alive, because everything a commit reaches
-    /// is a reachable root. So the record is read back and decoded, and a symbol is
-    /// also checked against the text its name is the hash of.
+    /// is a reachable root. So the record is read back and decoded, a symbol is
+    /// also checked against the text its name is the hash of, and an object is
+    /// checked for the records it names ([`Object::symbols`]) - a record that
+    /// decodes and agrees with its own name says nothing about the names inside it.
     ///
     /// `verified` is what one walk has already read back: a record's name is the
     /// hash of its content, so the same name is the same record and a history that
@@ -2757,8 +2760,26 @@ impl Repository {
                     .with_context(|| format!("object {} is missing", hash.to_hex()))?;
                 check_record_content(kind, hash, &bytes)
                     .with_context(|| format!("object {} cannot be served", hash.to_hex()))?;
-                Object::load(self, ObjectHash(hash))
+                let object = Object::load(self, ObjectHash(hash))
                     .with_context(|| format!("object {} cannot be decoded", hash.to_hex()))?;
+                // An object record names its qname and its other symbol fields, and
+                // a read reaches those names: a symbol that did not arrive with it
+                // makes the branch unreadable in exactly the way a missing object
+                // does, while this check - name against content - cannot see it.
+                // The names are read out of the record itself, so every symbol
+                // field the format writes is covered. A zero symbol is a field the
+                // object does not have - a story without a protagonist, a field an
+                // older version of the format did not carry - and no record is
+                // stored under zero, so there is nothing to serve there.
+                for symbol in object.symbols()? {
+                    if symbol.is_zero() {
+                        continue;
+                    }
+                    self.verify_record(PackKind::Symbol, symbol.0, verified)
+                        .with_context(|| {
+                            format!("object {} names symbol {}", hash.to_hex(), symbol.to_hex())
+                        })?;
+                }
             }
             PackKind::Symbol => {
                 let text = self
@@ -3016,13 +3037,26 @@ impl Repository {
         self.commits.read(self.head_commit()?)
     }
 
-    pub fn log(&self) -> Result<Vec<(CommitHash, Commit)>> {
+    /// The history of the current branch, newest first, at most `limit` commits.
+    ///
+    /// `limit` bounds the walk, not the answer: a caller that wants the tip - or
+    /// the first N commits - is asking for a part of the chain that does not
+    /// depend on how long the rest of it is, so the bound is handed to the walk
+    /// ([`Ancestry::at_most`]) instead of being applied to a history that was read
+    /// in full. `None` is the whole history, read as far as
+    /// [`MAX_ANCESTRY_DEPTH`] allows.
+    ///
+    /// A history is a chain of records, and a record's name need not match its
+    /// content, so the chain is bounded and loop-checked the way every other walk
+    /// is ([`crate::ancestry`]). A chain that is longer than `limit` is not an
+    /// error: its remainder is simply not read.
+    pub fn log(&self, limit: Option<usize>) -> Result<Vec<(CommitHash, Commit)>> {
         let mut result = Vec::new();
-        // A history is a chain of records, and a record's name need not match its
-        // content, so the chain is bounded and loop-checked the way every other walk
-        // is ([`crate::ancestry`]).
         let mut seen = HashSet::new();
         let mut walk = Ancestry::new(self, self.head_commit()?, &mut seen, Repeat::Refuse);
+        if let Some(limit) = limit {
+            walk = walk.at_most(limit);
+        }
         while let Some((hash, commit)) = walk.next_commit()? {
             result.push((hash, commit));
         }
