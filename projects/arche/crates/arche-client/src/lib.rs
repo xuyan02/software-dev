@@ -724,6 +724,19 @@ fn records_needed(
 /// repacks continuously cannot turn a fetch into a loop.
 const MAX_RELISTS: usize = 4;
 
+/// How many pages one record listing may have.
+///
+/// A page is bounded, but how many of them a listing has is the remote's answer as
+/// well: the transfer asks for the page the last one named, so a remote that keeps
+/// answering "there is more" - an older version, a third-party implementation of
+/// `?after=`/`PAGELIST`, a buggy `serve` - would otherwise decide how long a
+/// `fetch`, `pull` or `clone` runs, and the transfer would never return. Like
+/// [`MAX_RELISTS`], the budget is not a limit on the repositories a remote may
+/// hold: a page carries up to `LISTING_PAGE_BYTES` of names, so this many pages is
+/// far more names than a repository of records has, and it is only reached by a
+/// remote that does not end its listing.
+const MAX_LISTING_PAGES: usize = 1024;
+
 /// The largest body the client accepts from the other end.
 ///
 /// Every framed answer declares its length - `OK <len>` on stdio, a
@@ -887,18 +900,59 @@ fn may_relist(relative: &str, relists: &mut usize) -> Result<()> {
     Ok(())
 }
 
+/// Count one page against the pages one listing may have.
+///
+/// Running out of the budget is a failed transfer, as with [`MAX_RELISTS`]: a
+/// remote that does not end its listing is one this transfer cannot finish, and a
+/// transfer that stopped reading pages would end "successfully" with refs it was
+/// supposed to move left where they were.
+fn count_listing_page(pages: &mut usize) -> Result<()> {
+    *pages += 1;
+    if *pages > MAX_LISTING_PAGES {
+        bail!("fetch: the listing did not end after {MAX_LISTING_PAGES} pages");
+    }
+    Ok(())
+}
+
+/// Where the next page of a listing starts, checked against the page just read.
+///
+/// The cursor is the remote's name for a place in its listing, and a listing is
+/// sorted: the next cursor has to be past the one the page was asked with, or the
+/// page names nothing new and the transfer would ask for it again for ever. A page
+/// whose cursor does not move is therefore a peer that is not ending its listing,
+/// and the transfer fails instead of following it. See [`MAX_LISTING_PAGES`].
+fn next_listing_cursor(after: Option<&str>, next: Option<String>) -> Result<Option<String>> {
+    let Some(cursor) = next else {
+        return Ok(None);
+    };
+    if let Some(after) = after
+        && cursor.as_str() <= after
+    {
+        bail!(
+            "fetch: the remote answered the page after {after:?} with the cursor {cursor:?}, \
+             which is not past it"
+        );
+    }
+    Ok(Some(cursor))
+}
+
 /// Add the names of a listing page to what the transfer still has to fetch.
 ///
-/// A name that reached this queue once is never queued again, so a server that
-/// keeps listing the same records cannot make one transfer fetch them twice; a
-/// name that does not reach into a record tree is dropped, as in
-/// [`listed_record_paths`], because the remote chose it. What is left is the names
-/// of one page - bounded because the page that brought them is bounded - and one
-/// name may not be longer than [`MAX_LISTED_NAME`].
+/// A name that reached this queue once in the page is never queued twice from it,
+/// so a server that lists the same record twice in one page cannot make one
+/// transfer fetch it twice; a name that does not reach into a record tree is
+/// dropped, as in [`listed_record_paths`], because the remote chose it. A listing
+/// is sorted and a page names the names after the cursor it was asked for, so a
+/// name at or before `after` is one this transfer has already passed - fetched, or
+/// decided it has it - and is dropped as well: a page that repeats the names of an
+/// earlier page cannot make the transfer download them again. What is left is the
+/// names of one page - bounded because the page that brought them is bounded - and
+/// one name may not be longer than [`MAX_LISTED_NAME`].
 fn extend_pending<'a>(
     pending: &mut VecDeque<String>,
     seen: &mut HashSet<String>,
     names: impl IntoIterator<Item = &'a str>,
+    after: Option<&str>,
 ) -> Result<()> {
     for name in names {
         if !valid_record_path(name) {
@@ -906,6 +960,11 @@ fn extend_pending<'a>(
         }
         if name.len() > MAX_LISTED_NAME {
             bail!("remote listed a record name longer than {MAX_LISTED_NAME} bytes");
+        }
+        if let Some(after) = after
+            && name <= after
+        {
+            continue;
         }
         if seen.insert(name.to_owned()) {
             pending.push_back(name.to_owned());
@@ -1034,10 +1093,15 @@ fn http_fetch(
     let mut scoped = true;
     if !skip_records {
         let mut relists = 0;
+        // How many pages of the listing this transfer has read: the remote decides
+        // where a page ends, so how many pages there are has a budget of its own
+        // ([`MAX_LISTING_PAGES`]).
+        let mut pages = 0;
         // Where the next page of the listing starts: `None` asks for the first
         // page, and a page that names no next one is the last of the listing.
         let mut after: Option<String> = None;
         loop {
+            count_listing_page(&mut pages)?;
             let (listing, next, listed) =
                 match http_record_listing(&client, base, branch.as_deref(), after.as_deref())? {
                     RecordListing::Names {
@@ -1053,7 +1117,12 @@ fn http_fetch(
             scoped = listed;
             let mut pending: VecDeque<String> = VecDeque::new();
             let mut seen: HashSet<String> = HashSet::new();
-            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
+            extend_pending(
+                &mut pending,
+                &mut seen,
+                listed_record_paths(&listing),
+                after.as_deref(),
+            )?;
             let mut relist = false;
             while let Some(relative) = pending.pop_front() {
                 if local_record_exists(repo, &relative)? {
@@ -1090,7 +1159,7 @@ fn http_fetch(
                 after = None;
                 continue;
             }
-            match next {
+            match next_listing_cursor(after.as_deref(), next)? {
                 Some(cursor) => after = Some(cursor),
                 None => break,
             }
@@ -1422,9 +1491,12 @@ fn ssh_fetch(
     let mut scoped = true;
     if !skip_records {
         let mut relists = 0;
-        // As over HTTP: one page at a time, `None` being the first one.
+        // As over HTTP: one page at a time, `None` being the first one, and both
+        // the pages of the listing and the place each names are bounded.
+        let mut pages = 0;
         let mut after: Option<String> = None;
         loop {
+            count_listing_page(&mut pages)?;
             let (listing, next, listed) = match ssh_record_listing(
                 &mut stdin,
                 &mut stdout,
@@ -1445,7 +1517,12 @@ fn ssh_fetch(
             // `extend_pending` and `listed_record_paths`.
             let mut pending: VecDeque<String> = VecDeque::new();
             let mut seen: HashSet<String> = HashSet::new();
-            extend_pending(&mut pending, &mut seen, listed_record_paths(&listing))?;
+            extend_pending(
+                &mut pending,
+                &mut seen,
+                listed_record_paths(&listing),
+                after.as_deref(),
+            )?;
             let mut relist = false;
             while let Some(relative) = pending.pop_front() {
                 if local_record_exists(repo, &relative)? {
@@ -1483,7 +1560,7 @@ fn ssh_fetch(
                 after = None;
                 continue;
             }
-            match next {
+            match next_listing_cursor(after.as_deref(), next)? {
                 Some(cursor) => after = Some(cursor),
                 None => break,
             }
@@ -1700,6 +1777,80 @@ mod tests {
         assert_eq!(
             listing, "objects/ab/cd/first\nsymbols/ab/cd/second\n",
             "the first line the caller read was not part of the listing"
+        );
+    }
+
+    /// The remote names where a page ends, so the transfer checks that the place
+    /// actually moved: a page whose cursor does not go past the one it was asked
+    /// with would ask for itself again, for ever.
+    #[test]
+    fn a_listing_cursor_that_does_not_move_is_refused() {
+        let first = "objects/ab/cd/one".to_owned();
+        assert_eq!(
+            next_listing_cursor(None, Some(first.clone())).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            next_listing_cursor(
+                Some("objects/ab/cd/one"),
+                Some("objects/ab/cd/two".to_owned())
+            )
+            .unwrap(),
+            Some("objects/ab/cd/two".to_owned())
+        );
+        assert_eq!(
+            next_listing_cursor(Some("objects/ab/cd/one"), None).unwrap(),
+            None
+        );
+
+        let error = next_listing_cursor(Some("objects/ab/cd/one"), Some(first))
+            .expect_err("a cursor that did not move was followed");
+        assert!(format!("{error:#}").contains("not past"), "{error:#}");
+        let error = next_listing_cursor(
+            Some("objects/ab/cd/two"),
+            Some("objects/ab/cd/one".to_owned()),
+        )
+        .expect_err("a cursor that moved backwards was followed");
+        assert!(format!("{error:#}").contains("not past"), "{error:#}");
+    }
+
+    /// A peer that keeps answering "there is more" must not decide how long the
+    /// transfer runs: the pages of one listing have a budget, and running out of it
+    /// fails the transfer instead of ending it early.
+    #[test]
+    fn a_listing_that_does_not_end_runs_out_of_pages() {
+        let mut pages = 0;
+        for _ in 0..MAX_LISTING_PAGES {
+            count_listing_page(&mut pages).unwrap();
+        }
+        let error = count_listing_page(&mut pages).expect_err("a listing that never ended");
+        assert!(format!("{error:#}").contains("did not end"), "{error:#}");
+    }
+
+    /// A page names the names after the cursor it was asked with, so a name at or
+    /// before that cursor is one the transfer has already passed - fetched, or
+    /// found it has - and a page that lists such names again cannot make it fetch
+    /// them a second time.
+    #[test]
+    fn a_name_the_transfer_has_passed_is_not_queued_again() {
+        let mut pending = VecDeque::new();
+        let mut seen = HashSet::new();
+        extend_pending(
+            &mut pending,
+            &mut seen,
+            [
+                "objects/aa/one",
+                "objects/bb/two",
+                "objects/cc/three",
+                "objects/cc/three",
+            ],
+            Some("objects/bb/two"),
+        )
+        .unwrap();
+        assert_eq!(
+            pending.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["objects/cc/three"],
+            "a name the transfer had passed was queued, or a name of the page twice"
         );
     }
 

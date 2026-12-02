@@ -669,13 +669,21 @@ fn route(
                             }
                             // A branch the repository does not have is an answer -
                             // there is nothing of it to list - and not the `500` a
-                            // failed request gets. The body says which "not found"
+                            // failed request gets. The listing reads the branch
+                            // itself and says so, so a branch another client deletes
+                            // while the ref listing was made cannot turn into a
+                            // failed request here. The body says which "not found"
                             // this is, so a client can tell it apart from a server
                             // that does not know `?branch=` at all.
-                            if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
-                                return Ok(("404 Not Found", BRANCH_NOT_FOUND.as_bytes().to_vec()));
+                            match repo.branch_record_files(branch)? {
+                                Some(files) => files,
+                                None => {
+                                    return Ok((
+                                        "404 Not Found",
+                                        BRANCH_NOT_FOUND.as_bytes().to_vec(),
+                                    ));
+                                }
                             }
-                            repo.branch_record_files(branch)?
                         }
                         _ => repo.all_record_files()?,
                     };
@@ -1070,13 +1078,16 @@ fn run_stdio(root: &Path) -> Result<()> {
                     output.flush()?;
                     continue;
                 }
-                if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
-                    writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
-                    output.flush()?;
-                    continue;
-                }
+                // The listing reads the branch itself: a branch that is gone is
+                // this answer and not a failed request, and reading it once means a
+                // branch another client deletes in between cannot turn into one.
                 match repo.branch_record_files(branch) {
-                    Ok(files) => files,
+                    Ok(Some(files)) => files,
+                    Ok(None) => {
+                        writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
+                        output.flush()?;
+                        continue;
+                    }
                     Err(error) => {
                         write_error(&mut output, &error)?;
                         output.flush()?;
@@ -1095,16 +1106,11 @@ fn run_stdio(root: &Path) -> Result<()> {
                 output.flush()?;
                 continue;
             }
-            if repo.ref_hash(&format!("refs/heads/{branch}"))?.is_none() {
-                // The answer HTTP gives as well: no such branch is not a failure,
-                // and the client has to be able to tell it from a server that does
-                // not know `LIST <branch>`.
-                writeln!(output, "ERR {BRANCH_NOT_FOUND}")?;
-                output.flush()?;
-                continue;
-            }
+            // As `PAGELIST`: the answer HTTP gives as well - no such branch is not
+            // a failure, and the client has to be able to tell it from a server
+            // that does not know `LIST <branch>`.
             match repo.branch_record_files(branch) {
-                Ok(files) => {
+                Ok(Some(files)) => {
                     let mut body = String::new();
                     for relative in files {
                         body.push_str(&relative);
@@ -1113,6 +1119,7 @@ fn run_stdio(root: &Path) -> Result<()> {
                     body.push_str("END\n");
                     output.write_all(body.as_bytes())?;
                 }
+                Ok(None) => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
                 Err(error) => write_error(&mut output, &error)?,
             }
             output.flush()?;

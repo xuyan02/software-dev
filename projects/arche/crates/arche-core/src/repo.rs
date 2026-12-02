@@ -1005,6 +1005,11 @@ impl Repository {
         repo.migrate_source_cache()?;
         repo.recover_ref_transaction()?;
         repo.ensure_interaction_root()?;
+        // A writer killed inside a whole-file publish leaves what it was filling
+        // under `tmp/` - a pack rewrite is the largest thing one operation writes -
+        // and nothing else looks there. A file that still has a writer is held, so
+        // only what has no writer left is removed: see `util::sweep_temporary`.
+        crate::util::sweep_temporary(&repo.tmp)?;
         Ok(repo)
     }
 
@@ -1170,10 +1175,19 @@ impl Repository {
     /// that happen to still be loose. `record_bytes` serves a packed record
     /// through the same virtual path, which is what makes the listing usable by a
     /// fetch.
-    pub fn branch_record_files(&self, branch: &str) -> Result<Vec<String>> {
-        let head = self
-            .ref_hash(&format!("refs/heads/{branch}"))?
-            .with_context(|| format!("branch {branch} not found"))?;
+    ///
+    /// The branch is read once, here: `None` is the answer "this repository has no
+    /// such branch", and it is the listing that gives it. A caller that checked the
+    /// ref itself before asking would read it twice, and a branch another client
+    /// deletes between the two reads - Foundry deletes one after every merge -
+    /// would then turn a `pull` of that branch into a failed request instead of the
+    /// "nothing of it to carry" the same event means in the ref listing
+    /// ([`crate::protocol::BRANCH_NOT_FOUND`]). An error is therefore only about
+    /// records that could not be read, and never about a branch that is gone.
+    pub fn branch_record_files(&self, branch: &str) -> Result<Option<Vec<String>>> {
+        let Some(head) = self.ref_hash(&format!("refs/heads/{branch}"))? else {
+            return Ok(None);
+        };
         let mut commits = HashSet::new();
         let mut objects = HashSet::new();
         let mut cursor = Some(head);
@@ -1199,7 +1213,7 @@ impl Repository {
         }
         files.sort();
         files.dedup();
-        Ok(files)
+        Ok(Some(files))
     }
 
     /// Every record this repository can serve a transfer, under the path it is
@@ -2218,6 +2232,10 @@ impl Repository {
         // not touched here even though it holds no maintenance lock while it waits
         // on the remote.
         self.sweep_incoming()?;
+        // So are the temporary files a writer was killed while filling - a pack
+        // rewrite is the largest file one operation writes. A live writer holds its
+        // file, so what is removed here is only what has no writer left.
+        crate::util::sweep_temporary(&self.tmp)?;
         Ok(removed)
     }
 
@@ -9192,6 +9210,58 @@ mod tests {
         drop(lease);
     }
 
+    /// A write is killed inside `tmp/` - the pack a push repacks is the largest
+    /// file one operation writes - and no other path looks there, so `gc` has to
+    /// collect it. What still has a writer is left alone: the file is held while it
+    /// is being filled.
+    #[test]
+    fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let tmp = repo.dir().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        // What a writer killed between creating the name and publishing it leaves:
+        // the file, with nobody holding it.
+        let leftover = crate::util::unique_tmp_path(&tmp, "write");
+        fs::write(&leftover, b"a pack that was never published").unwrap();
+        // A write that is still running keeps its file.
+        let running = crate::util::write_temporary(&tmp, |file| {
+            file.write_all(b"a pack being rewritten")?;
+            Ok(())
+        })
+        .unwrap();
+
+        repo.gc().unwrap();
+        assert!(
+            !leftover.exists(),
+            "gc kept the file of a writer that was killed"
+        );
+        assert!(
+            running.path().is_file(),
+            "gc removed a file that is still being written"
+        );
+        let given_up = running.path().to_owned();
+        drop(running);
+        assert!(
+            !given_up.exists(),
+            "a write that was given up left its file behind"
+        );
+
+        // Opening a repository is the other recovery point, for one no `gc` has run
+        // on since the write was killed.
+        let leftover = crate::util::unique_tmp_path(&tmp, "write");
+        fs::write(&leftover, b"another pack that was never published").unwrap();
+        drop(repo);
+        let repo = Repository::open(temp.path()).unwrap();
+        assert!(
+            !leftover.exists(),
+            "opening the repository kept the file of a killed writer"
+        );
+        assert!(repo.dir().join("tmp").is_dir());
+    }
+
     /// The check a transfer's records pass before they are stored rests on the
     /// record trees being content addressed: an object is stored under the hash of
     /// the bytes that store it. If that ever stops holding, every publish refuses
@@ -9640,27 +9710,44 @@ mod tests {
         let repo = Repository::init(temp.path()).unwrap();
         let qname = repo.intern("technical/packed-symbol").unwrap();
         let relative = relative_record("symbols", qname.0);
-        assert!(
-            repo.branch_record_files("main")
-                .unwrap()
-                .contains(&relative)
-        );
+        let files = repo
+            .branch_record_files("main")
+            .unwrap()
+            .expect("the branch the repository has");
+        assert!(files.contains(&relative));
 
         repo.repack().unwrap();
         assert!(
             list_files(&repo.dir().join("symbols")).unwrap().is_empty(),
             "repack left loose symbols behind"
         );
+        let files = repo
+            .branch_record_files("main")
+            .unwrap()
+            .expect("the branch the repository has");
         assert!(
-            repo.branch_record_files("main")
-                .unwrap()
-                .contains(&relative),
+            files.contains(&relative),
             "the listing lost a symbol that moved into a pack"
         );
         assert!(
             repo.record_bytes(&relative).unwrap().is_some(),
             "the listed path cannot be served"
         );
+    }
+
+    /// A branch that is not there is the listing's own answer, not a failed
+    /// listing: the branch is read once, inside the listing, so there is no second
+    /// read for a branch another client deletes in between, and a caller can
+    /// answer `BRANCH_NOT_FOUND` instead of a server error.
+    #[test]
+    fn a_listing_of_a_branch_that_is_not_there_is_an_empty_answer() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        assert!(
+            repo.branch_record_files("never-pushed").unwrap().is_none(),
+            "a missing branch was reported as a listing, or as a failure"
+        );
+        assert!(repo.branch_record_files("main").unwrap().is_some());
     }
 
     /// The walk over a commit chain is there to check what one update brought, not

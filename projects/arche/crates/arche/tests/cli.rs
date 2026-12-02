@@ -1374,6 +1374,58 @@ fn ssh_pushes_and_fetches_comments() {
     assert!(run(&fourth_repo, &["comment", "list"]).trim().is_empty());
 }
 
+/// A branch the repository does not have is the listing's answer over stdio as
+/// well, for the command a paging client uses (`PAGELIST`) and for the one an older
+/// client uses (`LIST <branch>`): the client tells this answer apart from a server
+/// error, and it is the same answer HTTP gives.
+#[test]
+fn the_stdio_listing_answers_a_missing_branch_instead_of_failing() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("project");
+    let output = arche().arg("init").arg(&server_repo).output().unwrap();
+    assert!(output.status.success(), "init: {output:?}");
+    let run_in = |args: &[&str]| {
+        let output = arche()
+            .current_dir(&server_repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    run_in(&["create", "technical-system", "--name", "app"]);
+    run_in(&["add", "-A"]);
+    run_in(&["commit", "-m", "init"]);
+
+    let mut child = arche()
+        .args(["serve", "--stdio", "--root"])
+        .arg(&server_repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(stdin, "PAGELIST\tmain\t\n").unwrap();
+        write!(stdin, "PAGELIST\tnever-pushed\t\n").unwrap();
+        write!(stdin, "LIST never-pushed\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let answers = listing
+        .lines()
+        .filter(|line| *line == "ERR branch not found")
+        .count();
+    assert_eq!(
+        answers, 2,
+        "a branch the repository does not have was not answered as absent:\n{listing}"
+    );
+    assert!(
+        listing.contains("commits/"),
+        "the branch the repository has was not listed:\n{listing}"
+    );
+}
+
 #[test]
 fn pull_fast_forwards_keeps_local_commits_and_rejects_divergence() {
     let server = TempDir::new().unwrap();
@@ -2907,7 +2959,11 @@ fn a_push_session_that_ends_before_its_refs_leaves_no_staging_area() {
 fn a_refset_block_moves_all_its_refs_or_none_of_them() {
     let temp = TempDir::new().unwrap();
     let run = |args: &[&str]| {
-        let output = arche().current_dir(temp.path()).args(args).output().unwrap();
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     };

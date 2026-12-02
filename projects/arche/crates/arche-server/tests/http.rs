@@ -408,6 +408,21 @@ fn a_branch_listing_for_a_missing_branch_answers_not_found() {
         "the answer does not say which \"not found\" it is"
     );
 
+    // The same answer for the page a paging client asks for: a branch that
+    // disappears before its record listing is asked for - Foundry deletes one after
+    // every merge - is "nothing of it to carry", not a failed request.
+    let (status, body) = request_with_body(
+        address,
+        "GET",
+        "/project/files?branch=never-pushed&after=",
+        b"",
+    );
+    assert_eq!(
+        status, 404,
+        "a page of a listing of a missing branch was answered as a server failure"
+    );
+    assert_eq!(body, arche_core::protocol::BRANCH_NOT_FOUND.as_bytes());
+
     let (status, _) = request_with_body(address, "GET", "/project/files?branch=main", b"");
     assert_eq!(status, 200, "a branch the repository has was not listed");
 }

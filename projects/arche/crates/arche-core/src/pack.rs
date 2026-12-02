@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::hash::{CommitHash, Hash32};
-use crate::util::{publish_temporary, write_temporary};
+use crate::util::write_temporary;
 
 pub const PACK_MAGIC: &[u8; 4] = b"PAK2";
 /// Legacy transport format; still accepted by `decode`.
@@ -853,14 +853,13 @@ pub fn append(path: &Path, records: &[PackRecord], tmp: &Path) -> Result<()> {
     // The new name comes from the file that was written, so the name and the
     // records under it cannot disagree even if the append changed nothing but a
     // duplicate entry.
-    let named = match stored_name(&temp) {
+    let named = match stored_name(temp.path()) {
         Ok(name) => path.with_file_name(format!("{}.pack", name.to_hex())),
         Err(error) => {
-            let _ = fs::remove_file(&temp);
             return Err(error).context("name the appended pack");
         }
     };
-    publish_temporary(&temp, &named)?;
+    temp.publish(&named)?;
     invalidate_pack(&named);
     if named != path {
         // The records are under the new name now; the old one no longer describes

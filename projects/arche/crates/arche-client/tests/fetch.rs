@@ -1250,3 +1250,67 @@ fn a_fetch_reads_every_page_of_a_listing() {
         );
     }
 }
+
+/// The remote says where a page ends, but not whether the listing ever does: a page
+/// whose cursor does not move would ask for the same page again, and the fetch would
+/// never return - no error, no visible progress, only a growing staging area.
+#[test]
+fn a_listing_whose_cursor_does_not_move_is_a_failed_fetch() {
+    let record = served_record();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = record.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let record = served.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/files") {
+                    // The same page every time: it names the record it holds and
+                    // then says the listing goes on after that very name.
+                    ("200 OK", format!("{record}\nMORE {record}\n").into_bytes())
+                } else if let Some((_, text)) = route
+                    .split_once("/files/")
+                    .filter(|(_, name)| *name == record)
+                {
+                    ("200 OK", text.as_bytes().to_vec())
+                } else if route.ends_with("/refs") {
+                    ("200 OK", Vec::new())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    let error = arche_client::fetch(&repo).expect_err("a listing that does not move on");
+    assert!(
+        format!("{error:#}").contains("not past"),
+        "the fetch did not say why it stopped: {error:#}"
+    );
+}

@@ -1190,7 +1190,9 @@ TechnicalClass/usage#e5f60718
 - `symbols/` 存纯文本符号；
 - `commits/` 存 CMT2 提交；
 - `packs/` 存 PAK2 pack；
-- `tmp/` 只用于临时写入和原子 rename；
+- `tmp/` 只用于临时写入和原子 rename；写入者持有该临时文件的 OS 锁直到发布或放弃，
+  所以打开仓库和 `arche gc` 都会回收被 kill 的写者留下的临时文件（没有持有者的文件），
+  与 `incoming/` 的租约是同一个判据；
 - `incoming/` 只用于服务端上传隔离。
 
 ### 12.2 DSO2
@@ -1379,6 +1381,13 @@ POST /<repo>/push
 整份清单（旧客户端）。stdio 的对应命令是 `PAGELIST\t<branch|空>\t<cursor>`。
 清单每个记录一行，条数随仓库规模增长，所以一次应答的大小不能由仓库规模决定：
 客户端每读完一页就取这一页的记录，再要下一页。
+
+分页的边界由对端命名，所以两端的循环都要有界：下一页的游标必须严格前进到上一页
+游标之后（清单有序，否则就是在重复同一页），并且一次清单最多读 `MAX_LISTING_PAGES`
+页、一次传输最多重新列 `MAX_RELISTS` 次；超出的传输失败，而不是永不返回。分支在
+清单过程中被别的客户端删掉时，记录清单自己读一次分支并回答「分支不存在」
+（HTTP `404` + `branch not found`，stdio `ERR branch not found`），与 ref 清单
+把这种分支当作不存在一致，两者都不是一次失败的 pull。
 
 ### 14.3 PUSH2
 
