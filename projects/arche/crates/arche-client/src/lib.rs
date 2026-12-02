@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
 use arche_core::protocol::{
-    BRANCH_NOT_FOUND, listing_cursor, read_ref_file, record_files, valid_record_path,
-    validate_branch_name,
+    BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, record_files,
+    valid_record_path, validate_branch_name,
 };
 use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::snapshot::Snapshot;
@@ -1000,6 +1000,30 @@ enum RecordListing {
     MissingBranch,
 }
 
+/// The path of one page of the record listing, or of every record without
+/// `branch`.
+///
+/// The branch name is the one value here that the user chose, and `&`, `=`, `#`
+/// and `%` are all legal in one while meaning something in a URL: concatenated
+/// into `?branch=`, `a&b` asks about the branch `a`, `feat#x` sends everything
+/// after `#` as a fragment the server never reads, and `100%` is not a valid
+/// encoding at all. The name is therefore percent-encoded
+/// ([`arche_core::protocol::encode_query_value`]) and decoded by the server, so a
+/// listing is about the branch that was asked for. The cursor needs no encoding:
+/// it is a record name the remote itself put in the listing (a path of hex under
+/// `objects/`, `symbols/` or `commits/`), and sending it as it came keeps a server
+/// that reads `?after=` verbatim working.
+fn listing_path(base: &str, branch: Option<&str>, after: Option<&str>) -> String {
+    let cursor = after.unwrap_or_default();
+    match branch {
+        Some(branch) => format!(
+            "{base}/files?branch={}&after={cursor}",
+            encode_query_value(branch)
+        ),
+        None => format!("{base}/files?after={cursor}"),
+    }
+}
+
 /// The record listing of `branch` after `after`, or of every record when it is
 /// `None`.
 ///
@@ -1020,9 +1044,8 @@ fn http_record_listing(
     branch: Option<&str>,
     after: Option<&str>,
 ) -> Result<RecordListing> {
-    let cursor = after.unwrap_or_default();
     let Some(branch) = branch else {
-        let response = client.get(format!("{base}/files?after={cursor}")).send()?;
+        let response = client.get(listing_path(base, None, after)).send()?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
@@ -1033,9 +1056,7 @@ fn http_record_listing(
             scoped: false,
         });
     };
-    let response = client
-        .get(format!("{base}/files?branch={branch}&after={cursor}"))
-        .send()?;
+    let response = client.get(listing_path(base, Some(branch), after)).send()?;
     if response.status().is_success() {
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
@@ -1705,6 +1726,30 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A branch name is a query value, and `&`, `=`, `#` and `%` are legal in one
+    /// while meaning something else in a URL: concatenated into the request, `a&b`
+    /// asks about the branch `a`, `feat#x` sends `branch=feat` and drops `after=`,
+    /// and `100%` is not even a valid encoding. The name therefore crosses the wire
+    /// encoded, and the cursor - a record name the remote itself listed - as it
+    /// came.
+    #[test]
+    fn a_branch_name_that_holds_a_query_character_crosses_the_wire_encoded() {
+        assert_eq!(
+            listing_path("http://host/project", Some("a&b"), Some("objects/aa/bb/cc")),
+            "http://host/project/files?branch=a%26b&after=objects/aa/bb/cc",
+            "a branch name was concatenated into the query"
+        );
+        assert_eq!(
+            listing_path("http://host/project", Some("feat#x"), None),
+            "http://host/project/files?branch=feat%23x&after=",
+            "a branch name was sent as a fragment"
+        );
+        assert_eq!(
+            listing_path("http://host/project", None, None),
+            "http://host/project/files?after="
+        );
+    }
 
     #[test]
     fn reads_the_whole_file_list_before_getting_files() {

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use arche_core::pack::{PackKind, PackRecord, decode_bundle};
 use arche_core::protocol::{
-    BRANCH_NOT_FOUND, LISTING_PAGE_BYTES, listing_page, valid_record_path, validate_branch_name,
+    BRANCH_NOT_FOUND, LISTING_PAGE_BYTES, decode_query_value, listing_page, valid_record_path,
+    validate_branch_name,
 };
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::FileLock;
@@ -512,12 +513,19 @@ fn route(
             let mut name = None;
             let mut source = None;
             for pair in query.split('&') {
-                if let Some((key, value)) = pair.split_once('=') {
-                    match key {
-                        "name" => name = Some(value.to_owned()),
-                        "source" => source = Some(value.to_owned()),
-                        _ => {}
-                    }
+                let Some((key, value)) = pair.split_once('=') else {
+                    continue;
+                };
+                // Both are the client's text, and a source URL holds `://` and
+                // often `?` and `&`: the value is decoded here, so the repository
+                // is created with what the client meant and not with what a URL
+                // escaping layer turned it into.
+                let value = decode_query_value(value)
+                    .with_context(|| format!("query parameter {key} is not correctly encoded"))?;
+                match key {
+                    "name" => name = Some(value),
+                    "source" => source = Some(value),
+                    _ => {}
                 }
             }
             let name = name.context("missing name")?;
@@ -550,7 +558,7 @@ fn route(
                     // decided about the request, so the area it staged into is
                     // given up whether this request publishes it or refuses it.
                     let session = match push_id(&request.path) {
-                        Some(name) => match sessions.take(&repo, name) {
+                        Some(name) => match sessions.take(&repo, &name) {
                             Ok(session) => session,
                             Err(error) => {
                                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
@@ -648,23 +656,26 @@ fn route(
                         .split_once('?')
                         .map(|(_, query)| query)
                         .unwrap_or("");
-                    let branch = query
-                        .split('&')
-                        .find_map(|pair| pair.strip_prefix("branch="));
+                    // Both values are the client's text: a branch name holds `&`,
+                    // `=` and `#` as well as `feat/x` does, so it is decoded before
+                    // it is compared against the branches this repository holds.
+                    let (branch, after) = match listing_query(query) {
+                        Ok(query) => query,
+                        Err(error) => {
+                            return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                        }
+                    };
                     // `after=` is what a client that pages asks with, and an empty
                     // cursor is the first page: the answer then says whether the
                     // listing goes on. A request without it is a client that reads
                     // one listing, so it is answered with the whole listing, as
                     // before.
-                    let after = query
-                        .split('&')
-                        .find_map(|pair| pair.strip_prefix("after="));
                     let after = after.map(|after| (!after.is_empty()).then_some(after));
                     let files = match branch {
                         Some(branch) if !branch.is_empty() => {
                             // The branch name becomes `refs/heads/{branch}` on the
                             // way to the ref it names.
-                            if let Err(error) = validate_branch_name(branch) {
+                            if let Err(error) = validate_branch_name(&branch) {
                                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                             }
                             // A branch the repository does not have is an answer -
@@ -675,7 +686,7 @@ fn route(
                             // failed request here. The body says which "not found"
                             // this is, so a client can tell it apart from a server
                             // that does not know `?branch=` at all.
-                            match repo.branch_record_files(branch)? {
+                            match repo.branch_record_files(&branch)? {
                                 Some(files) => files,
                                 None => {
                                     return Ok((
@@ -691,7 +702,7 @@ fn route(
                         Some(after) => {
                             listing_page(
                                 files.iter().map(String::as_str),
-                                after,
+                                after.as_deref(),
                                 LISTING_PAGE_BYTES,
                             )
                             .0
@@ -745,7 +756,7 @@ fn route(
                             // two uploads share must not put them in the same
                             // directory, or one would publish what the other is
                             // still writing.
-                            let area = match sessions.area(&repo, name) {
+                            let area = match sessions.area(&repo, &name) {
                                 Ok(area) => area,
                                 Err(error) => {
                                     return Ok((
@@ -769,11 +780,39 @@ fn route(
     }
 }
 
-fn push_id(path: &str) -> Option<&str> {
+/// The `branch` and `after` a record listing was asked with, decoded.
+///
+/// A branch name is a path segment and a query value at once: `&`, `=`, `#` and
+/// `%` are legal in one (`validate_branch_name` does not refuse them), so the name
+/// is percent-encoded by the client and decoded here. A route that used the raw
+/// text would answer about another branch - or lose the `after=` behind a `#` -
+/// and the answer would be wrong without being an error. A value that is not valid
+/// percent-encoding is a malformed request, not a name that happens to differ.
+fn listing_query(query: &str) -> Result<(Option<String>, Option<String>)> {
+    let mut branch = None;
+    let mut after = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let value = decode_query_value(value)
+            .with_context(|| format!("query parameter {key} is not correctly encoded"))?;
+        match key {
+            "branch" => branch = Some(value),
+            "after" => after = Some(value),
+            _ => {}
+        }
+    }
+    Ok((branch, after))
+}
+
+/// The `?push=` session name of a request, decoded: it is the client's text and it
+/// only names a session, never a path.
+fn push_id(path: &str) -> Option<String> {
     let query = path.split_once('?')?.1;
     for pair in query.split('&') {
         if let Some(("push", value)) = pair.split_once('=') {
-            return Some(value);
+            return decode_query_value(value);
         }
     }
     None

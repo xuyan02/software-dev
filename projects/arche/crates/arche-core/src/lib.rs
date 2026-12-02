@@ -43,8 +43,8 @@ pub use priority::{
 };
 pub use property::{PropertyAccess, PropertyError, PropertySpec, PropertyValue, ValueKind};
 pub use protocol::{
-    read_ref_file, record_files, valid_record_path, valid_ref_name, validate_branch_name,
-    write_ref_file,
+    decode_query_value, encode_query_value, read_ref_file, read_ref_file_if_present, record_files,
+    valid_record_path, valid_ref_name, validate_branch_name, write_ref_file,
 };
 pub use refs::{ObjectRef, ObjectRefList, StringRef, StringRefList};
 pub use repo::{DocFieldKind, Repository};

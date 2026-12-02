@@ -1389,6 +1389,13 @@ POST /<repo>/push
 （HTTP `404` + `branch not found`，stdio `ERR branch not found`），与 ref 清单
 把这种分支当作不存在一致，两者都不是一次失败的 pull。
 
+查询串里的值按百分号编码传输：分支名里 `&`、`=`、`#`、`%` 都是合法字符（
+`validate_branch_name` 不拒绝它们），直接拼进 `?branch=` 会让请求问到另一个分支、
+丢掉后面的参数、或被当成 fragment 而服务端根本收不到。`GET /files?branch=a%26b`
+问的是分支 `a&b`，服务端解码后再与仓库里的分支比较（`encode_query_value` /
+`decode_query_value`，`?push=`、`POST /repos?name=&source=` 同规则）。游标是服务端
+自己列出的记录名（只有十六进制与 `/`），按原样回传，所以不编码它的对端仍然可用。
+
 ### 14.3 PUSH2
 
 - 一次上传缺失对象、符号、提交和 ref 命令；

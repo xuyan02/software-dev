@@ -420,21 +420,33 @@ impl PackIndex {
 
 /// Identity of the pack file contents at the time an index was read.
 ///
-/// The server appends to a pack in place, so another process can rewrite the
-/// tail index without touching this process's cache. Comparing the file stamp
-/// makes the cache see that update instead of serving a stale index.
+/// A pack file is replaced as a whole - [`append`] publishes the file its records
+/// earn and removes the one it grew from - so an index belongs to one version of
+/// one file. Comparing the stamp is what makes the cache notice a replaced file
+/// instead of serving an index of the file it replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PackStamp {
     len: u64,
     modified: Option<SystemTime>,
 }
 
-fn pack_stamp(path: &Path) -> Result<PackStamp> {
-    let metadata = fs::metadata(path)?;
-    Ok(PackStamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
+/// The identity of the file at `path`, or `None` when there is no such file.
+///
+/// A pack's path stops naming a file on purpose: a repack publishes the packs it
+/// built and removes the ones it collected, and a transfer publishes one by
+/// renaming it onto its name. Asking about a pack is therefore a question that can
+/// be answered with "that file is not here", which is a different thing from a
+/// failed read: what is gone is in whichever pack replaced it, and the reader goes
+/// on to that one.
+fn pack_stamp(path: &Path) -> Result<Option<PackStamp>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(PackStamp {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PackStamp, Arc<PackIndex>)>>> = OnceLock::new();
@@ -540,46 +552,67 @@ fn load_pack_index(path: &Path) -> Result<PackIndex> {
 
 /// Read the index of `path`, retrying while the file keeps changing under it.
 ///
-/// A pack is read while another process may be replacing it: the server appends to
-/// its pack, and a transfer publishes a pack by renaming one onto its name. An
-/// index read from a file that changed while it was read is not an answer about
-/// either version, so it is read again - within a bound, because a writer that
-/// never settles is not a reader's problem to wait out.
-fn load_stable_index(path: &Path) -> Result<(PackStamp, PackIndex)> {
+/// A pack is read while another process may be replacing it: a repack collects the
+/// packs it built and removes them, and a transfer publishes a pack by renaming one
+/// onto its name. An index read from a file that changed while it was read is not
+/// an answer about either version, so it is read again - within a bound, because a
+/// writer that never settles is not a reader's problem to wait out.
+///
+/// `None` is the answer for a path that stopped naming a file, whether it was
+/// already gone when the read began or removed before the read could be confirmed:
+/// the records it held are in whichever pack replaced it, so "not in this file" is
+/// what the reader is told - a concurrent repack is not a failed read.
+fn load_stable_index(path: &Path) -> Result<Option<(PackStamp, PackIndex)>> {
     for _ in 0..4 {
-        let stamp = pack_stamp(path)?;
+        let Some(stamp) = pack_stamp(path)? else {
+            return Ok(None);
+        };
         let index = match load_pack_index(path) {
             Ok(index) => index,
             Err(error) => {
                 // The writer may have been replacing the index while we read
-                // it. Retry only if the file changed; otherwise report it.
-                if pack_stamp(path)? != stamp {
+                // it, or removed the file altogether. Retry only if the file
+                // changed; otherwise report it.
+                let Some(after) = pack_stamp(path)? else {
+                    return Ok(None);
+                };
+                if after != stamp {
                     continue;
                 }
                 return Err(error);
             }
         };
-        let after = pack_stamp(path)?;
+        // The read succeeded, but it is only an answer about the file it read: a
+        // file that is gone by now has been replaced, and the index of the one it
+        // replaced is not something a caller may act on.
+        let Some(after) = pack_stamp(path)? else {
+            return Ok(None);
+        };
         if after != stamp {
             continue;
         }
-        return Ok((after, index));
+        return Ok(Some((after, index)));
     }
     bail!("pack kept changing while being read: {}", path.display())
 }
 
-fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
+/// The index of the pack at `path`, or `None` when that path names no file.
+fn pack_index(path: &Path) -> Result<Option<Arc<PackIndex>>> {
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let stamp = pack_stamp(path)?;
+    let Some(stamp) = pack_stamp(path)? else {
+        return Ok(None);
+    };
     {
         let cache = cache.lock().expect("pack cache poisoned");
         if let Some((cached, index)) = cache.get(path)
             && *cached == stamp
         {
-            return Ok(Arc::clone(index));
+            return Ok(Some(Arc::clone(index)));
         }
     }
-    let (stamp, index) = load_stable_index(path)?;
+    let Some((stamp, index)) = load_stable_index(path)? else {
+        return Ok(None);
+    };
     let index = Arc::new(index);
     let mut cache = cache.lock().expect("pack cache poisoned");
     // An entry is a path, the index read from it and the file that index reads
@@ -595,7 +628,7 @@ fn pack_index(path: &Path) -> Result<Arc<PackIndex>> {
     cache.retain(|cached, _| cached.is_file());
     cache.insert(path.to_path_buf(), (stamp, Arc::clone(&index)));
     drop(cache);
-    Ok(index)
+    Ok(Some(index))
 }
 
 /// Drop the cache entry of `path`, with the open file it holds.
@@ -669,7 +702,12 @@ fn set_name(entries: impl Iterator<Item = (PackKind, Hash32)>) -> Hash32 {
 /// staged - and the answer is wanted once; an entry keyed by such a path would hold
 /// the file open and never be asked for again, and `append` runs after every push.
 pub fn stored_name(path: &Path) -> Result<Hash32> {
-    let (_, index) = load_stable_index(path)?;
+    let (_, index) = load_stable_index(path)?.with_context(|| {
+        format!(
+            "pack {} is no longer there, so it names no records",
+            path.display()
+        )
+    })?;
     Ok(set_name(
         index.entries.iter().map(|entry| (entry.kind, entry.hash)),
     ))
@@ -691,7 +729,11 @@ pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let index = pack_index(&entry.path())?;
+        let Some(index) = pack_index(&entry.path())? else {
+            // A repack collected this pack between the listing and this read: its
+            // records are in the pack that replaced it, which is the next entry.
+            continue;
+        };
         for record in &index.entries {
             if record.kind == kind {
                 hashes.push(record.hash);
@@ -711,7 +753,11 @@ pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let index = pack_index(&entry.path())?;
+        let Some(index) = pack_index(&entry.path())? else {
+            // Gone between the listing and the read: the records it held are in
+            // the pack that replaced it, so this one answers nothing.
+            continue;
+        };
         if index.find(kind, hash).is_some() {
             return Ok(true);
         }
@@ -729,7 +775,12 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let index = pack_index(&entry.path())?;
+        let Some(index) = pack_index(&entry.path())? else {
+            // Gone between the listing and the read: skip it and look in the pack
+            // that replaced it. A name no pack holds any more is `None`, which the
+            // caller answers as "not here" instead of failing the request.
+            continue;
+        };
         if let Some(record) = index.find(kind, hash) {
             return Ok(Some(index.read_payload(record)?));
         }
@@ -1039,6 +1090,42 @@ mod tests {
         assert!(
             !cached.contains(&gone),
             "a pack that is not on disk is still in the cache: {cached:?}"
+        );
+    }
+
+    /// A repack publishes the packs it built and removes the ones it collected, so
+    /// a reader can walk into a pack path that no longer names a file. "The records
+    /// are not in that file" is an answer that sends the reader on to whichever pack
+    /// replaced it - not a failed read, which is what every request over a listing
+    /// or a packed record would otherwise answer with a `500` while a push repacks.
+    #[test]
+    fn a_pack_that_is_gone_is_an_answer_and_not_a_failed_read() {
+        let dir = TempDir::new().unwrap();
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let kept = record(PackKind::Object, b"object-one");
+        let path = packs.join("one.pack");
+        fs::write(&path, encode_indexed(std::slice::from_ref(&kept))).unwrap();
+
+        // A serving read, which is what a listing does before a repack runs.
+        assert!(contains(dir.path(), PackKind::Object, kept.hash).unwrap());
+        assert_eq!(
+            hashes(dir.path(), PackKind::Object).unwrap(),
+            vec![kept.hash]
+        );
+
+        fs::remove_file(&path).unwrap();
+
+        assert!(
+            !contains(dir.path(), PackKind::Object, kept.hash).unwrap(),
+            "a pack that is gone answered that it holds the record"
+        );
+        assert_eq!(hashes(dir.path(), PackKind::Object).unwrap(), Vec::new());
+        assert_eq!(find(dir.path(), PackKind::Object, kept.hash).unwrap(), None);
+        let error = stored_name(&path).expect_err("a path that names no pack");
+        assert!(
+            format!("{error:#}").contains("no longer there"),
+            "the answer does not say what happened: {error:#}"
         );
     }
 

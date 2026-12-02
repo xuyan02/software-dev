@@ -427,6 +427,60 @@ fn a_branch_listing_for_a_missing_branch_answers_not_found() {
     assert_eq!(status, 200, "a branch the repository has was not listed");
 }
 
+/// A branch name is a query value as well as a ref segment: `&`, `=`, `#` and `%`
+/// are legal in one and mean something in a URL. The name crosses the wire
+/// percent-encoded and the route decodes it, so the listing is about the branch
+/// that was asked for. A route that concatenated the raw text instead would answer
+/// about another branch, and a `#` would turn the rest of the query - `after=`
+/// included - into a fragment the server never reads.
+#[test]
+fn a_branch_whose_name_holds_a_query_character_is_listed_under_its_encoded_name() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("init", true).unwrap();
+    repo.set_ref("refs/heads/a&b", head).unwrap();
+    repo.set_ref("refs/heads/feat#x", head).unwrap();
+    let hex = head.to_hex();
+    let commit_path = format!("commits/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+    drop(repo);
+    let address = serve(&root);
+
+    // `%26` is `&`: this asks about the branch `a&b`.
+    let (status, body) = request_with_body(address, "GET", "/project/files?branch=a%26b", b"");
+    assert_eq!(status, 200, "an encoded branch name was not listed");
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .lines()
+            .any(|line| line == commit_path),
+        "the listing of a branch named a&b did not name its commit"
+    );
+
+    // `%23` is `#`: the parameters behind the name are part of the request.
+    let (status, body) =
+        request_with_body(address, "GET", "/project/files?branch=feat%23x&after=", b"");
+    assert_eq!(
+        status, 200,
+        "a branch named feat#x lost the parameters that follow it"
+    );
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .lines()
+            .any(|line| line == commit_path),
+        "the page of a branch named feat#x did not name its commit"
+    );
+
+    // The raw form names a different branch, which is why the name is encoded:
+    // `branch=a` is not a branch here, so this is "no such branch" rather than a
+    // listing of somebody else's branch.
+    let (status, body) = request_with_body(address, "GET", "/project/files?branch=a&b", b"");
+    assert_eq!(status, 404, "a raw `&` in the name listed some branch");
+    assert_eq!(body, arche_core::protocol::BRANCH_NOT_FOUND.as_bytes());
+}
+
 /// A pack is named after the record set it holds, so the server's pack gets a new
 /// name whenever a push adds records to it. A client that cloned before must not
 /// decide, from a file it holds under the old name, that the records of the new tip

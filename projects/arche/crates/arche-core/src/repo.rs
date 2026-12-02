@@ -28,8 +28,8 @@ use crate::object::{
 use crate::pack::{PackKind, PackRecord};
 use crate::property::{PropertyAccess, PropertyValue, ValueKind};
 use crate::protocol::{
-    read_ref_file, refs_under, valid_record_path, validate_branch_name, write_head_file,
-    write_ref_file,
+    read_ref_file, read_ref_file_if_present, refs_under, valid_record_path, validate_branch_name,
+    write_head_file, write_ref_file,
 };
 use crate::refs::StringRefList;
 use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
@@ -2239,12 +2239,26 @@ impl Repository {
         Ok(removed)
     }
 
+    /// The commit a ref names, or `None` when this repository has no such ref.
+    ///
+    /// One read, and "no such ref" for a file that is not there: a look followed
+    /// by a read is two answers about two moments, so a branch another client
+    /// deletes between them (Foundry deletes one after every merge) would turn
+    /// this into a failed read. Every caller wants the ref's value or the fact
+    /// that there is none - a listing of that branch, a ref update that compares
+    /// against it, a pull looking for a remote-tracking ref - so the race is the
+    /// answer "it is not here", the same judgement
+    /// [`crate::protocol::refs_under`] makes for a ref that goes away while a
+    /// listing walks the tree.
     pub fn ref_hash(&self, name: &str) -> Result<Option<CommitHash>> {
-        let path = self.dir.join(name);
-        if !path.exists() {
+        // A name that is not a ref path - `origin/main`, the shorthand a caller
+        // resolves candidate by candidate - cannot name a ref this repository
+        // holds, so it answers "no such ref" instead of failing on a path outside
+        // the refs tree.
+        if !crate::protocol::valid_ref_name(name) {
             return Ok(None);
         }
-        Ok(Some(read_ref_file(&self.dir, name)?))
+        read_ref_file_if_present(&self.dir, name)
     }
 
     pub fn is_ancestor(&self, ancestor: CommitHash, descendant: CommitHash) -> Result<bool> {

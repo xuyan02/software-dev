@@ -64,6 +64,61 @@ pub fn validate_branch_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Percent-encode `value` so it can travel as one query component.
+///
+/// A branch name is a path segment and a query value at once: `&`, `=`, `#` and
+/// `%` are all legal in a name - [`validate_branch_name`] does not refuse them -
+/// and all mean something in a URL. Concatenating such a name into `?branch=` asks
+/// about a different branch, drops the parameters after it, or is sent as a
+/// fragment the server never sees; the answer is then wrong without being an
+/// error. The end that builds a request encodes here, the end that reads one
+/// decodes with [`decode_query_value`], so what crosses the wire is never the bare
+/// name.
+pub fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Decode one query component that [`encode_query_value`] produced.
+///
+/// `None` when the component is not valid percent-encoding - a `%` without two hex
+/// digits after it, or bytes that are not UTF-8 - so a malformed request is
+/// refused instead of being read as some other value.
+pub fn decode_query_value(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(byte) = bytes.get(index) {
+        if *byte == b'%' {
+            let high = hex_digit(*bytes.get(index + 1)?)?;
+            let low = hex_digit(*bytes.get(index + 2)?)?;
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(*byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Body of the `404` a branch-scoped record listing answers when the repository
 /// has no such branch.
 ///
@@ -202,12 +257,29 @@ fn tmp_dir(base: &Path) -> PathBuf {
     base.join("tmp")
 }
 
-pub fn read_ref_file(base: &Path, name: &str) -> Result<CommitHash> {
+/// The commit a ref names, or `None` when this repository has no such ref.
+///
+/// One read, and "there is no such ref" for a file that is not there: a look
+/// followed by a read is two answers about two moments, and a ref another client
+/// deletes between them - Foundry deletes a branch after every merge - would turn
+/// the second one into a failed read. [`refs_under`] makes the same judgement for
+/// a ref that goes away while a listing walks the tree; this is the single-ref
+/// form of it, so a caller reads a ref once and gets an answer either way.
+pub fn read_ref_file_if_present(base: &Path, name: &str) -> Result<Option<CommitHash>> {
     if !valid_ref_name(name) {
         bail!("refusing to read ref {name}: not a ref path");
     }
-    let text = fs::read_to_string(base.join(name))?;
-    CommitHash::from_hex(text.trim())
+    let text = match fs::read_to_string(base.join(name)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read ref {name}")),
+    };
+    Ok(Some(CommitHash::from_hex(text.trim())?))
+}
+
+pub fn read_ref_file(base: &Path, name: &str) -> Result<CommitHash> {
+    read_ref_file_if_present(base, name)?
+        .with_context(|| format!("ref {name} is not in this repository"))
 }
 
 pub fn refs_under(base: &Path, relative: &str) -> Result<Vec<(String, CommitHash)>> {
@@ -413,5 +485,59 @@ mod tests {
                 "{name:?} was accepted as a branch name"
             );
         }
+    }
+
+    /// A ref is one read, and a file that is not there is "there is no such ref".
+    /// A look followed by a read would be two answers about two moments, and the
+    /// refs tree is exactly where another client deletes a branch (Foundry does it
+    /// after every merge).
+    #[test]
+    fn a_ref_that_is_not_there_is_answered_as_no_ref() {
+        let temp = TempDir::new().unwrap();
+        let hash = CommitHash::from_hex(&"ab".repeat(32)).unwrap();
+
+        assert_eq!(
+            read_ref_file_if_present(temp.path(), "refs/heads/main").unwrap(),
+            None
+        );
+        write_ref_file(temp.path(), "refs/heads/main", hash).unwrap();
+        assert_eq!(
+            read_ref_file_if_present(temp.path(), "refs/heads/main").unwrap(),
+            Some(hash)
+        );
+        fs::remove_file(temp.path().join("refs/heads/main")).unwrap();
+        assert_eq!(
+            read_ref_file_if_present(temp.path(), "refs/heads/main").unwrap(),
+            None,
+            "a ref file that went away was reported as a failed read"
+        );
+        // The name is still checked, and the ref-reading entry point still says
+        // which ref it could not read.
+        assert!(read_ref_file_if_present(temp.path(), "refs/heads/../../HEAD").is_err());
+        let error = read_ref_file(temp.path(), "refs/heads/main").expect_err("a ref that is gone");
+        assert!(format!("{error:#}").contains("refs/heads/main"));
+    }
+
+    /// A branch name travels as a query value, and `&`, `=`, `#` and `%` are legal
+    /// in a name while meaning something else in a URL: the value is encoded by the
+    /// end that builds the request and decoded by the end that reads it, so a name
+    /// never asks about another branch and never drops the parameters after it.
+    #[test]
+    fn a_query_value_that_holds_a_branch_name_survives_the_wire() {
+        for name in ["main", "feature/x", "a&b", "a=b", "feat#x", "100%", "a+b"] {
+            let encoded = encode_query_value(name);
+            assert!(
+                !encoded.contains(['&', '=', '#', '+']),
+                "{name:?} was encoded as {encoded:?}"
+            );
+            assert_eq!(
+                decode_query_value(&encoded).as_deref(),
+                Some(name),
+                "{name:?} did not survive the wire as {encoded:?}"
+            );
+        }
+        assert_eq!(decode_query_value("a%2"), None);
+        assert_eq!(decode_query_value("a%zz"), None);
+        assert_eq!(decode_query_value("%ff"), None, "not UTF-8");
     }
 }
