@@ -409,8 +409,8 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         remote.update_ref_checked(&name, expected, head, force)?;
         // The answer is the remote's store after the merge, and the ids in it are
         // the ones the remote assigned. It is merged rather than installed: a comment
-        // added here while the push was in flight is not in that answer and has to
-        // survive (see `Repository::import_comments`).
+        // added, or a `resolve`/`clear` written, here while the push was in flight is
+        // not in that answer and has to survive (see `Repository::import_comments`).
         let merged = remote.import_comments(&repo.export_comments()?, false)?;
         repo.import_comments(&merged, true)?;
         repack_quiet(&remote, "local push");
@@ -443,8 +443,8 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
 /// why a move is not worth a listing of the whole repository).
 pub fn fetch(repo: &Repository) -> Result<()> {
     let _progress = Progress::new("fetch");
-    let transfer = fetch_with_comment_policy(repo, false, None)?;
-    complete_every_branch(repo, false, "fetch", transfer)
+    let transfer = fetch_branches(repo, None)?;
+    complete_every_branch(repo, "fetch", transfer)
 }
 
 /// Complete a transfer's refs: take every branch it left until its remote-tracking ref
@@ -482,13 +482,8 @@ pub fn fetch(repo: &Repository) -> Result<()> {
 /// the remote that this client did not read: [`pull`] would rebase onto it,
 /// [`pull_discard`] would reset to it, and `agent-runtime` would decide the remote does
 /// not have the branch. None of that is worth a retry that hides which branch it is.
-fn complete_every_branch(
-    repo: &Repository,
-    preserve_local_comments: bool,
-    what: &str,
-    first: FetchTransfer,
-) -> Result<()> {
-    complete_refs(repo, preserve_local_comments, what, None, first)
+fn complete_every_branch(repo: &Repository, what: &str, first: FetchTransfer) -> Result<()> {
+    complete_refs(repo, what, None, first)
 }
 
 /// Take the transfer a caller starts from and complete the ref of the branch it reads.
@@ -501,14 +496,9 @@ fn complete_every_branch(
 /// remote-tracking ref ([`prune_remote_refs`]), there is nothing to point, and what the
 /// caller then finds is a branch the remote does not have - which is what a
 /// `pull --discard` of a branch Foundry deleted after a merge is.
-fn transfer_carrying(
-    repo: &Repository,
-    preserve_local_comments: bool,
-    branch: &str,
-    what: &str,
-) -> Result<()> {
-    let transfer = fetch_with_comment_policy(repo, preserve_local_comments, Some(branch))?;
-    complete_refs(repo, preserve_local_comments, what, Some(branch), transfer)
+fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> Result<()> {
+    let transfer = fetch_branches(repo, Some(branch))?;
+    complete_refs(repo, what, Some(branch), transfer)
 }
 
 /// Take transfers until every ref the caller is about to read names the tip the remote's
@@ -558,7 +548,6 @@ fn transfer_carrying(
 /// as.
 fn complete_refs(
     repo: &Repository,
-    preserve_local_comments: bool,
     what: &str,
     only: Option<&str>,
     first: FetchTransfer,
@@ -584,7 +573,7 @@ fn complete_refs(
         // The first branch left: a walk that answers for every branch is taken because of
         // one of them, and its answer is judged for all of them.
         let branch = pending[0].clone();
-        let transfer = fetch_with_comment_policy(repo, preserve_local_comments, Some(&branch))?;
+        let transfer = fetch_branches(repo, Some(&branch))?;
         let taken = {
             let taken = attempts.entry(branch.clone()).or_insert(0);
             *taken += 1;
@@ -678,16 +667,12 @@ fn not_carried(what: &str, branches: &[String]) -> anyhow::Error {
     )
 }
 
-fn fetch_with_comment_policy(
-    repo: &Repository,
-    preserve_local_comments: bool,
-    branch: Option<&str>,
-) -> Result<FetchTransfer> {
+fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     let transfer = if is_http(remote_url) {
-        http_fetch(repo, remote_url, preserve_local_comments, branch)?
+        http_fetch(repo, remote_url, branch)?
     } else if is_ssh(remote_url) {
-        ssh_fetch(repo, remote_url, preserve_local_comments, branch)?
+        ssh_fetch(repo, remote_url, branch)?
     } else {
         let remote = Repository::open(remote_url)?;
         // The fetched records are written into this repository tree by tree and
@@ -712,12 +697,11 @@ fn fetch_with_comment_policy(
         // one this repository must stop naming, or no push of that branch can ever
         // match the value it sends as the branch it expects ([`prune_remote_refs`]).
         prune_remote_refs(repo, listing.iter().map(|(name, _)| name.as_str()))?;
-        let comments = remote.export_comments()?;
-        if preserve_local_comments {
-            repo.import_comments_preserving_local(&comments)?;
-        } else {
-            repo.import_comments(&comments, true)?;
-        }
+        // One merge rule for every transport: a comment both sides have keeps the
+        // state written last, so a local resolve/clear that has not been pushed yet
+        // is not reverted by the fetch, and a resolution another workspace wrote is
+        // carried in here (`Repository::import_comments`).
+        repo.import_comments(&remote.export_comments()?, true)?;
         FetchTransfer {
             source: None,
             downloaded: true,
@@ -781,15 +765,16 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
     }
     let branch = repo.current_branch()?;
     let progress = Progress::new("pull (fetch)");
-    // --rebase must not let the remote comment snapshot overwrite a local
-    // resolve/clear that has not been pushed yet.
+    // The fetch merges the remote comment snapshot instead of installing it, so a
+    // resolve/clear that has not been pushed yet survives the pull, and one another
+    // workspace wrote comes in with it ([`Repository::import_comments`]).
     //
     // What follows reads `refs/remotes/origin/<branch>` as the remote's tip, and a
     // transfer that left the branch where it was has not read one: the ref is then the
     // value an earlier transfer wrote, and "equal to the local head", "ancestor of it"
     // and "descendant of it" all decide about a commit the remote is not at any more
     // ([`transfer_carrying`]).
-    transfer_carrying(repo, rebase, &branch, "pull")?;
+    transfer_carrying(repo, &branch, "pull")?;
     progress.set_phase("pull (rebase)");
     let local_head = read_ref_file(repo.dir(), &format!("refs/heads/{branch}"))?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
@@ -887,7 +872,7 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 /// listing and make one branch's reset pay for the whole repository.
 pub fn pull_discard(repo: &Repository) -> Result<()> {
     let branch = repo.current_branch()?;
-    transfer_carrying(repo, false, &branch, "pull --discard")?;
+    transfer_carrying(repo, &branch, "pull --discard")?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
         bail!(
             "pull --discard: the remote does not have branch {branch}, so there is no remote \
@@ -1024,9 +1009,9 @@ pub fn clone_from(
         // The branch this clone is to be built around: a remote that does not name it
         // has nothing to build, and that is not a transfer to take again.
         let transfer = if is_http(remote_path) {
-            http_fetch(&repo, remote_path, false, None)?
+            http_fetch(&repo, remote_path, None)?
         } else {
-            ssh_fetch(&repo, remote_path, false, None)?
+            ssh_fetch(&repo, remote_path, None)?
         };
         if let Some(source) = transfer.source.clone() {
             repo.set_source_url(&source)?;
@@ -1048,7 +1033,7 @@ pub fn clone_from(
         // not have - a `checkout` of it would then say "branch <name> does not exist"
         // about a branch the remote has, and only another `arche fetch` would correct it.
         // A clone, unlike a fetch, is over at that point.
-        complete_every_branch(&repo, false, "clone", transfer)?;
+        complete_every_branch(&repo, "clone", transfer)?;
         // The branches the refs name now, after the transfers completed them: every one
         // of them is the remote's tip, which is what the local branches are pointed at.
         let branches = repo.remote_branches()?;
@@ -1151,9 +1136,9 @@ fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     if !comments.status().is_success() {
         bail!("push comments: HTTP {}", comments.status());
     }
-    // The server's answer assigns the ids; merging it keeps a comment added while
-    // the push was in flight, which the whole-table replacement this used to be
-    // would have dropped from both sides.
+    // The server's answer assigns the ids; merging it keeps a comment added - and a
+    // `resolve`/`clear` written - while the push was in flight, which the whole-table
+    // replacement this used to be would have dropped from both sides.
     repo.import_comments(&read_http_body(comments, "push comments")?, true)?;
     Ok(())
 }
@@ -1750,12 +1735,7 @@ fn http_record_listing(
     bail!("fetch files: HTTP {}", response.status())
 }
 
-fn http_fetch(
-    repo: &Repository,
-    url: &str,
-    preserve_local_comments: bool,
-    branch: Option<&str>,
-) -> Result<FetchTransfer> {
+fn http_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<FetchTransfer> {
     let client = http_client();
     let base = url.trim_end_matches('/');
     // Everything that waits on the remote runs before the write guard is taken:
@@ -1955,11 +1935,7 @@ fn http_fetch(
     let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
     if let Some(bytes) = comments {
-        if preserve_local_comments {
-            repo.import_comments_preserving_local(&bytes)?;
-        } else {
-            repo.import_comments(&bytes, true)?;
-        }
+        repo.import_comments(&bytes, true)?;
     }
     Ok(FetchTransfer {
         source: http_source(url)?,
@@ -2249,12 +2225,7 @@ fn read_ssh_listing(
     Ok(listing)
 }
 
-fn ssh_fetch(
-    repo: &Repository,
-    url: &str,
-    preserve_local_comments: bool,
-    branch: Option<&str>,
-) -> Result<FetchTransfer> {
+fn ssh_fetch(repo: &Repository, url: &str, branch: Option<&str>) -> Result<FetchTransfer> {
     let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
     writeln!(stdin, "REFS")?;
     stdin.flush()?;
@@ -2447,11 +2418,7 @@ fn ssh_fetch(
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&refs, &anchored, scope, complete)?;
-    if preserve_local_comments {
-        repo.import_comments_preserving_local(&comments)?;
-    } else {
-        repo.import_comments(&comments, true)?;
-    }
+    repo.import_comments(&comments, true)?;
     Ok(FetchTransfer {
         source,
         downloaded,

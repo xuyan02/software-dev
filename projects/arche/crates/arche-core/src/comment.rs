@@ -180,41 +180,37 @@ impl CommentStore {
 
     /// Merge a remote comment snapshot into the local store and return the
     /// merged store. `remote_authoritative` is true when the server's ids win
-    /// (fetch); false when an incoming writer must be renumbered around ids
-    /// already assigned by the server (push).
-    pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
-        self.merge_with(bytes, Duplicate::Replace, remote_authoritative)
-    }
-
-    /// Merge a remote snapshot without letting it overwrite any comment that
-    /// already exists locally. Remote-only comments are still added; ID
-    /// collisions renumber the incoming comment.
-    pub fn merge_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        self.merge_with(bytes, Duplicate::KeepLocal, false)
-    }
-
-    /// Merge a remote snapshot into the local store and save the result.
+    /// (fetch, and the server's answer to a push); false when an incoming writer
+    /// must be renumbered around ids already assigned by the server (push).
     ///
-    /// `duplicates` decides which copy of a comment that both sides already have
-    /// survives, `remote_authoritative` whether a colliding ID belongs to the
-    /// server or has to be renumbered for the incoming comment. Both public
-    /// merges share this implementation, so the store invariants are maintained
-    /// in one place instead of in two sequences that had to be kept in step by
-    /// hand.
-    fn merge_with(
-        &self,
-        bytes: &[u8],
-        duplicates: Duplicate,
-        remote_authoritative: bool,
-    ) -> Result<Vec<u8>> {
+    /// There is one rule for a comment both sides already have: the record keeps
+    /// the state written last ([`reconcile`]). Two rules - the remote copy always
+    /// wins, or the local copy always wins - are both wrong, because neither side
+    /// is the newest everywhere: a `fetch` during a review would revert a local
+    /// `resolve`/`clear` that has not been pushed yet, and a `pull` after another
+    /// workspace closed a comment would never carry that resolution here. The
+    /// store's `updated_at` is what both commands write on every change and what
+    /// travels with the record, so it is the judgement the merge was missing.
+    pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
         self.update(|comments| {
             let mut store = MergeStore::new(std::mem::take(comments));
             for mut remote in incoming {
-                match store.find_same(&remote) {
-                    Some(position) if duplicates == Duplicate::KeepLocal => continue,
-                    Some(position) => store.remove(position),
-                    None => {}
+                if let Some(position) = store.find_same(&remote) {
+                    // Same comment on both sides: one record has to come out of
+                    // the merge, carrying the state written last.
+                    let local = store
+                        .get(position)
+                        .expect("find_same only names live comments");
+                    let merged = reconcile(local, &remote, remote_authoritative);
+                    if merged == *local {
+                        // Nothing newer on the other side: leave the comment
+                        // where it is, so a merge that changes nothing does not
+                        // reorder the store.
+                        continue;
+                    }
+                    store.take(position);
+                    remote = merged;
                 }
                 if let Some(position) = store.find_id(remote.id) {
                     if remote_authoritative {
@@ -262,14 +258,60 @@ impl CommentStore {
     }
 }
 
-/// What to do with an incoming comment that is already in the local store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Duplicate {
-    /// The incoming copy replaces the local one (the server is the source of
-    /// truth, as on fetch).
-    Replace,
-    /// The local copy wins and the incoming copy is dropped (push).
-    KeepLocal,
+/// Reconcile the two copies of one comment.
+///
+/// A comment is one record on both sides ([`CommentIdentity`]), and every command
+/// that changes it - [`CommentStore::add`], `resolve`, `clear` - writes a newer
+/// `updated_at`. Which state was written last is therefore what the merge has to
+/// answer; it cannot be answered by letting one whole copy win:
+///
+/// - keeping the remote copy reverts a local `resolve`/`clear` that has not been
+///   pushed yet, which is what a `fetch` (or a `pull` without `--rebase`) does
+///   during a review;
+/// - keeping the local copy never carries a `resolve`/`clear` another workspace
+///   already wrote, so the same comment is reviewed twice and the second
+///   resolution overwrites the first conclusion on the server.
+///
+/// The copy written last decides the fields the two sides disagree about; the
+/// conclusion of a `resolve` is taken from that copy, and a tie (the stamps have
+/// second resolution) keeps the local one. `resolved` and `deleted` are one-way -
+/// no command un-resolves or un-clears a comment - so the merged record keeps them
+/// when *either* copy has them, even when the other copy is newer as a whole: a
+/// `resolve` that has not been pushed is not undone by a newer unresolved copy, and
+/// a tombstone is not resurrected by one.
+///
+/// `remote_id_wins` is the id half of the same question and has its own answer:
+/// the server assigns ids (`CommentStore`'s push answer), so its copy carries the
+/// id the two sides converge on when it is the authoritative one.
+fn reconcile(local: &Comment, remote: &Comment, remote_id_wins: bool) -> Comment {
+    let id = if remote_id_wins { remote.id } else { local.id };
+    // Timestamps have second resolution, so equal stamps are not "no news": a tie
+    // keeps the local copy, and the one-way states below still come through.
+    let (newest, older) = if remote.updated_at > local.updated_at {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let resolved = if newest.resolved {
+        Some(newest)
+    } else if older.resolved {
+        Some(older)
+    } else {
+        None
+    };
+    Comment {
+        id,
+        resolved: resolved.is_some(),
+        conclusion: resolved
+            .map(|comment| comment.conclusion.clone())
+            .unwrap_or_default(),
+        resolved_by: resolved
+            .map(|comment| comment.resolved_by.clone())
+            .unwrap_or_default(),
+        deleted: newest.deleted || older.deleted,
+        updated_at: newest.updated_at,
+        ..newest.clone()
+    }
 }
 
 /// Local comments being merged with a remote snapshot.
@@ -279,7 +321,7 @@ enum Duplicate {
 /// comments may touch the index, so a position can neither stay indexed after it
 /// was dropped nor be dropped without leaving the index.
 ///
-/// Both merges used to scan the whole local store for every incoming comment
+/// The merge used to scan the whole local store for every incoming comment
 /// (`position(..)` for a duplicate and another `position(..)` plus a full
 /// `next_id` recount for an ID collision). Review-heavy stores hold thousands of
 /// comments, which made a merge quadratic in the store size. The index keeps the
@@ -323,14 +365,18 @@ impl MergeStore {
         self.comments.push(Some(comment));
     }
 
-    /// Remove the comment at `position`.
-    fn remove(&mut self, position: usize) {
-        let Some(comment) = self.comments[position].take() else {
-            return;
-        };
+    /// The live comment at `position`.
+    fn get(&self, position: usize) -> Option<&Comment> {
+        self.comments[position].as_ref()
+    }
+
+    /// Remove the comment at `position` and return it.
+    fn take(&mut self, position: usize) -> Option<Comment> {
+        let comment = self.comments[position].take()?;
         remove_position(&mut self.identities, identity_hash(&comment), position);
         remove_position(&mut self.ids, comment.id, position);
         self.release_id(comment.id);
+        Some(comment)
     }
 
     /// First live comment that is the same as `remote` (matching
@@ -553,26 +599,106 @@ mod tests {
         CommentStore::new(temp.path(), tmp)
     }
 
+    /// A merge during a review must not undo a `resolve` that has not been pushed
+    /// yet: the remote copy of the same comment is older, so the local state stays
+    /// and the comments only the remote has are still added. This is what `fetch`
+    /// (and a `pull` without `--rebase`) does in a prepared workspace.
     #[test]
-    fn preserving_local_merge_keeps_local_state_and_adds_remote_only() {
+    fn a_fetch_keeps_a_local_resolve_the_remote_copy_predates() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
-        let local = comment(1, "local", true);
-        store.save(&[local.clone()]).unwrap();
+        let mut local = comment(1, "local", true);
+        local.updated_at = 5;
+        store.save(&[local]).unwrap();
 
-        let remote_same = comment(1, "local", false);
+        let mut remote_same = comment(1, "local", false);
+        remote_same.updated_at = 4;
         let remote_only = comment(2, "remote-only", false);
         let merged = decode_comments(
             &store
-                .merge_preserving_local(&encode_comments(&[remote_same, remote_only]))
+                .merge(&encode_comments(&[remote_same, remote_only]), true)
                 .unwrap(),
         )
         .unwrap();
 
         let kept = merged.iter().find(|comment| comment.id == 1).unwrap();
-        assert!(kept.resolved);
+        assert!(
+            kept.resolved,
+            "a fetch reverted a local resolve: {merged:?}"
+        );
         assert_eq!(kept.conclusion, "已处理");
         assert!(merged.iter().any(|comment| comment.body == "remote-only"));
+    }
+
+    /// The other direction: another workspace resolved the comment and this one
+    /// has not touched it since, so the merge has to bring that resolution in.
+    /// Keeping the local copy - what the `pull --rebase` path used to do - leaves
+    /// this workspace listing a closed comment as open and resolving it again,
+    /// which then overwrites the other workspace's conclusion on the server.
+    #[test]
+    fn a_merge_brings_in_a_resolve_written_elsewhere() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut local = comment(1, "shared", false);
+        local.updated_at = 4;
+        store.save(&[local]).unwrap();
+
+        let mut remote = comment(1, "shared", true);
+        remote.updated_at = 5;
+        remote.conclusion = "已修复".to_owned();
+        remote.resolved_by = "other-agent".to_owned();
+        let merged =
+            decode_comments(&store.merge(&encode_comments(&[remote]), true).unwrap()).unwrap();
+
+        let merged = merged.iter().find(|comment| comment.id == 1).unwrap();
+        assert!(merged.resolved, "a resolve written elsewhere was dropped");
+        assert_eq!(merged.conclusion, "已修复");
+        assert_eq!(merged.resolved_by, "other-agent");
+    }
+
+    /// `clear` is a tombstone and no command undoes it, so it travels in both
+    /// directions whatever the stamps say: the clear that happened later wins over
+    /// an older resolve, and the clear that happened earlier is not resurrected by
+    /// a newer copy of the comment.
+    #[test]
+    fn a_clear_on_either_side_survives_the_merge() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut cleared = comment(1, "shared", false);
+        cleared.updated_at = 5;
+        cleared.deleted = true;
+        store.save(&[cleared]).unwrap();
+
+        let mut stale = comment(1, "shared", false);
+        stale.updated_at = 6;
+        let merged =
+            decode_comments(&store.merge(&encode_comments(&[stale]), true).unwrap()).unwrap();
+        assert!(
+            merged
+                .iter()
+                .find(|comment| comment.id == 1)
+                .unwrap()
+                .deleted,
+            "a clear was reverted by a newer copy: {merged:?}"
+        );
+
+        // The reverse: a clear the other side wrote after this copy.
+        let mut local = comment(1, "shared", false);
+        local.updated_at = 5;
+        store.save(&[local]).unwrap();
+        let mut cleared = comment(1, "shared", false);
+        cleared.updated_at = 6;
+        cleared.deleted = true;
+        let merged =
+            decode_comments(&store.merge(&encode_comments(&[cleared]), true).unwrap()).unwrap();
+        assert!(
+            merged
+                .iter()
+                .find(|comment| comment.id == 1)
+                .unwrap()
+                .deleted,
+            "a clear written elsewhere was dropped: {merged:?}"
+        );
     }
 
     /// Pre-index merge implementation, kept as the reference for the indexed
@@ -588,7 +714,12 @@ mod tests {
                 .iter()
                 .position(|comment| same_comment(comment, &remote))
             {
+                let merged = reconcile(&comments[index], &remote, remote_authoritative);
+                if merged == comments[index] {
+                    continue;
+                }
                 comments.remove(index);
+                remote = merged;
             }
             if let Some(index) = comments.iter().position(|comment| comment.id == remote.id) {
                 if remote_authoritative {
@@ -596,23 +727,6 @@ mod tests {
                 } else {
                     remote.id = next_id(&comments);
                 }
-            }
-            comments.push(remote);
-        }
-        comments
-    }
-
-    fn merge_preserving_local_reference(local: &[Comment], incoming: &[Comment]) -> Vec<Comment> {
-        let mut comments = local.to_vec();
-        for mut remote in incoming.iter().cloned() {
-            if comments
-                .iter()
-                .any(|comment| same_comment(comment, &remote))
-            {
-                continue;
-            }
-            if comments.iter().any(|comment| comment.id == remote.id) {
-                remote.id = next_id(&comments);
             }
             comments.push(remote);
         }
@@ -640,6 +754,9 @@ mod tests {
             );
             comment.branch = ["main", "topic"][(self.next() % 2) as usize].to_owned();
             comment.created_at = (self.next() % 2) as i64 + 1;
+            // The stamps decide which copy of a comment survives, so they have to
+            // vary - newer, older and equal stamps all have to be compared.
+            comment.updated_at = (self.next() % 4) as i64;
             comment.deleted = self.next().is_multiple_of(5);
             comment
         }
@@ -674,30 +791,84 @@ mod tests {
         }
     }
 
+    /// A push writes the server's store back, and the answer is the state from the
+    /// moment this client exported its comments: a `resolve` made while the request
+    /// was in flight is not in it. Writing the answer back is a merge, so the
+    /// resolve stays here and the next push carries it - a replacement of the table
+    /// would revert it locally and leave the server without it too.
     #[test]
-    fn indexed_merge_preserving_local_matches_reference() {
+    fn an_answer_written_back_keeps_a_resolve_made_meanwhile() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
-        let mut generator = Generator(7);
-        for _ in 0..200 {
+        let comment = store
+            .add("main", "technical/app", "needs work", "reviewer")
+            .unwrap();
+        // What the server answers: the store it merged the push into.
+        let answer = encode_comments(std::slice::from_ref(&comment));
+        // The resolve written while that request was in flight.
+        let resolved = store.resolve(comment.id, "已完成", "developer").unwrap();
+        assert!(resolved.resolved);
+
+        store.merge(&answer, true).unwrap();
+
+        let comments = store.load().unwrap();
+        let kept = comments
+            .iter()
+            .find(|kept| kept.id == comment.id)
+            .unwrap_or_else(|| panic!("the answer dropped the comment: {comments:?}"));
+        assert!(
+            kept.resolved,
+            "the answer reverted a resolve made while the push was in flight: {comments:?}"
+        );
+        assert_eq!(kept.conclusion, "已完成");
+    }
+
+    /// The merge never drops a state the comments carried: whichever side wrote
+    /// `resolved` or `deleted`, the merged store still has it - for every
+    /// combination of stamps, duplicates and repeated incoming snapshots.
+    #[test]
+    fn a_merge_never_drops_a_resolved_or_cleared_state() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut generator = Generator(11);
+        for _ in 0..50 {
             let local = (0..generator.next() % 6)
                 .map(|_| generator.comment())
                 .collect::<Vec<_>>();
             let incoming = (0..generator.next() % 6)
                 .map(|_| generator.comment())
                 .collect::<Vec<_>>();
-            store.save(&local).unwrap();
-            let merged = decode_comments(
-                &store
-                    .merge_preserving_local(&encode_comments(&incoming))
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                merged,
-                merge_preserving_local_reference(&local, &incoming),
-                "local {local:?} incoming {incoming:?}"
-            );
+            for remote_authoritative in [true, false] {
+                store.save(&local).unwrap();
+                let merged = decode_comments(
+                    &store
+                        .merge(&encode_comments(&incoming), remote_authoritative)
+                        .unwrap(),
+                )
+                .unwrap();
+                for remote in &incoming {
+                    let carried = local.iter().chain(incoming.iter());
+                    let kept = merged.iter();
+                    for state in [
+                        (|comment: &Comment| comment.resolved) as fn(&Comment) -> bool,
+                        |comment: &Comment| comment.deleted,
+                    ] {
+                        let before = carried
+                            .clone()
+                            .filter(|comment| same_comment(comment, remote))
+                            .any(state);
+                        let after = kept
+                            .clone()
+                            .filter(|comment| same_comment(comment, remote))
+                            .any(state);
+                        assert_eq!(
+                            after, before,
+                            "a merge dropped a state: local {local:?} incoming {incoming:?} \
+                             merged {merged:?} authoritative {remote_authoritative}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -773,17 +944,20 @@ mod tests {
         );
     }
 
+    /// A comment this store has never seen is added, and a colliding ID is
+    /// resolved the way the caller's side owns it: the server renumbers the
+    /// incoming comment, so the local comment keeps its ID.
     #[test]
-    fn preserving_local_merge_renumbers_remote_id_collisions() {
+    fn a_merge_renumbers_an_incoming_id_collision() {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
         let local = comment(1, "local", true);
-        store.save(&[local.clone()]).unwrap();
+        store.save(std::slice::from_ref(&local)).unwrap();
 
         let remote_other = comment(1, "remote-other", false);
         let merged = decode_comments(
             &store
-                .merge_preserving_local(&encode_comments(&[remote_other]))
+                .merge(&encode_comments(&[remote_other]), false)
                 .unwrap(),
         )
         .unwrap();

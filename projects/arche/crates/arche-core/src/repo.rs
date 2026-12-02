@@ -4874,19 +4874,21 @@ impl Repository {
 
     /// Import a remote comment snapshot. Returns the merged store.
     ///
-    /// `remote_authoritative` is true when the snapshot is the server's answer to
-    /// a push (its id assignment is the one to keep) and false when it is another
-    /// repository's store being merged in. A push writes its answer back with this
-    /// call rather than replacing the table: a comment added while the request was
-    /// in flight is not in that answer, and a whole-table replacement would drop it
-    /// from both sides. The merge keeps it, so a later push sends it.
+    /// `remote_authoritative` is true when the snapshot's ids are the ones to keep
+    /// (a fetch, and the server's answer to a push) and false when the incoming
+    /// comments have to be renumbered around ids already assigned here.
+    ///
+    /// A comment both sides already have is merged by the state written last
+    /// (`CommentStore::merge`): neither side is the newest everywhere, so a
+    /// snapshot is never installed as a whole. A push writes its answer back with
+    /// this call rather than replacing the table - a comment added, or a
+    /// `resolve`/`clear` written, while the request was in flight is not in that
+    /// answer and a whole-table replacement would drop it from both sides - and a
+    /// fetch merges the same way, so a `fetch` cannot revert a local resolution that
+    /// has not been pushed yet, and a resolution another workspace wrote does come
+    /// in here.
     pub fn import_comments(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         self.comments.merge(bytes, remote_authoritative)
-    }
-
-    /// Import remote comments while keeping every local comment unchanged.
-    pub fn import_comments_preserving_local(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        self.comments.merge_preserving_local(bytes)
     }
 
     pub fn concept_mkdir(&self, qname_text: &str) -> Result<(SymbolHash, ObjectHash)> {

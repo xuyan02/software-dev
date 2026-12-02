@@ -1882,8 +1882,13 @@ fn pull_rebase_on_a_new_local_branch_is_a_noop() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// A comment a review resolved is closed wherever it is read last, and the
+/// command that reads the remote's comments is not what reopens it: `fetch`
+/// (what `agent-runtime` runs when it prepares a stage) and `pull` both merge
+/// the remote snapshot, so a resolve that has not been pushed yet - and the
+/// conclusion written with it - stays here.
 #[test]
-fn pull_rebase_keeps_local_comment_resolution_when_remote_is_unchanged() {
+fn fetch_and_pull_keep_a_local_comment_resolution_the_remote_has_not_seen() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
     let run_in = |dir: &std::path::Path, args: &[&str]| {
@@ -1928,18 +1933,97 @@ fn pull_rebase_keeps_local_comment_resolution_when_remote_is_unchanged() {
         ],
     );
 
-    let output = arche()
-        .current_dir(&client_repo)
-        .args(["pull", "--rebase"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(run_in(&client_repo, &["comment", "list", "--open"]), "");
-    assert!(
-        run_in(&client_repo, &["comment", "list"])
-            .contains(&format!("{id}\tresolved\ttechnical/app")),
-        "local resolution must survive pull --rebase"
+    for command in [vec!["fetch"], vec!["pull"], vec!["pull", "--rebase"]] {
+        let output = arche()
+            .current_dir(&client_repo)
+            .args(&command)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        assert_eq!(run_in(&client_repo, &["comment", "list", "--open"]), "");
+        assert!(
+            run_in(&client_repo, &["comment", "list"])
+                .contains(&format!("{id}\tresolved\ttechnical/app")),
+            "local resolution must survive {command:?}"
+        );
+    }
+}
+
+/// The other direction, which the local-copy-wins rule could not do: another
+/// workspace resolved a comment this one already has, so the merge has to bring
+/// that resolution in - otherwise this workspace reviews a closed comment again
+/// and its own conclusion overwrites the one that was written first.
+#[test]
+fn fetch_brings_in_a_comment_resolution_another_workspace_pushed() {
+    let server = TempDir::new().unwrap();
+    let server_repo = server.path().join("server");
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        let output = arche().current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
+    run_in(
+        &server_repo,
+        &["create", "technical-system", "--name", "app"],
     );
+    run_in(&server_repo, &["add", "-A"]);
+    run_in(&server_repo, &["commit", "-m", "init"]);
+    let reviewer = TempDir::new().unwrap();
+    let reviewer_repo = reviewer.path().join("reviewer");
+    let reader = TempDir::new().unwrap();
+    let reader_repo = reader.path().join("reader");
+    for (dir, repo) in [
+        (reviewer.path(), &reviewer_repo),
+        (reader.path(), &reader_repo),
+    ] {
+        run_in(
+            dir,
+            &[
+                "clone",
+                server_repo.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        );
+    }
+
+    let added = run_in(
+        &reviewer_repo,
+        &["comment", "add", "technical/app", "评论内容"],
+    );
+    let id = added.trim().strip_prefix("comment ").expect("comment id");
+    run_in(&reviewer_repo, &["push"]);
+    run_in(&reader_repo, &["fetch"]);
+    assert!(
+        run_in(&reader_repo, &["comment", "list", "--open"]).contains(&format!("{id}\topen")),
+        "the reader must see the comment it is asked to review"
+    );
+
+    run_in(
+        &reviewer_repo,
+        &[
+            "comment",
+            "resolve",
+            id,
+            "--conclusion",
+            "已修改",
+            "--agent",
+            "reviewer-agent",
+        ],
+    );
+    run_in(&reviewer_repo, &["push"]);
+
+    // `pull --rebase` is the path that used to keep the local copy of every
+    // comment it already had, so this resolution never arrived.
+    run_in(&reader_repo, &["pull", "--rebase"]);
+    assert_eq!(
+        run_in(&reader_repo, &["comment", "list", "--open"]),
+        "",
+        "a resolution another workspace pushed must arrive with the pull"
+    );
+    let listed = run_in(&reader_repo, &["comment", "list"]);
+    assert!(listed.contains("resolved"), "{listed}");
+    assert!(listed.contains("已修改"), "{listed}");
 }
 
 #[test]

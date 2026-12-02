@@ -43,7 +43,10 @@ pull：
   - `arche pull --rebase` 在分叉时以远程提交为父，把本地快照重放到远程之上；
   - 同一个 qname 两边都改了不同内容时报告冲突，不猜测合并结果；
   - `Root` 的字段分别指向技术、需求、概念、交互空间，可以按字段合并；
-  - 更新评论时以本地评论为准：远端同名评论不会覆盖本地 resolved/cleared 状态；
+  - 评论只在 `updated_at` 上判新旧：两边都有的评论取后写入的那份，所以尚未 push 的
+    resolve/clear 不会被 fetch/pull 换回旧状态，别的 workspace 已经写下的 resolve/clear 也会
+    随 fetch/pull 进来；`resolved` 与删除标记是单向的，只要任一侧写过就保留，不会被另一侧更旧
+    的副本撤销；
   - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
 
 放弃本地改动：
