@@ -21,10 +21,20 @@
 //! that changes the repository records the change, so the next listing is computed
 //! from what is there; the cache can only ever be older than the repository, never
 //! disagree with a version it says it was computed for.
+//!
+//! What is kept is bounded by the names it holds and not by how many repositories or
+//! branches have been listed ([`CACHE_BYTES`]): a listing's size is the record count of
+//! the other end's repository, so "one entry per repository" bounds nothing about the
+//! memory - `arche serve` serves every repository under its root and Foundry hosts it
+//! in-process. The symbol part is shared between every listing of one repository
+//! ([`RecordListing`]) instead of being copied into each branch's entry, so a branch
+//! costs the records it reaches and one `Arc`. A listing whose names cost more than the
+//! budget is served without being kept, exactly like one whose repository moved under
+//! the walk: it is computed again per page rather than held for the life of the process.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 
@@ -88,48 +98,222 @@ impl Version {
     }
 }
 
-/// One repository's listing, as it was computed from one version.
+/// A listing, in the order a page serves it.
+///
+/// A listing is one sorted sequence of names - [`crate::protocol::listing_page`] pages by
+/// comparing each name with the cursor - and it is made of parts that sort one after the
+/// other: every name under `commits/` and `objects/` of the scope, then every name under
+/// `symbols/`. The symbol part is the same for every listing of one repository (a branch
+/// listing names every symbol, exactly as the listing of every record does), so it is
+/// held once and shared here instead of being copied into each branch's listing: one walk
+/// of the symbol store and one `Arc`, however many branches the repository lists.
+#[derive(Debug)]
+pub struct RecordListing {
+    /// The commits the scope reaches and the objects of their snapshots, or every
+    /// commit and object record the repository holds.
+    scope: Arc<Vec<String>>,
+    /// Every symbol record the repository holds.
+    symbols: Arc<Vec<String>>,
+}
+
+impl RecordListing {
+    fn of(scope: Arc<Vec<String>>, symbols: Arc<Vec<String>>) -> Self {
+        Self { scope, symbols }
+    }
+
+    /// The names of this listing, in the order a page serves them: sorted within each
+    /// part, and `commits/` and `objects/` sort before `symbols/`.
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        self.scope
+            .iter()
+            .map(String::as_str)
+            .chain(self.symbols.iter().map(String::as_str))
+    }
+
+    /// How many records this listing names.
+    pub fn len(&self) -> usize {
+        self.scope.len() + self.symbols.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scope.is_empty() && self.symbols.is_empty()
+    }
+
+    /// Whether this listing names `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.iter().any(|listed| listed == name)
+    }
+
+    /// The names as one owned sequence, for a caller that keeps a listing of its own
+    /// ([`Repository::all_record_files`]).
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().map(str::to_owned).collect()
+    }
+}
+
+/// Which names one cache entry holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    /// The commits and objects of one scope.
+    Scope(ListingScope),
+    /// Every symbol record of the repository: the part every listing of it shares.
+    Symbols,
+}
+
+impl Part {
+    /// The scope this part is computed for: the answer to "have these names changed?" is
+    /// the version of that scope ([`Version::of`]).
+    fn scope(&self) -> ListingScope {
+        match self {
+            Self::Scope(scope) => scope.clone(),
+            Self::Symbols => ListingScope::All,
+        }
+    }
+}
+
+/// One cached name list, and the version of the repository it was computed from.
 struct CacheEntry {
     repo: PathBuf,
-    scope: ListingScope,
+    part: Part,
     version: Version,
     names: Arc<Vec<String>>,
+    /// What this entry is charged against [`CACHE_BYTES`].
+    cost: usize,
 }
 
-/// How many repositories or branches one process keeps a listing for.
+/// How much memory one process keeps for record listings.
 ///
-/// A server opens a repository per request, so the listing has to live outside the
-/// instance that computed it; this is what keeps a busy `arche serve` from growing
-/// with every repository it serves. Entries are dropped oldest first, and a dropped
-/// listing is simply computed again.
-const CACHE_ENTRIES: usize = 16;
+/// A listing's size is the number of records the other end's repository holds, and one
+/// request is enough to make it exist - so a cache bounded by "how many repositories or
+/// branches" is bounded by nothing about what it holds: one branch can be a million
+/// names, and sixteen such entries are a gigabyte of names kept for repositories no
+/// request is reading (`arche serve` serves every repository under its root, and Foundry
+/// hosts that server inside the process that runs everything else). The bound is
+/// therefore in names, charged as the bytes they cost, and it is the whole process's:
+/// entries of every repository share it, and the oldest is dropped first.
+///
+/// It is one listing-answer's worth: a page is
+/// [`crate::protocol::LISTING_PAGE_BYTES`] of names, and a listing a client accepts whole
+/// is bounded by that same order. What fits is kept, so a transfer's pages are slices of
+/// one walk; a repository whose names cost more than this has its listing computed again
+/// per page instead of held for as long as the process runs. That is the trade the bound
+/// makes, and it is the one every other bound in this crate makes: a size decided by the
+/// other end does not become memory this process keeps.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
+/// What one name costs besides its bytes: the `String` header that owns it.
+const NAME_COST: usize = std::mem::size_of::<String>();
 
-fn cached(repo: &Repository, scope: &ListingScope, version: &Version) -> Option<Arc<Vec<String>>> {
-    let entries = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let found = entries.iter().find(|entry| {
-        entry.repo == repo.dir() && &entry.scope == scope && &entry.version == version
-    });
-    found.map(|entry| Arc::clone(&entry.names))
+/// What a name list is charged against [`CACHE_BYTES`].
+fn cost_of(names: &[String]) -> usize {
+    std::mem::size_of::<Vec<String>>()
+        + names
+            .iter()
+            .map(|name| name.len() + NAME_COST)
+            .sum::<usize>()
 }
 
-fn store(repo: &Repository, scope: ListingScope, version: Version, names: Arc<Vec<String>>) {
-    let mut entries = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    entries.retain(|entry| !(entry.repo == repo.dir() && entry.scope == scope));
-    if entries.len() >= CACHE_ENTRIES {
-        entries.remove(0);
+/// The process-wide cache of [`RecordListing`] parts.
+///
+/// It holds the parts a listing is made of, not the listing: the symbols of a repository
+/// are one entry however many branches name them.
+struct Cache {
+    entries: Vec<CacheEntry>,
+    /// What the entries together are charged against the budget.
+    bytes: usize,
+    /// How many bytes of names this cache may hold ([`CACHE_BYTES`] for the one this
+    /// process uses; a test makes one with a budget it can fill).
+    budget: usize,
+}
+
+impl Cache {
+    const fn new() -> Self {
+        Self::with_budget(CACHE_BYTES)
     }
-    entries.push(CacheEntry {
-        repo: repo.dir().to_path_buf(),
-        scope,
-        version,
-        names,
-    });
+
+    const fn with_budget(budget: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&self, repo: &Repository, part: &Part, version: &Version) -> Option<Arc<Vec<String>>> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.repo == repo.dir() && &entry.part == part && &entry.version == version
+            })
+            .map(|entry| Arc::clone(&entry.names))
+    }
+
+    /// Keep `names` as the answer for `part` at `version`, dropping what has to go.
+    ///
+    /// A name list larger than the whole budget is not kept: holding it would make the
+    /// bound a suggestion, and what it costs is exactly what the bound is for - a size
+    /// chosen by the other end, kept for as long as this process runs.
+    fn put(&mut self, repo: &Repository, part: Part, version: Version, names: Arc<Vec<String>>) {
+        let cost = cost_of(&names);
+        let mut bytes = self.bytes;
+        self.entries.retain(|entry| {
+            let replace = entry.repo == repo.dir() && entry.part == part;
+            if replace {
+                bytes -= entry.cost;
+            }
+            !replace
+        });
+        self.bytes = bytes;
+        if cost > self.budget {
+            return;
+        }
+        while self.bytes + cost > self.budget {
+            let evicted = self.entries.remove(0);
+            self.bytes -= evicted.cost;
+        }
+        self.bytes += cost;
+        self.entries.push(CacheEntry {
+            repo: repo.dir().to_path_buf(),
+            part,
+            version,
+            names,
+            cost,
+        });
+    }
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
+
+fn locked() -> MutexGuard<'static, Cache> {
+    // A poisoned lock cannot mean the names are wrong - a panic elsewhere is not a
+    // reason to fail a listing - so the cache is used as it stands, exactly like the
+    // snapshot cache in the repository.
+    CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn cached(repo: &Repository, part: &Part, version: &Version) -> Option<Arc<Vec<String>>> {
+    locked().get(repo, part, version)
+}
+
+/// Store a name list, if the repository did not move under the walk that produced it.
+///
+/// An answer computed from two versions is not the answer of either, and a later request
+/// that sees the version it claims would be served names that may miss a record. A
+/// changed repository simply computes it again.
+fn store(repo: &Repository, part: Part, version: &Version, names: &Arc<Vec<String>>) -> Result<()> {
+    if Version::of(repo, &part.scope())? != *version {
+        return Ok(());
+    }
+    locked().put(repo, part, version.clone(), Arc::clone(names));
+    Ok(())
+}
+
+/// Sort and deduplicate the names of one part.
+fn sort_names(names: &mut Vec<String>) {
+    names.sort();
+    names.dedup();
 }
 
 /// Every record one repository holds, under the path a transfer asks it for.
@@ -147,32 +331,57 @@ fn store(repo: &Repository, scope: ListingScope, version: Version, names: Arc<Ve
 /// Packs are not listed: a pack that is not a record of its own (one a bundle
 /// carried) is not something a fetch can use, and the records of the pack this
 /// repository stores are named here individually.
-pub(crate) fn all(repo: &Repository) -> Result<Arc<Vec<String>>> {
+pub(crate) fn all(repo: &Repository) -> Result<Arc<RecordListing>> {
     let scope = ListingScope::All;
+    let part = Part::Scope(scope.clone());
     let version = Version::of(repo, &scope)?;
-    if let Some(names) = cached(repo, &scope, &version) {
+    // The symbol part is the same for every listing of this repository: it is looked up
+    // (or walked) once here, and a branch listing names the same `Arc`.
+    let symbols = symbols(repo)?;
+    let names = match cached(repo, &part, &version) {
+        Some(names) => names,
+        None => {
+            let mut files = Vec::new();
+            for (directory, kind) in [("objects", PackKind::Object), ("commits", PackKind::Commit)]
+            {
+                for hash in record_hashes(repo, directory, kind)? {
+                    files.push(relative_record(directory, hash));
+                }
+            }
+            sort_names(&mut files);
+            let names = Arc::new(files);
+            store(repo, part, &version, &names)?;
+            names
+        }
+    };
+    Ok(Arc::new(RecordListing::of(names, symbols)))
+}
+
+/// Every symbol record one repository holds, under the path a transfer asks it for.
+///
+/// The symbols are the one part of a listing that no branch's commit chain reaches, and
+/// it is the same for every listing of one repository: a branch listing names all of
+/// them, and so does the listing of every record. It is therefore computed (and kept)
+/// once per record-set version and shared by every listing that names it, rather than
+/// walked and copied once per branch.
+///
+/// It is also what a push sends of the symbol store: symbols are small and shared
+/// across branches, so a push carries all of them and only the commits and objects the
+/// branch it publishes reaches. This is the whole of that set, under the names
+/// [`Repository::record_bytes`] serves, so a push reads exactly what it sends.
+pub(crate) fn symbols(repo: &Repository) -> Result<Arc<Vec<String>>> {
+    let part = Part::Symbols;
+    let version = Version::of(repo, &part.scope())?;
+    if let Some(names) = cached(repo, &part, &version) {
         return Ok(names);
     }
     let mut files = Vec::new();
-    for (directory, kind) in [
-        ("objects", PackKind::Object),
-        ("symbols", PackKind::Symbol),
-        ("commits", PackKind::Commit),
-    ] {
-        for hash in record_hashes(repo, directory, kind)? {
-            files.push(relative_record(directory, hash));
-        }
+    for hash in record_hashes(repo, "symbols", PackKind::Symbol)? {
+        files.push(relative_record("symbols", hash));
     }
-    files.sort();
-    files.dedup();
+    sort_names(&mut files);
     let names = Arc::new(files);
-    // The listing is kept only if the repository did not move under the walk: an
-    // answer computed from two versions is not the answer of either, and a later
-    // request that sees the version it claims would be served a listing that may
-    // miss a name. A changed repository simply computes it again.
-    if Version::of(repo, &scope)? == version {
-        store(repo, scope, version, Arc::clone(&names));
-    }
+    store(repo, part, &version, &names)?;
     Ok(names)
 }
 
@@ -197,32 +406,25 @@ pub(crate) fn all(repo: &Repository) -> Result<Arc<Vec<String>>> {
 /// carry" the same event means in the ref listing
 /// ([`crate::protocol::BRANCH_NOT_FOUND`]). An error is therefore only about
 /// records that could not be read, and never about a branch that is gone.
-pub(crate) fn branch(repo: &Repository, branch: &str) -> Result<Option<Arc<Vec<String>>>> {
+pub(crate) fn branch(repo: &Repository, branch: &str) -> Result<Option<Arc<RecordListing>>> {
     let scope = ListingScope::Branch(branch.to_owned());
+    let part = Part::Scope(scope.clone());
     let version = Version::of(repo, &scope)?;
     let Some(head) = version.tip else {
         return Ok(None);
     };
-    if let Some(names) = cached(repo, &scope, &version) {
-        return Ok(Some(names));
-    }
-    let mut files = branch_files(repo, head)?;
-    // The symbols are the one part of a branch listing that is not reached through
-    // its commit chain, and they are listed from the same content-addressed set as
-    // every other record.
-    for hash in record_hashes(repo, "symbols", PackKind::Symbol)? {
-        files.push(relative_record("symbols", hash));
-    }
-    files.sort();
-    files.dedup();
-    let names = Arc::new(files);
-    // As in `all`: a listing is kept only for the version it was computed from, and
-    // a branch that moved (or records that changed) under the walk is listed again
-    // next time instead of answering for a version it does not describe.
-    if Version::of(repo, &scope)? == version {
-        store(repo, scope, version, Arc::clone(&names));
-    }
-    Ok(Some(names))
+    let symbols = symbols(repo)?;
+    let names = match cached(repo, &part, &version) {
+        Some(names) => names,
+        None => {
+            let mut files = branch_files(repo, head)?;
+            sort_names(&mut files);
+            let names = Arc::new(files);
+            store(repo, part, &version, &names)?;
+            names
+        }
+    };
+    Ok(Some(Arc::new(RecordListing::of(names, symbols))))
 }
 
 /// The commits one branch reaches and the objects of their snapshots.
@@ -252,7 +454,11 @@ fn branch_files(repo: &Repository, head: CommitHash) -> Result<Vec<String>> {
 }
 
 /// The record path a record is stored and asked for under.
-pub(crate) fn relative_record(directory: &str, hash: Hash32) -> String {
+///
+/// `directory` is one of the record trees a listing names (`commits`, `objects`,
+/// `symbols`), and the path is the one [`Repository::record_bytes`] serves a loose or
+/// packed record through - which is what makes it the address a listing and a push use.
+pub fn relative_record(directory: &str, hash: Hash32) -> String {
     let hex = hash.to_hex();
     format!("{directory}/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
@@ -288,10 +494,10 @@ mod tests {
     use crate::hash::SymbolHash;
 
     /// The point of the cache: the pages of one listing come from one computation.
-    /// Two listings of a repository that has not changed are the same answer - the
-    /// same `Arc`, so a server's second page is a slice rather than another walk of
-    /// the branch - and a repository that gained a commit is listed again from the
-    /// tip it has now.
+    /// Two listings of a repository that has not changed are the same answer - the same
+    /// name lists, so a server's second page is a slice rather than another walk of the
+    /// branch - and a repository that gained a commit is listed again from the tip it
+    /// has now.
     #[test]
     fn a_listing_is_computed_once_per_repository_content() {
         let temp = TempDir::new().unwrap();
@@ -299,13 +505,18 @@ mod tests {
         let first = repo.branch_record_listing("main").unwrap().unwrap();
         let second = repo.branch_record_listing("main").unwrap().unwrap();
         assert!(
-            Arc::ptr_eq(&first, &second),
+            Arc::ptr_eq(&first.scope, &second.scope),
             "a second page walked the branch again"
+        );
+        assert!(
+            Arc::ptr_eq(&first.symbols, &second.symbols),
+            "a second page walked the symbol store again"
         );
 
         let all = repo.all_record_listing().unwrap();
         let all_again = repo.all_record_listing().unwrap();
-        assert!(Arc::ptr_eq(&all, &all_again));
+        assert!(Arc::ptr_eq(&all.scope, &all_again.scope));
+        assert!(Arc::ptr_eq(&all.symbols, &all_again.symbols));
 
         // A commit moves the branch's tip, so the branch listing is a new one; the
         // record trees gained records, so the whole listing is new as well.
@@ -314,14 +525,97 @@ mod tests {
         repo.commit_index("kept", false).unwrap();
         let third = repo.branch_record_listing("main").unwrap().unwrap();
         assert!(
-            !Arc::ptr_eq(&first, &third),
+            !Arc::ptr_eq(&first.scope, &third.scope),
             "a moved branch was answered from a listing computed before the move"
         );
         let all_after = repo.all_record_listing().unwrap();
         assert!(
-            !Arc::ptr_eq(&all, &all_after),
+            !Arc::ptr_eq(&all.scope, &all_after.scope),
             "a listing did not see the records a commit added"
         );
+        assert!(
+            !Arc::ptr_eq(&all.symbols, &all_after.symbols),
+            "the symbol part was answered from a record set it was computed before"
+        );
+    }
+
+    /// The symbol part is one answer for the whole repository, not one per branch: a
+    /// repository with two branches walks its symbol store once, and every listing of
+    /// it names the same symbol list.
+    #[test]
+    fn branches_share_one_symbol_list() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.intern("shared-symbol").unwrap();
+        let head = repo.head_commit().unwrap();
+        repo.set_ref("refs/heads/second", head).unwrap();
+        let first = repo.branch_record_listing("main").unwrap().unwrap();
+        let second = repo.branch_record_listing("second").unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&first.symbols, &second.symbols),
+            "each branch walked (and copied) the symbol store"
+        );
+        let all = repo.all_record_listing().unwrap();
+        assert!(Arc::ptr_eq(&first.symbols, &all.symbols));
+    }
+
+    /// What the cache is bounded by: the names it holds, not the number of repositories
+    /// or branches that were listed. A listing is charged the bytes its names cost, the
+    /// oldest entry makes room for the newest, and one larger than the whole budget is
+    /// not kept at all.
+    #[test]
+    fn the_cache_is_bounded_by_the_names_it_holds() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let name = |index: usize| format!("objects/{index:02x}/00/{}", "a".repeat(40));
+        let one = cost_of(&[name(1)]);
+        let mut cache = Cache::with_budget(one * 2);
+
+        let first = Arc::new(vec![name(1)]);
+        cache.put(
+            &repo,
+            Part::Symbols,
+            Version::of(&repo, &ListingScope::All).unwrap(),
+            Arc::clone(&first),
+        );
+        assert!(Arc::ptr_eq(
+            &cache
+                .get(
+                    &repo,
+                    &Part::Symbols,
+                    &Version::of(&repo, &ListingScope::All).unwrap()
+                )
+                .expect("the listing just stored"),
+            &first
+        ));
+
+        // A second and a third listing: the budget holds two, so the oldest goes.
+        let version = Version::of(&repo, &ListingScope::All).unwrap();
+        cache.put(
+            &repo,
+            Part::Scope(ListingScope::All),
+            version.clone(),
+            Arc::new(vec![name(2)]),
+        );
+        cache.put(
+            &repo,
+            Part::Scope(ListingScope::Branch("main".into())),
+            version.clone(),
+            Arc::new(vec![name(3)]),
+        );
+        assert!(
+            cache.get(&repo, &Part::Symbols, &version).is_none(),
+            "the oldest listing was kept although the budget was full"
+        );
+        assert!(cache.bytes <= cache.budget);
+
+        // A listing larger than the whole budget is not kept: the bound is not a
+        // suggestion, whatever the other end's repository holds.
+        let mut over = Cache::with_budget(one);
+        let big = Arc::new(vec![name(1), name(2)]);
+        over.put(&repo, Part::Symbols, version.clone(), big);
+        assert!(over.get(&repo, &Part::Symbols, &version).is_none());
+        assert_eq!(over.bytes, 0);
     }
 
     /// A repository with no such branch is an answer, and it does not hide a branch
@@ -361,7 +655,7 @@ mod tests {
             "a listing did not see a record added to a directory that was already there"
         );
         assert!(
-            !Arc::ptr_eq(&before, &after),
+            !Arc::ptr_eq(&before.symbols, &after.symbols),
             "a listing was answered from a version that does not describe the records"
         );
     }

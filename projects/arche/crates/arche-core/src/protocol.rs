@@ -11,13 +11,14 @@ use crate::util::{list_files, write_atomic};
 /// Every immutable record file in a repository, relative to its `.arche`
 /// directory and sorted.
 ///
-/// These are the files the record trees hold, packs included: what a push bundle
-/// reads from a local repository, and what a listing that only has a directory
-/// shows. A transfer's record listing is not this one - a pack's name is the hash
-/// of the record set it holds, not a name for each of its records, so a client
-/// cannot answer "do I have these records" from it; a server lists
-/// [`crate::repo::Repository::all_record_files`], which names every record under
-/// its own path.
+/// These are the files the record trees hold, packs included: what is on disk, not what
+/// can be served. A transfer's record listing is not this one - a pack's name is the hash
+/// of the record set it holds, not a name for each of its records, so a client cannot
+/// answer "do I have these records" from it; a server lists
+/// [`crate::repo::Repository::all_record_files`], which names every record under its own
+/// path. A push is not this one either: what a push sends is named records, read by name
+/// as it goes, so a record inside a pack costs its own bytes rather than a decode of the
+/// pack it lives in.
 pub fn record_files(dir: &Path) -> Result<Vec<String>> {
     let mut file = Vec::new();
     for name in ["objects", "symbols", "commits", "packs"] {

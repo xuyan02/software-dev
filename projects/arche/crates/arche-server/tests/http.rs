@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use arche_core::protocol::record_files;
 use arche_core::{CommentFilter, Repository, SymbolHash};
@@ -837,5 +838,107 @@ fn a_ref_listing_does_not_fail_on_a_branch_that_is_gone() {
         String::from_utf8(body).unwrap(),
         format!("main\t{}\n", head.to_hex()),
         "a ref that is gone failed the listing"
+    );
+}
+
+/// A server started with options of the test's own choosing, on a listener it made.
+fn serve_with(options: ServerOptions) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let _ = serve_with_listener(&options, listener);
+    });
+    address
+}
+
+/// The number of connections a server serves at once is the server's, not the peer's:
+/// the second connection over the limit is answered with `503` and closed instead of
+/// getting a thread of its own. Without the limit, a peer that opens connections and
+/// sends nothing holds one thread and one buffer each until the process runs out of fds
+/// or threads, and then no request at all is accepted.
+#[test]
+fn a_connection_over_the_limit_is_refused() {
+    let root = TempDir::new().unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            .max_connections(1),
+    );
+
+    // The first connection says nothing at all: it is counted because it is open.
+    let held = TcpStream::connect(address).unwrap();
+    // Give the server time to accept it, so the second connect is judged against a
+    // connection that is being served.
+    thread::sleep(Duration::from_millis(300));
+
+    let second = TcpStream::connect(address).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut answer = String::new();
+    BufReader::new(second).read_line(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 503"),
+        "a connection over the limit was not refused: {answer:?}"
+    );
+    drop(held);
+}
+
+/// A peer that stops sending mid-header is given up by the connection's timeout, and the
+/// answer says the request never became one. `MAX_REQUEST_HEADERS` bounds how much a
+/// connection may send; the timeout bounds how long it may take, which is what keeps one
+/// silent connection from holding a thread of the process for ever.
+#[test]
+fn a_connection_that_stops_sending_is_given_up() {
+    let root = TempDir::new().unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            .io_timeout(Duration::from_millis(200)),
+    );
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /repos HTTP/1.1\r\nHost: test\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 400"),
+        "a stalled request was not answered: {answer:?}"
+    );
+}
+
+/// The token is judged on the head, before the body it declares is read: a peer without
+/// the token must not make the process hold a body it sized - a slow or absent body would
+/// otherwise hold a thread and its buffer for the connection timeout, which is how an
+/// unauthenticated peer reached the limits that bound the body in the first place.
+#[test]
+fn a_request_without_the_token_is_refused_before_its_body_is_read() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            .token(Some("secret".to_owned())),
+    );
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // A head that declares a body which is never sent: the answer has to be the token
+    // check, not a body that never finished arriving.
+    stream
+        .write_all(b"POST /project/push HTTP/1.1\r\nHost: test\r\nContent-Length: 1000000\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 401"),
+        "the token was checked after the body: {answer:?}"
     );
 }

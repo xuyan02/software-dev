@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -277,6 +278,13 @@ pub struct ServerOptions {
     pub admin_token: Option<String>,
     /// Branch names that only the admin token may update.
     pub protected: Vec<String>,
+    /// How many connections the server serves at the same time
+    /// ([`MAX_CONNECTIONS`]); a connection offered over this is answered with `503`
+    /// and closed.
+    pub max_connections: usize,
+    /// How long one read or write on a connection may wait before the server gives the
+    /// connection up ([`CONNECTION_TIMEOUT`]).
+    pub io_timeout: Duration,
 }
 
 impl ServerOptions {
@@ -287,6 +295,8 @@ impl ServerOptions {
             token: None,
             admin_token: None,
             protected: vec!["main".to_owned()],
+            max_connections: MAX_CONNECTIONS,
+            io_timeout: CONNECTION_TIMEOUT,
         }
     }
 
@@ -309,13 +319,24 @@ impl ServerOptions {
         self.protected = branches;
         self
     }
+
+    /// Set how many connections the server serves at the same time.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
+    /// Set how long one read or write on a connection may wait.
+    pub fn io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
 }
 
 #[derive(Debug)]
 struct Request {
     method: String,
     path: String,
-    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -335,14 +356,47 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
     // One registry for the whole root: a push session spans requests, and the
     // threads below are only the concurrency of the transport.
     let sessions = Arc::new(PushSessions::default());
-    for stream in listener.incoming() {
-        let stream = stream?;
+    // The connections this server is serving, and the most it may serve at once: the
+    // number of threads - and of the buffers they hold - is decided here, not by whoever
+    // connects.
+    let connections = Arc::new(Connections::new(options.max_connections));
+    loop {
+        // An error from `accept` is about one attempt - a connection reset before it
+        // became one, the fd limit of the process - and not about the listener: ending
+        // the loop would stop serving every repository under the root because one
+        // connect failed. The pause keeps a listener that fails every time from spinning.
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("arche-server: accept failed: {error}");
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        // Counted before anything is read from it: what the limit bounds is what a peer
+        // has opened, not what it has sent.
+        let Some(connection) = connections.enter() else {
+            refuse_connection(stream);
+            continue;
+        };
+        // The timeout is per read and per write, not per request: a slow transfer that
+        // keeps moving is not cut, and a peer that stops moving gives its thread back.
+        if let Err(error) = stream
+            .set_read_timeout(Some(options.io_timeout))
+            .and_then(|()| stream.set_write_timeout(Some(options.io_timeout)))
+        {
+            eprintln!("arche-server: cannot set connection timeouts: {error}");
+            continue;
+        }
         let root = options.root.clone();
         let token = options.token.clone();
         let admin_token = options.admin_token.clone();
         let protected = options.protected.clone();
         let sessions = Arc::clone(&sessions);
         thread::spawn(move || {
+            // The guard of the connection is this thread: the count goes back down when
+            // the thread ends, whether the request succeeded or not.
+            let _connection = connection;
             if let Err(error) = handle(
                 stream,
                 &root,
@@ -355,7 +409,91 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
             }
         });
     }
-    Ok(())
+}
+
+/// How many connections one server serves at the same time.
+///
+/// Every connection is a thread that may wait on the other end, and the number of them is
+/// the concurrency - and the memory - handed to whoever connects: without a bound, a peer
+/// that opens connections and sends nothing (or half a header) holds one thread and one
+/// buffer per connection until it closes them, and a few thousand of those reach the fd
+/// limit, after which no request at all is accepted. `MAX_PUSH_SESSIONS` bounds what one
+/// client can leave behind in a staging area; this bounds what it can hold of the process
+/// itself. The default is what `arche serve` gives one root; an embedder sets its own
+/// ([`ServerOptions::max_connections`]).
+const MAX_CONNECTIONS: usize = 128;
+
+/// How long one read or write on a connection may wait, by default.
+///
+/// `MAX_REQUEST_HEADERS` and `MAX_REQUEST_BODY` bound how much a connection may send, not
+/// how long it may take: a peer that sends one byte a minute holds a thread and a buffer
+/// for ever without exceeding either. The timeout is per operation, so a slow but moving
+/// transfer is not cut; a peer that stops moving gives its thread back. The body of a push
+/// arrives in one request, so what one read waits for is one chunk of it.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the accept loop waits before trying again after an error.
+///
+/// A listener whose `accept` fails every time - the fd limit exhausted, and then reached
+/// again as soon as a connection closes - would turn the loop into a busy one; the pause
+/// makes such a state a slow retry instead.
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The connections one server is serving, and the most it may serve at once.
+struct Connections {
+    live: AtomicUsize,
+    max: usize,
+}
+
+impl Connections {
+    fn new(max: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Count one connection, or answer `None` when the server is already at its limit.
+    ///
+    /// A limit of zero is read as "serve nothing" rather than as "no limit": a bound that
+    /// does not bound is the state this exists to rule out. The count may pass the limit
+    /// for an instant - two threads counting at once - and is put back before the
+    /// connection is refused.
+    fn enter(self: &Arc<Self>) -> Option<ConnectionGuard> {
+        let live = self.live.fetch_add(1, Ordering::AcqRel) + 1;
+        if live > self.max {
+            self.live.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(ConnectionGuard {
+            connections: Arc::clone(self),
+        })
+    }
+}
+
+/// One connection that is being served; dropping it hands the slot to the next peer.
+struct ConnectionGuard {
+    connections: Arc<Connections>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.connections.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Answer a peer the server has no slot for, and close.
+///
+/// The answer is the transport's own (nothing was read from it, so it is not an HTTP
+/// request that failed); saying so is what lets a client tell "busy, try again" from a
+/// connection that was dropped for another reason.
+fn refuse_connection(mut stream: TcpStream) {
+    let _ = write_response(
+        &mut stream,
+        "503 Service Unavailable",
+        b"too many connections",
+    );
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Serve one repository over stdin/stdout. Blocks until EOF.
@@ -371,12 +509,17 @@ fn handle(
     protected: &[String],
     sessions: &PushSessions,
 ) -> Result<()> {
-    let request = match read_request(&mut stream) {
-        Ok(request) => request,
+    // The head comes first, and the token is judged on it: a peer that is not allowed to
+    // ask must not make this process hold the body it declared. The body is bounded
+    // (`MAX_REQUEST_BODY`), but reading it is still memory and a thread the request that
+    // will be refused asked for - and a slow one holds both for as long as it likes.
+    let head = match read_request_head(&mut stream) {
+        Ok(head) => head,
         Err(error) => {
             // The request never became one - the connection ended, a declared
-            // length was over the limit, the headers were malformed - so there is
-            // no route to run and the answer can only name the request itself.
+            // length was over the limit, the headers were malformed, the peer stopped
+            // sending - so there is no route to run and the answer can only name the
+            // request itself.
             return write_response(
                 &mut stream,
                 "400 Bad Request",
@@ -384,7 +527,7 @@ fn handle(
             );
         }
     };
-    let authorization = request.authorization.as_deref();
+    let authorization = head.authorization.as_deref();
     let admin = admin_token.is_some_and(|token| authorization == Some(&format!("Bearer {token}")));
     if let Some(token) = token
         && authorization != Some(&format!("Bearer {token}"))
@@ -393,6 +536,16 @@ fn handle(
         write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
         return Ok(());
     }
+    let request = match head.body(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                format!("{error:#}").as_bytes(),
+            );
+        }
+    };
     let response = route(root, &request, admin, protected, sessions);
     match response {
         Ok((status, body)) => write_response(&mut stream, status, &body),
@@ -417,7 +570,58 @@ const MAX_REQUEST_HEADERS: usize = 64 * 1024;
 /// which embeds it - to hold as much as it likes.
 const MAX_REQUEST_BODY: usize = 128 * 1024 * 1024;
 
-fn read_request(stream: &mut TcpStream) -> Result<Request> {
+/// One request as far as the end of its header block.
+///
+/// The head is separated from the body because they are judged separately: what the
+/// request asks for and who it says it is come from the head, and the token is checked on
+/// it before the body - which the peer sized - is read ([`RequestHead::body`]). The bytes
+/// that followed the header block are kept, because they are already the start of the
+/// body.
+struct RequestHead {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    content_length: usize,
+    /// What was read past the end of the header block, which is the start of the body.
+    buffer: Vec<u8>,
+    /// Where the body starts in `buffer`.
+    body_start: usize,
+}
+
+impl RequestHead {
+    /// Read the body this head declares, and the request it completes.
+    fn body(mut self, stream: &mut TcpStream) -> Result<Request> {
+        let body_end = self.body_start + self.content_length;
+        let mut chunk = [0u8; 4096];
+        while self.buffer.len() < body_end {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                // The client declared more than it sent - it was killed, the network
+                // went away, a proxy cut the connection. There is no body to route, and
+                // the declared length must not be used to index a buffer that short.
+                bail!(
+                    "request body ended after {} of {} bytes",
+                    self.buffer.len() - self.body_start,
+                    self.content_length
+                );
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+        let body = self.buffer[self.body_start..body_end].to_vec();
+        Ok(Request {
+            method: self.method,
+            path: self.path,
+            body,
+        })
+    }
+}
+
+/// Read a request up to the end of its header block.
+///
+/// Every read here is bounded by the connection's timeout: `read` returns an error when
+/// the peer stops sending, which ends the request with a `400` instead of holding this
+/// thread for as long as the peer keeps the socket open.
+fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let (header_end, headers) = loop {
@@ -455,27 +659,13 @@ fn read_request(stream: &mut TcpStream) -> Result<Request> {
     if content_length > MAX_REQUEST_BODY {
         bail!("request body of {content_length} bytes exceeds {MAX_REQUEST_BODY}");
     }
-    let body_start = header_end + 4;
-    let body_end = body_start + content_length;
-    while buffer.len() < body_end {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            // The client declared more than it sent - it was killed, the network
-            // went away, a proxy cut the connection. There is no body to route, and
-            // the declared length must not be used to index a buffer that short.
-            bail!(
-                "request body ended after {} of {content_length} bytes",
-                buffer.len() - body_start
-            );
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    }
-    let body = buffer[body_start..body_end].to_vec();
-    Ok(Request {
+    Ok(RequestHead {
         method,
         path,
         authorization,
-        body,
+        content_length,
+        buffer,
+        body_start: header_end + 4,
     })
 }
 
@@ -700,12 +890,7 @@ fn route(
                     };
                     let body = match after {
                         Some(after) => {
-                            listing_page(
-                                files.iter().map(String::as_str),
-                                after.as_deref(),
-                                LISTING_PAGE_BYTES,
-                            )
-                            .0
+                            listing_page(files.iter(), after.as_deref(), LISTING_PAGE_BYTES).0
                         }
                         None => {
                             let mut body = String::new();
@@ -1134,8 +1319,7 @@ fn run_stdio(root: &Path) -> Result<()> {
                     }
                 }
             };
-            let (body, _) =
-                listing_page(files.iter().map(String::as_str), after, LISTING_PAGE_BYTES);
+            let (body, _) = listing_page(files.iter(), after, LISTING_PAGE_BYTES);
             output.write_all(body.as_bytes())?;
             output.flush()?;
         } else if let Some(branch) = line.strip_prefix("LIST ") {

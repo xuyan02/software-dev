@@ -1445,6 +1445,16 @@ arche_server::serve(&arche_server::ServerOptions::new(root).listen(addr).token(t
 arche_server::serve_stdio(repo_root)?;
 ```
 
+接受连接这一层也要有界，因为它是最容易被无成本打满的一层：一个常驻、默认无 token、
+服务 root 下所有仓库的进程（Foundry 还把 `arche_server` 嵌进控制面进程），对端只建立
+TCP 不发字节就能长期占住一个线程和一块缓冲区。所以 `ServerOptions` 提供
+`max_connections`（默认 `MAX_CONNECTIONS` = 128，超出直接回 `503` 并关闭）和
+`io_timeout`（默认 `CONNECTION_TIMEOUT` = 60s，按每次读写而不是按每个请求计，慢但一直在动的
+传输不会被打断，停住的对端交还线程）；`accept` 失败只记日志、退避后继续，不结束监听循环——
+一次连接在成为请求前被重置，或者进程的 fd 上限被占满，都不是「停止服务所有仓库」的理由。
+token 在读完头之后、读 body 之前判定：未认证的对端不能先让进程持有它声明大小的 body
+（body 的大小有 `MAX_REQUEST_BODY` 兜底，但时间与内存仍然是它要的）。
+
 HTTP API 保留：
 
 ```text
@@ -1471,12 +1481,19 @@ POST /<repo>/push
 （HTTP `404` + `branch not found`，stdio `ERR branch not found`），与 ref 清单
 把这种分支当作不存在一致，两者都不是一次失败的 pull。
 
-清单由对端按「仓库内容版本」缓存：记录集自身的版本（`.arche/records.version`，见下）加，
+清单按「仓库内容版本」缓存：记录集自身的版本（`.arche/records.version`，见下）加，
 分支清单再加上该分支的 tip。第一页算一次整份清单，后续页是同一份结果的切片，所以一次传输的
 代价是 O(记录数) + O(页数)，而不是页数乘以记录数——否则页数随仓库规模增长，同一次 clone 会让
 服务端把整条历史与所有 pack 索引重算页数次，这正是分页要避免的。仓库变了（记录集的版本或 tip
-变了）才重算；版本在计算前后不一致时这次结果不缓存，下次请求按新版本重算。缓存条目按
-仓库数有界（`crate::listing`）。
+变了）才重算；版本在计算前后不一致时这次结果不缓存，下次请求按新版本重算。
+
+缓存的界是「名字占多少字节」，不是「缓存了多少个仓库或分支」：清单大小是仓库的记录数，
+一次请求就能让它存在，所以「每个仓库一个条目」什么也没限住——一个分支可以是上百万条名字，
+16 个这样的条目就是 GB 级内存，为的是没有请求在读的仓库。界因此是**整个进程**的
+`CACHE_BYTES`（64 MiB 量级，约等于一个客户端能整份收下的清单），所有仓库的条目共用，
+满了按最旧优先淘汰。符号部分是仓库级共享的：分支清单和全量清单都列出全部符号，所以它只走一次、
+只存一份 `Arc`，N 个分支不再各存一份几乎相同的名字表。超过整份预算的清单不入缓存——按页重算，
+而不是让对端决定的大小在进程里常驻一整个生命周期。
 
 记录集的版本是一个只追加的文件（`.arche/records.version`：首 8 字节是这份记录集的标识，
 之后每条记录变更追加一个字节，版本 = 标识 + 变更数，`crate::records`），
@@ -1509,6 +1526,16 @@ POST /<repo>/push
 重取，而是**逐分支**判断能否指向：只有 tip 与「读完这一遍清单时所依据的 ref 清单」相同的分支
 才被指向（`publish_and_point_at` 的 `anchored` 参数），其余分支留在原处并记入
 `FetchTransfer::stale`。这样一页读一遍就够，并发 push 既不会让整份清单重走，也不会让传输失败。
+
+这条「什么 ref 可以指向」的规则只有一份实现（`point_at_listing`），三种传输都走它：
+清单给的分支集合（不在里面的分支 = 远端删了，ref 随之 prune）、`anchored` 里的 tip、
+传输是否带全了清单上的名字（`complete`）、以及该 tip 的 commit 记录能不能在本仓库读到
+（`has_record`）。本地远端逐棵树复制记录，所以前两项恒成立，但第三项不是：`copy_tree`
+是逐树、非原子的，中途被杀就会留下一条指向读不出来的提交的分支。以前本地传输自己写一遍
+`set_ref` + prune，于是同一种远端状态在 HTTP/SSH 上被判成 stale、在本地被静默记成远端 tip，
+随后 `pull`（按这条 ref rebase）、`checkout`（按这条 ref 建本地分支）才在 `read_commit`
+上失败。现在本地传输也只产出「它读到的 ref 清单 + 它带来的记录」，由同一处规则决定哪些 ref
+可以指向、哪些进 `stale`，由 `complete_refs` 重取并在仍不就绪时报错点名分支。
 
 清单和它列出的记录属于两个时刻，而两边都会移动记录：repack 写到新名字并删掉旧 pack，
 GC 删除没有 ref 和表指向的记录（loose 记录与 pack 内的记录同规则）。所以一份清单给出的
@@ -1669,6 +1696,12 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 ### 14.3 PUSH2
 
 - 一次上传缺失对象、符号、提交和 ref 命令；
+- bundle 的内容是「本次发布的提交可达的 commit/object + 全部符号」，并按名字逐条读取
+  （`Repository::record_bytes`，loose 与 pack 内记录同一个名字）：一次 push 的代价是它带的
+  差量，不是仓库的规模。列记录树、把每个 pack 整包 decode 一遍再过滤的写法（本次改动之前）
+  在第一次 push 之后每次都要读完整份记录存储，峰值内存约为两倍包大小加 bundle；
+- 符号集合是仓库级的：`Repository::symbol_record_listing` 与清单共用同一份缓存，push 不再
+  自己扫一遍符号存储；
 - bundle 先进入 `incoming/` quarantine；
 - 校验 hash、路径、对象闭包、ref expected-old；
 - 在 `flock` 保护的 ref 临界区发布并原子更新 ref；

@@ -1342,15 +1342,18 @@ impl Repository {
     pub fn branch_record_files(&self, branch: &str) -> Result<Option<Vec<String>>> {
         Ok(self
             .branch_record_listing(branch)?
-            .map(|names| names.as_ref().clone()))
+            .map(|names| names.to_vec()))
     }
 
     /// Transferable record paths needed by one branch, shared rather than copied.
     ///
     /// This is what a server answering one page of a listing uses: the pages of one
-    /// listing are slices of the same [`Arc`], so serving `n` pages costs one walk of
-    /// the branch ([`crate::listing`]).
-    pub fn branch_record_listing(&self, branch: &str) -> Result<Option<Arc<Vec<String>>>> {
+    /// listing are slices of the same [`crate::listing::RecordListing`], so serving `n`
+    /// pages costs one walk of the branch ([`crate::listing`]).
+    pub fn branch_record_listing(
+        &self,
+        branch: &str,
+    ) -> Result<Option<Arc<crate::listing::RecordListing>>> {
         crate::listing::branch(self, branch)
     }
 
@@ -1360,12 +1363,21 @@ impl Repository {
     /// See [`crate::listing`] for what is listed and for the version the answer is
     /// computed for.
     pub fn all_record_files(&self) -> Result<Vec<String>> {
-        Ok(self.all_record_listing()?.as_ref().clone())
+        Ok(self.all_record_listing()?.to_vec())
     }
 
     /// Every record this repository can serve, shared rather than copied.
-    pub fn all_record_listing(&self) -> Result<Arc<Vec<String>>> {
+    pub fn all_record_listing(&self) -> Result<Arc<crate::listing::RecordListing>> {
         crate::listing::all(self)
+    }
+
+    /// Every symbol record this repository can serve, under the path a transfer asks it
+    /// for.
+    ///
+    /// The symbols are the part of a listing that is the same for every branch, and
+    /// they are what a push sends of the symbol store: see [`crate::listing::symbols`].
+    pub fn symbol_record_listing(&self) -> Result<Arc<Vec<String>>> {
+        crate::listing::symbols(self)
     }
 
     pub fn root(&self) -> &Path {

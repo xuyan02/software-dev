@@ -11,10 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use arche_core::listing::relative_record;
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand, encode_bundle};
 use arche_core::protocol::{
-    BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, record_files,
-    valid_record_path, validate_branch_name,
+    BRANCH_NOT_FOUND, encode_query_value, listing_cursor, read_ref_file, valid_record_path,
+    validate_branch_name,
 };
 use arche_core::repo::{ARCHE_DIR, TRANSFER_SESSION_PREFIX};
 use arche_core::snapshot::Snapshot;
@@ -180,7 +181,10 @@ struct FetchTransfer {
     /// is taken again there is that walk, once for every branch left rather than once
     /// per branch ([`complete_every_branch`]), so the flag also says which of the two
     /// walks the caller may take. A local remote copies the record trees instead of
-    /// reading any listing and leaves nothing behind, so the flag says nothing about it.
+    /// reading a record listing at all, so a retake of it is not branch-scoped either:
+    /// the flag is `false` there as well, and what such a transfer can leave behind is a
+    /// branch whose commit record the copy did not bring (`copy_tree` is per tree, not
+    /// atomic).
     scoped: bool,
     /// The ref listing this transfer last read: every branch the remote had when it read
     /// it after the walk, and the tip it named for each.
@@ -358,31 +362,72 @@ impl<'a> FetchStaging<'a> {
     ) -> Result<Vec<String>> {
         let _records = self.repo.write_guard()?;
         self.repo.publish_incoming(&self.id)?;
-        let mut stale = Vec::new();
-        for (branch, hash) in refs {
-            if scope.is_some_and(|scope| scope != branch) {
-                continue;
-            }
-            // A complete transfer carried every name the listing it read gave, and
-            // `anchored` names this tip: the pages that named the branch's records
-            // were computed from the branch as it is now. Anything else is judged by
-            // the next transfer, not by a walk of this one while the maintenance
-            // lock is held.
-            if !complete
-                || listed_tip(anchored, branch) != Some(*hash)
-                || !self.repo.has_record(PackKind::Commit, hash.0)?
-            {
-                stale.push(branch.clone());
-                continue;
-            }
-            self.repo
-                .set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
-        }
-        // The ref listing is the whole remote, also for a branch-scoped transfer:
-        // what it no longer names is what the remote no longer has.
-        prune_remote_refs(self.repo, refs.iter().map(|(branch, _)| branch.as_str()))?;
-        Ok(stale)
+        point_at_listing(self.repo, refs, anchored, scope, complete)
     }
+}
+
+/// Point `refs/remotes/origin/*` at the tips one ref listing names, and drop the refs it
+/// no longer names.
+///
+/// This is the one rule for what a remote-tracking ref may name, and it is the same for
+/// every transport: a ref is pointed only at a tip the listing being applied names *and*
+/// whose commit record this repository can read. Both halves matter, and they are checked
+/// here rather than once per transport:
+///
+/// - the listing (`refs`) is the remote's branch set, so a branch it does not name is one
+///   the remote deleted ([`prune_remote_refs`], and Foundry deletes a branch after every
+///   merge);
+/// - `anchored` is the same listing as the transfer read it - for a paged transfer, the
+///   ref listing the pages of the record walk were computed under. A branch whose tip is
+///   not `anchored`'s moved under the walk, so its records were not all named by the
+///   listing that was read;
+/// - `complete` says the transfer carried every name its listing gave: with it, "the
+///   commit record is here" is as strong as "the whole branch is here";
+/// - `has_record` is what makes the ref readable at all. A ref is pointed at a commit the
+///   rest of the client then reads - `pull` rebases onto it, `checkout` creates a local
+///   branch from it, `agent-runtime` decides from it that the remote has the branch -, and
+///   pointing one at a commit this repository cannot read leaves a branch no command can
+///   use. It is the state [`publish_and_point_at`] documents as the one to avoid.
+///
+/// A branch that fails this is left where it is and named in the return value
+/// ([`FetchTransfer::stale`]); the caller takes it again and, when no transfer can satisfy
+/// it, reports it ([`complete_refs`]) instead of leaving a ref that names the remote as an
+/// earlier transfer saw it. `scope` narrows the write to the branch a branch-scoped
+/// transfer was taken for; a transfer whose record listing is not scoped carries the
+/// records of every branch of the listing, so it may point all of them.
+///
+/// The caller holds [`Repository::lock_remote_refs`] and, over [`FetchStaging`],
+/// [`Repository::write_guard`]: the listing is applied as one step with the read that
+/// produced it, and the records the refs point at are published before they are named.
+fn point_at_listing(
+    repo: &Repository,
+    refs: &[(String, CommitHash)],
+    anchored: &[(String, CommitHash)],
+    scope: Option<&str>,
+    complete: bool,
+) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    for (branch, hash) in refs {
+        if scope.is_some_and(|scope| scope != branch) {
+            continue;
+        }
+        // A complete transfer carried every name the listing it read gave, and `anchored`
+        // names this tip: the pages that named the branch's records were computed from
+        // the branch as it is now. Anything else is judged by the next transfer, not by a
+        // walk of this one while the maintenance lock is held.
+        if !complete
+            || listed_tip(anchored, branch) != Some(*hash)
+            || !repo.has_record(PackKind::Commit, hash.0)?
+        {
+            stale.push(branch.clone());
+            continue;
+        }
+        repo.set_ref(&format!("refs/remotes/origin/{branch}"), *hash)?;
+    }
+    // The ref listing is the whole remote, also for a branch-scoped transfer: what it no
+    // longer names is what the remote no longer has.
+    prune_remote_refs(repo, refs.iter().map(|(branch, _)| branch.as_str()))?;
+    Ok(stale)
 }
 
 impl Drop for FetchStaging<'_> {
@@ -781,15 +826,21 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // Read under the lock that also covers writing them, so a transfer that reads a
         // newer branch set is applied after this one and not under it
         // (`Repository::lock_remote_refs`).
+        //
+        // What may be pointed is decided by the same rule as over HTTP and SSH
+        // ([`point_at_listing`]): the copy is a transfer that carried every name (the
+        // trees are here), and the listing it applies is the ref listing it just read, so
+        // the one thing left to check is that the commit record of each tip is here. It
+        // is not always: `copy_tree` copies the record trees one after another and is not
+        // atomic, so a copy that was killed left a remote - or this repository from an
+        // earlier transfer - with a branch whose commit record is missing. Pointing the
+        // ref at it anyway made `fetch` succeed and the failure appear later, in `pull`
+        // or `checkout`, which is the state `publish_and_point_at` rules out; such a
+        // branch is now left where it is and named in `stale`, so `complete_refs` takes
+        // it again or reports it.
         let held = repo.lock_remote_refs()?;
         let listing = remote.branch_refs()?;
-        for (name, hash) in &listing {
-            repo.set_ref(&format!("refs/remotes/origin/{name}"), *hash)?;
-        }
-        // The same rule as over HTTP and SSH: a branch the remote no longer has is
-        // one this repository must stop naming, or no push of that branch can ever
-        // match the value it sends as the branch it expects ([`prune_remote_refs`]).
-        prune_remote_refs(repo, listing.iter().map(|(name, _)| name.as_str()))?;
+        let stale = point_at_listing(repo, &listing, &listing, None, true)?;
         drop(held);
         // One merge rule for every transport: a comment both sides have keeps the
         // state written last, so a local resolve/clear that has not been pushed yet
@@ -799,10 +850,7 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         FetchTransfer {
             source: None,
             downloaded: true,
-            // A local remote is copied tree by tree and every branch ref is pointed from
-            // the branch set it names: there is no listing here that a transfer could
-            // have read only part of, so no branch is left behind.
-            stale: Vec::new(),
+            stale,
             scoped: false,
             refs: listing,
         }
@@ -1300,58 +1348,66 @@ fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBundle> {
         cursor = commit.parent;
     }
 
-    let mut records: HashMap<(PackKind, Hash32), PackRecord> = HashMap::new();
-    for relative in record_files(repo.dir())? {
-        let bytes = fs::read(repo.dir().join(&relative))?;
-        let name = relative.rsplit('/').next().unwrap_or_default();
-        if relative.starts_with("objects/") {
-            let hash = ObjectHash::from_hex(name)?;
-            if !objects.contains(&hash) {
-                continue;
-            }
-            let payload = if bytes.starts_with(b"DSO2") {
-                bytes[4..].to_vec()
-            } else {
-                bytes
-            };
-            records.insert(
-                (PackKind::Object, hash.0),
-                PackRecord {
-                    kind: PackKind::Object,
-                    hash: hash.0,
-                    payload,
-                },
-            );
-        } else if relative.starts_with("symbols/") {
-            let hash = SymbolHash::from_hex(name)?;
-            records.insert(
-                (PackKind::Symbol, hash.0),
-                PackRecord {
-                    kind: PackKind::Symbol,
-                    hash: hash.0,
-                    payload: bytes,
-                },
-            );
-        } else if relative.starts_with("commits/") {
-            let hash = CommitHash::from_hex(name)?;
-            if !commits.contains(&hash) {
-                continue;
-            }
-            records.insert(
-                (PackKind::Commit, hash.0),
-                PackRecord {
-                    kind: PackKind::Commit,
-                    hash: hash.0,
-                    payload: bytes,
-                },
-            );
-        } else if relative.starts_with("packs/") {
-            collect_packed_records(&bytes, &commits, &objects, &mut records)?;
-        }
+    // What is sent is read record by record, by name. A record is content addressed, and
+    // `Repository::record_bytes` serves it through that name whether it is loose or
+    // inside a pack, so the cost of a push is the difference it carries - the commits
+    // and objects above - and not the size of the repository. Listing the record trees
+    // and decoding every pack to filter it afterwards (what this did before) read the
+    // whole record set on every push: `repack_quiet` puts it in one pack after the first
+    // push, so each push read that pack end to end and decoded every record in it,
+    // holding the pack and its decoded records at once, to send a few of them.
+    let mut records = Vec::new();
+    for hash in &commits {
+        records.push(push_record(
+            repo,
+            &relative_record("commits", hash.0),
+            PackKind::Commit,
+            hash.0,
+        )?);
     }
-    Ok(PushBundle {
-        records: records.into_values().collect(),
-        refs,
+    for hash in &objects {
+        records.push(push_record(
+            repo,
+            &relative_record("objects", hash.0),
+            PackKind::Object,
+            hash.0,
+        )?);
+    }
+    // The symbols are the one part of a listing that no branch reaches, and the whole
+    // set is sent: it is one answer per record set ([`Repository::symbol_record_listing`]),
+    // not one walk of the symbol store per push.
+    for relative in repo.symbol_record_listing()?.iter() {
+        let name = relative.rsplit('/').next().unwrap_or_default();
+        let hash = SymbolHash::from_hex(name)?;
+        records.push(push_record(repo, relative, PackKind::Symbol, hash.0)?);
+    }
+    Ok(PushBundle { records, refs })
+}
+
+/// One record of a push, read under the path a listing names it at.
+///
+/// The bytes come from [`Repository::record_bytes`], which serves a loose record and one
+/// inside a pack through the same name, so what a push holds is what it sends. An object
+/// travels as the payload its pack record holds: `bundle_record` on the server puts the
+/// `DSO2` prefix its loose file is stored with back on.
+fn push_record(
+    repo: &Repository,
+    relative: &str,
+    kind: PackKind,
+    hash: Hash32,
+) -> Result<PackRecord> {
+    let bytes = repo
+        .record_bytes(relative)?
+        .with_context(|| format!("record {relative} is listed but cannot be read"))?;
+    let payload = if kind == PackKind::Object && bytes.starts_with(b"DSO2") {
+        bytes[4..].to_vec()
+    } else {
+        bytes
+    };
+    Ok(PackRecord {
+        kind,
+        hash,
+        payload,
     })
 }
 
@@ -1401,30 +1457,6 @@ fn record_pushed_branch(repo: &Repository, branch: &str, tip: CommitHash) -> Res
 /// [`record_pushed_branch`] with the remote-ref lock already held.
 fn record_pushed_branch_locked(repo: &Repository, branch: &str, tip: CommitHash) -> Result<()> {
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
-}
-
-fn collect_packed_records(
-    bytes: &[u8],
-    commits: &HashSet<CommitHash>,
-    objects: &HashSet<ObjectHash>,
-    records: &mut HashMap<(PackKind, Hash32), PackRecord>,
-) -> Result<()> {
-    for record in arche_core::pack::decode(bytes)? {
-        match record.kind {
-            PackKind::Pack => collect_packed_records(&record.payload, commits, objects, records)?,
-            PackKind::Object if objects.contains(&ObjectHash(record.hash)) => {
-                records.insert((record.kind, record.hash), record);
-            }
-            PackKind::Symbol => {
-                records.insert((record.kind, record.hash), record);
-            }
-            PackKind::Commit if commits.contains(&CommitHash(record.hash)) => {
-                records.insert((record.kind, record.hash), record);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Whether the remote's ref listing names the branch this transfer was asked for.
@@ -3280,5 +3312,70 @@ mod tests {
         assert!(!bundle.records.iter().any(|record| {
             record.kind == PackKind::Object && record.hash == unrelated_object.0
         }));
+    }
+
+    /// A push reads the records it sends by name, so a record that lives in a pack - what
+    /// every record of a repository that has been pushed or fetched is - is carried
+    /// without the pack: what the bundle holds is the commits and objects the branch
+    /// reaches and the symbol store, and nothing of the repository's size.
+    #[test]
+    fn a_push_bundle_is_read_by_record_name_out_of_the_pack() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("packed").unwrap();
+        repo.add_all().unwrap();
+        let tip = repo.commit_index("packed", false).unwrap();
+        // Every record of the commit is in one pack from here on: the loose files the old
+        // bundle builder scanned are gone.
+        repo.repack().unwrap();
+        let (qname, object) = {
+            let qname = SymbolHash::of("technical/packed");
+            (
+                qname,
+                repo.find_by_qname(&repo.resolve(qname).unwrap()).unwrap(),
+            )
+        };
+
+        let bundle = build_push_bundle(&repo, false).unwrap();
+        assert_eq!(bundle.refs.len(), 1);
+        assert_eq!(bundle.refs[0].new, tip);
+        let record = |kind: PackKind, hash: Hash32| {
+            bundle
+                .records
+                .iter()
+                .find(|record| record.kind == kind && record.hash == hash)
+                .unwrap_or_else(|| panic!("{kind:?} {hash:?} is not in the bundle"))
+        };
+        assert!(!record(PackKind::Commit, tip.0).payload.is_empty());
+        assert!(!record(PackKind::Object, object.0).payload.is_empty());
+        assert!(
+            bundle
+                .records
+                .iter()
+                .any(|record| record.kind == PackKind::Symbol && record.hash == qname.0),
+            "the symbol store is sent whole"
+        );
+        // An object travels as the payload of its pack record, not as the loose file:
+        // the server puts the `DSO2` prefix back on (`bundle_record`).
+        assert!(
+            !bundle
+                .records
+                .iter()
+                .any(|record| record.payload.starts_with(b"DSO2")),
+            "an object payload carried its loose file prefix"
+        );
+        assert!(
+            !bundle
+                .records
+                .iter()
+                .any(|record| record.kind == PackKind::Pack),
+            "the pack itself was sent instead of the records it holds"
+        );
+        // What the bundle encodes is what the remote decodes: the same records arrive
+        // under the same names.
+        let decoded = arche_core::pack::decode_bundle(&encode_bundle(&bundle)).unwrap();
+        assert_eq!(decoded.records.len(), bundle.records.len());
     }
 }
