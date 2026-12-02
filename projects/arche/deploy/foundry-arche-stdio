@@ -24,15 +24,34 @@ set -eu
 # This command is the account's shell running after authentication, so its stderr
 # goes down the session to the client - sshd does not write session output to
 # syslog. An operator looking at the host after an agent reports "cannot
-# connect" would find nothing, so every failure is also written to the auth log,
-# with the same mechanism foundry-arche-authorized-keys uses (that script runs in
-# sshd's log path by nature of being AuthorizedKeysCommand; this one does not).
-# Look it up with `journalctl -t foundry-arche-stdio` or
+# connect" would find nothing, so this script's failures are also written to the
+# auth log, with the same mechanism foundry-arche-authorized-keys uses (that
+# script runs in sshd's log path by nature of being AuthorizedKeysCommand; this
+# one does not). Look it up with `journalctl -t foundry-arche-stdio` or
 # `grep foundry-arche-stdio /var/log/auth.log`.
+#
+# The auth log is read as the host's account of what it decided, so a record is
+# one line the host wrote. Part of a message comes from the far end - the
+# SSH_ORIGINAL_COMMAND and the path the client asked for are the client's bytes,
+# and any holder of a key can send whatever it likes - so those characters are
+# made printable, the length is capped, and only then is the line printed and
+# logged: a newline would append a record that looks like one of ours (a forged
+# refusal, for instance), a carriage return moves the cursor over the line in a
+# terminal, and a long value lets a client fill the log. The server reduces
+# client messages the same way before they reach a line
+# (crates/arche-server/src/stdio.rs).
+loggable() {
+    # <tab>, <CR> and <LF> become spaces (they end or shift the record), the rest
+    # of the control range is dropped, and the value is capped.
+    printf '%.512s' "$(printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037\177')"
+}
+
 warn() {
-    printf 'foundry-arche-stdio: %s\n' "$1" >&2
+    message=$(loggable "$1")
+    printf 'foundry-arche-stdio: %s\n' "$message" >&2
     if command -v logger >/dev/null 2>&1; then
-        logger -t foundry-arche-stdio -p auth.warning "$1" 2>/dev/null || true
+        # Through stdin, so a message is never read as a format string.
+        printf '%s\n' "$message" | logger -t foundry-arche-stdio -p auth.warning 2>/dev/null || true
     fi
 }
 
@@ -73,10 +92,24 @@ if [ ! -d "$repository/.arche" ]; then
 fi
 
 case "$mode" in
-    "") exec /usr/local/bin/arche serve --stdio --root "$repository" ;;
-    admin) exec /usr/local/bin/arche serve --stdio --root "$repository" --admin ;;
+    "") set -- ;;
+    admin) set -- --admin ;;
     *)
         warn "unknown mode '$mode'; the forced command carries 'admin' or nothing"
         exit 64
         ;;
 esac
+
+# The server is run as a child instead of `exec`-ing it: a repository that cannot
+# be opened (ACLs changed under the operator, a format this binary no longer
+# reads) fails inside `arche serve`, after the checks above, and a replaced shell
+# would leave no process here to write the auth log - the client would report
+# "cannot connect" and the host nothing. stdin, stdout and stderr are inherited,
+# so the session is otherwise unchanged; the detail still goes to the client and
+# the auth log gets the exit status.
+status=0
+/usr/local/bin/arche serve --stdio --root "$repository" "$@" || status=$?
+if [ "$status" -ne 0 ]; then
+    warn "arche serve exited with status $status for $repository (its stderr went down the session to the client)"
+fi
+exit "$status"

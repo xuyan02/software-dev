@@ -385,7 +385,7 @@ fn authorized_keys_line(
     admin: bool,
 ) -> Result<String, String> {
     // `foundry-arche-stdio <repos-root> <repo> [mode]`: the repository comes first because
-    // the wrapper execs `arche serve --stdio --root <repos-root>/<repo>`, and `admin` is
+    // the wrapper runs `arche serve --stdio --root <repos-root>/<repo>`, and `admin` is
     // the mode the same wrapper turns into `arche serve --stdio --admin`
     // (deploy/foundry-arche-stdio, docs/design.md §14.4).
     let mode = if admin { " admin" } else { "" };

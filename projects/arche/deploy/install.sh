@@ -5,11 +5,12 @@
 #   sudo ./install.sh /path/to/arche [repos-root]
 #
 # [repos-root] is the directory the repositories live in (default /srv/arche).
-# It must be an absolute path, without quotes, backslashes or newlines, and the
-# real directory it names is checked the same way after `pwd -P`: it is recorded
-# in /etc/arche/repos-root, which foundry-arche-authorized-keys reads in another
-# process and another working directory to build the forced command, so the root
-# install.sh names is the root agent logins get.
+# It must be an absolute path, without quotes, backslashes, carriage returns or
+# newlines, and the real directory it names is checked the same way after
+# `pwd -P`: it is recorded in /etc/arche/repos-root, which
+# foundry-arche-authorized-keys reads in another process and another working
+# directory to build the forced command, so the root install.sh names is the root
+# agent logins get.
 #
 # The script does not modify sshd_config. Review and install
 # sshd_config.example yourself.
@@ -32,19 +33,21 @@ fi
 
 # The root is handed to another process and embedded in the forced command, so
 # its spelling has to be settled here: a relative path would be resolved against
-# whatever directory that process runs in, a quote, backslash or newline cannot
-# be carried in the command line sshd gives the account's shell, and a newline
-# cannot even be recorded (the reader takes the first line of
+# whatever directory that process runs in, a quote, backslash or carriage return
+# cannot be carried in the command line sshd gives the account's shell, and a
+# newline cannot even be recorded (the reader takes the first line of
 # /etc/arche/repos-root). The checks run on the argument first, where the
 # operator can still change it, and again on the resolved path below.
 newline=$(printf '\nx')
 newline=${newline%x}
+cr=$(printf '\rx')
+cr=${cr%x}
 root_problem=
 describe_root_problem() {
     case "$1" in
         "") root_problem="is empty" ;;
         *"$newline"*) root_problem="contains a newline, which /etc/arche/repos-root cannot record: its reader takes the first line" ;;
-        *\'*|*\"*|*\\*) root_problem="cannot be written into an SSH forced command: it contains a quote or backslash: $1" ;;
+        *\'*|*\"*|*\\*|*"$cr"*) root_problem="cannot be written into an SSH forced command: it contains a quote, backslash or carriage return: $1" ;;
         /*) root_problem= ;;
         *) root_problem="is not an absolute path: $1" ;;
     esac
@@ -94,20 +97,42 @@ fi
 # sshd starts AuthorizedKeysCommand with its own environment, so the root the
 # forced command will use cannot be passed per login: record the root created
 # here and let foundry-arche-authorized-keys read it back.
-if [ -r "$config_dir/repos-root" ]; then
-    recorded=$(cat "$config_dir/repos-root")
+record_file=$config_dir/repos-root
+if [ -r "$record_file" ]; then
+    recorded=$(cat "$record_file")
+    # A record saved with CRLF line endings carries a CR that the reader drops;
+    # drop it here too so re-running install.sh does not report a move that is
+    # not one.
+    recorded=${recorded%"$cr"}
     # Compare the directory each path names, not the way it is spelled: an
     # earlier install may have recorded a link or an unnormalised path.
     if [ -n "$recorded" ] && [ -d "$recorded" ]; then
         recorded=$(cd "$recorded" && pwd -P)
     fi
-    if [ "$recorded" != "$repos_root" ]; then
+    if [ -z "$recorded" ]; then
+        echo "no repository root recorded in $record_file (it is empty); recording $repos_root" >&2
+    elif [ "$recorded" != "$repos_root" ]; then
         echo "repository root moves from $recorded to $repos_root" >&2
         echo "(a repository root set through ARCHE_REPOS_ROOT in sshd's environment still wins)" >&2
     fi
 fi
-printf '%s\n' "$repos_root" > "$config_dir/repos-root"
-chmod 0644 "$config_dir/repos-root"
+# Publish the record with a temporary file + rename, the way the server publishes
+# its own files (util::write_atomic): the reader treats an existing but empty
+# record as a broken record instead of silently using the built-in /srv/arche, so
+# a write that fails halfway (ENOSPC, a signal) must not be able to truncate the
+# value the last install recorded.
+record_tmp=$config_dir/.repos-root.$$
+if ! printf '%s\n' "$repos_root" > "$record_tmp"; then
+    rm -f "$record_tmp"
+    echo "cannot write $record_file" >&2
+    exit 74
+fi
+chmod 0644 "$record_tmp"
+if ! mv -f "$record_tmp" "$record_file"; then
+    rm -f "$record_tmp"
+    echo "cannot record the repository root in $record_file" >&2
+    exit 74
+fi
 
 if command -v setfacl >/dev/null 2>&1; then
     # The service account must be able to traverse the parent directories of
@@ -142,5 +167,6 @@ Installed Arche SSH service.
    sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
    initialised (arche init $repos_root/project) before a key can use it:
    foundry-arche-stdio reports a directory that is not a repository on the
-   client and in the auth log (journalctl -t foundry-arche-stdio).
+   client and in the auth log (journalctl -t foundry-arche-stdio); a session
+   whose arche serve exits non-zero leaves its status there too.
 EOF

@@ -44,12 +44,40 @@
 
 set -eu
 
+newline=$(printf '\nx')
+newline=${newline%x}
+cr=$(printf '\rx')
+cr=${cr%x}
+
 user=${1:-}
 key_type=${2:-}
 key=${3:-}
 authorized_keys=${4:-}
 config_dir=${ARCHE_CONFIG_DIR:-/etc/arche}
 mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
+
+# sshd reads only stdout, so anything an operator needs to see has to go
+# elsewhere: stderr when run by hand, the auth log when run by the daemon.
+#
+# The auth log is also read as the host's account of what it decided, and part
+# of a message can come from the far end - the key algorithm sshd asks about is
+# the client's, so is the side of it that ends up in a refusal - so the values
+# are made printable and capped before they are printed or logged: a newline
+# would append a record that looks like one of ours, a carriage return moves the
+# cursor over the line in a terminal, and a long value lets a client fill the
+# log. foundry-arche-stdio reduces client-supplied values the same way.
+loggable() {
+    printf '%.512s' "$(printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037\177')"
+}
+
+warn() {
+    message=$(loggable "$1")
+    printf 'foundry-arche-authorized-keys: %s\n' "$message" >&2
+    if command -v logger >/dev/null 2>&1; then
+        # Through stdin, so a message is never read as a format string.
+        printf '%s\n' "$message" | logger -t foundry-arche-authorized-keys -p auth.warning 2>/dev/null || true
+    fi
+}
 
 # Both ways of naming the repository root are process-level settings: sshd
 # starts this command with its own environment, so there is no per-login way to
@@ -58,37 +86,47 @@ mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
 # root_source is carried along so a bad value is reported with the place it was
 # read from - an operator who set Environment= in sshd's unit and one with an old
 # repos-root file need different fixes.
+#
+# A host install.sh recorded a root on has a record, so the record being there
+# but unusable is a broken record, not "never installed": falling back to the
+# built-in /srv/arche would point every key at a root that install never named.
+# That is why an empty (install.sh writes it with a temporary file + rename, so a
+# failed write cannot empty it) or unreadable record refuses the login with the
+# file named, while the built-in default is only used when no record exists at
+# all. install.sh trims the CR of a CRLF-saved record for the same reason.
+root_file=$config_dir/repos-root
 repos_root=${ARCHE_REPOS_ROOT:-}
 root_source="ARCHE_REPOS_ROOT"
-if [ -z "$repos_root" ] && [ -r "$config_dir/repos-root" ]; then
-    root_source=$config_dir/repos-root
-    IFS= read -r repos_root < "$config_dir/repos-root" || true
-fi
 if [ -z "$repos_root" ]; then
-    repos_root=/srv/arche
-    root_source="the built-in default"
-fi
-
-# sshd reads only stdout, so anything an operator needs to see has to go
-# elsewhere: stderr when run by hand, the auth log when run by the daemon.
-warn() {
-    printf 'foundry-arche-authorized-keys: %s\n' "$1" >&2
-    if command -v logger >/dev/null 2>&1; then
-        logger -t foundry-arche-authorized-keys -p auth.warning "$1" 2>/dev/null || true
+    if [ -e "$root_file" ] || [ -L "$root_file" ]; then
+        root_source=$root_file
+        if [ ! -r "$root_file" ]; then
+            warn "cannot read $root_file, which records the repository root install.sh installed: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            exit 0
+        fi
+        IFS= read -r repos_root < "$root_file" || true
+        # The record is one line: a CR here is the line ending of a CRLF-saved
+        # file, not part of the root.
+        repos_root=${repos_root%"$cr"}
+        if [ -z "$repos_root" ]; then
+            warn "$root_file records no repository root (it is empty): that file is where install.sh writes the root it installed and every forced command is built from it, so the built-in /srv/arche is not used instead: re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            exit 0
+        fi
+    else
+        repos_root=/srv/arche
+        root_source="the built-in default"
     fi
-}
+fi
 
 # The forced command is a shell command line: sshd runs it through the account's
 # shell, which splits arguments on whitespace, and sshd itself wraps the whole
 # value in double quotes and keeps it on one line. Each argument is therefore
 # written as a single-quoted shell word, and a value that cannot be written that
-# way (a quote, a backslash, a newline) is refused here instead of producing a
-# line whose arguments are split somewhere else.
-newline=$(printf '\nx')
-newline=${newline%x}
+# way (a quote, a backslash, a newline, a carriage return) is refused here
+# instead of producing a line whose arguments are split somewhere else.
 command_argument() {
     case "$1" in
-        ""|*\'*|*\"*|*\\*|*"$newline"*) return 1 ;;
+        ""|*\'*|*\"*|*\\*|*"$newline"*|*"$cr"*) return 1 ;;
     esac
     printf "'%s'" "$1"
 }
@@ -152,13 +190,24 @@ esac
 # A root that cannot appear in the forced command makes every entry unusable, so
 # say which value is wrong instead of emitting a line that names another path.
 if ! root_argument=$(command_argument "$repos_root"); then
-    warn "repository root '$repos_root' from $root_source cannot be written into an SSH forced command: it is empty or contains a quote, backslash or newline"
+    warn "repository root '$repos_root' from $root_source cannot be written into an SSH forced command: it is empty or contains a quote, backslash, newline or carriage return"
     exit 0
 fi
 
 # A hand-edited file may lack a final newline, which read reports as EOF while
 # still filling the fields: take that last line too.
 while read -r entry_type entry_key repo mode comment || [ -n "$entry_type" ]; do
+    # A mapping file saved with CRLF line endings ends its last field with a CR.
+    # That CR is the line ending, not part of the value: left in place it would
+    # enter the forced command, and the session would be refused for a repository
+    # named "project<CR>" while this script reported nothing wrong. The read
+    # splits on whitespace only, so the CR sits at the end of whichever field was
+    # filled last.
+    entry_type=${entry_type%"$cr"}
+    entry_key=${entry_key%"$cr"}
+    repo=${repo%"$cr"}
+    mode=${mode%"$cr"}
+    comment=${comment%"$cr"}
     case "$entry_type" in
         ""|\#*) continue ;;
     esac

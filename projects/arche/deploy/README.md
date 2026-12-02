@@ -33,8 +33,10 @@ sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
   用的那个根，forced command 因此指向同一个目录。仓库根必须是绝对路径（脚本会 `pwd -P`
   规范化成它指的真实目录再使用）：这个值要被另一个进程在另一个工作目录里读，相对路径在那里
   必然解析成别的地方。校验作用在**落盘的那个值**上——参数先查一遍，`pwd -P` 之后对规范化后的
-  真实路径再查一遍（符号链接可以指向一个名字含 `'`/`"`/`\` 或换行的目录），含这些字符的根会被
-  明确报错拒绝，而不是写出一条按别的意思执行的授权行；
+  真实路径再查一遍（符号链接可以指向一个名字含 `'`/`"`/`\`、回车或换行的目录），含这些字符的根会被
+  明确报错拒绝，而不是写出一条按别的意思执行的授权行。这个文件用「临时文件 + rename」落盘（和
+  服务端发布自己的文件一样），一次写失败不会把它截成空文件：读侧把「文件存在但读不出根」当作
+  记录损坏，点名报错并拒绝输出授权行，而不是悄悄退回内置的 `/srv/arche`；
 - 在可用时设置 POSIX ACL，包括让服务账户穿过操作员主目录的 ACL。
 
 要改根就重跑 `install.sh`（它会报出「root moves from ... to ...」），或者设
@@ -56,7 +58,11 @@ directory); create it with: arche init /srv/arche/project-a`。这个进程是**
 执行的会话命令，sshd 不会把会话输出写进 syslog，所以它同时用
 `logger -t foundry-arche-stdio -p auth.warning` 把同一句话记进 auth 日志：宿主侧可用
 `journalctl -t foundry-arche-stdio` 或 `grep foundry-arche-stdio /var/log/auth.log` 查原因，
-不必只看客户端那一行。
+不必只看客户端那一行。它不用 `exec` 换成 `arche serve`，而是把它作为子进程运行，因此「仓库打不开」
+（ACL 被改、仓库格式比二进制新）这类发生在 wrapper 检查**之后**的失败也留有宿主侧记录：那种情况
+记一条带退出码与仓库路径的行。日志里由客户端决定的部分（`SSH_ORIGINAL_COMMAND`、它请求的路径）
+会先被换成可打印字符并限长，所以 auth 日志里的每一行都是宿主写下的一条：一个持有合法 key 的客户端
+不能用换行插入一条看起来像 wrapper 自己的记录，也不能把日志灌满。
 
 ## 授权公钥
 
@@ -89,8 +95,12 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 ```
 
 仓库根和仓库名都按壳层单词引用（单引号）：这条 command 是交给账户 shell 执行的命令串，
-路径里有空格也不会被切成别的参数。因此含单引号、双引号、反斜杠或换行的仓库根/仓库名会被拒绝并报错，
-而不是写出一条按别的意思执行的授权行。
+路径里有空格也不会被切成别的参数。因此含单引号、双引号、反斜杠、回车或换行的仓库根/仓库名会被
+拒绝并报错，而不是写出一条按别的意思执行的授权行。
+
+映射文件与 `repos-root` 都是按行读的：行尾的 CR（在 Windows 上保存成 CRLF 的文件）被当成行尾，
+不是字段的一部分，所以 CRLF 保存的配置不会让仓库名或仓库根带上一个看不见的 `\r`
+（否则授权行看着正常，每次登录却被判成「不是这把 key 的仓库」）。
 
 因此客户端无法请求授权之外的仓库，也无法自己请求管理员身份：模式来自映射文件这一行。
 
@@ -109,6 +119,9 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 读到仓库根：仓库的权限是给服务账户 `foundry-arche` 的，key 脚本不判仓库可见性（见上文）。
 
 脚本从 `/etc/arche` 读配置：`repos-root`（安装脚本写的仓库根）和 `keys`（映射文件）。
+`repos-root` 存在却读不出根（空文件、只有换行、读不了）时脚本点名报错并拒绝输出授权行，而不是
+退回内置的 `/srv/arche`——内置默认只用于「这台宿主从来没装过」（记录文件不存在）的情形，否则
+同一个值的写侧和读侧会对「根是什么」给出不同答案。重跑一次 `install.sh` 即可修好。
 `ARCHE_REPOS_ROOT`、`ARCHE_CONFIG_DIR`、`ARCHE_KEY_MAP` 可以覆盖它们，但这些是**进程级**环境
 变量（sshd 的 `AuthorizedKeysCommand` 不按次收环境变量），只能设在 sshd 自己的环境里。
 
