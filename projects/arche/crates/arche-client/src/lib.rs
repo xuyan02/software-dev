@@ -142,10 +142,21 @@ fn local_record_exists(repo: &Repository, relative: &str) -> Result<bool> {
     repo.has_packed_record(kind, hash)
 }
 
-/// True when the commit and every object/symbol in its snapshot already exist
-/// locally. In that case a pull for this branch needs no record transfer.
+/// True when the commit and every object/symbol in the snapshot of every commit
+/// on its history already exist locally. In that case a pull for this branch needs
+/// no record transfer, and a remote-tracking ref may name the commit.
+///
+/// The set this answers for is the one the remote lists for a branch: a branch
+/// listing (`Repository::branch_record_files`) names every commit on the parent
+/// chain and every object of every one of their snapshots. A commit record that
+/// reads back says nothing about the objects it names - a transfer that stopped
+/// between the commits of a listing and its objects leaves exactly that state - so
+/// each commit of the history is checked with its whole snapshot, not only the tip:
+/// a check that stopped at the tip would call this repository complete for a
+/// branch whose ancestors cannot be read, and no later transfer would bring them.
 fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool> {
-    // History must be present too: pull may need ancestors for ff/rebase.
+    // History must be present too: pull may need ancestors for ff/rebase, and a
+    // commit record is what makes an ancestor reachable at all.
     let mut cursor = Some(head);
     loop {
         let Some(hash) = cursor else {
@@ -161,13 +172,11 @@ fn branch_snapshot_is_local(repo: &Repository, head: CommitHash) -> Result<bool>
             Ok(commit) => commit,
             Err(_) => return Ok(false),
         };
-        if hash == head {
-            for (qname, object) in &commit.objects {
-                if !repo.has_record(PackKind::Symbol, qname.0)?
-                    || !repo.has_record(PackKind::Object, object.0)?
-                {
-                    return Ok(false);
-                }
+        for (qname, object) in &commit.objects {
+            if !repo.has_record(PackKind::Symbol, qname.0)?
+                || !repo.has_record(PackKind::Object, object.0)?
+            {
+                return Ok(false);
             }
         }
         cursor = commit.parent;
@@ -241,10 +250,25 @@ impl<'a> FetchStaging<'a> {
     /// commit that is not here: the listing can be older or newer than the
     /// record listing, and the next transfer brings the records and the ref
     /// together.
+    ///
+    /// `complete` says whether the transfer carried every name its listings gave.
+    /// That is the only case in which "the commit record is here" is as strong as
+    /// "the whole branch is here": a branch listing names every commit of the
+    /// history and every object of their snapshots, so carrying all of it is what
+    /// makes the ref readable. When a name went missing under the transfer instead
+    /// (a collection pass removed it, and the listing taken again no longer named
+    /// it: see [`MAX_RELISTS`]), the commit record can be here on its own, carried
+    /// before the pass, while the objects its snapshot names were collected with
+    /// the branch that reached them. Such a commit cannot be checked out, shown or
+    /// diffed, and no later transfer would repair it: the branch is gone from the
+    /// ref listing, so nothing points the ref again. The ref is therefore left
+    /// where it is, and the judgement is the one a pull uses to decide it needs no
+    /// transfer ([`branch_snapshot_is_local`]).
     fn publish_and_point_at(
         &self,
         refs: &[(String, CommitHash)],
         scope: Option<&str>,
+        complete: bool,
     ) -> Result<()> {
         let _records = self.repo.write_guard()?;
         self.repo.publish_incoming(&self.id)?;
@@ -252,7 +276,12 @@ impl<'a> FetchStaging<'a> {
             if scope.is_some_and(|scope| scope != branch) {
                 continue;
             }
-            if !self.repo.has_record(PackKind::Commit, hash.0)? {
+            let served = if complete {
+                self.repo.has_record(PackKind::Commit, hash.0)?
+            } else {
+                branch_snapshot_is_local(self.repo, *hash)?
+            };
+            if !served {
                 continue;
             }
             self.repo
@@ -715,8 +744,8 @@ fn records_needed(
     }
 }
 
-/// How often one transfer may ask for the record listing again after a name it
-/// was given turned out to be gone.
+/// How many fresh listings one transfer may take after names it was given turned
+/// out to be gone.
 ///
 /// A listing and the records it names are read at two moments, and both things
 /// that move records change the names: a repack writes a new pack and removes the
@@ -724,8 +753,22 @@ fn records_needed(
 /// and no table reaches, loose ones and entries inside a pack alike. A name the
 /// remote no longer holds when it is asked for is therefore not a failed transfer
 /// (what the pass collects is by definition not needed to point a ref), and the
-/// listing taken again names what is left. The budget only exists so a remote that
-/// keeps rewriting its records cannot turn a fetch into a loop.
+/// listing taken again names what is left.
+///
+/// The count is of listings taken, not of names lost: a pass collects a set of
+/// records at once - the commits of a deleted branch, the objects of their
+/// snapshots, the qnames only they name - and every one of them was in the listing
+/// that came before it. One fresh listing answers for all of them, so a transfer
+/// that loses a batch costs one re-listing; charging each lost name would fail a
+/// transfer whose only problem was a pass that ran while it was reading.
+///
+/// The budget exists so a remote whose records keep disappearing under the
+/// transfer cannot turn a fetch into a loop: it may take the listing again this
+/// many times, and a transfer that still has names the remote says it does not
+/// have after that fails. The same number of pages is not a limit on what a
+/// repository may hold: a page carries [`arche_core::protocol::LISTING_PAGE_BYTES`]
+/// of names, and a pass that outlasts this many walks of the listing across a
+/// whole transfer is not one a transfer can follow.
 const MAX_RELISTS: usize = 4;
 
 /// How many pages one record listing may have.
@@ -886,28 +929,6 @@ fn read_ssh_line(stdout: &mut impl BufRead, limit: usize, what: &str) -> Result<
             return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
         }
     }
-}
-
-/// Take one fresh listing after the remote answered that a name it gave is gone.
-///
-/// The fresh listing is what says whether the name still exists. What a collection
-/// pass takes is unreachable, so a name the fresh listing no longer carries is one
-/// the transfer does not need: it is simply not asked for again. A name the fresh
-/// listing still carries, and that the remote still does not have, is a listing
-/// this transfer cannot satisfy - asking again would never end, and dropping it
-/// would end the transfer as if it had carried what it was given - so it fails
-/// here. Running out of the budget is a failed transfer for the same reason: a
-/// remote rewriting its records this fast is not one this transfer can follow. See
-/// [`MAX_RELISTS`].
-fn may_relist(relative: &str, gone: &mut HashSet<String>, relists: &mut usize) -> Result<()> {
-    if !gone.insert(relative.to_string()) {
-        bail!("fetch {relative}: gone, and a fresh listing still names it");
-    }
-    if *relists >= MAX_RELISTS {
-        bail!("fetch {relative}: gone, and the listing was taken again {MAX_RELISTS} times");
-    }
-    *relists += 1;
-    Ok(())
 }
 
 /// Count one page against the pages one listing may have.
@@ -1122,23 +1143,45 @@ fn http_fetch(
     // the transfer to one branch, and a server that answered the unscoped listing
     // as a fallback handed over every record instead.
     let mut scoped = true;
+    // Whether the transfer carried every name the listings gave. A record a
+    // collection pass removed, or a branch the record listing no longer has, leaves
+    // what a branch listing defines incomplete: see `publish_and_point_at`.
+    let mut complete = true;
     if !skip_records {
+        // How many fresh listings this transfer has taken after names it was given
+        // turned out to be gone: one collection pass can remove a batch of records
+        // at once, so the budget counts listings taken, never names lost
+        // ([`MAX_RELISTS`]).
         let mut relists = 0;
-        // The names the remote has said it does not have: one it says that about
-        // twice was named again by the listing that followed the first answer, so
-        // it is a listing this transfer cannot satisfy ([`may_relist`]).
-        let mut gone: HashSet<String> = HashSet::new();
-        // How many pages of the listing this transfer has read: the remote decides
-        // where a page ends, so how many pages there are has a budget of its own
-        // ([`MAX_LISTING_PAGES`]).
-        let mut pages = 0;
+        // The names the remote answered "not found" for since the listing now being
+        // read was taken. The listing taken next is what says whether they are still
+        // named, and it answers for all of them at once, so one collection pass
+        // costs one re-listing rather than one per record it removed.
+        let mut awaiting: HashSet<String> = HashSet::new();
+        // The names this transfer has already staged: a listing taken again names
+        // them, and their bytes are already here.
+        let mut staged: HashSet<String> = HashSet::new();
         // Where the next page of the listing starts: `None` asks for the first
         // page, and a page that names no next one is the last of the listing.
         let mut after: Option<String> = None;
         loop {
-            count_listing_page(&mut pages)?;
-            let (listing, next, listed) =
-                match http_record_listing(&client, base, branch.as_deref(), after.as_deref())? {
+            // The listing read by this walk answers for every name the previous one
+            // lost. One it no longer names is what a collection pass took, and it is
+            // not asked for again; one it does name is a name the remote still
+            // claims to have, so a 404 for it fails the transfer below.
+            let mut confirming = std::mem::take(&mut awaiting);
+            // How many pages of one listing this transfer has read: the remote
+            // decides where a page ends, so how many pages there are has a budget of
+            // its own ([`MAX_LISTING_PAGES`]).
+            let mut pages = 0;
+            loop {
+                count_listing_page(&mut pages)?;
+                let (listing, next, listed) = match http_record_listing(
+                    &client,
+                    base,
+                    branch.as_deref(),
+                    after.as_deref(),
+                )? {
                     RecordListing::Names {
                         listing,
                         next,
@@ -1147,56 +1190,84 @@ fn http_fetch(
                     // The branch is gone between the ref listing and the record
                     // listing: there is nothing of it to carry, and none of its
                     // refs can be pointed at a commit this transfer did not bring.
-                    RecordListing::MissingBranch => (String::new(), None, scoped),
-                };
-            scoped = listed;
-            let mut pending: VecDeque<String> = VecDeque::new();
-            let mut seen: HashSet<String> = HashSet::new();
-            extend_pending(
-                &mut pending,
-                &mut seen,
-                listed_record_paths(&listing),
-                after.as_deref(),
-            )?;
-            let mut relist = false;
-            while let Some(relative) = pending.pop_front() {
-                if local_record_exists(repo, &relative)? {
-                    continue;
-                }
-                let response = client.get(format!("{base}/files/{relative}")).send()?;
-                if !response.status().is_success() {
-                    // A name from the listing can be gone by the time it is asked
-                    // for: a repack replaces the pack that held the records of one
-                    // listing, and a collection pass removes what no ref and no
-                    // table reaches - loose records and pack entries alike. Only a
-                    // 404 says the name is gone (a 500, a 403 or a 400 is about the
-                    // request, and following it as a stale name would drop the
-                    // records it carried and let the transfer end as if it had
-                    // succeeded), and the listing taken again says whether the name
-                    // still exists: what it no longer carries is what a collection
-                    // took, which is exactly what no branch needs.
-                    if response.status() == reqwest::StatusCode::NOT_FOUND {
-                        may_relist(&relative, &mut gone, &mut relists)?;
-                        // A listing is taken again page for page from the start:
-                        // what is already here is skipped, and the names that hold
-                        // the records now are somewhere in it.
-                        relist = true;
-                        break;
+                    RecordListing::MissingBranch => {
+                        // A branch the ref listing named was not listed, so what
+                        // it defines was not carried either: the ref is only
+                        // pointed at a commit this repository can serve in full
+                        // (see `publish_and_point_at`).
+                        complete = false;
+                        (String::new(), None, scoped)
                     }
-                    bail!("fetch {relative}: HTTP {}", response.status());
+                };
+                scoped = listed;
+                let mut pending: VecDeque<String> = VecDeque::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                extend_pending(
+                    &mut pending,
+                    &mut seen,
+                    listed_record_paths(&listing),
+                    after.as_deref(),
+                )?;
+                while let Some(relative) = pending.pop_front() {
+                    // A name this listing gave: whatever the remote answers for it,
+                    // this listing is not what lost it.
+                    let listed_now = confirming.remove(&relative);
+                    if staged.contains(&relative) {
+                        continue;
+                    }
+                    if local_record_exists(repo, &relative)? {
+                        continue;
+                    }
+                    let response = client.get(format!("{base}/files/{relative}")).send()?;
+                    if !response.status().is_success() {
+                        // A name from the listing can be gone by the time it is asked
+                        // for: a repack replaces the pack that held the records of
+                        // one listing, and a collection pass removes what no ref and
+                        // no table reaches - loose records and pack entries alike.
+                        // Only a 404 says the name is gone (a 500, a 403 or a 400 is
+                        // about the request, and following it as a stale name would
+                        // drop the records it carried and let the transfer end as if
+                        // it had succeeded).
+                        if response.status() == reqwest::StatusCode::NOT_FOUND {
+                            // The listing taken again still names it: nothing a
+                            // collection pass took is named by the listing that
+                            // follows it, so this is a listing no transfer can
+                            // satisfy. Asking again would never end, and dropping it
+                            // would end the transfer as if it had carried everything
+                            // it was given.
+                            if listed_now {
+                                bail!("fetch {relative}: gone, and a fresh listing still names it");
+                            }
+                            // One fresh listing answers for every name lost under
+                            // this one, so the walk goes on and the listing is taken
+                            // again after it ends.
+                            complete = false;
+                            awaiting.insert(relative);
+                            continue;
+                        }
+                        bail!("fetch {relative}: HTTP {}", response.status());
+                    }
+                    let bytes = read_http_body(response, &format!("fetch {relative}"))?;
+                    staging.stage(&relative, &bytes)?;
+                    staged.insert(relative);
+                    downloaded = true;
                 }
-                let bytes = read_http_body(response, &format!("fetch {relative}"))?;
-                staging.stage(&relative, &bytes)?;
-                downloaded = true;
+                match next_listing_cursor(after.as_deref(), next)? {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
+                }
             }
-            if relist {
-                after = None;
-                continue;
+            if awaiting.is_empty() {
+                break;
             }
-            match next_listing_cursor(after.as_deref(), next)? {
-                Some(cursor) => after = Some(cursor),
-                None => break,
+            relists += 1;
+            if relists > MAX_RELISTS {
+                bail!(
+                    "fetch: names the listing gave were gone, and the listing was taken \
+                     again {MAX_RELISTS} times"
+                );
             }
+            after = None;
         }
     }
     let comments = client.get(format!("{base}/comments")).send()?;
@@ -1209,7 +1280,7 @@ fn http_fetch(
     };
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch.as_deref() } else { None };
-    staging.publish_and_point_at(&refs, scope)?;
+    staging.publish_and_point_at(&refs, scope, complete)?;
     if let Some(bytes) = comments {
         if preserve_local_comments {
             repo.import_comments_preserving_local(&bytes)?;
@@ -1523,86 +1594,122 @@ fn ssh_fetch(
     // What the reference pointing may cover, as over HTTP: only a branch-scoped
     // listing keeps the transfer to one branch.
     let mut scoped = true;
+    // Whether the transfer carried every name the listings gave, as over HTTP:
+    // see `publish_and_point_at`.
+    let mut complete = true;
     if !skip_records {
+        // As over HTTP: fresh listings taken after names turned out to be gone, not
+        // names lost ([`MAX_RELISTS`]).
         let mut relists = 0;
-        // The names the remote answered "not found" for, as over HTTP.
-        let mut gone: HashSet<String> = HashSet::new();
+        // The names the remote answered "not found" for since the listing now being
+        // read was taken, and the fresh listing answers for all of them at once.
+        let mut awaiting: HashSet<String> = HashSet::new();
+        // The names already staged by this transfer, as over HTTP.
+        let mut staged: HashSet<String> = HashSet::new();
         // As over HTTP: one page at a time, `None` being the first one, and both
         // the pages of the listing and the place each names are bounded.
-        let mut pages = 0;
         let mut after: Option<String> = None;
         loop {
-            count_listing_page(&mut pages)?;
-            let (listing, next, listed) = match ssh_record_listing(
-                &mut stdin,
-                &mut stdout,
-                branch.as_deref(),
-                after.as_deref(),
-            )? {
-                RecordListing::Names {
-                    listing,
-                    next,
-                    scoped: listed,
-                } => (listing, next, listed),
-                // The branch is gone between the ref listing and the record
-                // listing, as over HTTP: nothing of it to carry.
-                RecordListing::MissingBranch => (String::new(), None, scoped),
-            };
-            scoped = listed;
-            // A name from the remote is only used when it names a record: see
-            // `extend_pending` and `listed_record_paths`.
-            let mut pending: VecDeque<String> = VecDeque::new();
-            let mut seen: HashSet<String> = HashSet::new();
-            extend_pending(
-                &mut pending,
-                &mut seen,
-                listed_record_paths(&listing),
-                after.as_deref(),
-            )?;
-            let mut relist = false;
-            while let Some(relative) = pending.pop_front() {
-                if local_record_exists(repo, &relative)? {
-                    continue;
-                }
-                writeln!(stdin, "GET {relative}")?;
-                stdin.flush()?;
-                let Some(header) = read_ssh_line(
+            // The listing read by this walk answers for every name the previous one
+            // lost: see the HTTP path, from which these rules come.
+            let mut confirming = std::mem::take(&mut awaiting);
+            let mut pages = 0;
+            loop {
+                count_listing_page(&mut pages)?;
+                let (listing, next, listed) = match ssh_record_listing(
+                    &mut stdin,
                     &mut stdout,
-                    MAX_LISTED_NAME,
-                    &format!("ssh fetch {relative}"),
-                )?
-                else {
-                    bail!("ssh fetch {relative}: connection closed before response");
-                };
-                let Some(len) = header.strip_prefix("OK ") else {
-                    // The same rule as over HTTP: a name can be gone between the
-                    // listing and the request - a repack replaces the pack that
-                    // held it, a collection pass removes what no ref and no table
-                    // reaches - and only a server that says it does not have the
-                    // name may be followed with a fresh listing. Any other error -
-                    // a refused path, a record that failed to read - is about the
-                    // request, and treating it as a stale name would carry the
-                    // transfer past the records it was supposed to bring.
-                    if header == "ERR record not found" {
-                        may_relist(&relative, &mut gone, &mut relists)?;
-                        // Taken again from the first page, as over HTTP.
-                        relist = true;
-                        break;
+                    branch.as_deref(),
+                    after.as_deref(),
+                )? {
+                    RecordListing::Names {
+                        listing,
+                        next,
+                        scoped: listed,
+                    } => (listing, next, listed),
+                    // The branch is gone between the ref listing and the record
+                    // listing, as over HTTP: nothing of it to carry, and what it
+                    // defines was not carried either.
+                    RecordListing::MissingBranch => {
+                        complete = false;
+                        (String::new(), None, scoped)
                     }
-                    bail!("ssh fetch {relative}: {header}");
                 };
-                let bytes = read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
-                staging.stage(&relative, &bytes)?;
-                downloaded = true;
+                scoped = listed;
+                // A name from the remote is only used when it names a record: see
+                // `extend_pending` and `listed_record_paths`.
+                let mut pending: VecDeque<String> = VecDeque::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                extend_pending(
+                    &mut pending,
+                    &mut seen,
+                    listed_record_paths(&listing),
+                    after.as_deref(),
+                )?;
+                while let Some(relative) = pending.pop_front() {
+                    // A name this listing gave: whatever the remote answers for it,
+                    // this listing is not what lost it.
+                    let listed_now = confirming.remove(&relative);
+                    if staged.contains(&relative) {
+                        continue;
+                    }
+                    if local_record_exists(repo, &relative)? {
+                        continue;
+                    }
+                    writeln!(stdin, "GET {relative}")?;
+                    stdin.flush()?;
+                    let Some(header) = read_ssh_line(
+                        &mut stdout,
+                        MAX_LISTED_NAME,
+                        &format!("ssh fetch {relative}"),
+                    )?
+                    else {
+                        bail!("ssh fetch {relative}: connection closed before response");
+                    };
+                    let Some(len) = header.strip_prefix("OK ") else {
+                        // The same rule as over HTTP: a name can be gone between the
+                        // listing and the request - a repack replaces the pack that
+                        // held it, a collection pass removes what no ref and no table
+                        // reaches - and only a server that says it does not have the
+                        // name may be followed with a fresh listing. Any other error -
+                        // a refused path, a record that failed to read - is about the
+                        // request, and treating it as a stale name would carry the
+                        // transfer past the records it was supposed to bring.
+                        if header == "ERR record not found" {
+                            // The remote answered "not found" for a name the fresh
+                            // listing still names: as over HTTP, that is a listing
+                            // this transfer cannot satisfy.
+                            if listed_now {
+                                bail!("fetch {relative}: gone, and a fresh listing still names it");
+                            }
+                            complete = false;
+                            awaiting.insert(relative);
+                            continue;
+                        }
+                        bail!("ssh fetch {relative}: {header}");
+                    };
+                    let bytes =
+                        read_ssh_declared(&mut stdout, len, &format!("ssh fetch {relative}"))?;
+                    staging.stage(&relative, &bytes)?;
+                    staged.insert(relative);
+                    downloaded = true;
+                }
+                match next_listing_cursor(after.as_deref(), next)? {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
+                }
             }
-            if relist {
-                after = None;
-                continue;
+            if awaiting.is_empty() {
+                break;
             }
-            match next_listing_cursor(after.as_deref(), next)? {
-                Some(cursor) => after = Some(cursor),
-                None => break,
+            relists += 1;
+            if relists > MAX_RELISTS {
+                bail!(
+                    "fetch: names the listing gave were gone, and the listing was taken \
+                     again {MAX_RELISTS} times"
+                );
             }
+            after = None;
         }
     }
     writeln!(stdin, "SOURCE")?;
@@ -1634,7 +1741,7 @@ fn ssh_fetch(
     let _ = child.wait();
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch.as_deref() } else { None };
-    staging.publish_and_point_at(&refs, scope)?;
+    staging.publish_and_point_at(&refs, scope, complete)?;
     if preserve_local_comments {
         repo.import_comments_preserving_local(&comments)?;
     } else {
@@ -1914,6 +2021,50 @@ mod tests {
             pending.iter().map(String::as_str).collect::<Vec<_>>(),
             ["objects/cc/three"],
             "a name the transfer had passed was queued, or a name of the page twice"
+        );
+    }
+
+    /// A pull decides it needs no transfer from what the remote would list for the
+    /// branch, and that listing names every object of every snapshot on the history.
+    /// A check that validated only the tip therefore answered "nothing to carry" for
+    /// a branch with an ancestor whose snapshot record is missing - and the answer
+    /// was the same on every later pull, so the gap never healed.
+    #[test]
+    fn a_branch_whose_history_lost_a_snapshot_record_needs_a_transfer() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("first", false).unwrap();
+
+        let (qname, dropped) = repo.create_technical_system("dropped").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("add the dropped system", false).unwrap();
+
+        // The tip no longer names the object; only the commit before it does, so the
+        // tip's snapshot alone cannot show what the history lost.
+        repo.remove_objects(&[repo.resolve(qname).unwrap()], false, false)
+            .unwrap();
+        repo.add_all().unwrap();
+        let head = repo.commit_index("drop the system again", true).unwrap();
+        let hex = dropped.0.to_hex();
+        std::fs::remove_file(repo.dir().join(format!(
+            "objects/{}/{}/{}",
+            &hex[..2],
+            &hex[2..4],
+            hex
+        )))
+        .unwrap();
+
+        assert!(
+            !repo.has_record(PackKind::Object, dropped.0).unwrap(),
+            "the object record of the ancestor was not removed"
+        );
+        assert!(
+            !branch_snapshot_is_local(&repo, head).unwrap(),
+            "a branch whose history lost an object was called complete"
         );
     }
 

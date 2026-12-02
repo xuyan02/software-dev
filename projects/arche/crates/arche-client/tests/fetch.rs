@@ -758,18 +758,19 @@ fn a_declared_body_beyond_the_limit_is_refused_before_it_is_allocated() {
 /// collection pass removed it - or names it again, which is a listing no transfer
 /// can satisfy. `kept` is served with `kept_bytes`.
 fn collecting_remote(
-    gone: String,
+    gone: Vec<String>,
     kept: String,
     kept_bytes: Vec<u8>,
     still_names_it: bool,
-) -> SocketAddr {
+) -> (SocketAddr, Arc<Mutex<usize>>) {
     let listings = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&listings);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let listings = Arc::clone(&listings);
+            let listings = Arc::clone(&counter);
             let gone = gone.clone();
             let kept = kept.clone();
             let kept_bytes = kept_bytes.clone();
@@ -795,15 +796,23 @@ fn collecting_remote(
                 } else if route.ends_with("/files") {
                     let mut count = listings.lock().unwrap();
                     *count += 1;
-                    // The first listing still names the record a collection pass
+                    // The first listing still names the records a collection pass
                     // takes; the listing taken after the 404 names what is left,
-                    // unless the remote is one that keeps naming it.
-                    let named = if *count == 1 || still_names_it {
-                        format!("{gone}\n{kept}\n")
-                    } else {
-                        format!("{kept}\n")
-                    };
+                    // unless the remote is one that keeps naming them.
+                    let mut named = String::new();
+                    if *count == 1 || still_names_it {
+                        for relative in &gone {
+                            named.push_str(relative);
+                            named.push('\n');
+                        }
+                    }
+                    named.push_str(&kept);
+                    named.push('\n');
                     ("200 OK", named.into_bytes())
+                } else if gone.iter().any(|relative| path.ends_with(relative)) {
+                    // What the pass took is not answered for: the name was in a
+                    // listing and is gone by the time it is asked for.
+                    ("404 Not Found", Vec::new())
                 } else if path.ends_with(&kept) {
                     ("200 OK", kept_bytes)
                 } else {
@@ -818,7 +827,7 @@ fn collecting_remote(
             });
         }
     });
-    address
+    (address, listings)
 }
 
 /// The name a symbol record is stored under, in the shape a listing gives it.
@@ -837,7 +846,7 @@ fn a_fetch_carries_on_after_a_record_a_collection_pass_removed() {
     let gone = symbol_record_path("collected-between-the-listing-and-the-request");
     let kept_text = "kept-by-the-collection";
     let kept = symbol_record_path(kept_text);
-    let address = collecting_remote(gone, kept, kept_text.as_bytes().to_vec(), false);
+    let (address, _) = collecting_remote(vec![gone], kept, kept_text.as_bytes().to_vec(), false);
     let temp = TempDir::new().unwrap();
     let url = format!("http://{address}/repo");
     let repo = open_with_remote(temp.path(), &url);
@@ -854,6 +863,42 @@ fn a_fetch_carries_on_after_a_record_a_collection_pass_removed() {
     );
 }
 
+/// A collection pass removes a set of records at once - the commits of a rejected
+/// push, the objects of their snapshots, the qnames only they named - and every one
+/// of them was in the listing taken before it. One fresh listing answers for all of
+/// them, so a pass costs a transfer one re-listing however many records went away: a
+/// transfer may not fail because a pass removed more records than the re-listing
+/// budget, and it may not take one listing per lost name either.
+#[test]
+fn one_fresh_listing_answers_for_a_batch_a_collection_pass_removed() {
+    let collected: Vec<String> = (0..8)
+        .map(|index| symbol_record_path(&format!("collected-in-a-batch-{index}")))
+        .collect();
+    let kept_text = "kept-through-the-batch";
+    let kept = symbol_record_path(kept_text);
+    let (address, listings) =
+        collecting_remote(collected, kept, kept_text.as_bytes().to_vec(), false);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert!(
+        repo.has_record(
+            arche_core::pack::PackKind::Symbol,
+            arche_core::SymbolHash::of(kept_text).0
+        )
+        .unwrap(),
+        "the record the fresh listing still named never arrived"
+    );
+    assert_eq!(
+        *listings.lock().unwrap(),
+        2,
+        "the transfer took one listing per record a pass removed"
+    );
+}
+
 /// A remote that keeps naming a record it does not have is one this transfer
 /// cannot satisfy: nothing a collection pass takes is named by the listing taken
 /// after it, so a name that survives that listing is a broken listing. Asking
@@ -864,7 +909,7 @@ fn a_fetch_refuses_a_name_its_fresh_listing_still_carries() {
     let gone = symbol_record_path("named-but-never-served");
     let kept_text = "served-alongside-it";
     let kept = symbol_record_path(kept_text);
-    let address = collecting_remote(gone, kept, kept_text.as_bytes().to_vec(), true);
+    let (address, _) = collecting_remote(vec![gone], kept, kept_text.as_bytes().to_vec(), true);
     let temp = TempDir::new().unwrap();
     let url = format!("http://{address}/repo");
     let repo = open_with_remote(temp.path(), &url);
@@ -874,6 +919,155 @@ fn a_fetch_refuses_a_name_its_fresh_listing_still_carries() {
     assert!(
         format!("{error:#}").contains("fresh listing still names it"),
         "the transfer hid why it could not carry the record: {error:#}"
+    );
+}
+
+/// The name an object record is stored under, in the shape a listing gives it.
+fn object_record_path(hash: arche_core::Hash32) -> String {
+    let hex = hash.to_hex();
+    format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex)
+}
+
+/// A remote that serves every record of `origin`'s `main`, except one it answers
+/// `404` for and stops listing after the first listing: a collection pass removed
+/// it between the listing and the request. `dropped` is the record path it takes.
+fn collecting_a_record_of(
+    origin: &Repository,
+    head: CommitHash,
+    dropped: String,
+) -> (SocketAddr, Arc<Mutex<usize>>) {
+    // In the order the server lists them, which is the order a transfer fetches
+    // them in: the commits of the branch before the objects of their snapshots.
+    let entries: Arc<Vec<(String, Vec<u8>)>> = Arc::new(
+        origin
+            .branch_record_files("main")
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|relative| {
+                let bytes = origin.record_bytes(&relative).unwrap().unwrap();
+                (relative, bytes)
+            })
+            .collect(),
+    );
+    let listings = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&listings);
+    let refs = format!("main\t{}\n", head.0.to_hex());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let listings = Arc::clone(&counter);
+            let entries = Arc::clone(&entries);
+            let refs = refs.clone();
+            let dropped = dropped.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    ("200 OK", refs.into_bytes())
+                } else if route.ends_with("/files") {
+                    let mut count = listings.lock().unwrap();
+                    *count += 1;
+                    let first = *count == 1;
+                    let mut listing = String::new();
+                    for (relative, _) in entries.iter() {
+                        // The listing taken after the pass no longer names what it
+                        // took, as `arche serve` answers it.
+                        if !first && *relative == dropped {
+                            continue;
+                        }
+                        listing.push_str(relative);
+                        listing.push('\n');
+                    }
+                    ("200 OK", listing.into_bytes())
+                } else if let Some(relative) = route.split("/files/").nth(1) {
+                    if relative == dropped {
+                        ("404 Not Found", Vec::new())
+                    } else {
+                        match entries.iter().find(|(name, _)| name == relative) {
+                            Some((_, bytes)) => ("200 OK", bytes.clone()),
+                            None => ("404 Not Found", Vec::new()),
+                        }
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, listings)
+}
+
+/// A pass can remove an object of a branch's snapshot while a transfer is reading
+/// it, after the commit record of that branch has already been carried: the commit
+/// record is then here without the objects its snapshot names. `has_record(Commit)`
+/// cannot tell that apart from a commit this repository can serve, and pointing
+/// `refs/remotes/origin/<branch>` at it would name a commit nothing can check out,
+/// show or diff - and no later transfer repairs it, because the branch is gone from
+/// the listing that would point the ref again. The ref is left where it was, and the
+/// next transfer is what brings the records and the ref together.
+#[test]
+fn a_fetch_does_not_point_a_ref_at_a_commit_a_pass_left_half_carried() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("main").unwrap();
+    origin.add_all().unwrap();
+    let head = origin.commit_index("first", false).unwrap();
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    // An object of the snapshot the fetching repository does not have on its own,
+    // so the one the pass takes is a record of this branch and not something an
+    // initialized repository already holds.
+    let dropped = origin
+        .read_commit(head)
+        .unwrap()
+        .objects
+        .iter()
+        .map(|(_, object)| *object)
+        .find(|object| {
+            !repo
+                .has_record(arche_core::pack::PackKind::Object, object.0)
+                .unwrap()
+        })
+        .expect("the origin's snapshot names an object the fetching repository lacks");
+    let (address, _) = collecting_a_record_of(&origin, head, object_record_path(dropped.0));
+    let url = format!("http://{address}/repo");
+    repo.set_remote(&url).unwrap();
+    let repo = Repository::open(temp.path()).unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert!(
+        repo.has_record(arche_core::pack::PackKind::Commit, head.0)
+            .unwrap(),
+        "the transfer did not carry the commit record of the branch"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        None,
+        "the remote-tracking ref names a commit whose snapshot was collected"
     );
 }
 
