@@ -2219,7 +2219,11 @@ impl Repository {
     /// A transfer repacks after every push, so those records are in a pack by the
     /// time anyone collects them: the pass therefore rewrites a pack whose records
     /// are not all reachable, and what it drops from it is gone the same way a
-    /// loose file is. A pack that holds only reachable records is left alone.
+    /// loose file is. A pack that holds only reachable records is left alone, and a
+    /// rewritten pack keeps the format of the ones it replaces: a repository
+    /// prepared with `repack --legacy` stays readable for a server that cannot read
+    /// the indexed format, which a collection that wrote the current one would
+    /// silently break.
     pub fn gc(&self) -> Result<Collected> {
         // An operation saves its new objects and records before it publishes the
         // entries and refs that point at them, so a pass that collects everything
@@ -2404,10 +2408,27 @@ impl Repository {
             .map(|(_, record)| record)
             .collect::<Vec<_>>();
         if kept.len() < stored_count {
+            // The format is a property of the packs this pass rewrites, not of the
+            // pass: a repository prepared with `repack --legacy` for a server that
+            // cannot read the indexed v2 pack would become unreadable for that
+            // server if a collection wrote the remaining records in the current
+            // format - and the command would still report success. The records are
+            // therefore written back in the format the packs being replaced hold:
+            // legacy only while every pack is a v1 one, which is the state
+            // `repack --legacy` leaves behind (it collapses the packs into one).
+            // A repository with an indexed pack, or with packs of both formats,
+            // keeps the indexed format, as `repack` would give it.
+            let mut legacy = true;
+            for path in &packs {
+                if crate::pack::is_indexed(path)? {
+                    legacy = false;
+                    break;
+                }
+            }
             let published = if kept.is_empty() {
                 None
             } else {
-                Some(self.publish_pack(kept, false)?)
+                Some(self.publish_pack(kept, legacy)?)
             };
             for path in packs {
                 if published.as_deref() == Some(path.as_path()) {
@@ -9376,6 +9397,45 @@ mod tests {
         }
         // The pack it wrote holds only reachable records, so a second pass finds
         // nothing left to do.
+        assert_eq!(repo.gc().unwrap(), Collected::default());
+    }
+
+    /// The format belongs to the packs a pass rewrites, not to the pass: a
+    /// repository prepared with `repack --legacy` for a server that cannot read
+    /// the indexed pack is exactly what those records are for, so a collection
+    /// that wrote the current format would make the whole repository unreadable
+    /// for that server while reporting success.
+    #[test]
+    fn gc_keeps_the_legacy_format_of_the_pack_it_rewrites() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (commit, object) = an_upload_no_ref_names(&repo).unwrap();
+        assert!(repo.repack_legacy().unwrap() > 0);
+        let pack = repo.pack_files().unwrap().remove(0);
+        assert!(
+            !crate::pack::is_indexed(&pack).unwrap(),
+            "the repository is prepared for a server that reads the v1 pack"
+        );
+
+        let removed = repo.gc().unwrap();
+        assert_eq!(removed.commits, 1, "the refused commit is collected");
+        assert!(removed.objects >= 1, "and the snapshot it carried");
+        assert!(repo.read_commit(commit).is_err());
+        assert!(repo.read(object).is_err());
+        // The pack is a different file - it holds the records that are left - but
+        // it is still the format the repository was prepared in, and what it
+        // holds can be read and collected once more.
+        let packs = repo.pack_files().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert!(
+            !crate::pack::is_indexed(&packs[0]).unwrap(),
+            "the collection wrote the pack back in the current format"
+        );
+        assert!(repo.log().is_ok());
+        let head = repo.read_commit(repo.head_commit().unwrap()).unwrap();
+        for (_, object) in &head.objects {
+            repo.read(*object).unwrap();
+        }
         assert_eq!(repo.gc().unwrap(), Collected::default());
     }
 

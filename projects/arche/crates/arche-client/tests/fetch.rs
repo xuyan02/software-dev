@@ -753,6 +753,130 @@ fn a_declared_body_beyond_the_limit_is_refused_before_it_is_allocated() {
     assert_eq!(staged, 0, "the refused transfer left a staging area");
 }
 
+/// A remote whose listing names `gone` and `kept`: the request for `gone` is
+/// answered 404, and the listing taken afterwards either no longer names it - a
+/// collection pass removed it - or names it again, which is a listing no transfer
+/// can satisfy. `kept` is served with `kept_bytes`.
+fn collecting_remote(
+    gone: String,
+    kept: String,
+    kept_bytes: Vec<u8>,
+    still_names_it: bool,
+) -> SocketAddr {
+    let listings = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let listings = Arc::clone(&listings);
+            let gone = gone.clone();
+            let kept = kept.clone();
+            let kept_bytes = kept_bytes.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    ("200 OK", Vec::new())
+                } else if route.ends_with("/files") {
+                    let mut count = listings.lock().unwrap();
+                    *count += 1;
+                    // The first listing still names the record a collection pass
+                    // takes; the listing taken after the 404 names what is left,
+                    // unless the remote is one that keeps naming it.
+                    let named = if *count == 1 || still_names_it {
+                        format!("{gone}\n{kept}\n")
+                    } else {
+                        format!("{kept}\n")
+                    };
+                    ("200 OK", named.into_bytes())
+                } else if path.ends_with(&kept) {
+                    ("200 OK", kept_bytes)
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    address
+}
+
+/// The name a symbol record is stored under, in the shape a listing gives it.
+fn symbol_record_path(text: &str) -> String {
+    let hex = arche_core::SymbolHash::of(text).to_hex();
+    format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex)
+}
+
+/// A collection pass removes the records no ref and no table reaches, and it runs
+/// while a transfer is in flight: a name one listing gave can be gone by the time
+/// it is asked for, loose or inside a pack. That is not a failed transfer - what a
+/// pass collects is by definition not needed to point a ref - so the listing is
+/// taken again, and what it no longer names is simply not asked for.
+#[test]
+fn a_fetch_carries_on_after_a_record_a_collection_pass_removed() {
+    let gone = symbol_record_path("collected-between-the-listing-and-the-request");
+    let kept_text = "kept-by-the-collection";
+    let kept = symbol_record_path(kept_text);
+    let address = collecting_remote(gone, kept, kept_text.as_bytes().to_vec(), false);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert!(
+        repo.has_record(
+            arche_core::pack::PackKind::Symbol,
+            arche_core::SymbolHash::of(kept_text).0
+        )
+        .unwrap(),
+        "the record the fresh listing still named never arrived"
+    );
+}
+
+/// A remote that keeps naming a record it does not have is one this transfer
+/// cannot satisfy: nothing a collection pass takes is named by the listing taken
+/// after it, so a name that survives that listing is a broken listing. Asking
+/// again would never end, and dropping it would end the transfer as if it had
+/// carried everything it was given.
+#[test]
+fn a_fetch_refuses_a_name_its_fresh_listing_still_carries() {
+    let gone = symbol_record_path("named-but-never-served");
+    let kept_text = "served-alongside-it";
+    let kept = symbol_record_path(kept_text);
+    let address = collecting_remote(gone, kept, kept_text.as_bytes().to_vec(), true);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::fetch(&repo).expect_err("a listing named a record it did not have");
+
+    assert!(
+        format!("{error:#}").contains("fresh listing still names it"),
+        "the transfer hid why it could not carry the record: {error:#}"
+    );
+}
+
 /// A remote that answers `/refs` with `refs`, the branch-scoped listing with
 /// `scoped` (status and body), and the unscoped one with `unscoped`; the flag it
 /// returns says whether the unscoped listing was asked for at all.

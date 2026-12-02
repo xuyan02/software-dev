@@ -715,13 +715,17 @@ fn records_needed(
     }
 }
 
-/// How often one transfer may ask for the record listing again after a pack name
-/// it was given has been replaced by a repack.
+/// How often one transfer may ask for the record listing again after a name it
+/// was given turned out to be gone.
 ///
-/// A repack writes a new pack and removes the old one, so the names of one
-/// listing can be gone by the time they are asked for. Each fresh listing names
-/// the pack that holds those records now; the budget only exists so a server that
-/// repacks continuously cannot turn a fetch into a loop.
+/// A listing and the records it names are read at two moments, and both things
+/// that move records change the names: a repack writes a new pack and removes the
+/// old file, and a collection pass (`Repository::gc`) removes the records no ref
+/// and no table reaches, loose ones and entries inside a pack alike. A name the
+/// remote no longer holds when it is asked for is therefore not a failed transfer
+/// (what the pass collects is by definition not needed to point a ref), and the
+/// listing taken again names what is left. The budget only exists so a remote that
+/// keeps rewriting its records cannot turn a fetch into a loop.
 const MAX_RELISTS: usize = 4;
 
 /// How many pages one record listing may have.
@@ -884,17 +888,23 @@ fn read_ssh_line(stdout: &mut impl BufRead, limit: usize, what: &str) -> Result<
     }
 }
 
-/// Take one fresh listing, after a pack name turned out to be gone.
+/// Take one fresh listing after the remote answered that a name it gave is gone.
 ///
-/// Running out of the budget is a failed transfer, never a dropped name: what the
-/// pack held may be part of what the transfer has to carry, and a transfer that
-/// skipped it would finish "successfully" with the refs it was supposed to move
-/// left at their old values. See [`MAX_RELISTS`].
-fn may_relist(relative: &str, relists: &mut usize) -> Result<()> {
+/// The fresh listing is what says whether the name still exists. What a collection
+/// pass takes is unreachable, so a name the fresh listing no longer carries is one
+/// the transfer does not need: it is simply not asked for again. A name the fresh
+/// listing still carries, and that the remote still does not have, is a listing
+/// this transfer cannot satisfy - asking again would never end, and dropping it
+/// would end the transfer as if it had carried what it was given - so it fails
+/// here. Running out of the budget is a failed transfer for the same reason: a
+/// remote rewriting its records this fast is not one this transfer can follow. See
+/// [`MAX_RELISTS`].
+fn may_relist(relative: &str, gone: &mut HashSet<String>, relists: &mut usize) -> Result<()> {
+    if !gone.insert(relative.to_string()) {
+        bail!("fetch {relative}: gone, and a fresh listing still names it");
+    }
     if *relists >= MAX_RELISTS {
-        bail!(
-            "fetch {relative}: gone, and a fresh listing still names it after {MAX_RELISTS} of them"
-        );
+        bail!("fetch {relative}: gone, and the listing was taken again {MAX_RELISTS} times");
     }
     *relists += 1;
     Ok(())
@@ -1114,6 +1124,10 @@ fn http_fetch(
     let mut scoped = true;
     if !skip_records {
         let mut relists = 0;
+        // The names the remote has said it does not have: one it says that about
+        // twice was named again by the listing that followed the first answer, so
+        // it is a listing this transfer cannot satisfy ([`may_relist`]).
+        let mut gone: HashSet<String> = HashSet::new();
         // How many pages of the listing this transfer has read: the remote decides
         // where a page ends, so how many pages there are has a budget of its own
         // ([`MAX_LISTING_PAGES`]).
@@ -1151,22 +1165,21 @@ fn http_fetch(
                 }
                 let response = client.get(format!("{base}/files/{relative}")).send()?;
                 if !response.status().is_success() {
-                    // A pack is where records were stored when the listing was
-                    // made, not a record of its own: every push repacks, and a
-                    // repack writes a new pack and removes the old file. Asking
-                    // for the listing again names the pack that holds those
-                    // records now, so a name that is gone costs the pack, not the
-                    // transfer. Only a 404 says the name is gone - a 500, a 403 or
-                    // a 400 is about the request, and following it as a stale name
-                    // would drop the records it carried and let the transfer end
-                    // as if it had succeeded.
-                    if relative.starts_with("packs/")
-                        && response.status() == reqwest::StatusCode::NOT_FOUND
-                    {
-                        may_relist(&relative, &mut relists)?;
+                    // A name from the listing can be gone by the time it is asked
+                    // for: a repack replaces the pack that held the records of one
+                    // listing, and a collection pass removes what no ref and no
+                    // table reaches - loose records and pack entries alike. Only a
+                    // 404 says the name is gone (a 500, a 403 or a 400 is about the
+                    // request, and following it as a stale name would drop the
+                    // records it carried and let the transfer end as if it had
+                    // succeeded), and the listing taken again says whether the name
+                    // still exists: what it no longer carries is what a collection
+                    // took, which is exactly what no branch needs.
+                    if response.status() == reqwest::StatusCode::NOT_FOUND {
+                        may_relist(&relative, &mut gone, &mut relists)?;
                         // A listing is taken again page for page from the start:
                         // what is already here is skipped, and the names that hold
-                        // the record now are somewhere in it.
+                        // the records now are somewhere in it.
                         relist = true;
                         break;
                     }
@@ -1512,6 +1525,8 @@ fn ssh_fetch(
     let mut scoped = true;
     if !skip_records {
         let mut relists = 0;
+        // The names the remote answered "not found" for, as over HTTP.
+        let mut gone: HashSet<String> = HashSet::new();
         // As over HTTP: one page at a time, `None` being the first one, and both
         // the pages of the listing and the place each names are bounded.
         let mut pages = 0;
@@ -1560,13 +1575,16 @@ fn ssh_fetch(
                     bail!("ssh fetch {relative}: connection closed before response");
                 };
                 let Some(len) = header.strip_prefix("OK ") else {
-                    // The same rule as over HTTP: only a server that says it does
-                    // not have the name may be followed with a fresh listing. Any
-                    // other error - a refused path, a record that failed to read -
-                    // is about the request, and treating it as a stale name would
-                    // carry the transfer past the records it was supposed to bring.
-                    if relative.starts_with("packs/") && header == "ERR record not found" {
-                        may_relist(&relative, &mut relists)?;
+                    // The same rule as over HTTP: a name can be gone between the
+                    // listing and the request - a repack replaces the pack that
+                    // held it, a collection pass removes what no ref and no table
+                    // reaches - and only a server that says it does not have the
+                    // name may be followed with a fresh listing. Any other error -
+                    // a refused path, a record that failed to read - is about the
+                    // request, and treating it as a stale name would carry the
+                    // transfer past the records it was supposed to bring.
+                    if header == "ERR record not found" {
+                        may_relist(&relative, &mut gone, &mut relists)?;
                         // Taken again from the first page, as over HTTP.
                         relist = true;
                         break;
