@@ -309,7 +309,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::race::Racers;
+    use crate::race::{Asked, Racers};
     use crate::util::LeaseState;
 
     /// A sweep that runs while a session is opening its area is told the session is there:
@@ -338,8 +338,10 @@ mod tests {
         {
             let dir = dir.clone();
             racers.spawn("a sweep", move || {
+                // The sweep is the ask: it reads every lease name in the directory, and the
+                // session's is one of them for as long as this test holds it ([`Asked`]).
                 sweep(&dir);
-                Ok(())
+                Ok(Asked::AboutTheHold)
             });
         }
         racers.start();

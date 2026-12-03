@@ -12,8 +12,8 @@ use crate::lifecycle::{
     forget_clone_leftover,
 };
 use crate::pack::PackRecord;
-use crate::race::Racers;
-use crate::util::{Lease, assert_a_held_name_is_never_read_as_gone, fanout_path};
+use crate::race::{Asked, Racers};
+use crate::util::{Lease, LeaseState, assert_a_held_name_is_never_read_as_gone, fanout_path};
 
 #[test]
 fn init_creates_roots_and_commit() {
@@ -444,7 +444,7 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
         racers.spawn("a second initialisation", move || {
             let Some(dir) = current.lock().unwrap().clone() else {
                 thread::yield_now();
-                return Ok(());
+                return Ok(Asked::Nothing);
             };
             // A second initialisation asks the same question of the same name - "is this
             // claim anybody's" - and takes it if it is told "nobody's". Whether the ask met
@@ -452,6 +452,10 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
             // answer and not one this thread could give: it is the hold of the round that the
             // two sides met in ([`Racers::hold`]).
             let name = dir.join(INITIALISATION_LEASE);
+            // The round this ask is about: a claim that is there and held is what it has to ask
+            // about, and a round whose directory was given back under this ask leaves a name
+            // that is gone - an ask about nothing, which is not coverage ([`Asked`]).
+            let about_a_claim = Lease::state(&name) == LeaseState::Held;
             match Lease::take(&name, &dir.join("tmp")) {
                 // It was told "nobody's": the claim of a live initialisation was handed
                 // out again, and the checks this thread makes after its own claim say so.
@@ -463,7 +467,11 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
                 Err(error) if is_missing(&error) => {}
                 Err(error) => return Err(error),
             }
-            Ok(())
+            Ok(if about_a_claim {
+                Asked::AboutTheHold
+            } else {
+                Asked::Nothing
+            })
         });
     }
     racers.start();
@@ -525,9 +533,15 @@ fn a_clone_marker_being_published_is_never_taken_away() {
         racers.spawn("a command opening the directory", move || {
             // What every command that opens a directory does to a marker nobody holds: this
             // call is the ask the race is about, and whether it ran inside a hold of the marker
-            // is the harness's answer ([`Racers::hold`]).
+            // is the harness's answer ([`Racers::hold`]). A directory whose marker is gone has
+            // nothing to ask about, so that ask is not counted as coverage ([`Asked`]).
+            let about_the_marker = dir.join(CLONE_LEASE).is_file();
             forget_clone_leftover(&dir);
-            Ok(())
+            Ok(if about_the_marker {
+                Asked::AboutTheHold
+            } else {
+                Asked::Nothing
+            })
         });
     }
     racers.start();

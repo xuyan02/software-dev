@@ -611,7 +611,7 @@ mod tests {
     use anyhow::bail;
 
     use super::*;
-    use crate::race::Racers;
+    use crate::race::{Asked, Racers};
 
     use tempfile::TempDir;
 
@@ -645,7 +645,8 @@ mod tests {
     /// that its holder takes down and the next take publishes again is what a reader cannot
     /// tell apart from that window, so the name goes only while this test's gate is held, and
     /// an ask is made under the same gate. Whether the two sides ever met is the harness's to
-    /// say ([`Racers::hold`]), not this test's.
+    /// say ([`Racers::hold`]) from two halves: a reader says whether it had a name to ask about
+    /// at all ([`Asked`]), the harness whether one hold was in force for its whole ask.
     ///
     /// The readers are run by [`Racers`], like the races of `crate::repo`: they stop with this
     /// test's own work, the panic path - the one a regression is - included, so a failing run
@@ -669,40 +670,51 @@ mod tests {
                     .clone()
                 else {
                     thread::yield_now();
-                    return Ok(());
+                    return Ok(Asked::Nothing);
                 };
                 {
                     // The name is only taken down while this gate is held, so a name that
                     // is here in an ask is one no holder has taken down yet.
                     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if path.is_file() && Lease::state(&path) != LeaseState::Held {
+                    if !path.is_file() {
+                        // This reader arrived before the name was published (a round starts
+                        // with its hold, and the name only appears inside the take): it asked
+                        // about nothing, so the harness does not count it as coverage.
+                        return Ok(Asked::Nothing);
+                    }
+                    if Lease::state(&path) != LeaseState::Held {
                         bail!("the name of a live holder was read as a name nobody holds");
                     }
                 }
-                Ok(())
+                Ok(Asked::AboutTheHold)
             });
         }
         racers.start();
         // The overlap is what this test is for: every round is held until a reader has asked
-        // inside that hold, so a run which scheduled the two sides apart fails as "not covered"
-        // below instead of passing over rounds no reader looked at. One bound for the whole
-        // test: a run that never overlaps waits it once, not once per round.
+        // about that round's name inside the hold, so a run which scheduled the two sides apart
+        // fails as "not covered" below instead of passing over rounds no reader looked at. One
+        // bound for the whole test: a run that never overlaps waits it once, not once per round.
         let deadline = Instant::now() + Duration::from_millis(500);
         for round in 0..rounds {
             let path = temp.path().join("leases").join(format!("pass-{round}"));
             *current.lock().unwrap() = Some(path.clone());
+            // The hold is published before the take because the window this test is about is
+            // inside the take, and taken back before the name is given back: an ask the harness
+            // counts ran between two moments this thread held that name. The stretch before the
+            // name exists is inside the hold too, and the readers that get there say they asked
+            // about nothing ([`Asked`]).
             let hold = racers.hold();
             let held = Lease::take(&path, &tmp)
                 .unwrap()
                 .unwrap_or_else(|| panic!("round {round}: the name was not free"));
             a_held_name_is_still_there(&path, "a lease");
             racers.wait_for_a_covered_ask(deadline);
+            drop(hold);
             {
                 // Only here does the name go, and no ask is halfway through it.
                 let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 drop(held);
             }
-            drop(hold);
         }
         racers.finish().report();
     }
