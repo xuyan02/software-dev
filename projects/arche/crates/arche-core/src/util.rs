@@ -600,18 +600,19 @@ impl Lease {
     /// Two things make a name not its publisher's to unlink, and both are a directory this holder
     /// does not have to itself any more:
     ///
-    /// * the directory the name lives in was removed, and what is at the same path afterwards is a
-    ///   different name - one a build that made the directory again published, with its own lock on
-    ///   it. Unlinking that path when this holder goes would take the new holder's name away while it
-    ///   still holds it, and a name that is not there is a name nobody publishes: the next taker
-    ///   would fill the directory the build is filling
+    /// * the directory the name lives in was moved away by the removal that took it, and what is at
+    ///   the same path afterwards is a different name - one a build that made the directory again
+    ///   published, with its own lock on it. Unlinking that path when this holder goes would take the
+    ///   new holder's name away while it still holds it, and a name that is not there is a name nobody
+    ///   publishes: the next taker would fill the directory the build is filling
     ///   (`crate::lifecycle::Initialisation::take_back`,
     ///   `crate::lifecycle::CloneLeftover::take_back`);
-    /// * the directory was left behind - the removal was refused, or failed part-way - and the name
-    ///   is what makes it fillable: a `.arche` carrying a free `init.lock` is an unfinished claim a
-    ///   rerun fills (`crate::lifecycle::occupancy`), while the same directory with the name taken
-    ///   away from it is damage no rerun may fill. A removal that could not take the directory
-    ///   therefore brings the name back as it found it, free
+    /// * the directory was left behind - the removal was refused, or the tree could not be moved out
+    ///   of the way, and such a removal removes nothing at all - and the name is what makes that
+    ///   leftover fillable: a `.arche` carrying a free `init.lock` is an unfinished claim a rerun
+    ///   fills (`crate::lifecycle::occupancy`), while the same directory with the name taken away from
+    ///   it is damage no rerun may fill. A removal that could not take the directory therefore brings
+    ///   the name back as it found it, free
     ///   (`crate::lifecycle::Initialisation::take_back`, `crate::lifecycle::CloneLeftover::take_back`).
     ///
     /// Those are one thing to this holder: what it still has is the lock, and the name is not its

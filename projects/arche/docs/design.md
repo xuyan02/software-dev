@@ -1301,6 +1301,17 @@ TechnicalClass/usage#e5f60718
   反过来，一个先建名、后加锁的发布者会让第二个初始化在一个刚 `create_dir` 出来、`init.lock` 还空着的
   认领上拿到租约，而 `clone_leftover` 会把一个仍在建立中的 clone 的 `clone.lock` 读成「被 kill 的
   clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
+- 回收一个 `.arche`（被 kill 的 clone 的残留、失败 clone 的收尾、失败初始化的收尾）不是就地
+  `remove_dir_all`：先把整个目录 rename 成 `<workspace>/.arche-taken-back/<pid>-<n>`，再删那一份
+  （`lifecycle::take_the_directory_away`）。rename 是一步，所以 `.arche` 在磁盘上要么完整、要么不存在；
+  删到一半被 kill（一次真实 `.arche` 的 `objects/` 是数千文件，删除耗时以秒计，而 SIGKILL / 容器停止
+  / agentd 空闲 kill 是本设计认定的常态）留下的是 `.arche-taken-back/` 下的一个名字，由下一次
+  `arche init` / `arche clone`（`Initialisation::claim`）或打开仓库（`Repository::open`）时的
+  `sweep_taken_back` 回收，所以重跑仍能填完。就地删除会让 `.arche` 在整段删除期间处于「`init.lock`
+  已被删掉、head ref 还在」的中间态——那正是 `Occupancy::Damaged`：`Repository::open` 把它当仓库打开，
+  `arche init` / `arche clone` 回 `already exists`，除手工 `rm -rf .arche` 外没有入口能修回来。删除本身
+  仍在目录的 use（独占）下进行（`UseOfADirectory`）：rename 会把目录从正在使用它的命令、正在填它的
+  初始化的脚下拿走，所以这类进程在删除期间一个都不能有。
 
 ### 12.2 DSO2
 

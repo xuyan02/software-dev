@@ -1372,6 +1372,11 @@ impl Repository {
         // The clone's own opens happen while it holds that lease, and a running clone's
         // marker is left alone. Best effort: see `lifecycle::forget_clone_leftover`.
         crate::lifecycle::forget_clone_leftover(&dir);
+        // What a removal of a `.arche` that was killed left beside it is collected here, best effort
+        // like the sweep below: a command that opens a repository is the step that follows one
+        // (`lifecycle::sweep_taken_back`), and what it left is a tree somebody already decided to
+        // destroy - never a `.arche` that lost part of itself.
+        let _ = crate::lifecycle::sweep_taken_back(&root);
         let tmp = dir.join("tmp");
         let records = Arc::new(records::Operation::new(&dir));
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();
