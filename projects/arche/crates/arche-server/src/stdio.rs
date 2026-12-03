@@ -1,6 +1,7 @@
 //! The stdio transport: one session, its commands and their answers.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -14,7 +15,7 @@ use crate::options::ServerOptions;
 use crate::push::{
     MAX_REF_LINE, Push, PushPolicy, RefUpdate, RefUpdates, push_updates, stage_bundle,
 };
-use crate::session::PushSession;
+use crate::session::{PushSession, SessionFull};
 
 pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     let message = format!("{error:#}").replace(['\r', '\n'], " ");
@@ -223,7 +224,7 @@ pub(crate) fn run_stdio(
     // The staging area of the push session this connection has open, if any. It is
     // dropped with the connection, so a session that ends without `REFSET` gives
     // its records up instead of leaving them in `incoming/`.
-    let mut session: Option<PushSession> = None;
+    let mut session: Option<Arc<PushSession>> = None;
     loop {
         let line = match read_line_bounded(input, MAX_COMMAND_LINE)? {
             StdioLine::End => return Ok(()),
@@ -385,14 +386,22 @@ pub(crate) fn run_stdio(
             // Same as the HTTP write path: a record written outside a push
             // session is made reachable by a later refs command, and no guard
             // covers the window between the two.
-            let Some(session) = &session else {
+            let Some(open) = &session else {
                 writeln!(output, "ERR record writes require a push session")?;
                 output.flush()?;
                 continue;
             };
-            match session.stage(relative, &bytes) {
+            let refused = open.stage(relative, &bytes);
+            // An upload that passed what one session may stage cannot be published, so its
+            // records are given up here - the way a refused write over HTTP gives its session
+            // up - instead of holding the disk until the connection ends.
+            let past_its_bound = matches!(&refused, Err(error) if error.is::<SessionFull>());
+            match refused {
                 Ok(()) => output.write_all(b"OK\n")?,
                 Err(error) => write_error(output, &error)?,
+            }
+            if past_its_bound {
+                session = None;
             }
             output.flush()?;
         } else if line == "REFSET" {

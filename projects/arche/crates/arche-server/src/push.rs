@@ -69,7 +69,7 @@ pub(crate) fn repack_quiet(repo: &Repository, context: &str) {
 pub(crate) struct Push {
     /// The area this push staged its records in; `None` for a push whose records
     /// arrived in separate record writes.
-    session: Option<PushSession>,
+    session: Option<Arc<PushSession>>,
     /// One ref update per ref the client asked to move.
     updates: Vec<RefUpdate>,
     /// What the repack this push leaves behind is logged as having followed.
@@ -80,7 +80,7 @@ pub(crate) struct Push {
 
 impl Push {
     pub(crate) fn new(
-        session: Option<PushSession>,
+        session: Option<Arc<PushSession>>,
         updates: Vec<RefUpdate>,
         what: &'static str,
         policy: PushPolicy,

@@ -23,7 +23,7 @@ use crate::answers::{
 use crate::body::{Body, BodyBudget, BodyReservation, MAX_IN_FLIGHT_BODIES, RequestBody};
 use crate::options::ServerOptions;
 use crate::push::{Push, PushPolicy, RefUpdates, push_answer, push_updates, stage_bundle};
-use crate::session::{PushSession, PushSessions};
+use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp};
 
 /// Most a request's header block may occupy.
 ///
@@ -777,28 +777,25 @@ pub(crate) fn route(
                                     b"record writes require a push session (?push=)".to_vec(),
                                 ));
                             };
-                            // The area is the session's, not the client's: the request names a
-                            // session the server opened (`POST /<repo>/push-session`) and
-                            // answers no other, so two uploads cannot be put in one directory
-                            // - which would publish what one of them is still writing.
-                            let area = match context.sessions.area(&repo, &name) {
-                                Ok(area) => area,
-                                Err(error) => {
-                                    return Ok((
-                                        "400 Bad Request",
-                                        format!("{error:#}").into_bytes(),
-                                    ));
-                                }
-                            };
                             if !valid_record_path(relative) {
                                 return Ok(("400 Bad Request", b"invalid record path".to_vec()));
                             }
-                            if let Err(error) =
-                                repo.stage_incoming(&area, relative, request.body.as_bytes())
-                            {
-                                return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
+                            // The area is the session's, not the client's: the request names a
+                            // session the server opened (`POST /<repo>/push-session`) and
+                            // answers no other, so two uploads cannot be put in one directory
+                            // - which would publish what one of them is still writing. The
+                            // record and that answer are one step, so a write cannot land in
+                            // an area the upload has already published or given up
+                            // ([`PushSessions::stage`]).
+                            match context.sessions.stage(
+                                &repo,
+                                &name,
+                                relative,
+                                request.body.as_bytes(),
+                            ) {
+                                Ok(()) => Ok(("200 OK", Vec::new())),
+                                Err(error) => Ok(staging_answer(&error)),
                             }
-                            Ok(("200 OK", Vec::new()))
                         }
                         _ => Ok(("405 Method Not Allowed", Vec::new())),
                     }
@@ -822,6 +819,25 @@ pub(crate) fn push_id(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The answer to a record a push session did not take.
+///
+/// The refusals are told apart by the error the session's own answer carries, not by its
+/// text: an upload that would take more than one session may stage is `413 Content Too
+/// Large`, one whose session has been given up - published, past its deadline, or past what
+/// it may stage - is `409 Conflict`, because the client can only start the upload again, and
+/// everything else, a name this server never answered included, is the request's own
+/// mistake.
+fn staging_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
+    let status = if error.downcast_ref::<SessionFull>().is_some() {
+        "413 Content Too Large"
+    } else if error.downcast_ref::<SessionGivenUp>().is_some() {
+        "409 Conflict"
+    } else {
+        "400 Bad Request"
+    };
+    (status, format!("{error:#}").into_bytes())
 }
 
 pub(crate) fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {

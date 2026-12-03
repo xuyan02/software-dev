@@ -320,6 +320,76 @@ fn a_push_session_publishes_its_records_with_the_refs() {
     assert_eq!(pushed.head_commit().unwrap(), head);
 }
 
+/// The records of one upload are only its own until its refs are published: a record that
+/// arrives after the `PUT refs` of the same upload is refused, and it is not written into the
+/// area the publish gave up - a directory the registry no longer names would keep those bytes
+/// until a sweep, while the client was answered `200` and had no way to learn that the record
+/// it sent was never part of the push.
+#[test]
+fn a_record_that_arrives_after_the_refs_is_refused() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let address = serve(&root);
+
+    let session = push_session(address);
+    let first = "a symbol of this upload";
+    let first_hash = SymbolHash::of(first).to_hex();
+    let first_relative = format!(
+        "symbols/{}/{}/{}",
+        &first_hash[..2],
+        &first_hash[2..4],
+        first_hash
+    );
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{first_relative}?push={session}"),
+        first.as_bytes(),
+    );
+    assert_eq!(status, 200);
+
+    // The refs publish what the upload staged, and the session goes with them.
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/refs?push={session}"),
+        b"",
+    );
+    assert_eq!(status, 200, "the refs of one upload failed");
+
+    let late = "a symbol that arrived after the refs";
+    let late_hash = SymbolHash::of(late).to_hex();
+    let late_relative = format!(
+        "symbols/{}/{}/{}",
+        &late_hash[..2],
+        &late_hash[2..4],
+        late_hash
+    );
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{late_relative}?push={session}"),
+        late.as_bytes(),
+    );
+    assert_eq!(
+        status, 400,
+        "a record was taken for a session that was already published"
+    );
+
+    let repo = Repository::open(&server_repo).unwrap();
+    assert!(
+        !repo.dir().join(&late_relative).exists(),
+        "a record refused after the refs landed in the record tree"
+    );
+    let area = repo.incoming_path(&session).unwrap();
+    assert!(
+        !area.join(&late_relative).exists(),
+        "a refused record was written into an area no session holds"
+    );
+    assert!(!area.exists(), "the area of the published session was kept");
+}
+
 /// A clone that is not told a branch is built around the remote's `main`, and not around the
 /// first name the remote's ref listing gives: `code/<task-id>` sorts before `main`, and a
 /// repository shaped that way - `main` plus one branch per task - is exactly what a Foundry

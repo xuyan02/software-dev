@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use arche_core::Repository;
+use arche_core::protocol::valid_record_path;
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::Lease;
+
+use crate::body::MAX_BUNDLE_BODY;
 
 /// One push session: the staging area a client uploads records into before it
 /// sends the refs that make them reachable.
@@ -22,6 +25,12 @@ use arche_core::util::Lease;
 /// from one that is still being written. The name is therefore also the session's own
 /// ([`PushSessions::open`]): a client brings it back instead of choosing one, so no two
 /// uploads can be given the same area to stage into.
+///
+/// A session is shared ([`Arc`]) because it outlives the request that addresses it: the
+/// registry holds one reference for as long as the upload may go on, and a record write
+/// takes another for the length of that write. The reference a write holds is what keeps
+/// the area from being removed under it - the area goes when the last reference does
+/// ([`Drop`]).
 pub(crate) struct PushSession {
     repo: Repository,
     /// Name of the staging area under `.arche/incoming`.
@@ -29,24 +38,51 @@ pub(crate) struct PushSession {
     /// Held while the session exists; the kernel drops it with the process, which
     /// is what makes the area of a killed server collectable.
     _lease: Lease,
+    /// What this upload has taken, and whether the area is still its own.
+    ///
+    /// One lock for both, because they are one answer: "may this record go in" is decided
+    /// by whether the session has been given up, how much room is left and whether the
+    /// upload is still live, and a record write that refreshed the deadline in one lock and
+    /// checked the others in another could be answered past its own deadline.
+    state: Mutex<SessionState>,
+    /// Held by the record write in progress.
+    ///
+    /// Giving the session up - a publish, the idle deadline, a size it may not pass - waits
+    /// for this, so a record that was answered `200` is in the area before the area is
+    /// published or removed, and a record that arrives after the give-up is refused by
+    /// [`PushSession::stage`] instead of landing in an area that is no longer this upload's.
+    writing: Mutex<()>,
+}
+
+/// What one session has taken, and whether it is still an upload's.
+struct SessionState {
     /// When the client last addressed the session.
     touched: Instant,
+    /// Bytes this upload's writes put in the staging area.
+    staged: u64,
+    /// Set once the session is given up: no record lands in the area afterwards.
+    given_up: bool,
 }
 
 impl PushSession {
     /// Open a session with a staging area of its own.
-    pub(crate) fn open(repo: &Repository) -> Result<Self> {
+    pub(crate) fn open(repo: &Repository) -> Result<Arc<Self>> {
         // The area is named and checked free here, not by the caller: the registry
         // below opens sessions while holding its own lock, so a name that another
         // session already holds must be another name rather than a wait on that
         // session's lease.
         let (area, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX)?;
-        Ok(Self {
+        Ok(Arc::new(Self {
             repo: repo.clone(),
             area,
             _lease: lease,
-            touched: Instant::now(),
-        })
+            state: Mutex::new(SessionState {
+                touched: Instant::now(),
+                staged: 0,
+                given_up: false,
+            }),
+            writing: Mutex::new(()),
+        }))
     }
 
     /// The staging area this session publishes, as the name it is leased under.
@@ -58,19 +94,177 @@ impl PushSession {
     }
 
     /// Put one record into the area this session publishes.
+    ///
+    /// The record and the answer "this area is still this upload's" are one step: the write
+    /// is made while the session is pinned ([`Self::writing`]), and a session that is given
+    /// up while this waits for its turn answers [`SessionGivenUp`] instead of writing into a
+    /// directory no later request of this upload will publish. An upload that would take
+    /// more than [`PUSH_SESSION_BYTES`] is answered [`SessionFull`] and given up, so what it
+    /// staged is not left on the disk until the idle deadline.
     pub(crate) fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
-        self.repo.stage_incoming(&self.area, relative, bytes)
+        let written = bytes.len() as u64;
+        let _writing = guard(&self.writing);
+        // What the area holds for this record now: a record staged a second time replaces
+        // the first, and what this upload took is the bytes on the disk, not the bytes it
+        // sent.
+        let kept = self.staged_size(relative)?;
+        let before = {
+            let mut state = guard(&self.state);
+            // The deadline moves with the record: a client that is uploading is addressing
+            // its session, whatever else it sends.
+            state.touched = Instant::now();
+            if state.given_up {
+                return Err(SessionGivenUp(self.area.clone()).into());
+            }
+            let wanted = state.staged.saturating_sub(kept).saturating_add(written);
+            if wanted > PUSH_SESSION_BYTES {
+                // The upload cannot go on within what one push may stage, so it is given up
+                // here rather than holding the bytes it already wrote: what it staged is
+                // removed with the session ([`PushSessions::stage`] takes the session out of
+                // the registry), and the answer says why instead of leaving the client to
+                // keep sending into a session that can never be published.
+                state.given_up = true;
+                return Err(SessionFull {
+                    area: self.area.clone(),
+                    staged: state.staged,
+                    record: written,
+                }
+                .into());
+            }
+            let before = state.staged;
+            state.staged = wanted;
+            before
+        };
+        if let Err(error) = self.repo.stage_incoming(&self.area, relative, bytes) {
+            // Nothing was written - the bytes go through a temporary file and a rename - so
+            // the room this record asked for is given back.
+            guard(&self.state).staged = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Bytes the area holds for `relative` now.
+    fn staged_size(&self, relative: &str) -> Result<u64> {
+        // The name comes from a request or from a bundle, and this is the last place before
+        // it becomes a path under `.arche`.
+        if !valid_record_path(relative) {
+            bail!("refusing to stage {relative}: not a record path");
+        }
+        let path = self.repo.incoming_path(&self.area)?.join(relative);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Give the session up: no record lands in its area afterwards.
+    ///
+    /// A write that is already in the area is finished first, and it was answered `200`, so
+    /// it is published with the rest of the upload - which is what makes "the area is this
+    /// upload's" one answer for a request and for the record it wrote.
+    fn give_up(&self) {
+        guard(&self.state).given_up = true;
+        // Nothing is written under the state's lock, so the write in flight is waited for
+        // here: a record being put in the area right now belongs to this upload and has to
+        // be in the area before it is published or removed.
+        drop(guard(&self.writing));
+    }
+
+    /// Give the session up if it has not been addressed for `idle`, and say whether it is
+    /// given up now.
+    ///
+    /// The deadline and the give-up are decided under [`SessionState`]'s lock, and a record
+    /// write refreshes the deadline under the same lock before it writes: an upload that is
+    /// being served is never given up in the middle of its record.
+    fn give_up_if_idle(&self, idle: Duration) -> bool {
+        {
+            let mut state = guard(&self.state);
+            if state.given_up {
+                // Already going away: the request that gave it up waits for the record in
+                // flight, and what this pass does is take it out of the registry.
+                return true;
+            }
+            if state.touched.elapsed() < idle {
+                return false;
+            }
+            state.given_up = true;
+        }
+        // A write in the area refreshed the deadline, so a session given up here has none -
+        // the wait is what makes that a fact rather than an assumption.
+        drop(guard(&self.writing));
+        true
     }
 }
 
 impl Drop for PushSession {
     fn drop(&mut self) {
-        // The session gives its area up itself, lease included. A session the
-        // process did not get to drop - a killed server - leaves the area and the
-        // lease behind, and that pair is what `sweep_incoming` collects.
+        // The session gives its area up itself, lease included. It is the last reference
+        // that gets here, so no write is in flight: a write holds one for its length. A
+        // session the process did not get to drop - a killed server - leaves the area and
+        // the lease behind, and that pair is what `sweep_incoming` collects.
         let _ = self.repo.discard_incoming(&self.area);
     }
 }
+
+/// A lock of a session, with a poisoned one treated as usable.
+///
+/// The state holds nothing a panic would leave broken - a deadline, a count of bytes, and
+/// whether a request may still write - and one request thread that panicked must not take
+/// every later push of that session with it.
+fn guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The answer to a record that arrived for a session this upload no longer holds.
+///
+/// The session was given up - it was published, it went past [`PUSH_SESSION_IDLE`], or it
+/// took more than [`PUSH_SESSION_BYTES`] - so the record is refused rather than written into
+/// an area no later request of this upload will publish. It is a type of its own because the
+/// answer is decided by it: HTTP says the upload has to be started again, which is not the
+/// same as "this name was never a session here".
+#[derive(Debug)]
+pub(crate) struct SessionGivenUp(String);
+
+impl std::fmt::Display for SessionGivenUp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "push session {:?} was given up; start a new upload",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SessionGivenUp {}
+
+/// The answer to a record that would take one upload past what it may stage.
+///
+/// One upload is one session, so what keeps a session from filling the disk is the bytes it
+/// may stage: [`PUSH_SESSION_BYTES`]. The answer names the three numbers a client needs to
+/// see why this record is not accepted.
+#[derive(Debug)]
+pub(crate) struct SessionFull {
+    area: String,
+    /// Bytes this upload had staged when the record arrived.
+    staged: u64,
+    /// Bytes the refused record would add.
+    record: u64,
+}
+
+impl std::fmt::Display for SessionFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "push session {:?} may stage at most {PUSH_SESSION_BYTES} bytes: it holds {}, and \
+             this record is {} more",
+            self.area, self.staged, self.record
+        )
+    }
+}
+
+impl std::error::Error for SessionFull {}
 
 /// How many push sessions one server process keeps open at the same time.
 pub(crate) const MAX_PUSH_SESSIONS: usize = 256;
@@ -94,6 +288,28 @@ pub(crate) const PUSH_SESSION_IDLE: Duration = Duration::from_secs(600);
 /// so a session is never served after its deadline.
 pub(crate) const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Most bytes one push session may stage.
+///
+/// [`MAX_PUSH_SESSIONS`] bounds how many uploads the process stages at once and
+/// [`PUSH_SESSION_IDLE`] how long one may go unaddressed, but neither bounds what one
+/// upload may write: a client that keeps sending records is addressing its session, so the
+/// idle deadline never runs out on it, and every request it makes is bounded on its own
+/// ([`crate::body::Body::Record`], [`crate::body::Body::Pack`]) while the area it is filling
+/// is not. A session is one upload, so the bound belongs to it: what one push may carry is
+/// [`MAX_BUNDLE_BODY`], and a session may stage that much however its records arrive - a
+/// push whose records came one at a time may not claim more disk than the same push sent as
+/// one bundle.
+///
+/// The process's own stake in this is [`MAX_PUSH_SESSIONS`] times this number, which is why
+/// the two are stated together: 256 uploads of 128 MiB each is 32 GiB of `.arche` - the disk
+/// Foundry shares with its control plane - and not an unbounded amount of it.
+///
+/// The bound is kept by [`PushSession::stage`], which is where a record becomes bytes in the
+/// area, and a session that reaches it is given up: an upload that cannot be published can
+/// only be refused, and refusing it while keeping its bytes would leave the disk full of an
+/// upload nobody will finish.
+pub(crate) const PUSH_SESSION_BYTES: u64 = MAX_BUNDLE_BODY as u64;
+
 /// Longest name a request may carry for a push session.
 ///
 /// The name is the server's ([`PushSessions::open`]) and a request only carries it back, so
@@ -114,7 +330,7 @@ pub(crate) const MAX_SESSION_NAME: usize = 200;
 /// later request of that upload is answered only when it carries that name. A name a
 /// client chose cannot do this work - two uploads that picked the same name would be
 /// one entry here, one area on disk, and one publish of both their records - so no
-/// request ever brings a name in ([`Self::area`], [`Self::take`]).
+/// request ever brings a name in ([`Self::stage`], [`Self::take`]).
 pub(crate) struct PushSessions {
     sessions: SharedSessions,
     /// How long a session may go unaddressed.
@@ -125,7 +341,7 @@ pub(crate) struct PushSessions {
 }
 
 /// The session map, shared with the reaper thread that opens it up.
-pub(crate) type SharedSessions = Arc<Mutex<HashMap<SessionKey, PushSession>>>;
+pub(crate) type SharedSessions = Arc<Mutex<HashMap<SessionKey, Arc<PushSession>>>>;
 
 /// The map itself, with a poisoned lock treated as a usable one.
 ///
@@ -133,8 +349,8 @@ pub(crate) type SharedSessions = Arc<Mutex<HashMap<SessionKey, PushSession>>>;
 /// staging area plus a lease: a request thread that panicked must not take every
 /// later push with it.
 pub(crate) fn sessions_guard(
-    sessions: &Mutex<HashMap<SessionKey, PushSession>>,
-) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+    sessions: &Mutex<HashMap<SessionKey, Arc<PushSession>>>,
+) -> MutexGuard<'_, HashMap<SessionKey, Arc<PushSession>>> {
     sessions.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -192,7 +408,7 @@ impl PushSessions {
     /// The reaper holds a [`Weak`] reference and ends with the registry: a server
     /// that is dropped - or a test that made one - leaves nothing running.
     pub(crate) fn spawn_reaper(
-        sessions: Weak<Mutex<HashMap<SessionKey, PushSession>>>,
+        sessions: Weak<Mutex<HashMap<SessionKey, Arc<PushSession>>>>,
         idle: Duration,
     ) {
         let interval = (idle / 10).clamp(Duration::from_millis(1), PUSH_SESSION_REAP_INTERVAL);
@@ -237,101 +453,139 @@ impl PushSessions {
         answer
     }
 
-    /// The area of the session `name`, for a request that names one this server opened.
+    /// Put one record into the session `name`, for a request that names one this server
+    /// opened.
     ///
-    /// A name it did not open is refused: the answer is the session the request named, and
-    /// there is none - a client that made one up, or one whose session was given up after
-    /// [`PUSH_SESSION_IDLE`], has no area to stage into. Opening one under the name a request
-    /// brought would be exactly the client-named session [`Self::open`] rules out.
+    /// Writing and owning the area are one step: the session is taken from the registry and
+    /// pinned for the length of the write ([`PushSession::stage`]), so a write cannot land in
+    /// an area that a `PUT refs` of the same upload has already published or that the idle
+    /// deadline has given up - the two would answer a record `200` and then drop it, leaving
+    /// the client to report a commit the server never stored.
+    ///
+    /// A session that the record took past [`PUSH_SESSION_BYTES`] is given up here, after
+    /// the registry's lock is released: the upload cannot be published, so what it staged is
+    /// removed now rather than at its deadline.
+    ///
+    /// A name this server did not open is refused ([`Self::take`] says why), and sessions
+    /// past their deadline are given up here too ([`Self::expire`]).
+    pub(crate) fn stage(
+        &self,
+        repo: &Repository,
+        name: &str,
+        relative: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let key = SessionKey::new(repo, name)?;
+        let session = self.session(&key)?;
+        match session.stage(relative, bytes) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.downcast_ref::<SessionFull>().is_some() {
+                    // One upload may stage only so much, and this one cannot be published:
+                    // giving the session up removes what it wrote instead of keeping it
+                    // until [`PUSH_SESSION_IDLE`].
+                    self.give_up(&key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The session `key`, or the answer that this server does not hold it.
     ///
     /// Sessions past their deadline are given up here too, and the areas they hold are
     /// removed after the registry's lock is released ([`Self::expire`]).
-    pub(crate) fn area(&self, repo: &Repository, name: &str) -> Result<String> {
-        let key = SessionKey::new(repo, name)?;
+    fn session(&self, key: &SessionKey) -> Result<Arc<PushSession>> {
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
-        let answer = Self::area_of(&mut sessions, &key);
+        let session = sessions.get(key).cloned();
         drop(sessions);
         drop(expired);
-        answer
+        session.ok_or_else(|| no_such_session(key))
     }
 
-    /// The area of `key`.
+    /// Take the session `key` out of the registry and give it up.
     ///
-    /// The caller holds the registry's lock and has already given up the expired sessions:
-    /// this neither expires nor drops one, so what it does stays inside the lock for as long
-    /// as a look takes.
-    fn area_of(
-        sessions: &mut HashMap<SessionKey, PushSession>,
-        key: &SessionKey,
-    ) -> Result<String> {
-        let Some(session) = sessions.get_mut(key) else {
-            return Err(no_such_session(key));
+    /// The area is removed when the session's last reference is dropped, which is what a
+    /// caller does with the session it was answered - after the registry's lock, so a whole
+    /// upload's records are never deleted under it ([`Self::expire`]).
+    fn give_up(&self, key: &SessionKey) {
+        let removed = {
+            let mut sessions = self.lock();
+            sessions.remove(key)
         };
-        session.touched = Instant::now();
-        Ok(session.area.clone())
+        if let Some(session) = &removed {
+            session.give_up();
+        }
+        drop(removed);
     }
 
     /// Open a session and register it under the name it gave its own area.
     ///
-    /// The caller holds the registry's lock, as in [`Self::area_of`].
+    /// The caller holds the registry's lock.
     fn open_into(
-        sessions: &mut HashMap<SessionKey, PushSession>,
+        sessions: &mut HashMap<SessionKey, Arc<PushSession>>,
         repo: &Repository,
     ) -> Result<String> {
         if sessions.len() >= MAX_PUSH_SESSIONS {
             bail!("too many push sessions");
         }
         let session = PushSession::open(repo)?;
-        let name = session.area.clone();
+        let name = session.area().to_owned();
         sessions.insert(SessionKey::new(repo, &name)?, session);
         Ok(name)
     }
 
     /// Take the session `name` out, so the caller can publish what it staged.
     ///
-    /// Dropping the session is what gives the area up: a publish has already moved
-    /// every record, and a caller that fails before publishing leaves the records
-    /// for the sweep instead of making them reachable. Sessions past their deadline
-    /// are given up here too, so a request that only carries the refs of an
-    /// abandoned upload still collects it instead of publishing it - and their areas
-    /// are removed after this registry's lock is released ([`Self::expire`]).
+    /// Taking it out is what gives the area up: a publish has already moved every record,
+    /// and a caller that fails before publishing leaves the records for the sweep instead of
+    /// making them reachable. The session is given up before it is answered, so a record
+    /// write of the same upload that is in flight is finished (and published) and one that
+    /// arrives afterwards is refused instead of landing in an area this request has taken
+    /// ([`PushSession::stage`]). Sessions past their deadline are given up here too, so a
+    /// request that only carries the refs of an abandoned upload still collects it instead
+    /// of publishing it - and their areas are removed after this registry's lock is
+    /// released ([`Self::expire`]).
     ///
-    /// A name this server did not open is refused, as in [`Self::area`]: the records of the
-    /// upload it names are not in an area this server holds, so there is nothing to publish
-    /// and a push that went on would move refs to records it never received.
-    pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<PushSession> {
+    /// A name this server did not open is refused, as in [`Self::stage`]: the records of
+    /// the upload it names are not in an area this server holds, so there is nothing to
+    /// publish and a push that went on would move refs to records it never received.
+    pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<Arc<PushSession>> {
         let key = SessionKey::new(repo, name)?;
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
         let taken = sessions.remove(&key);
         // The areas of the sessions given up above are removed after the lock, as in
-        // [`Self::area`].
+        // [`Self::stage`].
         drop(sessions);
         drop(expired);
-        taken.ok_or_else(|| no_such_session(&key))
+        let session = taken.ok_or_else(|| no_such_session(&key))?;
+        session.give_up();
+        Ok(session)
     }
 
     /// Give up the sessions that have not been addressed for `idle`, for the caller to
     /// drop once it has released the registry's lock.
     ///
     /// Dropping a session deletes the staging area it holds ([`PushSession`]'s `Drop`), and
-    /// that area is a whole abandoned upload - every record one client staged, one of
-    /// `MAX_PUSH_SESSIONS` - while the map is the lock every push request of the process
+    /// that area is a whole abandoned upload - every record one client staged, up to
+    /// [`PUSH_SESSION_BYTES`] - while the map is the lock every push request of the process
     /// shares, for every repository under the server's root. Removing an area under it
     /// would make every `PUT files?push=` and `PUT refs?push=` wait for a deletion whose
     /// size it has nothing to do with, and a `PUT refs` that only publishes its own session
-    /// would pay for somebody else's. So the sessions past their deadline are taken out
-    /// here and the caller drops them after the guard is gone.
+    /// would pay for somebody else's. So the sessions past their deadline are given up here,
+    /// which is the session's own answer rather than an area to delete, and the caller drops
+    /// them after the guard is gone.
     pub(crate) fn expire(
-        sessions: &mut HashMap<SessionKey, PushSession>,
+        sessions: &mut HashMap<SessionKey, Arc<PushSession>>,
         idle: Duration,
-    ) -> Vec<PushSession> {
+    ) -> Vec<Arc<PushSession>> {
         // The keys first, because `retain` cannot hand back what it drops; the second pass
         // removes exactly the sessions the first one found.
         let expired: Vec<SessionKey> = sessions
             .iter()
-            .filter(|(_, session)| session.touched.elapsed() >= idle)
+            .filter(|(_, session)| session.give_up_if_idle(idle))
             .map(|(key, _)| key.clone())
             .collect();
         expired
@@ -340,7 +594,7 @@ impl PushSessions {
             .collect()
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Arc<PushSession>>> {
         sessions_guard(&self.sessions)
     }
 }
@@ -355,7 +609,7 @@ mod tests {
 
     /// Giving up a session deletes the staging area it holds, and that area is a whole
     /// abandoned upload. The registry is the lock every push request of the process shares,
-    /// for every repository under the server's root, so the removal must happen after it is
+    /// for every repository under its root, so the removal must happen after it is
     /// released: `expire` therefore hands the sessions to its caller instead of dropping
     /// them. The test holds the lock across `expire`, and the area is still there until what
     /// `expire` returned is dropped.
@@ -366,13 +620,17 @@ mod tests {
         // A reaper that stays out of the test: the deadline is passed by hand.
         let sessions = PushSessions::with_idle(Duration::from_secs(3600));
         let area = sessions.open(&repo).unwrap();
-        repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
+        sessions
+            .stage(&repo, &area, "symbols/aa/bb/cc", b"symbol")
             .unwrap();
         let path = repo.incoming_path(&area).unwrap();
         let key = SessionKey::new(&repo, &area).unwrap();
 
         let mut guard = sessions.lock();
-        guard.get_mut(&key).unwrap().touched = Instant::now() - Duration::from_secs(1);
+        // The deadline passes by hand: this session is taken to have been addressed a while
+        // ago, and the pass below is asked with a deadline it is past.
+        guard.get(&key).unwrap().state.lock().unwrap().touched =
+            Instant::now() - Duration::from_secs(1);
         let expired = PushSessions::expire(&mut guard, Duration::from_millis(1));
         assert_eq!(expired.len(), 1, "the expired session was kept");
         assert!(
@@ -386,5 +644,100 @@ mod tests {
         drop(guard);
         drop(expired);
         assert!(!path.exists(), "the area of the expired session was kept");
+    }
+
+    /// A record write and the answer "this area is still this upload's" are one step: a
+    /// session that is given up while a write waits for its turn refuses it, instead of
+    /// writing the record into a directory that is no longer this upload's - where it would
+    /// keep the bytes of a record the publish has already passed and no later request would
+    /// publish, while the client was answered `200`.
+    ///
+    /// The two steps a request takes - the session it is answered with, and the record it
+    /// writes - are separated here the way two concurrent requests of one upload separate
+    /// them: the handle is taken first, the `PUT refs` of the same upload takes the session
+    /// out next, and only then is the record written.
+    #[test]
+    fn a_record_write_that_lost_its_session_lands_nowhere() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+        let name = sessions.open(&repo).unwrap();
+        let key = SessionKey::new(&repo, &name).unwrap();
+        let session = sessions.lock().get(&key).cloned().unwrap();
+        // A record this upload already staged, so the area is one there is something to
+        // write into.
+        let kept = "symbols/11/22/1122";
+        session.stage(kept, b"symbol").unwrap();
+        // The refs request of the same upload publishes what the area holds and gives the
+        // session up.
+        let taken = sessions.take(&repo, &name).unwrap();
+        assert!(sessions.take(&repo, &name).is_err());
+        let relative = "symbols/aa/bb/cc";
+        let error = session.stage(relative, b"symbol").unwrap_err();
+        assert!(
+            error.downcast_ref::<SessionGivenUp>().is_some(),
+            "a record was taken for a session that is gone: {error:#}"
+        );
+        let area = repo.incoming_path(&name).unwrap();
+        assert!(
+            area.join(kept).is_file(),
+            "the taken session gave its area up before the caller published it"
+        );
+        assert!(
+            !area.join(relative).exists(),
+            "a record was written into an area this upload has given up"
+        );
+        drop(taken);
+        drop(session);
+        assert!(!area.exists(), "the area of the given-up session was kept");
+    }
+
+    /// One upload may stage what one push may carry, and no more: a client that keeps
+    /// sending records addresses its session every time, so the idle deadline never runs out
+    /// on it, and the per-request bounds are per request - the session is what bounds the
+    /// bytes on the disk.
+    #[test]
+    fn an_upload_that_would_take_more_than_one_push_is_given_up() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+        let name = sessions.open(&repo).unwrap();
+        // Something the upload already staged, so the area it holds is one that has to be
+        // given up with the session.
+        let held = "symbols/ab/cd/".to_owned() + &"ab".repeat(32);
+        sessions.stage(&repo, &name, &held, b"symbol").unwrap();
+        assert!(repo.incoming_path(&name).unwrap().is_dir());
+        // The state is passed by hand - the bound is [`PUSH_SESSION_BYTES`], and staging that
+        // many bytes in a test would be the disk this bounds.
+        {
+            let session = sessions
+                .lock()
+                .get(&SessionKey::new(&repo, &name).unwrap())
+                .cloned()
+                .unwrap();
+            session.state.lock().unwrap().staged = PUSH_SESSION_BYTES;
+        }
+        let relative = "objects/ab/cd/".to_owned() + &"ab".repeat(32);
+        let error = sessions
+            .stage(&repo, &name, &relative, b"one record too many")
+            .unwrap_err();
+        assert!(
+            error.downcast_ref::<SessionFull>().is_some(),
+            "an upload past what one session may stage was accepted: {error:#}"
+        );
+        assert!(
+            error.to_string().contains(&PUSH_SESSION_BYTES.to_string()),
+            "the answer does not name the bound: {error}"
+        );
+        // The session is given up with the refusal, so what it staged does not wait for the
+        // idle deadline and no later request of it publishes.
+        assert!(
+            sessions.take(&repo, &name).is_err(),
+            "a session past its bound was still in the registry"
+        );
+        assert!(
+            !repo.incoming_path(&name).unwrap().exists(),
+            "the area of the given-up session was kept"
+        );
     }
 }
