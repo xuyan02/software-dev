@@ -3440,7 +3440,13 @@ fn a_ref_is_not_moved_to_a_commit_that_is_not_here() {
 /// arrive whose `parent` is the name it is filed under: following that chain
 /// never ends, and the request walking it holds `refs.lock` and the
 /// maintenance lock, which stops every ref update and every collection pass of
-/// the repository. The walk has to notice the loop instead of following it.
+/// the repository. A chain like that is a record whose bytes are not the commit
+/// its name spells - the parent it names is its own name - so the commit is
+/// refused as one no read can serve before the walk reaches it
+/// (`Repository::check_commit_served`), and the loop check in
+/// [`crate::ancestry`] stays the answer for a record set that loops some other
+/// way. Either way the request ends, and the lock it holds is given back: that
+/// is what the timeout below says.
 #[test]
 fn a_ref_is_not_moved_to_a_commit_whose_history_loops() {
     let temp = TempDir::new().unwrap();
@@ -3470,7 +3476,10 @@ fn a_ref_is_not_moved_to_a_commit_whose_history_loops() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the ref update did not finish");
     let error = result.expect_err("a looped history was accepted");
-    assert!(format!("{error:#}").contains("loops back"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("is not the content its name is the hash of"),
+        "{error:#}"
+    );
     assert_eq!(repo.ref_hash("refs/heads/looped").unwrap(), None);
 }
 
@@ -3722,11 +3731,14 @@ fn write_commit(repo: &Repository, from: Commit, parent: CommitHash, message: &s
 /// commit: a branch created from the tip of another one checks the commits it adds, and
 /// the history under that tip is the repository's own past.
 ///
-/// The record of the served tip is removed here to make the difference visible: an
-/// update that read the history under it would fail on it, and one that stops there
-/// succeeds. That is also the case that used to make a deep repository unable to create
-/// a branch at all - its whole history had to be walked, and a history deeper than one
-/// walk may read was refused rather than leaving the past alone.
+/// The record *under* the served tip is removed here to make the difference visible: an
+/// update that walked the history under the tip would fail on it, and one that stops
+/// there succeeds. That is also the case that used to make a deep repository unable to
+/// create a branch at all - its whole history had to be walked, and a history deeper than
+/// one walk may read was refused rather than leaving the past alone. The tip's own record
+/// is not the one to remove: a tip this repository cannot serve is not a commit a branch
+/// may be built on, and the update below is refused for exactly that reason
+/// (`a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve`).
 #[test]
 fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
     let temp = TempDir::new().unwrap();
@@ -3735,17 +3747,16 @@ fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
     let base_commit = repo.read_commit(base).unwrap();
 
     let middle = write_commit(&repo, base_commit.clone(), base, "the tip of main");
-    let top = write_commit(&repo, base_commit, middle, "one commit on top");
+    let top = write_commit(&repo, base_commit.clone(), middle, "one commit on top");
     repo.update_ref_checked("refs/heads/main", Some(base), middle, false)
         .unwrap();
 
-    // `middle` is what `refs/heads/main` names, so its history is served: a branch
-    // created on top of it does not read it again.
-    fs::remove_file(crate::util::fanout_path(
-        &repo.dir().join("commits"),
-        middle.0,
-    ))
-    .unwrap();
+    // `middle` is what `refs/heads/main` names, so it is served: a branch created on top
+    // of it does not read the history under it, and the record missing there is not paid
+    // for. `base` itself is left out of the set for the same reason - its record is not
+    // one this repository can serve.
+    fs::remove_file(fanout_path(&repo.dir().join("commits"), base.0)).unwrap();
+    assert_eq!(repo.served_commits(), HashSet::from([middle]));
     repo.update_ref_checked("refs/heads/next", None, top, false)
         .unwrap();
     assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(top));
@@ -3755,7 +3766,7 @@ fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
     let missing = CommitHash(Hash32::sha256(b"a parent that was never pushed"));
     let orphan = write_commit(
         &repo,
-        repo.read_commit(base).unwrap(),
+        base_commit,
         missing,
         "built on a commit no ref serves",
     );
@@ -3776,8 +3787,11 @@ fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
 /// the base is a commit this repository serves, so its history was checked when that branch
 /// first reached it.
 ///
-/// The records of the served commits below the tip are removed here, which is what makes
-/// the difference visible: an update that read under the base it was built on fails on them.
+/// The record of the commit *below* the base that fork saw is removed here, which is what
+/// makes the difference visible: an update that read under the base it was built on fails
+/// on it. The base's own record is kept, because that is the commit the new branch is built
+/// on - one this repository cannot serve is a commit no branch may be built on
+/// (`a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve`).
 #[test]
 fn a_ref_update_stops_at_a_commit_a_ref_serves_under_its_tip() {
     let temp = TempDir::new().unwrap();
@@ -3793,13 +3807,86 @@ fn a_ref_update_stops_at_a_commit_a_ref_serves_under_its_tip() {
     // `behind` is under the tip of `main`, so this repository serves it - and no ref names
     // it, which is exactly what a stop set of tips did not cover.
     fs::remove_file(fanout_path(&repo.dir().join("commits"), base.0)).unwrap();
-    fs::remove_file(fanout_path(&repo.dir().join("commits"), behind.0)).unwrap();
+    assert_eq!(repo.served_commits(), HashSet::from([tip, behind]));
 
     let added = write_commit(&repo, base_commit, behind, "the branch's first commit");
     repo.update_ref_checked("refs/heads/next", None, added, false)
         .unwrap();
     assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(added));
-    assert!(repo.served_commits().contains(&behind));
+}
+
+/// A branch is only ever moved onto history this repository can serve, and a commit a branch
+/// already serves is skipped by the walk of a later creation without being read: so "served"
+/// has to be a commit that can be read back, and one that is the commit its own name spells.
+/// A record that is missing, cut short, or written over by another content leaves the commit
+/// out of that set - the walk then reaches it, fails on it, and refuses the update that would
+/// build on it - while a branch built on the commits above it is still created.
+#[test]
+fn a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+
+    let behind = write_commit(&repo, base_commit.clone(), base, "the base a fork last saw");
+    let tip = write_commit(&repo, base_commit.clone(), behind, "the tip of main");
+    repo.update_ref_checked("refs/heads/main", Some(base), tip, false)
+        .unwrap();
+    assert_eq!(repo.served_commits(), HashSet::from([tip, behind, base]));
+
+    // `behind` is a served commit until its record goes: a branch created on it is the case
+    // a stop set of readable records used to accept, and a branch on top of it is not.
+    fs::remove_file(fanout_path(&repo.dir().join("commits"), behind.0)).unwrap();
+    assert_eq!(repo.served_commits(), HashSet::from([tip]));
+
+    let built_on_the_tip = write_commit(&repo, base_commit.clone(), tip, "one commit on top");
+    repo.update_ref_checked("refs/heads/above", None, built_on_the_tip, false)
+        .unwrap();
+    assert_eq!(
+        repo.ref_hash("refs/heads/above").unwrap(),
+        Some(built_on_the_tip)
+    );
+
+    let built_on_the_gap = write_commit(
+        &repo,
+        base_commit.clone(),
+        behind,
+        "built on the missing record",
+    );
+    let error = repo
+        .update_ref_checked("refs/heads/below", None, built_on_the_gap, false)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not in this repository"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/below").unwrap(), None);
+
+    // A record whose bytes are not the commit its name spells is the same answer: the name
+    // is the only thing that points at a record, so a read through it hands out something
+    // else - which is what `verify_record` refuses everywhere else, and a stop cannot be a
+    // commit it would refuse.
+    let other = write_commit(&repo, base_commit.clone(), base, "another commit");
+    let path = fanout_path(&repo.dir().join("commits"), behind.0);
+    fs::write(&path, repo.read_commit(other).unwrap().encode()).unwrap();
+    assert_eq!(
+        repo.served_commits(),
+        HashSet::from([built_on_the_tip, tip])
+    );
+    let built_on_the_wrong_bytes = write_commit(
+        &repo,
+        base_commit,
+        behind,
+        "built on the overwritten record",
+    );
+    let error = repo
+        .update_ref_checked("refs/heads/below", None, built_on_the_wrong_bytes, false)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not in this repository"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/below").unwrap(), None);
 }
 
 /// A ref file this repository cannot read is a leftover a branch creation must not pay for.

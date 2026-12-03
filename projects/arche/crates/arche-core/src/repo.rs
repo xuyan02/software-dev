@@ -3489,7 +3489,11 @@ impl Repository {
     /// and refusing the update as soon as that history is deeper than one walk may read
     /// ([`MAX_ANCESTRY_DEPTH`]); a repository's own past, including the records an older
     /// version wrote and this one never checked, says nothing about what a new branch
-    /// brings.
+    /// brings. A stop is a commit this repository can serve, and only that: a commit a
+    /// branch names whose record is missing, cut short, or not the commit its own name
+    /// spells is not one of them, so the walk reads it and refuses the update - a branch
+    /// built on it would be a history no read can open, which is the case this check
+    /// exists for in the first place.
     ///
     /// Every commit in that stretch is checked in full, not just `new`: the
     /// commits after `since` (or after the last commit a ref already serves) are what
@@ -3587,47 +3591,70 @@ impl Repository {
     /// base a fork last saw, or the tip of a branch another task has moved since - or from
     /// the value a clone was made at.
     ///
-    /// Only `refs/heads` is read - the branches this repository serves - and only the
-    /// parent of each commit on the way down ([`Self::commit_parent`]). The cost is one
-    /// fixed-length prefix read per served commit, no snapshot, object or symbol is read,
-    /// and it is computed once per ref update that has no value to stop at: a transaction
-    /// that creates several branches reads it once, not once per branch
-    /// ([`Self::update_refs_transaction`]).
+    /// Only `refs/heads` is read - the branches this repository serves - and only a commit a
+    /// branch can be served out of is part of the set at all: its record is here, it is the
+    /// commit its name spells, and the parent it names is read from the start of it
+    /// ([`Self::served_parent`]). No snapshot, object or symbol is read, and it is computed
+    /// once per ref update that has no value to stop at: a transaction that creates several
+    /// branches reads it once, not once per branch ([`Self::update_refs_transaction`]).
     ///
     /// Two things are left out rather than reported: a branch ref this process cannot read
-    /// ([`crate::protocol::served_branch_tips`]), and a commit a served chain names whose
-    /// record cannot be read. Both make the set smaller than it could be, so the walk that
-    /// uses it reads a little more of this repository's history - never less. Refusing
-    /// instead would let a leftover in `refs/remotes`, or one record an older version wrote
-    /// somewhere in the past, refuse every branch creation for good, which is the cost this
-    /// exists to remove.
+    /// ([`crate::protocol::served_branch_tips`]), and a commit a served chain names that
+    /// this repository cannot serve. A branch left out makes the walk that uses the set read
+    /// more of this repository's history - never less - so a leftover in `refs/heads` does
+    /// not refuse every branch creation for good. A commit left out is a different matter:
+    /// the walk reads it, fails on it, and refuses the update that would build on it, which
+    /// is the one answer that keeps a branch off a history no read can open
+    /// ([`Self::check_ref_target`]).
     fn served_commits(&self) -> HashSet<CommitHash> {
         let mut served = HashSet::new();
         for tip in crate::protocol::served_branch_tips(&self.dir) {
             let mut cursor = Some(tip);
             while let Some(hash) = cursor {
                 // A hash this walk already read ends it: the branches share their history,
-                // and a record whose name does not match what it holds can make a chain
-                // loop back - both are the same answer here, "this part is served".
-                if hash.is_zero() || !served.insert(hash) {
+                // so what is below this one is served once.
+                if hash.is_zero() || served.contains(&hash) {
                     break;
                 }
-                // A commit whose record cannot be read ends the chain it is on and not the
-                // set: everything above it is served all the same.
-                cursor = self.commit_parent(hash).ok().flatten();
+                // A commit this repository cannot serve is not a stop: it is left out of
+                // the set, and everything above it is served all the same. The chain ends
+                // here rather than being reported, so that a record an older version wrote
+                // somewhere in the past cannot refuse every branch creation - only the
+                // update that would put the ref on that very commit is refused, because
+                // there the walk does read it.
+                let Ok(parent) = self.served_parent(hash) else {
+                    break;
+                };
+                served.insert(hash);
+                cursor = parent;
             }
         }
         served
     }
 
-    /// The commit `hash` names as its parent, read from the start of its record.
+    /// The commit `hash` names as its parent - and an error unless this repository can serve
+    /// `hash` itself.
+    ///
+    /// A commit in the set [`Self::served_commits`] answers is skipped by the walk that uses
+    /// it ([`Self::check_ref_target`]), so "served" has to mean everything such a skip
+    /// assumes: a record is here, and it is the commit its name spells. A record whose bytes
+    /// are not what its name says - the half-written or overwritten file a killed writer
+    /// leaves, which [`Self::served_commit`] refuses wherever a commit is read - would
+    /// otherwise turn a hash into a stop, and a branch could be built on a history no read
+    /// can open: its commits, its snapshot and its `gc` roots would be there without any
+    /// record to answer for them. The judgement is [`Self::serves_record`], the same one a
+    /// transfer asks before it decides it already holds a record, so a name means one thing
+    /// here and there.
     ///
     /// The parent is one of the first fields of a commit record, so this reads
     /// [`Commit::PARENT_PREFIX`] bytes of it - loose or inside a pack - and stops there: a
     /// walk that follows a chain needs where a commit goes, and a commit record repeats its
-    /// whole snapshot after those bytes, so reading the record would make
-    /// [`Self::served_commits`] cost the objects of every snapshot in the history.
-    fn commit_parent(&self, hash: CommitHash) -> Result<Option<CommitHash>> {
+    /// whole snapshot after those bytes, so reading all of the record would make
+    /// [`Self::served_commits`] cost the snapshot of every commit in the history.
+    fn served_parent(&self, hash: CommitHash) -> Result<Option<CommitHash>> {
+        if !self.serves_record(PackKind::Commit, hash.0)? {
+            bail!("commit {} is not in this repository", hash.to_hex());
+        }
         let mut prefix = Vec::with_capacity(Commit::PARENT_PREFIX);
         let here = self.read_record(&relative_record("commits", hash.0), &mut |piece| {
             let take = (Commit::PARENT_PREFIX - prefix.len()).min(piece.len());
@@ -3640,6 +3667,25 @@ impl Repository {
         Commit::parent_of(&prefix)
     }
 
+    /// The commit record `hash` holds, checked against the name it is stored under.
+    ///
+    /// The name a record is stored under is the hash of its content
+    /// ([`check_record_content`]), and every read of a commit goes through that name: a
+    /// record that arrived from another end and was cut short, or one a killed writer left
+    /// half-written or an older version wrote in place, would otherwise be decoded into a
+    /// commit that is not the one the name stands for, and the walk that follows it would
+    /// answer for a history no reader can open. So the bytes are read back, checked, and
+    /// only then decoded - one read, since what has to be checked is the whole record.
+    fn served_commit(&self, hash: Hash32) -> Result<Commit> {
+        let bytes = self
+            .stored_record(PackKind::Commit, hash)?
+            .with_context(|| format!("commit {} is missing", hash.to_hex()))?;
+        check_record_content(PackKind::Commit, hash, &bytes)
+            .with_context(|| format!("commit {} cannot be served", hash.to_hex()))?;
+        Commit::decode(&bytes)
+            .with_context(|| format!("commit {} cannot be decoded", hash.to_hex()))
+    }
+
     /// Check that this repository can serve `hash` and the snapshot it records.
     ///
     /// The commit and the objects of its snapshot are what a branch is made of; a
@@ -3647,13 +3693,19 @@ impl Repository {
     /// each of them is read back through [`Self::verify_record`] before a ref is
     /// allowed to depend on it - together with every symbol those objects name,
     /// which is the second half of the same question ([`Self::verify_record`]).
+    ///
+    /// The commit comes first, and it is checked as a record and not only decoded
+    /// ([`Self::served_commit`]): a read through a name hands out whatever the bytes under
+    /// it hold, so a record that is not the commit its name spells would let the walk go on
+    /// to the parent of a commit the ref does not name, and answer "served" for a history
+    /// no read agrees with.
     fn check_commit_served(
         &self,
         name: &str,
         hash: CommitHash,
         verified: &mut VerifiedRecords,
     ) -> Result<Commit> {
-        let commit = self.read_commit(hash).with_context(|| {
+        let commit = self.served_commit(hash.0).with_context(|| {
             format!(
                 "ref {name} names commit {} which is not in this repository",
                 hash.to_hex()
@@ -3767,13 +3819,7 @@ impl Repository {
                 }
             }
             PackKind::Commit => {
-                let bytes = self
-                    .stored_record(kind, hash)?
-                    .with_context(|| format!("commit {} is missing", hash.to_hex()))?;
-                check_record_content(kind, hash, &bytes)
-                    .with_context(|| format!("commit {} cannot be served", hash.to_hex()))?;
-                self.read_commit(CommitHash(hash))
-                    .with_context(|| format!("commit {} cannot be decoded", hash.to_hex()))?;
+                self.served_commit(hash)?;
             }
             PackKind::Pack => {}
         }

@@ -27,8 +27,9 @@ impl Commit {
     /// A walk that follows a chain needs where each commit goes and not what it holds, and
     /// a commit record repeats its whole snapshot after these bytes. Reading only the
     /// prefix is what keeps such a walk the size of the history in commits rather than in
-    /// the objects of every snapshot it passes
-    /// ([`crate::object::repo::Repository::served_commits`] is the walk that needs it).
+    /// the snapshots of every commit it passes, while the record itself is still checked
+    /// against its name before it answers
+    /// ([`crate::object::repo::Repository::served_parent`] is the walk that needs it).
     ///
     /// `prefix` is the start of a commit record and may be longer than
     /// [`Self::PARENT_PREFIX`]; anything shorter is not a commit record this build can
