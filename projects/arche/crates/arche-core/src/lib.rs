@@ -13,6 +13,8 @@ pub mod object;
 pub mod pack;
 pub mod priority;
 pub mod protocol;
+#[cfg(test)]
+pub(crate) mod race;
 pub mod records;
 pub mod refs;
 pub mod requirement_check;
