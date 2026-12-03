@@ -9,7 +9,11 @@
 //!
 //! An answer is a value ([`Answer`]) and not a status line, because a status line is HTTP's:
 //! the same answer is `413 Content Too Large` over HTTP and one `ERR` line over stdio, and
-//! the sentence a client reads belongs to neither of them. What a route cannot do at all is
+//! the sentence a client reads belongs to neither of them. The one place a transport shows
+//! through a sentence is how a client asks for what it lacks: what a record write outside a
+//! session is refused with is one sentence ([`RECORD_WRITES_NEED_A_SESSION`]), and how a
+//! client of that transport opens a session is said in that transport's own words
+//! ([`HTTP_SESSION_QUERY`] over HTTP, `PUSH` over stdio). What a route cannot do at all is
 //! an error: it means this server failed, which is `500` over HTTP and the same `ERR` line
 //! over stdio.
 
@@ -34,11 +38,23 @@ use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp, Too
 ///
 /// The rule is one, so the sentence is one: a record written on its own is made reachable
 /// by a later, separate refs request, and no guard covers the window between the two - which
-/// is why records arrive in a session the server opened. A client reads this answer to tell
-/// "send it in a session" from "this write is wrong", so both transports say it the same way
-/// and a change to it is a change in one place.
-pub(crate) const RECORD_WRITES_NEED_A_SESSION: &str =
-    "record writes require a push session (?push=)";
+/// is why records arrive in a session the server opened.
+///
+/// What that sentence does *not* say is how a client of a transport opens one, because the
+/// two do it differently and neither syntax is the rule: HTTP takes the session as the query
+/// parameter of the write ([`HTTP_SESSION_QUERY`]), stdio opens one with a `PUSH` line
+/// ([`crate::stdio`]). A client reads this answer to tell "send it in a session" from "this
+/// write is wrong", so the shared part says what the request lacks and each transport adds
+/// the way it asks for a session in its own words - a sentence naming one transport's
+/// syntax is a sentence the other transport's client cannot act on.
+pub(crate) const RECORD_WRITES_NEED_A_SESSION: &str = "record writes require a push session";
+
+/// How a client of this transport names the session it writes a record into.
+///
+/// It is the parameter [`write_record`] reads the session name out of
+/// ([`crate::session::PushSessions::open`] is what answers it), so a refusal a client of
+/// this transport reads names a request it can actually make.
+const HTTP_SESSION_QUERY: &str = "?push=<session>";
 
 /// The repositories one server serves, and what a route answers from.
 ///
@@ -418,7 +434,11 @@ fn write_record(
     relative: &str,
 ) -> Answer {
     let Some(name) = push_id(ask.path) else {
-        return Answer::Refused(RECORD_WRITES_NEED_A_SESSION.to_owned());
+        // The shared sentence and this transport's way of opening a session: what a client
+        // of HTTP can act on ([`HTTP_SESSION_QUERY`]).
+        return Answer::Refused(format!(
+            "{RECORD_WRITES_NEED_A_SESSION} ({HTTP_SESSION_QUERY})"
+        ));
     };
     if !valid_record_path(relative) {
         return Answer::Refused("invalid record path".to_owned());

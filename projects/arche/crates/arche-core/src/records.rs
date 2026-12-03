@@ -10,8 +10,14 @@
 //! stored under a three-level fanout path (`objects/<aa>/<bb>/<hash>`), so adding,
 //! removing or renaming one inside a leaf directory changes that directory - and
 //! nothing above it, once the 256 first-level directories are there. The pack
-//! directory is no better: a repack publishes a pack and removes the one it
-//! replaced, which is a change of the *file*, not of the directory it sits in.
+//! directory is no better: the records of a repository are in four directories
+//! (`objects/`, `symbols/`, `commits/` and `packs/`), a change to the set moves
+//! what is in several of them at once - a publication renames a pack in, a repack
+//! renames the set it built in and removes the loose files it collected - and none
+//! of the four says "the set changed": each says what is in it. The packs
+//! directory does answer for the packs it holds, which is what a lookup of one
+//! record is confirmed by ([`crate::pack::hashes`], [`crate::pack::contains`]); it is
+//! the set of records across every tree that no one directory answers for.
 //!
 //! So the record set carries its own version: a file of three numbers - the identity of
 //! the record set it describes (written when the file is made), how many changes have
@@ -170,6 +176,17 @@ impl Version {
     /// How many changes to this record set have been recorded.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// Whether an operation is counted as changing this record set right now.
+    ///
+    /// This is the count the version carries, without the lease probe [`Version::settled`]
+    /// makes: what it answers is whether this version is one a writer is between, which is
+    /// what a reader that wants to keep an answer computed at it has to know. A count whose
+    /// operation was killed reads the same as a live one; a reader that asks [`Version::settled`]
+    /// - every listing does - is what clears it.
+    pub(crate) fn moving(&self) -> bool {
+        self.moving > 0
     }
 
     /// Whether the record set this version names is standing still: no operation is

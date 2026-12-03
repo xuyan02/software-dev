@@ -13,9 +13,10 @@
 //!
 //! The listing of one repository content is therefore computed once and kept, keyed
 //! by a version of the repository that is cheap to read: the record set's own
-//! version ([`crate::records`], one small read - the trees a record lives in cannot
-//! answer it, because a record is added inside a fanout leaf directory and a repack
-//! changes a pack file in place) and, for a branch, the commit the branch names. A
+//! version ([`crate::records`], one small read - no one directory a record lives in
+//! can answer it, because a record is added inside a fanout leaf directory and a
+//! publication or a collection pass changes the record trees and the pack directory
+//! both) and, for a branch, the commit the branch names. A
 //! page of a listing is a slice of that answer, so reading `n` pages costs one walk
 //! and `n` slices, and the total cost of a transfer is back to O(records). A writer
 //! that changes the repository records the change, so the next listing is computed
@@ -77,10 +78,10 @@ impl ListingScope {
 ///
 /// The record set is content addressed and never changes in place - a record is
 /// written once under its own name - but the *set* of them changes with every
-/// publication, repack and collection pass, and none of the directories they live
-/// under says so: a record is added or removed inside a three-level fanout
-/// directory, and a repack publishes a pack and removes the one it replaced, which
-/// leaves the pack directory's stamp alone. The record set
+/// publication, repack and collection pass, and no one directory says so: a record
+/// is added or removed inside a three-level fanout directory, and a publication or a
+/// collection pass changes the packs directory and the trees of the records it moved
+/// together, so reading "what is there" is a walk of all of them. The record set
 /// therefore carries its own version, which every producer records ([`records`]),
 /// and reading it is one read of that file. For a branch the tip is part of it as well: the
 /// chain a branch listing names is the one that tip reaches, and a ref update is a

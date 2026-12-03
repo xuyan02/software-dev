@@ -269,7 +269,8 @@ fn refuses_a_protected_branch_without_the_admin_token() {
 /// A record written on its own becomes reachable only through a later, separate
 /// refs request. No lock can cover the window between the two, so a collection
 /// pass would delete the record inside it; the server therefore refuses to take
-/// records outside a push session.
+/// records outside a push session - and says which request would open one, in
+/// this transport's own syntax.
 #[test]
 fn refuses_a_record_written_outside_a_push_session() {
     let root = TempDir::new().unwrap();
@@ -277,7 +278,7 @@ fn refuses_a_record_written_outside_a_push_session() {
     let address = serve(&root);
 
     let relative = format!("objects/ab/cd/{}", "ab".repeat(32));
-    let status = request(
+    let (status, body) = request_with_body(
         address,
         "PUT",
         &format!("/project/files/{relative}"),
@@ -285,6 +286,15 @@ fn refuses_a_record_written_outside_a_push_session() {
     );
 
     assert_eq!(status, 400, "the server took a record outside a session");
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("record writes require a push session"),
+        "the refusal does not state the rule: {body:?}"
+    );
+    assert!(
+        body.contains("?push="),
+        "the refusal does not name the request that opens a session here: {body:?}"
+    );
     assert!(
         !repo.dir().join(&relative).exists(),
         "the refused record landed in the record tree"

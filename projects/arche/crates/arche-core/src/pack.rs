@@ -1113,8 +1113,10 @@ pub(crate) fn invalidate_pack(path: &Path) {
         cache.lock().expect("pack cache poisoned").remove(path);
     }
     // The set of packs the directory holds changed with it, so the entry that answers for
-    // that directory goes too: the stamp would say so on the next lookup, and dropping the
-    // entry here keeps a reader of this process from walking a set it has just changed.
+    // that directory goes too. What a reader of this process is shown is the set a lookup
+    // reads back, and a pack this process moved or removed is one it does not have to ask
+    // about: the record set's version says a set was changed ([`crate::records`]), and a
+    // pass that renames a pack records no change - only its own directory's stamp moves.
     if let Some(packs) = path.parent() {
         forget_pack_set(packs);
     }
@@ -1134,10 +1136,15 @@ pub(crate) fn cached_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The packs stored in one directory, and the state that directory was in when they were
-/// read.
+/// The packs stored in one directory, and the state it was in when they were read.
+///
+/// Two states, because neither of them is enough on its own: the record set's version
+/// ([`crate::records`]) is what every writer of this build moves when a pack arrives, is
+/// replaced or goes, and the directory's stamp is what a writer that records no version
+/// still changes.
 struct PackSet {
     stamp: PackStamp,
+    version: crate::records::Version,
     packs: Arc<Vec<Arc<PackIndex>>>,
 }
 
@@ -1146,18 +1153,28 @@ struct PackSet {
 /// A lookup of one record walks the packs of its repository ([`hashes`], [`contains`],
 /// [`find`]), and a transfer asks once per name it lists - so the walk may not begin with
 /// reading the directory. What is cached here is the set of packs itself, and not only the
-/// index of each one ([`PACK_CACHE`]): a lookup is then the directory's stamp and a binary
-/// search in each pack it holds, and the number of packs a lookup searches is what
-/// [`crate::repo::MAX_PACKS`] bounds.
+/// index of each one ([`PACK_CACHE`]): a lookup is then one read of the record set's
+/// version and a binary search in each pack it holds, and the number of packs a lookup
+/// searches is what [`crate::repo::MAX_PACKS`] bounds.
 ///
-/// The directory's stamp is what says whether the set is still the one stored. A pack is
-/// never written under the name it already has: a publication writes a temporary file and
-/// renames it into the directory ([`crate::util::write_atomic_with`]), a repack renames a
-/// pack to the name its records earn, and a collection pass removes the files it collected -
-/// and every one of those changes the directory whose stamp is compared here. A writer that
-/// rewrote a pack in place would leave this cache holding an index of the file it was
-/// before, which is why there is none: [`invalidate_pack`] is also what the pass that moves
-/// or removes a pack calls, and it drops the entry of the directory it changed.
+/// The record set's version is what says whether the set is still the one stored, because
+/// every way a pack appears, is replaced or goes is part of an operation on the record set:
+/// a publication and a collection pass record their change before the pack they write lands,
+/// and a set read before a change is therefore never kept for the version after it. That is
+/// the signal a set cannot be served stale across, and it is the one every writer of this
+/// build moves.
+///
+/// The directory's stamp is compared as well. It is the weaker of the two - a size and a
+/// modification time, and a filesystem's clock may put two changes in one tick - but it is
+/// what a writer that records no version still moves: a pack put into the directory by
+/// something this build did not run (an older binary, a collection pass of another version)
+/// changes the directory the same way a publication does, and a rename onto a name that is
+/// already there ([`crate::repo::Repository::publish_pack`], which is allowed to replace a
+/// file that holds this very record set) is a change of the directory and not only of the
+/// file. A writer that rewrote a pack in place would leave this cache holding an index of
+/// the file it was before, which is why there is none: [`invalidate_pack`] is also what the
+/// pass that moves or removes a pack calls, and it drops the entry of the directory it
+/// changed.
 static PACK_SETS: OnceLock<Mutex<HashMap<PathBuf, PackSet>>> = OnceLock::new();
 
 fn pack_sets() -> &'static Mutex<HashMap<PathBuf, PackSet>> {
@@ -1172,28 +1189,36 @@ fn pack_sets() -> &'static Mutex<HashMap<PathBuf, PackSet>> {
 /// descriptors: a set is an answer that can always be read from the directory again.
 const MAX_CACHED_PACK_SETS: usize = 64;
 
-/// The packs of the `packs` directory, read from it when it changed since they were read.
-fn pack_set(packs: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
-    let Some(stamp) = pack_stamp(packs)? else {
+/// The packs of the `packs` directory of `dir`, read from it when they changed since they
+/// were read.
+///
+/// `dir` is the directory of the record set the packs hold - the directory of the
+/// repository - and not the packs directory itself: what confirms the set is the record
+/// set's version, which is the file beside `packs` ([`crate::records::version`]).
+fn pack_set(dir: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
+    let packs = dir.join("packs");
+    let version = crate::records::version(dir);
+    let Some(stamp) = pack_stamp(&packs)? else {
         // No directory of packs: this repository holds no pack at all, and a set left
         // for this path from when it did has nothing to answer with.
-        forget_pack_set(packs);
+        forget_pack_set(&packs);
         return Ok(Arc::new(Vec::new()));
     };
     let cache = pack_sets();
     {
         let cache = cache.lock().expect("pack set cache poisoned");
-        if let Some(set) = cache.get(packs)
+        if let Some(set) = cache.get(&packs)
             && set.stamp == stamp
+            && set.version == version
         {
             return Ok(Arc::clone(&set.packs));
         }
     }
-    // The stamp is taken before the directory is read, so a pack that arrives while it is
-    // being read leaves a stamp that is not the one the next lookup finds: the set a
-    // lookup answers from is one whose directory has not changed since it was read.
+    // The version and the stamp are taken before the directory is read, so a pack that
+    // arrives while it is being read leaves a state that is not the one the next lookup
+    // finds: the set a lookup answers from is one that did not change while it was read.
     let mut read = Vec::new();
-    for entry in fs::read_dir(packs)? {
+    for entry in fs::read_dir(&packs)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
@@ -1205,22 +1230,34 @@ fn pack_set(packs: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
         }
     }
     #[cfg(test)]
-    count_pack_set_read(packs);
+    count_pack_set_read(&packs);
     let set = Arc::new(read);
+    // A set read while the record set was moving is one that may hold what the operation
+    // is publishing and may not, so it is served - what it names is what was there - but it
+    // is not kept: the change the operation records names the record set it is producing,
+    // not the one this set was read from. [`crate::listing`] drops an answer computed
+    // while an operation runs for the same reason.
+    let after = crate::records::version(dir);
+    let kept_for = (after == version && !after.moving()).then_some(after);
     let mut cache = cache.lock().expect("pack set cache poisoned");
-    if cache.len() >= MAX_CACHED_PACK_SETS {
-        cache.retain(|directory, _| directory.is_dir());
+    // Whatever is stored for this directory is the set of a state that is not this one.
+    cache.remove(&packs);
+    if let Some(version) = kept_for {
         if cache.len() >= MAX_CACHED_PACK_SETS {
-            cache.clear();
+            cache.retain(|directory, _| directory.is_dir());
+            if cache.len() >= MAX_CACHED_PACK_SETS {
+                cache.clear();
+            }
         }
+        cache.insert(
+            packs,
+            PackSet {
+                stamp,
+                version,
+                packs: Arc::clone(&set),
+            },
+        );
     }
-    cache.insert(
-        packs.to_path_buf(),
-        PackSet {
-            stamp,
-            packs: Arc::clone(&set),
-        },
-    );
     Ok(set)
 }
 
@@ -1236,7 +1273,7 @@ fn ask_the_packs_of<T>(
     dir: &Path,
     ask: impl Fn(&PackIndex) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    for index in pack_set(&dir.join("packs"))?.iter() {
+    for index in pack_set(dir)?.iter() {
         if let Some(answer) = ask(index)? {
             return Ok(Some(answer));
         }
@@ -1341,12 +1378,12 @@ pub fn stored_name(path: &Path) -> Result<Hash32> {
 /// so a caller that lists what a repository can serve - or asks whether a record
 /// is there - cannot stop at the loose files next to the packs.
 ///
-/// The packs themselves are read once for the state the directory is in ([`pack_set`]),
-/// so a listing that asks about every record of a repository does not walk the pack
-/// directory once per record.
+/// The packs themselves are read once for the state the record set is in, and not once
+/// per lookup: a listing that asks about every record of a repository does not walk the
+/// pack directory once per record.
 pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
     let mut hashes = Vec::new();
-    for index in pack_set(&dir.join("packs"))?.iter() {
+    for index in pack_set(dir)?.iter() {
         hashes.extend(
             index
                 .entries
@@ -1617,10 +1654,12 @@ mod tests {
         }
     }
 
-    /// A pack another process replaced is the one a lookup sees: a publication writes the
-    /// pack it built into a temporary file and renames it onto the name, which is a change
-    /// to the directory the set is confirmed by - the pack file itself is never written
-    /// under the name it already has.
+    /// A pack another process replaced is the one a lookup sees. This is the writer the
+    /// record set's version does not speak for - a binary that does not record a change -
+    /// and what catches it is the directory: a publication writes the pack it built into a
+    /// temporary file and renames it onto the name, which is a change of the directory the
+    /// set is confirmed by, and the pack file itself is never written under the name it
+    /// already has.
     #[test]
     fn cache_reloads_when_a_pack_is_replaced_by_another_process() {
         let dir = TempDir::new().unwrap();
@@ -1639,6 +1678,70 @@ mod tests {
         assert_eq!(
             find(dir.path(), PackKind::Commit, second.hash).unwrap(),
             Some(second.payload)
+        );
+    }
+
+    /// A change recorded on the record set is what a set is confirmed by, so a lookup reads
+    /// the packs again even when the packs directory has not changed: every writer of this
+    /// build records its change before the pack it writes lands, and a set kept across that
+    /// change would serve a repository state the writer has already left behind.
+    #[test]
+    fn a_change_recorded_on_the_record_set_is_seen_even_when_the_directory_is_not() {
+        let dir = TempDir::new().unwrap();
+        let written = record(PackKind::Object, b"object-one");
+        write_pack(&dir, &encode_indexed(std::slice::from_ref(&written)));
+        let packs = dir.path().join("packs");
+
+        let before = pack_set_reads(&packs);
+        assert!(contains(dir.path(), written.kind, written.hash).unwrap());
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            1,
+            "a lookup read the pack directory more than once"
+        );
+
+        crate::records::changed(dir.path()).unwrap();
+        assert!(contains(dir.path(), written.kind, written.hash).unwrap());
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            2,
+            "a change recorded on the record set did not re-read the packs"
+        );
+    }
+
+    /// A set read while an operation is changing the record set is served - it names what
+    /// was there when it was read - but it is not kept, because the change the operation
+    /// records names the record set it is producing and not the one this set was read from.
+    /// Once the operation ends, the set of the version it left is kept like any other.
+    #[test]
+    fn a_set_read_while_the_record_set_is_moving_is_served_but_not_kept() {
+        let dir = TempDir::new().unwrap();
+        let written = record(PackKind::Object, b"object-one");
+        write_pack(&dir, &encode_indexed(std::slice::from_ref(&written)));
+        let packs = dir.path().join("packs");
+
+        let operation = crate::records::Operation::new(dir.path());
+        operation.open();
+        operation.writing(|| Ok(())).unwrap();
+        let before = pack_set_reads(&packs);
+        for _ in 0..2 {
+            assert!(contains(dir.path(), written.kind, written.hash).unwrap());
+        }
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            2,
+            "a set read while an operation runs was kept"
+        );
+
+        operation.close();
+        let before = pack_set_reads(&packs);
+        for _ in 0..2 {
+            assert!(contains(dir.path(), written.kind, written.hash).unwrap());
+        }
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            1,
+            "the set of a record set standing still was not kept"
         );
     }
 

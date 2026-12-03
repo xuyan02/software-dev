@@ -21,6 +21,14 @@ use crate::push::{
 use crate::routes::RECORD_WRITES_NEED_A_SESSION;
 use crate::session::{PushSession, SessionFull};
 
+/// How a client of this transport opens a push session: the command line it sends
+/// (`run_stdio`'s `PUSH ` branch, [`PushSession::open`] behind it).
+///
+/// It is the stdio half of [`RECORD_WRITES_NEED_A_SESSION`]'s answer: the rule is one, the
+/// way to open a session is each transport's own, and this transport's is not HTTP's
+/// `?push=` query parameter.
+const SESSION_HINT: &str = "open one with PUSH";
+
 pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     let message = format!("{error:#}").replace(['\r', '\n'], " ");
     writeln!(output, "ERR {message}")?;
@@ -388,9 +396,14 @@ pub(crate) fn run_stdio(
             // session is made reachable by a later refs command, and no guard
             // covers the window between the two.
             let Some(open) = &session else {
-                // One sentence for one rule, shared with HTTP's `PUT files/<record>`
-                // ([`crate::routes::RECORD_WRITES_NEED_A_SESSION`]).
-                writeln!(output, "ERR {RECORD_WRITES_NEED_A_SESSION}")?;
+                // One rule for both transports, said in this transport's own words: the
+                // shared sentence is [`RECORD_WRITES_NEED_A_SESSION`], and what a client of
+                // stdio does about it is [`SESSION_HINT`] - HTTP's query parameter is not a
+                // request this transport understands.
+                writeln!(
+                    output,
+                    "ERR {RECORD_WRITES_NEED_A_SESSION} ({SESSION_HINT})"
+                )?;
                 output.flush()?;
                 continue;
             };

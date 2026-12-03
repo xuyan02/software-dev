@@ -171,9 +171,10 @@ fn sha256_of_the_rest(mut file: fs::File, mut hasher: Sha256) -> Result<Hash32> 
 /// that points at a record, so the damage shows up as "this object cannot be
 /// decoded" with no trace of where it came from.
 ///
-/// A pack is the one kind whose file name is not a hash of its current bytes -
-/// appending to a pack keeps its name - so for a pack the check is that it is a
-/// pack at all ([`crate::pack::check_file`]).
+/// A pack is the one kind whose file name is not a hash of its current bytes - a pack a
+/// version appended to keeps the name of the set it grew from, and a repack writes the
+/// records of a set it already holds - so for a pack the check is that it is a pack at
+/// all ([`crate::pack::check_file`]).
 ///
 /// It is asked wherever "this repository holds that name" has to be "this repository can serve
 /// that record": by the publication of an arrival ([`crate::repo::Repository::publish_incoming`],

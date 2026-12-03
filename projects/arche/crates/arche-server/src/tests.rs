@@ -226,6 +226,34 @@ fn two_uploads_do_not_share_a_staging_area() {
     assert_eq!(sessions.lock().len(), 2);
 }
 
+/// A record write outside a push session is refused with one rule and each transport's own
+/// way of opening a session: a client of stdio is told to send `PUSH`, not to add a query
+/// parameter its transport has nowhere to put - a client that did what the other transport's
+/// sentence said would never succeed.
+#[test]
+fn a_record_write_outside_a_session_names_how_this_transport_opens_one() {
+    let temp = TempDir::new().unwrap();
+    Repository::init(temp.path()).unwrap();
+
+    let answer = stdio_session(
+        temp.path(),
+        StdioIdentity::Client,
+        "PUT objects/aa/bb/cc 6\nsymbol\n",
+    );
+    assert!(
+        answer.contains(crate::routes::RECORD_WRITES_NEED_A_SESSION),
+        "the write was not refused with the shared rule: {answer:?}"
+    );
+    assert!(
+        answer.contains("PUSH"),
+        "the answer does not say how a stdio client opens a session: {answer:?}"
+    );
+    assert!(
+        !answer.contains("?push="),
+        "the answer names a request this transport does not have: {answer:?}"
+    );
+}
+
 /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
 /// and that is the transport the server used to leave unjudged, so a client that
 /// presents no admin identity must not be able to move `main` - while a session the
