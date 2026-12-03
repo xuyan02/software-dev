@@ -305,7 +305,7 @@ pub(crate) fn discard(dir: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -332,26 +332,33 @@ mod tests {
     /// 500 ms, once, so a run that never overlapped fails as "not covered" instead of waiting),
     /// and the count is the evidence that the two sides met rather than ran one after the
     /// other.
+    ///
+    /// What "a whole sweep inside one hold" is, is said by a number: the holder publishes the
+    /// number of the round whose lease it holds (0 while it holds none), and a sweep counts
+    /// itself only when it reads the same non-zero round before and after its own run. Every
+    /// round has its own number and each is published once, so a sweep that reads one number on
+    /// both sides cannot have left that hold in between - which is the one thing a flag that
+    /// every round sets and clears cannot say.
     #[test]
     fn a_sweep_never_collects_the_area_of_a_live_session() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
         let rounds = 400;
-        // Set while this thread holds the lease of the round it is in: a sweep that sees it set
-        // on both sides of its own run swept a directory in which a live session had published
-        // its lease, which is the state the rule is about.
-        let held = Arc::new(AtomicBool::new(false));
-        // Sweeps that ran from end to end while a lease was held: the overlap this test claims.
+        // The round whose lease this thread holds, 0 while it holds none: a sweep that reads
+        // the same non-zero round on both sides of its own run swept a directory in which that
+        // one lease was held from end to end, which is the state the rule is about.
+        let holding = Arc::new(AtomicUsize::new(0));
+        // Sweeps that ran from end to end inside one hold: the overlap this test claims.
         let swept = Arc::new(AtomicUsize::new(0));
         let mut racers = Racers::new();
         {
             let dir = dir.clone();
-            let held = Arc::clone(&held);
+            let holding = Arc::clone(&holding);
             let swept = Arc::clone(&swept);
             racers.spawn("a sweep", move || {
-                let asked_while_held = held.load(Ordering::SeqCst);
+                let held_at_start = holding.load(Ordering::SeqCst);
                 sweep(&dir);
-                if asked_while_held && held.load(Ordering::SeqCst) {
+                if held_at_start != 0 && holding.load(Ordering::SeqCst) == held_at_start {
                     swept.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
@@ -363,12 +370,12 @@ mod tests {
         // covered" below instead of passing over rounds that swept nothing.
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut met = false;
-        for _ in 0..rounds {
+        for round in 1..=rounds {
             let id = unique_session_id(TRANSFER_SESSION_PREFIX);
             let lease = try_lease(&dir, &id)
                 .unwrap()
                 .expect("a name of this process's own was not leased");
-            held.store(true, Ordering::SeqCst);
+            holding.store(round, Ordering::SeqCst);
             if !met && Instant::now() < deadline {
                 while swept.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
                     thread::yield_now();
@@ -389,7 +396,7 @@ mod tests {
                 incoming_path(&dir, &id).unwrap().is_dir(),
                 "a sweep collected the area of a live session"
             );
-            held.store(false, Ordering::SeqCst);
+            holding.store(0, Ordering::SeqCst);
             drop(lease);
         }
         let failures = racers.finish();
