@@ -1442,6 +1442,48 @@ fn a_repository_name_that_is_not_one_path_segment_is_refused() {
     assert!(root.path().join("project").join(".arche").is_dir());
 }
 
+/// Creating a name that is already taken is the request's answer, not this server's failure.
+///
+/// `POST /repos` answers what `arche init` answers - `already exists` - for every name it
+/// may not fill: a repository, a claim another initialisation is filling right now, and a
+/// path that is not a directory. A `500` for that is indistinguishable from a server fault,
+/// so a creation retried after a lost answer, a preparation step run twice and two peers
+/// creating the same name all read the wrong thing: one says "broken", the other says
+/// "busy", and neither says "this name is taken".
+#[test]
+fn creating_a_repository_name_that_is_taken_is_a_conflict() {
+    let root = TempDir::new().unwrap();
+    let address = serve(&root);
+
+    let (status, _) = request_with_body(address, "POST", "/repos?name=project", b"");
+    assert_eq!(status, 201, "a fresh name was refused");
+
+    // The second creation is the same request as the first: the name is taken, and the
+    // repository behind it is the one the first created.
+    let (status, body) = request_with_body(address, "POST", "/repos?name=project", b"");
+    assert_eq!(
+        status,
+        409,
+        "creating a taken name was not answered as a conflict: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("already exists"),
+        "the answer did not say the name is taken: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        Repository::open(root.path().join("project")).is_ok(),
+        "the repository the first creation published was disturbed by the second"
+    );
+    // What the listing names is still one repository, and it is one a request can read.
+    let (status, listing) = request_with_body(address, "GET", "/repos", b"");
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&listing), "project");
+    let (status, _) = request_with_body(address, "GET", "/project/refs", b"");
+    assert_eq!(status, 200);
+}
+
 /// A repository name in the request path is a path segment and one line of the listing, so
 /// a name this server would not create is not one it addresses: the request is refused
 /// before it becomes a path, and it is refused as the request's fault. A `500` there is

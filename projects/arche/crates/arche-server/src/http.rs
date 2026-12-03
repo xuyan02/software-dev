@@ -14,7 +14,7 @@ use arche_core::pack::decode_bundle;
 use arche_core::protocol::{
     BRANCH_NOT_FOUND, decode_query_value, valid_record_path, validate_repository_name,
 };
-use arche_core::{Repository, is_unfinished_initialisation};
+use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
 
 use crate::answers::{
     ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_body,
@@ -685,8 +685,14 @@ pub(crate) fn route(
             if let Err(error) = validate_repository_name(&name) {
                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
             }
-            Repository::init_with_source(context.root.join(&name), source.as_deref())?;
-            Ok(("201 Created", Vec::new()))
+            // A name that is already taken - by a repository, by a claim another
+            // initialisation is filling right now, or by a `.arche` that is not a directory
+            // - is the request's own answer, not this server's failure; [`repos_answer`]
+            // says which of the two a failure is by its type, not by its text.
+            match Repository::init_with_source(context.root.join(&name), source.as_deref()) {
+                Ok(_) => Ok(("201 Created", Vec::new())),
+                Err(error) => Ok(repos_answer(&error)),
+            }
         }
         (method, _, _) => {
             let repo = Repository::open(context.root.join(repo))?;
@@ -931,6 +937,31 @@ pub(crate) fn push_id(path: &str) -> Option<String> {
 pub(crate) fn session_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
     let status = if error.downcast_ref::<TooManySessions>().is_some() {
         "503 Service Unavailable"
+    } else {
+        "500 Internal Server Error"
+    };
+    (status, format!("{error:#}").into_bytes())
+}
+
+/// The answer to a request that asked for a repository to be created.
+///
+/// `POST /repos` creates a directory under the root, and what it can fail on is two kinds
+/// of thing. A name that is already taken is the request's own answer: a repository, a
+/// claim another initialisation is filling right now, and a `.arche` that is not a directory
+/// are one `AlreadyExists` ([`Repository::init_with_source`]), and `409 Conflict` says
+/// exactly that - the client can tell "this name is taken, so the repository I meant is
+/// there" from "the server is broken", which is what a `500` says. A creation retried
+/// after a lost answer, a preparation step run twice, and two peers creating the same name
+/// at once all land on this answer instead of on a `500` that leaves them no way to tell
+/// the two apart.
+///
+/// Everything else is this server's failure and stays `500 Internal Server Error`: the
+/// root or the directory cannot be created, the skeleton or the bootstrap commit cannot be
+/// written, and the claim cannot be asked about at all. Which of the two it is decided by
+/// the error type, not by its text, like [`session_answer`] and [`staging_answer`].
+pub(crate) fn repos_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
+    let status = if error.downcast_ref::<AlreadyExists>().is_some() {
+        "409 Conflict"
     } else {
         "500 Internal Server Error"
     };

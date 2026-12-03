@@ -97,3 +97,28 @@ fn a_local_push_is_seen_by_the_listing_computed_before_it() {
         "the push dropped a name the remote holds"
     );
 }
+
+/// A push that runs into a busy server is sent again, bundle and all: the `503` is written
+/// before the server reads the request - no free connection slot, the body budget full, a
+/// full session table - so nothing of the push was done, and the bundle has to still be
+/// there to send. A client that only re-sent the request line would push an empty bundle
+/// the second time, which is why this is a body and not just a status.
+#[test]
+fn a_push_to_a_busy_server_is_sent_again() {
+    let (address, requests) = busy_remote(2);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", false).unwrap();
+
+    arche_client::push(&repo, false).unwrap();
+
+    // Two `503`s, the push that was taken, and the comments that follow it.
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "the push was not sent again with its bundle"
+    );
+}

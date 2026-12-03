@@ -1600,3 +1600,101 @@ pub fn naming_refs_remote(
         refs_reads,
     }
 }
+
+/// A remote that answers `503 Service Unavailable` to its first `busy` requests and then
+/// serves a fetch or takes a push whole.
+///
+/// `503` is what `arche serve` answers for the three states that are about the server and
+/// not about the request - every connection slot in use, the per-process body budget full,
+/// the push-session table full - and each of those answers is written before the request is
+/// served. A client that treats it as a failed transfer therefore reports a busy server as
+/// a broken one, and a caller has no way to tell the two apart; this is the server that
+/// says "busy, try again" so a test can see what the client does with it.
+///
+/// The count is the requests that arrived, which for one client is the requests it sent.
+pub fn busy_remote(busy: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listing = format!("{}\n", served_record());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let listing = listing.clone();
+            let served = counter.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                // The body is read whether or not the request is served: a `503` here is an
+                // answer to a request the server did not read, and a client that sends the
+                // same bytes again is what this stub then takes.
+                let mut body = vec![0u8; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                if served < busy {
+                    let answer = b"too many connections";
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        answer.len()
+                    );
+                    let _ = stream.write_all(answer);
+                    return;
+                }
+                let mut words = request_line.split_whitespace();
+                let method = words.next().unwrap_or_default();
+                let path = words.next().unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, answer): (&str, Vec<u8>) =
+                    if method == "POST" && route.ends_with("/push") {
+                        // A bundle is what a push is: an empty one is a request a client that did
+                        // not keep its body would send, and this stub refuses it so a test can see
+                        // that the push sent again carried its bytes.
+                        if body.is_empty() {
+                            ("400 Bad Request", b"an empty bundle".to_vec())
+                        } else {
+                            ("200 OK", Vec::new())
+                        }
+                    } else if method == "PUT" && route.ends_with("/comments") {
+                        // The server's answer is the table after the merge, which for a client
+                        // that sent its whole table is that table.
+                        ("200 OK", body)
+                    } else if route.ends_with("/refs") {
+                        ("200 OK", Vec::new())
+                    } else if route.ends_with("/files") {
+                        ("200 OK", listing.into_bytes())
+                    } else if route.contains("/files/") {
+                        ("200 OK", SERVED_TEXT.as_bytes().to_vec())
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    answer.len()
+                );
+                let _ = stream.write_all(&answer);
+            });
+        }
+    });
+    (address, requests)
+}

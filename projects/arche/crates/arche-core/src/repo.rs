@@ -345,6 +345,41 @@ pub struct Repository {
     _use_of_the_directory: Option<Arc<crate::lifecycle::UseOfADirectory>>,
 }
 
+/// The `.arche` an initialisation was asked for is already there.
+///
+/// This is the one failure of [`Repository::init_with_source`] that belongs to the request
+/// rather than to the machine it ran on: a directory that already holds a repository, a
+/// claim another initialisation is filling right now, and a `.arche` that is not a directory
+/// at all are all `Ok(None)` from [`Repository::init_claiming`], and to a caller they are the
+/// same answer - this name is taken and this call may not fill it.
+///
+/// It is a type because a caller that answers requests has to tell that answer apart from
+/// the rest: `arche serve` answers `POST /repos` from it, and "the name is taken" is the
+/// request's answer (`409 Conflict`) while a directory that cannot be created, a skeleton
+/// that cannot be written or a claim that cannot be asked about are the server's (`500`) -
+/// the same split `ProtectedBranch` and `TooManySessions` give the push and session routes.
+/// The message is the one `arche init` has always printed, so nothing a caller reads changes.
+#[derive(Debug)]
+pub struct AlreadyExists {
+    /// The `.arche` directory the caller asked for.
+    dir: PathBuf,
+}
+
+impl AlreadyExists {
+    /// The `.arche` directory the request could not have.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl std::fmt::Display for AlreadyExists {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} already exists", self.dir.display())
+    }
+}
+
+impl std::error::Error for AlreadyExists {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFieldKind {
     Text,
@@ -1137,10 +1172,18 @@ impl Repository {
         Self::init_with_source(path, None)
     }
 
+    /// Initialise a repository at `path` with `source_url` as the source it records.
+    ///
+    /// The one answer that is the caller's rather than this machine's - the directory is
+    /// not one this call may fill - is [`AlreadyExists`], so a caller that answers requests
+    /// can tell it from a directory that could not be written; see that type.
     pub fn init_with_source(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Self> {
         match Self::init_claiming(path.as_ref(), source_url)? {
             Some(repo) => Ok(repo),
-            None => bail!("{} already exists", path.as_ref().join(ARCHE_DIR).display()),
+            None => Err(AlreadyExists {
+                dir: path.as_ref().join(ARCHE_DIR),
+            }
+            .into()),
         }
     }
 

@@ -3,20 +3,136 @@
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
 use arche_core::protocol::{BRANCH_NOT_FOUND, listing_cursor, validate_branch_name};
 use arche_core::{CommitHash, Repository};
 
+/// How many times one request is sent when the server answers `503 Service Unavailable`.
+///
+/// `arche serve` answers `503` for the three states that are about the process and not
+/// about the request ([`ServerBusy`]): every connection slot is in use, the per-process
+/// body budget is full, and the push-session table is full. Each of them ends by itself
+/// when the work in flight ends, and each of them answers before the request is served -
+/// the connection slot before the request is read, the body budget before its body is
+/// taken, the session table before a session is opened - so a `503` is the server saying
+/// that nothing of this request was done and that it can be sent again unchanged. That is
+/// what this does, and it is the answer the server documents on all three
+/// (`refuse_connection`, `MAX_IN_FLIGHT_BODIES` and `TooManySessions` all say "busy, try
+/// again").
+const BUSY_ATTEMPTS: usize = 5;
+
+/// How long the client waits before the first of those attempts, doubled for each further
+/// one: the five attempts are spread over about three seconds.
+///
+/// The wait is what gives the server the moment it asked for - a slot frees when the
+/// request that holds it ends, and a push session frees when its upload is published or
+/// goes idle - and it is bounded because the caller asked for one transfer, not for a
+/// client that waits for the server as long as the server likes.
+const BUSY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// The `503` a server still answers after every attempt this client makes.
+///
+/// It is a type rather than the status message because the two are different answers: a
+/// `500` is the server failing, and this is the server being busy with normal work and
+/// asking to be tried again ([`BUSY_ATTEMPTS`]). The server's own text - `too many
+/// connections`, `more than … bytes of request body in flight`, `too many push sessions` -
+/// is kept in the message, because it is the only thing that says which of the three it
+/// was.
+#[derive(Debug)]
+pub(crate) struct ServerBusy {
+    /// What the request was for, worded as the messages of this file name it.
+    what: String,
+    /// What the server said was busy, if it answered with anything usable.
+    answer: String,
+    /// How many times the request was sent.
+    attempts: usize,
+}
+
+impl std::fmt::Display for ServerBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: the server was busy", self.what)?;
+        if !self.answer.is_empty() {
+            write!(formatter, " ({})", self.answer)?;
+        }
+        // The command, not this client, is what can wait longer: an `arche fetch` or
+        // `arche push` that ran into a busy server is one a caller - a person, or the
+        // step that prepared a workspace - runs again.
+        write!(
+            formatter,
+            "; it answered HTTP 503 to all {} attempts and is asking to be tried again - run \
+             the command again",
+            self.attempts
+        )
+    }
+}
+
+impl std::error::Error for ServerBusy {}
+
+/// Send one request, sending it again while the server answers that it is busy.
+///
+/// `what` names the request in the errors, the way every message of this file does. The
+/// request is cloned before each send ([`reqwest::blocking::RequestBuilder::try_clone`]),
+/// because a `503` may be the answer to a request the server never read: the bytes have to
+/// still be here to send them again. Every body sent from this file is a byte vector, which
+/// the clone shares instead of copying; a request whose body cannot be made again is sent
+/// once, and its `503` is returned as it came so that the caller reports it like any other
+/// failed status.
+fn send_with_busy_retry(
+    mut request: reqwest::blocking::RequestBuilder,
+    what: &str,
+) -> Result<reqwest::blocking::Response> {
+    let mut attempts = 1;
+    let mut backoff = BUSY_BACKOFF;
+    loop {
+        // Taken before the send: what came back may say that this request was never
+        // served, and the clone is then what sends it again.
+        let retry = request.try_clone();
+        let response = request
+            .send()
+            .with_context(|| format!("{what}: send the request"))?;
+        if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(response);
+        }
+        // A body that cannot be made again is a request this cannot send a second time;
+        // every body sent from this file is bytes, so what is left here is the caller
+        // reporting the `503` it was given.
+        let Some(retry) = retry else {
+            return Ok(response);
+        };
+        if attempts == BUSY_ATTEMPTS {
+            let answer = read_http_text(response, MAX_ERROR_BODY, what)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            return Err(ServerBusy {
+                what: what.to_owned(),
+                answer,
+                attempts,
+            }
+            .into());
+        }
+        // The answer is of no use and its connection is closed by the server; what the
+        // client must not do is keep waiting while it holds one.
+        drop(response);
+        thread::sleep(backoff);
+        backoff *= 2;
+        attempts += 1;
+        request = retry;
+    }
+}
+
 pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     let bundle = build_push_bundle(repo, force)?;
     let body = encode_bundle(&bundle);
     let base = url.trim_end_matches('/');
-    let response = http_client()
-        .post(format!("{base}/push"))
-        .body(body)
-        .send()?;
+    let response = send_with_busy_retry(
+        http_client().post(format!("{base}/push")).body(body),
+        "push",
+    )?;
     if !response.status().is_success() {
         let status = response.status();
         // The body of a failed push is the other end's text, kept only for the message
@@ -31,10 +147,12 @@ pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()>
     // this bundle's `new` - including when the comments below fail, which says nothing
     // about the branch ([`record_pushed_refs`]).
     record_pushed_refs(repo, &bundle)?;
-    let comments = http_client()
-        .put(format!("{base}/comments"))
-        .body(repo.export_comments()?)
-        .send()?;
+    let comments = send_with_busy_retry(
+        http_client()
+            .put(format!("{base}/comments"))
+            .body(repo.export_comments()?),
+        "push comments",
+    )?;
     if !comments.status().is_success() {
         bail!("push comments: HTTP {}", comments.status());
     }
@@ -66,7 +184,8 @@ fn http_record_listing(
     after: Option<&str>,
 ) -> Result<RecordListing> {
     let Some(branch) = branch else {
-        let response = client.get(listing_path(base, None, after)).send()?;
+        let response =
+            send_with_busy_retry(client.get(listing_path(base, None, after)), "fetch files")?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
@@ -77,7 +196,10 @@ fn http_record_listing(
             scoped: false,
         });
     };
-    let response = client.get(listing_path(base, Some(branch), after)).send()?;
+    let response = send_with_busy_retry(
+        client.get(listing_path(base, Some(branch), after)),
+        "fetch files",
+    )?;
     if response.status().is_success() {
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
@@ -96,7 +218,7 @@ fn http_record_listing(
         // The server does not know `?branch=` at all: it answers the path as
         // unknown, without a body. Older than branch-scoped listing, and older
         // than paged listing as well - the whole listing is what it answers.
-        let response = client.get(format!("{base}/files")).send()?;
+        let response = send_with_busy_retry(client.get(format!("{base}/files")), "fetch files")?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
@@ -138,10 +260,10 @@ impl Transport for HttpTransport {
 
     fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
         let what = format!("fetch {relative}");
-        let response = self
-            .client
-            .get(format!("{}/files/{relative}", self.base))
-            .send()?;
+        let response = send_with_busy_retry(
+            self.client.get(format!("{}/files/{relative}", self.base)),
+            &what,
+        )?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -156,7 +278,10 @@ impl Transport for HttpTransport {
     }
 
     fn comments(&mut self) -> Result<Option<Vec<u8>>> {
-        let response = self.client.get(format!("{}/comments", self.base)).send()?;
+        let response = send_with_busy_retry(
+            self.client.get(format!("{}/comments", self.base)),
+            "fetch comments",
+        )?;
         if response.status().is_success() {
             Ok(Some(read_http_body(response, "fetch comments")?))
         } else if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -179,7 +304,8 @@ pub(crate) fn http_fetch(
 
 fn http_source(url: &str) -> Result<Option<String>> {
     let base = url.trim_end_matches('/');
-    let response = http_client().get(format!("{base}/source")).send()?;
+    let response =
+        send_with_busy_retry(http_client().get(format!("{base}/source")), "fetch source")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -207,7 +333,7 @@ fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
 
 fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
     let base = url.trim_end_matches('/');
-    let response = http_client().get(format!("{base}/refs")).send()?;
+    let response = send_with_busy_retry(http_client().get(format!("{base}/refs")), "fetch refs")?;
     if !response.status().is_success() {
         bail!("fetch refs: HTTP {}", response.status());
     }

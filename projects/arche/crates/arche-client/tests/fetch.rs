@@ -1374,3 +1374,57 @@ fn a_local_fetch_is_seen_by_the_listing_computed_before_it() {
         "the transfer dropped a name the repository holds"
     );
 }
+
+/// A `503` is the server saying it is busy with normal work, not that the transfer failed:
+/// every connection slot in use, the process's body budget full, or the push-session table
+/// full is a state that ends by itself, and the server says so on each of them. The client's
+/// answer is the one the server asks for - send the request again - so a fetch that runs into
+/// a busy server still finishes.
+#[test]
+fn a_fetch_that_runs_into_a_busy_server_is_tried_again() {
+    let (address, requests) = busy_remote(2);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert!(
+        requests.load(Ordering::SeqCst) > 2,
+        "the transfer did not send the requests the server answered as busy again"
+    );
+    let relative = served_record();
+    let hash = arche_core::Hash32::from_hex(relative.rsplit('/').next().unwrap()).unwrap();
+    assert!(
+        repo.has_record(arche_core::pack::PackKind::Symbol, hash)
+            .unwrap(),
+        "the request that was answered as busy left the record behind"
+    );
+}
+
+/// A server that stays busy is not a server that broke: after the retries are used up the
+/// error says which it was - the busy answer, its text, and the fact that the command is one
+/// to run again - instead of a status the caller can only read as a failure.
+#[test]
+fn a_server_that_stays_busy_says_so() {
+    let (address, _) = busy_remote(usize::MAX / 2);
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+
+    let error = arche_client::fetch(&repo)
+        .expect_err("a server that stayed busy was reported as a success");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("busy"),
+        "the error did not say the server was busy: {message}"
+    );
+    assert!(
+        message.contains("too many connections"),
+        "the error dropped the server's own answer: {message}"
+    );
+    assert!(
+        message.contains("run the command again"),
+        "the error did not say the command is one to run again: {message}"
+    );
+}

@@ -55,6 +55,6 @@ pub use protocol::{
     valid_record_path, valid_ref_name, validate_branch_name, write_ref_file,
 };
 pub use refs::{ObjectRef, ObjectRefList, StringRef, StringRefList};
-pub use repo::{Collected, DocFieldKind, Repository};
+pub use repo::{AlreadyExists, Collected, DocFieldKind, Repository};
 pub use source::{SourcePath, SourceSpan};
 pub use store::{LooseObjectStore, Store};

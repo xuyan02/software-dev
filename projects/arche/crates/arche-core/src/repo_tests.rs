@@ -180,11 +180,35 @@ fn a_claim_on_a_directory_that_holds_a_repository_is_not_the_one_that_makes_it()
         repo.current_branch().unwrap()
     );
 
-    // `init_with_source` keeps answering the same way for its callers.
+    // `init_with_source` keeps answering the same way for its callers, and it answers with
+    // the type a caller that serves requests needs: "the name is taken" is the request's
+    // answer, and a directory that could not be written is not one.
     let error = Repository::init(temp.path()).unwrap_err();
     assert!(
         format!("{error:#}").contains("already exists"),
         "a second init failed for another reason: {error:#}"
+    );
+    let occupies = error
+        .downcast_ref::<AlreadyExists>()
+        .unwrap_or_else(|| panic!("a taken name was not answered as `AlreadyExists`: {error:#}"));
+    assert_eq!(occupies.dir(), temp.path().join(ARCHE_DIR));
+}
+
+/// The two failures an initialisation can answer are told apart, because a caller that
+/// serves requests answers them differently: a name that is taken is `AlreadyExists` (the
+/// request's answer), and a directory that cannot be built is the machine's (the server's
+/// failure). Reported as one, a creation retried after a lost answer could only read a
+/// `500` - "the server is broken" - about a name that is simply already there.
+#[test]
+fn a_failed_build_is_not_a_taken_name() {
+    let temp = TempDir::new().unwrap();
+    // A directory where the build publishes `index`: the claim is this call's, and the
+    // build fails after it, which is the machine's answer and not one about the name.
+    fs::create_dir_all(temp.path().join(ARCHE_DIR).join("index")).unwrap();
+    let error = Repository::init(temp.path()).unwrap_err();
+    assert!(
+        error.downcast_ref::<AlreadyExists>().is_none(),
+        "a build that could not finish was answered as a taken name: {error:#}"
     );
 }
 

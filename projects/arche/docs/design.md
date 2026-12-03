@@ -1698,7 +1698,13 @@ Unavailable`：那是这个进程此刻的状态，会在某个上传被发布�
 非 ASCII 字符的名字在 query 里照写、在路径里写成 `%20` / `%3F` / `%23` / UTF-8 百分号编码，两侧
 指向同一个仓库——不这样，`/a%20b/refs` 会被读成仓库 `a`，静默地读写另一个仓库。解码后仍不是一个
 路径段（`/`、`..`、控制字符）或百分号编码本身不合法时回 `400`：那是请求的错，客户端才不会把
-「这个名字不行」读成「服务端坏了」。`GET /repos` 反过来只列出能读的目录：名字不是一个路径段的
+「这个名字不行」读成「服务端坏了」。**名字已经被占用**时回 `409 Conflict`，而不是 `500`：已经是一个
+仓库、另一个初始化正在填这个目录、或 `.arche` 根本不是目录，都是 `AlreadyExists`
+（`Repository::init_with_source` 的应答），是请求层的答案——幂等创建（一次丢了应答的重试、准备阶段再
+跑一次、两个客户端同时建同一个名字）据此能读出「名字被占，那个仓库已经在那儿」，而不是一个只能当终局
+错误的 `500`；建不出目录、骨架或 bootstrap 提交写不进去这类才是服务端的失败，仍然是 `500`。两者由
+错误类型区分，不靠错误文本（与 `staging_answer` / `push_answer` / `session_answer` 同一条规则）。
+`GET /repos` 反过来只列出能读的目录：名字不是一个路径段的
 不列，名字不能无损转成 UTF-8 的不列（路径段解码到 UTF-8，这种名字没有任何请求能拼出来），被终止
 的 `arche init` / `arche clone` 留下的未完成初始化（`.arche` 里还有 `init.lock`，
 `Repository::open` 会拒绝）也不列——列举出来的名字必须都能用，否则列表里的仓库每个请求都失败。
@@ -2032,6 +2038,19 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 问的是分支 `a&b`，服务端解码后再与仓库里的分支比较（`encode_query_value` /
 `decode_query_value`，`?push=`、`POST /repos?name=&source=` 同规则）。游标是服务端
 自己列出的记录名（只有十六进制与 `/`），按原样回传，所以不编码它的对端仍然可用。
+
+服务端为「此刻忙、请求本身没问题」给出的 `503` 在客户端有消费方。三个来源都是服务端的状态并且都在
+请求被服务**之前**写答案：没有空闲连接槽（`refuse_connection`，请求还没读）、进程 body 预算满
+（`MAX_IN_FLIGHT_BODIES`，body 还没取）、push 会话表满（`TooManySessions`，会话还没开）。所以一个
+`503` 等于「这个请求什么都没做，可以原样再发一次」，`arche-client` 的 HTTP 传输就按这句话做：同一个
+请求有界重试（`BUSY_ATTEMPTS` = 5 次，间隔 200 ms 起每次加倍，合共约 3 秒），每次发送前用
+`RequestBuilder::try_clone` 留下副本——一次 `POST /push` 的 bundle 与 `PUT /comments` 的整张表都是字节
+向量，克隆只多一次引用，不会复制内容。重试用尽时给出的是 `ServerBusy`（`push: the server was busy
+(too many connections); it answered HTTP 503 to all 5 attempts and is asking to be tried again - run the
+command again`）：它把「忙，可以再跑一次」与「坏了」分开，因为下游（Foundry 的准备/提交阶段）唯一能做的
+就是重跑这条命令。没有这一步的话，一次 `arche fetch` / `arche push` 在服务端处于上述容量状态时整次
+失败，而服务端给出的语义是「过一会儿再来」——`FetchStaging` 被丢弃、已取到的记录下次重取，`push` 直接
+报一个和故障分不开的错误。
 
 ### 14.3 PUSH2
 
