@@ -276,7 +276,12 @@ impl GitMergeRequestRepository for PostgresStore {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
-            "update git_merge_requests set base_commit = $3, head_commit = $4, updated_at = $5 \
+            // An approval names the head it approved. Moving the head forward without
+            // clearing it let the new commits through unreviewed: `merge`/`deliver_merge`
+            // only check that `approved_by` is set.
+            "update git_merge_requests set base_commit = $3, head_commit = $4, updated_at = $5, \
+             approved_by = case when head_commit = $4 then approved_by else null end, \
+             approved_at = case when head_commit = $4 then approved_at else null end \
              where project_id = $1 and id = $2 and status = 'open'",
         )
         .bind(project_id)

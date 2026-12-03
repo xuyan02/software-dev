@@ -16,18 +16,34 @@ impl MergeRequestRepository for InMemoryStore {
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
+        // Everything is checked before anything is written: the task, its actors and its
+        // `TaskCreated` event used to be stored first, so a rejected merge request left a
+        // task without a request behind - and `MemoryTasks::insert` refuses the same task id
+        // a second time, so the flow could never be completed.
+        {
+            let requests = self.merge_requests.read().expect("lock poisoned");
+            if requests.contains_key(&merge_request.id) {
+                return Err(RepoError::Duplicate(format!(
+                    "merge request {}",
+                    merge_request.id
+                )));
+            }
+            if requests
+                .values()
+                .any(|existing| existing.task_id == task.id)
+            {
+                return Err(RepoError::Duplicate(format!(
+                    "merge request for task {}",
+                    task.id
+                )));
+            }
+        }
         {
             let mut tasks = self.tasks.write().expect("lock poisoned");
             tasks.insert(task, &[], events)?;
             tasks.insert_actors(actors)?;
         }
         let mut requests = self.merge_requests.write().expect("lock poisoned");
-        if requests.contains_key(&merge_request.id) {
-            return Err(RepoError::Duplicate(format!(
-                "merge request {}",
-                merge_request.id
-            )));
-        }
         requests.insert(merge_request.id, merge_request.clone());
         Ok(())
     }

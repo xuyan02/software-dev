@@ -319,8 +319,8 @@ services/* → 组合根
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# 或
-cargo xtask check
+# 或（同一个门禁，经仓库自带的任务运行器）
+cargo run -p xtask -- check
 ```
 
 ## 文档

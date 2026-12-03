@@ -122,6 +122,13 @@ pub enum TriggerSchedule {
     },
 }
 
+/// The largest `every:<minutes>` interval a schedule may carry.
+///
+/// One year: long enough for any real polling cadence, and small enough that the
+/// interval is representable as a `time::Duration` and that "now + interval" stays
+/// inside `OffsetDateTime`'s range.
+pub const MAX_EVERY_MINUTES: u64 = 525_600;
+
 impl TriggerSchedule {
     pub fn parse(value: &str) -> Result<Self, TriggerError> {
         let value = value.trim();
@@ -139,6 +146,16 @@ impl TriggerSchedule {
                 return Err(TriggerError(vec![
                     "interval must be at least one minute".to_string(),
                 ]));
+            }
+            // The interval is multiplied into a `time::Duration` and added to "now", so a
+            // value near `u64::MAX` was turned into a negative `i64` (a `next_run_at` in
+            // the past means the scheduler runs it on every sweep) or made the addition
+            // overflow, which panics inside the create/update request. The schedule text
+            // comes from the caller, so the bound belongs here.
+            if minutes > MAX_EVERY_MINUTES {
+                return Err(TriggerError(vec![format!(
+                    "interval of {minutes} minutes exceeds the maximum of {MAX_EVERY_MINUTES}"
+                )]));
             }
             return Ok(Self::EveryMinutes(minutes));
         }
@@ -165,7 +182,22 @@ impl TriggerSchedule {
         Ok(match self {
             Self::Manual => None,
             Self::Continuous => Some(now),
-            Self::EveryMinutes(minutes) => Some(now + time::Duration::minutes(*minutes as i64)),
+            Self::EveryMinutes(minutes) => {
+                // `as i64` silently wrapped a value above `i64::MAX` into a negative
+                // interval, and `now + Duration` panics when the result is out of range:
+                // both made the schedule arithmetic a place a caller's text could abort
+                // the request instead of being refused.
+                let minutes = i64::try_from(*minutes).map_err(|_| {
+                    TriggerError(vec![format!("interval of {minutes} minutes is out of range")])
+                })?;
+                let seconds = minutes.checked_mul(60).ok_or_else(|| {
+                    TriggerError(vec![format!("interval of {minutes} minutes is out of range")])
+                })?;
+                let duration = time::Duration::seconds(seconds);
+                Some(now.checked_add(duration).ok_or_else(|| {
+                    TriggerError(vec!["the next run would be out of range".to_string()])
+                })?)
+            }
             Self::DailyAt { hour, minute } => {
                 let time = time::Time::from_hms(*hour, *minute, 0)
                     .map_err(|error| TriggerError(vec![error.to_string()]))?;

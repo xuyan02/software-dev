@@ -100,6 +100,12 @@ impl GitMergeRequestRepository for InMemoryStore {
         if request.status != GitMergeRequestStatus::Open {
             return Ok(false);
         }
+        // The approval names the head it reviewed: a new head has not been reviewed, and
+        // `merge`/`deliver_merge` only look at `approved_by`.
+        if request.head_commit != head_commit {
+            request.approved_by = None;
+            request.approved_at = None;
+        }
         request.base_commit = base_commit.to_string();
         request.head_commit = head_commit.to_string();
         request.updated_at = now;

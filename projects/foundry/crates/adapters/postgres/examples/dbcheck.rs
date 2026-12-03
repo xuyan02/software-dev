@@ -93,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n== IssueCommented events ==");
     let rows = sqlx::query(
-        "select seq, actor, payload, created_at from events \
+        "select seq, actor, payload, occurred_at from events \
          where kind = 'issue_commented' order by seq desc limit 10",
     )
     .fetch_all(&pool)
@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let seq: i64 = row.try_get("seq")?;
         let actor: serde_json::Value = row.try_get("actor")?;
         let payload: serde_json::Value = row.try_get("payload")?;
-        let created_at: OffsetDateTime = row.try_get("created_at")?;
+        let occurred_at: OffsetDateTime = row.try_get("occurred_at")?;
         let issue_id = payload.get("id").and_then(serde_json::Value::as_str);
         let last_comment = payload
             .get("comments")
@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|comment| comment.get("id"))
             .and_then(serde_json::Value::as_str);
         println!(
-            "seq={seq} {created_at} actor={actor} issue={issue_id:?} last_comment={last_comment:?}"
+            "seq={seq} {occurred_at} actor={actor} issue={issue_id:?} last_comment={last_comment:?}"
         );
     }
 

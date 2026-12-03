@@ -15,6 +15,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
+/// How many times a `429` is retried before it is reported as a failure.
+///
+/// A rate limit is not a terminal answer, but it is not unbounded work either: thirty
+/// retries with exponential backoff cover minutes of waiting, and after that a 429 is a
+/// permanent condition the provider is stating (`insufficient_quota`, a limiter that is
+/// misconfigured) rather than a wait.
+const MAX_RATE_LIMIT_RETRIES: u32 = 30;
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleConfig {
     pub base_url: String,
@@ -157,17 +165,27 @@ impl ModelGateway for OpenAiCompatibleModel {
                         }
                     }
                     if status.as_u16() == 429 {
-                        // A rate limit is not a terminal failure. Wait and
-                        // retry until the provider admits the request; the
-                        // outer agent/task lifecycle has no useful retry point
-                        // for a 429. Never turn this response - including a
-                        // dropped or invalid body - into an error.
+                        // A rate limit is retried, but not without end: a permanent 429
+                        // (`insufficient_quota`, or a gateway whose limiter is misconfigured)
+                        // made `complete()` never return, so the node, the graph and the task
+                        // never ended. The body is kept because it is what tells the two
+                        // cases apart.
+                        if rate_limit_attempt >= MAX_RATE_LIMIT_RETRIES {
+                            let body = response.text().await.unwrap_or_default();
+                            return Err(ModelError::Backend(format!(
+                                "HTTP {status} after {MAX_RATE_LIMIT_RETRIES} retries: {body}"
+                            )));
+                        }
                         let delay = retry_after_delay(response.headers())
-                            .unwrap_or_else(|| backoff(rate_limit_attempt));
-                        let _ = response.bytes().await;
+                            .unwrap_or_else(|| backoff(rate_limit_attempt))
+                            // `Retry-After: 0` is a legal answer, and `sleep(0)` turns the
+                            // loop into a busy retry against a provider that is refusing.
+                            .max(Duration::from_millis(250));
+                        let body = response.text().await.unwrap_or_default();
                         tracing::warn!(
                             attempt = rate_limit_attempt + 1,
                             delay_ms = delay.as_millis(),
+                            body = %body.chars().take(200).collect::<String>(),
                             "LLM rate limited (429); retrying"
                         );
                         tokio::time::sleep(delay).await;

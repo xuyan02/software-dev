@@ -551,7 +551,18 @@ impl TaskDispatcher for PostgresTaskDispatcher {
             match self.process(id, None).await {
                 Ok(()) => processed += 1,
                 Err(TaskDispatchError::NotFound(_)) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // A partition whose event cannot be applied keeps its cursor, so it is
+                    // selected again first on every tick. Returning the error here - the
+                    // caller only logs it and polls again - meant every partition after it
+                    // in the ordered batch never advanced, so one bad task stopped the
+                    // dispatcher for all of them.
+                    tracing::warn!(
+                        task_id = %id,
+                        error = %error,
+                        "task partition failed; the rest of the batch continues"
+                    );
+                }
             }
         }
         Ok(processed)

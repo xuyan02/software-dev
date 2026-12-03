@@ -1,4 +1,9 @@
-//! Workspace tasks. Run with `cargo xtask <command>`.
+//! Workspace tasks. Run with `cargo run -p xtask -- <command>`.
+//!
+//! There is no `cargo xtask` alias: the repository ships no `.cargo/config.toml`
+//! (the directory is ignored), and this package's binary is `xtask`, not
+//! `cargo-xtask`, so `cargo` cannot find it as a subcommand. The invocation above
+//! is the one that works from a clean checkout.
 
 use std::process::Command;
 

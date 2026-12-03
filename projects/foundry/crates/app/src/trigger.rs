@@ -3,7 +3,8 @@
 
 use async_trait::async_trait;
 use foundry_domain::{
-    AccountKind, Actor, ProjectRole, Trigger, TriggerRun, TriggerRunReason, TriggerSchedule,
+    AccountKind, AccountStatus, Actor, ProjectRole, Trigger, TriggerRun, TriggerRunReason,
+    TriggerSchedule,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -176,6 +177,16 @@ where
             .get(project_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("project", project_id))?;
+        // A suspended account is a governance decision, not a stale membership: every other
+        // service refuses one before looking at roles (`TaskLinkService::require_account`,
+        // `WorkflowService::require_account`). Without this check a suspended member could
+        // still read, create, change, delete and run project triggers - including `run`,
+        // which starts real tasks.
+        if account.status != AccountStatus::Active {
+            return Err(ServiceError::Unauthorized(
+                "account is suspended".to_string(),
+            ));
+        }
         if account.is_admin() {
             return Ok(());
         }

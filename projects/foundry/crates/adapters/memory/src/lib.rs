@@ -452,6 +452,24 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .retain(|entry| entry.project_id != id);
+        // Triggers and their runs belong to the project as well - Postgres gets this from
+        // `on delete cascade`. A left-behind trigger stays due forever: `list_due` keeps
+        // selecting it, `run_trigger` fails on the missing project, and `next_run_at` is
+        // only advanced on success, so every scheduler tick retried it without a trace.
+        let removed_triggers: Vec<Uuid> = {
+            let mut triggers = self.triggers.write().expect("lock poisoned");
+            let removed = triggers
+                .iter()
+                .filter(|trigger| trigger.project_id == id)
+                .map(|trigger| trigger.id)
+                .collect::<Vec<_>>();
+            triggers.retain(|trigger| trigger.project_id != id);
+            removed
+        };
+        self.trigger_runs
+            .write()
+            .expect("lock poisoned")
+            .retain(|run| !removed_triggers.contains(&run.trigger_id));
         projects.remove(&id);
         Ok(())
     }

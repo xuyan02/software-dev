@@ -204,9 +204,14 @@ impl TriggerRepository for PostgresStore {
     }
 
     async fn has_active_run(&self, trigger_id: Uuid) -> Result<bool, RepoError> {
+        // Only a run that is actually still running blocks the next one. `failed` is not
+        // terminal - it waits for a person to retry or abandon it - so counting anything
+        // other than `completed` as active meant one failed run stopped the trigger for
+        // good: `next_run_at` had already moved on, every sweep selected the trigger and
+        // skipped it, and nothing was ever recorded.
         let active: bool = sqlx::query_scalar(
             "select exists(select 1 from trigger_runs r join tasks t on t.id = r.task_id \
-             where r.trigger_id=$1 and t.state <> 'completed')",
+             where r.trigger_id=$1 and t.state in ('pending', 'in_progress'))",
         )
         .bind(trigger_id)
         .fetch_one(&self.pool)

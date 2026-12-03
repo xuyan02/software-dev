@@ -280,6 +280,9 @@ impl TaskService {
             now,
         );
         task.description = spec.description;
+        // The description is what the assigned actor is told to do, and both batch paths
+        // required it while dropping it: the row kept the empty string `TaskDAO::new`
+        // starts with, so the caller's instruction was lost with no way to add it later.
         task.input = spec.input;
         let events = [
             DomainEvent::new(
@@ -357,6 +360,10 @@ impl TaskService {
             spec.title,
             now,
         );
+        // The description is what the assigned actor is told to do, and both batch paths
+        // required it while dropping it: the row kept the empty string `TaskDAO::new`
+        // starts with, so the caller's instruction was lost with no way to add it later.
+        task.description = spec.description;
         task.input = spec.input;
         let events = [
             DomainEvent::new(
@@ -424,6 +431,15 @@ impl TaskService {
                 ));
             }
             let workflow = WorkflowId::new(spec.workflow.trim());
+            // `spawn_children` is a creation entry like `create_task`, which refuses a
+            // disabled workflow: the list means "no new instances", and `code_summary_group`
+            // and `issue_triage` - exactly what a batch of work items targets - are on it.
+            if foundry_domain::is_disabled_workflow(workflow.as_str()) {
+                return Err(ServiceError::Validation(format!(
+                    "workflow {} is disabled",
+                    workflow.as_str()
+                )));
+            }
             let reference = match self.workflows.latest_visible(None, &workflow).await? {
                 WorkflowLookup::Published(reference) => reference,
                 WorkflowLookup::Unpublished(id) => {
