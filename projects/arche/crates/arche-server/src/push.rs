@@ -197,6 +197,25 @@ impl std::fmt::Display for ProtectedBranch {
 
 impl std::error::Error for ProtectedBranch {}
 
+/// A record of a bundle that is not one a bundle may carry.
+///
+/// Both parts a record is stored as - the name its hash spells and the payload behind it -
+/// come from the client, so a record that is none of them is the request's own answer (`400`)
+/// and not this server's failure: a caller that answers requests tells the two apart by this
+/// type, as it does with [`SessionFull`](crate::session::SessionFull) and
+/// [`SessionGivenUp`](crate::session::SessionGivenUp). The rest of what staging a bundle can
+/// fail on is writing the area, which is `500`.
+#[derive(Debug)]
+pub(crate) struct InvalidBundleRecord(String);
+
+impl std::fmt::Display for InvalidBundleRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidBundleRecord {}
+
 /// The ref commands of a bundle, as the updates the push carries.
 ///
 /// A bundle's branch name becomes a ref path under `.arche`, exactly like a ref line's,
@@ -242,7 +261,7 @@ pub(crate) fn stage_bundle(session: &PushSession, bundle: &PushBundle) -> Result
 /// second time: the bundle it was decoded from already owns them.
 pub(crate) fn bundle_record<'a>(record: &'a PackRecord) -> Result<(String, Cow<'a, [u8]>)> {
     if record.hash.is_zero() {
-        bail!("bundle contains a zero hash");
+        return Err(InvalidBundleRecord("bundle contains a zero hash".to_owned()).into());
     }
     let hex = record.hash.to_hex();
     let relative = match record.kind {
@@ -253,7 +272,7 @@ pub(crate) fn bundle_record<'a>(record: &'a PackRecord) -> Result<(String, Cow<'
     };
     let bytes = if record.kind == PackKind::Object {
         if record.payload.len() < 2 {
-            bail!("object bundle record is too short");
+            return Err(InvalidBundleRecord("object bundle record is too short".to_owned()).into());
         }
         let mut bytes = b"DSO2".to_vec();
         bytes.extend_from_slice(&record.payload);

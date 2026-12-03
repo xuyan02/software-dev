@@ -388,6 +388,65 @@ impl std::fmt::Display for AlreadyExists {
 
 impl std::error::Error for AlreadyExists {}
 
+/// There is no repository at the path this call was given.
+///
+/// It is the one failure of [`Repository::open`] that is the caller's rather than this
+/// machine's: the `.arche` is not there at all - a name that names no repository, the remote
+/// of a client that spelled it wrong - or it is the claim a killed `arche init` / `arche
+/// clone` left, which the next run of that command fills. Both are answered as "no repository
+/// under this name" by a caller that serves requests: there is nothing of this repository to
+/// read, and the client's next step is to look at the name it used, or to run the
+/// initialisation again.
+///
+/// It is a type because a caller that answers requests has to tell that answer apart from the
+/// rest: a `.arche` that is there and cannot be read - a journal that cannot be replayed, a
+/// table that cannot be written, a directory the process may not use - is this server failing
+/// to do what the request asked for (`500`), while "this name names no repository" is the
+/// request's own answer (`404`, the status a name no record is stored under gets). The split is
+/// by type, not by message, like [`AlreadyExists`], so that a configured remote that points at
+/// a misspelt repository is not reported as a broken server.
+#[derive(Debug)]
+pub struct NoSuchRepository {
+    /// The root the caller asked about.
+    root: PathBuf,
+    /// Whether the directory is the claim of an initialisation that never finished, which
+    /// the message says because the client's next step is to run it again.
+    unfinished: bool,
+}
+
+impl NoSuchRepository {
+    /// The root the caller asked about.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether the `.arche` there is an initialisation that never finished.
+    pub fn is_unfinished_initialisation(&self) -> bool {
+        self.unfinished
+    }
+}
+
+impl std::fmt::Display for NoSuchRepository {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.unfinished {
+            write!(
+                formatter,
+                "{} holds an initialisation that never finished; run arche init or arche clone \
+                 there again",
+                self.root.display()
+            )
+        } else {
+            write!(
+                formatter,
+                "{} is not an Arche repository",
+                self.root.display()
+            )
+        }
+    }
+}
+
+impl std::error::Error for NoSuchRepository {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFieldKind {
     Text,
@@ -1340,6 +1399,11 @@ impl Repository {
         }
     }
 
+    /// Open the repository at `path`.
+    ///
+    /// The one answer that is the caller's rather than this machine's - there is no repository
+    /// under this name - is [`NoSuchRepository`], so a caller that answers requests can tell a
+    /// name to look at from a `.arche` that is there and cannot be read; see that type.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         let dir = root.join(ARCHE_DIR);
@@ -1363,7 +1427,14 @@ impl Repository {
             // What is collected is a tree somebody already decided to destroy, never a `.arche`
             // that lost part of itself.
             crate::lifecycle::sweep_taken_back(&root);
-            bail!("{} is not an Arche repository", root.display());
+            // A name that names no repository: the caller's answer, not this machine's
+            // ([`NoSuchRepository`]) - a `.arche` that is not there is a name to look at, not
+            // a server that failed.
+            return Err(NoSuchRepository {
+                root,
+                unfinished: false,
+            }
+            .into());
         }
         // A command that opens a repository is a somebody, and the two leases say nothing about it:
         // the claim is an initialisation's and the marker is a clone's, so without this the
@@ -1390,10 +1461,15 @@ impl Repository {
         // is opened as before - it is not a claim, and the commands that need what is
         // gone say so.
         if crate::lifecycle::is_claim(&dir) {
-            bail!(
-                "{} holds an initialisation that never finished; run arche init or arche clone there again",
-                root.display()
-            );
+            // The claim of an initialisation that never finished is not a repository either:
+            // the same answer, said with the sentence that names the step that fills it
+            // ([`NoSuchRepository`]), because it is the caller's next step and not this
+            // machine's failure.
+            return Err(NoSuchRepository {
+                root,
+                unfinished: true,
+            }
+            .into());
         }
         // A repository somebody opens is somebody's repository, not the unfinished work of
         // the clone that made it: a clone's marker that no clone holds is taken down here,

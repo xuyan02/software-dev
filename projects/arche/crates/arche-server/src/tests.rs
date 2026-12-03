@@ -550,6 +550,90 @@ fn a_record_this_server_cannot_read_is_its_own_failure() {
     );
 }
 
+/// A record the staging area will not take is this server's failure and not the request's -
+/// `500` over HTTP, an `ERR` line over stdio - while only the request's own names are refused
+/// as its mistake: a session this server never answered, and a bundle record that is not one a
+/// bundle may carry. Both routes that stage records end in that one answer
+/// (`staging_answer`), so the split is pinned here by the type of the failure.
+#[test]
+fn a_staging_area_this_server_cannot_write_is_its_own_failure() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("app")).unwrap();
+    let sessions = Arc::new(PushSessions::with_idle(Duration::from_secs(60)));
+    let repositories = Repositories::new(
+        root.path().to_path_buf(),
+        Arc::clone(&sessions),
+        Arc::from([String::from("main")]),
+    );
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let area = sessions.open(&repo).unwrap();
+
+    // A directory where the record belongs: `staged_size` succeeds and the write's rename onto
+    // it does not, which is what a full disk, a `tmp` this process may not write or a mount
+    // that went read-only looks like from `PushSession::stage`.
+    let relative = "objects/aa/bb/cc";
+    fs::create_dir_all(repo.incoming_path(&area).unwrap().join(relative)).unwrap();
+    let path = format!("/app/files/{relative}?push={area}");
+    let failed = answer(
+        &repositories,
+        &Ask {
+            method: "PUT",
+            path: &path,
+            body: b"record",
+            admin: true,
+            answers: &room,
+        },
+    );
+    assert!(
+        failed.is_err(),
+        "a record this server could not stage was answered as the request's mistake"
+    );
+
+    // A session name this server never answered is the request's own answer, on the same
+    // route and through the same decision.
+    let refused = answer(
+        &repositories,
+        &Ask {
+            method: "PUT",
+            path: "/app/files/objects/aa/bb/cc?push=made-up",
+            body: b"record",
+            admin: true,
+            answers: &room,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(&refused, Answer::Refused(text) if text.contains("no push session")),
+        "a session the server never opened was not refused as the request's mistake"
+    );
+
+    // A bundle record that is not one a bundle may carry - a zero hash - is the request's
+    // answer too; the area that takes a record it can write is not.
+    let bundle = encode_bundle(&PushBundle {
+        records: vec![arche_core::pack::PackRecord {
+            kind: arche_core::pack::PackKind::Symbol,
+            hash: arche_core::Hash32::ZERO,
+            payload: b"symbol".to_vec(),
+        }],
+        refs: Vec::new(),
+    });
+    let refused = answer(
+        &repositories,
+        &Ask {
+            method: "POST",
+            path: "/app/push",
+            body: &bundle,
+            admin: true,
+            answers: &room,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(&refused, Answer::Refused(text) if text.contains("zero hash")),
+        "a bundle record that is not one was not refused as the request's mistake"
+    );
+}
+
 /// The comment store is read and merged in the command that asks for it, so a store this server
 /// cannot read is that command's answer - one `ERR` line naming the reason, the way HTTP's `500`
 /// carries it - and not the end of the session with no frame at all.

@@ -397,10 +397,29 @@ pub(crate) struct SessionKey {
     name: String,
 }
 
+/// A name a request carried that is not one this server hands out.
+///
+/// The name is the server's ([`PushSessions::open`]) and a request only carries it back, so
+/// what is refused here is a name that was never a session here at all: one that is empty,
+/// longer than [`MAX_SESSION_NAME`], or holds a control character. It is a type because a
+/// caller that answers requests has to tell it from the server failing to stage the record -
+/// a name that cannot be one of this server's is the request's own answer (`400`), a staging
+/// area that cannot be written is `500` ([`crate::routes`]).
+#[derive(Debug)]
+pub(crate) struct InvalidSessionName(String);
+
+impl std::fmt::Display for InvalidSessionName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid push session name {:?}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidSessionName {}
+
 impl SessionKey {
     pub(crate) fn new(repo: &Repository, name: &str) -> Result<Self> {
         if name.is_empty() || name.len() > MAX_SESSION_NAME || name.chars().any(char::is_control) {
-            bail!("invalid push session name {name:?}");
+            return Err(InvalidSessionName(name.to_owned()).into());
         }
         Ok(Self {
             repo: repo.dir().to_path_buf(),
@@ -415,12 +434,29 @@ impl SessionKey {
 /// a name up, and one whose session was given up after [`PUSH_SESSION_IDLE`], have no area
 /// here, and a push that went on would publish nothing and move refs to records it never
 /// sent.
+///
+/// It is a type because a caller that answers requests has to tell it from the server failing
+/// to stage a record: a name this server never answered is the request's own answer (`400`),
+/// while a staging area that cannot be written is `500` - the split [`SessionFull`] and
+/// [`TooManySessions`] give the other two, decided by type and not by text.
+#[derive(Debug)]
+pub(crate) struct NoSuchSession(String);
+
+impl std::fmt::Display for NoSuchSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "no push session {:?}: a session is opened by the server, and the name it answers is \
+             the one to send",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NoSuchSession {}
+
 fn no_such_session(key: &SessionKey) -> anyhow::Error {
-    anyhow::anyhow!(
-        "no push session {:?}: a session is opened by the server, and the name it answers is \
-         the one to send",
-        key.name
-    )
+    NoSuchSession(key.name.clone()).into()
 }
 
 impl Default for PushSessions {

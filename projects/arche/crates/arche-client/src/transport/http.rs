@@ -295,7 +295,20 @@ fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
         return Err(busy_answer(response, "fetch refs"));
     }
     if !response.status().is_success() {
-        bail!("fetch refs: HTTP {}", response.status());
+        // The body of a failure is the other end's sentence about it, and the refs are the
+        // first request of a clone or a fetch: a name that names no repository is said there
+        // in words ("... is not an Arche repository", or the unfinished initialisation the
+        // client should run again), so dropping it would leave a misspelt remote reported as
+        // a status number with nothing to act on. An answer without a body is still one.
+        let status = response.status();
+        let reason =
+            read_http_body_at_most(response, MAX_SOURCE_BODY, "fetch refs").unwrap_or_default();
+        let reason = String::from_utf8_lossy(&reason);
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("fetch refs: HTTP {status}");
+        }
+        bail!("fetch refs: HTTP {status}: {reason}");
     }
     let listing = read_http_text(response, MAX_LISTING_BODY, "fetch refs")?;
     listed_refs(listing.lines())

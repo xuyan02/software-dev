@@ -374,6 +374,55 @@ fn a_record_this_server_cannot_read_is_a_server_error() {
     );
 }
 
+/// A record the staging area will not take is this server's failure, not the request's: the
+/// session was opened here and its name came back, the name is a record path, so what is left
+/// is the write - `.arche/tmp` or the area it renames into - and a disk that is full, an area
+/// this process may not write or a mount that went read-only all fail the same way. `400`
+/// there tells the client its request was wrong (and `arche-client` does not retry a `400`),
+/// which is the answer a staging area the server cannot write does not deserve; stdio says
+/// `ERR` for the same failure, which is HTTP's `500`.
+#[test]
+fn a_record_the_staging_area_cannot_take_is_a_server_error() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+    let session = push_session(address);
+    // A directory where the record belongs: `metadata` succeeds, the write's rename onto it
+    // does not, so the failure is the staging area and nothing the request asked for.
+    let relative = "objects/ab/cd/ef";
+    let area = repo
+        .incoming_path(&session)
+        .expect("the session names its staging area");
+    fs::create_dir_all(area.join(relative)).unwrap();
+
+    let (status, body) = request_with_body(
+        address,
+        "PUT",
+        &format!("/project/files/{relative}?push={session}"),
+        b"record",
+    );
+    assert_eq!(
+        status,
+        500,
+        "a record the staging area could not take was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // The name of a session this server never opened is still the request's own answer.
+    let (status, body) = request_with_body(
+        address,
+        "PUT",
+        "/project/files/objects/ab/cd/ef?push=made-up",
+        b"record",
+    );
+    assert_eq!(
+        status,
+        400,
+        "a session the server never opened was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
 /// The per-file half of a push: the records wait in the session's staging area
 /// until the refs request publishes them, so nothing is in the record trees that
 /// a collection pass could collect while the client is still uploading.
@@ -1696,7 +1745,7 @@ fn a_repository_name_in_the_path_is_the_name_the_query_created() {
 
 /// A listing offers what a request for it can read, so a directory an initialisation
 /// claimed and never filled - what a killed `arche init` or `arche clone` leaves - is not
-/// one of them: every request for it answers with the error `Repository::open` gives, so a
+/// one of them: every request for it answers "there is no repository under this name", so a
 /// client that took the name from the listing would see a repository it cannot use.
 #[test]
 fn a_repository_listing_leaves_out_an_initialisation_that_never_finished() {
@@ -1715,8 +1764,81 @@ fn a_repository_listing_leaves_out_an_initialisation_that_never_finished() {
         "the listing named an initialisation that never finished"
     );
 
-    // It is what the listing leaves out, not a repository: a request for it fails on this
-    // end, which is why offering it would offer nothing a client could use.
+    // It is what the listing leaves out, not a repository: a request for it is answered as
+    // the name it is - no repository here - which is why offering it would offer nothing a
+    // client could use.
     let (status, _) = request_with_body(address, "GET", "/half/refs", b"");
-    assert_eq!(status, 500);
+    assert_eq!(status, 404);
+}
+
+/// A name that names no repository is the request's answer, not this server's failure: the
+/// `.arche` is not there at all (a remote spelled wrong, a project whose directory is named
+/// something else), or it is the claim a killed `arche init` / `arche clone` left. Every
+/// route for that name answers `404` with the sentence that says which of the two it is,
+/// because reading `500` - "this server is broken" - for a misspelt remote points an
+/// operator at the wrong end. A `.arche` that is there and cannot be read is the server's
+/// own failure and stays `500`.
+#[test]
+fn a_request_for_a_repository_that_is_not_there_is_not_found() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    // No directory under the root carries any of these names.
+    for (method, path) in [
+        ("GET", "/typo/refs"),
+        ("GET", "/typo/source"),
+        ("GET", "/typo/comments"),
+        ("PUT", "/typo/refs"),
+        ("GET", "/typo/files"),
+        ("GET", "/typo/files/objects/aa/bb/cc"),
+        ("PUT", "/typo/files/objects/aa/bb/cc"),
+        ("POST", "/typo/push-session"),
+        ("POST", "/typo/push"),
+    ] {
+        let (status, body) = request_with_body(address, method, path, b"");
+        assert_eq!(
+            status,
+            404,
+            "{method} {path} answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("is not an Arche repository"),
+            "{method} {path} did not say there is no repository here: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // An initialisation a killed `arche init` left is no more a repository: the same `404`,
+    // with the sentence that names the step which fills it.
+    let half = root.path().join("half");
+    fs::create_dir_all(half.join(".arche")).unwrap();
+    fs::write(half.join(".arche").join("init.lock"), b"").unwrap();
+    let (status, body) = request_with_body(address, "GET", "/half/refs", b"");
+    assert_eq!(
+        status,
+        404,
+        "an unfinished initialisation was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("never finished"),
+        "the answer does not say what the directory is: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // A repository that is there and cannot be read is this server failing to do what the
+    // request asked for: the journal of a refs transaction that is not a file is what a
+    // damaged or half-written `.arche` looks like from `Repository::open`.
+    let damaged = root.path().join("damaged");
+    Repository::init(&damaged).unwrap();
+    fs::create_dir(damaged.join(".arche").join("refs.transaction")).unwrap();
+    let (status, body) = request_with_body(address, "GET", "/damaged/refs", b"");
+    assert_eq!(
+        status,
+        500,
+        "a repository that cannot be read was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
 }

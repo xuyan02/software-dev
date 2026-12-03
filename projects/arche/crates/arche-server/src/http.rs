@@ -325,9 +325,10 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
 ///
 /// The status is HTTP's own encoding of what a route decided (see [`Answer`]): a `Busy`
 /// answer is `503` so the client retries, a `Conflict` is `409` so it knows the name is
-/// taken or the upload has to start again, and `Missing` and `MissingBranch` are both `404`
-/// with different bodies, because only the second one is a "not found" a client acts on by
-/// re-reading a listing.
+/// taken or the upload has to start again, and `Missing`, `MissingRepository` and
+/// `MissingBranch` are all `404` with different bodies, because only the second is a "not
+/// found" about a repository and only the third is one a client acts on by re-reading a
+/// listing.
 ///
 /// The body is an [`AnswerBody`] and not a `Vec`: an answer counted against the process's room
 /// ([`MAX_IN_FLIGHT_ANSWERS`]) holds that room until it has been written, so the count has to
@@ -339,6 +340,9 @@ fn frame(answer: Answer) -> (&'static str, AnswerBody) {
         Answer::Refused(text) => ("400 Bad Request", AnswerBody::bounded(text.into_bytes())),
         Answer::Forbidden(text) => ("403 Forbidden", AnswerBody::bounded(text.into_bytes())),
         Answer::Missing => ("404 Not Found", AnswerBody::bounded(Vec::new())),
+        Answer::MissingRepository(text) => {
+            ("404 Not Found", AnswerBody::bounded(text.into_bytes()))
+        }
         Answer::MissingBranch => (
             "404 Not Found",
             AnswerBody::bounded(BRANCH_NOT_FOUND.as_bytes().to_vec()),

@@ -194,6 +194,60 @@ fn a_claim_on_a_directory_that_holds_a_repository_is_not_the_one_that_makes_it()
     assert_eq!(occupies.dir(), temp.path().join(ARCHE_DIR));
 }
 
+/// The one failure of `Repository::open` that is the caller's rather than the machine's: there
+/// is no repository at the path it was given. A caller that serves requests answers it as the
+/// request's ("no repository under this name", `404`) and everything else it finds there as its
+/// own failure (`500`), so the two are told apart by type - the split `AlreadyExists` and
+/// `InvalidBundleRecord` give the creation and the push routes.
+#[test]
+fn opening_a_path_that_holds_no_repository_is_the_callers_answer() {
+    let temp = TempDir::new().unwrap();
+
+    // Nothing there at all: a name to look at, not a server that failed.
+    let missing = Repository::open(temp.path().join("typo")).unwrap_err();
+    let no_repository = missing
+        .downcast_ref::<NoSuchRepository>()
+        .unwrap_or_else(|| {
+            panic!("a path with no repository was not answered as one: {missing:#}")
+        });
+    assert_eq!(no_repository.root(), temp.path().join("typo"));
+    assert!(!no_repository.is_unfinished_initialisation());
+    assert!(
+        format!("{no_repository}").contains("is not an Arche repository"),
+        "the answer does not say there is no repository here: {no_repository}"
+    );
+
+    // The claim a killed `arche init` leaves: the same answer, said with the step that fills
+    // it, because that is what the client does next.
+    let claimed = temp.path().join("half");
+    fs::create_dir_all(claimed.join(ARCHE_DIR)).unwrap();
+    fs::write(claimed.join(ARCHE_DIR).join("init.lock"), b"").unwrap();
+    let unfinished = Repository::open(&claimed).unwrap_err();
+    let no_repository = unfinished
+        .downcast_ref::<NoSuchRepository>()
+        .unwrap_or_else(|| {
+            panic!("an unfinished initialisation was answered otherwise: {unfinished:#}")
+        });
+    assert!(no_repository.is_unfinished_initialisation());
+    assert!(
+        format!("{no_repository}").contains("never finished"),
+        "the answer does not say what the directory is: {no_repository}"
+    );
+
+    // A `.arche` that is there and cannot be read is not "no repository here": it is this
+    // machine failing to open what the name addresses, and a caller answers it as its own
+    // failure. The journal of a refs transaction that is not a file is what a damaged
+    // repository looks like from here.
+    let damaged = temp.path().join("damaged");
+    Repository::init(&damaged).unwrap();
+    fs::create_dir(damaged.join(ARCHE_DIR).join("refs.transaction")).unwrap();
+    let error = Repository::open(&damaged).unwrap_err();
+    assert!(
+        error.downcast_ref::<NoSuchRepository>().is_none(),
+        "a repository that could not be read was answered as no repository: {error:#}"
+    );
+}
+
 /// The two failures an initialisation can answer are told apart, because a caller that
 /// serves requests answers them differently: a name that is taken is `AlreadyExists` (the
 /// request's answer), and a directory that cannot be built is the machine's (the server's

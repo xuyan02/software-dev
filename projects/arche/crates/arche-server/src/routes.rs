@@ -24,7 +24,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use arche_core::pack::decode_bundle;
 use arche_core::protocol::{decode_query_value, valid_record_path, validate_repository_name};
-use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
+use arche_core::{AlreadyExists, NoSuchRepository, Repository, is_unfinished_initialisation};
 
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
@@ -32,8 +32,13 @@ use crate::answers::{
     record_answer, ref_listing, too_large_message,
 };
 use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, text};
-use crate::push::{ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle};
-use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp, TooManySessions};
+use crate::push::{
+    InvalidBundleRecord, ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle,
+};
+use crate::session::{
+    InvalidSessionName, NoSuchSession, PushSession, PushSessions, SessionFull, SessionGivenUp,
+    TooManySessions,
+};
 
 /// What a record write outside a push session is refused with.
 ///
@@ -126,6 +131,11 @@ pub(crate) enum Answer {
     /// `404 Not Found`: no such name. What a transport says about it is its own - stdio
     /// names the record it could not read.
     Missing,
+    /// `404 Not Found`: there is no repository under this name - the directory is not there,
+    /// or it holds an initialisation that never finished - and this says which of the two.
+    /// The name is the request's, so the answer is: a client reading `500` for a remote it
+    /// spelled wrong would take a configured name for a broken server ([`NoSuchRepository`]).
+    MissingRepository(String),
     /// `404 Not Found`: the branch the listing was asked about is not one this repository
     /// has. The body is [`arche_core::protocol::BRANCH_NOT_FOUND`], so a client can tell it
     /// apart from a server that does not know `?branch=` at all.
@@ -172,7 +182,19 @@ pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
         ("GET", "repos", "") => list_repositories(repositories, ask.answers),
         ("POST", "repos", "") => create_repository(repositories, ask),
         _ => {
-            let repository = Repository::open(repositories.root.join(repo))?;
+            // There is no repository under this name - a directory that is not there at all, or
+            // an initialisation a killed `arche init` / `arche clone` left unfinished - which is
+            // the request's own answer and not this server's failure: a client whose remote is
+            // misspelt reads `404` and looks at the name (the same judgement the name check
+            // above makes), while a `.arche` that is there and cannot be read stays an error
+            // ([`NoSuchRepository`], [`Answer::MissingRepository`]).
+            let repository = match Repository::open(repositories.root.join(repo)) {
+                Ok(repository) => repository,
+                Err(error) if error.downcast_ref::<NoSuchRepository>().is_some() => {
+                    return Ok(Answer::MissingRepository(format!("{error:#}")));
+                }
+                Err(error) => return Err(error),
+            };
             about_a_repository(repositories, &repository, ask, rest)
         }
     }
@@ -223,7 +245,7 @@ fn list_repositories(repositories: &Repositories, answers: &Arc<HeldBytes>) -> R
         // path is decoded to UTF-8 (`decode_query_value`), so a directory whose name is not
         // UTF-8 is one no request addresses, and replacing its bytes with U+FFFD
         // (`to_string_lossy`) would list a name that opens nothing - the request for it
-        // reaches `Repository::open` with a directory that is not there and answers `500`.
+        // reaches `Repository::open` with a directory that is not there and answers `404`.
         // Such a name is left out, like a name that is not one path segment.
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
@@ -351,7 +373,7 @@ fn about_a_repository(
                 // request, so no guard can cover the window between the two and a collection
                 // pass would delete the record inside it. Records therefore only arrive in a
                 // push session, which publishes them and moves the refs under one guard.
-                "PUT" => Ok(write_record(repositories, repo, ask, relative)),
+                "PUT" => write_record(repositories, repo, ask, relative),
                 _ => Ok(Answer::NotAllowed),
             }
         }
@@ -440,8 +462,12 @@ fn bundle_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) ->
     // is this server's failure and is answered `500` by the transport - the answer
     // [`session_answer`] gives that same failure.
     let session = PushSession::open(repo)?;
+    // A record the bundle may not carry - a zero hash, an object payload too short to hold the
+    // form its record is stored with - is the request's own answer (`400`), and an area this
+    // server cannot write the records into is not: [`staging_answer`] tells the two apart by
+    // the error's type, the way it does for a record that arrives on its own.
     if let Err(error) = stage_bundle(&session, &bundle) {
-        return Ok(Answer::Refused(format!("{error:#}")));
+        return staging_answer(error);
     }
     Ok(push_answer(
         Push::new(
@@ -494,16 +520,16 @@ fn write_record(
     repo: &Repository,
     ask: &Ask<'_>,
     relative: &str,
-) -> Answer {
+) -> Result<Answer> {
     let Some(name) = push_id(ask.path) else {
         // The shared sentence and this transport's way of opening a session: what a client
         // of HTTP can act on ([`HTTP_SESSION_QUERY`]).
-        return Answer::Refused(format!(
+        return Ok(Answer::Refused(format!(
             "{RECORD_WRITES_NEED_A_SESSION} ({HTTP_SESSION_QUERY})"
-        ));
+        )));
     };
     if !valid_record_path(relative) {
-        return Answer::Refused("invalid record path".to_owned());
+        return Ok(Answer::Refused("invalid record path".to_owned()));
     }
     // The area is the session's, not the client's: the request names a session the server
     // opened (`POST /<repo>/push-session`) and answers no other, so two uploads cannot be put
@@ -511,7 +537,10 @@ fn write_record(
     // and that answer are one step, so a write cannot land in an area the upload has already
     // published or given up ([`PushSessions::stage`]).
     match repositories.sessions.stage(repo, &name, relative, ask.body) {
-        Ok(()) => Answer::Body(AnswerBody::bounded(Vec::new())),
+        Ok(()) => Ok(Answer::Body(AnswerBody::bounded(Vec::new()))),
+        // Which of the three ways this write can end it is - too large for one upload, an
+        // upload that was given up, the request's own name, or this server failing to write
+        // the area - is [`staging_answer`]'s, by the error's type.
         Err(error) => staging_answer(error),
     }
 }
@@ -583,15 +612,28 @@ fn created_answer(error: anyhow::Error) -> Result<Answer> {
 /// text: an upload that would take more than one session may stage is
 /// [`Answer::TooLarge`], one whose session has been given up - published, past its deadline,
 /// or past what it may stage - is [`Answer::Conflict`], because the client can only start the
-/// upload again, and everything else, a name this server never answered included, is the
-/// request's own mistake.
-fn staging_answer(error: anyhow::Error) -> Answer {
+/// upload again, and a request that names a session this server never answered (or a name that
+/// is not one of its session names) is the request's own mistake.
+///
+/// What is left is this server failing to put the record in the area - `staged_size`'s
+/// `metadata`, `Repository::stage_incoming`'s write through `.arche/tmp` into the area: a disk
+/// that is full, an area or a `tmp` this process may not write, a mount that went read-only -
+/// and that is no more the request's mistake than a record this server cannot read is
+/// ([`crate::routes`]'s `GET files/<record>`): it is an error here, which the transport
+/// answers `500` over HTTP and with the same `ERR` line over stdio. Answering `400` for it
+/// tells a client that retries nothing that its request was wrong, and hides a full disk.
+fn staging_answer(error: anyhow::Error) -> Result<Answer> {
     if error.downcast_ref::<SessionFull>().is_some() {
-        Answer::TooLarge(format!("{error:#}"))
+        Ok(Answer::TooLarge(format!("{error:#}")))
     } else if error.downcast_ref::<SessionGivenUp>().is_some() {
-        Answer::Conflict(format!("{error:#}"))
+        Ok(Answer::Conflict(format!("{error:#}")))
+    } else if error.is::<NoSuchSession>()
+        || error.is::<InvalidSessionName>()
+        || error.is::<InvalidBundleRecord>()
+    {
+        Ok(Answer::Refused(format!("{error:#}")))
     } else {
-        Answer::Refused(format!("{error:#}"))
+        Err(error)
     }
 }
 
