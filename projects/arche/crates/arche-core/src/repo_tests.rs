@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -13,7 +13,7 @@ use crate::lifecycle::{
 };
 use crate::pack::PackRecord;
 use crate::race::Racers;
-use crate::util::{Lease, LeaseState, assert_a_held_name_is_never_read_as_gone, fanout_path};
+use crate::util::{Lease, assert_a_held_name_is_never_read_as_gone, fanout_path};
 
 #[test]
 fn init_creates_roots_and_commit() {
@@ -426,9 +426,10 @@ fn is_missing(error: &anyhow::Error) -> bool {
 ///
 /// The two sides are serialised by that lock - a take looks at the name and publishes it under
 /// it - so the regression this race fails on is a taker that checks and publishes without it.
-/// The evidence that they met is counted only while this thread holds its claim: a competitor
-/// meeting another competitor's take of the same name is not the window this test is about.
-/// The window *inside* one take is what
+/// The evidence that they met is a competitor's whole take inside one hold of this thread's
+/// claim ([`Racers::hold`]): a competitor meeting another competitor's take of the same name is
+/// not the window this test is about, and the hold says which of the two an ask met. The window
+/// *inside* one take is what
 /// `util::tests::a_name_being_published_is_never_read_as_a_name_nobody_holds` asks about: a
 /// state-only reader is the only one that can meet it.
 #[test]
@@ -437,35 +438,20 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     let rounds = 200;
     let contenders = 3;
     let current = Arc::new(Mutex::new(None::<PathBuf>));
-    // Set while this thread holds its claim. A competitor that meets another competitor's take
-    // is asking about a name no initialisation of this test is publishing, so the count of
-    // asks that found the name held is kept under this flag: it is the only overlap the test
-    // claims, and a count that also takes in the competitors' own takes would prove nothing.
-    let claim_held = Arc::new(AtomicBool::new(false));
-    // Asked while this thread held a claim: the race is only covered if the two sides were
-    // asking about the same name at the same time.
-    let asked = Arc::new(AtomicUsize::new(0));
     let mut racers = Racers::new();
     for _ in 0..contenders {
         let current = Arc::clone(&current);
-        let claim_held = Arc::clone(&claim_held);
-        let asked = Arc::clone(&asked);
         racers.spawn("a second initialisation", move || {
             let Some(dir) = current.lock().unwrap().clone() else {
                 thread::yield_now();
                 return Ok(());
             };
             // A second initialisation asks the same question of the same name - "is this
-            // claim anybody's" - and takes it if it is told "nobody's".
+            // claim anybody's" - and takes it if it is told "nobody's". Whether the ask met
+            // this test's own claim or another competitor's take of the name is the harness's
+            // answer and not one this thread could give: it is the hold of the round that the
+            // two sides met in ([`Racers::hold`]).
             let name = dir.join(INITIALISATION_LEASE);
-            // The flag is put back before the claim is given back, so a competitor that
-            // reads it here is asking about a name this thread still holds. Sequential
-            // consistency keeps the flag and the name's state in the same order for both
-            // sides: whether the ask saw the flag set or the claim gone, it never counts a
-            // name held by another competitor.
-            if claim_held.load(Ordering::SeqCst) && Lease::state(&name) == LeaseState::Held {
-                asked.fetch_add(1, Ordering::SeqCst);
-            }
             match Lease::take(&name, &dir.join("tmp")) {
                 // It was told "nobody's": the claim of a live initialisation was handed
                 // out again, and the checks this thread makes after its own claim say so.
@@ -481,13 +467,11 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
         });
     }
     racers.start();
-    // The overlap is what this test is for: hold the claim until a competitor has asked about
-    // it, so that a run which scheduled the two sides apart fails as "not covered" below
-    // instead of passing without ever having raced anything. One hold is enough, and it is
-    // bounded so that a run where they really do not meet ends in that assertion rather than
-    // in a wait.
+    // The overlap is what this test is for: every round's claim is held until a competitor has
+    // asked inside that hold, so a run which scheduled the two sides apart fails as "not
+    // covered" below instead of passing without ever having raced anything. One bound for the
+    // whole test: a run where they really do not meet waits it once, not once per round.
     let deadline = Instant::now() + Duration::from_millis(500);
-    let mut met = false;
     for round in 0..rounds {
         let root = temp.path().join(format!("round-{round}"));
         let dir = root.join(ARCHE_DIR);
@@ -508,26 +492,15 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
                 Err(error) => panic!("claiming a free directory failed: {error:#}"),
             }
         };
-        claim_held.store(true, Ordering::SeqCst);
+        let hold = racers.hold();
         assert_a_held_name_is_never_read_as_gone(&name, "a claim");
-        if !met && Instant::now() < deadline {
-            while asked.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-                thread::yield_now();
-            }
-            met = asked.load(Ordering::SeqCst) > 0;
-        }
-        claim_held.store(false, Ordering::SeqCst);
+        racers.wait_for_a_covered_ask(deadline);
+        // The claim is given back after its hold, so an ask counted inside the hold was one
+        // about a claim this thread still had.
+        drop(hold);
         drop(claim);
     }
-    let failures = racers.finish();
-    assert!(
-        failures.is_empty(),
-        "the competing initialisations could not go on: {failures:#?}"
-    );
-    assert!(
-        asked.load(Ordering::Relaxed) > 0,
-        "no competitor asked while a claim was published: the race was not covered"
-    );
+    racers.finish().report();
 }
 
 /// A clone's `clone.lock` is published the same way, and the same window would be read by
@@ -546,24 +519,23 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     fs::create_dir_all(&dir).unwrap();
     let name = dir.join(CLONE_LEASE);
     let rounds = 400;
-    // Asked while this thread held the marker: the race is only covered if the two sides were
-    // asking about the same name at the same time.
-    let asked = Arc::new(AtomicUsize::new(0));
     let mut racers = Racers::new();
     {
         let dir = dir.clone();
-        let name = name.clone();
-        let asked = Arc::clone(&asked);
         racers.spawn("a command opening the directory", move || {
-            if Lease::state(&name) == LeaseState::Held {
-                asked.fetch_add(1, Ordering::Relaxed);
-            }
-            // What every command that opens a directory does to a marker nobody holds.
+            // What every command that opens a directory does to a marker nobody holds: this
+            // call is the ask the race is about, and whether it ran inside a hold of the marker
+            // is the harness's answer ([`Racers::hold`]).
             forget_clone_leftover(&dir);
             Ok(())
         });
     }
     racers.start();
+    // The overlap is what this test is for: the marker of every round is held until the
+    // competitor has opened the directory inside that hold, so a run which scheduled the two
+    // sides apart fails as "not covered" below. One bound for the whole test: a run where they
+    // really do not meet waits it once, not once per round.
+    let deadline = Instant::now() + Duration::from_millis(500);
     let mut taken = 0;
     let mut attempts = 0;
     while taken < rounds {
@@ -578,19 +550,16 @@ fn a_clone_marker_being_published_is_never_taken_away() {
             Ok(None) => continue,
             Err(error) => panic!("taking a free clone marker failed: {error:#}"),
         };
+        let hold = racers.hold();
         assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
+        racers.wait_for_a_covered_ask(deadline);
+        // The marker is given back after its hold, so an ask counted inside the hold was one
+        // about a marker this thread still held.
+        drop(hold);
         drop(lease);
         taken += 1;
     }
-    let failures = racers.finish();
-    assert!(
-        failures.is_empty(),
-        "the commands opening the directory could not go on: {failures:#?}"
-    );
-    assert!(
-        asked.load(Ordering::Relaxed) > 0,
-        "no command asked while a clone's marker was published: the race was not covered"
-    );
+    racers.finish().report();
 }
 
 /// Opening a repository is a read, and the sweep it runs is maintenance: a

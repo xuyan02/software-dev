@@ -9,26 +9,37 @@
 //! is part of that shape for the same reason: it is a wait, and a wait the test can still be
 //! inside when it fails is a wait that nothing else can end, so the one here is the harness's
 //! and the harness ends it (see [`Racers::start`] and [`Racers`]).
+//!
+//! The other question a race has to answer about itself is whether it covered the window it is
+//! about, and that one is the harness's too. "A competitor asked" and "a competitor asked while
+//! the test's own work held what it asks about" are different facts, and only the second says
+//! the two sides met: a run whose asks all fell outside a hold proves nothing, and a test that
+//! counted the first would pass without having raced anything. So the harness publishes the
+//! test's hold ([`Racers::hold`]) and counts the asks that ran from end to end inside one
+//! ([`Holds`]), and says what it found in the [`Report`] - once, here, rather than in every test
+//! deciding how to express "we overlapped" and why its way of reading that is sound.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use anyhow::Result;
 
 /// The competing threads of one test, let loose by [`Racers::start`], stopped and joined when
-/// the test's own work ends - whether it returns or unwinds.
+/// the test's own work ends - whether it returns or unwinds - and reported on either way.
 ///
 /// A competitor that is only stopped on the success path goes on taking leases and rebuilding
 /// `tmp/` under a directory the test has already thrown away, for the rest of the test binary's
 /// run: the panic path is the main path of a test like these - it is what a regression looks
 /// like - and the rest of the crate's tests run next to it. A competitor whose own call fails is
 /// reported instead of dropped for the same reason: one that stopped asking would let the test
-/// pass without a competitor at all. A competitor that never asked is reported by
-/// [`Racers::finish`] as well - and that is a question only this harness can answer, since a
-/// test can tell that it asked, not that every competitor did: a race whose competitor asked
-/// nothing is a sequential run that looks like a race.
+/// pass without a competitor at all.
+///
+/// The end is not optional either. [`Racers::finish`] hands the [`Report`] to the test, and a
+/// test that lets its racers go instead does not get to be silent about it: the drop that stops
+/// and joins them reports what `finish` would have handed out ([`Drop`]).
 pub(crate) struct Racers {
     /// Where the competitors wait for the test's own work to start, and the answer to whether
     /// it is still going: one value, because at any moment those two questions have the same
@@ -44,9 +55,17 @@ pub(crate) struct Racers {
     /// (the failure that came first) is buried in the hang. A condition variable can be opened
     /// on the way out too, so the one wait here ends either way.
     gate: Arc<Gate>,
-    /// One entry per competitor that could not go on.
-    failures: Arc<Mutex<Vec<String>>>,
+    /// What the test's own work held while the competitors asked, and the asks that ran inside
+    /// one of those holds: whether this run covered its window is decided here and nowhere else
+    /// (see [`Holds`]).
+    holds: Arc<Holds>,
+    /// One entry per competitor that reported: a question that failed, or a panic of its own.
+    /// Not the same list as the competitors that never asked (see [`Report`]).
+    reported: Arc<Mutex<Vec<String>>>,
     competitors: Vec<Competitor>,
+    /// Whether the end has been taken. The report is handed out once, so the drop that follows
+    /// [`Racers::finish`] must not stop anything again or say anything of its own.
+    ended: bool,
 }
 
 /// One competing thread and the one fact only it can tell: whether it asked at all.
@@ -58,12 +77,138 @@ struct Competitor {
     handle: JoinHandle<()>,
 }
 
+/// What one race ended with, in the three shapes a test has to tell apart.
+///
+/// The first is the competitors' answer about the implementation: a question that failed,
+/// because the rule the test is about was seen broken - `util.rs`'s "the name of a live holder
+/// was read as a name nobody holds" - or a competitor that panicked, which is that same answer
+/// given harder.
+///
+/// The other two are the harness's answer about the test, and they are two different questions.
+/// A competitor that never asked at all is a test whose own work never started, or one that
+/// ended before that competitor got past the meeting point: the competitor ran none of its
+/// question. A run in which every ask fell outside a hold is a test whose two sides never met
+/// in the window it is about (see [`Racers::hold`]): the questions ran, and none of them about
+/// what the test is about. Both mean the same thing for the result - this run is no evidence
+/// about the implementation either way - and neither of them is "the competitors could not go
+/// on", which is what a broken rule is.
+pub(crate) struct Report {
+    /// What the competitors reported: a question that failed, or a thread that panicked.
+    reported: Vec<String>,
+    /// The competitors that never asked a single question, and why the harness thinks so.
+    silent: Vec<String>,
+    /// Whether a competitor asked from end to end inside one hold - the fact that says the two
+    /// sides met in the window the test was written for.
+    covered: bool,
+}
+
+impl Report {
+    /// Read the end of a race where the test's result is. The three answers are said apart,
+    /// because they send a reader to three different places: a broken rule to the
+    /// implementation, a competitor that never asked to the test's own work, and a run that
+    /// covered nothing to the window the test meant to look at.
+    pub(crate) fn report(self) {
+        assert!(
+            self.reported.is_empty(),
+            "the competitors of this race reported:\n{:#?}",
+            self.reported
+        );
+        assert!(
+            self.silent.is_empty(),
+            "these competitors never asked - a competitor that asks nothing leaves a sequential \
+             run that looks like a race:\n{:#?}",
+            self.silent
+        );
+        assert!(
+            self.covered,
+            "no competitor asked from end to end inside one hold of what the test holds: the race \
+             was not covered"
+        );
+    }
+}
+
+/// The test's own work holding what its competitors ask about - the claim just taken, the lease
+/// whose name is being published, the session whose area is there - published from
+/// [`Racers::hold`] until this is dropped.
+///
+/// It is dropped before the thing it stands for is given up: an ask counts as one the race
+/// covered only when the same hold was in force before and after it (see [`Holds`]), so a hold
+/// taken back after its claim would credit an ask that ran across the end of that claim.
+pub(crate) struct Hold {
+    holds: Arc<Holds>,
+    number: usize,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Only this hold takes its own number back: a number another hold published is not this
+        // one's to give up.
+        let _ =
+            self.holds
+                .number
+                .compare_exchange(self.number, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// The holds the test's own work publishes, and the asks that ran inside one of them.
+///
+/// "The competitors asked" is not "the competitors asked while the test held what they ask
+/// about", and only the second says a race covered its window. Which of the two a run has is
+/// decided here, once: what a test says is when it holds ([`Racers::hold`]) and what each
+/// competitor asks, and the reason this reading is sound is written here rather than in each
+/// race's own comment.
+///
+/// What "inside one hold" is, is said by a number: a hold is published with the number it was
+/// given (0 while none is in force), every hold has a number of its own, and each number is
+/// published once. A competitor reads that number before its question and after it, and counts
+/// the ask only when it reads the same non-zero number on both sides: no hold was taken back
+/// and another published in between, because nothing publishes a number twice, so the test held
+/// what this ask was about for its whole length. That is the one thing a flag that every round
+/// sets and clears cannot say - a flag read as set before and after says only that some round
+/// was held at both ends, not that the same one was.
+struct Holds {
+    /// The number of the hold in force, 0 while the test's own work holds nothing.
+    number: AtomicUsize,
+    /// Asks that ran from end to end inside one hold: the overlap a race is for.
+    whole: AtomicUsize,
+    /// The number the next hold is published with, so that no number is published twice.
+    next: AtomicUsize,
+}
+
+impl Holds {
+    fn new() -> Self {
+        Self {
+            number: AtomicUsize::new(0),
+            whole: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// The number of the hold in force, which is what says whether an ask ran inside one.
+    fn held(&self) -> usize {
+        self.number.load(Ordering::SeqCst)
+    }
+
+    /// Count one ask that started and ended inside the hold numbered `held`.
+    fn asked_inside(&self, held: usize) {
+        if held != 0 && self.held() == held {
+            self.whole.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn covered(&self) -> bool {
+        self.whole.load(Ordering::SeqCst) > 0
+    }
+}
+
 impl Racers {
     pub(crate) fn new() -> Self {
         Self {
             gate: Arc::new(Gate::new()),
-            failures: Arc::new(Mutex::new(Vec::new())),
+            holds: Arc::new(Holds::new()),
+            reported: Arc::new(Mutex::new(Vec::new())),
             competitors: Vec::new(),
+            ended: false,
         }
     }
 
@@ -72,17 +217,19 @@ impl Racers {
     ///
     /// A `question` that fails ends its competitor and is reported by [`Racers::finish`]: a
     /// competitor that cannot ask any more is not one the test can still rely on. A competitor
-    /// that never asks at all - the test never opened the meeting point, or it ended before
-    /// this one got there - is reported by the same call, for the same reason.
+    /// that never asks at all - the test never opened the meeting point, or it ended before this
+    /// one got there - is reported by the same call, apart from the questions that failed. Every
+    /// ask made while a hold is published is counted as one the run covered ([`Racers::hold`]).
     pub(crate) fn spawn(
         &mut self,
         what: &'static str,
         question: impl Fn() -> Result<()> + Send + 'static,
     ) {
         let gate = Arc::clone(&self.gate);
+        let holds = Arc::clone(&self.holds);
         let asked = Arc::new(AtomicBool::new(false));
         let asked_by_competitor = Arc::clone(&asked);
-        let failures = Arc::clone(&self.failures);
+        let reported = Arc::clone(&self.reported);
         let handle = thread::spawn(move || {
             if !gate.wait() {
                 // The test's own work was over before this competitor got to the meeting
@@ -91,8 +238,14 @@ impl Racers {
             }
             while gate.is_asking() {
                 asked_by_competitor.store(true, Ordering::Relaxed);
-                if let Err(error) = question() {
-                    failures
+                // The hold this ask is made in, before and after the question: the two reads
+                // are what makes "the test held it for the whole ask" a fact and not an
+                // assumption (see [`Holds`]).
+                let held = holds.held();
+                let outcome = question();
+                holds.asked_inside(held);
+                if let Err(error) = outcome {
+                    reported
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push(format!("{what}: {error:#}"));
@@ -119,30 +272,59 @@ impl Racers {
         self.gate.open();
     }
 
-    /// Stop the competitors and report what they could not do: a question that failed, and a
-    /// competitor that never got to ask.
-    pub(crate) fn finish(mut self) -> Vec<String> {
-        self.halt();
-        self.failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    /// The test's own work now holds what its competitors ask about, until the handle is
+    /// dropped: the claim that was just taken, the lease whose name is being published, the
+    /// session whose area is being filled.
+    ///
+    /// One hold at a time: two in force at once would leave the number saying nothing about
+    /// either, and the number is the whole point ([`Holds`]) - it is what tells an ask made
+    /// while this round was held from one made between two rounds.
+    ///
+    /// Take it back before the thing it stands for is given up.
+    pub(crate) fn hold(&self) -> Hold {
+        let number = self.holds.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.holds.number.store(number, Ordering::SeqCst);
+        Hold {
+            holds: Arc::clone(&self.holds),
+            number,
+        }
     }
 
-    /// Stop every competitor - including the ones that never got past the meeting point - and
-    /// join them.
-    fn halt(&mut self) {
+    /// Wait, with a bound, until a competitor has asked from end to end inside one hold: call
+    /// this while holding something, and a run in which the two sides never met gets `false`
+    /// instead of a wait that nothing ends - the [`Report`] says the same thing at the end, and
+    /// this says it while the test still has its hold.
+    ///
+    /// The bound is one instant, not one per call: a run that has nothing to show returns at
+    /// once from every call after the first, so a race may call this in every round without
+    /// paying the bound in every round.
+    pub(crate) fn wait_for_a_covered_ask(&self, until: Instant) -> bool {
+        while !self.holds.covered() {
+            if Instant::now() >= until {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    }
+
+    /// Stop the competitors and hand back what the race ended with: what they reported, the ones
+    /// that never asked, and whether an ask ran inside a hold.
+    #[must_use = "a race whose report is not read says nothing about the implementation"]
+    pub(crate) fn finish(mut self) -> Report {
+        self.end()
+    }
+
+    /// The end of the test's own work, wherever it is taken: the competitors are stopped and
+    /// joined, and what they said is collected.
+    fn end(&mut self) -> Report {
         // The end is one value and it is set before the join below: a competitor inside
         // `question` stops when the meeting point answers "over", and one still waiting at it
         // is let go by the same answer. Joining without that would wait for a thread that has
         // no reason to return.
         self.gate.abandon();
-        self.join();
-    }
-
-    /// Join every competitor that has not been joined yet, reporting what it panicked with and
-    /// whether it ever asked.
-    fn join(&mut self) {
+        self.ended = true;
+        let mut silent = Vec::new();
         for competitor in self.competitors.drain(..) {
             let outcome = competitor.handle.join();
             if !competitor.asked.load(Ordering::Relaxed) {
@@ -151,13 +333,10 @@ impl Racers {
                 } else {
                     "never asked: the test's own work never started (Racers::start was not called)"
                 };
-                self.failures
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(format!("{}: {why}", competitor.what));
+                silent.push(format!("{}: {why}", competitor.what));
             }
             if let Err(panic) = outcome {
-                self.failures
+                self.reported
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(format!(
@@ -167,14 +346,40 @@ impl Racers {
                     ));
             }
         }
+        let reported = {
+            let mut reported = self
+                .reported
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *reported)
+        };
+        Report {
+            reported,
+            silent,
+            covered: self.holds.covered(),
+        }
     }
 }
 
 impl Drop for Racers {
     fn drop(&mut self) {
+        if self.ended {
+            // [`Racers::finish`] took the competitors and the report: nothing here is left to
+            // stop, and nothing left to say.
+            return;
+        }
         // The test's own work is over, whatever it ended with: its competitors stop here
         // instead of outliving it.
-        self.halt();
+        let report = self.end();
+        if thread::panicking() {
+            // The test is already on its way out with its own failure; a second panic here
+            // would abort the test binary instead of reporting anything.
+            return;
+        }
+        // Nothing read the report, and a run nobody reported on is the trap this harness is
+        // for: a test that lets its racers go instead of calling [`Racers::finish`] fails with
+        // what `finish` would have handed it.
+        report.report();
     }
 }
 
@@ -258,7 +463,8 @@ impl Gate {
     }
 
     /// Whether the meeting point was ever opened: a test that never called [`Racers::start`]
-    /// never had a competitor ask, which is what [`Racers::finish`] reports.
+    /// never had a competitor ask, which is what [`Report`] says apart from the questions that
+    /// failed.
     fn was_opened(&self) -> bool {
         self.lock().opened
     }
@@ -285,20 +491,98 @@ fn what_the_panic_said(panic: Box<dyn Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
 
-    /// The end of a test stops a competitor that never got past the meeting point, too: the
-    /// gate is the harness's, so ending the test can open it, and the join that follows is an
-    /// answer this test can fail on instead of a wait it hangs in. A `Barrier` in the test's
-    /// own hands could not do that - a thread parked in one is woken by the other side
-    /// arriving and by nothing else - which is the case this is: a test failing between
-    /// spawning its competitors and starting its own work.
+    /// [`Racers::finish`] on a thread of its own: a harness whose end stops nothing parks a
+    /// competitor forever, and joining it here would park the whole test binary instead of
+    /// failing this test.
+    fn finish_within(racers: Racers, within: Duration) -> Report {
+        let (report, finished) = mpsc::channel();
+        let finisher = thread::spawn(move || {
+            let _ = report.send(racers.finish());
+        });
+        let report = finished
+            .recv_timeout(within)
+            .expect("the end of a test did not stop and join its competitors");
+        finisher.join().unwrap();
+        report
+    }
+
+    /// Spin, with a bound, until `done` holds: a test that would otherwise wait for a competitor
+    /// that never comes has to be able to fail instead.
+    fn until(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    }
+
+    /// A race whose competitor asked nothing is a sequential run that looks like a race, so the
+    /// harness says so where the test's result is read - and it says it apart from what the
+    /// competitors reported, since a competitor that never asked reported nothing.
     #[test]
-    fn the_end_of_a_test_lets_loose_a_competitor_that_never_started_asking() {
+    fn finish_reports_a_competitor_that_never_asked() {
+        let mut racers = Racers::new();
+        racers.spawn("a competitor", || Ok(()));
+        // No [`Racers::start`]: the competitor never gets past the meeting point.
+        let report = finish_within(racers, Duration::from_secs(5));
+        assert!(
+            report.reported.is_empty(),
+            "a competitor that never asked reported something: {:#?}",
+            report.reported
+        );
+        assert_eq!(
+            report.silent,
+            vec![
+                "a competitor: never asked: the test's own work never started \
+                 (Racers::start was not called)"
+                    .to_string()
+            ],
+            "a competitor that never asked was not reported"
+        );
+        assert!(
+            !report.covered,
+            "a run in which nothing was asked was counted as covered"
+        );
+    }
+
+    /// Whether the two sides met is the harness's own fact: a test can tell that it asked, not
+    /// that its ask ran inside one of its holds.
+    #[test]
+    fn an_ask_that_ran_inside_one_hold_is_what_a_run_covered() {
+        let mut racers = Racers::new();
+        racers.spawn("a competitor", || Ok(()));
+        racers.start();
+        let hold = racers.hold();
+        assert!(
+            racers.wait_for_a_covered_ask(Instant::now() + Duration::from_secs(5)),
+            "no ask ran inside a hold that was still in force after it"
+        );
+        drop(hold);
+        let report = finish_within(racers, Duration::from_secs(5));
+        assert!(
+            report.covered,
+            "an ask that ran from end to end inside a hold was not counted"
+        );
+        assert!(
+            report.reported.is_empty() && report.silent.is_empty(),
+            "asking inside a hold reported something: {:#?} {:#?}",
+            report.reported,
+            report.silent
+        );
+    }
+
+    /// The other side of the same fact: every competitor asked, and none of the asks ran inside
+    /// a hold, so the run covered nothing - which is not a competitor that could not go on.
+    #[test]
+    fn an_ask_outside_every_hold_is_not_coverage() {
         let asked = Arc::new(AtomicUsize::new(0));
         let mut racers = Racers::new();
         {
@@ -308,57 +592,51 @@ mod tests {
                 Ok(())
             });
         }
-        // No [`Racers::start`] before the drop: the competitor is still at the gate.
-        let (ended, end) = mpsc::channel();
-        let stopping = thread::spawn(move || {
-            drop(racers);
-            let _ = ended.send(());
-        });
+        racers.start();
+        // No [`Racers::hold`]: the competitor asks, and never while the test held anything.
         assert!(
-            end.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "the end of the test did not stop a competitor that was never let loose"
+            until(|| asked.load(Ordering::Relaxed) > 0),
+            "the competitor never asked, so this test says nothing about coverage"
         );
-        stopping.join().unwrap();
-        assert_eq!(
-            asked.load(Ordering::Relaxed),
-            0,
-            "a competitor asked although the test's own work never started"
+        let report = finish_within(racers, Duration::from_secs(5));
+        assert!(
+            report.reported.is_empty() && report.silent.is_empty(),
+            "the competitor asked and reported nothing: {:#?} {:#?}",
+            report.reported,
+            report.silent
+        );
+        assert!(
+            !report.covered,
+            "an ask made outside every hold was counted as coverage"
         );
     }
 
-    /// [`Racers::finish`] on a thread of its own: a harness whose end stops nothing parks a
-    /// competitor forever, and joining it here would park the whole test binary instead of
-    /// failing this test.
-    fn finish_within(racers: Racers, within: Duration) -> Vec<String> {
-        let (result, finished) = mpsc::channel();
-        let finisher = thread::spawn(move || {
-            let _ = result.send(racers.finish());
-        });
-        let failures = finished
-            .recv_timeout(within)
-            .expect("the end of a test did not stop and join its competitors");
-        finisher.join().unwrap();
-        failures
-    }
-
-    /// A race whose competitor asked nothing is a sequential run that looks like a race, so
-    /// the harness says so where the test's result is read: this test would otherwise pass on
-    /// `finish` returning nothing at all.
+    /// The ending a test gets by letting its racers go is the same ending: a race that ran is
+    /// silent on that path too.
     #[test]
-    fn finish_reports_a_competitor_that_never_asked() {
+    fn a_race_that_ran_is_silent_when_the_test_lets_its_racers_go() {
         let mut racers = Racers::new();
         racers.spawn("a competitor", || Ok(()));
-        // No [`Racers::start`]: the competitor never gets past the meeting point.
-        let failures = finish_within(racers, Duration::from_secs(5));
-        assert_eq!(
-            failures,
-            vec![
-                "a competitor: never asked: the test's own work never started \
-                  (Racers::start was not called)"
-                    .to_string()
-            ],
-            "a competitor that never asked was not reported"
+        racers.start();
+        let hold = racers.hold();
+        assert!(
+            racers.wait_for_a_covered_ask(Instant::now() + Duration::from_secs(5)),
+            "no ask ran inside a hold that was still in force after it"
         );
+        drop(hold);
+        // No [`Racers::finish`]: the report is not read, and there is nothing to report.
+        drop(racers);
+    }
+
+    /// A test that lets its racers go instead of reading its report still hears what `finish`
+    /// would have handed it: a run nobody reported on is the trap this harness exists to close.
+    #[test]
+    #[should_panic(expected = "never asked")]
+    fn a_test_that_does_not_read_its_report_still_hears_it() {
+        let mut racers = Racers::new();
+        racers.spawn("a competitor", || Ok(()));
+        // Neither [`Racers::start`] nor [`Racers::finish`]: the test's own work ends here, and
+        // the report ends with it instead of vanishing.
     }
 
     /// The end of a test is one state and it is final: opening the meeting point afterwards

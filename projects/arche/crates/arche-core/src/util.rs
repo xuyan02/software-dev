@@ -603,10 +603,10 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::bail;
 
@@ -644,7 +644,8 @@ mod tests {
     /// returns can see it: what it takes is a reader asking throughout the publication. A name
     /// that its holder takes down and the next take publishes again is what a reader cannot
     /// tell apart from that window, so the name goes only while this test's gate is held, and
-    /// an ask is made under the same gate.
+    /// an ask is made under the same gate. Whether the two sides ever met is the harness's to
+    /// say ([`Racers::hold`]), not this test's.
     ///
     /// The readers are run by [`Racers`], like the races of `crate::repo`: they stop with this
     /// test's own work, the panic path - the one a regression is - included, so a failing run
@@ -657,14 +658,10 @@ mod tests {
         let readers = 4;
         let current = Arc::new(Mutex::new(None::<PathBuf>));
         let gate = Arc::new(Mutex::new(()));
-        // How often a reader asked while a published name was in the way: without that the two
-        // sides never met and the rounds prove nothing.
-        let asked = Arc::new(AtomicUsize::new(0));
         let mut racers = Racers::new();
         for _ in 0..readers {
             let current = Arc::clone(&current);
             let gate = Arc::clone(&gate);
-            let asked = Arc::clone(&asked);
             racers.spawn("a reader of a lease name", move || {
                 let Some(path) = current
                     .lock()
@@ -678,39 +675,36 @@ mod tests {
                     // The name is only taken down while this gate is held, so a name that
                     // is here in an ask is one no holder has taken down yet.
                     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if path.is_file() {
-                        if Lease::state(&path) != LeaseState::Held {
-                            bail!("the name of a live holder was read as a name nobody holds");
-                        }
-                        asked.fetch_add(1, Ordering::Relaxed);
+                    if path.is_file() && Lease::state(&path) != LeaseState::Held {
+                        bail!("the name of a live holder was read as a name nobody holds");
                     }
                 }
                 Ok(())
             });
         }
         racers.start();
+        // The overlap is what this test is for: every round is held until a reader has asked
+        // inside that hold, so a run which scheduled the two sides apart fails as "not covered"
+        // below instead of passing over rounds no reader looked at. One bound for the whole
+        // test: a run that never overlaps waits it once, not once per round.
+        let deadline = Instant::now() + Duration::from_millis(500);
         for round in 0..rounds {
             let path = temp.path().join("leases").join(format!("pass-{round}"));
             *current.lock().unwrap() = Some(path.clone());
+            let hold = racers.hold();
             let held = Lease::take(&path, &tmp)
                 .unwrap()
                 .unwrap_or_else(|| panic!("round {round}: the name was not free"));
             a_held_name_is_still_there(&path, "a lease");
+            racers.wait_for_a_covered_ask(deadline);
             {
                 // Only here does the name go, and no ask is halfway through it.
                 let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 drop(held);
             }
+            drop(hold);
         }
-        let failures = racers.finish();
-        assert!(
-            failures.is_empty(),
-            "the readers of a lease name could not go on: {failures:#?}"
-        );
-        assert!(
-            asked.load(Ordering::Relaxed) > 0,
-            "no reader asked while a lease name was published"
-        );
+        racers.finish().report();
     }
 
     /// A name a holder that is gone left behind is taken over, and one a live holder has is left
