@@ -20,11 +20,15 @@ impl RequestBody {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
 
-    /// The body as text, for the requests that carry lines rather than records.
-    pub(crate) fn as_str(&self) -> Result<&str> {
-        std::str::from_utf8(&self.bytes).context("request body is not UTF-8")
-    }
+/// The body of a request as text, for the requests that carry lines rather than records.
+///
+/// A body that is not UTF-8 is the request's own mistake, and it is the same mistake on
+/// either transport: the ref lines of a push are text wherever they arrive, so the rule is
+/// asked here and not once per transport ([`crate::routes`] reads them).
+pub(crate) fn text(body: &[u8]) -> Result<&str> {
+    std::str::from_utf8(body).context("request body is not UTF-8")
 }
 
 /// What one request body carries, which decides how much it may declare.

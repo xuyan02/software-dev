@@ -7,14 +7,18 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use arche_core::Repository;
 use arche_core::pack::decode_bundle;
-use arche_core::protocol::{BRANCH_NOT_FOUND, LISTING_PAGE_BYTES};
+use arche_core::protocol::BRANCH_NOT_FOUND;
 
-use crate::answers::{ListingAnswer, ListingRequest, listing_answer, record_answer, ref_listing};
+use crate::answers::{
+    ListingAnswer, ListingRequest, listing_answer, listing_too_large_message, record_answer,
+    ref_listing,
+};
 use crate::body::Body;
 use crate::options::ServerOptions;
 use crate::push::{
     MAX_REF_LINE, Push, PushPolicy, RefUpdate, RefUpdates, push_updates, stage_bundle,
 };
+use crate::routes::RECORD_WRITES_NEED_A_SESSION;
 use crate::session::{PushSession, SessionFull};
 
 pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
@@ -42,12 +46,9 @@ pub(crate) fn write_listing(output: &mut dyn Write, answer: ListingAnswer) -> Re
         }
         ListingAnswer::MissingBranch => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
         ListingAnswer::InvalidBranch(error) => write_error(output, &anyhow!(error))?,
-        ListingAnswer::TooLarge => write_error(
-            output,
-            &anyhow!(
-                "the record listing is larger than {LISTING_PAGE_BYTES} bytes; read it a page at a time"
-            ),
-        )?,
+        // The one sentence for a listing that does not fit, written by [`answers`] and
+        // the same one HTTP sends as the body of its `413`.
+        ListingAnswer::TooLarge => write_error(output, &anyhow!(listing_too_large_message()))?,
     }
     Ok(())
 }
@@ -387,7 +388,9 @@ pub(crate) fn run_stdio(
             // session is made reachable by a later refs command, and no guard
             // covers the window between the two.
             let Some(open) = &session else {
-                writeln!(output, "ERR record writes require a push session")?;
+                // One sentence for one rule, shared with HTTP's `PUT files/<record>`
+                // ([`crate::routes::RECORD_WRITES_NEED_A_SESSION`]).
+                writeln!(output, "ERR {RECORD_WRITES_NEED_A_SESSION}")?;
                 output.flush()?;
                 continue;
             };

@@ -153,12 +153,12 @@ pub(crate) fn listing_query(query: &str) -> Result<(Option<String>, Option<Strin
 
 /// The message a client gets for a listing it asked for whole and does not fit.
 ///
-/// The same body over both transports, because the answer is the same: a listing whose
-/// size is the repository's size is what paging exists to avoid, and the client that
-/// asked for it has to ask page by page instead.
-pub(crate) fn listing_too_large_body() -> Vec<u8> {
+/// One sentence for both transports, because the answer is one: a listing whose size is
+/// the repository's size is what paging exists to avoid, and the client that asked for it
+/// has to ask page by page instead. HTTP sends it as the body of its `413` and stdio as
+/// its `ERR` line ([`crate::routes::Answer::TooLarge`]), so it is written once.
+pub(crate) fn listing_too_large_message() -> String {
     format!(
         "the record listing is larger than {LISTING_PAGE_BYTES} bytes; read it a page at a time"
     )
-    .into_bytes()
 }

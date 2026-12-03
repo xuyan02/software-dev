@@ -177,11 +177,11 @@ impl PushPolicy {
 
 /// The push a protected branch refused.
 ///
-/// A type of its own because the answer is decided by it and not by the error's text: HTTP
-/// answers a refused branch `403` - the client may push, just not there - and every other
-/// refusal `409` ([`push_answer`]), while stdio writes the same sentence in its one `ERR`
-/// frame. Both transports read the same value, so they cannot disagree about which
-/// refusal this was.
+/// A type of its own because the answer is decided by it and not by the error's text: a
+/// refused branch is `403` - the client may push, just not there - and every other refusal
+/// is `409` ([`crate::routes::Answer::Forbidden`], [`crate::routes::Answer::Conflict`]),
+/// while stdio writes the same sentence in its one `ERR` frame. Both transports read the
+/// same value, so they cannot disagree about which refusal this was.
 #[derive(Debug)]
 pub(crate) struct ProtectedBranch(String);
 
@@ -196,20 +196,6 @@ impl std::fmt::Display for ProtectedBranch {
 }
 
 impl std::error::Error for ProtectedBranch {}
-
-/// The answer to one push over HTTP.
-///
-/// A refused protected branch is `403` and every other refusal is `409`: the two are told
-/// apart by the error the shared commit returned, not by the command that carried it.
-pub(crate) fn push_answer(result: Result<()>) -> (&'static str, Vec<u8>) {
-    match result {
-        Ok(()) => ("200 OK", Vec::new()),
-        Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
-            ("403 Forbidden", format!("{error:#}").into_bytes())
-        }
-        Err(error) => ("409 Conflict", format!("{error:#}").into_bytes()),
-    }
-}
 
 /// The ref commands of a bundle, as the updates the push carries.
 ///

@@ -1,0 +1,530 @@
+//! The routes of a server: what a request asks for, decided once for every transport.
+//!
+//! A transport is an encoding ([`crate`]): a request becomes an [`Ask`], and an [`Answer`]
+//! becomes the bytes that transport sends. Everything between the two is decided here -
+//! which repository a path names, what a push publishes, what a listing names, and which
+//! of the ways it can end is the request's mistake, this server's failure, or a state that
+//! ends by itself - so that a rule cannot be written twice, once per transport, and read as
+//! two different answers.
+//!
+//! An answer is a value ([`Answer`]) and not a status line, because a status line is HTTP's:
+//! the same answer is `413 Content Too Large` over HTTP and one `ERR` line over stdio, and
+//! the sentence a client reads belongs to neither of them. What a route cannot do at all is
+//! an error: it means this server failed, which is `500` over HTTP and the same `ERR` line
+//! over stdio.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use arche_core::pack::decode_bundle;
+use arche_core::protocol::{decode_query_value, valid_record_path, validate_repository_name};
+use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
+
+use crate::answers::{
+    ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_message,
+    record_answer, ref_listing,
+};
+use crate::body::text;
+use crate::push::{ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle};
+use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp, TooManySessions};
+
+/// What a record write outside a push session is refused with.
+///
+/// The rule is one, so the sentence is one: a record written on its own is made reachable
+/// by a later, separate refs request, and no guard covers the window between the two - which
+/// is why records arrive in a session the server opened. A client reads this answer to tell
+/// "send it in a session" from "this write is wrong", so both transports say it the same way
+/// and a change to it is a change in one place.
+pub(crate) const RECORD_WRITES_NEED_A_SESSION: &str =
+    "record writes require a push session (?push=)";
+
+/// The repositories one server serves, and what a route answers from.
+///
+/// The root and the branches only an admin may move are the policy; the session registry is
+/// the state the requests share. They are one value because they belong to one server: a
+/// second registry would be a second limit that limits nothing the first one does.
+pub(crate) struct Repositories {
+    root: PathBuf,
+    sessions: Arc<PushSessions>,
+    protected: Arc<[String]>,
+}
+
+impl Repositories {
+    pub(crate) fn new(
+        root: PathBuf,
+        sessions: Arc<PushSessions>,
+        protected: Arc<[String]>,
+    ) -> Self {
+        Self {
+            root,
+            sessions,
+            protected,
+        }
+    }
+
+    /// The directory the repositories are stored under.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The branch rule a push carried by this request is judged by.
+    ///
+    /// The identity is the request's own - the token it carried, or the process that
+    /// started a stdio session - and the rule is the same value either way
+    /// ([`PushPolicy`]), so the two transports cannot judge the same refs differently.
+    fn policy(&self, admin: bool) -> PushPolicy {
+        PushPolicy::new(Arc::clone(&self.protected), admin)
+    }
+}
+
+/// One request, as a route reads it: what it asks for, what it carries, and who it is.
+pub(crate) struct Ask<'a> {
+    pub(crate) method: &'a str,
+    /// The path of the request, query included and not yet decoded.
+    pub(crate) path: &'a str,
+    pub(crate) body: &'a [u8],
+    /// Whether this identity may move a protected branch.
+    pub(crate) admin: bool,
+}
+
+/// The answer to a request, before a transport frames it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// `200 OK`: this body is the answer.
+    Body(Vec<u8>),
+    /// `201 Created`: the repository was made, and there is nothing else to say.
+    Made,
+    /// `400 Bad Request`: the request itself is wrong, and this says what is wrong with it.
+    Refused(String),
+    /// `403 Forbidden`: this identity may not move that branch.
+    Forbidden(String),
+    /// `404 Not Found`: no such name. What a transport says about it is its own - stdio
+    /// names the record it could not read.
+    Missing,
+    /// `404 Not Found`: the branch the listing was asked about is not one this repository
+    /// has. The body is [`arche_core::protocol::BRANCH_NOT_FOUND`], so a client can tell it
+    /// apart from a server that does not know `?branch=` at all.
+    MissingBranch,
+    /// `405 Method Not Allowed`: the route has no answer for that method.
+    NotAllowed,
+    /// `409 Conflict`: the name is taken, or the upload can only be started again.
+    Conflict(String),
+    /// `413 Content Too Large`: more than one answer may carry.
+    TooLarge(String),
+    /// `503 Service Unavailable`: this server is busy with normal work, and the same
+    /// request can be sent again unchanged.
+    Busy(String),
+}
+
+/// Answer one request.
+///
+/// The first segment of the path names the repository directory under the root. It is
+/// decoded here, by the same rule the `?name=` of `POST /repos` is read with, so that a name
+/// is addressed as the name it is: a space, a `?`, a `#` or a character outside ASCII is
+/// `%20`, `%3F`, `%23` or its UTF-8 bytes in a path, and a segment read as it stands would
+/// name a repository whose name is that text - or, for a `?`, only the part of it before the
+/// query. A segment that is not valid percent-encoding names no repository this server has,
+/// and reading it as some other name would open the wrong one.
+pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answer> {
+    let path = ask.path.split('?').next().unwrap_or(ask.path);
+    let path = path.trim_start_matches('/');
+    let (segment, rest) = path.split_once('/').unwrap_or((path, ""));
+    let Some(repo) = decode_query_value(segment) else {
+        return Ok(Answer::Refused(format!(
+            "repository name {segment:?} in the request path is not correctly encoded"
+        )));
+    };
+    let repo = repo.as_str();
+    // A name this server would not create is not one it addresses either, and a request
+    // that tries is refused before it becomes a path. The refusal is the request's, not this
+    // server's: `POST /repos` answers the same name with `400`, and a client reads a `500`
+    // as "the server is broken" rather than as "this name is not one a repository can have"
+    // - a remote configured with such a name would look like a failing server.
+    if let Err(error) = validate_repository_name(repo) {
+        return Ok(Answer::Refused(format!("{error:#}")));
+    }
+    match (ask.method, repo, rest) {
+        ("GET", "repos", "") => list_repositories(repositories),
+        ("POST", "repos", "") => create_repository(repositories, ask),
+        _ => {
+            let repository = Repository::open(repositories.root.join(repo))?;
+            about_a_repository(repositories, &repository, ask, rest)
+        }
+    }
+}
+
+/// `GET /repos`: the repositories this server offers, one name per line.
+fn list_repositories(repositories: &Repositories) -> Result<Answer> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(repositories.root())? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !entry.path().join(".arche").is_dir() {
+            continue;
+        }
+        // The answer is one name per line, so a directory name that is not one name - a
+        // line break in it is two repositories, a name that is not a path segment is none -
+        // is left out instead of breaking the list for every other name in it. Creation
+        // refuses such a name; what an older version left behind is what this covers.
+        //
+        // What the listing offers has to be what a request for it can read. A directory
+        // holding an initialisation that never finished is one every request for it answers
+        // with the error `Repository::open` gives - the lease says a killed `arche init` or
+        // `arche clone` left it - so it is not a repository a client may clone from or push
+        // to, and naming it here would offer a repository that cannot be used. The next
+        // `arche init` there fills it, and it is listed from then on.
+        //
+        // The name has to be one a request can spell as well: the first segment of a request
+        // path is decoded to UTF-8 (`decode_query_value`), so a directory whose name is not
+        // UTF-8 is one no request addresses, and replacing its bytes with U+FFFD
+        // (`to_string_lossy`) would list a name that opens nothing - the request for it
+        // reaches `Repository::open` with a directory that is not there and answers `500`.
+        // Such a name is left out, like a name that is not one path segment.
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let name = name.to_owned();
+        if validate_repository_name(&name).is_ok() && !is_unfinished_initialisation(&entry.path()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(Answer::Body(names.join("\n").into_bytes()))
+}
+
+/// `POST /repos:name=&source=`: make a repository, or say why it cannot be made.
+fn create_repository(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answer> {
+    let query = ask.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut name = None;
+    let mut source = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        // Both are the client's text, and a source URL holds `://` and often `?` and `&`:
+        // the value is decoded here, so the repository is created with what the client
+        // meant and not with what a URL escaping layer turned it into.
+        let Some(value) = decode_query_value(value) else {
+            return Ok(Answer::Refused(format!(
+                "query parameter {key} is not correctly encoded"
+            )));
+        };
+        match key {
+            "name" => name = Some(value),
+            "source" => source = Some(value),
+            _ => {}
+        }
+    }
+    let Some(name) = name else {
+        return Ok(Answer::Refused("missing name".to_owned()));
+    };
+    // The name is a directory under the root and a line of the listing [`list_repositories`]
+    // answers, and it comes from a query parameter: empty or `.` names the serve root
+    // itself, `/` or `..` leaves it, and a line break is two repositories in a list that
+    // holds one per line. It is refused here, where it would become a path.
+    if let Err(error) = validate_repository_name(&name) {
+        return Ok(Answer::Refused(format!("{error:#}")));
+    }
+    // A name that is already taken - by a repository, by a claim another initialisation is
+    // filling right now, or by a `.arche` that is not a directory - is the request's own
+    // answer, not this server's failure; [`created_answer`] says which of the two a failure
+    // is by its type, not by its text.
+    match Repository::init_with_source(repositories.root.join(&name), source.as_deref()) {
+        Ok(_) => Ok(Answer::Made),
+        Err(error) => created_answer(error),
+    }
+}
+
+/// The answer to a request about one repository of this server.
+fn about_a_repository(
+    repositories: &Repositories,
+    repo: &Repository,
+    ask: &Ask<'_>,
+    rest: &str,
+) -> Result<Answer> {
+    match (ask.method, rest) {
+        // The three read paths below are one implementation each, and the same ones the
+        // stdio commands run: what a transport adds is the encoding of the answer, never the
+        // rule that produced it.
+        ("GET", "refs") => Ok(Answer::Body(ref_listing(repo)?.into_bytes())),
+        ("GET", "source") => Ok(Answer::Body(
+            repo.source_url().unwrap_or_default().as_bytes().to_vec(),
+        )),
+        ("PUT", "refs") => ref_push(repositories, repo, ask),
+        ("POST", "push-session") => open_session(repositories, repo),
+        ("POST", "push") => bundle_push(repositories, repo, ask),
+        ("GET", "comments") => Ok(Answer::Body(repo.export_comments()?)),
+        ("PUT", "comments") => Ok(Answer::Body(repo.import_comments(ask.body, false)?)),
+        ("GET", "files") => listing(repo, ask.path),
+        (method, relative) if relative.starts_with("files/") => {
+            let relative = relative.trim_start_matches("files/");
+            match method {
+                // A listing names the path a record is stored under, and a repack moves
+                // loose records into a pack and removes them - which is what happens after
+                // every push. `record_bytes` serves a packed record through that same path;
+                // reading the loose file alone answers 500 for every record the branch
+                // listing just named.
+                "GET" => Ok(match record_answer(repo, relative) {
+                    Ok(Some(bytes)) => Answer::Body(bytes),
+                    Ok(None) => Answer::Missing,
+                    Err(error) => Answer::Refused(format!("{error:#}")),
+                }),
+                // A record written on its own is made reachable by a later, separate refs
+                // request, so no guard can cover the window between the two and a collection
+                // pass would delete the record inside it. Records therefore only arrive in a
+                // push session, which publishes them and moves the refs under one guard.
+                "PUT" => Ok(write_record(repositories, repo, ask, relative)),
+                _ => Ok(Answer::NotAllowed),
+            }
+        }
+        _ => Ok(Answer::Missing),
+    }
+}
+
+/// `PUT /<repo>/refs?push=`: publish what the session staged, and move the refs.
+fn ref_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) -> Result<Answer> {
+    // The session is taken out of the registry before anything is decided about the
+    // request, so the area it staged into is given up whether this request publishes it or
+    // refuses it. A refusal below drops the session with the same effect - and a name this
+    // server did not open is refused here, before any of the refs are judged: the records it
+    // staged are not in an area this server holds, so there would be nothing to publish.
+    let session = match push_id(ask.path) {
+        Some(name) => match repositories.sessions.take(repo, &name) {
+            Ok(session) => Some(session),
+            Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+        },
+        None => None,
+    };
+    // The same line-by-line judgement the stdio block gets, from the same code
+    // ([`RefUpdates`]): one push, whatever carries its refs.
+    let body = match text(ask.body) {
+        Ok(body) => body,
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+    };
+    let mut refs = RefUpdates::default();
+    for line in body.lines() {
+        refs.line(line);
+    }
+    let updates = match refs.finish() {
+        Ok(updates) => updates,
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+    };
+    // Committing the push - judging the branch rule, publishing what the session staged and
+    // moving the refs - is one implementation, shared with `POST /push` and with both stdio
+    // commands that carry a push.
+    Ok(push_answer(
+        Push::new(
+            session,
+            updates,
+            "HTTP ref push",
+            repositories.policy(ask.admin),
+        )
+        .commit(repo),
+    ))
+}
+
+/// `POST /<repo>/push-session`: an area for a push that arrives one record at a time.
+fn open_session(repositories: &Repositories, repo: &Repository) -> Result<Answer> {
+    // The records of a push that arrives one at a time wait in a staging area until the refs
+    // request publishes them, and that area belongs to one upload: two clients that stage
+    // into one area publish each other's records, and one of them loses the records it is
+    // still sending. A name a client picks cannot keep them apart, because nothing tells two
+    // clients that picked the same name from one client sending twice - so the session is
+    // opened here, its area is named and leased by the server, and this answer carries the
+    // name every later request of that upload is addressed by.
+    //
+    // The name is the server's, so nothing this can fail on is the request's: the answer
+    // says which of the two it was ([`session_answer`]), which is what lets a client tell
+    // "busy" from "this server cannot stage anything right now".
+    match repositories.sessions.open(repo) {
+        Ok(name) => Ok(Answer::Body(name.into_bytes())),
+        Err(error) => session_answer(error),
+    }
+}
+
+/// `POST /<repo>/push`: one push that carries its records in its body.
+fn bundle_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) -> Result<Answer> {
+    let bundle = match decode_bundle(ask.body) {
+        Ok(bundle) => bundle,
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+    };
+    let updates = match push_updates(&bundle) {
+        Ok(updates) => updates,
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+    };
+    // The bundle lands in a session of its own, so a bundle that fails half-way - and
+    // leaves the records it wrote behind - gives its area up instead of leaving it in
+    // `incoming/`. That session is this request's own - it is staged into, published and
+    // given up before the answer goes out - so it never enters the registry whose size the
+    // table bounds ([`PushSessions`]): a full table is not a state this route can be
+    // refused with, and the answer that says "busy, try again" belongs to
+    // `POST /push-session` alone. What can fail here is making the area or its lease, which
+    // is this server's failure and is answered `500` by the transport - the answer
+    // [`session_answer`] gives that same failure.
+    let session = PushSession::open(repo)?;
+    if let Err(error) = stage_bundle(&session, &bundle) {
+        return Ok(Answer::Refused(format!("{error:#}")));
+    }
+    Ok(push_answer(
+        Push::new(
+            Some(session),
+            updates,
+            "HTTP push",
+            repositories.policy(ask.admin),
+        )
+        .commit(repo),
+    ))
+}
+
+/// `GET /<repo>/files?branch=&after=`: one page of a record listing, or the whole of it.
+fn listing(repo: &Repository, path: &str) -> Result<Answer> {
+    let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+    // Both values are the client's text: a branch name holds `&`, `=` and `#` as well as
+    // `feat/x` does, so it is decoded before it is compared against the branches this
+    // repository holds.
+    let (branch, after) = match listing_query(query) {
+        Ok(query) => query,
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
+    };
+    // `after=` is what a client that pages asks with, and an empty cursor is the first page:
+    // the answer then says whether the listing goes on. A request without it is a client
+    // that reads one listing, so it is answered with the whole listing - under the same
+    // bound a page has, and refused when it does not fit one ([`listing_answer`]).
+    let request = match after.as_deref() {
+        Some(after) => ListingRequest::Page {
+            after: (!after.is_empty()).then_some(after),
+        },
+        None => ListingRequest::Whole,
+    };
+    Ok(match listing_answer(repo, branch.as_deref(), request)? {
+        // Over HTTP a page and a whole listing are the same bytes: the page carries its
+        // marker line, and a client that does not page reads the names it got.
+        ListingAnswer::Page(body) | ListingAnswer::Whole(body) => Answer::Body(body.into_bytes()),
+        // A branch the repository does not have is an answer - there is nothing of it to
+        // list - and not the `500` a failed request gets.
+        ListingAnswer::MissingBranch => Answer::MissingBranch,
+        ListingAnswer::InvalidBranch(error) => Answer::Refused(error),
+        ListingAnswer::TooLarge => Answer::TooLarge(listing_too_large_message()),
+    })
+}
+
+/// `PUT /<repo>/files/<relative>?push=`: stage one record of an upload.
+fn write_record(
+    repositories: &Repositories,
+    repo: &Repository,
+    ask: &Ask<'_>,
+    relative: &str,
+) -> Answer {
+    let Some(name) = push_id(ask.path) else {
+        return Answer::Refused(RECORD_WRITES_NEED_A_SESSION.to_owned());
+    };
+    if !valid_record_path(relative) {
+        return Answer::Refused("invalid record path".to_owned());
+    }
+    // The area is the session's, not the client's: the request names a session the server
+    // opened (`POST /<repo>/push-session`) and answers no other, so two uploads cannot be put
+    // in one directory - which would publish what one of them is still writing. The record
+    // and that answer are one step, so a write cannot land in an area the upload has already
+    // published or given up ([`PushSessions::stage`]).
+    match repositories.sessions.stage(repo, &name, relative, ask.body) {
+        Ok(()) => Answer::Body(Vec::new()),
+        Err(error) => staging_answer(error),
+    }
+}
+
+/// The `?push=` session name of a request, decoded.
+///
+/// It is the name the server answered when it opened the session ([`PushSessions::open`]),
+/// carried back by the client, so reading it here is only ever comparing it with the names
+/// the registry holds - it is never a path.
+pub(crate) fn push_id(path: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some(("push", value)) = pair.split_once('=') {
+            return decode_query_value(value);
+        }
+    }
+    None
+}
+
+/// The answer to a request that asked for a push session.
+///
+/// Nothing an open can fail on belongs to the request: the client brings no name and no
+/// content - the server names the session and leases the area ([`PushSessions::open`]) - so
+/// `400`, which says "your request was wrong", is never the right answer here, and the two
+/// failures are told apart by the error and not by its text.
+///
+/// A full table ([`TooManySessions`]) is a state of this process that ends by itself when an
+/// upload is published or goes idle, so it is [`Answer::Busy`] - the same "busy, try again"
+/// a peer with no connection slot gets - and a client that retries a moment later gets its
+/// session. Only the registry answers it, so it is only `POST /push-session` that can be
+/// answered it: `POST /push` stages a bundle in a session of its own, which is published and
+/// given up within that request and never enters the table. Everything else is the server
+/// failing to make the area (the staging directory or its lease cannot be written,
+/// [`PushSession::open`]), which is an error here - the half `POST /push` shares, where
+/// making the area of its bundle session fails the same way.
+fn session_answer(error: anyhow::Error) -> Result<Answer> {
+    if error.downcast_ref::<TooManySessions>().is_some() {
+        return Ok(Answer::Busy(format!("{error:#}")));
+    }
+    Err(error)
+}
+
+/// The answer to a request that asked for a repository to be created.
+///
+/// `POST /repos` creates a directory under the root, and what it can fail on is two kinds of
+/// thing. A name that is already taken is the request's own answer: a repository, a claim
+/// another initialisation is filling right now, and a `.arche` that is not a directory are
+/// one `AlreadyExists` ([`Repository::init_with_source`]), and [`Answer::Conflict`] says
+/// exactly that - the client can tell "this name is taken, so the repository I meant is
+/// there" from "the server is broken", which is what a `500` says. A creation retried after
+/// a lost answer, a preparation step run twice, and two peers creating the same name at once
+/// all land on this answer instead of on a `500` that leaves them no way to tell the two
+/// apart.
+///
+/// Everything else is this server's failure: the root or the directory cannot be created,
+/// the skeleton or the bootstrap commit cannot be written, and the claim cannot be asked
+/// about at all. Which of the two it is decided by the error type, not by its text, like
+/// [`session_answer`] and [`staging_answer`].
+fn created_answer(error: anyhow::Error) -> Result<Answer> {
+    if error.downcast_ref::<AlreadyExists>().is_some() {
+        return Ok(Answer::Conflict(format!("{error:#}")));
+    }
+    Err(error)
+}
+
+/// The answer to a record a push session did not take.
+///
+/// The refusals are told apart by the error the session's own answer carries, not by its
+/// text: an upload that would take more than one session may stage is
+/// [`Answer::TooLarge`], one whose session has been given up - published, past its deadline,
+/// or past what it may stage - is [`Answer::Conflict`], because the client can only start the
+/// upload again, and everything else, a name this server never answered included, is the
+/// request's own mistake.
+fn staging_answer(error: anyhow::Error) -> Answer {
+    if error.downcast_ref::<SessionFull>().is_some() {
+        Answer::TooLarge(format!("{error:#}"))
+    } else if error.downcast_ref::<SessionGivenUp>().is_some() {
+        Answer::Conflict(format!("{error:#}"))
+    } else {
+        Answer::Refused(format!("{error:#}"))
+    }
+}
+
+/// The answer to a push that was committed, or refused.
+///
+/// A branch the identity may not move is [`Answer::Forbidden`] - the rule refused it, and the
+/// client can only ask its admin - and every other refusal is [`Answer::Conflict`]: the refs
+/// this push expected are not the ones the repository has, or the records it names cannot be
+/// published, and the client's next step is a transfer, not a corrected request.
+fn push_answer(result: Result<()>) -> Answer {
+    match result {
+        Ok(()) => Answer::Body(Vec::new()),
+        Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
+            Answer::Forbidden(format!("{error:#}"))
+        }
+        Err(error) => Answer::Conflict(format!("{error:#}")),
+    }
+}

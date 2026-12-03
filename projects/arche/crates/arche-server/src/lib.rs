@@ -13,10 +13,12 @@
 //!
 //! - `options`: what a server is configured with ([`ServerOptions`]);
 //! - `session`: the staging areas a client's uploads wait in;
+//! - `routes`: what a request asks for, decided once for both transports - the routes, the
+//!   answers, and the policy that tells a request's mistake from a busy server;
 //! - `push`: one push, committed once - the branch rule and the refs it moves;
 //! - `answers`: the ref listing, the record listing and one record, for either transport;
 //! - `body`: the bodies a request may carry, and what the process holds of them;
-//! - `http`: the connection loop, request parsing and routing that speaks HTTP;
+//! - `http`: the connection loop, request parsing and the status line an answer becomes;
 //! - `stdio`: the same answers over one pair of streams.
 //!
 //! [`serve`], [`serve_with_listener`] and [`serve_stdio`] are the whole public surface: the
@@ -27,6 +29,7 @@ mod body;
 mod http;
 mod options;
 mod push;
+mod routes;
 mod session;
 mod stdio;
 
