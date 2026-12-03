@@ -161,10 +161,13 @@ system + user
 规则：
 
 - `LlmConfig.tools: Vec<String>` 声明本节点可见的工具名；
-- 模型调用未启用的工具，返回 `tool.denied` 错误结果，不执行；
+- 模型调用未启用的工具，返回 `{"tool": ..., "error": {"code": <codes::DENIED = 3>, "message": ...}}`
+  这种错误结果（见 §7），不执行；不存在名为 `tool.denied` 的错误形态；
 - 工具错误以固定 JSON 回给模型；
 - 没有 max_steps；循环在模型不再返回 tool calls 时结束；
-- 节点最终输出是 `Value::String(final_content)`。
+- 节点最终输出是**解析后的 JSON 值**（`parse_node_output`），不是字符串：最终回复必须是该节点
+  约定的 JSON 对象，解析失败会补一次纠正消息重试，第二次仍失败则节点以
+  `LLM node returned invalid JSON: ...` 失败（`NodeError`），调用方必须准备失败分支。
 
 ## 6. 固定节点
 

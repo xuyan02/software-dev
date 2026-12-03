@@ -235,16 +235,22 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                 }
                 messages.extend(ctx.history().messages().iter().cloned());
             }
-            let response = runtime
-                .models
-                .complete(LlmRequest {
-                    model: model.clone(),
-                    params: params.clone(),
-                    messages: messages.clone(),
-                    tools: tools.clone(),
-                })
-                .await
-                .map_err(|error| NodeError::failed(error.to_string()))?;
+            // `LlmParams::timeout` is the per-request deadline: the gateway's own
+            // timeout is client-wide, so a node that asks for a shorter (or longer)
+            // budget had no effect until this call was wrapped.
+            let complete = runtime.models.complete(LlmRequest {
+                model: model.clone(),
+                params: params.clone(),
+                messages: messages.clone(),
+                tools: tools.clone(),
+            });
+            let completed = match params.timeout {
+                Some(limit) => tokio::time::timeout(limit, complete).await.map_err(|_| {
+                    NodeError::failed(format!("LLM request timed out after {limit:?}"))
+                })?,
+                None => complete.await,
+            };
+            let response = completed.map_err(|error| NodeError::failed(error.to_string()))?;
             let message = response.message;
             let final_answer = message.tool_calls.is_empty();
             ctx.history_mut().push(message.clone());
@@ -501,6 +507,13 @@ async fn compress_history(
 
     let keep_budget = (budget / 4).max(1);
     let keep_from = keep_start(ctx.history().messages(), keep_budget);
+    // The assistant call and its tool results must reach the provider together:
+    // summarizing the batch the model is working with would replace the tool
+    // output with a summary, so the model would call the tool again and again.
+    let keep_from = match trailing_tool_batch_start(ctx.history().messages()) {
+        Some(batch_start) => keep_from.min(batch_start),
+        None => keep_from,
+    };
     if keep_from == 0 {
         return Ok(false);
     }
@@ -540,13 +553,39 @@ async fn summarize_history(
 }
 
 fn estimate_history_tokens(messages: &[LlmMessage]) -> usize {
-    messages
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+/// Every part of a message that `openai::message_json` sends back to the
+/// provider, not just `content`: base64 images and `reasoning_content` are
+/// re-sent on every turn and dominated the budget when only `content` was
+/// counted, so compression never triggered before the provider rejected the
+/// request.
+fn estimate_message_tokens(message: &LlmMessage) -> usize {
+    let tool_calls = serde_json::to_string(&message.tool_calls).unwrap_or_default();
+    let reasoning = message.reasoning_content.as_deref().unwrap_or_default();
+    let images: usize = message
+        .images
         .iter()
-        .map(|message| {
-            let tool_calls = serde_json::to_string(&message.tool_calls).unwrap_or_default();
-            estimate_tokens(&message.content) + estimate_tokens(&tool_calls)
-        })
-        .sum()
+        .map(|image| estimate_tokens(&image.media_type) + estimate_tokens(&image.data_base64))
+        .sum();
+    estimate_tokens(&message.content)
+        + estimate_tokens(&tool_calls)
+        + estimate_tokens(reasoning)
+        + images
+}
+
+/// Index of the assistant message that opened the trailing tool batch, when the
+/// history ends inside one (a call without results yet) or right after one.
+fn trailing_tool_batch_start(messages: &[LlmMessage]) -> Option<usize> {
+    for (index, message) in messages.iter().enumerate().rev() {
+        match message.role {
+            LlmRole::Tool => continue,
+            LlmRole::Assistant if !message.tool_calls.is_empty() => return Some(index),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn estimate_tokens(text: &str) -> usize {
@@ -562,7 +601,7 @@ fn keep_start(messages: &[LlmMessage], keep_budget: usize) -> usize {
     let mut tokens = 0;
     let mut start = messages.len();
     for (index, message) in messages.iter().enumerate().rev() {
-        tokens += estimate_tokens(&message.content);
+        tokens += estimate_message_tokens(message);
         if tokens > keep_budget {
             start = index + 1;
             break;

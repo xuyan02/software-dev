@@ -1091,25 +1091,25 @@ pub struct Concept {
     pub name: SymbolHash,        // qname 的本地 key
     pub parent: SymbolHash,      // ConceptDirectory qname
     pub display_name: String,    // 如“智能体”
-    pub explanation: ObjectHash, // DocumentParagraphList
+    pub explanation: ParagraphList, // 内联段落列表，不是文档对象引用
 }
 ```
 
 - 概念维度由 qname 目录决定；
 - 同一目录内名称受控；不同目录允许同名；
-- `relations` 是一个 `DocumentList`，用文字说明与其他概念的差异和联系；
+- `explanation` 是内联的段落列表（`ParagraphList`），不是一个单独的文档对象；
+  `arche concept create --explanation` 只接受一个字符串，存成**单段**；
+- `Concept` 只有 `display_name` 与 `explanation` 两个属性，没有 `relations` 字段；
 - 不建独立的概念关系对象，也不存结构化的跨维度链接。
 
 ### 10.3 与其他概念的关系
 
-概念之间的关系只用文字表达，挂在 `relations` 列表下：
+概念之间的关系只用文字表达，写在 `explanation` 的段落里：
 
-```text
-concept/requirement/agent/relations
-concept/requirement/agent/relations#a1b2c3d4
-```
-
-每个列表项是一段 `DocumentText`；需要对比、举例或引用其他概念时，直接在文字中写概念 qname，不建立额外的链接对象。
+- 需要对比、举例或引用其他概念时，直接在文字中写概念 qname，不建立额外的链接对象；
+- 没有 `concept/<dir>/<key>/relations` 这个文档对象，也没有 `DocumentList` 承载关系；
+  `arche show concept/.../relations` 找不到对象，`arche update ... --json '{"relations": ...}'`
+  以「不能从 JSON 设置」失败。
 
 ## 11. 评论
 
@@ -2316,47 +2316,30 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
 
 ## 15. 搜索与查询
 
-保留 v1 `search`，扩展到新对象：
+`arche search` 的实际参数（`crates/arche/src/main.rs` 的 `Command::Search`）：
 
 ```bash
-arche search [QUERY]
-  [--kind <kind>[,<kind>...]]
-  [--namespace <qname>]
-  [--file <qname>]
-  [--module <qname>]
-  [--requirement <qname>]
-  [--concept <qname>]
-  [--has-design]
-  [--text <text>]
-  [--format text|json]
-  [--ignore-case]
-  [--staged]
+arche search [QUERY] [--kind <kind>]... [--has-design] [--text <text>]
 ```
 
-- `QUERY` 匹配 qname、name、源码路径；
-- `--kind` 支持技术、需求、概念和文档对象类型；
-- `--namespace` 匹配命名空间子树；
-- `--file` 精确匹配 File；
-- `--module` 匹配技术模块或需求模块子树；
-- `--requirement` 匹配需求对象子树；
-- `--concept` 匹配概念目录子树；
-- `--has-design` 表示至少一个文档字段非空；
-- `--text` 搜索文档内容；
-- `--kind` 可重复或逗号分隔；
-- JSON 输出包含 qname、kind、name、source、parent、namespace、file、module、fields、concepts。
+- `QUERY` 匹配 qname 与 name；
+- `--kind` 可按对象类型过滤，可重复；
+- `--has-design` 只保留至少一个文档字段非空的对象；
+- `--text` 匹配文档内容。
 
-`arche ls` 保留：
+**尚未实现**的参数：`--namespace`、`--file`、`--module`、`--requirement`、`--concept`、
+`--format`、`--ignore-case`、`--staged`。真需要按子树过滤时用 `arche show <qname> --recursive`
+或 `arche show --ref <staged 或分支>`。
+
+`arche ls` 不接受任何参数，只列出全部对象 qname：
 
 ```bash
 arche ls
-arche ls --technical
-arche ls --requirements
-arche ls --concepts
-arche ls --documents
-arche ls --design
 ```
 
-文档搜索不再使用 `documents` 树；使用 `arche search --text`。
+`--technical`/`--requirements`/`--concepts`/`--documents`/`--design` 都不存在；
+按空间浏览用 `arche show technical`、`arche show requirement`、`arche show concept`。
+文档搜索用 `arche search --text`，不再有 `documents` 树。
 
 ## 16. 校验
 
@@ -2396,7 +2379,7 @@ arche clone     # 从远程继承已记录的源码 Git URL，--source 仅用于
 arche push
 arche fetch
 arche pull
-arche remote add/show/set-url
+arche remote add/show
 arche checkout
 arche checkout -b
 arche branch delete
@@ -2414,11 +2397,12 @@ arche show
 ```bash
 arche create <kind> --name <name> [options]
 arche update <qname> [与 create 相同的字段选项]
-arche rm <qname> [--force] [--recursive]
-arche dep add/rm/list
-arche show <qname> [--source] [--staged] [--format text|json|md] [--recursive] [--with-qname]
-arche ls [...]
-arche search ...
+arche rm <qname>
+arche show <qname> [--format text|json|md] [--recursive] [--with-qname] [--ref <rev>]
+arche ls
+arche search [QUERY] [--kind <kind>]... [--has-design] [--text <text>]
+arche upload <qname> --field <field> --file <png> [--title <title>]
+arche download <qname> --file <path>
 ```
 
 `--recursive` 只与 `--format md` 连用，把整棵子树渲染成一个 Markdown 文档；
@@ -2445,49 +2429,53 @@ concept
 
 ### 17.4 结构
 
-保留 v1 结构命令作为便捷包装：
+`StructureCommand` 只有四个子命令：
 
 ```bash
-arche structure init
-arche structure system create
-arche structure module create
-arche structure layer create
-arche structure layer set/rm
-arche structure assign/unassign
-arche structure list/show/check/unassigned
+arche structure assign <qname> --parent <system|module|layer>
+arche structure list
+arche structure unassigned
+arche structure check
 ```
 
-内部写入 `TechnicalSystem`、`TechnicalModule`、`TechnicalLayer`、`ObjectList`。
+`init`、`system create`、`module create`、`layer create`、`layer set/rm` 都不存在；
+建对象用 `arche create technical-system|technical-module|technical-layer --parent ...`。
 
 ### 17.5 需求
 
+需求对象用统一的 `arche create` 创建（`requirement-user`、`requirement-story`、
+`requirement-system`、`requirement-module`、`requirement-function`），
+`RequirementCommand` 只剩列表：
+
 ```bash
-arche requirement init
-arche requirement user create
-arche requirement story create
-arche requirement system create
-arche requirement module create
-arche requirement function create
-arche requirement interaction create
-arche requirement show
-arche requirement check
+arche requirement list [--kind <kind>]
 ```
 
-需求和技术的对象不同，命令也分开。
+`arche requirement init/show/check` 与 `arche requirement interaction create` 都不存在：
+读取用 `arche show`，校验用 `arche check requirement`。隐藏的 `arche requirement create`
+是 v1 遗留入口，只保留给老脚本，新写法见 `arche create requirement-*`。
 
 ### 17.6 概念
 
+已实现的子命令只有 `mkdir`、`create`、`list`（`crates/arche/src/main.rs` 的 `ConceptCommand`）：
+
 ```bash
 arche concept mkdir concept/domain/<dir>
-arche concept create concept/domain/<dir>/<name> --name <term> --summary <text>
-arche concept create concept/requirement/<dir>/<name> ...
-arche concept create concept/technical/<dir>/<name> ...
-arche concept set/show/ls/mv/rm
-arche concept feature add/rm
-arche concept relation add/rm
-arche concept alias add/rm
-arche concept check
+arche concept create concept/domain/<dir>/<name> --name "<display name>" --explanation "<一段文字>"
+arche concept create concept/requirement/<dir>/<name> --name "..." --explanation "..."
+arche concept create concept/technical/<dir>/<name> --name "..." --explanation "..."
+arche concept list
 ```
+
+- `--name` 是**展示名称**（`Concept.display_name`），不是 qname 的本地 key；本地 key 永远是
+  qname 的最后一段，没有单独的参数；
+- `--explanation` 是必需的一个字符串，存成单段 `ParagraphList`，不接受 JSON 数组；
+- 没有 `--summary`。
+
+以下命令**尚未实现**（`arche concept set/show/ls/mv/rm`、`feature add/rm`、
+`relation add/rm`、`alias add/rm`、`check` 都不存在，照抄会以 clap 的
+`unrecognized subcommand` 失败）。概念的关系用 `explanation` 的文字表达，见 §10.3。
+读取概念用通用的 `arche show <qname> --format text|json|md`。
 
 ### 17.7 评论
 
@@ -2702,8 +2690,9 @@ GET  /api/v1/projects/{project}/arche/concepts
 - 三个顶层目录存在；
 - 同一名称可在三个目录出现；
 - 概念有 qname；
-- `relations` 说明差异；
-- `arche concept check` 通过。
+- 不同概念用 `explanation` 的文字说明差异（概念没有 `relations` 字段）；
+- `arche concept list` 能列出全部概念；概念引用由 `arche show` 解析 qname。
+  （没有 `arche concept check`：`arche check` 只跑需求与交互两个空间。）
 
 ### 22.5 评论
 
@@ -2784,21 +2773,14 @@ Arche 内部**不提供源码 AST 解析**：
 
 #### B. 远程协议硬化
 
-当前远程是文件级传输，不是设计文档中的完整 PUSH2。
+`PUSH2` 已经落地（见 §14.3）：bundle 上传、`incoming/` quarantine、hash/路径/闭包/符号校验、
+ref `expected-old` CAS、非 force 的 fast-forward 检查、`flock` 保护的 ref 临界区、多 ref 更新、
+受保护分支与 admin token、`gc`/`repack` 与 pack 传输都已实现，HTTP 与 stdio 两条传输都走同一份
+`arche_server::Push::commit`。
 
 还需要：
 
-- `PUSH2` bundle；
-- `incoming/` quarantine；
-- 对象 hash、路径和闭包校验；
-- ref `expected-old` CAS；
-- 非 force push 的 fast-forward；
-- `flock` 保护的 ref 临界区；
-- `refs.transaction` 多 ref 事务；
-- 受保护分支和 admin token；
-- `gc`、`repack`、pack 传输；
-- HTTP 服务端逐文件协议升级为 bundle 协议；
-- SSH stdio 协议升级为 bundle 协议。
+- pack 传输的增量优化（当前一次 push 的代价是它带的差量，但接收端仍按名字逐条读记录）。
 
 验收：
 
@@ -2810,18 +2792,13 @@ Arche 内部**不提供源码 AST 解析**：
 
 #### C. SSH 部署
 
-当前已有 `arche_server::serve_stdio`，但没有生产部署。
+`deploy/` 已提供宿主 sshd 配置（`sshd_config.example`）、安装脚本（`install.sh`、
+`install-sshd.sh`）、`foundry-arche` 服务账户、`AuthorizedKeysCommand`（`foundry-arche-authorized-keys`）、
+forced command（`foundry-arche-stdio`）、allowlist 与 admin key 区分，见 §14.4。
 
 还需要：
 
-- 宿主 sshd 配置；
-- `foundry-arche` 服务账户；
-- `AuthorizedKeysCommand`；
-- forced command；
-- allowlist；
-- 仓库 ACL；
-- host known_hosts；
-- `arche` 服务安装脚本；
+- 仓库 ACL（当前是 allowlist 级别，不是按仓库的角色授权）；
 - 工作区 `.arche/config` 凭证 URL 刷新。
 
 验收：
@@ -2833,18 +2810,18 @@ Arche 内部**不提供源码 AST 解析**：
 
 #### D. 文档和 CLI 完整性
 
+已实现：`arche update --json` 写入全部文档字段、`batch` envelope、`arche search --text`、
+`show --format json` 输出完整对象字段和文档内容、`unstage --file`、`reset <qname>`、
+`add --directory`、`gc`、`repack`、`clone --branch`。
+
 还需要：
 
-- `arche update --json` 写入所有文档字段；
-- batch envelope；
-- `arche search --text` 和统一的 `arche check`；
-- `show --format json` 输出完整对象字段和文档内容，而不只是字段引用；
 - `arche log` 展示提交快照；
-- `arche check` 的完整 schema 校验；
-- `unstage --file`、`reset <qname>`、`add --directory`；
-- `gc`、`repack`；
-- `clone --branch`；
-- tag 和更多 ref 操作。
+- `arche check` 的完整 schema 校验（当前只校验需求与交互两个空间）；
+- tag 和更多 ref 操作；
+- 概念空间的写入口：`concept set/show/ls/mv/rm`、`feature`/`relation`/`alias`、`concept check`；
+- `arche create` 对七类技术子对象（Variable/Constant/Member/Property/EnumValue/Argument/
+  ReturnValue）的创建入口。
 
 验收：
 
@@ -2893,9 +2870,8 @@ Arche 内部**不提供源码 AST 解析**：
 
 1. 完整源码对象模型；
 2. `source sync` 和 `add --file` 级联；
-3. PUSH2/ref CAS/quarantine；
-4. SSH 部署；
+3. SSH 部署的仓库 ACL 与凭证刷新；
+4. 概念空间与七类技术子对象的写入口；
 5. 文档 CLI 和 JSON/Markdown 完整输出；
-6. 技能切换；
-7. v1 功能对照和端到端测试；
-8. 最后接 Foundry UI/MR。
+6. v1 功能对照和端到端测试；
+7. 最后接 Foundry UI/MR。

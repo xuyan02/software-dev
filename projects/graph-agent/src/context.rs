@@ -97,6 +97,7 @@ impl Context {
         value: T,
     ) -> Result<(), ContextError> {
         let name = name.into();
+        reject_reserved(&name)?;
         if !is_identifier(&name) {
             return Err(ContextError::InvalidVarName(name));
         }
@@ -113,6 +114,7 @@ impl Context {
         value: Value,
     ) -> Result<(), ContextError> {
         let name = name.into();
+        reject_reserved(&name)?;
         if !is_identifier(&name) {
             return Err(ContextError::InvalidVarName(name));
         }
@@ -132,9 +134,9 @@ impl Context {
 
     /// Register an external variable source.
     ///
-    /// Sources are checked in registration order after local variables and the
-    /// reserved `nodes` variable. The first source that provides a root variable
-    /// wins.
+    /// Sources are checked in registration order after local variables. The first
+    /// source that provides a root variable wins. (There is no reserved `nodes`
+    /// variable; the only reserved root is `input`, see [`reject_reserved`].)
     pub fn register_source(&mut self, source: Arc<dyn VariableSource>) {
         self.sources.push(source);
     }
@@ -245,6 +247,19 @@ impl Context {
     }
 }
 
+/// The root `input` is reserved: `PromptTemplate::render_with_input` always
+/// renders `{{input}}` from the previous node's JSON, so a variable of that name
+/// would be silently ignored in every prompt. Reject it at the write side too.
+fn reject_reserved(name: &str) -> Result<(), ContextError> {
+    if name == RESERVED_INPUT {
+        return Err(ContextError::ReservedVarName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Root name that always comes from the node input rather than from variables.
+pub const RESERVED_INPUT: &str = "input";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
     #[error("missing variable: {0}")]
@@ -264,6 +279,9 @@ pub enum ContextError {
 
     #[error("invalid variable name: {0}")]
     InvalidVarName(String),
+
+    #[error("reserved variable name: {0}")]
+    ReservedVarName(String),
 
     #[error(transparent)]
     Variable(#[from] VariableError),
@@ -309,6 +327,16 @@ mod tests {
         assert!(matches!(
             ctx.set_var("bad-name", 1),
             Err(ContextError::InvalidVarName(_))
+        ));
+        // `input` always renders from the previous node's JSON; a variable of that
+        // name would be accepted but silently ignored in every prompt.
+        assert!(matches!(
+            ctx.set_var("input", 1),
+            Err(ContextError::ReservedVarName(_))
+        ));
+        assert!(matches!(
+            ctx.set_typed_var("input", VariableType::Int, serde_json::json!(1)),
+            Err(ContextError::ReservedVarName(_))
         ));
     }
 

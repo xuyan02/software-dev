@@ -65,22 +65,28 @@ impl OpenAiCompatibleConfig {
     }
 }
 
-/// Context window of known model families. Unknown models get a conservative
-/// default; callers can override it on [`OpenAiCompatibleConfig`].
+/// Context window of known model families.
+///
+/// The number is the guard for history compression, so it must not be larger than
+/// what the provider actually accepts: an over-estimate makes compression never
+/// trigger and the request is then rejected by the provider, which is exactly the
+/// failure compression exists to avoid. Local servers (Ollama, llama.cpp) usually
+/// run with a `num_ctx` far below the model's maximum, so the qwen family and any
+/// unknown model get a conservative small window; callers that know better pass
+/// [`OpenAiCompatibleConfig::with_context_window`].
 pub fn context_window_for_model(model: &str) -> Option<usize> {
     let model = model.to_ascii_lowercase();
     if model.contains("deepseek") {
-        Some(1_048_576)
+        Some(128_000)
     } else if model.contains("gpt-4.1") {
         Some(1_047_576)
     } else if model.contains("gpt-4o") {
         Some(128_000)
     } else if model.contains("claude") {
         Some(200_000)
-    } else if model.contains("qwen") {
-        Some(131_072)
     } else {
-        Some(128_000)
+        // `qwen` and every unrecognised model: a local server's default window.
+        Some(32_768)
     }
 }
 
@@ -680,11 +686,14 @@ mod tests {
 
     #[test]
     fn infers_the_context_window_from_the_model() {
-        assert_eq!(context_window_for_model("deepseek-flash"), Some(1_048_576));
+        assert_eq!(context_window_for_model("deepseek-flash"), Some(128_000));
         assert_eq!(context_window_for_model("gpt-4o"), Some(128_000));
         assert_eq!(context_window_for_model("claude-sonnet"), Some(200_000));
+        // Unknown and local models get the conservative window, never the model maximum.
+        assert_eq!(context_window_for_model("qwen2.5-coder"), Some(32_768));
+        assert_eq!(context_window_for_model("some-local-model"), Some(32_768));
         let config = OpenAiCompatibleConfig::new("http://localhost", "key", "deepseek-flash");
-        assert_eq!(config.context_window, Some(1_048_576));
+        assert_eq!(config.context_window, Some(128_000));
         let overridden = OpenAiCompatibleConfig::new("http://localhost", "key", "unknown")
             .with_context_window(32_000);
         assert_eq!(overridden.context_window, Some(32_000));

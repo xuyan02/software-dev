@@ -58,6 +58,17 @@
 
 共享/文档对象：
 
+  interaction                            InteractionRoot
+    interaction/system/<name>            InteractionSystem
+    interaction/system/<system>/page/<name>        InteractionPage
+    interaction/system/<system>/<container>/<name> 其余交互元素（panel / dialog /
+                                        menu / notification / tooltip / command / mode …）
+    interaction/system                                        .../element/<name>
+                                         交互元素下的子元素
+    interaction/flow                     InteractionFlowRoot
+    interaction/flow/<dir>               InteractionFlowDirectory
+    interaction/flow/<name>              InteractionFlow
+
   root
   <owner>/<field>                       仅文档正文字段（DocumentText /
                                         DocumentParagraphList / DocumentMermaid）
@@ -65,3 +76,6 @@
   <list>/<random>                       DocumentTopic（文档正文中的 topic）
   <topic>/body                          DocumentParagraphList
   <owner>/<random>                      DocumentCode / DocumentHtml（文档正文块）
+
+交互对象的位置规则（宿主、medium 约束、Flow 引用）见 `arche help interaction`，
+各类型的字段见 `arche help interaction-<kind>`。
