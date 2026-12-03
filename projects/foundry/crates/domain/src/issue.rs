@@ -112,6 +112,11 @@ pub enum IssuePool {
     Interaction,
     Requirements,
     Tests,
+    /// `ui_design` is the name this pool had before the rename in migration 0071. The alias
+    /// keeps an aggregate snapshot written by an older version readable even when the row was
+    /// not rewritten (the migration handles the rows; the alias covers anything still carrying
+    /// the old spelling).
+    #[serde(alias = "ui_design")]
     Visual,
 }
 

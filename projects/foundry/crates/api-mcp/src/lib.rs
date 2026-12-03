@@ -335,7 +335,12 @@ fn tool_definitions() -> Value {
                     "affected_versions": { "type": "array", "items": { "type": "string" } },
                     "reproduction": { "type": "string" },
                     "expected": { "type": "string" },
-                    "actual": { "type": "string" }
+                    "actual": { "type": "string" },
+                    "pool": {
+                        "type": "string",
+                        "enum": ["requirements", "design", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
+                        "description": "Create the issue directly in this work pool (`status = pooled`)."
+                    }
                 }
             }
         },
@@ -389,7 +394,12 @@ fn tool_definitions() -> Value {
                     "id": { "type": "string", "format": "uuid" },
                     "to": {
                         "type": "string",
-                        "enum": ["open", "in_progress", "resolved", "closed", "rejected", "duplicate"]
+                        "enum": ["open", "in_progress", "pooled", "resolved", "closed", "rejected", "duplicate"]
+                    },
+                    "pool": {
+                        "type": "string",
+                        "enum": ["requirements", "design", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
+                        "description": "Required when `to` is `pooled`; moves the issue between pools."
                     },
                     "resolution": { "type": "string" },
                     "duplicate_of": { "type": "string", "format": "uuid" },

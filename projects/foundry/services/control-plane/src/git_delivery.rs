@@ -59,7 +59,15 @@ impl GitDelivery for GitDeliveryService {
                     .map_err(|error| format!("GitHub token: {error}"))?;
                 let push_url =
                     inject_credential(&credential.url, &credential.username, &credential.token);
-                push(&repo, &push_url, &merge_request.head_commit, &branch).await?;
+                push(
+                    &repo,
+                    &push_url,
+                    &merge_request.head_commit,
+                    &branch,
+                    true,
+                    Some(&credential.token),
+                )
+                .await?;
                 let number = self
                     .github_pull_request(
                         github.api_base(),
@@ -85,7 +93,15 @@ impl GitDelivery for GitDeliveryService {
                     .as_ref()
                     .ok_or_else(|| "FOUNDRY_GITLAB_TOKEN is not configured".to_string())?;
                 let push_url = inject_credential(repository, "oauth2", token);
-                push(&repo, &push_url, &merge_request.head_commit, &branch).await?;
+                push(
+                    &repo,
+                    &push_url,
+                    &merge_request.head_commit,
+                    &branch,
+                    true,
+                    Some(token),
+                )
+                .await?;
                 let iid = self
                     .gitlab_merge_request(
                         &base,
@@ -103,11 +119,17 @@ impl GitDelivery for GitDeliveryService {
                 })
             }
             Provider::Direct => {
+                // The target branch belongs to the user, not to this merge request: forcing it
+                // would drop whatever moved it since the review started (someone else's push,
+                // another merge request that went first). A plain push either fast-forwards or
+                // fails, and the failure is what the caller has to see.
                 push(
                     &repo,
                     repository,
                     &merge_request.head_commit,
                     &merge_request.target_branch,
+                    false,
+                    None,
                 )
                 .await?;
                 Ok(DeliveryOutcome {
@@ -297,16 +319,22 @@ impl GitDeliveryService {
     }
 }
 
-async fn push(repo: &Path, url: &str, head: &str, branch: &str) -> Result<(), String> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            repo.to_string_lossy().as_ref(),
-            "push",
-            "--force",
-            url,
-            &format!("{head}:refs/heads/{branch}"),
-        ])
+async fn push(
+    repo: &Path,
+    url: &str,
+    head: &str,
+    branch: &str,
+    force: bool,
+    secret: Option<&str>,
+) -> Result<(), String> {
+    let mut command = Command::new("git");
+    command.args(["-C", repo.to_string_lossy().as_ref(), "push"]);
+    if force {
+        // Only `foundry/mr/<id>` is force-pushed: that branch has exactly one writer.
+        command.arg("--force");
+    }
+    command.args([url, &format!("{head}:refs/heads/{branch}")]);
+    let output = command
         .stdin(Stdio::null())
         .output()
         .await
@@ -314,10 +342,16 @@ async fn push(repo: &Path, url: &str, head: &str, branch: &str) -> Result<(), St
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "git push failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        // git prints the remote URL in most failures ("fatal: unable to access
+        // 'https://x-access-token:ghs_...@github.com/...'"), and this message travels into a
+        // `ServiceError::Validation` that ends up in the API response, the task comment and the
+        // logs. The credential is the one value that must not be echoed.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = match secret {
+            Some(secret) if !secret.is_empty() => stderr.replace(secret, "***"),
+            _ => stderr.to_string(),
+        };
+        Err(format!("git push failed: {}", stderr.trim()))
     }
 }
 
@@ -349,7 +383,11 @@ fn provider(repository: &str) -> Provider {
         .trim_start_matches('/')
         .trim_end_matches(".git")
         .to_string();
-    if host.contains("github.com") {
+    // Exact host names, not substrings: `host.contains("gitlab")` handed the platform-level
+    // `FOUNDRY_GITLAB_TOKEN` to any host whose name happened to contain "gitlab", and
+    // `notgithub.com` was treated as GitHub. A host this service does not own gets no credential
+    // and no provider API - it is pushed to directly, which is what `Direct` means.
+    if host == "github.com" {
         let mut parts = path.splitn(2, '/');
         let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
             return Provider::Direct;
@@ -359,7 +397,7 @@ fn provider(repository: &str) -> Provider {
             repo: repo.to_string(),
         };
     }
-    if host.contains("gitlab") {
+    if host == "gitlab.com" {
         let scheme = if repository.starts_with("http://") {
             "http"
         } else {

@@ -99,9 +99,18 @@ impl TaskService {
     /// Re-evaluate every task in a project. Used when a project policy toggle
     /// changes, so tasks already waiting in a human stage pick it up.
     pub async fn reevaluate_project(&self, project_id: Uuid) -> Result<usize, ServiceError> {
+        // "Every task in a project" has to mean every task: with `limit` unset the Postgres
+        // adapter binds `limit 100` (oldest first), so a project with more than 100 tasks only
+        // re-evaluated the first hundred and the caller could not tell it was truncated.
         let rows = self
             .repository
-            .list(project_id, TaskFilter::default())
+            .list(
+                project_id,
+                TaskFilter {
+                    limit: Some(i64::MAX),
+                    ..TaskFilter::default()
+                },
+            )
             .await?;
         let mut processed = 0;
         for row in rows {
@@ -457,6 +466,11 @@ impl TaskService {
                 spec.title,
                 now,
             );
+            // The description is what the assigned actor is told to do, and it is required
+            // above; `spawn_children` dropped it while `create_task` stored it, so batch
+            // children kept the empty string `TaskDAO::new` starts with and the caller's
+            // instruction could never be recovered (there is no update path for it).
+            task.description = spec.description;
             task.input = spec.input;
             let mut dependencies = if sequential {
                 previous.into_iter().collect::<Vec<_>>()

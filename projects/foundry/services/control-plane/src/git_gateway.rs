@@ -183,15 +183,21 @@ async fn handle(
             );
         }
     };
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(error) = stdin.write_all(&body).await
-    {
-        return gateway_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("cannot write git request: {error}"),
-        );
-    }
-    let output = match child.wait_with_output().await {
+    // The body is written from a separate task while stdout/stderr are drained. Writing all of
+    // it before reading anything deadlocked on a large push: `git http-backend` starts writing
+    // its sideband progress and hook output while the request body is still arriving, both
+    // pipes hold 64 KiB, and each side then waited for the other for ever.
+    let mut stdin = child.stdin.take();
+    let writer = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin.take() {
+            let _ = stdin.write_all(&body).await;
+            // Dropping `stdin` closes the child's stdin, which is what tells it the request is
+            // complete.
+        }
+    });
+    let output = child.wait_with_output().await;
+    let _ = writer.await;
+    let output = match output {
         Ok(output) => output,
         Err(error) => {
             return gateway_error(
@@ -214,10 +220,29 @@ async fn handle(
             let Some(target) = reference.strip_prefix("refs/for/") else {
                 continue;
             };
-            let _ = fetch_target(&repo, &project.project.git_repository, target).await;
-            let base = target_head(&repo, target)
-                .await
-                .unwrap_or_else(|| new.to_owned());
+            // A failed fetch used to be dropped, and `target_head` then fell back to the
+            // pushed commit: the merge request was created with `base_commit == head_commit`
+            // and an empty diff, so "the baseline could not be read" looked exactly like
+            // "this push changes nothing" to the reviewer.
+            if let Err(error) = fetch_target(&repo, &project.project.git_repository, target).await {
+                let _ = delete_ref(&repo, reference).await;
+                let _ = tokio::fs::remove_file(&spool).await;
+                return gateway_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!("cannot fetch target branch {target}: {error}"),
+                );
+            }
+            let base = match target_head(&repo, target).await {
+                Some(head) => head,
+                None => {
+                    let _ = delete_ref(&repo, reference).await;
+                    let _ = tokio::fs::remove_file(&spool).await;
+                    return gateway_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("target branch {target} does not exist in the source repository"),
+                    );
+                }
+            };
             let title = title
                 .clone()
                 .unwrap_or_else(|| format!("Push {}", reference));
@@ -274,11 +299,18 @@ async fn handle(
 
 async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String> {
     let repo = root.join(format!("{project_id}.git"));
-    if !repo.exists() {
+    if !repo.join("HEAD").exists() {
         tokio::fs::create_dir_all(root)
             .await
             .map_err(|error| error.to_string())?;
-        run_git(&["init", "--bare", repo.to_string_lossy().as_ref()]).await?;
+        // `ensure_repo` runs on every request, so two concurrent first requests could both
+        // see the directory missing; the loser's `git init` error used to surface as a 500.
+        // A repository that exists after the attempt is the intended state either way.
+        if let Err(error) = run_git(&["init", "--bare", repo.to_string_lossy().as_ref()]).await
+            && !repo.join("HEAD").exists()
+        {
+            return Err(error);
+        }
     }
     run_git(&[
         "-C",
@@ -305,21 +337,38 @@ async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String>
 
 async fn write_hook(repo: &FsPath, name: &str, script: &str) -> Result<(), String> {
     let hook = repo.join("hooks").join(name);
-    tokio::fs::write(&hook, script)
+    // `ensure_repo` runs for every request, so this used to rewrite both hooks on every fetch
+    // and push. Truncating a script git is executing fails with ETXTBSY (the caller then got a
+    // 500), and between truncate and write the hook was briefly a partial script. An unchanged
+    // hook is not touched at all, and a changed one is replaced atomically.
+    if let Ok(existing) = tokio::fs::read_to_string(&hook).await
+        && existing == script
+    {
+        return Ok(());
+    }
+    let directory = repo.join("hooks");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| error.to_string())?;
+    let staged = directory.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+    tokio::fs::write(&staged, script)
         .await
         .map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = tokio::fs::metadata(&hook)
+        let mut permissions = tokio::fs::metadata(&staged)
             .await
             .map_err(|error| error.to_string())?
             .permissions();
         permissions.set_mode(0o755);
-        tokio::fs::set_permissions(&hook, permissions)
+        tokio::fs::set_permissions(&staged, permissions)
             .await
             .map_err(|error| error.to_string())?;
     }
+    tokio::fs::rename(&staged, &hook)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

@@ -103,6 +103,54 @@ impl MemoryTasks {
         ids.into_iter().collect()
     }
 
+    /// Write one partition's results into the live store.
+    ///
+    /// `process_partition` works on a clone because workflow calls may await, and it used to
+    /// assign that clone back (`*store = state`). Every write that landed in the meantime was
+    /// silently rolled back: `add_comment`, `insert_actors` (project and merge-request
+    /// creation), and the `dispatch_requested` event `dispatch_ready` appends. A lost
+    /// `dispatch_requested` was the worst of them - `dispatch_ready` had already recorded the
+    /// task as woken, so it never appended the event again and the task stayed `pending`
+    /// forever.
+    fn merge_partition(
+        &mut self,
+        partition: &MemoryTasks,
+        task_id: Uuid,
+        appended: &[(u64, DomainEvent)],
+    ) {
+        for (id, task) in &partition.tasks {
+            if *id == task_id {
+                self.tasks.insert(*id, task.clone());
+            } else {
+                // Children created by this partition; an id the live store already knows is
+                // left alone.
+                self.tasks.entry(*id).or_insert_with(|| task.clone());
+            }
+            if let Some(dependencies) = partition.dependencies.get(id) {
+                self.dependencies
+                    .entry(*id)
+                    .or_insert_with(|| dependencies.clone());
+            }
+            if let Some(actors) = partition.actors.get(id) {
+                self.actors.insert(*id, actors.clone());
+            }
+        }
+        for key in partition
+            .inputs
+            .iter()
+            .filter(|(owner, _)| *owner == task_id)
+        {
+            self.inputs.insert(key.clone());
+        }
+        if let Some(cursor) = partition.cursors.get(&task_id) {
+            self.cursors.insert(task_id, *cursor);
+        }
+        for (_, event) in appended {
+            self.seq += 1;
+            self.events.push((self.seq, event.clone()));
+        }
+    }
+
     fn is_ready(&self, task_id: Uuid) -> bool {
         self.dependencies
             .get(&task_id)
@@ -521,6 +569,10 @@ impl InMemoryStore {
                 .ok_or(TaskDispatchError::NotFound(task_id))?;
             (state, aggregate)
         };
+        // Everything this partition appends is recorded so the write-back below can copy just
+        // that, instead of assigning the whole clone over the live store.
+        let events_before = state.events.len();
+        let mut new_issues: Vec<(foundry_domain::Issue, foundry_domain::TaskLink)> = Vec::new();
 
         if let Some(command) = command {
             self.apply_command(&mut state, &mut aggregate, command)?;
@@ -564,18 +616,40 @@ impl InMemoryStore {
                 }
                 state.persist(&mutation);
                 if !mutation.issues.is_empty() {
-                    self.persist_task_issues(
+                    // Collected, not written: a rejected event later in this batch must leave
+                    // no issue or link behind, and a retry would otherwise add another copy.
+                    new_issues.extend(InMemoryStore::build_task_issues(
                         mutation.task.id,
                         mutation.task.project_id,
                         &mutation.issues,
-                    )?;
+                    )?);
                 }
                 aggregate = aggregate_of(mutation);
                 last_seq = seq;
             }
         }
         state.cursors.insert(task_id, last_seq);
-        *self.tasks.write().expect("lock poisoned") = state;
+        // The task, the children it created, the events it appended and the issues it asked for
+        // are written back; anything else in the live store (a comment, a freshly bound actor,
+        // the `dispatch_requested` event of another task) is left untouched. Assigning `state`
+        // back wholesale rolled those writes away.
+        for (issue, _) in &new_issues {
+            self.issues
+                .write()
+                .expect("lock poisoned")
+                .insert(issue.id, issue.clone());
+        }
+        for (_, link) in &new_issues {
+            self.task_links
+                .write()
+                .expect("lock poisoned")
+                .insert_link(link)?;
+        }
+        let appended: Vec<(u64, DomainEvent)> = state.events[events_before..].to_vec();
+        self.tasks
+            .write()
+            .expect("lock poisoned")
+            .merge_partition(&state, task_id, &appended);
         Ok(())
     }
 

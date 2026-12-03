@@ -197,31 +197,14 @@ impl GitMergeRequestService {
         command: CreateGitMergeRequest,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let now = OffsetDateTime::now_utc();
-        if let Some(task_id) = command.task_id
-            && let Some(existing) = self.repository.find_for_task(project_id, task_id).await?
-            && existing.status == GitMergeRequestStatus::Open
-        {
-            // The open merge request of this task is the one this delivery belongs to, so
-            // its head moves to the new commit and the approval it no longer covers is
-            // cleared (in the same transaction, in both adapters).
-            if !self
-                .repository
-                .update_head(
-                    project_id,
-                    existing.id,
-                    command.base_commit.trim(),
-                    command.head_commit.trim(),
-                    now,
-                )
-                .await?
-            {
-                return Err(ServiceError::not_found("git merge request", existing.id));
-            }
-            self.repository
-                .outdate_threads(project_id, existing.id, command.head_commit.trim())
-                .await?;
-            return self.get(project_id, existing.id).await;
-        }
+        // The request is built and validated before either branch runs. The "this task
+        // already has an open merge request" branch used to write `command.base_commit` and
+        // `command.head_commit` into the stored row without the validation the insert branch
+        // applies, so an empty value (a failed `git rev-parse` spliced into the template, a
+        // field the model left out) turned a reviewed request into `base_commit = head_commit
+        // = ""`: review threads could no longer be anchored (`create_thread` copies
+        // `head_commit` as `anchor_commit`, and the domain rejects an empty anchor) and the
+        // approval the old head carried was dropped.
         let merge_request = GitMergeRequestDAO {
             id: Uuid::now_v7(),
             project_id,
@@ -241,6 +224,31 @@ impl GitMergeRequestService {
             merge_commit: None,
         };
         merge_request.validate().map_err(ServiceError::Validation)?;
+        if let Some(task_id) = merge_request.task_id
+            && let Some(existing) = self.repository.find_for_task(project_id, task_id).await?
+            && existing.status == GitMergeRequestStatus::Open
+        {
+            // The open merge request of this task is the one this delivery belongs to, so
+            // its head moves to the new (validated) commit and the approval it no longer
+            // covers is cleared, in the same statement, in both adapters.
+            if !self
+                .repository
+                .update_head(
+                    project_id,
+                    existing.id,
+                    &merge_request.base_commit,
+                    &merge_request.head_commit,
+                    now,
+                )
+                .await?
+            {
+                return Err(ServiceError::not_found("git merge request", existing.id));
+            }
+            self.repository
+                .outdate_threads(project_id, existing.id, &merge_request.head_commit)
+                .await?;
+            return self.get(project_id, existing.id).await;
+        }
         self.repository.insert(&merge_request).await?;
         Ok(merge_request)
     }
@@ -335,12 +343,8 @@ impl GitMergeRequestService {
             )));
         }
         let failed_checks = self
-            .repository
-            .checks(project_id, id)
-            .await?
-            .into_iter()
-            .filter(|check| check.exit_code != Some(0))
-            .count();
+            .failing_checks_at_head(project_id, &merge_request)
+            .await?;
         if failed_checks > 0 {
             return Err(ServiceError::Validation(format!(
                 "{failed_checks} checks have not passed"
@@ -427,12 +431,8 @@ impl GitMergeRequestService {
             )));
         }
         let failed_checks = self
-            .repository
-            .checks(project_id, id)
-            .await?
-            .into_iter()
-            .filter(|check| check.exit_code != Some(0))
-            .count();
+            .failing_checks_at_head(project_id, &merge_request)
+            .await?;
         if failed_checks > 0 {
             return Err(ServiceError::Validation(format!(
                 "{failed_checks} checks have not passed"
@@ -478,6 +478,37 @@ impl GitMergeRequestService {
             checks,
             diff,
         })
+    }
+
+    /// Check evidence that counts against the current head: the newest check of each kind
+    /// recorded for `merge_request.head_commit`. Counting every check ever recorded made a
+    /// single failure permanent - a fix pushes a new commit and records a passing check of the
+    /// same kind, but the old failure stayed in the list (`checks()` does not filter by commit
+    /// and the repository has no way to retire one), so `approve` kept answering "1 checks have
+    /// not passed" and the branch could never be merged. `GitMergeRequestCheckDAO.commit`
+    /// exists precisely so this gate can tell which head a check belongs to.
+    async fn failing_checks_at_head(
+        &self,
+        project_id: Uuid,
+        merge_request: &GitMergeRequestDAO,
+    ) -> Result<usize, ServiceError> {
+        let checks = self.repository.checks(project_id, merge_request.id).await?;
+        let mut latest: HashMap<String, GitMergeRequestCheckDAO> = HashMap::new();
+        for check in checks {
+            if check.commit != merge_request.head_commit {
+                continue;
+            }
+            match latest.get(&check.kind) {
+                Some(current) if current.created_at >= check.created_at => {}
+                _ => {
+                    latest.insert(check.kind.clone(), check);
+                }
+            }
+        }
+        Ok(latest
+            .values()
+            .filter(|check| check.exit_code != Some(0))
+            .count())
     }
 
     pub async fn add_check(

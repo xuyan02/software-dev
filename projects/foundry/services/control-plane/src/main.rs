@@ -615,14 +615,22 @@ async fn ensure_iteration_task(
     spec: &IterationSpec,
     has_work: bool,
 ) {
+    // The default filter leaves `limit` unset, which the Postgres adapter binds as `limit 100`
+    // over `order by created_at` - the *oldest* hundred tasks of the project. A project that has
+    // been through more than 100 rounds of this workflow never saw its current iteration task,
+    // so `active` came out `None` and every reconcile pass created another one: several
+    // iteration tasks then ran in parallel on the same pool. Ask for the whole history and take
+    // the newest unfinished task.
     let filter = TaskFilter {
         workflow: Some(WorkflowId::new(spec.workflow)),
+        limit: Some(i64::MAX),
         ..TaskFilter::default()
     };
     let active = match tasks.list(project_id, filter, TaskViewer::system()).await {
         Ok(tasks) => tasks
             .into_iter()
-            .find(|task| task.state != TaskState::Completed),
+            .filter(|task| task.state != TaskState::Completed)
+            .max_by_key(|task| task.created_at),
         Err(error) => {
             tracing::warn!(%project_id, %error, "cannot list iteration tasks");
             return;

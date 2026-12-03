@@ -63,6 +63,12 @@ pub struct McpClient {
     transport: Arc<dyn McpTransport>,
     next_id: AtomicU64,
     protocol_version: String,
+    /// Held for the whole request/response pair. `send` and `receive` take the transport's
+    /// stdin and stdout locks separately, so two concurrent callers interleaved: caller A could
+    /// read the response addressed to caller B and discard it (`response_id != id` ->
+    /// `continue`), and B then waited for ever on a response nothing would resend. JSON-RPC
+    /// allows out-of-order answers, so the client has to keep one exchange at a time.
+    exchange: Mutex<()>,
 }
 
 impl McpClient {
@@ -71,6 +77,7 @@ impl McpClient {
             transport,
             next_id: AtomicU64::new(1),
             protocol_version: "2025-06-18".to_string(),
+            exchange: Mutex::new(()),
         }
     }
 
@@ -145,6 +152,9 @@ impl McpClient {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        // One exchange at a time: a response carries only the id it answers, so an interleaved
+        // request has no way to hand a mismatched response back to its owner.
+        let _exchange = self.exchange.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.transport
             .send(json!({

@@ -563,7 +563,14 @@ impl PostgresStore {
 
             let mut roles = Vec::new();
             for role in &body.roles {
-                let role_key = format!("{}:{}", role.assignment, role.name);
+                // `task_agent_assignments.role` is written as `{workflow}:{role}` (see
+                // `PostgresAgentAdmin::validate_task_role` and `assigned_active_tasks`), so
+                // the lookup key has to spell the *task's* workflow. `role.assignment` is the
+                // workflow an agent implementation is taken from and is only equal to the
+                // workflow id for the built-in definitions; for an account-owned workflow it
+                // was a key nothing ever matched, so an assigned agent never showed up here
+                // and the role stayed "unbound" forever.
+                let role_key = format!("{workflow}:{}", role.name);
                 let (agent, actor, candidates) = match role.kind {
                     RoleKind::Agent => {
                         let agent = assignments

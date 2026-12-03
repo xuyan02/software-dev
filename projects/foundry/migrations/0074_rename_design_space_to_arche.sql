@@ -59,3 +59,17 @@ where workflow = 'design_space_merge';
 
 delete from workflow_definitions
 where id = 'design_space_merge';
+
+-- The identity name also lives in `project_members.revoked_identities`, which is
+-- compared literally against a role's `assignment` (`ReadyTaskRoleView`
+-- candidates). Renaming only the workflow bodies made every "this member gave up
+-- that identity" record miss, so a member who had revoked the design-space
+-- reviewer identity became a candidate for the Arche reviewer role again - and the
+-- old name had no consumer left, so the page offered no way to undo it.
+update project_members
+set revoked_identities = array_replace(
+        revoked_identities,
+        'design_space_reviewer',
+        'arche_reviewer'
+    )
+where 'design_space_reviewer' = any (revoked_identities);

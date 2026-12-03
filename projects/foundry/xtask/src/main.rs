@@ -1,9 +1,9 @@
-//! Workspace tasks. Run with `cargo run -p xtask -- <command>`.
+//! Workspace tasks. Run with `cargo xtask <command>`.
 //!
-//! There is no `cargo xtask` alias: the repository ships no `.cargo/config.toml`
-//! (the directory is ignored), and this package's binary is `xtask`, not
-//! `cargo-xtask`, so `cargo` cannot find it as a subcommand. The invocation above
-//! is the one that works from a clean checkout.
+//! The alias lives in the repository's `.cargo/config.toml`
+//! (`xtask = "run -p xtask --"`); without it cargo looks for a `cargo-xtask`
+//! binary on PATH and stops with `error: no such command: xtask`. `cargo
+//! run -p xtask -- <command>` always works as well.
 
 use std::process::Command;
 

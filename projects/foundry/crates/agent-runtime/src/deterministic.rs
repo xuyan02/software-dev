@@ -626,8 +626,12 @@ async fn code_summary_merger(
         };
         (operation, evidence("CodeSummary 合入", &output.content))
     } else {
+        // `code_summary_group.json` declares `merge` on its merge stage; sending `merge:merged`
+        // (the name `code_develop`'s merge stage uses) did not authorize, so the operation that
+        // reports a successful merge was rejected and the whole round failed after the branch
+        // had already been merged.
         (
-            "merge:merged",
+            "merge:merge",
             evidence("CodeSummary 合入", &format!("merged {merge_request_id}")),
         )
     };

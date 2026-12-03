@@ -72,12 +72,20 @@ impl InMemoryStore {
         self.projects.read().expect("lock poisoned").len()
     }
 
-    pub(crate) fn persist_task_issues(
-        &self,
+    /// Build the issues and links a task event asks for **without writing them**.
+    ///
+    /// The caller stores them once the whole partition has been applied. Writing them from
+    /// inside the event loop left issues and `TaskLink` rows behind whenever a later event in
+    /// the same batch was rejected: the task's state, events and cursor were discarded, but the
+    /// issue and its link stayed, pointing at a task that never advanced - and a retry created
+    /// another copy, because the new rows carry new ids so `insert_link`'s duplicate check
+    /// never matched.
+    pub(crate) fn build_task_issues(
         task_id: Uuid,
         project_id: Uuid,
         issues: &[TaskIssueCreate],
-    ) -> Result<(), RepoError> {
+    ) -> Result<Vec<(Issue, TaskLink)>, RepoError> {
+        let mut built = Vec::with_capacity(issues.len());
         for spec in issues {
             let kind = IssueKind::parse(&spec.kind)
                 .ok_or_else(|| RepoError::Invalid(format!("unknown issue kind {:?}", spec.kind)))?;
@@ -112,10 +120,6 @@ impl InMemoryStore {
                     )
                     .map_err(|error| RepoError::Invalid(error.to_string()))?;
             }
-            self.issues
-                .write()
-                .expect("lock poisoned")
-                .insert(issue.id, issue.clone());
             let link = TaskLink {
                 id: Uuid::now_v7(),
                 task_id: link_task_id,
@@ -129,12 +133,9 @@ impl InMemoryStore {
                 created_at: OffsetDateTime::now_utc(),
                 metadata: serde_json::json!({}),
             };
-            self.task_links
-                .write()
-                .expect("lock poisoned")
-                .insert_link(&link)?;
+            built.push((issue, link));
         }
-        Ok(())
+        Ok(built)
     }
 }
 

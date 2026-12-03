@@ -21,28 +21,44 @@ pub async fn call_shell(ctx: &mut Context, command: &str) -> Result<ShellResult,
         .call("shell", json!({ "command": command }), ctx.tool_context())
         .await
         .map_err(|error| error.message)?;
+    // `ShellTool::call` answers a failure with `ToolOutput::error(message)` plus
+    // `structured = {"error": message}` - no `exit_code`, no streams. Only the streams were
+    // read here, so every deterministic node turned a shell-level failure (a five-minute idle
+    // timeout, an unavailable capsule) into a bare "`arche add -A` failed" with no exit code
+    // and no reason, indistinguishable from a signal kill. The message is the only account of
+    // what happened, so it stands in for the missing output.
+    let is_error = output.is_error;
+    let fallback = output.content;
     let structured = output.structured.unwrap_or_else(|| {
         json!({
-            "exit_code": if output.is_error { 1 } else { 0 },
-            "stdout": output.content,
+            "exit_code": if is_error { 1 } else { 0 },
+            "stdout": fallback,
             "stderr": "",
         })
     });
+    let stdout = structured
+        .get("stdout")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let stderr = structured
+        .get("stderr")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let message = structured
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(ShellResult {
         exit_code: structured
             .get("exit_code")
             .and_then(Value::as_i64)
             .map(|code| code as i32),
-        stdout: structured
-            .get("stdout")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        stderr: structured
-            .get("stderr")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr
+            .filter(|stream| !stream.trim().is_empty())
+            .or(message)
+            .or_else(|| is_error.then_some(fallback))
+            .unwrap_or_default(),
     })
 }
 

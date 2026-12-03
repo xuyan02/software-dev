@@ -205,6 +205,20 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
                 format!("reject_to {target:?} is not a declared stage"),
             );
         }
+        // `retry_to` is the only other stage reference and it is a hard dependency at run
+        // time: `runtime` enters `stage.retry_to` when a `retry` operation arrives and fails
+        // with `UnknownStage` if it is not declared. A definition could therefore be published
+        // with a retry target that does not exist, and the task could never leave `failed`
+        // (the only remaining exit was `abandon`, which throws the round away).
+        if let Some(target) = &stage.retry_to
+            && !known_stage_names.contains(target.as_str())
+        {
+            validation.error(
+                format!("{stage_path}.retry_to"),
+                "unknown_retry_stage",
+                format!("retry_to {target:?} is not a declared stage"),
+            );
+        }
         let scripts = validate_stage(
             stage,
             &stage_path,

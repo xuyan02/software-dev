@@ -25,6 +25,11 @@ const MAX_IMAGE_DIMENSION: u32 = 2048;
 /// images to roughly 1300 px anyway, so a small JPEG is enough; 100 KiB keeps
 /// even large batches far below the request-size limits.
 const MAX_IMAGE_BYTES: usize = 100 * 1024;
+
+/// How many bytes of a file may be downloaded before decoding it as an image. Far above
+/// `MAX_IMAGE_BYTES` so any real screenshot passes, far below "whatever happens to be at that
+/// path": the download used to be read whole (`tokio::fs::read`) before the limit was applied.
+const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Refuse absurdly large dimensions before decoding. A 16384 px RGBA image is
 /// already 1 GiB in memory; larger inputs must be scaled by the caller.
 const MAX_INPUT_DIMENSION: u32 = 16384;
@@ -272,11 +277,26 @@ fn flatten_on_white(image: &DynamicImage) -> RgbImage {
 async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolError> {
     let local = std::env::temp_dir().join(format!("foundry-read-image-{}", uuid::Uuid::now_v7()));
     if shell.download(path, &local).await.is_ok() {
-        let bytes = tokio::fs::read(&local)
+        // The size is checked on the file before it is read: `MAX_IMAGE_BYTES` only applied
+        // after the whole file was in memory, so asking `read_image` for a large workspace file
+        // (the path only has to end in `.png`/`.jpg`) made agentd hold its full size - and
+        // agentd hosts every task of the agent.
+        let size = tokio::fs::metadata(&local)
             .await
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        let read = if size > MAX_READ_BYTES {
+            Err(ToolError::Failed(format!(
+                "{path} is {size} bytes; the limit for an image is {MAX_READ_BYTES} bytes"
+            )))
+        } else {
+            tokio::fs::read(&local)
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))
+        };
+        // Removed on every path: a failed read used to leave the download behind for good.
         let _ = tokio::fs::remove_file(&local).await;
-        return Ok(bytes);
+        return read;
     }
     let output = shell
         .exec(&format!("base64 -w0 -- {}", quote(path)))

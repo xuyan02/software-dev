@@ -14,6 +14,11 @@ use tokio::process::Command;
 
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
+/// How many bytes `workspace_read` will read before refusing the file. `max_output_bytes`
+/// (128 KiB) bounds what the model sees *after* the whole file has been read, which is a
+/// display limit, not a resource limit.
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+
 pub struct ProjectWorkspace {
     base: PathBuf,
     max_output_bytes: usize,
@@ -251,6 +256,19 @@ impl Tool for WorkspaceReadTool {
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("missing path".to_string()))?;
         let file = self.workspace.resolve(&root, path)?;
+        // The window is applied *after* the whole file has been read, so a large file (a build
+        // log, an export, a file the agent itself wrote) cost its full size in memory in the
+        // host process that runs every task of this agent. Refuse anything above the limit
+        // instead of reading it and truncating afterwards.
+        let size = std::fs::metadata(&file)
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        if size > MAX_READ_BYTES {
+            return Err(ToolError::Failed(format!(
+                "{} is {size} bytes; the most this tool reads is {MAX_READ_BYTES}",
+                file.display()
+            )));
+        }
         let content = std::fs::read_to_string(&file).map_err(|error| {
             ToolError::Failed(format!("cannot read {}: {error}", file.display()))
         })?;
@@ -265,6 +283,16 @@ impl Tool for WorkspaceReadTool {
             .map(|value| value as usize);
         let lines: Vec<&str> = content.lines().collect();
         let end = end.unwrap_or(lines.len()).min(lines.len());
+        if start > lines.len() {
+            // An out-of-range window used to answer an empty string with `is_error = false`,
+            // which the caller could not tell from "the file is empty" or "the window really
+            // has no lines".
+            return Err(ToolError::Failed(format!(
+                "{} has {} lines; start_line {start} is past the end",
+                file.display(),
+                lines.len()
+            )));
+        }
         let slice = if start <= end {
             lines[start - 1..end].join("\n")
         } else {
@@ -436,6 +464,16 @@ impl Tool for WorkspaceDiffTool {
             .get("base")
             .and_then(Value::as_str)
             .unwrap_or("HEAD");
+        // `base` lands in the option region of `git diff` (the `--` terminator is only added
+        // for `path`), so a value like `--output=/run/foundry/git-credentials` is parsed as an
+        // *option*: git writes the diff to that file instead of diffing anything, which lets a
+        // tool that claims to show a diff overwrite files outside the workspace. Revisions
+        // never start with `-`.
+        if base.starts_with('-') {
+            return Err(ToolError::InvalidArguments(
+                "base must be a revision, not an option".to_string(),
+            ));
+        }
         let mut args = vec![
             "-C".to_string(),
             root.display().to_string(),

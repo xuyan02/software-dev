@@ -31,7 +31,12 @@ impl PromptTemplate {
         let mut parts = Vec::new();
         let mut rest = source.as_str();
 
+        // `start` is an offset into `rest`, but `UnclosedVariable` is reported against the
+        // template text as a whole (the message says "starting at byte N"): after the first
+        // successful expression it pointed at the wrong place in the file, which is the only
+        // clue a caller has when a prompt file is missing a `}}`.
         while let Some(start) = rest.find("{{") {
+            let absolute_start = source.len() - rest.len() + start;
             let literal = &rest[..start];
             if !literal.is_empty() {
                 parts.push(TemplatePart::Literal(literal.to_owned()));
@@ -40,7 +45,7 @@ impl PromptTemplate {
             let after = &rest[start + 2..];
             let end = after
                 .find("}}")
-                .ok_or(TemplateError::UnclosedVariable(start))?;
+                .ok_or(TemplateError::UnclosedVariable(absolute_start))?;
             let raw = after[..end].trim();
             if raw.is_empty() {
                 return Err(TemplateError::EmptyVariable);

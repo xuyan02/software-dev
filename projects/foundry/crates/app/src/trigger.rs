@@ -234,10 +234,27 @@ where
                 command.workflow_id
             )));
         }
-        let input = if command.input.is_null() {
-            json!({})
-        } else {
-            command.input
+        // The list above still carries `design_consistency_maintenance`, which is on
+        // `DISABLED_WORKFLOWS`: creating such a trigger answered 201 and then failed on every
+        // scheduler tick (`create_task` refuses a disabled workflow, `next_run_at` only moves
+        // on success, so the trigger stayed due forever without a run record or a log line).
+        if foundry_domain::is_disabled_workflow(command.workflow_id.as_str()) {
+            return Err(ServiceError::Validation(format!(
+                "workflow is disabled: {}",
+                command.workflow_id
+            )));
+        }
+        // `Trigger::run` records `trigger_id`/`trigger_name`/`trigger_reason` on the task input
+        // and documents them as always present, but only an object can carry them. Anything
+        // else was stored as-is and the fields were silently dropped.
+        let input = match command.input {
+            Value::Null => json!({}),
+            Value::Object(object) => Value::Object(object),
+            other => {
+                return Err(ServiceError::Validation(format!(
+                    "trigger input must be a JSON object, got {other}"
+                )));
+            }
         };
         let trigger = Trigger::new(
             command.project_id,
@@ -280,6 +297,11 @@ where
             trigger.description = description;
         }
         if let Some(input) = command.input {
+            if !input.is_object() {
+                return Err(ServiceError::Validation(format!(
+                    "trigger input must be a JSON object, got {input}"
+                )));
+            }
             trigger.input = input;
         }
         if let Some(schedule) = command.schedule {
@@ -711,9 +733,31 @@ where
             {
                 continue;
             }
-            if trigger.schedule == "continuous" && self.continuous_run_is_idle(&trigger).await? {
-                self.back_off_continuous(trigger, now).await?;
-                continue;
+            // One broken continuous trigger must not end the sweep: `continuous` triggers keep
+            // `next_run_at` in the past, `list_due` orders by it, so a `?` here stopped every
+            // sweep at the same trigger and no other project's due trigger ever started.
+            if trigger.schedule == "continuous" {
+                match self.continuous_run_is_idle(&trigger).await {
+                    Ok(true) => {
+                        if let Err(error) = self.back_off_continuous(trigger.clone(), now).await {
+                            tracing::warn!(
+                                trigger_id = %trigger.id,
+                                %error,
+                                "cannot back off an idle continuous trigger"
+                            );
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            trigger_id = %trigger.id,
+                            %error,
+                            "cannot read the last run of a continuous trigger; skipping it"
+                        );
+                        continue;
+                    }
+                }
             }
             let actor = Actor::System;
             if self
