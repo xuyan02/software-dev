@@ -361,7 +361,10 @@ fn the_marker_of_a_running_clone_is_left_alone() {
     let dir = temp.path().join(ARCHE_DIR);
     fs::create_dir_all(&dir).unwrap();
     let lease = CloneLease::take(&dir).unwrap().expect("the lease was free");
-    forget_clone_leftover(&dir);
+    assert!(
+        !forget_clone_leftover(&dir),
+        "the marker of a running clone was taken away"
+    );
     assert!(
         dir.join(CLONE_LEASE).is_file(),
         "the marker of a running clone was taken away"
@@ -415,6 +418,131 @@ fn is_missing(error: &anyhow::Error) -> bool {
         .any(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// What a second initialisation asks of the claim this thread holds: [`Lease::take`] of the
+/// claim's name - the question `Initialisation::claim` asks - and what each of its answers
+/// means.
+///
+/// The harness sees that an ask ran ([`Racers::hold`]) and this says what it was about
+/// ([`Asked`]), so the answer is not a formality: a take of a name that is held here and says it
+/// is nobody's is the claim of a live initialisation handed out again, and the ask that saw it
+/// reports it instead of counting itself as the coverage that says the two sides met.
+///
+/// A function of the directory rather than a closure inside the race below, because the half of
+/// the coverage evidence the harness cannot see is this one: asked of a directory, and of a take
+/// that answers wrongly ([`what_a_take_of_a_claim_said`]), it is a test of its own - one that
+/// fails when it stops telling "nothing to ask about" from "the claim of a live initialisation
+/// was handed out again".
+fn a_second_initialisation_of_a_claim(dir: &Path) -> Result<Asked> {
+    let name = dir.join(INITIALISATION_LEASE);
+    // Read before the take, under the gate the race gives its rounds back under: a claim that is
+    // held here is the one this thread holds, and no round of this test ends in the middle of
+    // this ask.
+    let held = Lease::state(&name) == LeaseState::Held;
+    match Lease::take(&name, &dir.join("tmp")) {
+        Ok(taken) => what_a_take_of_a_claim_said(held, taken),
+        // The round this name belonged to was given back and removed under this ask: there is no
+        // claim left to ask about, which is not a competitor that stopped asking.
+        Err(error) if is_missing(&error) => Ok(Asked::Nothing),
+        Err(error) => Err(error),
+    }
+}
+
+/// What the answer of one take of a claim's name is worth: the two answers that say what the ask
+/// was about, and the one that is the rule this race is about broken.
+///
+/// A name that has a holder and a take that says it is nobody's is a second initialisation being
+/// handed the claim of a live one - it would fill the directory the first one is filling, and the
+/// name the first one holds would be gone. Every later reader of that answer acts on it, so the
+/// ask that saw it reports it: a `Report` in which the run is covered by the very ask that saw
+/// the rule broken would say the opposite of what happened.
+fn what_a_take_of_a_claim_said(held: bool, taken: Option<Lease>) -> Result<Asked> {
+    match taken {
+        Some(claim) if held => {
+            drop(claim);
+            Err(anyhow::anyhow!(
+                "the claim of a live initialisation was handed out again"
+            ))
+        }
+        // Nothing to ask about: no round of this test holds this name, and what this ask took is
+        // a claim of its own.
+        Some(claim) => {
+            drop(claim);
+            Ok(Asked::Nothing)
+        }
+        // The name is somebody's: the answer a second initialisation has to be given while the
+        // claim is held, and the one this race counts.
+        None => Ok(if held {
+            Asked::AboutTheHold
+        } else {
+            Asked::Nothing
+        }),
+    }
+}
+
+/// The question of a second initialisation, asked of a directory instead of a race: the three
+/// answers it has to tell apart, and the one it reports rather than counts. Swallowing the take
+/// that was told "nobody's" about a held claim - the `drop(claim)` this replaced - or answering
+/// "about what the test holds" to a name nothing held makes this test fail, which is what keeps
+/// the race's coverage evidence from being a claim nothing checks.
+#[test]
+fn the_question_of_a_second_initialisation_says_what_it_asked_about() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = dir.join("tmp");
+    let name = dir.join(INITIALISATION_LEASE);
+
+    // Nothing published yet: a second initialisation asking before this round's claim is taken
+    // has nothing to ask about, and a race that counted it would have covered nothing.
+    assert_eq!(
+        a_second_initialisation_of_a_claim(&dir).unwrap(),
+        Asked::Nothing,
+        "an ask about a claim no round held was counted as an ask about a held claim"
+    );
+
+    let claim = Lease::take(&name, &tmp)
+        .unwrap()
+        .expect("the claim was free");
+    assert_eq!(
+        a_second_initialisation_of_a_claim(&dir).unwrap(),
+        Asked::AboutTheHold,
+        "an ask that was told a held claim was somebody's was not counted as an ask about it"
+    );
+    drop(claim);
+
+    // What a take of the name said, including the answer no correct take gives: a name with a
+    // holder handed out again is the regression this race fails on, and the ask that meets it
+    // reports it.
+    assert_eq!(
+        what_a_take_of_a_claim_said(false, None).unwrap(),
+        Asked::Nothing,
+        "a take of a name nobody held was counted as an ask about a held claim"
+    );
+    assert_eq!(
+        what_a_take_of_a_claim_said(true, None).unwrap(),
+        Asked::AboutTheHold,
+        "the answer a second initialisation is given while the claim is held was not counted"
+    );
+    let claim = Lease::take(&name, &tmp)
+        .unwrap()
+        .expect("the claim was free");
+    assert_eq!(
+        what_a_take_of_a_claim_said(false, Some(claim)).unwrap(),
+        Asked::Nothing,
+        "a claim taken from a name nobody held was counted as an ask about a held one"
+    );
+    let claim = Lease::take(&name, &tmp)
+        .unwrap()
+        .expect("the claim was free");
+    let error = what_a_take_of_a_claim_said(true, Some(claim)).expect_err(
+        "the claim of a live initialisation was handed out again and reported as coverage",
+    );
+    assert!(
+        format!("{error:#}").contains("handed out again"),
+        "the ask failed for another reason: {error:#}"
+    );
+}
+
 /// The claim's `init.lock` is published the way every other lease name is - built and locked
 /// under `tmp/` and renamed onto the name - so a second initialisation asking in the middle of
 /// that publication is never told the claim is nobody's. It would fill a directory the first
@@ -427,9 +555,10 @@ fn is_missing(error: &anyhow::Error) -> bool {
 /// The two sides are serialised by that lock - a take looks at the name and publishes it under
 /// it - so the regression this race fails on is a taker that checks and publishes without it.
 /// The evidence that they met is a competitor's whole take inside one hold of this thread's
-/// claim ([`Racers::hold`]): a competitor meeting another competitor's take of the same name is
-/// not the window this test is about, and the hold says which of the two an ask met. The window
-/// *inside* one take is what
+/// claim ([`Racers::hold`]), and the round is given back under a gate the competitors ask under:
+/// a take published by one competitor never outlives its own ask, so "the name was held" and
+/// "the take was told nobody's" are two observations of one moment
+/// ([`a_second_initialisation_of_a_claim`]). The window *inside* one take is what
 /// `util::tests::a_name_being_published_is_never_read_as_a_name_nobody_holds` asks about: a
 /// state-only reader is the only one that can meet it.
 #[test]
@@ -438,40 +567,24 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     let rounds = 200;
     let contenders = 3;
     let current = Arc::new(Mutex::new(None::<PathBuf>));
+    let gate = Arc::new(Mutex::new(()));
     let mut racers = Racers::new();
     for _ in 0..contenders {
         let current = Arc::clone(&current);
+        let gate = Arc::clone(&gate);
         racers.spawn("a second initialisation", move || {
-            let Some(dir) = current.lock().unwrap().clone() else {
+            let Some(dir) = current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            else {
                 thread::yield_now();
                 return Ok(Asked::Nothing);
             };
-            // A second initialisation asks the same question of the same name - "is this
-            // claim anybody's" - and takes it if it is told "nobody's". Whether the ask met
-            // this test's own claim or another competitor's take of the name is the harness's
-            // answer and not one this thread could give: it is the hold of the round that the
-            // two sides met in ([`Racers::hold`]).
-            let name = dir.join(INITIALISATION_LEASE);
-            // The round this ask is about: a claim that is there and held is what it has to ask
-            // about, and a round whose directory was given back under this ask leaves a name
-            // that is gone - an ask about nothing, which is not coverage ([`Asked`]).
-            let about_a_claim = Lease::state(&name) == LeaseState::Held;
-            match Lease::take(&name, &dir.join("tmp")) {
-                // It was told "nobody's": the claim of a live initialisation was handed
-                // out again, and the checks this thread makes after its own claim say so.
-                Ok(Some(claim)) => drop(claim),
-                Ok(None) => {}
-                // The round this name belonged to was given back and removed under this
-                // ask: there is no claim left to ask about, which is not a competitor
-                // that stopped asking.
-                Err(error) if is_missing(&error) => {}
-                Err(error) => return Err(error),
-            }
-            Ok(if about_a_claim {
-                Asked::AboutTheHold
-            } else {
-                Asked::Nothing
-            })
+            // A claim is given back only while this gate is held, and an ask is made under it,
+            // so no round of this test ends in the middle of what the ask reads.
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            a_second_initialisation_of_a_claim(&dir)
         });
     }
     racers.start();
@@ -501,14 +614,114 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
             }
         };
         let hold = racers.hold();
-        assert_a_held_name_is_never_read_as_gone(&name, "a claim");
         racers.wait_for_a_covered_ask(deadline);
-        // The claim is given back after its hold, so an ask counted inside the hold was one
-        // about a claim this thread still had.
+        // Read after the covered ask, so this is the state the ask that counted as coverage saw:
+        // a claim handed out again leaves the name of the claim this thread holds elsewhere.
+        assert_a_held_name_is_never_read_as_gone(&name, "a claim");
+        // The claim is given back after its hold, and under the gate: an ask counted inside the
+        // hold was one about a claim this thread still had.
         drop(hold);
-        drop(claim);
+        {
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(claim);
+        }
     }
     racers.finish().report();
+}
+
+/// What a command opening a clone's directory asks: is the marker of a clone that is still
+/// running read as one nobody holds, and taken away?
+///
+/// Two facts, read around the call: whether a marker was there and held - the clone this
+/// directory is being filled for - and whether [`forget_clone_leftover`] took one down. The
+/// harness cannot see either ([`Asked`]), so this is where they are said: a marker that was
+/// there and is still there is the ask this race counts, no marker at all is nothing to ask
+/// about, and a marker that was held and is gone is the rule this race is about broken - a rerun
+/// would take the whole repository back as that clone's leftover.
+///
+/// A function of the directory rather than a closure inside the race below, because the half of
+/// the coverage evidence the harness cannot see is this one: asked of a directory, and of a call
+/// that answers wrongly ([`what_a_forget_of_the_marker_said`]), it is a test of its own - one
+/// that fails when it stops telling "nothing to ask about" from "the marker of a running clone
+/// was taken away".
+fn a_command_opening_the_directory(dir: &Path) -> Result<Asked> {
+    let name = dir.join(CLONE_LEASE);
+    // Read before the call, under the gate the race gives its markers back under: a marker that
+    // is held here is the one this test holds, and no round of it ends in the middle of this ask.
+    let held = Lease::state(&name) == LeaseState::Held;
+    what_a_forget_of_the_marker_said(held, forget_clone_leftover(dir))
+}
+
+/// What the answer of one [`forget_clone_leftover`] is worth: the ask that was about the marker
+/// this test holds, the one that had nothing to ask about, and the rule broken.
+///
+/// A marker that was held and is gone is a clone that is still filling the directory being told
+/// it is a clone that was killed - the rerun takes the branches, commits, index and worktree
+/// built since with it. The ask that saw it reports it instead of counting itself as the coverage
+/// that says the two sides met.
+fn what_a_forget_of_the_marker_said(held: bool, taken: bool) -> Result<Asked> {
+    match (held, taken) {
+        (true, true) => Err(anyhow::anyhow!(
+            "the marker of a running clone was taken away"
+        )),
+        (true, false) => Ok(Asked::AboutTheHold),
+        // Nothing to ask about: no clone holds a marker in this directory. A marker nobody held
+        // is the leftover of a clone that was killed, and taking it down is what the call is
+        // for - not evidence about the window this race is about.
+        (false, _) => Ok(Asked::Nothing),
+    }
+}
+
+/// The question of a command opening the directory, asked of a directory instead of a race: the
+/// three answers it has to tell apart, and the one it reports rather than counts. Counting the
+/// ask that had nothing to ask about - or letting the call take a marker it found held - makes
+/// this test fail, which is what keeps the race's coverage evidence from being a claim nothing
+/// checks.
+#[test]
+fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let name = dir.join(CLONE_LEASE);
+
+    // A directory no clone is filling: there is no marker, so there is nothing to ask about.
+    assert_eq!(
+        a_command_opening_the_directory(&dir).unwrap(),
+        Asked::Nothing,
+        "an ask about a directory with no marker was counted as an ask about a held one"
+    );
+
+    let lease = CloneLease::take(&dir)
+        .unwrap()
+        .expect("the marker was free");
+    assert_eq!(
+        a_command_opening_the_directory(&dir).unwrap(),
+        Asked::AboutTheHold,
+        "an ask that found the marker of a running clone was not counted as an ask about it"
+    );
+    assert!(
+        name.is_file(),
+        "the marker of a running clone was taken away"
+    );
+    lease.finish();
+
+    // The marker of a clone that was killed: the call takes it down, which is the other half of
+    // the rule and no evidence about the window this race is about.
+    fs::write(&name, b"").unwrap();
+    assert_eq!(
+        a_command_opening_the_directory(&dir).unwrap(),
+        Asked::Nothing,
+        "a leftover marker the call was right to take down was counted as an ask about a held one"
+    );
+    assert!(!name.exists(), "a leftover marker was left behind");
+
+    // And the answer no correct call gives: a marker that was held and is gone.
+    let error = what_a_forget_of_the_marker_said(true, true)
+        .expect_err("a marker of a running clone taken away was reported as coverage");
+    assert!(
+        format!("{error:#}").contains("running clone"),
+        "the ask failed for another reason: {error:#}"
+    );
 }
 
 /// A clone's `clone.lock` is published the same way, and the same window would be read by
@@ -519,7 +732,9 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
 /// The competitor asks for as long as the markers are published, not for a budget of its own:
 /// one that runs out before this loop ends leaves the rest of the rounds to a sequential take,
 /// which is the shape this test replaced. The two sides are serialised by `tmp/leases.lock`,
-/// as the claim's race above is.
+/// as the claim's race above is, and the round is given back under a gate the competitor asks
+/// under: a marker that is held in an ask is one this thread still held
+/// ([`a_command_opening_the_directory`]).
 #[test]
 fn a_clone_marker_being_published_is_never_taken_away() {
     let temp = TempDir::new().unwrap();
@@ -527,21 +742,16 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     fs::create_dir_all(&dir).unwrap();
     let name = dir.join(CLONE_LEASE);
     let rounds = 400;
+    let gate = Arc::new(Mutex::new(()));
     let mut racers = Racers::new();
     {
         let dir = dir.clone();
+        let gate = Arc::clone(&gate);
         racers.spawn("a command opening the directory", move || {
-            // What every command that opens a directory does to a marker nobody holds: this
-            // call is the ask the race is about, and whether it ran inside a hold of the marker
-            // is the harness's answer ([`Racers::hold`]). A directory whose marker is gone has
-            // nothing to ask about, so that ask is not counted as coverage ([`Asked`]).
-            let about_the_marker = dir.join(CLONE_LEASE).is_file();
-            forget_clone_leftover(&dir);
-            Ok(if about_the_marker {
-                Asked::AboutTheHold
-            } else {
-                Asked::Nothing
-            })
+            // The marker goes only while this gate is held, and an ask is made under it, so no
+            // round of this test ends in the middle of what the ask reads.
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            a_command_opening_the_directory(&dir)
         });
     }
     racers.start();
@@ -565,12 +775,16 @@ fn a_clone_marker_being_published_is_never_taken_away() {
             Err(error) => panic!("taking a free clone marker failed: {error:#}"),
         };
         let hold = racers.hold();
-        assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
         racers.wait_for_a_covered_ask(deadline);
-        // The marker is given back after its hold, so an ask counted inside the hold was one
-        // about a marker this thread still held.
+        // Read after the covered ask, so this is the state the ask that counted as coverage saw.
+        assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
+        // The marker is given back after its hold, and under the gate: an ask counted inside the
+        // hold was one about a marker this thread still held.
         drop(hold);
-        drop(lease);
+        {
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(lease);
+        }
         taken += 1;
     }
     racers.finish().report();

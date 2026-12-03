@@ -248,7 +248,7 @@ impl Initialisation {
         // speaking for the directory ([`forget_clone_leftover`]); a clone that is filling
         // the directory right now (this very build, under
         // [`Repository::clone_claiming`]) holds that lease and is left alone.
-        forget_clone_leftover(&dir);
+        let _ = forget_clone_leftover(&dir);
         for child in ["objects", "symbols", "commits", "refs/heads", "tmp"] {
             fs::create_dir_all(dir.join(child))
                 .with_context(|| format!("create {}", dir.join(child).display()))?;
@@ -377,11 +377,17 @@ impl CloneLease {
 /// is never touched. Best effort, like the sweep on open: a repository mounted or checked
 /// out read-only can be opened, and its being unreadable is not the price of a marker that
 /// could not be taken down.
-pub(crate) fn forget_clone_leftover(dir: &Path) {
+///
+/// The answer is whether this call took a marker down - the one fact a caller that has to say
+/// what it asked about cannot read anywhere else: whether a marker was there is a question for
+/// before the call, whether a call took one away for after it, and the two are what the race of
+/// `repo::tests` needs to tell "a running clone's marker was left alone" from "there was no
+/// marker to ask about".
+pub(crate) fn forget_clone_leftover(dir: &Path) -> bool {
     let path = dir.join(CLONE_LEASE);
     if !path.is_file() {
         // Nothing to take down, and nothing written to find that out.
-        return;
+        return false;
     }
     // Taken and given up the way a clone takes and gives it up: the name is only ever
     // there with its lock on it ([`take_lock_file`]), so a clone that has just published
@@ -389,9 +395,10 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
     // [`CLONE_FINISHED`] if it cannot be removed.
     let Ok(Some(lease)) = CloneLease::take(dir) else {
         // A clone is running right now, or the file cannot be looked at.
-        return;
+        return false;
     };
     lease.finish();
+    true
 }
 
 /// The lease a killed clone left in `dir`, when `dir` holds that leftover.

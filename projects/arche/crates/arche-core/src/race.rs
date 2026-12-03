@@ -138,6 +138,13 @@ impl Report {
 /// both assert nothing, and counting either as "the two sides met" is the false coverage this
 /// harness exists to avoid. So a `question` returns one of these, and the harness counts its ask
 /// only when it says it asked about what the test held ([`Holds`]).
+///
+/// The half a question says is the half the harness cannot see, so it is not taken on trust: it
+/// is a function of its own - of a directory, not of the race it belongs to - and the test next
+/// to it asks that function what it says with nothing to ask about, with what the test holds,
+/// and with the rule broken. Answering "about what the test holds" where the function says
+/// `Nothing`, or swallowing what a question found instead of reporting it, fails that test -
+/// which is what keeps the evidence a race is credited with from being a claim nothing checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     /// The question asked about what the test holds - the name being published, the claim just

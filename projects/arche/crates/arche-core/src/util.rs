@@ -634,6 +634,83 @@ mod tests {
         );
     }
 
+    /// What one reader of a lease name asks: is the name of a live holder read as a name nobody
+    /// holds?
+    ///
+    /// The answer is the half of a race's coverage evidence only the ask can give ([`Asked`]): a
+    /// name that is not there is one this reader arrived before - the readers of the race below
+    /// run from before a round's take publishes the name - so the ask is about nothing, and
+    /// counting it would credit the race with an ask that asserted nothing. A name that is there
+    /// and nobody holds is the rule the race is about broken, and the ask that saw it says so
+    /// instead of counting itself as coverage.
+    ///
+    /// A function of the name rather than a closure inside the race for that reason: what an ask
+    /// was about is a claim about the implementation, so it is asked where it can be asked
+    /// against a directory, which is what
+    /// `the_question_of_a_lease_reader_says_what_it_asked_about` does.
+    fn a_reader_of_a_lease_name(path: &Path) -> Result<Asked> {
+        if !path.is_file() {
+            // The name is published inside the take, so a reader that gets here first has
+            // nothing to ask about.
+            return Ok(Asked::Nothing);
+        }
+        match Lease::state(path) {
+            LeaseState::Held => Ok(Asked::AboutTheHold),
+            LeaseState::Free => {
+                bail!("the name of a live holder was read as a name nobody holds")
+            }
+            LeaseState::Unknown => {
+                bail!("the name of a live holder could not be asked about")
+            }
+        }
+    }
+
+    /// The reader's half of the coverage evidence, asked of a directory instead of a race: the
+    /// three answers it has to tell apart, and the one it reports rather than counts. Replacing
+    /// either of the first two with "this ask was about what the test holds" makes this test
+    /// fail, which is what keeps the race's coverage evidence from being a claim nothing checks.
+    #[test]
+    fn the_question_of_a_lease_reader_says_what_it_asked_about() {
+        let temp = TempDir::new().unwrap();
+        let tmp = temp.path().join("tmp");
+        let path = temp.path().join("leases").join("pass-1");
+
+        // Nothing is published yet: a reader that arrives before the take has nothing to ask
+        // about, and a race that counted it would cover nothing.
+        assert_eq!(
+            a_reader_of_a_lease_name(&path).unwrap(),
+            Asked::Nothing,
+            "a reader that arrived before the name was published was counted as an ask about it"
+        );
+
+        let held = Lease::take(&path, &tmp)
+            .unwrap()
+            .expect("the name was free");
+        assert_eq!(
+            a_reader_of_a_lease_name(&path).unwrap(),
+            Asked::AboutTheHold,
+            "a reader of a name its holder held was not counted as an ask about it"
+        );
+        drop(held);
+        // The holder took its name down: nothing to ask about either.
+        assert_eq!(
+            a_reader_of_a_lease_name(&path).unwrap(),
+            Asked::Nothing,
+            "a reader of a name its holder had taken down was counted as an ask about it"
+        );
+
+        // A name that is there with nobody holding it is the live holder read as gone - what a
+        // take that publishes the name before its lock looks like. The ask reports it; counting
+        // it would make this reading the very evidence the race exists to provide.
+        fs::write(&path, b"").unwrap();
+        let error = a_reader_of_a_lease_name(&path)
+            .expect_err("a name nobody held was counted as an ask about a live holder");
+        assert!(
+            format!("{error:#}").contains("nobody holds"),
+            "the reader failed for another reason: {error:#}"
+        );
+    }
+
     /// The name of a lease appears only once its lock is on it ([`take_lock_file`]): the file is
     /// built and locked under `tmp/` and renamed onto the name. What a reader asks with is
     /// [`Lease::state`] - the probe of a record set is one (`crate::records`) - and a name that
@@ -646,7 +723,8 @@ mod tests {
     /// tell apart from that window, so the name goes only while this test's gate is held, and
     /// an ask is made under the same gate. Whether the two sides ever met is the harness's to
     /// say ([`Racers::hold`]) from two halves: a reader says whether it had a name to ask about
-    /// at all ([`Asked`]), the harness whether one hold was in force for its whole ask.
+    /// at all ([`a_reader_of_a_lease_name`]), the harness whether one hold was in force for its
+    /// whole ask.
     ///
     /// The readers are run by [`Racers`], like the races of `crate::repo`: they stop with this
     /// test's own work, the panic path - the one a regression is - included, so a failing run
@@ -672,21 +750,11 @@ mod tests {
                     thread::yield_now();
                     return Ok(Asked::Nothing);
                 };
-                {
-                    // The name is only taken down while this gate is held, so a name that
-                    // is here in an ask is one no holder has taken down yet.
-                    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !path.is_file() {
-                        // This reader arrived before the name was published (a round starts
-                        // with its hold, and the name only appears inside the take): it asked
-                        // about nothing, so the harness does not count it as coverage.
-                        return Ok(Asked::Nothing);
-                    }
-                    if Lease::state(&path) != LeaseState::Held {
-                        bail!("the name of a live holder was read as a name nobody holds");
-                    }
-                }
-                Ok(Asked::AboutTheHold)
+                // The name is only taken down while this gate is held, so a name that is here
+                // in an ask is one no holder has taken down yet - which is what the two
+                // observations of [`a_reader_of_a_lease_name`] need to be about one round.
+                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                a_reader_of_a_lease_name(&path)
             });
         }
         racers.start();
@@ -707,8 +775,10 @@ mod tests {
             let held = Lease::take(&path, &tmp)
                 .unwrap()
                 .unwrap_or_else(|| panic!("round {round}: the name was not free"));
-            a_held_name_is_still_there(&path, "a lease");
             racers.wait_for_a_covered_ask(deadline);
+            // Read after the covered ask, so this is the state the ask that counted as
+            // coverage saw.
+            a_held_name_is_still_there(&path, "a lease");
             drop(hold);
             {
                 // Only here does the name go, and no ask is halfway through it.
