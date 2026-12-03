@@ -1842,3 +1842,32 @@ fn a_request_for_a_repository_that_is_not_there_is_not_found() {
         String::from_utf8_lossy(&body)
     );
 }
+
+/// The client half of the rule above: the sentence this server writes for a name that names
+/// no repository is what a `clone` against a misspelt remote shows, and it is read from the
+/// first ref listing of a transfer - the one asked before any lock of the workspace is held -
+/// so the wait that reading a failed answer's body costs is not one another `fetch`, `pull`
+/// or `push` of the same workspace queues on.
+#[test]
+fn a_clone_against_a_name_that_names_no_repository_reads_what_the_server_said() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    let target = TempDir::new().unwrap();
+    let error = arche_client::clone_from(
+        &format!("http://{address}/typo"),
+        target.path(),
+        Some("main"),
+    )
+    .expect_err("a name that names no repository was cloned");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("is not an Arche repository"),
+        "the clone did not report what the server said: {message}"
+    );
+    assert!(
+        message.contains("404"),
+        "the status of the answer was lost: {message}"
+    );
+}

@@ -74,9 +74,10 @@ pub struct Ancestry<'a> {
     repo: &'a Repository,
     seen: &'a mut HashSet<CommitHash>,
     next: Option<CommitHash>,
-    /// The commit the walk stops before reading, when the caller is only
-    /// interested in what came after it.
-    stop: Option<CommitHash>,
+    /// The commits the walk ends before reading, when the caller already knows them
+    /// as this repository's own past: the value a ref update was based on, or the
+    /// commits its refs already serve.
+    stops: HashSet<CommitHash>,
     /// How many commits the walk may read, when the caller asked for the first
     /// few rather than for the whole chain.
     limit: Option<usize>,
@@ -96,7 +97,7 @@ impl<'a> Ancestry<'a> {
             repo,
             seen,
             next: (!start.is_zero()).then_some(start),
-            stop: None,
+            stops: HashSet::new(),
             limit: None,
             depth: 0,
             repeat,
@@ -109,7 +110,20 @@ impl<'a> Ancestry<'a> {
     /// to the value it was based on, and that commit is this repository's own past
     /// - checked when the ref first reached it - so it is not read again.
     pub fn until(mut self, stop: Option<CommitHash>) -> Self {
-        self.stop = stop;
+        self.stops.extend(stop);
+        self
+    }
+
+    /// End the walk before it reads any of `stops`, each of which the caller already
+    /// knows as this repository's own past.
+    ///
+    /// One value is not always enough to say where what a request brought ends: a
+    /// new branch has no value it was based on, but the history it points at is the
+    /// history this repository already serves whenever a ref names a commit in it -
+    /// a branch created from the tip of another one is the normal case, and the
+    /// commits under that tip were checked when the ref that names it reached it.
+    pub fn until_any(mut self, stops: impl IntoIterator<Item = CommitHash>) -> Self {
+        self.stops.extend(stops);
         self
     }
 
@@ -178,7 +192,7 @@ impl<'a> Ancestry<'a> {
         let Some(hash) = self.next.take() else {
             return Ok(None);
         };
-        if Some(hash) == self.stop || hash.is_zero() {
+        if hash.is_zero() || self.stops.contains(&hash) {
             return Ok(None);
         }
         if self.limit.is_some_and(|limit| self.depth >= limit) {
@@ -283,6 +297,29 @@ mod tests {
         assert_eq!(first.0, top);
         assert!(walk.next_commit().unwrap().is_none());
         assert!(!seen.contains(&base), "the stop commit was read");
+    }
+
+    /// A walk ends before any of the commits it was told to stop at - the ones a
+    /// repository already serves - and reads none of them.
+    #[test]
+    fn a_walk_stops_before_any_commit_it_was_told_to() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let second = commit(&repo, Some(base));
+        let third = commit(&repo, Some(second));
+
+        let mut seen = HashSet::new();
+        let mut walk =
+            Ancestry::new(&repo, third, &mut seen, Repeat::Refuse).until_any([base, second]);
+        let first = walk.next_commit().unwrap().unwrap();
+        assert_eq!(first.0, third);
+        assert!(walk.next_commit().unwrap().is_none());
+        assert!(
+            !seen.contains(&second),
+            "the walk read a commit it was told to stop at"
+        );
+        assert!(!seen.contains(&base));
     }
 
     /// A walk told to read at most a few commits ends there, and ends normally:

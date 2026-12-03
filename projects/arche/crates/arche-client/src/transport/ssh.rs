@@ -143,6 +143,24 @@ fn ssh_record_listing_whole(
     })
 }
 
+/// Whether a line of a listing answer is the other end refusing the request.
+///
+/// A stdio command answers its frame - a listing, then `END`, or one page and the
+/// cursor of the next - or, when it cannot answer at all, one `ERR ...` line with no
+/// frame terminator after it, after which the session serves the next command
+/// (`arche-server`'s `REFS` answers that way when the ref listing cannot be read, and
+/// so does a whole `LIST`). A client that takes that line as a listing name and goes
+/// on reading for its `END` waits for a line that is never sent, while the server
+/// waits for a command on a session this end keeps open: neither returns, and nothing
+/// on either side says so. So the refusal is recognised where the names are read.
+///
+/// The two kinds of name a listing carries cannot be mistaken for one: a record name
+/// is a path through a record tree and holds a `/`, and a ref listing line is a branch
+/// name followed by a tab and a hash. `ERR`, alone or followed by a space, is neither.
+fn listing_refusal(line: &str) -> bool {
+    line == "ERR" || line.starts_with("ERR ")
+}
+
 /// Read one page of a stdio listing.
 ///
 /// A page ends with `END` on the last of them and `MORE <cursor>` when the listing
@@ -150,6 +168,9 @@ fn ssh_record_listing_whole(
 /// one starts. The names come from the other end, and one page is held before the
 /// first record of it is fetched: one line may not be longer than
 /// [`MAX_LISTED_NAME`] and the page as a whole not larger than `bytes`.
+///
+/// `first` is the line the caller already read to decide what the answer was, and it
+/// is judged here as well: a refusal is a refusal wherever it is read ([`listing_refusal`]).
 fn read_ssh_page(
     stdout: &mut impl BufRead,
     first: Option<&str>,
@@ -166,6 +187,9 @@ fn read_ssh_page(
         let Some(line) = line else {
             bail!("{what}: connection closed before END");
         };
+        if listing_refusal(&line) {
+            bail!("{what}: {line}");
+        }
         if line == "END" {
             return Ok((listing, None));
         }
@@ -203,6 +227,13 @@ fn read_ssh_file_list_after(stdout: &mut impl BufRead, first: Option<&str>) -> R
 /// bound keeps a peer that sends many short names from choosing how much this
 /// process holds - the way [`MAX_LISTING_BODY`] bounds a listing that arrives over
 /// HTTP.
+///
+/// A listing is not the only answer a listing command gives: one that cannot be
+/// computed is answered with a single `ERR ...` line and no `END`, and the session
+/// stays open for the next command (see [`listing_refusal`]). That line is read as
+/// the refusal it is, because the alternative is a read that waits for an `END`
+/// while the other end waits for a command this end still holds the session open
+/// for - two processes blocked on each other with nothing to end either.
 pub(crate) fn read_ssh_listing(
     stdout: &mut impl BufRead,
     first: Option<&str>,
@@ -219,6 +250,9 @@ pub(crate) fn read_ssh_listing(
         let Some(name) = name else {
             bail!("{what}: connection closed before END");
         };
+        if listing_refusal(&name) {
+            bail!("{what}: {name}");
+        }
         if name == "END" {
             break;
         }
@@ -254,14 +288,18 @@ impl SshTransport {
 }
 
 impl Transport for SshTransport {
-    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+    fn refs(&mut self, _failure: Failure) -> Result<Vec<(String, CommitHash)>> {
         {
             let stdin = self.stdin.as_mut().context("ssh session closed")?;
             writeln!(stdin, "REFS")?;
             stdin.flush()?;
         }
         // A ref listing is a listing like the record one: the same bounds keep the
-        // other end from choosing how much this process holds for it.
+        // other end from choosing how much this process holds for it, and the same
+        // refusal rule ends it - a server that cannot read its refs answers one `ERR`
+        // line and no `END`, and the sentence it wrote is the whole answer
+        // ([`listing_refusal`]). That is why `failure` changes nothing here: the
+        // explanation of a failed answer is the line this session already read.
         let listing = read_ssh_listing(&mut self.stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
         listed_refs(listing.lines())
     }
@@ -383,6 +421,7 @@ use crate::fetch::fetch_over;
 use crate::push::build_push_bundle;
 use crate::push::push_failure;
 use crate::push::record_pushed_refs;
+use crate::transport::Failure;
 use crate::transport::MAX_LISTED_NAME;
 use crate::transport::MAX_LISTING_BODY;
 use crate::transport::MAX_RESPONSE_BODY;

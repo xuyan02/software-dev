@@ -106,6 +106,55 @@ fn a_listing_within_the_budget_is_read_whole() {
     );
 }
 
+/// A listing command that cannot answer gives one `ERR ...` line and no `END`, and the
+/// session goes on with the next command: the line is the answer, not a name. A reader
+/// that took it as a name and went on waiting for `END` would wait for a line the other
+/// end never sends while that end waits for a command this one still holds the session
+/// open for - both blocked, with nothing to end either.
+#[test]
+fn a_listing_refused_by_the_remote_ends_the_read() {
+    /// An answer that is one refusal line and then nothing more: the other end has not
+    /// closed its side, so the only thing a reader can do wrong here is ask again.
+    struct RefusalThenTheNextCommand(Option<&'static [u8]>);
+
+    impl std::io::Read for RefusalThenTheNextCommand {
+        fn read(&mut self, _bytes: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the reader waited for END after the remote refused the listing")
+        }
+    }
+
+    impl std::io::BufRead for RefusalThenTheNextCommand {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            match self.0 {
+                Some(line) => Ok(line),
+                None => panic!("the reader waited for END after the remote refused the listing"),
+            }
+        }
+
+        fn consume(&mut self, amount: usize) {
+            let line = self.0.expect("a consumed line was there to consume");
+            let rest = &line[amount..];
+            self.0 = (!rest.is_empty()).then_some(rest);
+        }
+    }
+
+    let refusal = "ERR the refs of this repository cannot be read\n";
+    let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
+    let error = read_ssh_listing(&mut reader, None, MAX_LISTING_BODY, "ssh fetch refs")
+        .expect_err("a refusal was read as a listing");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("cannot be read"),
+        "the words of the refusal were not reported: {message}"
+    );
+
+    // The same rule for the whole-listing shape the same read serves, and for a page
+    // whose first line the caller had already read.
+    let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
+    let error = read_ssh_file_list(&mut reader).expect_err("a refusal was read as a listing");
+    assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+}
+
 /// The remote names where a page ends, so the transfer checks that the place
 /// actually moved: a page whose cursor does not go past the one it was asked
 /// with would ask for itself again, for ever.
@@ -337,8 +386,15 @@ fn a_transfer_reads_the_refs_under_the_lock_that_writes_them() {
     }
 
     impl Transport for LockedTransport {
-        fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+        fn refs(&mut self, failure: Failure) -> Result<Vec<(String, CommitHash)>> {
             self.reads += 1;
+            // The first read is the one that may explain a failed answer; the read that
+            // applies the refs happens under the lock and must not read a body.
+            assert_eq!(
+                failure == Failure::Explained,
+                self.reads == 1,
+                "the refs were read with the wrong amount of the answer allowed"
+            );
             // The refs this transfer applies are the last ones it reads, and that
             // read is the step with writing them.
             if self.reads > 1 {
@@ -418,7 +474,7 @@ fn a_busy_ref_read_is_waited_out_without_holding_the_lock_that_writes_the_refs()
     }
 
     impl Transport for BusyTransport {
-        fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
+        fn refs(&mut self, _failure: Failure) -> Result<Vec<(String, CommitHash)>> {
             self.reads += 1;
             let refs = vec![("main".to_owned(), self.head)];
             match self.reads {
@@ -787,6 +843,7 @@ use crate::fetch::listing_branch_moved;
 use crate::push::build_push_bundle;
 use crate::push::push;
 use crate::push::record_pushed_branch;
+use crate::transport::Failure;
 use crate::transport::MAX_LISTED_NAME;
 use crate::transport::MAX_LISTING_BODY;
 use crate::transport::MAX_LISTING_PAGES;

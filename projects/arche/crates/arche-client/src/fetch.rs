@@ -822,7 +822,10 @@ pub(crate) fn fetch_over(
     // remote decides (see `Repository::write_guard`). A server that answers
     // `503` is waited out here for the same reason, and no lock of this workspace
     // is held while it happens ([`retry_while_busy`]).
-    let refs = retry_while_busy(|| transport.refs())?;
+    // This read is the one that may explain itself: no lock of this workspace is held, so
+    // the sentence of a failed answer - the one a misspelt remote is reported with - costs
+    // no wait anyone else queues on ([`Failure`]).
+    let refs = retry_while_busy(|| transport.refs(Failure::Explained))?;
     // `branch` is the branch the caller took this transfer for, or `None` for one that
     // reads every record: the branch a caller needs is not always the checked-out one
     // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
@@ -1173,6 +1176,13 @@ fn finish(
 /// takes the lock, asks once, and gives the lock back as it returns - so the wait
 /// [`retry_while_busy`] takes between two attempts is taken with nothing held, and what the
 /// lock's waiters wait for is one ref request rather than the remote's whole retry schedule.
+///
+/// The body of a failed answer is the same kind of wait, and it is not read here: this read
+/// asks with [`Failure::Status`], so a peer that sends its status and then stops cannot hold
+/// the lock open with it. Nothing is lost by that, because this is the *second* ref listing of
+/// the transfer - the first one, made before any lock was taken, is where a remote that names
+/// no repository is explained - and a listing read here only happens after that one was
+/// answered.
 fn refs_under_lock(
     repo: &Repository,
     transport: &mut dyn Transport,
@@ -1180,7 +1190,7 @@ fn refs_under_lock(
     retry_while_busy(|| {
         let held = repo.lock_remote_refs()?;
         // A busy answer gives `held` back with the early return, before the wait.
-        let refs = transport.refs()?;
+        let refs = transport.refs(Failure::Status)?;
         Ok((held, refs))
     })
 }
@@ -1188,6 +1198,7 @@ fn refs_under_lock(
 use crate::local::copy_record_trees;
 use crate::local::repack_quiet;
 use crate::progress::Progress;
+use crate::transport::Failure;
 use crate::transport::RecordListing;
 use crate::transport::Transport;
 use crate::transport::count_listing_page;

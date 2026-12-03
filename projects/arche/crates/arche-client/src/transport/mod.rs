@@ -331,6 +331,24 @@ pub(crate) fn listing_path(base: &str, branch: Option<&str>, after: Option<&str>
     }
 }
 
+/// How much of a failed answer a transport may read.
+///
+/// A non-2xx answer carries the other end's own sentence about the failure, and that
+/// sentence is often the only thing a caller can act on: a remote that names no
+/// repository says so in words ("... is not an Arche repository", or the unfinished
+/// initialisation that has to be run again), and a bare status number points at the
+/// wrong end. Reading it is a wait, though - the body ends when the peer sends it, or
+/// never - so it is only paid where nothing of this workspace is held, which the caller
+/// knows and the transport does not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Failure {
+    /// Read the sentence of a failed answer as well, within [`MAX_ERROR_BODY`].
+    Explained,
+    /// Report the status alone: the request was made while a lock of this workspace was
+    /// held, so no wait the remote decides may be spent on it.
+    Status,
+}
+
 /// What a transfer asks a transport for.
 ///
 /// One `fetch` is read the refs, read a listing page by page, carry the records a
@@ -353,7 +371,14 @@ pub(crate) trait Transport {
     /// not be spent inside it, so waiting out a [`ServerBusy`] is the caller's step
     /// ([`retry_while_busy`]) and its attempts are made with the lock released
     /// (`crate::fetch::fetch_over`).
-    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>>;
+    ///
+    /// `failure` says how much of a failed answer the transport may read, and the caller is
+    /// the one that knows: the body of a non-2xx answer is a wait whose length the remote
+    /// decides too - a peer that sends its headers and then stops leaves the read open until
+    /// the client gives up - so it is read only where nothing of this workspace is held
+    /// ([`Failure::Explained`]), and a request made inside the ref lock reports the status
+    /// alone ([`Failure::Status`]).
+    fn refs(&mut self, failure: Failure) -> Result<Vec<(String, CommitHash)>>;
 
     /// The record listing of `branch` after `after`, or of every record when
     /// `branch` is `None`, one page at a time.

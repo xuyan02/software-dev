@@ -3700,6 +3700,75 @@ fn a_listing_of_a_branch_that_is_not_there_is_an_empty_answer() {
 /// the walk ends. Walking through the history below it would make every ref
 /// update read the whole repository - under `refs.lock`, on the path a push, a
 /// `PUT refs`, a `REFSET` and a `pull --rebase` all take.
+/// Write a commit record whose parent is `parent`, made of the snapshot of `from`.
+fn write_commit(repo: &Repository, from: Commit, parent: CommitHash, message: &str) -> CommitHash {
+    let commit = Commit {
+        parent: Some(parent),
+        root: from.root,
+        message: message.to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: from.objects.clone(),
+    };
+    let hash = commit.hash();
+    let path = crate::util::fanout_path(&repo.dir().join("commits"), hash.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, commit.encode()).unwrap();
+    hash
+}
+
+/// A new branch has no value it was based on, so the check of what it brings ends at
+/// the commits this repository already serves - those a ref names - and not at the root
+/// commit: a branch created from the tip of another one checks the commits it adds, and
+/// the history under that tip is the repository's own past.
+///
+/// The record of the served tip is removed here to make the difference visible: an
+/// update that read the history under it would fail on it, and one that stops there
+/// succeeds. That is also the case that used to make a deep repository unable to create
+/// a branch at all - its whole history had to be walked, and a history deeper than one
+/// walk may read was refused rather than leaving the past alone.
+#[test]
+fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+
+    let middle = write_commit(&repo, base_commit.clone(), base, "the tip of main");
+    let top = write_commit(&repo, base_commit, middle, "one commit on top");
+    repo.update_ref_checked("refs/heads/main", Some(base), middle, false)
+        .unwrap();
+
+    // `middle` is what `refs/heads/main` names, so its history is served: a branch
+    // created on top of it does not read it again.
+    fs::remove_file(crate::util::fanout_path(
+        &repo.dir().join("commits"),
+        middle.0,
+    ))
+    .unwrap();
+    repo.update_ref_checked("refs/heads/next", None, top, false)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(top));
+
+    // A commit no ref names and whose parent is not served either is still what this
+    // update brought: its chain is read, and a missing record in it refuses the update.
+    let missing = CommitHash(Hash32::sha256(b"a parent that was never pushed"));
+    let orphan = write_commit(
+        &repo,
+        repo.read_commit(base).unwrap(),
+        missing,
+        "built on a commit no ref serves",
+    );
+    let error = repo
+        .update_ref_checked("refs/heads/orphan", None, orphan, false)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not in this repository"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/orphan").unwrap(), None);
+}
+
 #[test]
 fn a_ref_update_walks_no_further_than_the_value_it_expected() {
     let temp = TempDir::new().unwrap();

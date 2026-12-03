@@ -3479,14 +3479,25 @@ impl Repository {
     /// `REFSET`/`BUNDLE`, local push and `pull --rebase` takes - and would turn a
     /// deep history into a reason to refuse a legitimate update.
     ///
+    /// A ref with no value has no such `since`, and the rule that says where the
+    /// check ends is not "the value it had" but "what this repository does not
+    /// already serve": the walk then stops at the commits its refs name
+    /// ([`Self::served_commits`]). Creating a branch from the tip of another one -
+    /// what a push of a new branch is - therefore checks the commits it adds and no
+    /// more, instead of reading the whole history down to the root commit on every
+    /// new branch and refusing the update as soon as that history is deeper than one
+    /// walk may read ([`MAX_ANCESTRY_DEPTH`]); a repository's own past, including the
+    /// records an older version wrote and this one never checked, says nothing about
+    /// what a new branch brings.
+    ///
     /// Every commit in that stretch is checked in full, not just `new`: the
-    /// commits between `since` and `new` are what this request brought, they are
-    /// as new to this repository as `new` itself, and a branch is read through its
-    /// whole history - [`Self::branch_record_listing`] names the objects of every
-    /// commit in it, and a client fails the whole fetch of the first one that is
-    /// missing. Reading only the commit record of a parent would let a push whose
-    /// bundle was cut short move the ref onto a history no client can fetch - and a
-    /// history a ref names is reachable by definition, so [`Self::gc`] would keep
+    /// commits after `since` (or after the last commit a ref already serves) are what
+    /// this request brought, they are as new to this repository as `new` itself, and a
+    /// branch is read through its whole history - [`Self::branch_record_listing`] names
+    /// the objects of every commit in it, and a client fails the whole fetch of the
+    /// first one that is missing. Reading only the commit record of a parent would let a
+    /// push whose bundle was cut short move the ref onto a history no client can fetch -
+    /// and a history a ref names is reachable by definition, so [`Self::gc`] would keep
     /// that one rather than collect it.
     ///
     /// What it walks is still a chain of records the other end uploaded, and a
@@ -3494,13 +3505,14 @@ impl Repository {
     /// seen twice means the chain loops - a commit whose `parent` leads back into
     /// itself - and [`MAX_ANCESTRY_DEPTH`] is how many commits one request may
     /// check. Both are errors rather than an early stop: a walk that ends before it
-    /// reaches `since` has not checked the history the ref would make reachable,
-    /// and a ref may only move onto what was checked.
+    /// reaches the commit its check was to stop at has not checked the history the ref
+    /// would make reachable, and a ref may only move onto what was checked.
     fn check_ref_target(
         &self,
         name: &str,
         new: CommitHash,
         since: Option<CommitHash>,
+        served: &mut Option<HashSet<CommitHash>>,
     ) -> Result<()> {
         // The records a history shares between its commits are checked once: a
         // snapshot largely repeats the objects of the commit before it, and one
@@ -3512,14 +3524,34 @@ impl Repository {
         if since == Some(new) {
             return Ok(());
         }
-        // The stretch between `new` and `since` is one chain, walked by
+        // Where what this update brought ends: the value the ref had, or - for a ref
+        // with no value - the commits this repository's refs already serve. A `new`
+        // that one of them names is a commit whose history is served as it is, so
+        // there is nothing below it to check either. The read is kept in `served`
+        // across the updates of one request: a transaction that moves many refs reads
+        // the ref tree once, not once per ref.
+        let mut from_the_ref = HashSet::new();
+        let stops: &HashSet<CommitHash> = if let Some(since) = since {
+            from_the_ref.insert(since);
+            &from_the_ref
+        } else {
+            match served {
+                Some(served) => served,
+                None => served.insert(self.served_commits()?),
+            }
+        };
+        if stops.contains(&new) {
+            return Ok(());
+        }
+        // The stretch between `new` and where it stops is one chain, walked by
         // [`crate::ancestry`]: a hash seen twice is a loop, and the walk has the
         // bound of one request. Both are translated into the answer a ref update
         // gives - which names the ref and the commit it was asked to point at -
         // rather than left as a generic walk error.
         let mut seen = HashSet::new();
         let start = commit.parent.unwrap_or(CommitHash::ZERO);
-        let mut walk = Ancestry::new(self, start, &mut seen, Repeat::Refuse).until(since);
+        let mut walk =
+            Ancestry::new(self, start, &mut seen, Repeat::Refuse).until_any(stops.iter().copied());
         loop {
             let next = walk.next_read(|hash| self.check_commit_served(name, hash, &mut verified));
             let next = match next {
@@ -3539,6 +3571,27 @@ impl Repository {
             }
         }
         Ok(())
+    }
+
+    /// The commits this repository already serves: those its refs name.
+    ///
+    /// A ref is only allowed to move onto records this repository can serve
+    /// ([`Self::check_ref_target`]), so a commit a ref names has been checked - with
+    /// the commits that update brought and, by the same rule, the whole history under
+    /// it. A walk that reaches one of them has reached this repository's own past and
+    /// has nothing left to check, which is what makes creating a branch from a tip
+    /// this repository serves a check of the commits the branch adds and not of the
+    /// history they are built on.
+    ///
+    /// It reads the ref tree once, so its cost is the number of refs and not the
+    /// length of any history. A ref file this process cannot read is an error rather
+    /// than a silently shorter answer: the alternative is a walk that goes on below a
+    /// commit the repository serves, which is the cost this exists to remove.
+    fn served_commits(&self) -> Result<HashSet<CommitHash>> {
+        Ok(crate::protocol::refs_under(&self.dir, "refs")?
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect())
     }
 
     /// Check that this repository can serve `hash` and the snapshot it records.
@@ -3725,7 +3778,7 @@ impl Repository {
         {
             bail!("ref {name} update is not a fast-forward");
         }
-        self.check_ref_target(name, new, current)?;
+        self.check_ref_target(name, new, current, &mut None)?;
         write_ref_file(&self.dir, name, new)
     }
 
@@ -3739,6 +3792,10 @@ impl Repository {
         updates: &[(String, Option<CommitHash>, CommitHash, bool)],
     ) -> Result<()> {
         let _lock = self.lock_refs()?;
+        // The commits this repository's refs serve, read once for the whole set of
+        // updates: a push that creates many branches would otherwise read the ref tree
+        // once per branch, under `refs.lock`.
+        let mut served = None;
         for (name, expected, new, force) in updates {
             let current = self.ref_hash(name)?;
             if current != *expected {
@@ -3753,7 +3810,7 @@ impl Repository {
             // The comparison above says what the other end expected; this says
             // that the commit it moves the ref to is actually here, so a push
             // that stopped half-way cannot leave a ref pointing at nothing.
-            self.check_ref_target(name, *new, current)?;
+            self.check_ref_target(name, *new, current, &mut served)?;
         }
         let journal = self.dir.join("refs.transaction");
         let mut text = String::new();

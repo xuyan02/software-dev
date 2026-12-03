@@ -2308,6 +2308,76 @@ fn clone_stops_when_ssh_closes_the_connection() {
     }
 }
 
+/// A `REFS` this server cannot answer is one `ERR` line and no `END` - the session goes on
+/// with the next command - so the client has to read that line as the answer. Taking it for
+/// a branch name and waiting for `END` leaves the two ends waiting on each other, with no
+/// timeout to end it and no error to report.
+#[test]
+fn a_ref_the_server_cannot_read_ends_the_ssh_transfer_with_its_reason() {
+    let server = TempDir::new().unwrap();
+    let repo = server.path().join("project");
+    let init = arche().arg("init").arg(&repo).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    // A ref whose content is not a hash is what a killed older version's in-place write
+    // leaves, and it is a ref listing this repository cannot compute.
+    fs::write(repo.join(".arche/refs/heads/main"), b"truncated").unwrap();
+
+    let bin = TempDir::new().unwrap();
+    let ssh = bin.path().join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nexec '{}' serve --stdio --root '{}'\n",
+            env!("CARGO_BIN_EXE_arche"),
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&ssh).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&ssh, permissions).unwrap();
+
+    let destination = TempDir::new().unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut child = arche()
+        .arg("clone")
+        .arg("ssh://example.test/project")
+        .arg(destination.path().join("repo"))
+        .env("PATH", format!("{}:{path}", bin.path().display()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                !status.success(),
+                "a ref listing this server cannot answer was cloned"
+            );
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(
+                stderr.contains("ERR"),
+                "the clone did not report what the server said: {stderr}"
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("arche clone waited for an answer the server never sent");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn stdio_serves_the_recorded_source_url() {
     let design = TempDir::new().unwrap();

@@ -198,8 +198,8 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn refs(&mut self) -> Result<Vec<(String, CommitHash)>> {
-        remote_refs(&self.url)
+    fn refs(&mut self, failure: Failure) -> Result<Vec<(String, CommitHash)>> {
+        remote_refs(&self.url, failure)
     }
 
     fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
@@ -285,7 +285,15 @@ fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
 /// the caller waits for it with the lock released ([`retry_while_busy`]), because the refs
 /// are read under the lock that also writes them (`Repository::lock_remote_refs`) and a wait
 /// the remote decides must not be spent inside it.
-fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
+///
+/// `failure` is the other half of that rule, and it is the caller's answer rather than this
+/// function's: the sentence a failed answer carries is read only where no lock is held. The
+/// first ref listing of a transfer is that place - it is what a misspelt remote or a
+/// directory that is not a repository is reported from, and there is nothing of this
+/// workspace held while it is asked - so that read asks for
+/// [`Failure::Explained`]; the listing the transfer re-reads to point its refs is made under
+/// the lock and takes the status alone.
+fn remote_refs(url: &str, failure: Failure) -> Result<Vec<(String, CommitHash)>> {
     let base = url.trim_end_matches('/');
     let response = http_client()
         .get(format!("{base}/refs"))
@@ -299,19 +307,29 @@ fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
         // first request of a clone or a fetch: a name that names no repository is said there
         // in words ("... is not an Arche repository", or the unfinished initialisation the
         // client should run again), so dropping it would leave a misspelt remote reported as
-        // a status number with nothing to act on. An answer without a body is still one.
-        let status = response.status();
-        let reason =
-            read_http_body_at_most(response, MAX_SOURCE_BODY, "fetch refs").unwrap_or_default();
-        let reason = String::from_utf8_lossy(&reason);
-        let reason = reason.trim();
-        if reason.is_empty() {
-            bail!("fetch refs: HTTP {status}");
-        }
-        bail!("fetch refs: HTTP {status}: {reason}");
+        // a status number with nothing to act on. An answer without a body is still one, and
+        // an answer this read may not wait for is the status alone ([`Failure`]).
+        bail!("fetch refs: {}", refs_failure(response, failure));
     }
     let listing = read_http_text(response, MAX_LISTING_BODY, "fetch refs")?;
     listed_refs(listing.lines())
+}
+
+/// What a failed ref listing is reported as: its status, and the remote's sentence when
+/// this read may spend the wait that reading it takes.
+fn refs_failure(response: reqwest::blocking::Response, failure: Failure) -> String {
+    let status = response.status();
+    let reason = match failure {
+        Failure::Status => return format!("HTTP {status}"),
+        Failure::Explained => {
+            read_http_text(response, MAX_ERROR_BODY, "fetch refs").unwrap_or_default()
+        }
+    };
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return format!("HTTP {status}");
+    }
+    format!("HTTP {status}: {reason}")
 }
 
 /// Parse the `name<TAB>hash` lines of a ref listing.
@@ -353,6 +371,7 @@ use crate::fetch::fetch_over;
 use crate::push::build_push_bundle;
 use crate::push::push_failure;
 use crate::push::record_pushed_refs;
+use crate::transport::Failure;
 use crate::transport::MAX_ERROR_BODY;
 use crate::transport::MAX_LISTED_NAME;
 use crate::transport::MAX_LISTING_BODY;
