@@ -6,6 +6,19 @@
 
 ## 结论
 
+> **现状对照（2026-12）**：本文是讨论记录，下列条目只有部分被采纳，且有几条已被后来的实现与文档
+> 推翻，不要把它们当作现行设计：
+>
+> - 第 1 条（删除 Opportunity）没有落地到术语表与 RFC 0017：`docs/domain/glossary.md` 仍把
+>   Opportunity 定义为组合层对象，`docs/rfcs/0017-product-portfolio-and-initiation.md` 的术语表也仍保留
+>   Portfolio / 立项评审。
+> - 第 3、5、7、8 条（项目「评估中」状态、立项转换、评估筛选、评估字段）**未采纳**：`ProjectStatus`
+>   只有 `Active` / `Archived`（`crates/domain/src/project.rs`），创建即 `active`，没有评估中状态。
+> - 第 6 条（不物理删除）**被推翻**：现行实现是物理删除，`DELETE /api/v1/projects/{id}` 会永久删除项目
+>   范围内全部数据（`docs/api/README.md`、`docs/adr/0006-project-isolation.md`），`ProjectPurger` 负责
+>   清理宿主上的仓库与工作区。
+> - 第 2、4、9 条仍然成立（Issue 属于项目；决策讨论用 Issue 跟踪；不引入组合级新对象）。
+
 1. **不单独设计 Opportunity。** 取消“机会”对象、机会列表和机会详情。
 2. **项目是唯一容器。** Issue 必须属于项目；没有项目就没有 Issue。
 3. **项目增加“评估中”状态**，作为立项前的讨论和决策容器。
@@ -26,7 +39,7 @@
 | RFC 0009 产物血缘 | 立项决策记录仍通过 Decision / 事件表达；Opportunity 相关边删除 |
 | 术语表 | 删除 Opportunity；增加“评估中项目”“立项”等说明 |
 | 领域模型 | 删除 Opportunity；增加项目状态和 Issue 评估字段 |
-| 状态机 | 删除 Opportunity 状态机；项目状态机增加 `proposed/evaluating → active / deferred / rejected → archived` |
+| 状态机 | 删除 Opportunity 状态机；~~项目状态机增加 `proposed/evaluating → active / deferred / rejected → archived`~~（该项未采纳：实现只有 active / archived） |
 | 内置流程 | 评估阶段暂不新增独立 workflow；沿用项目流程的入口阶段 |
 | API / UI | 删除机会列表/详情；项目列表增加“评估中”筛选；Issue 详情增加决策建议区 |
 

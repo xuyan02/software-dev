@@ -1,10 +1,14 @@
 # 内置流程
 
-当前实现 49 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
+当前实现 50 个平台流程，随二进制发布，启动时播种为平台定义的 v1。它们是系统目录的一部分，不是业务数据：没有项目、账户或 Task 会被自动创建。
 
 RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响应和项目退役；下表后半部分是尚未实现的计划项，落地时必须按“新增流程”更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和本文档。
 
-内置流程由平台随应用发布：启动时如果代码中的内置定义与数据库 v1 不一致，会以代码定义更新 v1。用户发布的流程版本仍然不可变；旧 Task 固定原版本继续运行。
+内置流程由平台随应用发布：启动时如果代码中的内置定义与数据库 v1 不一致，会以代码定义更新 v1（`crates/adapters/postgres/src/workflow.rs` 的 `seed_builtin_workflows` 打印一条 `builtin workflow v1 changed; updating it from the embedded definition` 后执行 `update workflow_versions set body = $2 where workflow_id = $1 and version = 1`），不会因为它不一致而拒绝启动。用户发布的流程版本仍然不可变；旧 Task 固定原版本继续运行。
+
+`DISABLED_WORKFLOWS`（`builtin.rs`）中的流程仍保留在目录里，以便已存在的任务能解析自己 pin 的版本，但它们不出现在流程列表里、也不接受新建任务；下表中标为「已停用」。
+
+状态列只有三种取值：已实现（可用）、已停用（`DISABLED_WORKFLOWS`）、计划（尚未实现）。
 
 | id | 标题 | 用途 | 状态 |
 |---|---|---|---|
@@ -28,7 +32,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求 → 交互设计 → 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已实现 |
 | `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后进入六个 Issue 池 | 已实现 |
 | `goal_clarification` | 项目文档撰写 | 澄清并撰写项目文档；Clarifier → Writer → 文风 Reviewer → 内容 Reviewer → 人类合并请求审批 | 已实现 |
-| `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已实现 |
+| `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已停用 |
 | `requirements_analysis` | Requirements analysis | 在设计空间 requirement 空间中工作；Analyst → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
 | `interaction_design` | Interaction design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；交互空间质量分级 | 已实现 |
 | `visual_design` | Visual design | Design → L2/L3/L4/L5 reviewers → merge request → human review → finalize；每个交互元素的效果图质量分级 | 已实现 |
@@ -37,21 +41,27 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `test_planning` | Test planning | 旧锚点文档流程 | 已停用 |
 | `test_execution` | Test execution | 测试证据写入任务评论；Executor → Reviewer → 人类评审 | 已实现 |
 | `integration_test` | Integration test | L2 → L3 → L4 → L5 顺序测试真实产物，finalizer 评价产品等级；产品等级允许下降 | 已实现 |
-| `roadmap` | Roadmap | 制定路线图 | 已实现 |
-| `iteration` | Iteration | 规划、实现、评审和验收一个迭代；开发证据写入任务评论 | 已实现 |
-| `release` | Release | 候选、验证、批准、部署和观察 | 已实现 |
-| `project_review` | Project review | 项目复盘 | 已实现 |
+| `roadmap` | Roadmap | 制定路线图 | 已停用 |
+| `iteration` | Iteration | 规划、实现、评审和验收一个迭代；开发证据写入任务评论 | 已停用 |
+| `release` | Release | 候选、验证、批准、部署和观察 | 已停用 |
+| `project_review` | Project review | 项目复盘 | 已停用 |
 | `arche_merge` | Arche merge | 设计空间合并请求的人类审核与快进合并 | 已实现 |
-| `code_summary_group` | Code summary group | 按文件组总结设计，经过文风和内容审查后自动合入集成分支 | 已实现 |
-| `design_consistency_maintenance` | Technical design consistency | 扫描代码变化、分组、驱动组任务、集成审查、人类审批和最终合入 | 已实现 |
-| `issue_triage` | Issue triage | 分诊 Issue、判断根因、创建设计/开发任务 | 已实现 |
-| `design_change` | Design change | 分析设计影响、修改设计空间、设计审查 | 已实现 |
+| `code_summary_group` | Code summary group | 按文件组总结设计，经过文风和内容审查后自动合入集成分支 | 已停用 |
+| `design_consistency_maintenance` | Technical design consistency | 扫描代码变化、分组、驱动组任务、集成审查、人类审批和最终合入 | 已停用 |
+| `issue_triage` | Issue triage | 分诊 Issue、判断根因、创建设计/开发任务 | 已停用 |
+| `design_change` | Design change | 分析设计影响、修改设计空间、设计审查 | 已停用 |
 | `code_develop` | Code development | Develop → test → Git MR → L2/L3/L4/L5 reviewers → human review → merge → finalize → cleanup | 已实现 |
 | `style_inspection` | Code style inspection | 检查现有代码风格并上报 Issue | 已实现 |
 | `logic_inspection` | Code logic inspection | 检查现有代码逻辑并上报 Issue | 已实现 |
 | `cohesion_inspection` | Code cohesion inspection | 检查内聚/耦合并上报 Issue | 已实现 |
 | `consistency_inspection` | Code-design consistency inspection | 检查代码与设计空间一致性并上报 Issue | 已实现 |
 | `design_inspection` | Design inspection | 检查设计文档、边界和接口并上报 Issue | 已实现 |
+| `design` | Design | 旧设计流程：Design → Design review → 人类接受 | 已实现 |
+| `design_baseline` | Design baseline | 从源码逐文件建立设计基线；architect → 文风/内容审查 → 集成 → 人类接受 | 已实现 |
+| `design_correction` | Design correction | 按问题修正既有设计：分析 → 设计 → 审查 → 人类接受 | 已实现 |
+| `design_iteration` | Design iteration | 从设计池选批，创建 `design` 任务；verifier 判定本轮是否完成 | 已实现 |
+| `development_iteration` | Development iteration | 从开发池选批，创建 `code_develop` 任务；verifier 判定本轮是否完成 | 已实现 |
+| `triage` | Issue triage | 常驻分诊流程：领取池内 Issue、分诊、创建后续任务 | 已实现 |
 | `requirements_baseline` | Requirements baseline | 固定一批已批准需求并生成基线 | 计划 |
 | `change_request` | Change request | 影响分析、验证计划、批准、关闭 | 计划 |
 | `incident_response` | Incident response | 分级、止损、修复、复盘 | 计划 |
@@ -241,9 +251,9 @@ work (designer)
 ## 修改内置流程
 
 - **发布新版本**：平台管理员在「流程」页创建平台流程或编辑已有平台流程，发布后项目创建和新的子 Task 使用新版本；已有 Task 不受影响。
-- **数据迁移**：在发版时插入显式的新版本，保持 v1 原样。启动时会校验 v1 与嵌入 JSON 一致，不一致直接拒绝启动。
-- **不要**直接改 `crates/domain/src/task/definitions/*.json` 来“修复”线上 v1；那只会让下一次启动失败。
-- 新增内置流程需要同时更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和文档；启动会校验引用完整性。
+- **改内置定义会发生什么**：启动时 `seed_builtin_workflows` 会把 `workflow_versions` 中 v1 的 body 就地覆盖成嵌入 JSON（打一条 `builtin workflow v1 changed; updating it from the embedded definition` 警告），不拒绝启动。因此直接改 `crates/domain/src/task/definitions/*.json` 会改写线上已发布的 v1：同一次运行期内 `PostgresWorkflowCatalog::pinned` 缓存的旧 AST 与新 v1 会并存，重启后所有 pin 到 v1 的任务按新定义执行。需要保留历史语义时应发布新版本并在发版说明里写明 v1 被改写。
+- **会拒绝启动的两种情况**：内置 id 已被账户定义占用，以及已有 Task pin 的 `(workflow, version)` 找不到已发布版本。二者都与 body 是否变化无关；出现时按错误信息处理对应数据（解除占用，或发布缺失版本 / 修正任务的 pin）。
+- 新增内置流程需要同时更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和文档；`builtin_workflows()` 在启动与测试里断言内置目录校验无 error。
 
 ## Issue 分诊与变更闭环
 

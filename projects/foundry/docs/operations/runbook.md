@@ -111,9 +111,15 @@ printf '%s\n' <account-id> >> ~/.foundry/arche-sshd/admins
 安装或更新（需要 root，操作幂等），按下面的顺序做：
 
 ```bash
-cd projects/arche
-sudo ./deploy/install.sh target/release/arche /srv/arche
+# 1. 先构建：arche 是根 workspace 的成员，产物落在仓库根的 target/release/
+cargo build --release -p arche
+
+# 2. 再安装（脚本第一个参数必须是可执行的 arche 二进制路径，否则以 64 号退出）
+sudo projects/arche/deploy/install.sh target/release/arche /srv/arche
 ```
+
+`target/release/arche` 是相对仓库根路径；不要在 `projects/arche/` 下执行（那里没有 `Cargo.toml`
+也没有 `target/`）。`projects/arche/deploy/README.md` 也给出同一组命令。
 
 1. 在 `~/.foundry/foundry.toml` 里设置 `arche_ssh_url`，默认是
    `ssh://foundry-arche@<宿主 IP>`，然后启动（或重启）一次控制平面。
@@ -463,25 +469,35 @@ export DATABASE_URL=postgres://foundry:foundry@localhost:5432/foundry
 
 ## 工作流定义升级
 
-流程定义随迁移 `0007` 引入。启动顺序是：运行迁移 → 播种 11 个平台 v1 → 检查所有 Task 的 pinned 版本 → 校验 `tasks_workflow_version_fk` → 回填 `projects.root_task_id`。
+流程定义随迁移 `0007` 引入。启动顺序是：运行迁移 → 播种全部平台 v1（`builtin.rs` 的 `SOURCES`，当前 50 个）→ 检查所有 Task 的 pinned 版本 → 校验 `tasks_workflow_version_fk` → 回填 `projects.root_task_id`。
 
 启动引导的硬性检查：
 
 - 内置 id 已被账户定义占用 → 拒绝启动。
-- 已存在的内置 v1 与嵌入 JSON 不一致 → 拒绝启动。已发布版本不可变，不能靠改 JSON 修复。
 - 任何 Task 的 `(workflow, workflow_version)` 没有对应已发布版本 → 拒绝启动。
 - `projects.root_task_id` 为空、或项目下不只有一个无父 Task 时不会自动修改，只打印警告；需要人工确认后设置。
+
+**不会**拒绝启动但会改写数据的情况：已存在的内置 v1 与嵌入 JSON 不一致时，`seed_builtin_workflows`
+打印 `builtin workflow v1 changed; updating it from the embedded definition` 后执行
+`update workflow_versions set body = $2 where workflow_id = $1 and version = 1`，就地覆盖 v1。也就是说升级
+二进制时若某个内置定义变了，线上 v1 会被静默改写（同一次运行期内 `pinned` 缓存仍是旧 AST，重启后
+按新定义执行）。`DISABLED_WORKFLOWS` 里的 10 个流程仍播种，但不出现在列表中、也不接受新建任务。
 
 升级步骤：
 
 1. 备份数据库。
 2. 同时部署控制面二进制和 `web/workflow-editor/dist`；只更新其中一个会让编辑器 503 或与 API 不匹配。
-3. 启动并检查日志：除缺少唯一根 Task 的警告外，不应出现播种、版本固定或外键相关错误；出现时按下面的故障处理。
-4. 打开 `/workflows` 确认 11 个平台流程存在且可进入编辑器。
+3. 启动并检查日志：除缺少唯一根 Task 的警告外，不应出现版本固定或外键相关错误；出现时按下面的故障处理。
+   如果某个内置定义被改动过，日志里会出现 `builtin workflow v1 changed` 的警告——先确认这是本次发版
+   预期的改动，再继续。
+4. 打开 `/workflows` 确认平台流程存在且可进入编辑器（可见数量 = `SOURCES` 总数减去 `DISABLED_WORKFLOWS`
+   中的 10 个；当前是 40）。
 
 故障处理：
 
-- **内置 v1 不一致**：回退到与已播种 v1 匹配的二进制；或增加数据迁移发布新版本，绝不能直接修改 `workflow_versions` 中已有的 v1。
+- **内置 v1 被就地改写**：启动时 `seed_builtin_workflows` 会用嵌入定义覆盖 v1（见上一节）。需要保留
+  旧语义时，先增加数据迁移发布一个新版本，再升级二进制；不要依赖「v1 不一致会拒绝启动」这个假设，
+  它不会发生。
 - **开发环境中的旧 AST**：本轮 AST 就地改写且 `schema_version` 仍为 1，旧定义（如 stage 带 `terminal` / `result`）无法反序列化。确认 `tasks` 为空后，删除 `workflow_drafts`、`workflow_layouts`、`workflow_versions`、`workflow_definitions` 的数据并重启，启动时会重新播种内置流程。不要在生产库这样做。
 - **Task 指向未知版本**：为这些 id 插入显式定义和版本，或回滚部署；不要删除 Task 来“修复”外键。
 - **项目没有唯一根 Task**：检查项目下的 Task 树；确认哪个 Task 是根后显式设置 `root_task_id`，不要删除 Task。

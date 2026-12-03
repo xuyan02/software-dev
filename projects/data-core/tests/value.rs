@@ -1,4 +1,4 @@
-use data_core::{Object, Path, Value, ValueType};
+use data_core::{Object, Path, PathSegment, Value, ValueType};
 use serde_json::json;
 
 fn object_with_status() -> Value {
@@ -134,4 +134,70 @@ fn clones_keep_heap_values_alive() {
     drop(value);
 
     assert_eq!(clone.as_str(), Some("kept"));
+}
+
+#[test]
+fn equal_by_content_not_by_allocation() {
+    assert_eq!(Value::string("a"), Value::string("a"));
+    assert_eq!(
+        Value::array(vec![Value::integer(1)]),
+        Value::array(vec![Value::integer(1)])
+    );
+    assert_ne!(
+        Value::array(vec![Value::integer(1)]),
+        Value::array(vec![Value::integer(2)])
+    );
+
+    let mut left = Object::new();
+    left.set("a", Value::integer(1));
+    left.set("b", Value::string("x"));
+    let mut right = Object::new();
+    // Same entries, different insertion order: objects are equal by content.
+    right.set("b", Value::string("x"));
+    right.set("a", Value::integer(1));
+    assert_eq!(Value::object(left.clone()), Value::object(right.clone()));
+
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let hash = |value: &Value| {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(&Value::string("a")), hash(&Value::string("a")));
+    assert_eq!(hash(&Value::object(left)), hash(&Value::object(right)));
+    assert_eq!(hash(&Value::integer(2)), hash(&Value::number(2.0)));
+}
+
+#[test]
+fn path_can_address_arbitrary_keys() {
+    let mut inner = Object::new();
+    inner.set("user-name", Value::string("alice"));
+    let mut outer = Object::new();
+    outer.set("$ref", Value::string("x"));
+    outer.set("0", Value::string("zero"));
+    outer.set("inner", Value::object(inner));
+
+    let root = Value::object(outer);
+
+    assert_eq!(
+        root.get(&Path::key("$ref"))
+            .and_then(|value| value.as_str().map(str::to_owned)),
+        Some("x".to_owned())
+    );
+    assert_eq!(
+        root.get(&Path::from_segments([
+            PathSegment::Key("inner".into()),
+            PathSegment::Key("user-name".into()),
+        ]))
+        .and_then(|value| value.as_str().map(str::to_owned)),
+        Some("alice".to_owned())
+    );
+    // The numeric key is reachable as a key, while `parse("0")` is an index.
+    assert_eq!(
+        root.get(&Path::key("0"))
+            .and_then(|value| value.as_str().map(str::to_owned)),
+        Some("zero".to_owned())
+    );
+    assert!(Path::parse("0").unwrap().segments() == [PathSegment::Index(0)]);
 }

@@ -158,3 +158,86 @@ fn fails_on_invalid_expression() {
     let error = Template::parse("{{a..b}}").unwrap_err();
     assert!(matches!(error, TemplateError::Parse { .. }));
 }
+
+#[test]
+fn field_access_on_a_non_object_is_a_type_error() {
+    let error = Template::parse("{{ task.foo }}")
+        .unwrap()
+        .render(&fixture())
+        .unwrap_err();
+    assert!(
+        matches!(error, TemplateError::Type(_)),
+        "expected a type error, got {error:?}"
+    );
+}
+
+#[test]
+fn indexing_a_non_array_is_a_type_error() {
+    let error = Template::parse("{{ project[0] }}")
+        .unwrap()
+        .render(&fixture())
+        .unwrap_err();
+    assert!(
+        matches!(error, TemplateError::Type(_)),
+        "expected a type error, got {error:?}"
+    );
+}
+
+#[test]
+fn large_integers_are_arithmetic_numbers() {
+    let mut root = Object::new();
+    root.set("ts", Value::integer(1_700_000_000_000_000_123));
+    root.set("big", Value::integer(9_007_199_254_740_993));
+    let set = Value::object(root);
+
+    // Large integers divide exactly like small ones.
+    assert_eq!(
+        Template::parse("{{ big + 2 }}")
+            .unwrap()
+            .render(&set)
+            .unwrap(),
+        "9007199254740995"
+    );
+    assert_eq!(
+        Template::parse("{{ ts % 10 }}")
+            .unwrap()
+            .render(&set)
+            .unwrap(),
+        "3"
+    );
+
+    // Division that is neither exact nor representable as `f64` reports a
+    // precision problem instead of claiming the value is not a number.
+    for expression in ["{{ big / 7 }}", "{{ ts / 1000 }}"] {
+        let error = Template::parse(expression)
+            .unwrap()
+            .render(&set)
+            .unwrap_err();
+        assert!(
+            matches!(error, TemplateError::Precision(_)),
+            "expected a precision error for {expression}, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_expressions_are_rejected_instead_of_overflowing() {
+    let long_chain = format!("{{{{ {} }}}}", vec!["1"; 1000].join(" + "));
+    let error = Template::parse(&long_chain).unwrap_err();
+    assert!(
+        matches!(error, TemplateError::Parse { .. }),
+        "expected a parse error, got {error:?}"
+    );
+
+    let deep_unary = format!("{{{{ {}1 }}}}", "!".repeat(1000));
+    assert!(matches!(
+        Template::parse(&deep_unary).unwrap_err(),
+        TemplateError::Parse { .. }
+    ));
+
+    let deep_parens = format!("{{{{ {}1{} }}}}", "(".repeat(1000), ")".repeat(1000));
+    assert!(matches!(
+        Template::parse(&deep_parens).unwrap_err(),
+        TemplateError::Parse { .. }
+    ));
+}

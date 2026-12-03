@@ -88,7 +88,6 @@ const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
 /// an SMI, in a heap `Int64`, or in a heap `Float`. The `as_*` methods decide
 /// representability from the value, not from that internal representation.
 #[repr(transparent)]
-#[derive(PartialEq, Eq, Hash)]
 pub struct Value(u64);
 
 impl Value {
@@ -351,6 +350,152 @@ impl Value {
                     object.set(key.as_str(), Value::from_json(value)?);
                 }
                 Ok(Value::object(object))
+            }
+        }
+    }
+}
+
+/// Borrowed view of a value's logical kind.
+///
+/// Equality and hashing work on this view so that the two shorthands the type
+/// uses internally (SMI vs. heap `Int64`, `integer` vs. integral `Float`) are
+/// invisible to callers: `PartialEq` follows the same value semantics as the
+/// `as_*` accessors, and `Hash` follows `PartialEq`.
+enum KindRef<'a> {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    String(&'a str),
+    Array(&'a [Value]),
+    Object(&'a Object),
+}
+
+impl Value {
+    fn kind_ref(&self) -> KindRef<'_> {
+        if self.is_null() {
+            return KindRef::Null;
+        }
+        if let Some(value) = self.as_bool() {
+            return KindRef::Bool(value);
+        }
+        if self.is_smi() {
+            return KindRef::Integer((self.0 as i64) >> 1);
+        }
+        match self.heap_kind().expect("non-special value has a kind") {
+            HeapKind::Int64(value) => KindRef::Integer(*value),
+            HeapKind::Float(value) => KindRef::Float(*value),
+            HeapKind::String(value) => KindRef::String(value.as_ref()),
+            HeapKind::Array(values) => KindRef::Array(values.as_slice()),
+            HeapKind::Object(object) => KindRef::Object(object),
+        }
+    }
+}
+
+/// Two numbers are equal when they denote the same value: integers and
+/// integral floats compare through `i64` when both fit, floats compare
+/// numerically, and NaN equals NaN so that `Eq` stays reflexive.
+fn numbers_equal(left: KindRef<'_>, right: KindRef<'_>) -> bool {
+    match (left, right) {
+        (KindRef::Integer(left), KindRef::Integer(right)) => left == right,
+        (KindRef::Float(left), KindRef::Float(right)) => {
+            if left.is_nan() || right.is_nan() {
+                left.to_bits() == right.to_bits()
+            } else {
+                left == right
+            }
+        }
+        (KindRef::Integer(integer), KindRef::Float(float))
+        | (KindRef::Float(float), KindRef::Integer(integer)) => {
+            if float.is_nan() {
+                return false;
+            }
+            f64_to_i64_exact(float) == Some(integer) || float == integer as f64
+        }
+        _ => false,
+    }
+}
+
+impl PartialEq for Value {
+    /// Structural (value) equality. Two separately allocated strings, arrays or
+    /// objects are equal when their contents are equal; integers and integral
+    /// floats denoting the same number are equal. This matches the `as_*`
+    /// accessors and `to_json`/`from_json`, so a `Value` can be used as a
+    /// content key in maps and sets.
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+
+        match (self.kind_ref(), other.kind_ref()) {
+            (KindRef::Null, KindRef::Null) => true,
+            (KindRef::Bool(left), KindRef::Bool(right)) => left == right,
+            (KindRef::String(left), KindRef::String(right)) => left == right,
+            (KindRef::Array(left), KindRef::Array(right)) => left == right,
+            (KindRef::Object(left), KindRef::Object(right)) => objects_equal(left, right),
+            (left @ (KindRef::Integer(_) | KindRef::Float(_)), right) => numbers_equal(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+fn objects_equal(left: &Object, right: &Object) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(key, value)| right.get(key).is_some_and(|other| value == other))
+}
+
+impl std::hash::Hash for Value {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hasher;
+
+        match self.kind_ref() {
+            KindRef::Null => 0u8.hash(state),
+            KindRef::Bool(value) => {
+                1u8.hash(state);
+                value.hash(state);
+            }
+            KindRef::Integer(value) => {
+                2u8.hash(state);
+                value.hash(state);
+            }
+            KindRef::Float(value) => {
+                // Keep `Hash` consistent with `PartialEq`: integral floats hash
+                // like the integer they equal; NaN hashes by bits.
+                2u8.hash(state);
+                match f64_to_i64_exact(value) {
+                    Some(integer) => integer.hash(state),
+                    None if value.is_nan() => value.to_bits().hash(state),
+                    None => value.to_bits().hash(state),
+                }
+            }
+            KindRef::String(value) => {
+                3u8.hash(state);
+                value.hash(state);
+            }
+            KindRef::Array(values) => {
+                4u8.hash(state);
+                values.len().hash(state);
+                for value in values {
+                    value.hash(state);
+                }
+            }
+            KindRef::Object(object) => {
+                // Object entry order is not part of a value's identity, so the
+                // per-entry hashes are combined order-independently.
+                5u8.hash(state);
+                object.len().hash(state);
+                let mut combined: u64 = 0;
+                for (key, value) in object.iter() {
+                    let mut entry = std::collections::hash_map::DefaultHasher::new();
+                    key.hash(&mut entry);
+                    value.hash(&mut entry);
+                    combined = combined.wrapping_add(entry.finish());
+                }
+                combined.hash(state);
             }
         }
     }

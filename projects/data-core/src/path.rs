@@ -9,6 +9,13 @@ use std::fmt;
 /// task.title
 /// nodes.load.output.items.0
 /// ```
+///
+/// `parse` is deliberately strict: a segment must be an ASCII identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`) or an all-digit index, and an all-digit segment is
+/// always an array index. Keys that do not fit that grammar (`user-name`,
+/// `$ref`, `中文`, keys containing `.`, or numeric object keys such as `"0"`)
+/// cannot be expressed through `parse`; use [`Path::from_segments`] /
+/// [`Path::key`] for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Path {
     segments: Box<[PathSegment]>,
@@ -53,6 +60,32 @@ impl Path {
 
     pub fn segments(&self) -> &[PathSegment] {
         &self.segments
+    }
+
+    /// Build a path from explicit segments.
+    ///
+    /// `parse` only accepts ASCII identifiers and numeric indices, so this is
+    /// the only way to address keys such as `user-name`, `$ref`, `中文` or a key
+    /// that happens to be all digits (`Path::key("0")` reads the object key
+    /// `"0"`; `Path::parse("0")` reads array element 0).
+    pub fn from_segments(segments: impl IntoIterator<Item = PathSegment>) -> Self {
+        Self {
+            segments: segments.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+        }
+    }
+
+    /// A one-segment path that addresses an object key literally.
+    pub fn key(key: impl Into<Box<str>>) -> Self {
+        Self::from_segments([PathSegment::Key(key.into())])
+    }
+
+    /// Append a segment, returning a new path.
+    pub fn join(self, segment: PathSegment) -> Self {
+        let mut segments = self.segments.into_vec();
+        segments.push(segment);
+        Self {
+            segments: segments.into_boxed_slice(),
+        }
     }
 }
 

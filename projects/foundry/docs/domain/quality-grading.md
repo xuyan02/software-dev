@@ -276,7 +276,8 @@ reviewer 通过 -> 记录任务候选等级
 
 Arche 评论按分支保存，`main` 主分支不带审查评论。
 
-每个质量环节任务创建自己的任务分支，例如：
+每个质量环节任务创建自己的任务分支，分支前缀来自该环节 `StageSpec` 的 `branch_prefix`
+（`crates/agent-runtime/src/<环节>_quality.rs`）：
 
 ```text
 需求设计：requirements/<task-id>
@@ -284,12 +285,11 @@ Arche 评论按分支保存，`main` 主分支不带审查评论。
 视觉设计：visual/<task-id>
 架构设计：architecture/<task-id>
 详细设计：detail/<task-id>
-代码：code-change/<task-id>
+代码：code/<task-id>
 ```
 
-评论记录带有 `branch`，`arche comment list` 默认只返回当前分支的评论。
-
-因此每个环节只需要：
+前五个设计环节的审查评论写在 Arche 分支评论上：评论记录带有 `branch`，`arche comment list`
+默认只返回当前分支的评论。因此每个设计环节只需要：
 
 ```bash
 arche comment list --open
@@ -298,11 +298,16 @@ arche comment list --subtree <target> --open
 
 当前分支上的 open 评论就是本环节要处理的评论。
 
+代码环节不同：任务在 `code/<task-id>` 分支上工作，审查评论写在 Git 合并请求的评审线程上
+（`git_merge_request` 工具的 `threads` / `comment`），门禁统计的是本轮新增的 open 线程
+（`crates/agent-runtime/src/code_quality.rs` 的 `ThreadSnapshotNode` + `CodeQualityGateNode`），
+不是 Arche 评论。在 `code` 环节用 `arche comment list` 读不到本轮评审意见。
+
 不需要在评论上加质量标签，也不需要按 target 反推环节。
 
 约束：
 
-- 审查评论只能写在本环节的任务分支上；
+- 审查评论只能写在本环节的任务分支上（代码环节写在任务 MR 的评审线程上）；
 - 不能在 `main` 主分支上留下审查评论；
 - 合入、清理和评论同步沿用现有分支规则；
 - 架构设计和详细设计即使共享 `technical` 空间，也因为在不同任务分支上工作而互不可见。
@@ -513,7 +518,7 @@ Reviewer 规则：
 - 只写自己等级的评论；
 - 不判断是否阻断；
 - 不因为更高等级的问题写评论；
-- 评论写在本环节的任务分支上；
+- 评论写在本环节的任务分支上（代码环节写在任务 MR 的评审线程上）；
 - 读取评论时只读取当前分支的 open 评论；
 - 评论写入对应的设计空间或代码审查对象。
 

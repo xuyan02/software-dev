@@ -170,6 +170,10 @@ Issue 是问题空间：反馈、缺陷、问题、想法、任务请求和事�
 
 必填：`title`、`description`。
 
+可选 `"pool": "development"`：给定池子时议题直接以 `status = pooled` 创建（跳过 `open`），等待对应
+环节的迭代任务领取。池子取值：`architecture_design` / `design` / `detailed_design` /
+`development` / `interaction` / `requirements` / `tests` / `visual`。
+
 `kind`：`feedback` / `bug` / `question` / `idea` / `task_request` / `incident`（默认 `feedback`）。
 `source.kind`：`internal` / `customer` / `support` / `monitoring` / `analytics` / `incident` / `other`（默认 `internal`）。
 `severity`：`s1` / `s2` / `s3` / `s4`。Bug 必填。
@@ -203,13 +207,41 @@ GET /api/v1/issues/{id}
 
 ```json
 { "to": "closed", "expected_version": 5 }
+{ "to": "pooled", "pool": "development", "expected_version": 6 }
 ```
 
 | 目标状态 | 额外要求 |
 |---|---|
 | `resolved` / `rejected` | `resolution` 非空 |
 | `duplicate` | `duplicate_of` 指向同一项目内的 Issue UUID |
+| `pooled` | `pool` 必填（池间移动用 `pooled → pooled`）；离开 `pooled` 时 `pool` 必须为空 |
 | `closed` | 只能从 `resolved` 进入，且已有 resolution |
+
+实现见 `crates/domain/src/issue.rs` 的 `IssueStatus::allowed_transitions`：`open → pooled /
+in_progress / resolved / rejected / duplicate`、`pooled → pooled / in_progress / open / resolved /
+rejected / duplicate`、`in_progress → pooled / resolved / rejected`、`resolved → closed /
+in_progress`、`closed / rejected / duplicate → open`。
+
+### 分诊
+
+`POST /api/v1/issues/{id}/triage`，需要 `maintainer` 及以上。
+
+```json
+{
+  "classification": "code_defect",
+  "root_cause": "退款金额没有取整",
+  "confidence": "high",
+  "decision": "code_develop",
+  "notes": "已确认是取整分支漏掉了"
+}
+```
+
+`classification`：`code_defect` / `design_defect` / `requirement_defect` / `test_defect` /
+`not_a_problem` / `duplicate` / `needs_info` / `enhancement` / `incident`；`confidence`：`high` /
+`medium` / `low`；`root_cause` 与 `decision` 非空（`crates/domain/src/issue.rs` 的
+`IssueTriage::validate`）。
+
+`GET /api/v1/issues/triage-batch` 返回等待分诊的议题批次（Task Dispatcher 与常驻分诊任务用它取活）。
 
 项目角色之外，DemoPolicy 仍然限制智能体：不能关闭、拒绝、判重或重开议题，也不能批准需求。最终处置由人类完成。
 
@@ -343,7 +375,16 @@ MCP 没有 workflow 写工具；定义只能由人类通过 REST 或编辑器修
 | `get_issue` | `{ "id": "..." }` |
 | `list_issues` | `{ "status"?, "kind"?, "source"?, "assignee"?, "text"? }` |
 | `comment_issue` | `{ "id", "body", "internal"?, "expected_version"? }` |
-| `transition_issue` | `{ "id", "to", "resolution"?, "duplicate_of"?, "expected_version"? }` |
+| `transition_issue` | `{ "id", "to", "resolution"?, "duplicate_of"?, "pool"?, "expected_version"? }` |
+| `list_task_links` | `{ "task_id" }`，等价于 `GET /api/v1/tasks/{task_id}/links` |
+| `add_task_link` | `{ "task_id", "kind", "relation", "target", "title"? }`，等价于 `POST /api/v1/tasks/{task_id}/links` |
+| `remove_task_link` | `{ "task_id", "link_id" }`，等价于 `DELETE /api/v1/tasks/{task_id}/links/{link_id}` |
+
+Task 链接工具与 REST 的 Task 链接接口一一对应；`kind` / `relation` 的取值见下文
+[Task 链接](#task-链接)（`kind`：`issue` / `requirement` / `design` / `adr` / `contract` / `decision` /
+`task` / `artifact` / `url`；`relation`：`clarifies` / `implements` / `depends_on` / `references` /
+`produces` / `verifies` / `related`）。参数不合法时返回 `isError: true` 与
+`unknown task link kind/relation` 之类的文本。
 
 工具只操作当前项目。账号的项目角色不足时，`tools/call` 返回 `isError: true`，错误文本在 `content[0].text`，不产生 JSON-RPC 协议错误。
 
@@ -453,7 +494,8 @@ POST /api/v1/projects/{project}/merge-requests/{id}/merge
 | `GET` | `/api/v1/projects/{project}/merge-requests` | 列出合并请求及其审核 Task |
 | `POST` | `/api/v1/projects/{project}/merge-requests` | 创建合并请求并创建审核 Task |
 | `GET` | `/api/v1/projects/{project}/merge-requests/{id}` | 合并请求详情、Task、文档级 Markdown 差异和对象差异 |
-| `POST` | `/api/v1/projects/{project}/merge-requests/{id}/merge` | 审核通过后执行快进合并 |
+| `POST` | `/api/v1/projects/{project}/merge-requests/{id}/approve` | 记录人类审批（写入被批准内容的 digest），并把审核 Task 推进到批准后的阶段 |
+| `POST` | `/api/v1/projects/{project}/merge-requests/{id}/merge` | 审核通过后执行快进合并；受保护目标分支要求先经 `/approve` |
 
 创建：
 
@@ -466,14 +508,25 @@ POST /api/v1/projects/{project}/merge-requests/{id}/merge
 }
 ```
 
-创建要求源分支包含目标分支（可快进），否则返回 `422 validation_failed`。审批使用普通 Task 操作：
+创建要求源分支包含目标分支（可快进），否则返回 `422 validation_failed`。审批必须走合并请求的
+`/approve` 接口：
 
 ```http
-POST /api/v1/tasks/{task_id}/operations
-{"operation": "review:review_approved", "idempotency_key": "approve-1"}
+POST /api/v1/projects/{project}/merge-requests/{id}/approve
+{"expected_version": 3}
 ```
 
-`review:review_rejected`、`merge:close` 同理。`merge:merge` 不能通过通用 Task operation 接口发送；通用接口会返回 `reserved_operation`，必须调用合并请求的 `/merge` 接口，确保分支确实被移动。合并请求状态为 `reviewing` / `approved` / `merged` / `rejected` / `closed`，全部由 Task 的 state、stage 和 result 派生，不单独持久化。评论使用 `/api/v1/tasks/{task_id}/comments`。
+它会记录审批人与被批准内容的 digest，并自行把审核 Task 绑定到 `acceptor` 角色后发送
+`review:review_approved`。**不要**用通用 Task operation 接口发送 `review:review_approved` /
+`approved`：当任务已有关联合并请求且处于 review / human_review 阶段时，通用接口会返回
+`400 reserved_operation`，提示改用合并请求的 approve 端点。
+
+`review:review_rejected`、`merge:close` 仍走通用 Task operation。`merge:merge` 不能通过通用 Task
+operation 接口发送；通用接口会返回 `reserved_operation`，必须调用合并请求的 `/merge` 接口，确保
+分支确实被移动。受保护目标分支（`arche_branch` / `main` / `master`）的合并还要求源分支上设计评论数
+为 0 且存在已记录的审批 digest。合并请求状态为 `reviewing` / `approved` / `merged` / `rejected` /
+`closed`，全部由 Task 的 state、stage 和 result 派生，不单独持久化。评论使用
+`/api/v1/tasks/{task_id}/comments`。
 
 ## Task
 

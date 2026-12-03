@@ -251,6 +251,7 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                 None => complete.await,
             };
             let response = completed.map_err(|error| NodeError::failed(error.to_string()))?;
+            ctx.add_usage(response.usage);
             let message = response.message;
             let final_answer = message.tool_calls.is_empty();
             ctx.history_mut().push(message.clone());

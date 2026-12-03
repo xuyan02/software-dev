@@ -66,6 +66,9 @@ pub struct Context {
     tool_context: ToolContext,
     #[serde(default)]
     history: History,
+    /// Token usage accumulated over every LLM call made during this run.
+    #[serde(default)]
+    usage: crate::message::Usage,
     #[serde(skip)]
     sources: Vec<Arc<dyn VariableSource>>,
     #[serde(skip)]
@@ -142,8 +145,22 @@ impl Context {
     }
 
     /// Configure the LLM settings for one graph node.
+    ///
+    /// Configs are keyed by [`NodeId`], and a [`NodeId`] is only stable inside
+    /// one [`crate::Graph`]. Two graphs that run inside the same [`Context`]
+    /// therefore must not use the same name for two different LLM nodes: the
+    /// second registration replaces the first (a warning is logged). Prefer
+    /// distinct names, e.g. `review` in the parent and `review_child` in the
+    /// subgraph.
     pub fn set_llm_config(&mut self, node: impl Into<NodeId>, config: LlmConfig) {
-        self.llm_configs.insert(node.into(), config);
+        let node = node.into();
+        if self.llm_configs.contains_key(&node) {
+            tracing::warn!(
+                node = %node,
+                "replacing an existing LLM config; node names must be unique across nested graphs"
+            );
+        }
+        self.llm_configs.insert(node, config);
     }
 
     /// Install engine-level LLM capabilities for this run.
@@ -179,6 +196,27 @@ impl Context {
 
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// Token usage accumulated so far in this run.
+    pub fn usage(&self) -> crate::message::Usage {
+        self.usage
+    }
+
+    /// Add one provider response's usage to the run total.
+    pub fn add_usage(&mut self, usage: crate::message::Usage) {
+        self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
+        self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
+    }
+
+    /// Current node being executed, if any.
+    pub fn current_node(&self) -> Option<&NodeId> {
+        self.current_node.as_ref()
+    }
+
+    /// Restore the node marker after running a subgraph.
+    pub fn restore_current_node(&mut self, node: Option<NodeId>) {
+        self.current_node = node;
     }
 
     pub(crate) fn history_mut(&mut self) -> &mut History {

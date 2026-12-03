@@ -256,8 +256,15 @@ count_children('iteration') >= 2
 | `title` | 是 | Title 模板，语法与 `create_child.title` 相同 |
 | `description` | 否 | Issue 描述，默认空 |
 | `relation` | 否 | 到当前 Task 的链接关系，默认 `clarifies` |
+| `task_workflow` | 否 | 提供时先创建一个该 workflow 的子 Task（标题取 `task_title`），Issue 的链接指向这个**子 Task** 而不是当前 Task；发布校验要求该 workflow id 可解析（`script_unknown_workflow`） |
+| `task_title` | 否 | `task_workflow` 子 Task 的标题模板；语法与 `title` 相同，上限也相同 |
 
-执行时由任务引擎创建 Issue 和 TaskLink，并在处理该 trigger 的同一个事务里落库。每次执行都会创建一条新 Issue；需要幂等时，由脚本只在只触发一次的事件或 operation 中调用。
+执行时由任务引擎创建 Issue 和 TaskLink，并在处理该 trigger 的同一个事务里落库；带 `task_workflow`
+时还会额外创建一个子 Task，TaskLink 的 `task_id` 随之指向该子 Task。每次执行都会创建一条新
+Issue；需要幂等时，由脚本只在只触发一次的事件或 operation 中调用。
+
+例子（`software_development.json` 的 `task.created` action）：
+`create_issue(kind = 'question', title = '...', task_workflow = 'goal_clarification', task_title = '项目文档撰写')`。
 
 ## Title 模板
 

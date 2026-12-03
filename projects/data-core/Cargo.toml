@@ -6,8 +6,8 @@ description = "A compact, arena-backed JSON-like data store"
 license = "MIT"
 rust-version = "1.93"
 
-# Standalone: this directory is its own workspace.
-[workspace]
+# Member of the repository workspace at the repository root: one Cargo.lock and
+# one target/ directory, and `cargo fmt/clippy/test --workspace` covers it.
 
 [dependencies]
 indexmap = "2"

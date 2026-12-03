@@ -23,6 +23,10 @@ members = [
     "projects/foundry/services/agentd",
     "projects/foundry/capsules/linux-capsule",
     "projects/foundry/xtask",
+    # Shared data model + template renderer used by the projects under
+    # projects/; they are members so fmt/clippy/test cover them too.
+    "projects/data-core",
+    "projects/template-core",
     "projects/graph-agent",
     "projects/arche/crates/arche",
     "projects/arche/crates/arche-core",

@@ -400,6 +400,13 @@ foundry memory list <project>
 
 ## 13. 与现有实现的关系
 
+> **现状对照（2026-12）**：`artifact_edges` 在仓库里不存在——它只是 RFC 0009 §9 的提案，
+> `migrations/` 没有创建 `artifacts` / `artifact_edges` 的迁移，也没有代码读写它们；现有的关联结构
+> 是 `links`（`migrations/0001_init.sql`）与 `task_links`（`migrations/0013_task_links.sql`）。
+> `documents` 表仍存在（`migrations/0001_init.sql`）但只有项目删除时的清理路径会碰它，没有读写方。
+> 因此 §10 的 `knowledge_links` 不能与「血缘边」共用，需要自己定义表结构；§14 阶段 0「知识可引用」
+> 与 §15 验收 7 要按 `links` / `task_links` 或新建表重新设计。
+
 - 现有 `documents` 表存文档元数据；本 RFC 扩展知识条目和上下文包。
 - 现有 `artifact_edges` 可以作为知识链接的一部分；知识条目通过边关联对象。
 - 现有 `web/workflow-editor` 不涉及知识 UI；控制台后续增加知识/上下文页面。

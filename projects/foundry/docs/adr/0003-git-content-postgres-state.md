@@ -21,6 +21,11 @@
 3. 工作项引用文档时存 `(path, revision)`，不存可变分支名。
 4. 删除文档不删除历史；在元数据中标记 `superseded`。
 
+> **状态（2026-12 更新）**：以上第 1、2、4 条描述的元数据镜像链路已被移除。`documents` 等文档
+> 元数据表在 `migrations/0067_drop_anchor_documents.sql` 中 drop，服务端没有 `/internal/documents/sync`
+> 路由，需求与技术设计的唯一载体是 Arche 设计空间中的对象（见 `docs/api/README.md` 的
+> 「设计空间」一节）。规则 3 仍适用于 Arche 对象引用（按 commit/qname 固定，不按分支名）。
+
 ## 备选方案
 
 - **全部放 Postgres**：diff/评审体验差，且把代码评审和文档评审割裂。

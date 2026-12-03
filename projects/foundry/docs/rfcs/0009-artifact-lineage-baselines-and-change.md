@@ -611,6 +611,14 @@ foundry change approve <change-request>
 
 ## 12. 与现有实现的关系
 
+> **现状对照（2026-12）**：本节把 `work_items`、`tasks.artifact_id` 和 `artifact_edges` 当作既有结构，
+> 但三者都不在仓库里：`work_items` 已由 `migrations/0028_drop_work_items.sql` 删除；`tasks` 建表
+> （`migrations/0006_tasks.sql`）与任务仓储行结构（`crates/adapters/postgres/src/task.rs`）都没有
+> artifact 字段；`artifacts` / `artifact_edges` 只是本文 §9 的提案，`migrations/` 里没有任何迁移创建
+> 它们。现有与血缘相关的结构只有 `links`（`migrations/0001_init.sql`）与 `task_links`
+> （`migrations/0013_task_links.sql`）。因此 §13 阶段 0 的「映射现有对象为 Artifact」与「从现有外键和
+> links 推导边」需要以这些真实结构为起点重新设计，不能假定已有 artifact 行可回填。
+
 - 现有 `links` 表保留为兼容视图；新的 `artifact_edges` 成为血缘真相。迁移时把 `links` 转换为边，保留原 id 和备注。
 - 现有 `documents` 表（path、git_revision、status、version）成为 Artifact 的一种类型化投影；文档内容仍在 Git。
 - 现有 `work_items` 和 `tasks` 通过 `artifact_id` 关联；不复制正文到 Artifact。

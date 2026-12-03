@@ -7,7 +7,23 @@
 
 > 2026-11-11 修订：项目层不再并入需求文档。项目文档（定位、背景、目标、非目标、分期计划、约束、风险、术语表）与需求文档（当前结构以《需求文档写作说明书》为准）是两个独立聚合，各自有草案、版本和审批。本文下面描述“合并为一份文档”的章节保留为设计历史；实现与 API 以 `docs/api/README.md`、`docs/design/project-document-writing-guide.md` 和迁移 `0034`、`0035` 为准。
 
-## 实现状态（2026-11-11）
+## 实现状态（2026-12 更新）
+
+**当前实现已从「数据库文档聚合」迁移到「Arche requirement 空间对象」。** 本节的旧清单描述的是迁移
+前的实现，其中存储、HTTP API、MCP 工具与 Web 页面都已不存在：
+
+- `requirements_documents*`、`project_documents*`、`requirements_approvals` 等表在
+  `migrations/0067_drop_anchor_documents.sql` 中 drop；
+- `crates/api-http/src/lib.rs` 的路由里没有 `requirements-document` 端点；
+- MCP 没有通用 `document` 工具，也没有 `get_requirements_document` / `apply_requirements_operations`
+  之类的工具；
+- 控制台没有项目文档页/需求文档页，需求内容在 `/projects/{id}/arche` 对应的设计空间里编辑与评审。
+
+当前链路：需求分析师在 Arche `requirement` 空间写对象 → 设计空间合并请求 → 人类审批/快进合入。
+下面列出的 §10 数据模型 DDL、§11.1 REST 端点表、§11.2 MCP 工具清单、§11.4 Web 页面清单都是迁移前的
+设计记录，实现时不要照抄。
+
+### 历史实现（2026-11-11）
 
 已实现：
 
@@ -57,9 +73,15 @@
 22. **UI 设计支持图片。** 界面可以关联界面稿、截图、线框、视觉参考、图标、插图和标注图；图片存对象存储，按 SHA-256 内容寻址，文档只存引用、元数据、标注和版本哈希。
 23. **图片是补充，不是行为真相。** 行为、状态和交互规则仍以结构化规格为准；图片帮助评审视觉和布局，不能替代结构化需求。
 
-## 0. 结论
+## 0. 结论（2026-11-11 修订版；取代下面 2026-11-09 的清单）
 
 系统为每个项目维护**唯一的“需求文档”**。它是需求分析阶段的结构化真相：人类看到的是渲染后的文档，Agent 操作的是结构化对象。
+
+### 0. 结论（2026-11-09，历史版本，已被上面的修订版取代）
+
+以下是 2026-11-11 修订前的结论清单，模型是「项目层 + 需求层两个聚合、项目层含 background/goals/
+non_goals/constraints/risks」，第 2-4 条与上面的修订版（只有项目文档与需求文档两个独立聚合，需求文档
+以《需求文档写作说明书》为准）不一致。保留在这里只是为了记录修订过程，不要按它实现。
 
 核心决定：
 
@@ -1212,12 +1234,16 @@ Issue / 来源
 
 - 现有 Issue 继续作为问题空间和未批准候选。
 - 早期 Requirement 聚合已删除；`work_items` 表由迁移 `0028_drop_work_items.sql` 删除，不保留兼容视图。存量数据丢弃。
-- 现有 `documents` 表可作为渲染投影/元数据；结构化真相在需求文档表。
+- `documents` 表**不能**当渲染投影：它在 `migrations/0001_init.sql` 建表后没有任何读写方
+  （只有项目删除时的 `delete from documents where project_id = $1`），需求文档相关表已在
+  `migrations/0067_drop_anchor_documents.sql` drop。当前结构化真相是 Arche `requirement` 空间对象。
 - 图片资产使用对象存储适配器（`crates/adapters/storage`）；Foundry 存哈希、尺寸、alt text、分类和引用，不存二进制。
 - 现有 Workflow 的“AST 真相 + 草案 revision + 冲突不自动合并”模式可直接复用。
 - 交互设计和 UI 设计并入同一需求文档，不另建文档；阶段评审和版本链复用同一套机制。
 - 外部设计工具（Figma、设计系统、原型、资源）作为 `DesignRef` 接入；Foundry 不复制像素数据。
-- 现有 `links`/`artifact_edges` 用于追溯；需求文档版本作为 Artifact。
+- 追溯使用现有的 `links`（`migrations/0001_init.sql`）与 `task_links`
+  （`migrations/0013_task_links.sql`）；`artifact_edges` 从未被创建（见 RFC 0009 §12 的现状对照），
+  不能作为追溯来源。
 - 现有权限模型扩展为文档编辑/评审/批准。
 - 迁移策略：先只读导入现有 Requirement；人工确认后再切换为文档模型；旧数据保留。
 

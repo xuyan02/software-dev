@@ -466,6 +466,14 @@ foundry requirement coverage <project>
 
 ## 11. 与现有实现的关系
 
+> **现状对照（2026-12）**：本节描述的早期 Requirement 实现已经不存在。`work_items` 表由
+> `migrations/0028_drop_work_items.sql` 删除，注释写明它被 RFC 0020 的需求文档取代、没有代码读写它；
+> `crates/domain/src/lib.rs` 没有 Requirement 聚合。需求现在以 Arche `requirement` 空间的对象承载
+> （见 `docs/api/README.md` 与 RFC 0020），因此本节 §3.4 的状态机、§8 的
+> `requirement_scenarios` / `requirement_holdouts` / `requirement_baseline_items` 都只是提案，
+> 没有迁移或代码实现，`docs/domain/state-machines.md` 也没有 Requirement 小节。RFC 0020 的
+> 「需求文档」模型与本文的「每需求一行」模型互斥，以 0020 为准。
+
 现有 Requirement 是早期实现（`work_items` + 领域模型 + 状态机）。迁移策略：
 
 1. 保留 `work_items` 作为通用身份和查询入口；新增 `requirements` 类型化表，通过 `artifact_id`/`work_item_id` 关联。

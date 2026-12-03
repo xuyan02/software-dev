@@ -4,21 +4,25 @@
 
 ## Issue
 
+实现见 `crates/domain/src/issue.rs` 的 `IssueStatus`（7 个状态）与 `IssueStatus::allowed_transitions`。
+
 ```
-Open ──► InProgress ──► Resolved ──► Closed
-  │           │            │
-  │           ▼            │
-  ├──────► Rejected ◄──────┘
-  │
-  └──────► Duplicate
-             │
-             └──────────────► Open ◄──── Closed / Rejected / Duplicate
+Open ──► Pooled ──► InProgress ──► Resolved ──► Closed
+  │         │  ▲         │  │           │
+  │         │  └─────────┘  │           │
+  │         ▼               ▼           │
+  │      Rejected ◄─────────┘           │
+  │         │                           │
+  └──────► Duplicate                    │
+             │                          │
+             └────► Open ◄──── Closed ──┘
 ```
 
 | From | To |
 |---|---|
-| Open | InProgress, Resolved, Rejected, Duplicate |
-| InProgress | Resolved, Rejected |
+| Open | Pooled, InProgress, Resolved, Rejected, Duplicate |
+| Pooled | Pooled, InProgress, Open, Resolved, Rejected, Duplicate |
+| InProgress | Pooled, Resolved, Rejected |
 | Resolved | Closed, InProgress |
 | Closed | Open |
 | Rejected | Open |
@@ -29,19 +33,38 @@ Open ──► InProgress ──► Resolved ──► Closed
 - `Resolved` / `Rejected` 必须提供 `resolution` 说明。
 - `Duplicate` 必须提供 `duplicate_of`。
 - 只有 `Resolved` 可以进入 `Closed`。
-- Bug 在创建时必须提供 `severity`；没有分诊步骤，分类和严重度在创建时确定。
+- 进入 `Pooled` 必须提供 `pool`（`IssuePool`：architecture_design / design / detailed_design /
+  development / interaction / requirements / tests / visual）；`Pooled → Pooled` 用它换池。
+  离开 `Pooled` 时 pool 必须为空（数据库约束，见 `migrations/0062_issue_pools.sql`）。
+- Bug 在创建时必须提供 `severity`。
+- 分诊是独立一步，不在创建时完成：`IssueTriage`（`root_cause` / `decision` 必填）通过
+  `POST /api/v1/issues/{id}/triage` 或 `issue_triage` / `triage` 工作流写入；创建时可以带 `pool`
+  直接进入 `Pooled`，否则停在 `Open` 等分诊。
 
 ## Task
 
-| From | To |
-|---|---|
-| Todo | InProgress, Cancelled |
-| InProgress | Blocked, Review, Cancelled |
-| Blocked | InProgress, Cancelled |
-| Review | Done, InProgress |
-| Done / Cancelled | — |
+实现见 `crates/domain/src/task/model.rs` 的 `TaskState`。任务状态只有四个值，阶段（stage）是
+workflow 中的字符串，两者刻意分开：
 
-## DesignDoc
+| State | 含义 | 如何离开 |
+|---|---|---|
+| `pending` | 尚未开始 | `start`（保留操作）→ `in_progress` |
+| `in_progress` | 当前 stage 正在推进 | 阶段动作发操作；`failed` 进入可重试失败 |
+| `failed` | 当前 stage 未能完成，保留 stage | `retry`（回到当前 stage 重新开始）/ `abandon`（以 `abandoned` 完成） |
+| `completed` | 终态；`result` 说明结果（`completed` / `approved` / `abandoned` 等） | — |
+
+`Blocked` / `Ready` / `Running` / `Failed` / `Closed` 只是只读调度视图
+`TaskDispatchState`，由 `TaskState` 与依赖是否就绪派生，不能由工作流设置。`review_l2` 之类是
+stage 名，不是任务状态。
+
+## （设计目标）DesignDoc / ADR / Contract
+
+以下三节是 RFC 0012 的设计目标，**仓库里没有对应实现**：`crates/domain/src/lib.rs` 没有
+`document` 模块，也没有 DesignDoc / ADR / Contract 的聚合或状态枚举，`crates/api-http` 没有对应
+端点。当前架构与设计内容以 Arche `technical` 空间的对象承载。保留在这里只是为了说明 RFC 0012
+的目标状态。
+
+### DesignDoc
 
 | From | To |
 |---|---|
@@ -52,7 +75,7 @@ Open ──► InProgress ──► Resolved ──► Closed
 
 接受前必须填写 context、decision、tradeoffs，且 `open_questions` 为空。
 
-## ADR
+### ADR
 
 | From | To |
 |---|---|
@@ -62,7 +85,7 @@ Open ──► InProgress ──► Resolved ──► Closed
 
 已接受的 ADR 不修改；纠正通过新的 ADR 标记 `supersedes`。
 
-## Contract
+### Contract
 
 | From | To |
 |---|---|

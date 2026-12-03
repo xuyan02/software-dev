@@ -7,6 +7,16 @@
 
 ## 实现状态（2026-11-09）
 
+> **现状对照（2026-12）**：以下清单有四处已过期。1) 轨迹：`agent_runs` / `agent_steps` 已由
+> `migrations/0027_drop_agent_runs.sql` drop，`crates/agent-runtime` 没有 trajectory 模块；2) 成本：
+> `RunResult` 只有 `final_message`（`crates/agent-runtime/src/runtime.rs`），没有 `cost_usd` 字段；
+> 3) 模型与工具循环由 `graph-agent` 拥有（`ModelGateway` / `LlmRuntime` / `ToolRegistry` /
+> `McpClient` 都在那个 crate），本 crate 只负责 prompt、Foundry 工具与业务图；4) AgentDefinition /
+> 绑定**已实现简化版**：`migrations/0017_managed_agents.sql` 建了 `agent_definitions` /
+> `agent_bindings`，管理入口在 `services/control-plane/src/agent_admin.rs`（没有版本与评测晋升）。
+> §14 阶段 1 的「工具网关与轨迹、成本」与 §11 的 `agent_trajectories` 表以不存在的轨迹/成本为基线，
+> 需要按当前代码重新规划。
+
 已实现 `projects/foundry/crates/agent-runtime` 的运行时：
 
 - 模型：`OpenAiCompatibleModel`（OpenAI/DeepSeek/Ollama/vLLM），重试、超时、工具调用、usage。

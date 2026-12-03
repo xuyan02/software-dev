@@ -43,6 +43,7 @@ impl Agent {
         Ok(AgentOutput {
             exit: output.exit,
             output: output.output,
+            usage: context.usage(),
             context,
         })
     }
@@ -63,6 +64,8 @@ impl Agent {
 pub struct AgentOutput {
     pub exit: NodeId,
     pub output: Value,
+    /// Token usage reported by the provider across every LLM call in the run.
+    pub usage: crate::message::Usage,
     pub context: Context,
 }
 
@@ -73,6 +76,11 @@ impl AgentOutput {
 
     pub fn output(&self) -> &Value {
         &self.output
+    }
+
+    /// Token usage of the whole run.
+    pub fn usage(&self) -> crate::message::Usage {
+        self.usage
     }
 
     pub fn into_context(self) -> Context {

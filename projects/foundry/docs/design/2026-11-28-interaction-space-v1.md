@@ -133,6 +133,11 @@ pub struct InteractionSystem {
 
 ## 5. 视觉容器
 
+> **已被 §11 之前的 2026-11-28 补充取代**：下面 5.2-5.7 把 Page/Panel/Dialog/Menu/Notification/Tooltip
+> 描述为独立对象类型。定稿后的模型是「7 种对象 + `InteractionElementKind` 的容器 kind」：容器是
+> InteractionElement 的一种 kind，由 `data` 里的具体结构承载（例如 `InteractionDialogData { modal }`），
+> 不再是独立对象。§9.3 的容器校验与 §10 的对象数量同样按旧模型书写，实现时以补充节为准。
+
 ### 5.1 共同规则
 
 - `children` 有序，非空，无重复。
@@ -539,6 +544,9 @@ pub struct InteractionFlow {
 
 ## 9. 全局校验
 
+> 校验规则里的「容器是独立对象」按 §5 的说明处理：容器是 InteractionElement 的 kind，校验作用于
+> `kind` + `parent`，而不是独立对象类型。
+
 ### 9.1 空间与骨架
 
 1. `InteractionRoot` 必须有且只有一个 `system` 和一个 `flow`。
@@ -603,6 +611,9 @@ pub struct InteractionFlow {
 - CLI Element 只允许出现在 `cli` 系统。
 
 ## 10. 对象数量
+
+> 这里的「13 种 Arche 对象类型 / 37 个用户可感知 kind」是 §5 旧模型下的计数。按定稿模型（7 种对象 +
+> 元素 kind）计算对象类型数量时不要引用本节的 13。
 
 Arche 对象类型：13 种。
 
@@ -690,6 +701,11 @@ tooltip
 - `InteractionSystem.entry` 可以指向任意 InteractionElement。
 
 ## 2026-11-28 补充：InteractionElement 内部强类型
+
+> **已被下一节取代**：本节描述的「`properties` 是 `InteractionElementProperties` 强类型结构」的内存模型
+> 已被紧随其后的「每个 Element kind 一个独立 Rust 类型」（`common` + `data` 枚举）取代。两节不能同时
+> 实现：前者把 49 个字段平铺进 `properties`，后者按 kind 拆分到具体 data 结构体、不再有 `properties`。
+> 以 `common` + `data` 那一节为准；本节保留为讨论记录。
 
 - `kind` 在内部是整数枚举 `InteractionElementKind`（`repr(u8)`，37 个值）。
 - 对象二进制编码写 `u8` kind tag，不再写 SymbolHash。

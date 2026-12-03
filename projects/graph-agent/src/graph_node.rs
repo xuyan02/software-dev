@@ -69,7 +69,13 @@ impl GraphNode {
 #[async_trait]
 impl Node for GraphNode {
     async fn run(&self, input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
-        let output = match self.graph.run(ctx, input).await {
+        // The child graph rewrites the shared `current_node` marker. Restore the
+        // parent's marker before returning so `Context::current_llm_config`
+        // keeps describing the node the parent graph is actually running.
+        let parent_node = ctx.current_node().cloned();
+        let result = self.graph.run(ctx, input).await;
+        ctx.restore_current_node(parent_node);
+        let output = match result {
             Ok(output) => output,
             Err(error) => {
                 if let Some(failure_exit) = &self.failure_exit {

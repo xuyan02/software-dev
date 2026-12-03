@@ -700,6 +700,14 @@ foundry design doc new <project>
 
 ## 14. 与现有实现的关系
 
+> **现状对照（2026-12）**：下面第一条引用的领域模型不存在——`crates/domain/src` 只有
+> account / agent / arche / decision / event / git_merge_request / issue / link / project / quality /
+> state_machine / task / task_link / trigger / workflow 这些模块，没有 `document` 目录，也没有
+> ADR / DesignDoc / Contract 的聚合或状态枚举；`migrations/` 里也没有 `architecture_decisions` /
+> `contracts` / `design_docs` 表。`work_items` 已由 `migrations/0028_drop_work_items.sql` 删除。当前
+> 架构与设计内容以 Arche `technical` 空间对象承载。因此 §15 阶段 0「现有 ADR/DesignDoc/Contract
+> 领域模型接入」与 §16 验收 1-3 都需要从零建立模型，而不是接入已有代码。
+
 - 现有 `crates/domain/src/document/{adr,design,contract}.rs` 提供领域模型；本 RFC 增加持久化、版本、契约校验和基线。
 - 现有 `documents` 表存 path/git_revision/status/version；本 RFC 保留为投影，新增类型化表存可查询字段。
 - 现有 `work_items` 的 `kind` 不扩展为架构对象；架构对象通过 Artifact + 类型化表管理。
