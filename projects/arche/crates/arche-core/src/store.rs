@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,14 +32,121 @@ use crate::util::{fanout_path, list_files, write_atomic};
 ///
 /// What it answers is whether the name is taken, and not whether the record under it can be
 /// served: a file that names a record without being it takes the name as well
-/// ([`holds_the_record`] is the judgement of a writer, and [`check_record_content`] the one every
-/// arrival asks).
+/// ([`serves_the_record`] is that judgement, [`holds_the_record`] the same one for a caller that
+/// already has the bytes, and [`check_record_content`] the one every arrival asks).
 pub(crate) fn stored_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     if fanout_path(root, hash).is_file() {
         return Ok(true);
     }
     let base = root.parent().context("record tree has no parent")?;
     crate::pack::contains(base, kind, hash)
+}
+
+/// How much of a record file is read at a time when it is checked in pieces
+/// ([`serves_the_record`], [`holds_the_record`]): a record is bounded by the transfer limit, and a
+/// check that read the whole of one into a buffer of its own would cost a copy of it per name.
+const CHECK_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Whether the record tree at `root` serves the record `kind` stores under `hash`: the loose file
+/// under that name when its bytes are the record the name spells, and otherwise the pack that holds
+/// the name.
+///
+/// This is the one judgement of "this repository can serve that record", and the callers differ only
+/// in what they already hold: a writer that has the bytes in hand asks [`holds_the_record`] - the same
+/// answer, without hashing a record it already has - and a reader that was told a name asks this one
+/// ([`Repository::serves_record`](crate::repo::Repository::serves_record)). [`stored_record`] is the
+/// weaker question "is the name taken", which is not the same thing: a loose file is written under its
+/// final name, so a writer killed halfway, a copy interrupted and a file an older version wrote all
+/// leave bytes on a name that are not the record there.
+///
+/// The loose file is checked in pieces and only its own length is held: this is asked once per name a
+/// listing gives, so the check costs one read of the record and not a copy of it.
+pub(crate) fn serves_the_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
+    let path = fanout_path(root, hash);
+    match the_loose_file_answers(&path, kind, hash)? {
+        Some(answer) => Ok(answer),
+        None => {
+            let base = root.parent().context("record tree has no parent")?;
+            crate::pack::contains(base, kind, hash)
+        }
+    }
+}
+
+/// What the loose file at `path` says about the record `kind` stores under `hash`.
+///
+/// `None` is "there is no loose file there", `Some(true)` that the file is the record, and
+/// `Some(false)` that bytes stand on the name which are not it.
+fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<Option<bool>> {
+    // A pack is stored under the name of the record set it holds and never in the fanout layout of a
+    // record tree, so a pack name is judged by whether the file earns it
+    // ([`crate::pack::occupant`]).
+    if kind == PackKind::Pack {
+        return match crate::pack::occupant(path, hash) {
+            crate::pack::Occupant::Free => Ok(None),
+            crate::pack::Occupant::Earns => Ok(Some(true)),
+            crate::pack::Occupant::AnotherSet | crate::pack::Occupant::Unreadable => {
+                Ok(Some(false))
+            }
+        };
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let answers = match kind {
+        // A symbol's name is the hash of its text, so the text is read as text: bytes that are not
+        // text are not the record the name stands for.
+        PackKind::Symbol => {
+            let text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    return Ok(Some(false));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            };
+            crate::symbol::SymbolStore::hash(&text).0 == hash
+        }
+        PackKind::Commit => sha256_of_the_rest(file, Sha256::new())? == hash,
+        // An object's name is the hash of the kind, the version and the fields the record holds, in
+        // the order [`object_record_name`] hashes them: the header is read first so the hash it is
+        // checked against is the same one, in pieces and without the copy that function makes.
+        PackKind::Object => {
+            let mut header = [0u8; 6];
+            let mut file = file;
+            if let Err(error) = file.read_exact(&mut header) {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    // Shorter than a record's header: not a record, whatever its name.
+                    return Ok(Some(false));
+                }
+                return Err(error).with_context(|| format!("read {}", path.display()));
+            }
+            if &header[..4] != LOOSE_MAGIC || ObjectKind::from_tag(header[5]).is_err() {
+                return Ok(Some(false));
+            }
+            let mut hasher = Sha256::new();
+            hasher.update([header[5], header[4]]);
+            sha256_of_the_rest(file, hasher)? == hash
+        }
+        // Handled above, before the file is opened: a pack is not a record of a record tree.
+        PackKind::Pack => unreachable!("a pack is judged by the name it earns"),
+    };
+    Ok(Some(answers))
+}
+
+/// The SHA-256 of what is left in `file`, read in pieces into `hasher`.
+fn sha256_of_the_rest(mut file: fs::File, mut hasher: Sha256) -> Result<Hash32> {
+    let mut buffer = [0u8; CHECK_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Hash32::from_bytes(hasher.finalize().into()))
 }
 
 /// Check that `bytes` are the record `kind` stores under `hash`.
@@ -58,9 +166,10 @@ pub(crate) fn stored_record(root: &Path, kind: PackKind, hash: Hash32) -> Result
 /// It is asked wherever "this repository holds that name" has to be "this repository can serve
 /// that record": by the publication of an arrival ([`crate::repo::Repository::publish_incoming`],
 /// [`crate::repo::Repository::adopt_record`]), by the check a ref update makes of the history it
-/// names ([`crate::repo::Repository::verify_record`]), and by a transfer deciding whether it
-/// already has a record it was told about (the client's `local_record_exists`, which a fetch
-/// over the network asks about every record a listing names).
+/// names ([`crate::repo::Repository::verify_record`]), and it is what a transfer deciding whether it
+/// already has a record was told about asks without the bytes in hand
+/// ([`serves_the_record`](crate::repo::Repository::serves_record), which a fetch over the network
+/// asks about every record a listing names).
 pub fn check_record_content(kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<()> {
     match kind {
         PackKind::Object => {
@@ -116,18 +225,47 @@ pub(crate) fn holds_the_record(
     bytes: &[u8],
 ) -> Result<bool> {
     let path = fanout_path(root, hash);
-    match fs::read(&path) {
-        // The loose file is the record only if it is these bytes.
-        Ok(stored) => Ok(stored == bytes),
+    match the_loose_file_is(&path, bytes)? {
+        Some(answer) => Ok(answer),
         // A record a pack holds is a record the pack earns: the format of a record set is checked
         // whole when the pack is published ([`crate::pack::check_file`]), so there is no partly
         // written file to read here - either the set is in the pack or the name is not held there.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        None => {
             let base = root.parent().context("record tree has no parent")?;
             crate::pack::contains(base, kind, hash)
         }
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Whether the loose file at `path` is exactly `bytes`: `None` when there is no loose file there.
+///
+/// The bytes are already in hand ([`holds_the_record`]), so this compares them with the file instead of
+/// reading the file into a second buffer of its own - the length first, then in pieces.
+fn the_loose_file_is(path: &Path, bytes: &[u8]) -> Result<Option<bool>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let length = file
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?
+        .len();
+    if length != bytes.len() as u64 {
+        return Ok(Some(false));
+    }
+    let mut buffer = [0u8; CHECK_BUFFER_BYTES];
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let take = rest.len().min(buffer.len());
+        file.read_exact(&mut buffer[..take])
+            .with_context(|| format!("read {}", path.display()))?;
+        if buffer[..take] != rest[..take] {
+            return Ok(Some(false));
+        }
+        rest = &rest[take..];
+    }
+    Ok(Some(true))
 }
 
 /// Storage for design objects and symbols.

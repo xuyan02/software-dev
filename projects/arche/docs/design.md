@@ -1321,6 +1321,16 @@ TechnicalClass/usage#e5f60718
   报告成已删除。`<workspace>` 没有这个窗口：`.arche` 在它里面，`rmdir` 只能删空目录，所以 `.arche` 还在
   时它一定还在，`NotFound` 只剩「树已经不在了」这一个答案，其间没有任何锁、重试或时序假设；反过来，搬不
   动的树是错误——调用方按「什么都没删」处理（残留仍可被重跑填充），绝不会被回答成「已清空」。
+- 名字落在 `<workspace>` 里，意味着「名字」不能是删除权限的来源：workspace 里什么都可以叫这个名字（人建的
+  目录、别处的脚本/工具建的、测试夹具、检出里本来就有的目录）。所以回收一份的判据是两件事一起
+  （`sweep_taken_back`）：名字是删除给出的形状（`.arche-taken-back-<pid>-<n>`，`a_removal_gave_this_name`），
+  **并且**树里带着删除在移动它之前写下的标记（`.arche-taken-away`，`TAKEN_BACK_MARK`，内容是本工具自己的
+  说明）。两条都成立，那一份才是「本工具已经决定要销毁的树」，才被 `remove_dir_all`；其余一律不动，符号链接
+  也不算树（`rmdir`/`remove_dir_all` 不跟随，判据里也按条目自身看）。标记写在移动之前而不是之后：写在之后，
+  被 kill 在「移走、还没标记」之间会留下一个永远没人收的垃圾树；写在之前，被 kill 在「标记写完、还没移走」
+  之间留下的是完整、只多一个名字的 `.arche`，下一次删除重新标记它，删除不发生时则把标记取回（树保持原样）。
+  反过来，删除要用的名字已经被别人占着（不是本工具标记过的树）时，删除改用下一个名字
+  （`a_name_no_tree_is_standing_on`），绝不为腾名字而毁掉它。
 
 ### 12.2 DSO2
 
@@ -1462,10 +1472,10 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
     要么站着的文件自己挣这个名字（即它正是要写的那组记录集），因此一条让位链里被前一个条目解决掉的
     名字不会被当成「仍被别的记录集占着」，同一个名字也只规划一次；
 - 「packs/ 下某个名字下的文件是不是这组记录集」只有一处实现：`pack::occupant(path, name)` 回答
-  `Free` / `Earns` / `AnotherSet` / `Unreadable` 四种情形。传输的「接收仓库已经持有这个记录集」、
-  发布的让位（`free_pack_name`）、改名（`name_pack`）、以及客户端的 `local_record_exists` 都问它，
-  于是「同名文件怎么处置」（直接占用 / 覆盖 / 让位 / 拒绝）是同一条规则的四种结果，而不是四个入口
-  各写一份；
+  `Free` / `Earns` / `AnotherSet` / `Unreadable` 四种情形。传输的「接收仓库已经持有这个记录集」
+  （`Repository::serves_listed`，客户端 fetch 的跳过问的就是它）、发布的让位（`free_pack_name`）、
+  改名（`name_pack`）都问它，于是「同名文件怎么处置」（直接占用 / 覆盖 / 让位 / 拒绝）是同一条规则的
+  四种结果，而不是四个入口各写一份；
 - 读写记录集都不以「整份记录」为代价：`Repository::stored_packs` 与 `pack::records_of` 只持有
   「`(kind, hash)` → 这条记录的字节在哪里」（`pack::RecordPlace`），重写时按那个位置逐条抄进新 pack
   （`pack::PackWriter`，与 `pack::write_in_format` 同一条思路），可达集与垃圾集只用 `(kind, hash)`
@@ -1687,8 +1697,13 @@ POST /<repo>/push
 loose 文件按内容比、pack 按已被整体校验过的记录集索引查），不是「这个名字下有东西」。否则一次本地
 重写会把坏记录当成已有记录跳过，而唯一还能修它的入口只剩下「从另一个仓库传一份过来」。同一个判断
 也是 `Repository::adopt_record`、`publish_incoming`、同机传输的逐条复制，以及一次 fetch 的「这条
-我已经有了」（`local_record_exists`，`fetch.rs` 里那次跳过）用的：名字与内容不符的记录到哪都按
-「没有」处理，本地写、同机传输与网络传输于是对同一条记录给出同一个答案。
+我已经有了」（`Repository::serves_listed` → `store::serves_the_record`，`fetch.rs` 里那次跳过问的
+就是它）用的，而这两个问题只有一个所有者：`store::serves_the_record` 回答「这个仓库能不能提供
+kind/hash 这条记录」（loose 按内容、pack 按已被整体校验的记录集索引），`store::holds_the_record` 是
+同一个判断在手里已有字节时的快路径（先比长度、再分块比内容，不把文件读成第二份），
+`store::stored_record` 只回答「名字被占」。名字与内容不符的记录到哪都按「没有」处理，本地写、同机
+传输与网络传输于是对同一条记录给出同一个答案——客户端不再各写一份 fallback，也不再自己从路径前缀
+重推 `PackKind`（`listing::record_named` 是名字读回记录的那一处）。
 
 只有一次变更还不够：变更计数在整段操作里只动一次，而记录是一条条搬的，所以中间那段时间里
 版本命名的是一个记录集已经不在的状态。所以版本里还有第三个数：这份记录集此刻被几个操作改着。

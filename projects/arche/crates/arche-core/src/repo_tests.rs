@@ -13,6 +13,117 @@ use crate::lifecycle::{
 use crate::pack::PackRecord;
 use crate::util::fanout_path;
 
+/// What a transfer asks before it skips a listed record is whether this repository *serves* it, and
+/// a file that names a record without being it is not one it serves ([`Repository::serves_listed`]): bytes under a record's name that
+/// are not that record cannot be read, are refused by the history that names them, and are kept by a
+/// collection pass - so the transfer carries the record, and the copy that arrives repairs it
+/// ([`Repository::adopt_record`]). The local transport repairs that state by taking every record it
+/// copies; this is the same answer, asked by a fetch over a network - and it is asked here, in the
+/// crate that answers it, because it is the repository's question and not the transport's.
+#[test]
+fn a_record_the_repository_cannot_serve_is_not_one_the_transfer_already_has() {
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    let (hash, _) = repo
+        .list_objects()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a repository that made an object holds none");
+    let hex = hash.to_hex();
+    let relative = format!("objects/{}/{}/{hex}", &hex[..2], &hex[2..4]);
+
+    assert!(
+        repo.serves_listed(&relative).unwrap(),
+        "a record the repository wrote was answered as one it does not have"
+    );
+
+    // A writer killed halfway, an interrupted copy, a file an older version wrote: bytes under the
+    // object's name that are not the object.
+    std::fs::write(
+        repo.dir().join(&relative),
+        b"DSO2\x01\x00a file that names an object it is not",
+    )
+    .unwrap();
+    assert!(
+        !repo.serves_listed(&relative).unwrap(),
+        "a file that names a record it is not was answered as the record"
+    );
+}
+
+/// What a repository answers about what it serves is what a transfer acts on, and it is answered by
+/// what can be read under the name rather than by the name existing: a loose record the repository
+/// wrote is served, bytes under a record's name that are not that record are not, and a record a pack
+/// holds is served although the loose name is gone - a repack moves the three trees into a pack.
+#[test]
+fn a_record_is_served_by_what_can_be_read_under_its_name() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let head = repo.head_commit().unwrap();
+    let (qname, _) = repo.create_technical_system("app").unwrap();
+    let (object, _) = repo
+        .list_objects()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a repository that made an object holds none");
+
+    for (kind, hash) in [
+        (PackKind::Commit, head.0),
+        (PackKind::Symbol, qname.0),
+        (PackKind::Object, object.0),
+    ] {
+        assert!(
+            repo.serves_record(kind, hash).unwrap(),
+            "a record this repository wrote was answered as one it does not serve"
+        );
+        assert!(
+            repo.serves_listed(&crate::listing::relative_record(
+                match kind {
+                    PackKind::Commit => "commits",
+                    PackKind::Symbol => "symbols",
+                    PackKind::Object => "objects",
+                    PackKind::Pack => unreachable!("a pack is not a record of a tree"),
+                },
+                hash
+            ))
+            .unwrap(),
+            "the name a listing gives for a record this repository wrote was answered as not served"
+        );
+    }
+
+    // The same record under a pack: a repack moves every loose record into one, and what the name
+    // answers afterwards is the pack it moved to.
+    repo.pack_arrivals().unwrap();
+    for (kind, hash) in [
+        (PackKind::Commit, head.0),
+        (PackKind::Symbol, qname.0),
+        (PackKind::Object, object.0),
+    ] {
+        assert!(
+            repo.serves_record(kind, hash).unwrap(),
+            "a record a pack holds was answered as one this repository does not serve"
+        );
+    }
+
+    // A writer killed halfway, an interrupted copy, a file an older version wrote: bytes under the
+    // record's name that are not the record. The loose file is the one asked first, so what stands
+    // there decides the answer even though a pack holds the record.
+    let commit_name = crate::listing::relative_record("commits", repo.head_commit().unwrap().0);
+    let loose = repo.dir().join(&commit_name);
+    std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    std::fs::write(&loose, b"not that commit").unwrap();
+    assert!(
+        !repo
+            .serves_record(PackKind::Commit, repo.head_commit().unwrap().0)
+            .unwrap(),
+        "a file that names a record it is not was answered as the record"
+    );
+}
+
 #[test]
 fn init_creates_roots_and_commit() {
     let temp = TempDir::new().unwrap();

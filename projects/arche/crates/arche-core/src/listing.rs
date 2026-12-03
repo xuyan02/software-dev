@@ -517,6 +517,27 @@ pub fn relative_record(directory: &str, hash: Hash32) -> String {
     format!("{directory}/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
+/// The record a listing's name stands for: the kind of record the tree stores, and the hash the name
+/// spells.
+///
+/// [`relative_record`] writes this shape, and it is the shape [`Repository::record_bytes`] serves, so
+/// this is the one reading of a name back into the record it addresses: a transfer that was handed a
+/// name asks what stands under it with the record that name is, and not by matching the name against a
+/// tree of its own. `None` is a name that is not a record of one of the three trees - a pack, or
+/// something a listing of another kind named.
+pub fn record_named(relative: &str) -> Option<(PackKind, Hash32)> {
+    let (directory, rest) = relative.split_once('/')?;
+    let kind = match directory {
+        "objects" => PackKind::Object,
+        "symbols" => PackKind::Symbol,
+        "commits" => PackKind::Commit,
+        _ => return None,
+    };
+    let name = rest.rsplit('/').next()?;
+    let hash = Hash32::from_hex(name).ok()?;
+    Some((kind, hash))
+}
+
 /// The hashes of the records of `kind` stored under `directory`, loose or in a
 /// pack.
 ///

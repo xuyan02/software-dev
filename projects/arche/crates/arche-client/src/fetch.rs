@@ -923,7 +923,11 @@ pub(crate) fn fetch_over(
                     // A name this listing gave: whatever the remote answers for it,
                     // this listing is not what lost it.
                     let listed_now = confirming.remove(&relative);
-                    if staging.holds(&relative)? || local_record_exists(repo, &relative)? {
+                    // What is asked is whether this repository *serves* the name, and not whether a
+                    // file stands on it: a loose file that names a record without being it is repaired
+                    // by carrying the record, the way the local transport repairs it by taking every
+                    // record it copies (`Repository::serves_listed`).
+                    if staging.holds(&relative)? || repo.serves_listed(&relative)? {
                         continue;
                     }
                     // The one step that talks to the other end for a record. The
@@ -1054,7 +1058,6 @@ pub(crate) fn fetch_over(
 }
 
 use crate::local::copy_record_trees;
-use crate::local::local_record_exists;
 use crate::local::repack_quiet;
 use crate::progress::Progress;
 use crate::transport::RecordListing;

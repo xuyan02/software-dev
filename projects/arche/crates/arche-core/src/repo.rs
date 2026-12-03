@@ -1287,11 +1287,12 @@ impl Repository {
         // What a removal of a `.arche` that was killed left beside it is collected here, before the
         // `.arche` itself is looked at, best effort like the sweeps below: a command that opens a
         // repository is the step that follows one (`lifecycle::sweep_taken_back`), and what a killed
-        // removal leaves is exactly "no `.arche`, a name in `.arche-taken-back`" - the state the look
-        // below refuses the root in, so a sweep after it would never run for the state it exists for.
+        // removal leaves is exactly "no `.arche`, a marked tree under `.arche-taken-back-<pid>-<n>`",
+        // the state the look below refuses the root in, so a sweep after it would never run for the
+        // state it exists for.
         // What is collected is a tree somebody already decided to destroy, never a `.arche` that lost
         // part of itself.
-        let _ = crate::lifecycle::sweep_taken_back(&root);
+        crate::lifecycle::sweep_taken_back(&root);
         if !dir.is_dir() {
             bail!("{} is not an Arche repository", root.display());
         }
@@ -1514,6 +1515,65 @@ impl Repository {
             PackKind::Pack => return Ok(false),
         };
         crate::store::stored_record(&root, kind, hash)
+    }
+
+    /// Whether this repository can serve the record `kind` stores under `hash`: the loose file under
+    /// that name when it is that record, or a pack that holds the name
+    /// ([`crate::store::serves_the_record`]).
+    ///
+    /// [`Self::has_record`] answers whether the name is taken, which is what a reader needs; a caller
+    /// that would skip carrying a record because it has one has to ask this, because a loose file is
+    /// written under its final name and a file that names a record without being it takes the name as
+    /// well - a transfer that went by the name would never carry the record that can be served, and
+    /// the damaged one would stay unreadable where it is.
+    ///
+    /// The local transport repairs such a file by taking the record it copies anyway
+    /// ([`crate::repo::Repository::adopt_record`] in `arche_client`'s copy), and this is what lets a
+    /// fetch over the network repair it the same way, by carrying the record it was told about.
+    pub fn serves_record(&self, kind: PackKind, hash: Hash32) -> Result<bool> {
+        let root = match kind {
+            PackKind::Object => self.dir.join("objects"),
+            PackKind::Symbol => self.dir.join("symbols"),
+            PackKind::Commit => self.dir.join("commits"),
+            // A pack is not a record under one of the three trees: a pack file is judged by the record
+            // set its name stands for ([`crate::pack::occupant`], [`Self::serves_listed`]).
+            PackKind::Pack => return Ok(false),
+        };
+        crate::store::serves_the_record(&root, kind, hash)
+    }
+
+    /// Whether this repository already serves what a listing named, by the name the listing gave.
+    ///
+    /// The names are the ones a listing hands out: a record of the three record trees
+    /// ([`crate::listing::relative_record`], read back into the record it addresses by
+    /// [`crate::listing::record_named`]) and, from a server that lists the files it has on disk, a pack
+    /// under `packs/<hash>.pack`. A record is answered by [`Self::serves_record`], and a pack by the
+    /// record set its file earns ([`crate::pack::occupant`]): a pack is named after the set it holds,
+    /// and this repository's pack holds its own records - the union of what it fetched and what it
+    /// committed - which in general is not the set the other end stores. Equal names are equal sets; a
+    /// different name says nothing, so the pack is carried.
+    ///
+    /// A name that is neither is answered `false`: it is not a name this repository serves, so a
+    /// transfer asks the other end for it.
+    pub fn serves_listed(&self, relative: &str) -> Result<bool> {
+        let path = self.dir.join(relative);
+        if let Some(stem) = relative
+            .strip_prefix("packs/")
+            .and_then(|rest| rest.strip_suffix(".pack"))
+        {
+            let Ok(name) = Hash32::from_hex(stem) else {
+                return Ok(false);
+            };
+            // A pack written by a version that appended to it without renaming still disagrees with its
+            // name, so the file is checked against the name rather than trusted for existing - the same
+            // judgement the writer makes ([`crate::pack::occupant`]), so that "already here" means one
+            // thing.
+            return Ok(crate::pack::occupant(&path, name) == crate::pack::Occupant::Earns);
+        }
+        let Some((kind, hash)) = crate::listing::record_named(relative) else {
+            return Ok(false);
+        };
+        self.serves_record(kind, hash)
     }
 
     /// Read a transferable record, falling back to packed records.
@@ -2230,7 +2290,7 @@ impl Repository {
     /// inside it ([`Self::publish_pack`], [`Self::name_pack`]), but a file of that name is
     /// not always that set - a version that appended to a pack without renaming leaves one
     /// whose name describes the set it grew from. So the file under the name is checked
-    /// against it, the way `arche_client`'s `local_record_exists` checks it; a name that
+    /// against it, the way [`Self::serves_listed`] checks it; a name that
     /// disagrees is carried, and publishing stores the set under the name it earns (and
     /// moves the file that disagreed to its own). Reading the name is reading the pack's
     /// index, not its records ([`crate::pack::stored_name`]) - the cost of a transfer
