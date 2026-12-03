@@ -20,11 +20,13 @@
 //! ([`Rounds`]) - per round, because a round is a window of its own and a run that met in one of
 //! them says nothing about the rest ([`Round::wait_for_a_covered_ask`]) - with what the run came
 //! to said in the [`Report`]: once, here, rather than in every test deciding how to express "we
-//! overlapped" and why its way of reading that is sound.
+//! overlapped" and why its way of reading that is sound. A round's answer is decided once and
+//! read by both ([`Coverage`]): a wait that ran out says the round is over as evidence about its
+//! window, and an ask still inside that round cannot say otherwise afterwards.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -192,8 +194,8 @@ pub(crate) enum Asked {
 /// give-back as a closure instead of leaving it to the caller's next line.
 pub(crate) struct Round {
     rounds: Arc<Rounds>,
-    /// This round itself, as the competitors ask about it: what it holds, and whether an ask was
-    /// about it. Held here as well, so a round can be waited on without the lock its asks hold.
+    /// This round itself, as the competitors ask about it: what it holds, and what it came to.
+    /// Held here as well, so a round can be waited on without the lock its asks hold.
     in_force: Arc<InForce>,
 }
 
@@ -220,6 +222,13 @@ impl Round {
     /// once because some earlier round was covered would leave them saying nothing about this
     /// one. A race leaves its loop on `false`, so a run that stopped racing pays the bound once.
     ///
+    /// `false` is the answer this round keeps: running out of the bound decides the round here
+    /// and not in the report, because an ask still inside this round while the bound ran out -
+    /// one the end of the round waits for under the lock, see [`Rounds`] - would otherwise mark
+    /// it covered after the test has already stopped holding it, and the `break` a race takes on
+    /// `false` would come to nothing. The first of the two answers is the round's, and both
+    /// readers of a round read that one ([`Coverage`]).
+    ///
     /// `false` is not the same as "the two sides never met": an ask that saw the rule broken is
     /// not an ask about the round either ([`Asked`]), so a round like that is uncovered and the
     /// reason is the [`Report`]'s to say. That is why this answers instead of failing the test
@@ -228,13 +237,19 @@ impl Round {
     /// broken is heard.
     pub(crate) fn wait_for_a_covered_ask(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
-        while !self.in_force.asked_about.load(Ordering::SeqCst) {
+        loop {
+            match self.in_force.coverage() {
+                Coverage::Covered => return true,
+                Coverage::NotCovered => return false,
+                Coverage::Undecided => {}
+            }
             if Instant::now() >= deadline {
-                return false;
+                // The bound is what decided this round: recorded where it was reached, so the
+                // report reads this answer instead of taking its own at the end of the round.
+                return self.in_force.decide(Coverage::NotCovered) == Coverage::Covered;
             }
             thread::yield_now();
         }
-        true
     }
 }
 
@@ -276,6 +291,10 @@ impl Drop for Round {
 /// belong to one round" is therefore the harness's, and not a convention every race has to
 /// re-derive and no one checks - a test that never ends its round has nothing to end it under,
 /// and a test that ended one while an ask was inside it cannot be written.
+///
+/// What this counts is each round's own answer and not a second read of it: a round is covered
+/// when an ask was about it and not when one ran past the end of the wait on it ([`Coverage`]),
+/// so the count a test may `break` on and the count the [`Report`] is read as have one source.
 struct Rounds {
     state: Mutex<RoundsState>,
 }
@@ -289,16 +308,76 @@ struct RoundsState {
     /// The rounds the test gave back, and how many of them an ask was about: a run covered its
     /// window when the two are equal and there was a round at all.
     ended: usize,
-    asked_about: usize,
+    covered: usize,
 }
 
-/// One round in force: the path it published, and whether an ask was about it.
+/// One round in force: the path it published, and what it came to.
 struct InForce {
     /// What this round holds, as the one path a question is asked of ([`Racers::round`]).
     subject: PathBuf,
-    /// Set by a competitor whose ask was about this round, while it holds the round's lock - which
-    /// is what makes the round it is set for the round the ask was about.
-    asked_about: AtomicBool,
+    /// What this round came to: what an ask about it says, or what the wait on it gave up on,
+    /// whichever came first (see [`Coverage`]).
+    coverage: AtomicU8,
+}
+
+impl InForce {
+    fn new(subject: &Path) -> Self {
+        Self {
+            subject: subject.to_path_buf(),
+            coverage: AtomicU8::new(Coverage::Undecided as u8),
+        }
+    }
+
+    /// What this round came to, as the answer stands now.
+    fn coverage(&self) -> Coverage {
+        Coverage::of(self.coverage.load(Ordering::SeqCst))
+    }
+
+    /// Say what this round came to unless that is said already, and answer what it stands at now:
+    /// the first answer wins, so the wait on a round and the report of it cannot give two.
+    fn decide(&self, answer: Coverage) -> Coverage {
+        match self.coverage.compare_exchange(
+            Coverage::Undecided as u8,
+            answer as u8,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => answer,
+            Err(decided) => Coverage::of(decided),
+        }
+    }
+}
+
+/// What one round came to, decided once and read by both the wait on the round and the report of
+/// the run: "an ask was about this round" and "the wait on this round ran out" are the same
+/// question asked at two moments, and two answers to it would let a race `break` on an uncovered
+/// round while the report still called the run covered.
+///
+/// An ask is about a round for as long as it holds the round's lock ([`Rounds`]), and the end of
+/// the round waits for that lock too - so an ask that was still inside a round when its bound ran
+/// out finishes *after* the test has decided the round did not cover it. Recorded as one answer
+/// where each of the two is reached, that ask no longer changes what the round came to: the
+/// window is over as evidence at the moment the test stopped holding it, and the report says so.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Coverage {
+    /// Nobody has said yet: an ask about this round can still make it covered.
+    Undecided = 0,
+    /// An ask was about this round while the test held it: the two sides met in its window.
+    Covered = 1,
+    /// The wait on this round ran out first: a round whose two sides did not meet in the window
+    /// it holds, whatever an ask still inside it goes on to observe.
+    NotCovered = 2,
+}
+
+impl Coverage {
+    fn of(decided: u8) -> Self {
+        match decided {
+            value if value == Self::Covered as u8 => Self::Covered,
+            value if value == Self::NotCovered as u8 => Self::NotCovered,
+            _ => Self::Undecided,
+        }
+    }
 }
 
 impl RoundsState {
@@ -310,8 +389,10 @@ impl RoundsState {
             Some(in_force) if std::ptr::eq(in_force, round) => {
                 self.in_force = None;
                 self.ended += 1;
-                if round.asked_about.load(Ordering::SeqCst) {
-                    self.asked_about += 1;
+                // The round's own answer, not one taken again here: a round the wait gave up on
+                // is over as evidence even if an ask inside it finished first (see [`Coverage`]).
+                if round.coverage() == Coverage::Covered {
+                    self.covered += 1;
                 }
                 true
             }
@@ -326,7 +407,7 @@ impl Rounds {
             state: Mutex::new(RoundsState {
                 in_force: None,
                 ended: 0,
-                asked_about: 0,
+                covered: 0,
             }),
         }
     }
@@ -342,7 +423,7 @@ impl Rounds {
     /// covered its window, and `false` for a test that held no round at all.
     fn covered(&self) -> bool {
         let state = self.lock();
-        state.ended > 0 && state.asked_about == state.ended
+        state.ended > 0 && state.covered == state.ended
     }
 }
 
@@ -409,9 +490,10 @@ impl Racers {
                 asked_by_competitor.store(true, Ordering::Relaxed);
                 let outcome = question(&in_force.subject);
                 // Written on the round it was about, while that round is still in force, which is
-                // what makes it "the two sides met" and not "a question ran at some point".
+                // what makes it "the two sides met" and not "a question ran at some point" - and
+                // as the round's answer rather than a value taken again at its end ([`Coverage`]).
                 if matches!(outcome, Ok(Asked::AboutTheHold)) {
-                    in_force.asked_about.store(true, Ordering::SeqCst);
+                    in_force.decide(Coverage::Covered);
                 }
                 drop(state);
                 match outcome {
@@ -474,10 +556,7 @@ impl Racers {
             state.in_force.is_none(),
             "a round was published while one was still in force: a race has one round at a time"
         );
-        let in_force = Arc::new(InForce {
-            subject: subject.to_path_buf(),
-            asked_about: AtomicBool::new(false),
-        });
+        let in_force = Arc::new(InForce::new(subject));
         state.in_force = Some(Arc::clone(&in_force));
         Round {
             rounds: Arc::clone(&self.rounds),
@@ -864,6 +943,59 @@ mod tests {
         assert!(
             !report.covered,
             "a round no ask was about was counted as covered because an earlier round was"
+        );
+    }
+
+    /// The wait and the report answer one question and have to give one answer: an ask still
+    /// inside a round when that round's bound runs out finishes - the end of the round waits for
+    /// the lock the ask holds - and would otherwise mark the round covered *after* the test was
+    /// told the round was not. A race breaks its loop on that `false`, so a report that took the
+    /// late ask would let a race stop racing on its first round and still pass as covered.
+    #[test]
+    fn a_round_a_wait_gave_up_on_is_not_covered_by_an_ask_that_ran_past_it() {
+        let asking = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut racers = Racers::new();
+        {
+            let asking = Arc::clone(&asking);
+            let release = Arc::clone(&release);
+            racers.spawn("a slow ask", move |_| {
+                asking.store(true, Ordering::SeqCst);
+                // Bounded, like every wait here: a harness that never ended its round under this
+                // ask fails the test below instead of parking the binary.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                Ok(Asked::AboutTheHold)
+            });
+        }
+        racers.start();
+        let round = racers.round(Path::new("a-name"));
+        assert!(
+            until(|| asking.load(Ordering::SeqCst)),
+            "the competitor never asked, so this test says nothing about a wait that ran out"
+        );
+        // The wait runs out while the ask is still inside the round: this round is over as
+        // evidence about its window, and `false` is the answer it keeps.
+        assert!(
+            !round.wait_for_a_covered_ask(Duration::from_millis(200)),
+            "the wait answered for a round no ask had been about yet"
+        );
+        // The ask finishes now - after the bound, and before the round is given back - and says
+        // it was about this round. That answer cannot take the round back to covered.
+        release.store(true, Ordering::SeqCst);
+        round.end(|| {});
+        let report = finish_within(racers, Duration::from_secs(5));
+        assert!(
+            report.reported.is_empty() && report.silent.is_empty(),
+            "a run of one round reported something: {:#?} {:#?}",
+            report.reported,
+            report.silent
+        );
+        assert!(
+            !report.covered,
+            "a round the wait gave up on was counted as covered by the ask it ran out waiting for"
         );
     }
 
