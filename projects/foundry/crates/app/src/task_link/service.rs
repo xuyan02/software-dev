@@ -113,16 +113,20 @@ where
                     .join("; "),
             ));
         }
-        if link.active
-            && link.kind == TaskLinkKind::Issue
-            && let Some(target_id) = link.target_id
-        {
-            self.links.deactivate_issue_links(target_id).await?;
+        if link.active && link.kind == TaskLinkKind::Issue && link.target_id.is_some() {
+            // Retiring the previous handler and inserting the new one has to be
+            // one transaction: a failed insert used to leave the Issue without
+            // any active link.
+            self.links
+                .insert_replacing_issue_handler(&link)
+                .await
+                .map_err(task_link_repo_error)?;
+        } else {
+            self.links
+                .insert(&link)
+                .await
+                .map_err(task_link_repo_error)?;
         }
-        self.links
-            .insert(&link)
-            .await
-            .map_err(task_link_repo_error)?;
         self.emit(
             DomainEventKind::TaskLinkAdded,
             task.id,

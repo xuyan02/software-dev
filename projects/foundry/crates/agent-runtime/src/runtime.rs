@@ -6,7 +6,7 @@
 use crate::{
     ContextBundle, DeterministicMode, RunError, Shell, ToolRegistry, architecture_merge_request,
     architecture_quality, code_develop, code_quality, codesummary, design_baseline,
-    detail_merge_request, detail_quality, deterministic, integration_test, interaction_design,
+    detail_merge_request, detail_quality, deterministic, integration_test,
     interaction_merge_request, interaction_quality, requirement_content_review,
     requirement_definition_review, requirement_merge_request, requirement_quality,
     requirement_style_review, requirements_analysis, visual_design_merge_request, visual_quality,
@@ -92,13 +92,9 @@ enum RuntimeMode {
     RequirementQualityReview(u8),
     RequirementQualityFinalize,
     RequirementsMergeRequest,
-    InteractionDesign,
     InteractionQualityDesign,
     InteractionQualityReview(u8),
     InteractionQualityFinalize,
-    InteractionDefinitionReview,
-    InteractionContentReview,
-    InteractionStyleReview,
     InteractionMergeRequest,
     VisualQualityDesign,
     VisualQualityReview(u8),
@@ -250,19 +246,6 @@ impl AgentRuntime {
         }
     }
 
-    pub fn new_interaction_design(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::InteractionDesign,
-        }
-    }
-
     pub fn new_interaction_quality_design(
         model: Arc<dyn ModelGateway>,
         tools: Arc<ToolRegistry>,
@@ -297,45 +280,6 @@ impl AgentRuntime {
             tools,
             shell: None,
             mode: RuntimeMode::InteractionQualityFinalize,
-        }
-    }
-
-    pub fn new_interaction_definition_review(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::InteractionDefinitionReview,
-        }
-    }
-
-    pub fn new_interaction_content_review(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::InteractionContentReview,
-        }
-    }
-
-    pub fn new_interaction_style_review(
-        model: Arc<dyn ModelGateway>,
-        tools: Arc<ToolRegistry>,
-        shell: Arc<dyn Shell>,
-    ) -> Self {
-        Self {
-            model,
-            tools,
-            shell: Some(shell),
-            mode: RuntimeMode::InteractionStyleReview,
         }
     }
 
@@ -661,15 +605,6 @@ impl AgentRuntime {
             RuntimeMode::RequirementsMergeRequest => {
                 requirement_merge_request::run(&self.tools, request).await
             }
-            RuntimeMode::InteractionDesign => {
-                interaction_design::run_design(
-                    Arc::clone(&self.model),
-                    Arc::clone(&self.tools),
-                    self.shell.clone(),
-                    request,
-                )
-                .await
-            }
             RuntimeMode::InteractionQualityDesign => {
                 interaction_quality::run_design(
                     Arc::clone(&self.model),
@@ -689,36 +624,6 @@ impl AgentRuntime {
             }
             RuntimeMode::InteractionQualityFinalize => {
                 interaction_quality::run_finalize(Arc::clone(&self.tools), request).await
-            }
-            RuntimeMode::InteractionDefinitionReview => {
-                interaction_design::run_review(
-                    interaction_design::InteractionReviewKind::Definition,
-                    Arc::clone(&self.model),
-                    Arc::clone(&self.tools),
-                    self.shell.clone(),
-                    request,
-                )
-                .await
-            }
-            RuntimeMode::InteractionContentReview => {
-                interaction_design::run_review(
-                    interaction_design::InteractionReviewKind::Content,
-                    Arc::clone(&self.model),
-                    Arc::clone(&self.tools),
-                    self.shell.clone(),
-                    request,
-                )
-                .await
-            }
-            RuntimeMode::InteractionStyleReview => {
-                interaction_design::run_review(
-                    interaction_design::InteractionReviewKind::Style,
-                    Arc::clone(&self.model),
-                    Arc::clone(&self.tools),
-                    self.shell.clone(),
-                    request,
-                )
-                .await
             }
             RuntimeMode::InteractionMergeRequest => {
                 interaction_merge_request::run(&self.tools, request).await

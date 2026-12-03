@@ -132,9 +132,30 @@ impl TaskLinkRepository for PostgresStore {
         Ok(())
     }
 
+    async fn insert_replacing_issue_handler(&self, link: &TaskLink) -> Result<(), RepoError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        if let Some(target_id) = link.target_id {
+            sqlx::query(
+                "update task_links set active = false \
+                 where kind = 'issue' and target_id = $1 and active",
+            )
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        insert_task_link_row(&mut tx, link).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(())
+    }
+
     async fn activate_task_issue_links(&self, task_id: Uuid) -> Result<(), RepoError> {
+        // A task may link the same issue through several relations (0013's
+        // `task_links_target_uidx` allows that), but only one row per issue may
+        // be active (`task_links_issue_active_uidx`, 0057); activating every row
+        // for the issue made `start` fail with a unique violation.
         let issue_ids: Vec<Uuid> = sqlx::query_scalar(
-            "select target_id from task_links \
+            "select distinct target_id from task_links \
              where task_id = $1 and kind = 'issue' and target_id is not null",
         )
         .bind(task_id)
@@ -156,7 +177,12 @@ impl TaskLinkRepository for PostgresStore {
             .map_err(backend)?;
             sqlx::query(
                 "update task_links set active = true \
-                 where task_id = $1 and kind = 'issue' and target_id = $2",
+                 where id = ( \
+                     select id from task_links \
+                     where task_id = $1 and kind = 'issue' and target_id = $2 \
+                     order by created_at desc, id desc \
+                     limit 1 \
+                 )",
             )
             .bind(task_id)
             .bind(issue_id)

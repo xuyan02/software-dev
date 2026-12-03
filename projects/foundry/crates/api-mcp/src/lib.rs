@@ -13,7 +13,7 @@
 
 use foundry_app::{
     AddTaskLink, CommentIssue, CreateIssue, IssueFilter, IssueUseCases, RemoveTaskLink,
-    TaskLinkUseCases, TransitionIssue, WorkflowUseCases,
+    TaskLinkUseCases, TaskUseCases, TransitionIssue, WorkflowUseCases,
 };
 use foundry_domain::{
     Actor, IssueKind, IssuePool, IssueSeverity, IssueSource, IssueSourceKind, IssueStatus,
@@ -37,6 +37,9 @@ pub struct Services<'a> {
     pub issues: &'a dyn IssueUseCases,
     pub workflows: &'a dyn WorkflowUseCases,
     pub task_links: &'a dyn TaskLinkUseCases,
+    /// Used to keep task ids inside the connection's project: the task link use
+    /// cases only check that the caller is a member of the task's own project.
+    pub tasks: &'a dyn TaskUseCases,
 }
 
 pub async fn handle(services: &Services<'_>, caller: &Caller<'_>, request: Value) -> Value {
@@ -99,6 +102,25 @@ pub async fn handle(services: &Services<'_>, caller: &Caller<'_>, request: Value
         }
         _ => error(id, -32601, format!("method not found: {method}")),
     }
+}
+
+/// Reject a task id that belongs to another project: this connection is scoped
+/// to `caller.project_id`, and `TaskLinkService` only checks membership of the
+/// task's own project.
+async fn require_task_in_project(
+    services: &Services<'_>,
+    caller: &Caller<'_>,
+    task_id: uuid::Uuid,
+) -> Result<(), String> {
+    let project_id = services
+        .tasks
+        .project_id(task_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if project_id != caller.project_id {
+        return Err(format!("task {task_id} is not in this project"));
+    }
+    Ok(())
 }
 
 async fn call_tool(
@@ -205,6 +227,7 @@ async fn call_tool(
         "list_task_links" => {
             let args: TaskIdArgs =
                 serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+            require_task_in_project(services, caller, args.task_id).await?;
             let links = task_links
                 .list(caller.actor.clone(), args.task_id)
                 .await
@@ -219,6 +242,7 @@ async fn call_tool(
                 .ok_or_else(|| format!("unknown task link kind {}", args.kind))?;
             let relation = TaskLinkRelation::parse(&args.relation)
                 .ok_or_else(|| format!("unknown task link relation {}", args.relation))?;
+            require_task_in_project(services, caller, args.task_id).await?;
             let link = task_links
                 .add(
                     caller.actor.clone(),
@@ -241,6 +265,7 @@ async fn call_tool(
             require_contribute(caller)?;
             let args: RemoveTaskLinkArgs =
                 serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+            require_task_in_project(services, caller, args.task_id).await?;
             task_links
                 .remove(
                     caller.actor.clone(),

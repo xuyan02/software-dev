@@ -1144,6 +1144,79 @@ fn compare_operator(kind: &TokenKind) -> Option<CompareOp> {
 // Compilation
 // ---------------------------------------------------------------------------
 
+/// Depth of the deepest expression node, counted iteratively so the check itself
+/// cannot overflow the stack.
+fn expression_depth(root: &Expression) -> (usize, usize, usize) {
+    let mut max = 0;
+    let mut line = root.line;
+    let mut column = root.column;
+    let mut stack = vec![(root, 1usize)];
+    while let Some((expression, depth)) = stack.pop() {
+        if depth > max {
+            max = depth;
+            line = expression.line;
+            column = expression.column;
+        }
+        match &expression.kind {
+            ExpressionKind::Not(inner) | ExpressionKind::Negate(inner) => {
+                stack.push((inner, depth + 1));
+            }
+            ExpressionKind::And(left, right)
+            | ExpressionKind::Or(left, right)
+            | ExpressionKind::Add(left, right)
+            | ExpressionKind::Subtract(left, right)
+            | ExpressionKind::Compare(_, left, right) => {
+                stack.push((left, depth + 1));
+                stack.push((right, depth + 1));
+            }
+            _ => {}
+        }
+    }
+    (max, line, column)
+}
+
+fn check_expression_depth(expression: &Expression) -> Result<(), ScriptIssue> {
+    let (depth, line, column) = expression_depth(expression);
+    if depth > MAX_DEPTH {
+        return Err(ScriptIssue::new(
+            "script_too_deep",
+            line,
+            column,
+            format!("script nesting exceeds {MAX_DEPTH}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Every expression and nested branch of a program, checked iteratively: the
+/// parser only counts `{}` and parenthesised nesting, so `1+1+…`, `not not …`
+/// and `a and a and …` build arbitrarily deep trees without passing through it.
+fn check_statements_depth(statements: &[Statement]) -> Result<(), ScriptIssue> {
+    let mut stack: Vec<&Statement> = statements.iter().collect();
+    while let Some(statement) = stack.pop() {
+        match statement {
+            Statement::Assign { expression, .. } | Statement::Add { expression, .. } => {
+                check_expression_depth(expression)?;
+            }
+            Statement::CreateIssue { .. } => {}
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_expression_depth(condition)?;
+                stack.extend(then_branch.iter());
+                if let Some(branch) = else_branch {
+                    stack.extend(branch.iter());
+                }
+            }
+            Statement::Block(body) => stack.extend(body.iter()),
+        }
+    }
+    Ok(())
+}
+
 pub fn compile_action(
     source: &str,
     scope: &ScriptScope<'_>,
@@ -1159,6 +1232,7 @@ pub fn compile_action(
     let tokens = lex(source).map_err(|issue| vec![issue])?;
     let mut parser = Parser::new(tokens);
     let statements = parser.program().map_err(|issue| vec![issue])?;
+    check_statements_depth(&statements).map_err(|issue| vec![issue])?;
     let mut checker = Checker::new(scope);
     checker.check_statements(&statements);
     if !checker.issues.is_empty() {
@@ -1220,6 +1294,7 @@ pub fn compile_condition(
         )]);
     }
 
+    check_expression_depth(&expression).map_err(|issue| vec![issue])?;
     let mut checker = Checker::new(scope);
     let ty = checker.check_expression(&expression);
     if ty != Some(Type::Bool) && ty.is_some() {

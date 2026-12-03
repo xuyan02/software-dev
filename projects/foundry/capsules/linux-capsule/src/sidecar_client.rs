@@ -87,11 +87,15 @@ impl SidecarClient {
             .await
             .map_err(|error| Error::Backend(error.to_string()))?;
         if !response.status().is_success() {
-            return Err(Error::Backend(format!(
-                "input returned {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            )));
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            // A refused input (unsupported key or character) is the caller's
+            // mistake, not a capsule failure: the sidecar rejects the whole
+            // request before typing anything.
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                return Err(Error::InvalidRequest(body));
+            }
+            return Err(Error::Backend(format!("input returned {status}: {body}")));
         }
         Ok(())
     }

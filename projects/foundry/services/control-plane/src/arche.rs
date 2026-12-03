@@ -155,6 +155,21 @@ impl ArcheProvisioner for ArcheRepositoryProvisioner {
         .await
         .map_err(|error| error.to_string())?
     }
+
+    /// Undo `create_arche` for a project whose row was never written.
+    async fn delete_arche(&self, repo: &str) -> Result<(), String> {
+        if repo.is_empty() || repo.contains('/') || repo.contains("..") {
+            return Err(format!("invalid Arche repository name: {repo}"));
+        }
+        let path = self.root.join(repo);
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("remove {}: {error}", path.display())),
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
 }
 
 #[cfg(test)]

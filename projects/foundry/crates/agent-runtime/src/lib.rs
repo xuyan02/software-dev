@@ -33,10 +33,8 @@ pub mod git_merge_request;
 pub mod image;
 pub mod integration_test;
 pub mod interaction;
-pub mod interaction_design;
 pub mod interaction_merge_request;
 pub mod interaction_quality;
-pub mod interaction_review_decision;
 pub mod mcp;
 pub mod prompts;
 pub mod quality_gate;
@@ -81,13 +79,8 @@ pub use git_merge_request::*;
 pub use image::*;
 pub use integration_test::run_finalize as run_integration_test_finalize;
 pub use interaction::*;
-pub use interaction_design::{
-    InteractionDesignVerifyNode, InteractionReviewKind, run_design as run_interaction_design,
-    run_review as run_interaction_review,
-};
 pub use interaction_merge_request::run as run_interaction_merge_request;
 pub use interaction_quality::{InteractionDesignAgent, InteractionReviewAgent};
-pub use interaction_review_decision::*;
 pub use mcp::*;
 pub use prompts::*;
 pub use quality_gate::*;

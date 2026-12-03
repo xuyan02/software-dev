@@ -305,7 +305,12 @@ async fn input(
         apply_input(&mut guard, request)
     })
     .await
-    .map_err(|error| ApiError::internal(error.to_string()))??;
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| match error.downcast::<InvalidInput>() {
+        // The request was rejected before any key was pressed.
+        Ok(invalid) => ApiError::invalid(invalid.to_string()),
+        Err(error) => ApiError::internal(error.to_string()),
+    })?;
     Ok(Json(InputResult {
         ok: true,
         elapsed_us: started.elapsed().as_micros() as u64,
@@ -336,18 +341,37 @@ fn apply_input(state: &mut X11State, request: InputRequest) -> Result<()> {
             }
         }
         InputRequest::Key { key } => {
-            let keysym =
-                keysym_for_name(&key).ok_or_else(|| anyhow::anyhow!("unknown key name: {key}"))?;
+            let keysym = keysym_for_name(&key).ok_or_else(|| {
+                anyhow::Error::new(InvalidInput(format!("unknown key name: {key}")))
+            })?;
             tap_keysym(conn, root, keymap, keysym)?;
         }
         InputRequest::Text { text } => {
+            // Translate and check the whole string before pressing any key: a
+            // rejected character half way through would leave the prefix typed
+            // into the focused window while the caller only sees an error.
+            let mut keysyms = Vec::with_capacity(text.chars().count());
             for character in text.chars() {
                 let keysym = match character {
                     '\n' | '\r' => 0xff0d,
                     '\t' => 0xff09,
                     character if (' '..='~').contains(&character) => character as u32,
-                    other => anyhow::bail!("only printable ASCII is supported (got {other:?})"),
+                    other => {
+                        return Err(InvalidInput(format!(
+                            "only printable ASCII is supported (got {other:?})"
+                        ))
+                        .into())
+                    }
                 };
+                if !keymap.map.contains_key(&keysym) {
+                    return Err(InvalidInput(format!(
+                        "{character:?} cannot be typed: keysym {keysym:#x} is not in the X keyboard map"
+                    ))
+                    .into());
+                }
+                keysyms.push(keysym);
+            }
+            for keysym in keysyms {
                 tap_keysym(conn, root, keymap, keysym)?;
             }
         }
@@ -431,6 +455,19 @@ fn keysym_for_name(name: &str) -> Option<u32> {
     Some(named)
 }
 
+/// A request the sidecar refuses to execute; nothing has been typed yet, so the
+/// caller can fix the input instead of treating it as a capsule failure.
+#[derive(Debug)]
+struct InvalidInput(String);
+
+impl std::fmt::Display for InvalidInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidInput {}
+
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -440,6 +477,14 @@ impl ApiError {
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    /// The request itself is wrong; nothing was executed.
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
     }

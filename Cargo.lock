@@ -881,13 +881,6 @@ name = "foundry-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "foundry-adapter-postgres",
- "foundry-agent-runtime",
- "foundry-shared",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

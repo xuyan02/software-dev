@@ -740,18 +740,37 @@ impl PostgresStore {
                 .await
                 .map_err(backend)?;
         if let Some(account_id) = account_id {
+            // A task role has exactly one actor (`task_actors_one_per_role`,
+            // 0059). Reassigning the role has to retire the previous account's
+            // row first: the old upsert targeted
+            // `(task_id, role_key, account_id)`, so the insert of a second
+            // account hit the unique index and the reassignment failed with a
+            // duplicate error while the old actor kept the role.
+            let mut tx = self.pool.begin().await.map_err(backend)?;
+            sqlx::query(
+                "delete from task_actors \
+                 where task_id = $1 and role_key = $2 and account_id <> $3",
+            )
+            .bind(task_id)
+            .bind(role_key)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_write_error)?;
             sqlx::query(
                 "insert into task_actors (task_id, role_key, account_id, active, work) \
                  values ($1, $2, $3, $4, null) \
-                 on conflict (task_id, role_key, account_id) do update set active = excluded.active",
+                 on conflict (task_id, role_key) do update set \
+                   account_id = excluded.account_id, active = excluded.active",
             )
             .bind(task_id)
             .bind(role_key)
             .bind(account_id)
             .bind(active)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_write_error)?;
+            tx.commit().await.map_err(backend)?;
         }
         Ok(())
     }

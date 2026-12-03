@@ -8,26 +8,48 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for one CDP request, the WebSocket handshake and the HTTP
+/// target lookup.  Chromium can stop answering while the TCP connection stays
+/// up (a blocked renderer, a hung page), so every wait on the browser needs a
+/// deadline of its own: `NAVIGATE_TIMEOUT` and `PAGE_LOAD_TIMEOUT` are only
+/// meaningful if a single `send` returns.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub struct Cdp {
-    socket: Mutex<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    >,
+    port: u16,
+    /// `None` means the previous call timed out or failed; the next call opens
+    /// a fresh socket instead of writing to a stream whose replies are lost.
+    socket: Mutex<Option<Socket>>,
     next_id: AtomicU64,
 }
 
 impl Cdp {
     pub async fn connect(port: u16) -> Result<Self> {
-        let url = page_websocket_url(port).await?;
-        let (socket, _) = tokio_tungstenite::connect_async(&url)
-            .await
-            .map_err(|error| Error::Backend(format!("CDP connect: {error}")))?;
-        Ok(Self {
-            socket: Mutex::new(socket),
+        let cdp = Self {
+            port,
+            socket: Mutex::new(None),
             next_id: AtomicU64::new(1),
-        })
+        };
+        let socket = cdp.open_socket().await?;
+        *cdp.socket.lock().await = Some(socket);
+        Ok(cdp)
+    }
+
+    async fn open_socket(&self) -> Result<Socket> {
+        let url = page_websocket_url(self.port).await?;
+        let (socket, _) =
+            tokio::time::timeout(CALL_TIMEOUT, tokio_tungstenite::connect_async(&url))
+                .await
+                .map_err(|_| {
+                    Error::NotReady(format!(
+                        "CDP websocket handshake did not complete within {CALL_TIMEOUT:?}"
+                    ))
+                })?
+                .map_err(|error| Error::Backend(format!("CDP connect: {error}")))?;
+        Ok(socket)
     }
 
     pub async fn navigate(&self, url: &str) -> Result<()> {
@@ -170,44 +192,78 @@ impl Cdp {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         let mut socket = self.socket.lock().await;
-        socket
-            .send(Message::text(payload))
-            .await
-            .map_err(|error| Error::Backend(format!("CDP send: {error}")))?;
-        loop {
-            let message = socket
-                .next()
-                .await
-                .ok_or_else(|| Error::Backend("CDP socket closed".into()))?
-                .map_err(|error| Error::Backend(format!("CDP receive: {error}")))?;
-            match message {
-                Message::Text(text) => {
-                    let value: Value = serde_json::from_str(text.as_str())
-                        .map_err(|error| Error::Backend(format!("CDP JSON: {error}")))?;
-                    if value.get("id").and_then(Value::as_u64) == Some(id) {
-                        if let Some(error) = value.get("error") {
-                            return Err(Error::Backend(format!("CDP {method}: {error}")));
-                        }
-                        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-                    }
-                }
-                Message::Ping(payload) => {
-                    socket
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|error| Error::Backend(format!("CDP pong: {error}")))?;
-                }
-                Message::Close(_) => {
-                    return Err(Error::Backend("CDP socket closed".into()));
-                }
-                _ => {}
+        if socket.is_none() {
+            *socket = Some(self.open_socket().await?);
+        }
+        // The socket stays locked for the whole exchange, so a timed out or
+        // failed call drops it: a reply that arrives later would otherwise be
+        // matched against the next request id.
+        let result = match socket.as_mut() {
+            Some(stream) => {
+                tokio::time::timeout(CALL_TIMEOUT, exchange(stream, &payload, id, method)).await
+            }
+            None => unreachable!("socket was just opened"),
+        };
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                *socket = None;
+                Err(error)
+            }
+            Err(_) => {
+                *socket = None;
+                Err(Error::Backend(format!(
+                    "CDP {method} did not answer within {CALL_TIMEOUT:?}"
+                )))
             }
         }
     }
 }
 
+async fn exchange(socket: &mut Socket, payload: &str, id: u64, method: &str) -> Result<Value> {
+    socket
+        .send(Message::text(payload.to_string()))
+        .await
+        .map_err(|error| Error::Backend(format!("CDP send: {error}")))?;
+    loop {
+        let message = socket
+            .next()
+            .await
+            .ok_or_else(|| Error::Backend("CDP socket closed".into()))?
+            .map_err(|error| Error::Backend(format!("CDP receive: {error}")))?;
+        match message {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(text.as_str())
+                    .map_err(|error| Error::Backend(format!("CDP JSON: {error}")))?;
+                if value.get("id").and_then(Value::as_u64) == Some(id) {
+                    if let Some(error) = value.get("error") {
+                        return Err(Error::Backend(format!("CDP {method}: {error}")));
+                    }
+                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+            Message::Ping(payload) => {
+                socket
+                    .send(Message::Pong(payload))
+                    .await
+                    .map_err(|error| Error::Backend(format!("CDP pong: {error}")))?;
+            }
+            Message::Close(_) => {
+                return Err(Error::Backend("CDP socket closed".into()));
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn page_websocket_url(port: u16) -> Result<String> {
-    let reply: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/list"))
+    let client = reqwest::Client::builder()
+        .timeout(CALL_TIMEOUT)
+        .build()
+        .map_err(|error| Error::Backend(format!("CDP target list client: {error}")))?;
+    let reply: Value = client
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
         .await
         .map_err(|error| Error::Backend(format!("CDP target list: {error}")))?
         .json()

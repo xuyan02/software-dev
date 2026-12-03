@@ -1738,6 +1738,40 @@ fn validator_reports_script_errors() {
 }
 
 #[test]
+fn validator_rejects_deeply_nested_expressions() {
+    // The parser only counted `{}`/`()` nesting, so operator chains built an
+    // arbitrarily deep AST that the checker and evaluator then walked
+    // recursively.  The compiled depth is checked after parsing now.
+    let chain = std::iter::repeat_n("1", crate::task::script::MAX_DEPTH + 8)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let body: WorkflowBody = serde_json::from_str(&format!(
+        r#"{{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [{{
+                "name": "work",
+                "transitions": [{{
+                    "to": "work",
+                    "on": "{chain} == {chain}"
+                }}]
+            }}]
+        }}"#
+    ))
+    .unwrap();
+    let validation = validate(&body, &|_| true);
+    assert!(
+        validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_too_deep"),
+        "expected script_too_deep, got {:?}",
+        validation.errors
+    );
+}
+
+#[test]
 fn validator_reports_never_triggered_transitions() {
     let body: WorkflowBody = serde_json::from_str(
         r#"{

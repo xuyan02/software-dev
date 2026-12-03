@@ -179,14 +179,31 @@ impl Podman {
     }
 
     pub async fn ensure_network(&self, name: &str) -> Result<()> {
-        let exists = self
+        // Idempotent on purpose: `LinuxCapsule::create` calls this for every
+        // capsule and several capsules can be created at the same time.  Two
+        // creators that both see a missing network make one `network create`
+        // fail with "already exists", which is a success for a capability whose
+        // whole job is "the network exists".
+        if self.network_exists(name).await? {
+            return Ok(());
+        }
+        let output = self
+            .output_allow_failure(&["network".into(), "create".into(), name.into()])
+            .await?;
+        if output.status.success() || self.network_exists(name).await? {
+            return Ok(());
+        }
+        Err(Error::Backend(format!(
+            "podman network create {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
+    async fn network_exists(&self, name: &str) -> Result<bool> {
+        let output = self
             .output_allow_failure(&["network".into(), "exists".into(), name.into()])
             .await?;
-        if !exists.status.success() {
-            self.output(&["network".into(), "create".into(), name.into()])
-                .await?;
-        }
-        Ok(())
+        Ok(output.status.success())
     }
 
     pub async fn ensure_image(&self, image: &str) -> Result<()> {

@@ -218,18 +218,20 @@ work (analyst)
 
 每个 review stage 的 `rejected` 回到 `work`；Reviewer 用 `arche comment add` 写评审意见，Analyst 读取并解决后再提交。
 
-`interaction_design` 与需求分析同构：Designer 在 `interaction/<task-id>` 分支写交互空间，Definition Reviewer 检查对象和字段定义，Content Reviewer 检查交互完整性和与需求的一致性，Style Reviewer 检查语言和术语，Merge Request Creator 创建到 `arche_branch` 的合并请求。它的完整链路是：
+`interaction_design` 走质量分级，而不是需求分析那种按维度分工的审查：Designer 在 `interaction/<task-id>` 分支写交互空间，L2..L5 Reviewer 逐级审查（第 N 级只要求做到第 N+1 级的质量，等级 0/1/2 时分别只有前 1/2/3 个审查者能打回），Finalizer 把交接写进 Issue，Merge Request Creator 创建到 `arche_branch` 的合并请求，人类 acceptor 在 `human_review` 审批。它的完整链路是：
 
 ```text
-work (designer)
-  → definition_review (definition_reviewer agent)
-  → content_review (content_reviewer agent)
-  → style_review (style_reviewer agent)
+design (designer)
+  → review_l2 (l2_reviewer) → review_l3 → review_l4 → review_l5
   → merge_request (merge_request_creator agent)
+  → human_review (acceptor, human)
+  → finalize (finalizer agent)
   → ended (result = completed)
 ```
 
-交互设计只覆盖有用户可见交互的功能；纯后台功能不建 Flow。每个 Review 的 `rejected` 回到 `work`，Designer 读取评论、修复根因并重新提交。
+每个 review 的 `rejected` 回到 `design`；`human_review` 的 `conflict` 进入 `conflict_resolution`（designer 解决后回到 `human_review`），两轮之间需要刷新合并请求。
+
+交互设计只覆盖有用户可见交互的功能；纯后台功能不建 Flow。Designer 在回到 `design` 后读取评论、修复根因并重新提交，用 `arche comment resolve` 逐条关闭已修复的评论。
 
 需求设计迭代验收通过后，`requirements_iteration` 的 Verifier 不把 Issue 直接交给设计池，而是置为 `pooled(pool=interaction)`，要求先更新交互设计。`interaction_design_iteration` 验收后再交给 视觉设计池；`visual_design_iteration` 为每个交互元素补齐效果图后交给架构设计池；`architecture_design_iteration` 验收后交给详细设计池；`detailed_design_iteration` 验收后才交给开发池。这样变更总是经过需求设计 → 交互设计 → 视觉设计 → 架构设计 → 详细设计 → 开发的链路。
 

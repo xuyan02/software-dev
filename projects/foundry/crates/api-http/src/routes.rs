@@ -1364,6 +1364,26 @@ fn merge_request_viewer(account: &foundry_domain::Account) -> TaskViewer {
     }
 }
 
+/// Resolve the project and require a role that may write to it.
+///
+/// The JSON endpoints used to check only that the project was visible, so a
+/// `Viewer` could create merge requests, post checks, approve and even merge.
+async fn project_for_write(
+    state: &AppState,
+    account: &foundry_domain::Account,
+    project_id: Uuid,
+) -> Result<ProjectDetail, ApiError> {
+    let project = state.projects.detail(account.actor(), project_id).await?;
+    if !can_contribute_to_project(account, &project.project) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "project role does not allow contributions",
+        ));
+    }
+    Ok(project)
+}
+
 fn can_contribute_to_project(account: &foundry_domain::Account, project: &Project) -> bool {
     account.is_admin()
         || project
@@ -3376,6 +3396,7 @@ pub async fn mcp(
         issues: state.issues.as_ref(),
         workflows: state.workflows.as_ref(),
         task_links: state.task_links.as_ref(),
+        tasks: state.tasks.as_ref(),
     };
     let response = foundry_api_mcp::handle(&services, &caller, body).await;
     if response.is_null() {
@@ -4405,7 +4426,7 @@ pub async fn create_git_merge_request(
     Json(body): Json<CreateGitMergeRequestRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     let request = state
         .git_merge_requests
         .create(
@@ -4462,7 +4483,7 @@ pub async fn create_git_review_thread(
     Json(body): Json<CreateGitReviewThreadRequest>,
 ) -> Result<Json<foundry_domain::GitReviewThread>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     let thread = state
         .git_merge_requests
         .create_thread(
@@ -4487,7 +4508,7 @@ pub async fn reply_git_review_thread(
     Json(body): Json<ReplyGitReviewThreadRequest>,
 ) -> Result<Json<foundry_domain::GitReviewCommentDAO>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     Ok(Json(
         state
             .git_merge_requests
@@ -4510,7 +4531,7 @@ pub async fn resolve_git_review_thread(
     Json(body): Json<ResolveGitReviewThreadRequest>,
 ) -> Result<Json<foundry_domain::GitReviewThreadDAO>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     Ok(Json(
         state
             .git_merge_requests
@@ -4868,7 +4889,7 @@ pub async fn update_git_merge_request_head(
     Json(body): Json<UpdateGitMergeRequestHeadRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     Ok(Json(
         state
             .git_merge_requests
@@ -4903,7 +4924,7 @@ pub async fn create_git_merge_request_check(
     Json(body): Json<CreateGitMergeRequestCheckRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequestCheckDAO>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     Ok(Json(
         state
             .git_merge_requests
@@ -4937,7 +4958,7 @@ pub async fn set_git_merge_request_diff(
     Json(body): Json<SetGitMergeRequestDiffRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequestDiffDAO>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
     Ok(Json(
         state
             .git_merge_requests
@@ -4974,12 +4995,24 @@ pub async fn approve_git_merge_request(
     Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), project_id).await?;
+    let _project = project_for_write(&state, &session, project_id).await?;
+    // `human_review` is a human gate: an agent must not approve its own work by
+    // binding itself as the acceptor.
+    if session.kind != foundry_domain::AccountKind::Human {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "human review must be approved by a human account",
+        ));
+    }
+    // Fail before recording the approval when the task cannot take it: the
+    // approval row already exists at that point and nothing rolls it back.
+    require_human_review_stage(&state, project_id, merge_request_id, session.id).await?;
     let approved = state
         .git_merge_requests
         .approve(project_id, merge_request_id, session.id)
         .await?;
-    advance_git_merge_request_task(&state, project_id, &approved, session.id).await;
+    advance_git_merge_request_task(&state, project_id, &approved, session.id).await?;
     Ok(Json(approved.view()))
 }
 
@@ -4996,7 +5029,7 @@ pub async fn merge_git_merge_request(
     Json(body): Json<MergeGitMergeRequestRequest>,
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let project = state.projects.detail(session.actor(), project_id).await?;
+    let project = project_for_write(&state, &session, project_id).await?;
     let merge_request = match body.merge_commit.filter(|commit| !commit.trim().is_empty()) {
         Some(merge_commit) => {
             state
@@ -5037,6 +5070,14 @@ pub async fn approve_git_merge_request_form(
     if !can_contribute_to_project(&session.account, &project) {
         return auth::web_forbidden("当前项目角色不能批准合并请求。");
     }
+    if session.account.kind != foundry_domain::AccountKind::Human {
+        return auth::web_forbidden("人审只能由人类账号批准。");
+    }
+    if let Err(error) =
+        require_human_review_stage(&state, project.id, merge_request_id, session.account.id).await
+    {
+        return error.into_response();
+    }
     let approved = match state
         .git_merge_requests
         .approve(project.id, merge_request_id, session.account.id)
@@ -5045,7 +5086,11 @@ pub async fn approve_git_merge_request_form(
         Ok(approved) => approved,
         Err(error) => return auth::web_error(error),
     };
-    advance_git_merge_request_task(&state, project.id, &approved, session.account.id).await;
+    if let Err(error) =
+        advance_git_merge_request_task(&state, project.id, &approved, session.account.id).await
+    {
+        return error.into_response();
+    }
     Redirect::to(&format!(
         "/projects/{}/git-merge-requests/{merge_request_id}",
         project.id
@@ -5053,16 +5098,52 @@ pub async fn approve_git_merge_request_form(
     .into_response()
 }
 
+/// The stage in which a merge request approval also advances the task.
+const HUMAN_REVIEW_STAGE: &str = "human_review";
+
+/// Reject an approval the task cannot take, before the approval is recorded.
+async fn require_human_review_stage(
+    state: &AppState,
+    project_id: Uuid,
+    merge_request_id: Uuid,
+    account_id: Uuid,
+) -> Result<(), ApiError> {
+    let Some(task_id) = state
+        .git_merge_requests
+        .detail(project_id, merge_request_id)
+        .await?
+        .merge_request
+        .task_id
+    else {
+        return Ok(());
+    };
+    let task = state
+        .tasks
+        .get(project_id, task_id, TaskViewer::manager(account_id))
+        .await?;
+    if task.stage.as_deref() != Some(HUMAN_REVIEW_STAGE) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            format!(
+                "task {task_id} is in stage {}; human review is approved in {HUMAN_REVIEW_STAGE}",
+                task.stage.as_deref().unwrap_or("-")
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn advance_git_merge_request_task(
     state: &AppState,
     project_id: Uuid,
     merge_request: &foundry_domain::GitMergeRequestDAO,
     actor_id: Uuid,
-) {
+) -> Result<(), ApiError> {
     let Some(task_id) = merge_request.task_id else {
-        return;
+        return Ok(());
     };
-    let _ = state
+    state
         .tasks
         .bind_actor(
             project_id,
@@ -5071,8 +5152,8 @@ async fn advance_git_merge_request_task(
             actor_id,
             actor_id,
         )
-        .await;
-    let _ = state
+        .await?;
+    state
         .tasks
         .send_operation(
             project_id,
@@ -5084,7 +5165,8 @@ async fn advance_git_merge_request_task(
                 merge_request.id, merge_request.head_commit
             ),
         )
-        .await;
+        .await?;
+    Ok(())
 }
 
 pub async fn merge_git_merge_request_form(

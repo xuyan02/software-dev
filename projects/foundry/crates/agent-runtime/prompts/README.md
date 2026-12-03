@@ -18,10 +18,6 @@ Directory mapping（每个目录都由下面列出的模块 `include_str!`，并
 | `requirement-content-review/` | `RequirementContentReviewAgent`（`requirement_content_review.rs`） |
 | `requirement-style-review/` | `StyleReviewAgent`（`requirement_style_review.rs`） |
 | `requirement-quality/` | 需求质量阶段（`requirement_quality.rs`） |
-| `interaction-design/` | 旧交互设计运行模式（`interaction_design.rs` 的 `run_design`；当前 workflow 走 `interaction-quality/`） |
-| `interaction-definition-review/` | `InteractionReviewKind::Definition`（`interaction_design.rs` 的 `run_review`） |
-| `interaction-content-review/` | `InteractionReviewKind::Content`（同上） |
-| `interaction-style-review/` | `InteractionReviewKind::Style`（同上） |
 | `interaction-quality/` | 交互质量阶段（`interaction_quality.rs`） |
 | `visual-quality/` | 视觉质量阶段（`visual_quality.rs`） |
 | `architecture-quality/` | 架构质量阶段（`architecture_quality.rs`） |

@@ -108,6 +108,18 @@ impl TaskLinkRepository for InMemoryStore {
         Ok(())
     }
 
+    async fn insert_replacing_issue_handler(&self, link: &TaskLink) -> Result<(), RepoError> {
+        let mut links = self.task_links.write().expect("lock poisoned");
+        if let Some(target_id) = link.target_id {
+            for existing in &mut links.links {
+                if existing.kind == TaskLinkKind::Issue && existing.target_id == Some(target_id) {
+                    existing.active = false;
+                }
+            }
+        }
+        links.insert_link(link)
+    }
+
     async fn activate_task_issue_links(&self, task_id: Uuid) -> Result<(), RepoError> {
         let mut links = self.task_links.write().expect("lock poisoned");
         let targets = links

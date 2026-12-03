@@ -132,6 +132,10 @@ impl foundry_app::ports::ArcheProvisioner for TestArcheRepos {
     ) -> Result<String, String> {
         Ok(format!("http://test/{repo}"))
     }
+
+    async fn delete_arche(&self, _repo: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct Harness {

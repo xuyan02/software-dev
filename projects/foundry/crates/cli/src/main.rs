@@ -122,6 +122,9 @@ enum IssueCommand {
         resolution: Option<String>,
         #[arg(long)]
         duplicate_of: Option<String>,
+        /// Work pool for `--to pooled` (requirements, architecture, ...).
+        #[arg(long)]
+        pool: Option<String>,
         #[arg(long)]
         version: Option<u32>,
     },
@@ -217,13 +220,22 @@ async fn main() -> Result<()> {
                 to,
                 resolution,
                 duplicate_of,
+                pool,
                 version,
             } => {
+                // The domain requires a pool for a pooled transition; say so here
+                // instead of forwarding a request that comes back as a bare 409.
+                if to == "pooled" && pool.is_none() {
+                    bail!(
+                        "--pool is required when --to is pooled (for example --pool requirements)"
+                    );
+                }
                 let auth = auth.require()?;
                 let payload = json!({
                     "to": to,
                     "resolution": resolution,
                     "duplicate_of": duplicate_of,
+                    "pool": pool,
                     "expected_version": version,
                 });
                 print_response(

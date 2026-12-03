@@ -19,8 +19,25 @@ SOCK="${FOUNDRY_PG_SOCKET:-$BASE/pgsock}"
 LOG="${FOUNDRY_PG_LOG:-$BASE/postgres.log}"
 PORT="${FOUNDRY_PG_PORT:-5432}"
 
-PGBIN="$(echo "$PREFIX"/usr/lib/postgresql/*/bin)"
-if [ ! -x "$PGBIN/pg_ctl" ]; then
+# One version per prefix is the normal layout, but a prefix can hold several
+# (the distro package plus a local install).  Pasting every glob match into one
+# variable produced "<path1> <path2>", and the `-x` test then rejected an
+# installed PostgreSQL; pick the highest version instead.
+find_pg_bin() {
+    local dir
+    for dir in "$PREFIX"/usr/lib/postgresql/*/bin; do
+        [ -x "$dir/pg_ctl" ] && printf '%s\n' "$dir"
+    done | sort -V | tail -n 1
+}
+
+# `|| true`: a prefix without any version directory makes the loop fail, which
+# must reach the explicit check below instead of aborting under `set -e`.
+PGBIN="$(find_pg_bin || true)"
+# Also accept a prefix that already points at the bin directory.
+if [ -z "$PGBIN" ] && [ -x "$PREFIX/bin/pg_ctl" ]; then
+    PGBIN="$PREFIX/bin"
+fi
+if [ -z "$PGBIN" ] || [ ! -x "$PGBIN/pg_ctl" ]; then
     echo "PostgreSQL is not installed under $PREFIX" >&2
     exit 1
 fi

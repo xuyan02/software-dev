@@ -132,6 +132,9 @@ where
             .await
             .map_err(ServiceError::Internal)?;
         if arche_url.trim().is_empty() {
+            // The repository exists now but the project will not, so remove it
+            // while its name is still known.
+            let _ = self.arche_repos.delete_arche(&project.id.to_string()).await;
             return Err(ServiceError::Internal(
                 "Arche repository provisioner returned an empty address".to_string(),
             ));
@@ -171,9 +174,23 @@ where
                 }),
             ),
         ];
-        self.projects
+        if let Err(error) = self
+            .projects
             .insert_with_root(&project, &root, &events)
-            .await?;
+            .await
+        {
+            // The Arche repository was created before the project row, and its
+            // name is this project id: without a row nothing can ever find it
+            // again (a retry gets a new id), so undo the provisioning here.
+            if let Err(cleanup) = self.arche_repos.delete_arche(&project.id.to_string()).await {
+                tracing::warn!(
+                    project_id = %project.id,
+                    error = %cleanup,
+                    "project creation failed and the Arche repository could not be removed"
+                );
+            }
+            return Err(error.into());
+        }
 
         // The project and root Task are committed. Initialization is best
         // effort: the event is durable, so the dispatcher retries it without

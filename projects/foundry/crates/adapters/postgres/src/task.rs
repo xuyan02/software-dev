@@ -876,9 +876,14 @@ impl PostgresTaskDispatcher {
                 }
 
                 let actor = load_actor(tx, bound_by).await?.unwrap_or(Actor::System);
+                // `task_actors_one_per_role` (0059) makes the role the conflict
+                // target; `do nothing` would let a concurrent bind win the race
+                // and report success while this account never became the actor.
                 let inserted = sqlx::query(
                     "insert into task_actors (task_id, role_key, account_id, active, work) \
-                     values ($1, $2, $3, false, null) on conflict do nothing",
+                     values ($1, $2, $3, false, null) \
+                     on conflict (task_id, role_key) do update set \
+                       account_id = excluded.account_id, active = excluded.active",
                 )
                 .bind(aggregate.task.id)
                 .bind(role.as_str())

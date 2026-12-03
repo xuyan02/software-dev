@@ -18,6 +18,13 @@ pub trait ArcheProvisioner: Send + Sync {
         branch: &str,
         source_url: &str,
     ) -> Result<String, String>;
+
+    /// Undo `create_arche` for a project that was never persisted.
+    ///
+    /// `ProjectService::create` provisions the repository before the project row
+    /// exists; if the row cannot be written the repository has no owner and no
+    /// later cleanup can find it (the name is a fresh project id).
+    async fn delete_arche(&self, repo: &str) -> Result<(), String>;
 }
 
 /// Storage for issues. Same optimistic concurrency contract as requirements.
