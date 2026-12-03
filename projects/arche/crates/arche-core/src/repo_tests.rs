@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -405,32 +405,136 @@ fn a_lease_taken_over_stops_saying_the_clone_finished() {
     );
 }
 
-/// The two leases a directory's lifecycle publishes - the claim's `init.lock` and a clone's
-/// `clone.lock` - are published the way every other lease name is: built and locked under
-/// `tmp/` and renamed onto the name, so a name that is there always has a holder. Every
-/// answer in this file rests on it - [`clone_leftover`] reads a `clone.lock` nobody holds as
-/// a killed clone and has the directory removed on it, and a second initialisation reads a
-/// free `init.lock` as a claim nobody owns.
+/// What a holder of a lease name is told while it holds it: the name, held, every time it is
+/// asked. A taker that makes its name first and locks it afterwards is read as a holder that
+/// is gone for the length of that window, and the readers of the lifecycle's two names act on
+/// that reading - [`clone_leftover`] hands the directory to a rerun that deletes it, a second
+/// claim fills a directory the first one is filling. So "a live holder is never told it is
+/// gone, and its name is never taken away" is what the two tests below race against, and the
+/// window is between two steps *inside* the taker: no assertion made after the taker returns
+/// can see it, only a competitor asking throughout the publication can.
+fn assert_a_held_name_is_never_read_as_gone(name: &Path, what: &str) {
+    for _ in 0..64 {
+        assert_eq!(
+            Lease::state(name),
+            LeaseState::Held,
+            "{what} was read as a holder that is gone"
+        );
+        assert!(name.is_file(), "the name of a live {what} was taken away");
+        thread::yield_now();
+    }
+}
+
+/// The claim's `init.lock` is published the way every other lease name is - built and locked
+/// under `tmp/` and renamed onto the name - so a second initialisation asking in the middle of
+/// that publication is never told the claim is nobody's. It would fill a directory the first
+/// one is filling, and the name the first one holds would be gone.
+///
+/// Each round claims a directory of its own: giving a claim back removes the directory, and a
+/// directory that comes back carries a new `tmp/leases.lock`, so a shared one would let the two
+/// sides publish on behalf of two different lock files.
 #[test]
-fn the_lifecycle_leases_are_published_with_their_lock_on_them() {
+fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
+    let temp = TempDir::new().unwrap();
+    let rounds = 200;
+    let contenders = 3;
+    let current = Arc::new(Mutex::new(None::<PathBuf>));
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(contenders + 1));
+    let racers = (0..contenders)
+        .map(|_| {
+            let current = Arc::clone(&current);
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(dir) = current.lock().unwrap().clone() else {
+                        thread::yield_now();
+                        continue;
+                    };
+                    // A second initialisation asks the same question of the same name - "is
+                    // this claim anybody's" - and takes it if it is told "nobody's".
+                    let name = dir.join(INITIALISATION_LEASE);
+                    if let Ok(Some(claim)) = Lease::take(&name, &dir.join("tmp")) {
+                        drop(claim);
+                    }
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    barrier.wait();
+    for round in 0..rounds {
+        let root = temp.path().join(format!("round-{round}"));
+        let dir = root.join(ARCHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        *current.lock().unwrap() = Some(dir.clone());
+        let name = dir.join(INITIALISATION_LEASE);
+        let mut attempts = 0;
+        let claim = loop {
+            attempts += 1;
+            assert!(
+                attempts <= 10_000,
+                "no claim got past the competitors in round {round}"
+            );
+            match Initialisation::claim(&root) {
+                Ok(Some(claim)) => break claim,
+                // A competitor holds the claim: the answer a second initialisation is given.
+                Ok(None) => continue,
+                Err(error) => panic!("claiming a free directory failed: {error:#}"),
+            }
+        };
+        assert_a_held_name_is_never_read_as_gone(&name, "a claim");
+        drop(claim);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for racer in racers {
+        racer.join().unwrap();
+    }
+}
+
+/// A clone's `clone.lock` is published the same way, and the same window would be read by
+/// [`forget_clone_leftover`] - what every command that opens a directory does to a marker
+/// nobody holds - as "the clone is gone": it would take the marker of a clone that is still
+/// filling the directory away, and a rerun would then remove the repository underneath it.
+#[test]
+fn a_clone_marker_being_published_is_never_taken_away() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join(ARCHE_DIR);
-    let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
-    assert_eq!(
-        Lease::state(&dir.join(INITIALISATION_LEASE)),
-        LeaseState::Held,
-        "a claim's name is there without its lock"
-    );
-    let lease = CloneLease::take(&dir)
-        .unwrap()
-        .expect("the clone lease was free");
-    assert_eq!(
-        Lease::state(&dir.join(CLONE_LEASE)),
-        LeaseState::Held,
-        "a clone's name is there without its lock"
-    );
-    drop(lease);
-    drop(claim);
+    fs::create_dir_all(&dir).unwrap();
+    let name = dir.join(CLONE_LEASE);
+    let rounds = 400;
+    let barrier = Arc::new(Barrier::new(2));
+    let contender = {
+        let dir = dir.clone();
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..rounds * 16 {
+                forget_clone_leftover(&dir);
+            }
+        })
+    };
+    barrier.wait();
+    let mut taken = 0;
+    let mut attempts = 0;
+    while taken < rounds {
+        attempts += 1;
+        assert!(
+            attempts <= rounds * 100,
+            "no clone of {attempts} got the marker past the competitor"
+        );
+        let lease = match CloneLease::take(&dir) {
+            Ok(Some(lease)) => lease,
+            // The competitor holds the marker: the answer a clone racing another one gets.
+            Ok(None) => continue,
+            Err(error) => panic!("taking a free clone marker failed: {error:#}"),
+        };
+        assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
+        drop(lease);
+        taken += 1;
+    }
+    contender.join().unwrap();
 }
 
 /// Opening a repository is a read, and the sweep it runs is maintenance: a

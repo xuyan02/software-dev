@@ -1292,10 +1292,15 @@ TechnicalClass/usage#e5f60718
   拿到的租约也从「不声称自己完成」开始（被接管的一律清空），所以「被 kill」与「已完成」两种答案
   始终只有一个含义。
 - `init.lock` 与 `clone.lock` 都是真正的租约，名字的发布和 `incoming/`、`records.leases/` 走同一步
-  （`util::take_lock_file`）：文件在 `tmp/` 下建好、锁上，再 rename 成名字，所以「名字在」永远意味着
-  「持有者还在」，绝不会出现「文件已建、锁还没加上」的窗口。否则第二个初始化会在一个刚 `create_dir`
-  出来、`init.lock` 还空着的认领上拿到租约，而 `clone_leftover` 会把一个仍在建立中的 clone 的
-  `clone.lock` 读成「被 kill 的 clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
+  （`util::take_lock_file`）：文件在 `tmp/` 下建好、锁上，再 rename 成名字。成立的只有一条不变量——
+  「名字出现的那一刻锁已经在它上面」，不存在「文件已建、锁还没加上」的窗口。它推出来的不是「名字在
+  ⇒ 持有者还在」：持有者被 kill 之后内核只释放锁、不删文件，名字留在磁盘上，所以「名字在、没人持有」
+  只可能是持有者已经不在，永远不会被读成「taker 正处在建名与加锁之间」；主动收尾的持有者则自己取下
+  名字（`Lease::drop`、`CloneLease::finish`）。本节与 `incoming/`、`records.leases/` 的判据都建立在
+  这个含义上——`Lease::state` 的 `Free`、`clone_leftover`、`occupancy`、`maintenance::sweep`。
+  反过来，一个先建名、后加锁的发布者会让第二个初始化在一个刚 `create_dir` 出来、`init.lock` 还空着的
+  认领上拿到租约，而 `clone_leftover` 会把一个仍在建立中的 clone 的 `clone.lock` 读成「被 kill 的
+  clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
 
 ### 12.2 DSO2
 
