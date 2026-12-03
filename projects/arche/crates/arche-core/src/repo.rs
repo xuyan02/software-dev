@@ -1187,7 +1187,8 @@ impl Repository {
     /// away the repository the other process is building.
     ///
     /// The `.arche` this does not get is not always a repository: a claim another
-    /// initialisation is filling right now is answered the same `Ok(None)`, since what the
+    /// initialisation is filling right now - or one a clone is taking back, see
+    /// [`crate::lifecycle::CloneLeftover`] - is answered the same `Ok(None)`, since what the
     /// caller does with it is the same. One directory answers neither:
     /// [`crate::lifecycle::ClaimOfADirectory::CouldNotAsk`], a claim whose name cannot be asked
     /// about, is an error here instead of `already exists` - nothing was read as somebody
@@ -1260,6 +1261,13 @@ impl Repository {
     /// answers `Ok(None)` (`already exists`) about a repository rather than taking it
     /// back. Without that, one killed clone would make every later use of the directory
     /// deletable by the next `arche clone`.
+    ///
+    /// Taking the directory back is the one step that empties a `.arche`, and it is taken under
+    /// the directory's own claim as well as the clone's marker
+    /// ([`crate::lifecycle::CloneLeftover`]): the answer `clone_leftover` hands over holds
+    /// `init.lock`, so an initialisation that starts in this directory in between is refused that
+    /// claim (`already exists`) instead of filling a `.arche` that is being emptied, and one that
+    /// is filling it right now is answered `Ok(None)` here instead of losing what it built.
     pub fn clone_claiming(
         path: impl AsRef<Path>,
         source_url: Option<&str>,
@@ -1269,11 +1277,10 @@ impl Repository {
             .with_context(|| format!("create repository root {}", root.display()))?;
         let dir = root.join(ARCHE_DIR);
         if let Some(leftover) = crate::lifecycle::clone_leftover(&dir)? {
-            // Held until the directory is gone: the lease is what says this directory
-            // has an owner, so no clone reads it as a repository to leave alone while
-            // it is being taken back.
-            fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
-            drop(leftover);
+            // Held until the directory is gone, both names at once: the marker a killed clone left
+            // and the directory's claim, which is what keeps an initialisation or a clone out while
+            // the directory is taken back (see `lifecycle::CloneLeftover`).
+            leftover.take_back(&dir)?;
         }
         match crate::lifecycle::Initialisation::claim(&root)? {
             crate::lifecycle::ClaimOfADirectory::Taken(claim) => {

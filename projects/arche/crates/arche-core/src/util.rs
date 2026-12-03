@@ -167,8 +167,8 @@ fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
 /// name can change hands in between. [`Lease::take`] folds the two answers because a record-set
 /// change or a push session does the same thing with both - it has no name, and that is all it
 /// needs - while the callers whose next step depends on which one it met
-/// (`crate::lifecycle::Initialisation::claim`, `crate::lifecycle::CloneLease::take`) read them
-/// here.
+/// (`crate::lifecycle::Initialisation::claim`, `crate::lifecycle::CloneLease::take`,
+/// `crate::lifecycle::clone_leftover`) read them here.
 pub(crate) enum Take<T> {
     /// The name is this caller's: taken over if it was free, published with its lock on it.
     Taken(T),

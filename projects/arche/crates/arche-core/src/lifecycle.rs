@@ -210,6 +210,12 @@ impl Initialisation {
     /// to open a lease next to a store nobody was going to change. The look is
     /// repeated once the lease is held, because the initialisation that was filling
     /// the directory may have finished in between.
+    ///
+    /// This lease is also what a clone takes a directory back with, when the directory is what a
+    /// killed clone left ([`clone_leftover`]): whoever holds the name is the one filling the
+    /// directory, so an initialisation and a clone's takeover of one `.arche` are one step - each
+    /// is answered [`ClaimOfADirectory::HeldByAnotherInitialisation`] (and `already exists`) about a
+    /// directory the other one is filling or emptying.
     pub(crate) fn claim(root: &Path) -> Result<ClaimOfADirectory> {
         let dir = root.join(ARCHE_DIR);
         let lease_path = dir.join(INITIALISATION_LEASE);
@@ -430,12 +436,47 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
     lease.finish();
 }
 
+/// The two names a directory a killed clone left carries, taken as one claim on that directory.
+///
+/// The marker alone is not a claim on a directory: it says a clone was there, and it is free from
+/// the moment the clone's build ended, while a directory is filled by taking `init.lock`
+/// ([`Initialisation::claim`]), which never looks at the marker. A caller that removed the
+/// directory on the marker alone therefore deleted the `.arche` an initialisation was filling - it
+/// went on writing into a directory that was being emptied, and both sides reported success - and
+/// the hold that would have kept it out is this value's.
+pub(crate) struct CloneLeftover {
+    /// The claim's lease on the directory, held while the leftover's caller takes the directory
+    /// back: it is the name an initialisation takes a directory with, so a directory this value
+    /// holds is nobody else's ([`Initialisation::claim`]).
+    claim: Lease,
+    /// The clone's marker, from the take that answered "no clone is filling this directory".
+    marker: CloneLease,
+}
+
+impl CloneLeftover {
+    /// Take the directory back: the removal a caller asks [`clone_leftover`] for, with both names
+    /// held for as long as it takes.
+    ///
+    /// The names go when this value is dropped, which is after the removal returns, so the
+    /// directory is nobody's for the whole of it: an initialisation or a clone that starts there
+    /// while it runs is refused by the take of a name this value holds ([`Take`]) instead of
+    /// filling, or emptying, a directory somebody is taking back.
+    pub(crate) fn take_back(self, dir: &Path) -> Result<()> {
+        let removed = fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()));
+        // Given back only once the removal has returned, and the marker before the claim: the
+        // directory is nobody's for the whole of it, and the name a new build of the directory is
+        // taken with is the last one to go.
+        drop((self.marker, self.claim));
+        removed
+    }
+}
+
 /// The lease a killed clone left in `dir`, when `dir` holds that leftover.
 ///
-/// `Ok(None)` is every other answer there is: no `.arche`, a directory nobody is
-/// cloning (no lease to take, and nothing written to find that out), a lease a clone is
-/// still holding, a marker that could not be asked about, and the lease of a clone that
-/// finished - which is a clone, not something a rerun may take back.
+/// `Ok(None)` is every other answer there is: no `.arche`, a directory nobody is cloning (no
+/// lease to take, and nothing written to find that out), a lease a clone is still holding, a
+/// marker that could not be asked about, a directory an initialisation is filling right now, and
+/// the lease of a clone that finished - which is a clone, not something a rerun may take back.
 ///
 /// The answer is about a clone, so it only holds while the marker does: a directory that
 /// was adopted after the kill - an `arche init` that filled it, a command that opened it
@@ -444,28 +485,44 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
 /// on the strength of a marker that outlived its clone would delete a repository somebody
 /// has been working in.
 ///
-/// The lease returned here is the caller's claim on the directory: it is free, so the
-/// clone that left it is gone, and the rerun is the one asked for. Holding it keeps the
-/// next clone out while the directory is taken back.
-pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLease>> {
-    let path = dir.join(CLONE_LEASE);
-    if !dir.is_dir() || !path.is_file() {
+/// What comes back is a claim on the directory and not the marker alone ([`CloneLeftover`]): the
+/// marker says no clone is filling the directory, and `init.lock` says no initialisation is, so
+/// both are taken - and the second is the one an initialisation takes a directory with. A directory
+/// that `arche init` took over from a killed clone carries a free marker for as long as that build
+/// runs, which is why the marker on its own is not the answer this call hands over.
+pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
+    let marker_name = dir.join(CLONE_LEASE);
+    if !dir.is_dir() || !marker_name.is_file() {
         return Ok(None);
     }
     // Read before the lease is taken: taking it over makes the file the marker of the clone
     // taking it, and a marker that names a finished clone is left exactly as it is - the
     // second look at this directory has to get the same answer.
-    if says_finished(&path) {
+    if says_finished(&marker_name) {
         return Ok(None);
     }
-    match CloneLease::take(dir)? {
-        // The clone that took this lease is this caller's own.
-        Take::Taken(lease) => Ok(Some(lease)),
+    // The marker first, because it is the take that can be given up: a marker taken and dropped is
+    // the free marker this call found, while a claim taken and dropped takes its name with it - and
+    // a directory a build was killed in before it published its tables is a claim only while that
+    // name is there ([`occupancy`]).
+    let marker = match CloneLease::take(dir)? {
+        Take::Taken(marker) => marker,
         // A clone is running right now, or the marker could not be asked about: neither is a
         // leftover this call may hand back, and a caller that is not handed one answers
         // `already exists` about a directory it may not take back.
-        Take::HeldByAnotherHolder | Take::CouldNotAsk => Ok(None),
-    }
+        Take::HeldByAnotherHolder | Take::CouldNotAsk => return Ok(None),
+    };
+    // The claim, taken the way an initialisation takes a directory over ([`Initialisation::claim`]):
+    // whoever holds this name fills the directory, and the other one is refused instead of
+    // emptying what it is building.
+    let claim = match Lease::take_said_apart(&dir.join(INITIALISATION_LEASE), &dir.join("tmp"))? {
+        Take::Taken(claim) => claim,
+        // An initialisation is filling the directory right now - it took this clone's directory
+        // over, marker and all - and a claim that could not be asked about is not a directory this
+        // call may take back either.
+        Take::HeldByAnotherHolder | Take::CouldNotAsk => return Ok(None),
+    };
+    Ok(Some(CloneLeftover { claim, marker }))
 }
 
 /// Whether the marker at `path` names a clone that finished.
@@ -556,6 +613,76 @@ mod tests {
         assert!(
             clone_leftover(&dir).unwrap().is_some(),
             "a killed clone was not read as a leftover"
+        );
+    }
+
+    /// A marker nobody holds does not make a directory a killed clone's leftover: an
+    /// initialisation that took the directory over after the kill holds its claim, and that build
+    /// runs with the marker exactly as free as the kill left it (`fill` takes the marker down, but
+    /// only once it is inside the build). Reading the marker alone answered "leftover" about a
+    /// directory that was being filled right then, and the one consumer of that answer removes the
+    /// `.arche` it is handed.
+    ///
+    /// What a takeover comes back with is the directory's claim ([`CloneLeftover`]), so the
+    /// directory is nobody else's while it is emptied: an initialisation that starts there in
+    /// between is answered [`ClaimOfADirectory::HeldByAnotherInitialisation`], which is the answer
+    /// the build filling it gives as well.
+    #[test]
+    fn a_directory_an_initialisation_is_filling_is_not_a_leftover() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let dir = root.join(ARCHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        // What a kill leaves, and the claim of the build that took the directory over since.
+        let marker = dir.join(CLONE_LEASE);
+        fs::write(&marker, b"").unwrap();
+        let filling = Lease::take(&dir.join(INITIALISATION_LEASE), &dir.join("tmp"))
+            .unwrap()
+            .expect("the claim of a fresh directory was held");
+        assert!(
+            clone_leftover(&dir).unwrap().is_none(),
+            "the directory an initialisation is filling was handed to a clone as its leftover"
+        );
+        assert!(
+            marker.is_file(),
+            "the marker of a directory this call may not take back was taken away"
+        );
+
+        // The claim goes the way a kill leaves it - free, with its name still there - and the
+        // marker says what it said before: the leftover the next clone asks about.
+        drop(filling);
+        fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+        let leftover = clone_leftover(&dir)
+            .unwrap()
+            .expect("the leftover of a killed clone was not handed over");
+        assert!(
+            matches!(
+                Initialisation::claim(root).unwrap(),
+                ClaimOfADirectory::HeldByAnotherInitialisation
+            ),
+            "an initialisation took the directory a clone's leftover was being taken back in"
+        );
+        assert!(
+            dir.join(INITIALISATION_LEASE).is_file(),
+            "the claim of a clone's leftover was taken away from it"
+        );
+        // Given back, the directory is fillable again: the claim the takeover held goes with it,
+        // and the marker - a clone's, not the directory's - stays for the clone that comes next.
+        drop(leftover);
+        assert!(
+            !dir.join(INITIALISATION_LEASE).exists(),
+            "the claim of a takeover that was given back outlived it"
+        );
+        assert!(
+            marker.is_file(),
+            "a takeover that was given back took the marker with it"
+        );
+        assert!(
+            matches!(
+                Initialisation::claim(root).unwrap(),
+                ClaimOfADirectory::Taken(_)
+            ),
+            "the directory was not fillable once the leftover was given back"
         );
     }
 
@@ -1155,6 +1282,212 @@ mod tests {
                 break;
             }
             taken += 1;
+        }
+        racers.finish().report();
+    }
+
+    /// What a clone reading a directory as its killed predecessor's leftover observed: what the
+    /// directory's claim said about its holder as this ask found it, and what [`clone_leftover`]
+    /// answered.
+    struct AskOfALeftover {
+        /// The claim as this ask found it.
+        claim: LeaseState,
+        /// Whether the directory was handed over as a leftover. The takeover is dropped with this
+        /// value, so an ask that took one gives the directory back before its round ends.
+        handed_over: bool,
+    }
+
+    impl AskOfALeftover {
+        /// Ask as a clone's rerun does: read the claim, then ask whether the directory is a
+        /// leftover, in that order and in one call.
+        fn ask(dir: &Path) -> Result<Self> {
+            let claim = Lease::state(&dir.join(INITIALISATION_LEASE));
+            Ok(Self {
+                claim,
+                handed_over: clone_leftover(dir)?.is_some(),
+            })
+        }
+
+        /// What this observation is worth: whether it was an ask about the claim the test held, an
+        /// ask about nothing, an ask that could not be made, or the rule this race is about seen
+        /// broken.
+        ///
+        /// The rule is one direction: a directory whose claim has a holder is somebody's build, and
+        /// an answer that hands it over as a leftover is a removal of what that build is writing.
+        /// The other direction - nobody holding the claim, and the directory handed over - is the
+        /// leftover the call is for; it is an ask about no round's hold, and counts as nothing. The
+        /// ask that saw the rule broken reports it rather than counting itself as the coverage that
+        /// says the two sides met.
+        fn said(&self) -> Result<Asked> {
+            match (self.claim, self.handed_over) {
+                // The claim could not be asked about: neither a rule broken nor an ask about
+                // anything, and the reader of the report is sent to the directory rather than here.
+                (LeaseState::Unknown, _) => Ok(Asked::CouldNotAsk(
+                    "the claim of an initialisation could not be asked about".to_string(),
+                )),
+                // A directory an initialisation is filling, handed to a clone as its leftover: the
+                // removal the answer is for deletes the `.arche` that initialisation is building.
+                (LeaseState::Held, true) => Err(anyhow::anyhow!(
+                    "the directory of a live initialisation was handed to a clone as its leftover"
+                )),
+                // The claim held as this ask looked, and nothing handed over: the answer a clone is
+                // given about a directory somebody is filling, and the one this race counts.
+                (LeaseState::Held, false) => Ok(Asked::AboutTheHold),
+                // Nothing to ask about: this round's claim was not taken yet, or no directory is
+                // there to ask about - and a takeover of a directory nobody holds is what this
+                // call is for, not evidence about a round.
+                (_, _) => Ok(Asked::Nothing),
+            }
+        }
+    }
+
+    /// What a clone's rerun asks of the directory it is about to build in: is this the leftover of
+    /// a killed clone, or somebody's build? The two reads are one observation
+    /// ([`AskOfALeftover`]), and what it is worth is [`AskOfALeftover::said`].
+    fn a_clone_reading_the_directory_as_its_leftover(dir: &Path) -> Result<Asked> {
+        let observed = match AskOfALeftover::ask(dir) {
+            Ok(observed) => observed,
+            // The directory could not be looked at or written at all: not a rule seen broken.
+            Err(error) => return Ok(Asked::CouldNotAsk(format!("{error:#}"))),
+        };
+        observed.said()
+    }
+
+    /// The question of a clone reading a directory as its leftover, asked of a directory instead of
+    /// a race: the answers it has to tell apart, and the one it reports rather than counts.
+    /// Counting the ask that had nothing to ask about - or swallowing the takeover of a directory an
+    /// initialisation is filling - makes this test fail, which is what keeps the race's coverage
+    /// evidence from being a claim nothing checks.
+    #[test]
+    fn the_question_of_a_clone_reading_a_leftover_says_what_it_asked_about() {
+        let error = AskOfALeftover {
+            claim: LeaseState::Held,
+            handed_over: true,
+        }
+        .said()
+        .expect_err("a directory an initialisation is filling was reported as coverage");
+        assert!(
+            format!("{error:#}").contains("handed to a clone as its leftover"),
+            "the ask failed for another reason: {error:#}"
+        );
+        assert_eq!(
+            AskOfALeftover {
+                claim: LeaseState::Held,
+                handed_over: false,
+            }
+            .said()
+            .unwrap(),
+            Asked::AboutTheHold,
+            "an ask that was refused a directory somebody is filling was not counted as one about it"
+        );
+        assert_eq!(
+            AskOfALeftover {
+                claim: LeaseState::Free,
+                handed_over: true,
+            }
+            .said()
+            .unwrap(),
+            Asked::Nothing,
+            "a takeover of a directory nobody holds was counted as an ask about a held claim"
+        );
+        assert_eq!(
+            AskOfALeftover {
+                claim: LeaseState::Unknown,
+                handed_over: false,
+            }
+            .said()
+            .unwrap(),
+            Asked::CouldNotAsk(
+                "the claim of an initialisation could not be asked about".to_string()
+            ),
+            "a claim that could not be asked about was reported as a rule that was seen broken"
+        );
+    }
+
+    /// A directory's claim is what says somebody is filling it, so it is what a clone's leftover has
+    /// to be taken back with: the marker a killed clone leaves is free for as long as the build that
+    /// took the directory over runs, and a [`clone_leftover`] that answered on the marker alone
+    /// handed that directory to a removal - the build went on writing into an `.arche` that was
+    /// being emptied, and the claim its owner held was deleted by the same removal.
+    ///
+    /// Each round claims a directory of its own: giving a claim back removes the directory, and a
+    /// directory that comes back carries a new `tmp/leases.lock`, so a shared one would let the two
+    /// sides publish on behalf of two different lock files.
+    ///
+    /// The two sides are serialised by that lock - both take the directory's claim under it - so the
+    /// regression this race fails on is a takeover that reads the marker and never takes the claim.
+    /// The evidence that they met is a competitor's call made while this thread said the claim was
+    /// what its round held ([`Racers::round`]), and the round is given back by `Round::end`: a
+    /// takeover one competitor reads is dropped with the observation that read it, so "the claim was
+    /// held" and "the directory was handed over as a leftover" are two observations of one round
+    /// ([`a_clone_reading_the_directory_as_its_leftover`]).
+    #[test]
+    fn a_directory_being_filled_is_never_read_as_a_leftover() {
+        let temp = TempDir::new().unwrap();
+        let rounds = 200;
+        let contenders = 3;
+        let mut racers = Racers::new();
+        for _ in 0..contenders {
+            racers.spawn(
+                "a clone reading a directory as its leftover",
+                a_clone_reading_the_directory_as_its_leftover,
+            );
+        }
+        racers.start();
+        // The overlap is what this test is for: every round's claim is held until a competitor has
+        // asked about it, so a run which scheduled the two sides apart fails as "not covered" at the
+        // round it missed instead of passing without ever having raced anything.
+        let waited_for = Duration::from_secs(5);
+        for round in 0..rounds {
+            let root = temp.path().join(format!("round-{round}"));
+            let dir = root.join(ARCHE_DIR);
+            fs::create_dir_all(&dir).unwrap();
+            // What a kill between a clone's claim and its build leaves: the marker, with nobody
+            // holding it, in the directory this round's build fills.
+            fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+            let name = dir.join(INITIALISATION_LEASE);
+            // The claim this round is about, taken before the round is published: a round is the
+            // window in which this thread holds the claim, and an ask about it is evidence only
+            // while it is in force, so a round published for a claim that is not taken yet would
+            // stand for a hold the test does not have - a competitor that took the claim first is
+            // why the take is retried here rather than inside the round.
+            let mut attempts = 0;
+            let claim = loop {
+                attempts += 1;
+                assert!(
+                    attempts <= 10_000,
+                    "no claim got past the competitors in round {round}"
+                );
+                match Lease::take_said_apart(&name, &dir.join("tmp")) {
+                    Ok(Take::Taken(claim)) => break claim,
+                    // A competitor holds the claim: the answer a second take is given while it is
+                    // held, and the one case this loop retries.
+                    Ok(Take::HeldByAnotherHolder) => continue,
+                    // A claim that could not be asked about is no competitor - the take says so
+                    // itself ([`Take`]) - and reporting it as one would send the reader of this
+                    // failure at the scheduler instead of at the directory.
+                    Ok(Take::CouldNotAsk) => panic!(
+                        "the claim at {} could not be asked about, so no take of round {round} was \
+                     refused by a competitor",
+                        name.display()
+                    ),
+                    Err(error) => panic!("taking a free claim failed: {error:#}"),
+                }
+            };
+            // The round this test is about, published once the claim is this thread's: every ask
+            // counted for it is one about a claim the test holds.
+            let held_by_round = racers.round(&dir);
+            let covered = held_by_round.wait_for_a_covered_ask(waited_for);
+            // Read while this round is still in force, so this is the state the asks of this round
+            // saw: a claim handed out again leaves the name of the claim this thread holds
+            // elsewhere.
+            assert_a_held_name_is_never_read_as_gone(&name, "a claim");
+            // The claim is given back inside the end of the round: an ask counted there was one
+            // about a claim this thread still had.
+            held_by_round.end(|| drop(claim));
+            if !covered {
+                break;
+            }
         }
         racers.finish().report();
     }
