@@ -304,8 +304,6 @@ pub(crate) fn discard(dir: &Path, id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-    use std::thread;
     use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
@@ -321,75 +319,82 @@ mod tests {
     /// The sweep's own answer is a count, and a count of nothing says nothing: a directory in
     /// which every lease is held and a directory this pass could not read both answer 0, so "0
     /// collected" is not evidence that a sweep had something to ask about. What is evidence is
-    /// the session the test published as live while [`Racers::hold`] held it: a sweep that found
-    /// its lease name and left the pair alone is the ask this race counts, one that arrived
-    /// before the take published the name has nothing to ask about, and one that collected the
-    /// pair is the rule this test is about broken - reported, not counted.
+    /// the name the round of this test published as its own: a sweep that found that name and
+    /// left its pair alone is the ask this race counts, one that arrived before the take
+    /// published the name has nothing to ask about, and one that collected the pair is the rule
+    /// this test is about broken - reported, not counted.
     ///
-    /// A function of the directory rather than a closure inside the race below, because the half
-    /// of the coverage evidence the harness cannot see is this one: asked of a directory it is a
-    /// test of its own (`the_question_of_a_sweep_says_what_it_asked_about`), one that fails when
-    /// it stops telling "nothing to ask about" from "a sweep collected the pair of a live
-    /// session".
-    fn a_sweep_while_a_session_is_live(dir: &Path, live: &Mutex<Option<String>>) -> Result<Asked> {
-        let Some(id) = live
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    /// A function of that name rather than a closure inside the race below, because the half of
+    /// the coverage evidence the harness cannot see is this one: asked of a name, and of what the
+    /// round published, it is a test of its own
+    /// (`the_question_of_a_sweep_says_what_it_asked_about`), one that fails when it stops
+    /// telling "nothing to ask about" from "a sweep collected the pair of a live session". The
+    /// area and the directory the sweep runs over are named from the same name
+    /// ([`incoming_lease_path`]), so the round's one publication is the whole of what this ask
+    /// is given.
+    fn a_sweep_while_a_session_is_live(name: &Path) -> Result<Asked> {
+        let (Some(incoming), Some(dir)) = (name.parent(), name.parent().and_then(Path::parent))
         else {
-            // No round is live: nothing to ask about.
-            thread::yield_now();
-            return Ok(Asked::Nothing);
+            return Ok(Asked::CouldNotAsk(format!(
+                "{} names no session",
+                name.display()
+            )));
         };
-        let name = incoming_lease_path(dir, &id)?;
-        let area = incoming_path(dir, &id)?;
+        let Some(id) = name
+            .file_name()
+            .and_then(|file| file.to_str())
+            .and_then(|file| file.strip_suffix(LEASE_SUFFIX))
+        else {
+            return Ok(Asked::CouldNotAsk(format!(
+                "{} is not the lease of a session",
+                name.display()
+            )));
+        };
+        let area = incoming.join(id);
         // The name of a session appears inside its take and its area just after it, so a sweep
         // that gets here before the name is one with nothing to ask about - and it has to be
         // asked before the sweep, because collecting the name takes it away.
         let was_there = name.is_file();
         let area_was_there = area.is_dir();
         let collected = sweep(dir);
+        // The area of a session is created just after its name, so the stretch between the two is
+        // the take still running rather than a sweep having collected it.
+        let area_left_alone = !area_was_there || area.is_dir();
         // The pair, read after the sweep: a name that is still held and an area that is still
         // there are a sweep that left a live session alone. Nothing else takes them away while
-        // the round is live, so either of the two gone is this pass collecting them.
-        let left = name.is_file()
-            && Lease::state(&name) == LeaseState::Held
-            && (!area_was_there || area.is_dir());
-        match (was_there, left) {
-            (true, true) => Ok(Asked::AboutTheHold),
-            // The sweep arrived before the session published its name: this round had nothing
-            // to ask about yet, and the count of what it collected is about older leftovers.
+        // the round is live - the round is not given back until this ask has finished - so either
+        // of the two gone is this pass collecting them.
+        match (was_there, Lease::state(name)) {
+            // The sweep arrived before the session published its name: this round had nothing to
+            // ask about yet, and the count of what it collected is about older leftovers.
             (false, _) => Ok(Asked::Nothing),
-            (true, false) => Err(anyhow::anyhow!(
+            (true, LeaseState::Unknown) => Ok(Asked::CouldNotAsk(format!(
+                "the lease of a live session could not be asked about ({})",
+                name.display()
+            ))),
+            (true, LeaseState::Held) if area_left_alone => Ok(Asked::AboutTheHold),
+            (true, _) => Err(anyhow::anyhow!(
                 "a sweep collected the lease and area of a live session ({id}; {collected} collected)"
             )),
         }
     }
 
-    /// The sweep's half of the coverage evidence, asked of a directory instead of the race: the
-    /// ask that had nothing to ask about, the one that found a live session and left it, and the
-    /// one that collected it. Counting the empty pass - or letting a sweep that collected the
-    /// pair of a live session count as coverage - makes this test fail, which is what keeps the
-    /// race's coverage evidence from being a claim nothing checks.
+    /// The sweep's half of the coverage evidence, asked of a name instead of the race: the ask
+    /// that had nothing to ask about, the one that found a live session and left it, and the one
+    /// that collected it. Counting the empty pass - or letting a sweep that collected the pair of
+    /// a live session count as coverage - makes this test fail, which is what keeps the race's
+    /// coverage evidence from being a claim nothing checks.
     #[test]
     fn the_question_of_a_sweep_says_what_it_asked_about() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
-        let live: Mutex<Option<String>> = Mutex::new(None);
-
-        // No session is live: a sweep run then has nothing to ask about.
-        assert_eq!(
-            a_sweep_while_a_session_is_live(&dir, &live).unwrap(),
-            Asked::Nothing,
-            "a sweep run with no live session was counted as an ask about one"
-        );
-
         let id = unique_session_id(TRANSFER_SESSION_PREFIX);
-        *live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
-        // The round is live, but its take has not published the name yet: the sweep has nothing
-        // to ask about either.
+        let name = incoming_lease_path(&dir, &id).unwrap();
+
+        // The round is live but its take has not published the name yet: the sweep has nothing
+        // to ask about.
         assert_eq!(
-            a_sweep_while_a_session_is_live(&dir, &live).unwrap(),
+            a_sweep_while_a_session_is_live(&name).unwrap(),
             Asked::Nothing,
             "a sweep that ran before the name was published was counted as an ask about a session"
         );
@@ -398,7 +403,7 @@ mod tests {
             .unwrap()
             .expect("a name of this process's own was not leased");
         assert_eq!(
-            a_sweep_while_a_session_is_live(&dir, &live).unwrap(),
+            a_sweep_while_a_session_is_live(&name).unwrap(),
             Asked::AboutTheHold,
             "a sweep that left the pair of a live session alone was not counted as an ask about it"
         );
@@ -407,12 +412,12 @@ mod tests {
         // nobody holds is what a sweep reads as a session that is gone, which is what the pair
         // of a live session looks like the moment its name is published before its lock.
         drop(lease);
-        fs::write(incoming_lease_path(&dir, &id).unwrap(), b"").unwrap();
+        fs::write(&name, b"").unwrap();
         assert!(
             incoming_path(&dir, &id).unwrap().is_dir(),
             "the area of the session was already gone"
         );
-        let error = a_sweep_while_a_session_is_live(&dir, &live).expect_err(
+        let error = a_sweep_while_a_session_is_live(&name).expect_err(
             "a sweep that collected the pair of a live session was reported as coverage",
         );
         assert!(
@@ -438,52 +443,35 @@ mod tests {
     ///
     /// The window is inside a taker, so no assertion made after the taker returns can see it:
     /// what it takes is a sweep running while the session holds its lease. The lease of every
-    /// round is therefore held until a whole sweep has run inside that hold, and whether one did
-    /// is the harness's answer ([`Racers::hold`]) like the rest of the report: a run in which the
+    /// round is therefore held until a whole sweep has run inside that round, and whether one did
+    /// is the harness's answer ([`Racers::round`]) like the rest of the report: a run in which the
     /// two sides never overlapped fails as "not covered" instead of passing over rounds that
-    /// swept nothing. Which session a round is about is published for the ask
-    /// ([`a_sweep_while_a_session_is_live`]), and the round is given back under a gate the sweep
-    /// runs under: neither the name nor the area of a live session is taken away in the middle of
-    /// the sweep that asks about them.
+    /// swept nothing. Which session a round is about is published for the ask as the name of its
+    /// lease ([`a_sweep_while_a_session_is_live`]), and the round is given back by
+    /// `Round::end`: neither the name nor the area of a live session is taken away in the middle
+    /// of the sweep that asks about them.
     #[test]
     fn a_sweep_never_collects_the_area_of_a_live_session() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
         let rounds = 400;
-        let live = Arc::new(Mutex::new(None::<String>));
-        let gate = Arc::new(Mutex::new(()));
         let mut racers = Racers::new();
-        {
-            let dir = dir.clone();
-            let live = Arc::clone(&live);
-            let gate = Arc::clone(&gate);
-            racers.spawn("a sweep", move || {
-                // The sweep is the ask: it reads every lease name in the directory, and the
-                // session's is one of them for as long as this test holds it ([`Asked`]).
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                a_sweep_while_a_session_is_live(&dir, &live)
-            });
-        }
+        racers.spawn("a sweep", a_sweep_while_a_session_is_live);
         racers.start();
         // The overlap is what this test is for: every round's lease is held until a sweep has
-        // run from end to end inside that hold, so a run which scheduled the two sides apart
-        // fails as "not covered" below instead of passing over rounds that swept nothing. One
-        // bound for the whole test: a run that never overlaps waits it once, not per round.
+        // run inside that round, so a run which scheduled the two sides apart fails as "not
+        // covered" below instead of passing over rounds that swept nothing. One bound for the
+        // whole test: a run that never overlaps waits it once, not per round.
         let deadline = Instant::now() + Duration::from_millis(500);
         for _ in 1..=rounds {
             let id = unique_session_id(TRANSFER_SESSION_PREFIX);
-            {
-                // The round this test is about, published for the ask under the gate it runs
-                // under: before the take, so a sweep can arrive while the name is being
-                // published - the window this test is for.
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                *live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
-            }
+            let name = incoming_lease_path(&dir, &id).unwrap();
+            // The round this test is about, published for the ask before the take, so a sweep can
+            // arrive while the name is being published - the window this test is for.
+            let held_by_round = racers.round(&name);
             let lease = try_lease(&dir, &id)
                 .unwrap()
                 .expect("a name of this process's own was not leased");
-            let hold = racers.hold();
-            let name = incoming_lease_path(&dir, &id).unwrap();
             racers.wait_for_a_covered_ask(deadline);
             // Read after the covered ask, so this is the state the sweep that counted as
             // coverage left.
@@ -500,14 +488,9 @@ mod tests {
                 incoming_path(&dir, &id).unwrap().is_dir(),
                 "a sweep collected the area of a live session"
             );
-            drop(hold);
-            {
-                // The session is given back under the gate, and the round with it: an ask
-                // counted inside the hold was one about a session this thread still held.
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                *live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                drop(lease);
-            }
+            // The session is given back inside the end of the round: an ask counted there was
+            // one about a session this thread still held.
+            held_by_round.end(|| drop(lease));
         }
         racers.finish().report();
     }

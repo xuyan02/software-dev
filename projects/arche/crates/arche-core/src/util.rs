@@ -603,8 +603,8 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -642,7 +642,9 @@ mod tests {
     /// run from before a round's take publishes the name - so the ask is about nothing, and
     /// counting it would credit the race with an ask that asserted nothing. A name that is there
     /// and nobody holds is the rule the race is about broken, and the ask that saw it says so
-    /// instead of counting itself as coverage.
+    /// instead of counting itself as coverage. A name that cannot be asked about at all is
+    /// neither: the reader says so ([`Asked::CouldNotAsk`]) rather than calling the directory's
+    /// refusal a rule that was seen broken.
     ///
     /// A function of the name rather than a closure inside the race for that reason: what an ask
     /// was about is a claim about the implementation, so it is asked where it can be asked
@@ -659,9 +661,10 @@ mod tests {
             LeaseState::Free => {
                 bail!("the name of a live holder was read as a name nobody holds")
             }
-            LeaseState::Unknown => {
-                bail!("the name of a live holder could not be asked about")
-            }
+            LeaseState::Unknown => Ok(Asked::CouldNotAsk(format!(
+                "the name of a live holder could not be asked about ({})",
+                path.display()
+            ))),
         }
     }
 
@@ -720,11 +723,11 @@ mod tests {
     /// The window is between two steps inside a taker, so no assertion made after the taker
     /// returns can see it: what it takes is a reader asking throughout the publication. A name
     /// that its holder takes down and the next take publishes again is what a reader cannot
-    /// tell apart from that window, so the name goes only while this test's gate is held, and
-    /// an ask is made under the same gate. Whether the two sides ever met is the harness's to
-    /// say ([`Racers::hold`]) from two halves: a reader says whether it had a name to ask about
-    /// at all ([`a_reader_of_a_lease_name`]), the harness whether one hold was in force for its
-    /// whole ask.
+    /// tell apart from that window, so the name of a round is given back inside `Round::end`,
+    /// which the asks of that round run outside of. Whether the two sides ever met is the
+    /// harness's to say (`crate::race::Rounds`): a reader says what it had to ask about
+    /// ([`a_reader_of_a_lease_name`]), the harness whether a round of this test was in force for
+    /// its ask.
     ///
     /// The readers are run by [`Racers`], like the races of `crate::repo`: they stop with this
     /// test's own work, the panic path - the one a regression is - included, so a failing run
@@ -735,43 +738,23 @@ mod tests {
         let tmp = temp.path().join("tmp");
         let rounds = 4_000;
         let readers = 4;
-        let current = Arc::new(Mutex::new(None::<PathBuf>));
-        let gate = Arc::new(Mutex::new(()));
         let mut racers = Racers::new();
         for _ in 0..readers {
-            let current = Arc::clone(&current);
-            let gate = Arc::clone(&gate);
-            racers.spawn("a reader of a lease name", move || {
-                let Some(path) = current
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-                else {
-                    thread::yield_now();
-                    return Ok(Asked::Nothing);
-                };
-                // The name is only taken down while this gate is held, so a name that is here
-                // in an ask is one no holder has taken down yet - which is what the two
-                // observations of [`a_reader_of_a_lease_name`] need to be about one round.
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                a_reader_of_a_lease_name(&path)
-            });
+            racers.spawn("a reader of a lease name", a_reader_of_a_lease_name);
         }
         racers.start();
         // The overlap is what this test is for: every round is held until a reader has asked
-        // about that round's name inside the hold, so a run which scheduled the two sides apart
-        // fails as "not covered" below instead of passing over rounds no reader looked at. One
-        // bound for the whole test: a run that never overlaps waits it once, not once per round.
+        // about that round's name, so a run which scheduled the two sides apart fails as "not
+        // covered" below instead of passing over rounds no reader looked at. One bound for the
+        // whole test: a run that never overlaps waits it once, not once per round.
         let deadline = Instant::now() + Duration::from_millis(500);
         for round in 0..rounds {
             let path = temp.path().join("leases").join(format!("pass-{round}"));
-            *current.lock().unwrap() = Some(path.clone());
-            // The hold is published before the take because the window this test is about is
-            // inside the take, and taken back before the name is given back: an ask the harness
-            // counts ran between two moments this thread held that name. The stretch before the
-            // name exists is inside the hold too, and the readers that get there say they asked
-            // about nothing ([`Asked`]).
-            let hold = racers.hold();
+            // The round is published before the take because the window this test is about is
+            // inside the take: an ask the harness counts ran while this thread said the name was
+            // what it held. The stretch before the name exists is inside the round too, and the
+            // readers that get there say they asked about nothing ([`Asked`]).
+            let held_by_round = racers.round(&path);
             let held = Lease::take(&path, &tmp)
                 .unwrap()
                 .unwrap_or_else(|| panic!("round {round}: the name was not free"));
@@ -779,12 +762,8 @@ mod tests {
             // Read after the covered ask, so this is the state the ask that counted as
             // coverage saw.
             a_held_name_is_still_there(&path, "a lease");
-            drop(hold);
-            {
-                // Only here does the name go, and no ask is halfway through it.
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                drop(held);
-            }
+            // The name goes inside the end of the round, and no ask is halfway through it.
+            held_by_round.end(|| drop(held));
         }
         racers.finish().report();
     }

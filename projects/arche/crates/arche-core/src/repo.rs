@@ -1289,7 +1289,7 @@ impl Repository {
         // of taking the branches, commits, index and worktree built since the kill with it.
         // The clone's own opens happen while it holds that lease, and a running clone's
         // marker is left alone. Best effort: see `lifecycle::forget_clone_leftover`.
-        let _ = crate::lifecycle::forget_clone_leftover(&dir);
+        crate::lifecycle::forget_clone_leftover(&dir);
         let tmp = dir.join("tmp");
         let records = Arc::new(records::Operation::new(&dir));
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();
