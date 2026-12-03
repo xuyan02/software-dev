@@ -269,6 +269,31 @@ impl std::error::Error for SessionFull {}
 /// How many push sessions one server process keeps open at the same time.
 pub(crate) const MAX_PUSH_SESSIONS: usize = 256;
 
+/// The answer to an upload that asked for a session while the process already stages
+/// [`MAX_PUSH_SESSIONS`] of them.
+///
+/// It is a type of its own because the answer is decided by it: the table being full is a
+/// state of this process and not a mistake in the request - the request carries no name and
+/// nothing else that could be wrong, and the state ends by itself when an upload is
+/// published or given up after [`PUSH_SESSION_IDLE`]. A client that reads it as "your
+/// request is wrong" would never come back, so HTTP answers it "not now, try again"
+/// (`503 Service Unavailable`) rather than `400`, and not `500` either - this server is
+/// working, it is serving what it may stage.
+#[derive(Debug)]
+pub(crate) struct TooManySessions;
+
+impl std::fmt::Display for TooManySessions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "too many push sessions: this server stages at most {MAX_PUSH_SESSIONS} uploads at \
+             once, and one is given back when an upload is published or goes idle; try again"
+        )
+    }
+}
+
+impl std::error::Error for TooManySessions {}
+
 /// How long a push session may stay idle before the server gives it up.
 ///
 /// A client that stops sending without ever publishing leaves its records in the
@@ -442,6 +467,11 @@ impl PushSessions {
     ///
     /// Sessions past their deadline are given up here too, and the areas they hold are
     /// removed after the registry's lock is released ([`Self::expire`]).
+    ///
+    /// An upload that arrives while [`MAX_PUSH_SESSIONS`] are already staged is answered
+    /// [`TooManySessions`]: the table is full now and the state ends when one of them is
+    /// published or goes idle, so the answer a transport gives is "try again", not "your
+    /// request is wrong".
     pub(crate) fn open(&self, repo: &Repository) -> Result<String> {
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
@@ -523,12 +553,16 @@ impl PushSessions {
     /// Open a session and register it under the name it gave its own area.
     ///
     /// The caller holds the registry's lock.
+    ///
+    /// A full table is [`TooManySessions`] and not a plain message, so the transport can
+    /// answer it as the state it is - "busy, try again" - instead of blaming the request
+    /// that happened to arrive while the table was full.
     fn open_into(
         sessions: &mut HashMap<SessionKey, Arc<PushSession>>,
         repo: &Repository,
     ) -> Result<String> {
         if sessions.len() >= MAX_PUSH_SESSIONS {
-            bail!("too many push sessions");
+            return Err(TooManySessions.into());
         }
         let session = PushSession::open(repo)?;
         let name = session.area().to_owned();

@@ -124,6 +124,67 @@ fn push_session(address: SocketAddr) -> String {
     String::from_utf8(body).expect("a session name is text")
 }
 
+/// An upper bound on the sessions one server stages at once: the step of the test below that
+/// opens sessions until one is refused only needs a number no server passes, so the table's
+/// own `MAX_PUSH_SESSIONS` stays the number that is enforced.
+const MAX_SESSIONS_THE_TABLE_MAY_HOLD: usize = 4096;
+
+/// The session table is the server's capacity, not the request's mistake: an upload that
+/// arrives while `MAX_PUSH_SESSIONS` are already staged is answered `503 Service
+/// Unavailable` - "busy, try again" - rather than `400`, which says "your request is wrong"
+/// to a client that then never retries, or `500`, which says this server is broken. The
+/// rows are given back when an upload is published or goes idle, so the same request
+/// succeeds later.
+#[test]
+fn a_full_session_table_is_answered_as_busy() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+    // Open sessions until the table refuses one: what is being read is the answer to that
+    // refusal, not the number the table happens to hold.
+    let mut refusal = None;
+    for _ in 0..(MAX_SESSIONS_THE_TABLE_MAY_HOLD + 1) {
+        let (status, body) = request_with_body(address, "POST", "/project/push-session", b"");
+        if status != 200 {
+            refusal = Some((status, String::from_utf8_lossy(&body).into_owned()));
+            break;
+        }
+    }
+    let (status, body) = refusal.expect("the server opened push sessions without a bound");
+    assert_eq!(
+        status, 503,
+        "a full session table was answered {status}: {body}"
+    );
+    assert!(
+        body.contains("too many push sessions"),
+        "the answer does not say what the server is full of: {body}"
+    );
+}
+
+/// A session the server cannot open is the server's own failure: nothing in the request is
+/// the client's (the session and its area are the server's), so a staging area or a lease
+/// that cannot be written is answered `500` - the same answer the same `PushSession::open`
+/// failure gets on `POST /push` - and not `400`.
+#[test]
+fn a_session_the_server_cannot_open_is_a_server_error() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    // The staging areas and their leases live in `incoming/`, one entry per session: a file
+    // there can hold neither, so naming a session fails the way a full or unwritable disk
+    // would.
+    let incoming = repo.dir().join("incoming");
+    let _ = fs::remove_dir_all(&incoming);
+    fs::write(&incoming, b"not a directory").unwrap();
+    let address = serve(&root);
+    let (status, body) = request_with_body(address, "POST", "/project/push-session", b"");
+    assert_eq!(
+        status,
+        500,
+        "a session the server could not open was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
 /// A ref update that moves a protected branch is refused unless the request carries the
 /// admin token - and the refusal is the same rule a stdio session is judged by, because
 /// both transports reach it through the shared push commit.

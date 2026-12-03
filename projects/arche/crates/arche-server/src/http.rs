@@ -23,7 +23,7 @@ use crate::answers::{
 use crate::body::{Body, BodyBudget, BodyReservation, MAX_IN_FLIGHT_BODIES, RequestBody};
 use crate::options::ServerOptions;
 use crate::push::{Push, PushPolicy, RefUpdates, push_answer, push_updates, stage_bundle};
-use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp};
+use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp, TooManySessions};
 
 /// Most a request's header block may occupy.
 ///
@@ -140,10 +140,11 @@ impl Connections {
 
     /// Count one connection, or answer `None` when the server is already at its limit.
     ///
-    /// A limit of zero is read as "serve nothing" rather than as "no limit": a bound that
-    /// does not bound is the state this exists to rule out. The count may pass the limit
-    /// for an instant - two threads counting at once - and is put back before the
-    /// connection is refused.
+    /// The limit is at least one, which the server checks before it starts
+    /// ([`ServerOptions::validate`]): a bound of zero would serve nothing while looking
+    /// like a busy server, so it is refused as a configuration rather than accepted as a
+    /// policy. The count may pass the limit for an instant - two threads counting at once -
+    /// and is put back before the connection is refused.
     pub(crate) fn enter(self: &Arc<Self>) -> Option<ConnectionGuard> {
         let live = self.live.fetch_add(1, Ordering::AcqRel) + 1;
         if live > self.max {
@@ -751,9 +752,13 @@ pub(crate) fn route(
                     // the session is opened here, its area is named and leased by the
                     // server, and this answer carries the name every later request of that
                     // upload is addressed by.
+                    // The name is the server's, so nothing this can fail on is the
+                    // request's: the answer says which of the two it was
+                    // ([`session_answer`]), which is what lets a client tell "busy" from
+                    // "this server cannot stage anything right now".
                     match context.sessions.open(&repo) {
                         Ok(name) => Ok(("200 OK", name.into_bytes())),
-                        Err(error) => Ok(("400 Bad Request", format!("{error:#}").into_bytes())),
+                        Err(error) => Ok(session_answer(&error)),
                     }
                 }
                 ("POST", "push") => {
@@ -907,6 +912,29 @@ pub(crate) fn push_id(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The answer to a request that asked for a push session.
+///
+/// Nothing an open can fail on belongs to the request: the client brings no name and no
+/// content - the server names the session and leases the area ([`PushSessions::open`]) - so
+/// `400`, which says "your request was wrong", is never the right answer here, and the two
+/// failures are told apart by the error and not by its text.
+///
+/// A full table ([`TooManySessions`]) is a state of this process that ends by itself when an
+/// upload is published or goes idle, so it is `503 Service Unavailable` - the same "busy,
+/// try again" a peer with no connection slot gets (see [`refuse_connection`]) - and a client
+/// that retries a moment later gets its session. Everything else is the server failing to
+/// make the area (the staging directory or its lease cannot be written, [`PushSession::open`]),
+/// which is `500 Internal Server Error`: the answer `POST /push` gives when the same
+/// `PushSession::open` fails there, through `handle`'s `Err` branch.
+pub(crate) fn session_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
+    let status = if error.downcast_ref::<TooManySessions>().is_some() {
+        "503 Service Unavailable"
+    } else {
+        "500 Internal Server Error"
+    };
+    (status, format!("{error:#}").into_bytes())
 }
 
 /// The answer to a record a push session did not take.

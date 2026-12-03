@@ -16,7 +16,9 @@ use arche_core::protocol::validate_branch_name;
 /// limit, after which no request at all is accepted. `MAX_PUSH_SESSIONS` bounds what one
 /// client can leave behind in a staging area; this bounds what it can hold of the process
 /// itself. The default is what `arche serve` gives one root; an embedder sets its own
-/// ([`ServerOptions::max_connections`]).
+/// ([`ServerOptions::max_connections`]). It has no zero value: a limit that refuses every
+/// connection would look like a busy server rather than a configured one, so
+/// [`ServerOptions::validate`] refuses it next to the timeouts.
 pub(crate) const MAX_CONNECTIONS: usize = 128;
 
 /// How long one read or write on a connection may wait, by default.
@@ -68,6 +70,10 @@ pub struct ServerOptions {
     /// How many connections the server serves at the same time
     /// (`MAX_CONNECTIONS`); a connection offered over this is answered with `503`
     /// and closed.
+    ///
+    /// It has no zero value either: a limit of zero serves nothing, so the server would
+    /// start, accept and refuse every connection with a text that blames the peer ("too
+    /// many connections"), and [`ServerOptions::validate`] refuses it instead.
     pub max_connections: usize,
     /// How long one read or write on a connection may wait before the server gives the
     /// connection up (`CONNECTION_TIMEOUT`); zero is refused by
@@ -143,18 +149,27 @@ impl ServerOptions {
     /// An empty set is a policy of its own - nothing is protected - and it is left to
     /// [`ServerOptions::protected_line`] to say so out loud.
     ///
-    /// The two timeouts are refused at zero for the same reason. A zero wait cannot be
-    /// set on a socket (`set_read_timeout` / `set_write_timeout` answer `InvalidInput`),
-    /// and a request given no time at all can never be served: the server would still
-    /// start, still accept, and fail every request with an error that blames the request
-    /// rather than the configuration. Zero is not a way of saying "no limit" here - the
-    /// timeouts are what keeps a peer from holding a thread, a connection slot and its
-    /// share of the body budget for as long as it likes, so a value that turns them off
-    /// is not one this server has.
+    /// The two timeouts are refused at zero for the same reason, and so is the connection
+    /// limit. A zero wait cannot be set on a socket (`set_read_timeout` /
+    /// `set_write_timeout` answer `InvalidInput`), and a request given no time at all can
+    /// never be served: the server would still start, still accept, and fail every request
+    /// with an error that blames the request rather than the configuration. Zero is not a
+    /// way of saying "no limit" here - the timeouts are what keeps a peer from holding a
+    /// thread, a connection slot and its share of the body budget for as long as it likes,
+    /// so a value that turns them off is not one this server has. `max_connections == 0`
+    /// has the same shape: every connection would be refused with `503 too many
+    /// connections`, which reads as a busy server rather than as a server that was told to
+    /// serve nobody, and "0 means unlimited" is the other reading it could be taken as.
+    /// Neither reading is one this server has, so the value is refused where it is set.
     pub fn validate(&self) -> Result<()> {
         for branch in &self.protected {
             validate_branch_name(branch)
                 .with_context(|| format!("invalid protected branch name {branch:?}"))?;
+        }
+        if self.max_connections == 0 {
+            bail!(
+                "max_connections must be at least one: a server with no connections serves nothing, and every peer would be refused as if the server were busy"
+            );
         }
         if self.io_timeout.is_zero() {
             bail!(

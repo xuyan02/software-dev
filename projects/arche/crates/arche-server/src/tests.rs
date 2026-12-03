@@ -351,6 +351,43 @@ fn a_timeout_that_cannot_take_effect_is_refused() {
     );
 }
 
+/// A connection limit of zero is the same kind of value as a zero timeout: it is not a
+/// policy ("no limit", which some configuration conventions read `0` as) but a server that
+/// serves nothing. `Connections::enter` refuses every connection at `0`, so the server
+/// would print its listening line, accept, and answer every peer `503 too many
+/// connections` - a text that blames the server's load and not the value that was set.
+/// It is refused where it is configured, naming the option, before the loop starts.
+#[test]
+fn a_connection_limit_that_serves_nothing_is_refused() {
+    let no_connections = ServerOptions::new("root").max_connections(0);
+    let error = format!("{:#}", no_connections.validate().unwrap_err());
+    assert!(
+        error.contains("max_connections"),
+        "a limit of zero connections was accepted: {error}"
+    );
+
+    // One is the smallest limit that serves something, and it stays accepted.
+    ServerOptions::new("root")
+        .max_connections(1)
+        .validate()
+        .unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let error = format!(
+        "{:#}",
+        crate::http::serve_with_listener(
+            &ServerOptions::new(temp.path()).max_connections(0),
+            listener,
+        )
+        .unwrap_err()
+    );
+    assert!(
+        error.contains("max_connections"),
+        "a server with a connection limit of zero started anyway: {error}"
+    );
+}
+
 /// An answer is bounded by the time of the request it answers, like the request itself:
 /// a peer that reads a byte inside every write window never trips the per-write timeout,
 /// so without that bound a `GET` of one large record would take as long as the peer chose
