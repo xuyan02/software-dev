@@ -346,6 +346,34 @@ fn a_push_session_is_named_by_the_server_and_not_by_the_request() {
     assert_eq!(left, 0, "a refused request left a staging area behind");
 }
 
+/// A record this server cannot read is this server's failure, not the request's: the name has
+/// already been checked to be a record path, so what is left is a loose file or a pack's index
+/// this binary cannot read - `500`, the same answer stdio gives the same failure as an `ERR`
+/// line. A name that is not a record path is the request's own mistake and stays `400`.
+#[test]
+fn a_record_this_server_cannot_read_is_a_server_error() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    // A directory where a loose record belongs: opening it succeeds and reading it does not, so
+    // this is a read failure and not a missing record - a truncated pack or a pack written by a
+    // later version fails the same way, out of `pack_index`.
+    let unreadable = "objects/dd/ee/ff";
+    fs::create_dir_all(repo.dir().join(unreadable)).unwrap();
+    let address = serve(&root);
+
+    let status = request(address, "GET", &format!("/project/files/{unreadable}"), b"");
+    assert_eq!(
+        status, 500,
+        "a record this server cannot read was answered as the request's mistake"
+    );
+
+    let status = request(address, "GET", "/project/files/etc/passwd", b"");
+    assert_eq!(
+        status, 400,
+        "a name that is not a record path was answered as this server's failure"
+    );
+}
+
 /// The per-file half of a push: the records wait in the session's staging area
 /// until the refs request publishes them, so nothing is in the record trees that
 /// a collection pass could collect while the client is still uploading.

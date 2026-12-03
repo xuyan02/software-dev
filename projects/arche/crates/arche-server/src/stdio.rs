@@ -10,9 +10,9 @@ use arche_core::pack::decode_bundle;
 use arche_core::protocol::BRANCH_NOT_FOUND;
 
 use crate::answers::{
-    CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message,
-    comments_answer, listing_answer, listing_too_large_message, record_answer, ref_listing,
-    too_large_message,
+    CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
+    answer_room_message, comments_answer, listing_answer, listing_too_large_message, record_answer,
+    ref_listing, too_large_message,
 };
 use crate::body::{Body, HeldBytes, MAX_IN_FLIGHT_ANSWERS};
 use crate::options::ServerOptions;
@@ -308,17 +308,41 @@ pub(crate) fn run_stdio(
         } else if line.starts_with("PUSH ") {
             // The name the client gives its session is not a path: the area is
             // named here, so a second client cannot stage into it. A session that
-            // is still open is given up, records and all.
-            session = Some(PushSession::open(&repo)?);
+            // is still open is given up, records and all - whether or not the new one
+            // can be made, because this command asked for a new one.
+            session = None;
+            // The area or its lease may not be writable (this server's failure), and the
+            // command line was read in full, so what this command gets is an `ERR` line and
+            // the session goes on: a client can retry `PUSH` or read what it already has.
+            match PushSession::open(&repo) {
+                Ok(open) => session = Some(open),
+                Err(error) => write_error(output, &error)?,
+            }
         } else if line == "COMMENTS" {
             // A comment store travels whole, so how large the answer is belongs to the store:
             // it is answered under the same rule HTTP's `GET comments` is
             // ([`comments_answer`]), which is why a table too large for one answer - or one
             // this session has no room for - is an `ERR` line here instead of being written
             // out because a session happens to build it in memory anyway.
-            write_comment_store(output, comments_answer(repo.export_comments()?, &answers))?;
+            //
+            // A store this server cannot read is this command's failure and not the session's
+            // end: the same failure HTTP answers `500`, and the session still serves `REFS`,
+            // `LIST` and `GET` afterwards.
+            let table = match repo.export_comments() {
+                Ok(table) => table,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
+            write_comment_store(output, comments_answer(table, &answers))?;
             output.flush()?;
         } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
+            // The declared length frames the rest of the stream, so the store is read in full
+            // before anything is decided about it - which is what lets a merge that fails be
+            // answered with an `ERR` line instead of ending the session: the stream is still
+            // in step with the client.
             let bytes = match read_declared(input, declared, Body::Comments.limit()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -326,7 +350,18 @@ pub(crate) fn run_stdio(
                     return Ok(());
                 }
             };
-            let merged = repo.import_comments(&bytes, false)?;
+            // Merging can fail on what the client sent (a table this version cannot read) or
+            // on this repository's store (a lock or a publish that cannot be written). HTTP's
+            // `PUT comments` answers both with `500` and the reason in the body; here the
+            // answer is one `ERR` line with the same reason, and the session goes on.
+            let merged = match repo.import_comments(&bytes, false) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
             write_comment_store(output, comments_answer(merged, &answers))?;
             output.flush()?;
         } else if line == "REFS" {
@@ -423,6 +458,16 @@ pub(crate) fn run_stdio(
                     output.flush()?;
                     continue;
                 }
+                // The name is not one a record is stored under: the request's own answer, in
+                // the same words HTTP's `400` carries.
+                Ok(RecordAnswer::InvalidName) => {
+                    write_error(output, &anyhow!(INVALID_RECORD_NAME))?;
+                    output.flush()?;
+                    continue;
+                }
+                // Anything else is this server failing to read what the name addresses (a loose
+                // file, a pack's index): the same failure HTTP answers `500`, said here and the
+                // session goes on serving.
                 Err(error) => {
                     write_error(output, &error)?;
                     output.flush()?;

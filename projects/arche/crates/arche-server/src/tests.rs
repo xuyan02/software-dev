@@ -490,6 +490,100 @@ fn a_record_write_outside_a_session_names_how_this_transport_opens_one() {
     );
 }
 
+/// A record this server cannot read is this server's failure, and both transports say so: the
+/// name has already been checked, so what is left is a loose file or a pack's index this binary
+/// cannot read - `500` over HTTP, one `ERR` line over stdio. Only a name that is not a record
+/// path is the request's own answer (`400`), and neither answer ends a stdio session.
+#[test]
+fn a_record_this_server_cannot_read_is_its_own_failure() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("app")).unwrap();
+    // A directory where a loose record belongs: opening it succeeds on Unix and the read does
+    // not, so this is a read failure and not a missing record, on every platform.
+    fs::create_dir_all(repo.dir().join("objects/dd/ee/ff")).unwrap();
+
+    // The route: the read failure is an error (HTTP's `500`, stdio's `ERR`), the name that is
+    // not a record path is a refusal (`400`).
+    let repositories = Repositories::new(
+        root.path().to_path_buf(),
+        Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+        Arc::from([String::from("main")]),
+    );
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let ask = |path: &'static str| Ask {
+        method: "GET",
+        path,
+        body: &[],
+        admin: true,
+        answers: &room,
+    };
+    assert!(
+        answer(&repositories, &ask("/app/files/objects/dd/ee/ff")).is_err(),
+        "a record this server cannot read was answered as the request's mistake"
+    );
+    let refused = answer(&repositories, &ask("/app/files/etc/passwd")).unwrap();
+    assert!(
+        matches!(&refused, Answer::Refused(text) if text == crate::answers::INVALID_RECORD_NAME),
+        "a name that is not a record path was not refused as one"
+    );
+
+    // The session: both failures are answered, and the next command is still served.
+    let answered = stdio_session(
+        &root.path().join("app"),
+        StdioIdentity::Admin,
+        "GET objects/dd/ee/ff\nGET etc/passwd\nSOURCE\n",
+    );
+    let lines: Vec<&str> = answered.lines().collect();
+    assert_eq!(lines.len(), 3, "{answered:?}");
+    assert!(
+        lines[0].starts_with("ERR "),
+        "a record this server cannot read had no answer: {answered:?}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("ERR {}", crate::answers::INVALID_RECORD_NAME),
+        "a name that is not a record path was answered as something else: {answered:?}"
+    );
+    assert_eq!(
+        lines[2], "OK 0",
+        "the session stopped serving after a failed read: {answered:?}"
+    );
+}
+
+/// The comment store is read and merged in the command that asks for it, so a store this server
+/// cannot read is that command's answer - one `ERR` line naming the reason, the way HTTP's `500`
+/// carries it - and not the end of the session with no frame at all.
+#[test]
+fn a_stdio_session_answers_a_comment_store_it_cannot_read() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("app")).unwrap();
+    repo.create_technical_system("app").unwrap();
+    // A store this build cannot decode: what a truncated or newer `.arche/comments` looks like.
+    fs::write(repo.dir().join("comments"), b"XXXX").unwrap();
+
+    // A table this build cannot read either, declared the way the client declares it: the
+    // length frames the rest of the stream, so the merge is the command's answer.
+    let incoming = b"CMT1\x09\x00\x00\x00\x00";
+    let mut script = format!("COMMENTS\nCOMMENTS {}\n", incoming.len()).into_bytes();
+    script.extend_from_slice(incoming);
+    script.extend_from_slice(b"SOURCE\n");
+
+    let answered = stdio_session_bytes(&root.path().join("app"), StdioIdentity::Admin, &script);
+    let answered = String::from_utf8(answered).unwrap();
+    let lines: Vec<&str> = answered.lines().collect();
+    assert_eq!(lines.len(), 3, "{answered:?}");
+    for (index, line) in lines.iter().take(2).enumerate() {
+        assert!(
+            line.starts_with("ERR "),
+            "the store a command asked about had no answer ({index}): {answered:?}"
+        );
+    }
+    assert_eq!(
+        lines[2], "OK 0",
+        "the session stopped serving after a store it could not read: {answered:?}"
+    );
+}
+
 /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
 /// and that is the transport the server used to leave unjudged, so a client that
 /// presents no admin identity must not be able to move `main` - while a session the

@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arche_core::Repository;
 use arche_core::protocol::{
     LISTING_PAGE_BYTES, decode_query_value, listing_page, valid_record_path, validate_branch_name,
@@ -168,16 +168,32 @@ pub(crate) enum RecordAnswer {
     Body(AnswerBody),
     /// This repository does not have that name.
     Missing,
+    /// The name is not one a record is stored under: the request's own mistake
+    /// ([`INVALID_RECORD_NAME`]), and nothing this server tried to read.
+    InvalidName,
     /// The record is larger than one answer may carry ([`MAX_ANSWER_BODY`]).
     TooLarge,
     /// The process is holding as much answer as it may right now.
     Busy,
 }
 
+/// The sentence a client gets for a name that is not one a record is stored under.
+///
+/// One sentence for both transports, because the answer is one: the request named something
+/// that is not a path under `.arche` (`valid_record_path`), so it is answered `400` over HTTP
+/// and with this `ERR` line over stdio. A record this server fails to *read* is a different
+/// answer and does not come from here: it is an error ([`record_answer`]), which both
+/// transports answer as this server's failure.
+pub(crate) const INVALID_RECORD_NAME: &str = "invalid record path";
+
 /// One record's bytes.
 ///
 /// The name comes from the other end, and it is the last place before it becomes a path
-/// under `.arche`: checked here, once, for both transports.
+/// under `.arche`: checked here, once, for both transports. A name that is not one a record is
+/// stored under is the request's answer ([`RecordAnswer::InvalidName`]); everything left is
+/// this server reading what the name addresses - a loose file, or a record inside a pack, with
+/// the pack's index - so a failure there is an `Err`, which is this server's failure on both
+/// transports and never the request's.
 ///
 /// A record is not one request's worth of bytes: it can be a pack, which is a record set
 /// (`Repository::read_record`), so the record is read a piece at a time and each piece is
@@ -201,7 +217,7 @@ pub(crate) fn record_with(
     bound: usize,
 ) -> Result<RecordAnswer> {
     if !valid_record_path(relative) {
-        bail!("invalid record path");
+        return Ok(RecordAnswer::InvalidName);
     }
     let mut held = answers.watch();
     let mut bytes = Vec::new();

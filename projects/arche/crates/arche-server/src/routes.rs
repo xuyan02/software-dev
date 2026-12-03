@@ -27,9 +27,9 @@ use arche_core::protocol::{decode_query_value, valid_record_path, validate_repos
 use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
 
 use crate::answers::{
-    CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message,
-    comments_answer, listing_answer, listing_query, listing_too_large_message, record_answer,
-    ref_listing, too_large_message,
+    CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
+    answer_room_message, comments_answer, listing_answer, listing_query, listing_too_large_message,
+    record_answer, ref_listing, too_large_message,
 };
 use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle};
@@ -332,14 +332,20 @@ fn about_a_repository(
                 // every push. `record_bytes` serves a packed record through that same path;
                 // reading the loose file alone answers 500 for every record the branch
                 // listing just named.
-                "GET" => Ok(match record_answer(repo, relative, ask.answers) {
-                    Ok(RecordAnswer::Body(body)) => Answer::Body(body),
-                    Ok(RecordAnswer::Missing) => Answer::Missing,
+                //
+                // What is left after the answer variants is this server failing to read the
+                // record the name addresses - a loose file it cannot open or read, a pack
+                // index it cannot read - so it is an error here, which `http::handle` answers
+                // `500` and stdio answers with the same `ERR` line: only a name that is not a
+                // record path is the request's own answer (`RecordAnswer::InvalidName`).
+                "GET" => Ok(match record_answer(repo, relative, ask.answers)? {
+                    RecordAnswer::Body(body) => Answer::Body(body),
+                    RecordAnswer::Missing => Answer::Missing,
                     // The read stopped at the piece that would have taken the answer past its
                     // bound, so what was read is given up here ([`RecordAnswer`]).
-                    Ok(RecordAnswer::TooLarge) => Answer::TooLarge(too_large_message()),
-                    Ok(RecordAnswer::Busy) => Answer::Busy(answer_room_message()),
-                    Err(error) => Answer::Refused(format!("{error:#}")),
+                    RecordAnswer::TooLarge => Answer::TooLarge(too_large_message()),
+                    RecordAnswer::Busy => Answer::Busy(answer_room_message()),
+                    RecordAnswer::InvalidName => Answer::Refused(INVALID_RECORD_NAME.to_owned()),
                 }),
                 // A record written on its own is made reachable by a later, separate refs
                 // request, so no guard can cover the window between the two and a collection
