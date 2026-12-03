@@ -181,12 +181,23 @@ impl Version {
     /// Whether an operation is counted as changing this record set right now.
     ///
     /// This is the count the version carries, without the lease probe [`Version::settled`]
-    /// makes: what it answers is whether this version is one a writer is between, which is
-    /// what a reader that wants to keep an answer computed at it has to know. A count whose
-    /// operation was killed reads the same as a live one; a reader that asks [`Version::settled`]
-    /// - every listing does - is what clears it.
+    /// makes: what it answers is whether this version is one a writer is between. A count
+    /// whose operation was killed reads the same as a live one, so this is no answer to
+    /// "is this record set standing still" - every reader that keeps an answer computed at
+    /// a version asks [`Version::settled`] ([`crate::listing`], [`crate::pack`]), which
+    /// compares the count and, only when it names operations, the leases.
     pub(crate) fn moving(&self) -> bool {
         self.moving > 0
+    }
+
+    /// Whether this version and `other` name the same record set at the same change,
+    /// whatever either of them says about the operations changing it.
+    ///
+    /// Clearing the count a killed operation left behind writes the version again with the
+    /// same identity and the same changes ([`settle`]), so this is what tells a version
+    /// read before that from one read after it.
+    pub(crate) fn same_records_as(&self, other: Self) -> bool {
+        self.identity == other.identity && self.changes == other.changes
     }
 
     /// Whether the record set this version names is standing still: no operation is
@@ -708,6 +719,28 @@ fn identity() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The lease a killed operation leaves behind: its name is there and the kernel gave the lock
+/// back with the process, so nothing holds it. A name is published only under its holder's
+/// lock ([`Lease::take`]), which is why a kill is what an unheld name means.
+#[cfg(test)]
+pub(crate) fn killed_lease(dir: &Path) {
+    std::fs::create_dir_all(leases_dir(dir)).unwrap();
+    let path = leases_dir(dir).join(unique_session_id(LEASE_PREFIX));
+    std::fs::write(&path, b"").unwrap();
+}
+
+/// The record set of `dir` left the way a killed operation leaves it: the version counts an
+/// operation as changing it, and the lease that count names is one nobody holds.
+///
+/// A reader that asks "is this record set standing still" has to answer by the leases and not
+/// by the count alone ([`Version::settled`]), or it never keeps an answer again for a
+/// repository whose writer was killed once.
+#[cfg(test)]
+pub(crate) fn a_killed_operation_left_its_count(dir: &Path) {
+    killed_lease(dir);
+    amend(dir, after_begin).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier, mpsc};
@@ -730,15 +763,6 @@ mod tests {
                     .is_some_and(|name| name.starts_with(LEASE_PREFIX))
             })
             .collect()
-    }
-
-    /// The lease a killed operation leaves behind: its name is there and the kernel gave the
-    /// lock back with the process, so nothing holds it. A name is published only under its
-    /// holder's lock ([`Lease::take`]), which is why a kill is what an unheld name means.
-    fn killed_lease(dir: &Path) {
-        std::fs::create_dir_all(leases_dir(dir)).unwrap();
-        let path = leases_dir(dir).join(unique_session_id(LEASE_PREFIX));
-        std::fs::write(&path, b"").unwrap();
     }
 
     /// The version counts changes and never goes back: a listing cached for one

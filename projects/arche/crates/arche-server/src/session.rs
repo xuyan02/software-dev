@@ -137,7 +137,11 @@ impl PushSession {
         };
         if let Err(error) = self.repo.stage_incoming(&self.area, relative, bytes) {
             // Nothing was written - the bytes go through a temporary file and a rename - so
-            // the room this record asked for is given back.
+            // the room this record asked for is given back, and only that: `before` is the
+            // count this write found and not the count at large, because the pin taken above
+            // is held for the whole of the write, so no other record of this upload can be
+            // between the ask for the room and this answer. The bytes of a record this one
+            // was replacing stay counted, as the failed write left that record in the area.
             guard(&self.state).staged = before;
             return Err(error);
         }
@@ -731,6 +735,57 @@ mod tests {
         drop(taken);
         drop(session);
         assert!(!area.exists(), "the area of the given-up session was kept");
+    }
+
+    /// A write that does not land gives back its own room and nothing else: the bytes the
+    /// upload staged before it stay counted, and so do the bytes of the record it was
+    /// replacing, which the failed write left in the area. Giving back the bytes the record
+    /// carried instead would count a replaced record twice, and giving back a count that is
+    /// not this write's would take an addition of the same upload with it - which is the
+    /// bound [`PUSH_SESSION_BYTES`] puts on one upload's disk either way.
+    #[test]
+    fn a_record_that_does_not_land_gives_back_only_its_own_room() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+        let name = sessions.open(&repo).unwrap();
+        let key = SessionKey::new(&repo, &name).unwrap();
+        let staged = || {
+            sessions
+                .lock()
+                .get(&key)
+                .cloned()
+                .unwrap()
+                .state
+                .lock()
+                .unwrap()
+                .staged
+        };
+
+        let held = "symbols/11/22/1122";
+        let replaced = "symbols/33/44/3344";
+        sessions.stage(&repo, &name, held, b"symbol").unwrap();
+        sessions
+            .stage(&repo, &name, replaced, b"a record of ten")
+            .unwrap();
+        assert_eq!(staged(), 6 + 15, "what the upload staged was not counted");
+
+        // The temporary every record write goes through cannot be made, so this write fails
+        // after the room for it was asked for - and it is the record staged above that it
+        // was replacing, with fewer bytes than the record holds.
+        let tmp = repo.dir().join("tmp");
+        std::fs::remove_dir_all(&tmp).unwrap();
+        std::fs::write(&tmp, b"").unwrap();
+        let error = sessions.stage(&repo, &name, replaced, b"3").unwrap_err();
+        assert!(
+            error.downcast_ref::<SessionFull>().is_none(),
+            "a write that failed was read as an upload past its bound: {error:#}"
+        );
+        assert_eq!(
+            staged(),
+            6 + 15,
+            "a record that did not land took the room of another with it"
+        );
     }
 
     /// One upload may stage what one push may carry, and no more: a client that keeps

@@ -1237,8 +1237,25 @@ fn pack_set(dir: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
     // is not kept: the change the operation records names the record set it is producing,
     // not the one this set was read from. [`crate::listing`] drops an answer computed
     // while an operation runs for the same reason.
+    //
+    // The question is asked the way a listing asks it, through
+    // [`crate::records::Version::settled`] and not through the count [`Version::moving`]
+    // reads: a writer killed between counting itself and giving the count back leaves a
+    // count that no operation holds, and one this repository's next write would only clear
+    // if the repository wrote again. Read as "an operation is running" it would keep the
+    // packs of a repository that only ever reads records from being kept at all - the
+    // enumeration of `packs` this cache exists to spare, on every lookup - and no future
+    // write of that repository is guaranteed to come.
+    //
+    // `settled` writes the version again when it clears such a count, so the version kept
+    // is the one read after it: the one read into `after` still names the count that is
+    // gone, and a set stored under it would be read again for nothing. A change recorded
+    // in between - an operation that started - is one this set was not read at, and it is
+    // not kept either.
     let after = crate::records::version(dir);
-    let kept_for = (after == version && !after.moving()).then_some(after);
+    let kept_for = (after == version && after.settled(dir))
+        .then(|| crate::records::version(dir))
+        .filter(|kept| kept.same_records_as(after) && !kept.moving());
     let mut cache = cache.lock().expect("pack set cache poisoned");
     // Whatever is stored for this directory is the set of a state that is not this one.
     cache.remove(&packs);
@@ -1742,6 +1759,35 @@ mod tests {
             pack_set_reads(&packs) - before,
             1,
             "the set of a record set standing still was not kept"
+        );
+    }
+
+    /// A count a killed operation left behind is not the answer to "is an operation changing
+    /// this record set": the leases are, which is what
+    /// [`crate::records::Version::settled`] probes and clears. Read as a live operation, it
+    /// would keep the packs of a repository that only ever reads records from being kept at
+    /// all - the enumeration of the directory this cache is for, on every record the server
+    /// answers - and nothing but a later write of that repository would ever clear it.
+    #[test]
+    fn a_count_a_killed_operation_left_does_not_keep_the_set_from_being_kept() {
+        let dir = TempDir::new().unwrap();
+        let written = record(PackKind::Object, b"object-one");
+        write_pack(&dir, &encode_indexed(std::slice::from_ref(&written)));
+        let packs = dir.path().join("packs");
+        crate::records::a_killed_operation_left_its_count(dir.path());
+
+        let before = pack_set_reads(&packs);
+        for _ in 0..3 {
+            assert!(contains(dir.path(), written.kind, written.hash).unwrap());
+        }
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            1,
+            "a count a killed operation left behind kept the set from being kept"
+        );
+        assert!(
+            !crate::records::version(dir.path()).moving(),
+            "the count a killed operation left behind was not cleared"
         );
     }
 
