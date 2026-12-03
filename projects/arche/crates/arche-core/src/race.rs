@@ -16,16 +16,18 @@
 //! the two sides met: a run whose asks all fell outside a hold proves nothing, and a test that
 //! counted the first would pass without having raced anything. So the harness publishes the
 //! round the test's own work is in ([`Racers::round`]), each question says what it was asked
-//! about ([`Asked`]), and the asks that were about what that round held are counted
-//! ([`Rounds`]), with what it found said in the [`Report`] - once, here, rather than in every
-//! test deciding how to express "we overlapped" and why its way of reading that is sound.
+//! about ([`Asked`]), and a round counts as covered when one ask was about what it held
+//! ([`Rounds`]) - per round, because a round is a window of its own and a run that met in one of
+//! them says nothing about the rest ([`Round::wait_for_a_covered_ask`]) - with what the run came
+//! to said in the [`Report`]: once, here, rather than in every test deciding how to express "we
+//! overlapped" and why its way of reading that is sound.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -57,7 +59,7 @@ pub(crate) struct Racers {
     /// (the failure that came first) is buried in the hang. A condition variable can be opened
     /// on the way out too, so the one wait here ends either way.
     gate: Arc<Gate>,
-    /// The round the test's own work is in, and the asks that were about it: whether this run
+    /// The rounds the test's own work holds, and the asks that were about them: whether this run
     /// covered its window is decided here and nowhere else (see [`Rounds`]).
     rounds: Arc<Rounds>,
     /// One entry per competitor that reported: a question that failed, or a panic of its own.
@@ -91,11 +93,11 @@ struct Competitor {
 /// The other two are the harness's answer about the test, and they are two different questions.
 /// A competitor that never asked at all is a test whose own work never started, or one that
 /// ended before that competitor got past the meeting point: the competitor ran none of its
-/// question. A run in which every ask fell outside a round is a test whose two sides never met
-/// in the window it is about (see [`Racers::round`]): the questions ran, and none of them about
-/// what the test is about. Both mean the same thing for the result - this run is no evidence
-/// about the implementation either way - and neither of them is "the competitors could not go
-/// on", which is what a broken rule is.
+/// question. A run in which a round was given back without an ask about it is a test whose two
+/// sides never met in the window it is about (see [`Racers::round`]): a round is a window of its
+/// own, so every one of them has to have been looked at for this run to say anything. Both mean
+/// the same thing for the result - this run is no evidence about the implementation either way -
+/// and neither of them is "the competitors could not go on", which is what a broken rule is.
 ///
 /// An ask that could not be made is none of the three: the question was there to ask, the round
 /// held it, and the observation itself refused ([`Asked::CouldNotAsk`]). It is said apart from
@@ -110,8 +112,8 @@ pub(crate) struct Report {
     unobservable: Vec<String>,
     /// The competitors that never asked a single question, and why the harness thinks so.
     silent: Vec<String>,
-    /// Whether a competitor asked about what the round held - the fact that says the two sides
-    /// met in the window the test was written for.
+    /// Whether a competitor asked about every round the test held - the fact that says the two
+    /// sides met in the window the test was written for, once for each window it held.
     covered: bool,
 }
 
@@ -140,7 +142,7 @@ impl Report {
         );
         assert!(
             self.covered,
-            "no competitor asked about what a round of the test held: the race was not covered"
+            "no competitor asked about what every round of the test held: the race was not covered"
         );
     }
 }
@@ -190,6 +192,9 @@ pub(crate) enum Asked {
 /// give-back as a closure instead of leaving it to the caller's next line.
 pub(crate) struct Round {
     rounds: Arc<Rounds>,
+    /// This round itself, as the competitors ask about it: what it holds, and whether an ask was
+    /// about it. Held here as well, so a round can be waited on without the lock its asks hold.
+    in_force: Arc<InForce>,
 }
 
 impl Round {
@@ -201,9 +206,35 @@ impl Round {
     /// makes it one step with respect to the asks: a competitor asking about this round is
     /// finished before `given_back` runs, and one that arrives after finds no round in force.
     pub(crate) fn end(self, given_back: impl FnOnce()) {
-        let mut in_force = self.rounds.lock();
-        *in_force = None;
+        let mut state = self.rounds.lock();
+        state.take_back(&self.in_force);
         given_back();
+    }
+
+    /// Wait, with a bound, until a competitor has asked about this round: `false` when nothing
+    /// did within the bound, and this run is then over as evidence about the window it holds.
+    ///
+    /// The bound is this round's. A race calls this in every round it holds - a round is a window
+    /// of its own, so a run that met in one of them says nothing about the next - and it is the
+    /// reads that follow the call which the covering ask makes sound: an answer that came back at
+    /// once because some earlier round was covered would leave them saying nothing about this
+    /// one. A race leaves its loop on `false`, so a run that stopped racing pays the bound once.
+    ///
+    /// `false` is not the same as "the two sides never met": an ask that saw the rule broken is
+    /// not an ask about the round either ([`Asked`]), so a round like that is uncovered and the
+    /// reason is the [`Report`]'s to say. That is why this answers instead of failing the test
+    /// itself - a panic here would take the report down with it ([`Drop`] raises nothing over a
+    /// test that is already unwinding), and the report is where a competitor that saw the rule
+    /// broken is heard.
+    pub(crate) fn wait_for_a_covered_ask(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while !self.in_force.asked_about.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
     }
 }
 
@@ -214,10 +245,8 @@ impl Drop for Round {
         // without the lock that keeps an ask out, which is the state every question's two
         // observations rest on not happening.
         let still_in_force = {
-            let mut in_force = self.rounds.lock();
-            let still_in_force = in_force.is_some();
-            *in_force = None;
-            still_in_force
+            let mut state = self.rounds.lock();
+            state.take_back(&self.in_force)
         };
         assert!(
             !still_in_force || thread::panicking(),
@@ -227,7 +256,7 @@ impl Drop for Round {
     }
 }
 
-/// The round a race's test is in, and the asks that were about it.
+/// The round a race's test is in, and what each round it held came to.
 ///
 /// "The competitors asked" is not "the competitors asked while the test held what they ask
 /// about", and only the second says a race covered its window. Which of the two a run has is
@@ -235,46 +264,85 @@ impl Drop for Round {
 /// competitor asks, and the reason this reading is sound is written here rather than in each
 /// race's own comment.
 ///
-/// The two halves of the reading are the two fields: what the round in force holds says there is
-/// something to ask about, and a question that says it asked about that thing ([`Asked`]) counts
-/// ([`Self::cover`]). What makes those two halves one fact is the lock: a competitor holds it
-/// for its whole question and [`Round::end`] takes it to give a round back, so a round cannot
-/// end in the middle of an ask about it. "The two observations a question makes belong to one
-/// round" is therefore the harness's, and not a convention every race has to re-derive and no
-/// one checks - a test that never ends its round has nothing to end it under, and a test that
-/// ended one while an ask was inside it cannot be written.
+/// The reading is per round. A round is the window a race is about - the publication of one name,
+/// the take of one claim - so the answer this keeps is "how many of the rounds the test held an
+/// ask was about", and not "was there ever one": a run that met in its first round and never
+/// again has one window of evidence and four thousand of nothing. The two halves of one round's
+/// reading are the round in force and the answer of the question asked of it: what the round
+/// holds says there is something to ask about, and a question that says it asked about that thing
+/// ([`Asked`]) marks the round covered. What makes those two halves one fact is the lock: a
+/// competitor holds it for its whole question and [`Round::end`] takes it to give a round back,
+/// so a round cannot end in the middle of an ask about it. "The two observations a question makes
+/// belong to one round" is therefore the harness's, and not a convention every race has to
+/// re-derive and no one checks - a test that never ends its round has nothing to end it under,
+/// and a test that ended one while an ask was inside it cannot be written.
 struct Rounds {
-    /// What the round in force holds - the name or directory its questions are asked of - and
-    /// nothing between two rounds. The lock is also the exclusion between an ask and the end of
-    /// the round it is about (see [`Racers::spawn`] and [`Round::end`]).
-    in_force: Mutex<Option<PathBuf>>,
-    /// Asks that were about what the round in force held: the overlap a race is for.
-    whole: AtomicUsize,
+    state: Mutex<RoundsState>,
+}
+
+/// What the rounds are up to: the one in force, and what every round the test held came to.
+struct RoundsState {
+    /// The round in force - what its questions are asked of - and nothing between two rounds.
+    /// The lock is also the exclusion between an ask and the end of the round it is about (see
+    /// [`Racers::spawn`] and [`Round::end`]).
+    in_force: Option<Arc<InForce>>,
+    /// The rounds the test gave back, and how many of them an ask was about: a run covered its
+    /// window when the two are equal and there was a round at all.
+    ended: usize,
+    asked_about: usize,
+}
+
+/// One round in force: the path it published, and whether an ask was about it.
+struct InForce {
+    /// What this round holds, as the one path a question is asked of ([`Racers::round`]).
+    subject: PathBuf,
+    /// Set by a competitor whose ask was about this round, while it holds the round's lock - which
+    /// is what makes the round it is set for the round the ask was about.
+    asked_about: AtomicBool,
+}
+
+impl RoundsState {
+    /// Take the round in force back, and count what it came to. Called with the lock held, so no
+    /// ask about this round is in progress; answers `false` for a round that was not the one in
+    /// force, which is how a `Round` that already ended says nothing twice when it is dropped.
+    fn take_back(&mut self, round: &InForce) -> bool {
+        match self.in_force.as_deref() {
+            Some(in_force) if std::ptr::eq(in_force, round) => {
+                self.in_force = None;
+                self.ended += 1;
+                if round.asked_about.load(Ordering::SeqCst) {
+                    self.asked_about += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Rounds {
     fn new() -> Self {
         Self {
-            in_force: Mutex::new(None),
-            whole: AtomicUsize::new(0),
+            state: Mutex::new(RoundsState {
+                in_force: None,
+                ended: 0,
+                asked_about: 0,
+            }),
         }
     }
 
     /// The round in force, with the lock that keeps it in force for as long as this is held.
-    fn lock(&self) -> MutexGuard<'_, Option<PathBuf>> {
-        self.in_force
+    fn lock(&self) -> MutexGuard<'_, RoundsState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Count one ask that was about what the round in force held. Read while the ask still holds
-    /// the round's lock, so the round counted is the round asked about.
-    fn cover(&self) {
-        self.whole.fetch_add(1, Ordering::SeqCst);
-    }
-
+    /// Whether an ask was about every round the test held - the answer a run gives to whether it
+    /// covered its window, and `false` for a test that held no round at all.
     fn covered(&self) -> bool {
-        self.whole.load(Ordering::SeqCst) > 0
+        let state = self.lock();
+        state.ended > 0 && state.asked_about == state.ended
     }
 }
 
@@ -306,8 +374,9 @@ impl Racers {
     /// goes on asking: the next look may well be answered. A competitor that never asks at all -
     /// the test never opened the meeting point, or it ended before this one got there - is
     /// reported by the same call, apart from the questions that failed. Every ask that was about
-    /// what the round in force held is counted as one the run covered: the question says that
-    /// half ([`Asked`]), the harness the other ([`Rounds`]).
+    /// what the round in force held marks that round covered: the question says that half
+    /// ([`Asked`]), the harness the other ([`Rounds`]) - and a run covered its window only when
+    /// that happened in every round it held.
     pub(crate) fn spawn(
         &mut self,
         what: &'static str,
@@ -329,22 +398,22 @@ impl Racers {
                 // The round this ask is about, and the lock that keeps its end out of this ask:
                 // one guard, because asking about a round and ending it are the two sides that
                 // must not overlap ([`Rounds`]).
-                let in_force = rounds.lock();
-                let Some(subject) = in_force.clone() else {
+                let state = rounds.lock();
+                let Some(in_force) = state.in_force.clone() else {
                     // No round is in force: there is nothing to ask about, and nothing is being
                     // ended under anything.
-                    drop(in_force);
+                    drop(state);
                     thread::yield_now();
                     continue;
                 };
                 asked_by_competitor.store(true, Ordering::Relaxed);
-                let outcome = question(&subject);
-                // Counted while the round it was about is still in force, which is what makes it
-                // "the two sides met" and not "a question ran at some point".
+                let outcome = question(&in_force.subject);
+                // Written on the round it was about, while that round is still in force, which is
+                // what makes it "the two sides met" and not "a question ran at some point".
                 if matches!(outcome, Ok(Asked::AboutTheHold)) {
-                    rounds.cover();
+                    in_force.asked_about.store(true, Ordering::SeqCst);
                 }
-                drop(in_force);
+                drop(state);
                 match outcome {
                     Ok(Asked::AboutTheHold | Asked::Nothing) => {}
                     Ok(Asked::CouldNotAsk(why)) => {
@@ -400,38 +469,25 @@ impl Racers {
     /// them. Ending it takes back what it held before the thing itself is given up, which
     /// [`Round::end`] does in one step.
     pub(crate) fn round(&self, subject: &Path) -> Round {
-        let mut in_force = self.rounds.lock();
+        let mut state = self.rounds.lock();
         assert!(
-            in_force.is_none(),
+            state.in_force.is_none(),
             "a round was published while one was still in force: a race has one round at a time"
         );
-        *in_force = Some(subject.to_path_buf());
+        let in_force = Arc::new(InForce {
+            subject: subject.to_path_buf(),
+            asked_about: AtomicBool::new(false),
+        });
+        state.in_force = Some(Arc::clone(&in_force));
         Round {
             rounds: Arc::clone(&self.rounds),
+            in_force,
         }
-    }
-
-    /// Wait, with a bound, until a competitor has asked about what a round of the test holds:
-    /// call this while in a round, and a run in which the two sides never met gets `false`
-    /// instead of a wait that nothing ends - the [`Report`] says the same thing at the end, and
-    /// this says it while the test still holds what the ask was about.
-    ///
-    /// The bound is one instant, not one per call: a run that has nothing to show returns at
-    /// once from every call after the first, so a race may call this in every round without
-    /// paying the bound in every round.
-    pub(crate) fn wait_for_a_covered_ask(&self, until: Instant) -> bool {
-        while !self.rounds.covered() {
-            if Instant::now() >= until {
-                return false;
-            }
-            thread::yield_now();
-        }
-        true
     }
 
     /// Stop the competitors and hand back what the race ended with: what they reported, the asks
-    /// that could not be made, the ones that never asked, and whether an ask was about a round of
-    /// the test.
+    /// that could not be made, the ones that never asked, and whether an ask was about every round
+    /// of the test.
     #[must_use = "a race whose report is not read says nothing about the implementation"]
     pub(crate) fn finish(mut self) -> Report {
         self.end()
@@ -750,9 +806,11 @@ mod tests {
         racers.spawn("a competitor", |_| Ok(Asked::AboutTheHold));
         racers.start();
         let round = racers.round(Path::new("a-name"));
+        // The round's own answer: the ask was about it, so this says so and the reads that follow
+        // would be the state that ask saw.
         assert!(
-            racers.wait_for_a_covered_ask(Instant::now() + Duration::from_secs(5)),
-            "no ask was counted while the round it was about was still in force"
+            round.wait_for_a_covered_ask(Duration::from_secs(5)),
+            "no ask about the round in force was counted"
         );
         round.end(|| {});
         let report = finish_within(racers, Duration::from_secs(5));
@@ -765,6 +823,47 @@ mod tests {
             "asking about a round reported something: {:#?} {:#?}",
             report.reported,
             report.silent
+        );
+    }
+
+    /// Coverage is per round: a run that met in its first round and never again has one window of
+    /// evidence and the rest of its rounds saying nothing, so the round no ask was about fails the
+    /// wait - and the report says the run did not cover what it held.
+    #[test]
+    fn a_round_after_a_covered_one_is_not_covered_by_it() {
+        let mut racers = Racers::new();
+        racers.spawn("a competitor", |subject| {
+            // Only the first round is one this ask is about: the second is a round the two sides
+            // never met in, with an ask that ran and found nothing.
+            Ok(if subject == Path::new("the-first-round") {
+                Asked::AboutTheHold
+            } else {
+                Asked::Nothing
+            })
+        });
+        racers.start();
+        let first = racers.round(Path::new("the-first-round"));
+        assert!(
+            first.wait_for_a_covered_ask(Duration::from_secs(5)),
+            "no ask about the first round was counted"
+        );
+        first.end(|| {});
+        let second = racers.round(Path::new("the-second-round"));
+        assert!(
+            !second.wait_for_a_covered_ask(Duration::from_millis(500)),
+            "a round was covered by an ask that was about an earlier round"
+        );
+        second.end(|| {});
+        let report = finish_within(racers, Duration::from_secs(5));
+        assert!(
+            report.reported.is_empty() && report.silent.is_empty(),
+            "a run of two rounds reported something: {:#?} {:#?}",
+            report.reported,
+            report.silent
+        );
+        assert!(
+            !report.covered,
+            "a round no ask was about was counted as covered because an earlier round was"
         );
     }
 
@@ -836,7 +935,7 @@ mod tests {
         racers.start();
         let round = racers.round(Path::new("a-name"));
         assert!(
-            racers.wait_for_a_covered_ask(Instant::now() + Duration::from_secs(5)),
+            round.wait_for_a_covered_ask(Duration::from_secs(5)),
             "no ask about the round in force was counted"
         );
         let panic = end_within(Duration::from_secs(5), move || drop(round))
@@ -853,17 +952,29 @@ mod tests {
     }
 
     /// A round in force is not enough either: an ask that found nothing to ask about - the reader
-    /// that arrives before the name it reads is published - asserts nothing, so a run in which
-    /// every ask was one of those covered nothing even though every one of them was asked inside
-    /// a round.
+    /// that arrives before the name it reads is published - asserts nothing, so its round is
+    /// never covered and the wait on that round is what fails the test.
     #[test]
     fn an_ask_that_asked_nothing_is_not_coverage() {
+        let asked = Arc::new(AtomicUsize::new(0));
         let mut racers = Racers::new();
-        racers.spawn("a competitor", |_| Ok(Asked::Nothing));
+        {
+            let asked = Arc::clone(&asked);
+            racers.spawn("a competitor", move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(Asked::Nothing)
+            });
+        }
         racers.start();
         let round = racers.round(Path::new("a-name"));
         assert!(
-            !racers.wait_for_a_covered_ask(Instant::now() + Duration::from_millis(500)),
+            until(|| asked.load(Ordering::Relaxed) > 0),
+            "the competitor never asked, so this test says nothing about coverage"
+        );
+        // The ask ran and said it had nothing to ask about: this round is never covered, and the
+        // wait on it says so instead of counting the ask as the evidence it is not.
+        assert!(
+            !round.wait_for_a_covered_ask(Duration::from_millis(500)),
             "an ask that found nothing to ask about was counted as coverage"
         );
         round.end(|| {});
@@ -932,7 +1043,7 @@ mod tests {
         racers.start();
         let round = racers.round(Path::new("a-name"));
         assert!(
-            racers.wait_for_a_covered_ask(Instant::now() + Duration::from_secs(5)),
+            round.wait_for_a_covered_ask(Duration::from_secs(5)),
             "no ask about the round in force was counted"
         );
         round.end(|| {});

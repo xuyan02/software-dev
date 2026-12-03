@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -596,10 +596,10 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     }
     racers.start();
     // The overlap is what this test is for: every round's claim is held until a competitor has
-    // asked about it, so a run which scheduled the two sides apart fails as "not covered" below
-    // instead of passing without ever having raced anything. One bound for the whole test: a run
-    // where they really do not meet waits it once, not once per round.
-    let deadline = Instant::now() + Duration::from_millis(500);
+    // asked about it, so a run which scheduled the two sides apart fails as "not covered" at the
+    // round it missed instead of passing without ever having raced anything. The bound is that
+    // round's, not the test's: an earlier round's ask cannot cut the wait on a later one short.
+    let waited_for = Duration::from_secs(5);
     for round in 0..rounds {
         let root = temp.path().join(format!("round-{round}"));
         let dir = root.join(ARCHE_DIR);
@@ -623,13 +623,16 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
                 Err(error) => panic!("claiming a free directory failed: {error:#}"),
             }
         };
-        racers.wait_for_a_covered_ask(deadline);
-        // Read after the covered ask, so this is the state the ask that counted as coverage saw:
-        // a claim handed out again leaves the name of the claim this thread holds elsewhere.
+        let covered = held_by_round.wait_for_a_covered_ask(waited_for);
+        // Read while this round is still in force, so this is the state the asks of this round
+        // saw: a claim handed out again leaves the name of the claim this thread holds elsewhere.
         assert_a_held_name_is_never_read_as_gone(&name, "a claim");
         // The claim is given back inside the end of the round: an ask counted there was one about
         // a claim this thread still had.
         held_by_round.end(|| drop(claim));
+        if !covered {
+            break;
+        }
     }
     racers.finish().report();
 }
@@ -791,9 +794,9 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     racers.start();
     // The overlap is what this test is for: the marker of every round is held until the
     // competitor has opened the directory in that round, so a run which scheduled the two sides
-    // apart fails as "not covered" below. One bound for the whole test: a run where they really
-    // do not meet waits it once, not once per round.
-    let deadline = Instant::now() + Duration::from_millis(500);
+    // apart fails as "not covered" at the round it missed. The bound is that round's, not the
+    // test's: an earlier round's ask cannot cut the wait on a later one short.
+    let waited_for = Duration::from_secs(5);
     let mut taken = 0;
     let mut attempts = 0;
     while taken < rounds {
@@ -809,12 +812,16 @@ fn a_clone_marker_being_published_is_never_taken_away() {
             Err(error) => panic!("taking a free clone marker failed: {error:#}"),
         };
         let held_by_round = racers.round(&dir);
-        racers.wait_for_a_covered_ask(deadline);
-        // Read after the covered ask, so this is the state the ask that counted as coverage saw.
+        let covered = held_by_round.wait_for_a_covered_ask(waited_for);
+        // Read while this round is still in force, so this is the state the asks of this round
+        // saw.
         assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
         // The marker is given back inside the end of the round: an ask counted there was one
         // about a marker this thread still held.
         held_by_round.end(|| drop(lease));
+        if !covered {
+            break;
+        }
         taken += 1;
     }
     racers.finish().report();

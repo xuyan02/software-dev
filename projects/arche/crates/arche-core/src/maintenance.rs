@@ -304,7 +304,7 @@ pub(crate) fn discard(dir: &Path, id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
@@ -444,10 +444,10 @@ mod tests {
     /// The window is inside a taker, so no assertion made after the taker returns can see it:
     /// what it takes is a sweep running while the session holds its lease. The lease of every
     /// round is therefore held until a whole sweep has run inside that round, and whether one did
-    /// is the harness's answer ([`Racers::round`]) like the rest of the report: a run in which the
-    /// two sides never overlapped fails as "not covered" instead of passing over rounds that
-    /// swept nothing. Which session a round is about is published for the ask as the name of its
-    /// lease ([`a_sweep_while_a_session_is_live`]), and the round is given back by
+    /// is the harness's answer ([`Racers::round`]) like the rest of the report: a round in which
+    /// the two sides never overlapped fails as "not covered" at that round instead of passing
+    /// over rounds that swept nothing. Which session a round is about is published for the ask as
+    /// the name of its lease ([`a_sweep_while_a_session_is_live`]), and the round is given back by
     /// `Round::end`: neither the name nor the area of a live session is taken away in the middle
     /// of the sweep that asks about them.
     #[test]
@@ -460,9 +460,10 @@ mod tests {
         racers.start();
         // The overlap is what this test is for: every round's lease is held until a sweep has
         // run inside that round, so a run which scheduled the two sides apart fails as "not
-        // covered" below instead of passing over rounds that swept nothing. One bound for the
-        // whole test: a run that never overlaps waits it once, not per round.
-        let deadline = Instant::now() + Duration::from_millis(500);
+        // covered" at the round it missed instead of passing over rounds that swept nothing. The
+        // bound is that round's, not the test's: an earlier round's sweep cannot cut the wait on a
+        // later one short.
+        let waited_for = Duration::from_secs(5);
         for _ in 1..=rounds {
             let id = unique_session_id(TRANSFER_SESSION_PREFIX);
             let name = incoming_lease_path(&dir, &id).unwrap();
@@ -472,9 +473,9 @@ mod tests {
             let lease = try_lease(&dir, &id)
                 .unwrap()
                 .expect("a name of this process's own was not leased");
-            racers.wait_for_a_covered_ask(deadline);
-            // Read after the covered ask, so this is the state the sweep that counted as
-            // coverage left.
+            let covered = held_by_round.wait_for_a_covered_ask(waited_for);
+            // Read while this round is still in force, so these are the state the asks of this
+            // round saw.
             assert_eq!(
                 Lease::state(&name),
                 LeaseState::Held,
@@ -491,6 +492,9 @@ mod tests {
             // The session is given back inside the end of the round: an ask counted there was
             // one about a session this thread still held.
             held_by_round.end(|| drop(lease));
+            if !covered {
+                break;
+            }
         }
         racers.finish().report();
     }

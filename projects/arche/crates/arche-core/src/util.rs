@@ -606,7 +606,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use anyhow::bail;
 
@@ -745,9 +745,10 @@ mod tests {
         racers.start();
         // The overlap is what this test is for: every round is held until a reader has asked
         // about that round's name, so a run which scheduled the two sides apart fails as "not
-        // covered" below instead of passing over rounds no reader looked at. One bound for the
-        // whole test: a run that never overlaps waits it once, not once per round.
-        let deadline = Instant::now() + Duration::from_millis(500);
+        // covered" at the round it missed instead of passing over rounds no reader looked at.
+        // The bound is that round's, not the test's: a round a reader never got to is the failure,
+        // so an earlier round that was covered cannot cut the wait short.
+        let waited_for = Duration::from_secs(5);
         for round in 0..rounds {
             let path = temp.path().join("leases").join(format!("pass-{round}"));
             // The round is published before the take because the window this test is about is
@@ -758,12 +759,15 @@ mod tests {
             let held = Lease::take(&path, &tmp)
                 .unwrap()
                 .unwrap_or_else(|| panic!("round {round}: the name was not free"));
-            racers.wait_for_a_covered_ask(deadline);
-            // Read after the covered ask, so this is the state the ask that counted as
-            // coverage saw.
+            let covered = held_by_round.wait_for_a_covered_ask(waited_for);
+            // Read while this round is still in force, so this is the state the asks of this
+            // round saw; whether one of them was about it is the harness's answer above.
             a_held_name_is_still_there(&path, "a lease");
             // The name goes inside the end of the round, and no ask is halfway through it.
             held_by_round.end(|| drop(held));
+            if !covered {
+                break;
+            }
         }
         racers.finish().report();
     }
