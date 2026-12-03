@@ -94,8 +94,8 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 # 启动本地 Postgres（首次会初始化数据卷）
 docker compose -f projects/foundry/deploy/compose/docker-compose.yml up -d postgres
 
-# 把仓库根目录的 foundry.toml.example 复制到 ~/.foundry/foundry.toml 并修改。
-# Foundry 只从这个文件读取配置，不读环境变量。
+# 把仓库根目录的 foundry.toml.example 复制到 ~/.foundry/foundry.toml 并修改；
+# 也可以只导出环境变量（projects/foundry/.env.example 列出了生效的键）。
 
 # 在 software-dev/ 根目录
 # 控制平面会启动同目录下的 foundry-agentd 子进程；修改代码后两者要一起重建
@@ -107,7 +107,7 @@ cargo run -p foundry-control-plane
 
 ### 配置文件
 
-配置只来自 `~/.foundry/foundry.toml`，不存在时使用内置默认值；Foundry 不读环境变量。部署到其他位置时把配置文件挂载到这个路径。未知键会被拒绝，避免拼写错误被静默忽略。旧版本的 `project` / `project_name` 键仍会被接受但忽略，启动时打印警告，可以删除。参考仓库根目录的 `foundry.toml.example`。配置文件可能含数据库密码、模型 API key 和初始化密码，建议放在权限为 700 的目录中并 `chmod 600`。
+配置有两个来源、一份契约：`~/.foundry/foundry.toml`（开发机）与环境变量（容器），环境变量优先；文件不存在时使用内置默认值。每个文件键都有同名变量，清单见根目录 `foundry.toml.example` 与 `docs/operations/runbook.md`。未知键会被拒绝，避免拼写错误被静默忽略。旧版本的 `project` / `project_name` 键仍会被接受但忽略，启动时打印警告，可以删除。参考仓库根目录的 `foundry.toml.example`。配置文件可能含数据库密码、模型 API key 和初始化密码，建议放在权限为 700 的目录中并 `chmod 600`。
 
 ```toml
 addr = "127.0.0.1:8080"
@@ -146,7 +146,7 @@ openai_model = "deepseek-chat"
 | `github_app_id` | 无 | GitHub App ID；用于签发短期仓库 token |
 | `github_app_private_key_file` | 无 | GitHub App 私钥路径；私钥不会写入数据库或交给 agent |
 | `github_api_base` | `https://api.github.com` | GitHub API 地址；GitHub Enterprise 用 `https://host/api/v3` |
-| `shell_image` | `localhost/openergasterion-shell:1` | agent 常驻 shell；CLI/API/Web 产物测试胶囊使用的镜像 |
+| `shell_image` | `localhost/foundry-shell:1` | agent 常驻 shell；CLI/API/Web 产物测试胶囊使用的镜像 |
 | `desktop_image` | `localhost/linux-capsule:1` | 桌面 GUI 产物测试使用的桌面胶囊镜像 |
 
 引导规则：

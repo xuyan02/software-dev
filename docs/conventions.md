@@ -3,9 +3,12 @@
 ## 仓库与构建单元
 
 - 整个 `software-dev` 是一个 git 仓库。
-- 根 `Cargo.toml` 是唯一的 workspace 根；所有 Rust crate 都是它的成员。
-- 只有一个 `Cargo.lock` 和一个 `target/`，都位于仓库根目录。
-- Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。
+- 根 `Cargo.toml` 是唯一的 workspace 根；Rust crate 默认都是它的成员，只有一个根
+  `Cargo.lock` 和一个根 `target/`。
+- Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。唯一的例外是
+  `docs/projects.md` 里登记为「独立 workspace」的工程（`data-core`、`template-core`、
+  `capsules/{android,browser}-capsule`）；它们必须同时列在 `scripts/check-all.sh` 的
+  `STANDALONE` 与 CI 的 `standalone` 作业里，否则它们的测试不会在任何门禁里执行。
 
 ## 目录
 
@@ -14,7 +17,7 @@
   - `services/`：可执行服务，作为组合根。
   - `xtask/`：工程任务。
 - `shared/`：跨工程共享的模板、schema、协议定义。不要放业务代码。
-- `infra/compose/`：本地开发共享依赖（Postgres、MinIO、OPA）。
+- `infra/compose/`：本地开发共享依赖（Postgres，控制面通过 `database_url` 连它）。
 - `scripts/`：容器级脚本。
 
 ## Rust 工程
@@ -31,7 +34,7 @@
 scripts/new-project.sh <name>
 ```
 
-脚本创建 `projects/<name>/crates/<name>/`，并把该路径插入根 `Cargo.toml` 的 `members`。之后在 `docs/projects.md` 登记。
+脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`（插入失败会回滚），并在结尾提示到 `docs/projects.md`（唯一的工程登记处）登记。
 
 ## 分支与提交
 
@@ -49,4 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-或 `./scripts/check-all.sh`。CI 同样执行这三条，外加 `cargo deny check`。
+或 `./scripts/check-all.sh`：它依次执行上面三条、`cargo deny check`（license/advisory/依赖方向策略，
+见 `deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test。CI 的 `check`、
+`standalone`、`editor` 三个作业覆盖同一组门禁；`editor` 跑的是 workflow-editor SPA 的
+`npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分）。

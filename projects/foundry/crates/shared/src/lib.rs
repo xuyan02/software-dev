@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_DIR: &str = ".foundry";
 pub const DEFAULT_CONFIG_FILE: &str = "foundry.toml";
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
-pub const DEFAULT_SHELL_IMAGE: &str = "localhost/openergasterion-shell:1";
+pub const DEFAULT_SHELL_IMAGE: &str = "localhost/foundry-shell:1";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -146,11 +146,14 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Load configuration from `~/.foundry/foundry.toml`.
+    /// Load configuration from `~/.foundry/foundry.toml`, then let environment
+    /// variables override individual keys.
     ///
-    /// Foundry does not read configuration from environment variables. A
-    /// deployment that needs a different file must mount it at the default
-    /// location.
+    /// The file is what a developer keeps on their machine; a container has no
+    /// writable `~/.foundry` and no reason to carry one, so every key the file
+    /// can set also has an environment variable (`FOUNDRY_*`, plus
+    /// `DATABASE_URL` and `OPENAI_API_KEY`). Environment wins. The list is in
+    /// `foundry.toml.example`; a key that is in neither place has no effect.
     pub fn from_file() -> Result<Self, ConfigError> {
         let path = default_config_path().filter(|path| path.is_file());
         let file = match &path {
@@ -163,18 +166,101 @@ impl Config {
                  projects are created explicitly after first-run setup"
             );
         }
-        Self::resolve(file, path)
+        // `DATABASE_URL` is the one key the file cannot be expected to carry in
+        // a container: resolve it first so a deployment that only sets the
+        // environment does not fail with `MissingDatabaseUrl`.
+        let mut config = Self::resolve_with_database_url(
+            file,
+            path,
+            std::env::var("DATABASE_URL").ok(),
+        )?;
+        config.apply_env(|name| std::env::var(name).ok())?;
+        Ok(config)
+    }
+
+    /// Overlay the environment on the values already resolved from the file.
+    ///
+    /// `lookup` is the environment (`std::env::var` in production) so the rules
+    /// below can be exercised without touching the process environment.
+    fn apply_env(
+        &mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), ConfigError> {
+        let text = |name: &str| {
+            lookup(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        if let Some(value) = text("FOUNDRY_ADDR") {
+            self.addr = value
+                .parse()
+                .map_err(|_| ConfigError::InvalidAddr(value.clone()))?;
+        }
+        if let Some(value) = text("DATABASE_URL") {
+            self.database_url = value;
+        }
+        if let Some(value) = text("FOUNDRY_BOOTSTRAP_HANDLE") {
+            self.bootstrap_handle = value;
+        }
+        if let Some(value) = text("FOUNDRY_BOOTSTRAP_NAME") {
+            self.bootstrap_name = value;
+        }
+        if let Some(value) = text("FOUNDRY_BOOTSTRAP_PASSWORD") {
+            self.bootstrap_password = Some(value);
+        }
+        if let Some(value) = text("FOUNDRY_SESSION_TTL_HOURS") {
+            let hours = value.parse::<i64>().map_err(|_| ConfigError::InvalidNumber {
+                name: "session_ttl_hours",
+                value: value.clone(),
+            })?;
+            self.session_ttl_hours = checked_session_ttl(hours, &value)?;
+        }
+        if let Some(value) = text("FOUNDRY_EDITOR_DIR") {
+            self.editor_dir = PathBuf::from(value);
+        }
+        if let Some(value) = text("OPENAI_API_KEY") {
+            self.openai_api_key = Some(value);
+        }
+        if let Some(value) = text("FOUNDRY_OPENAI_BASE_URL") {
+            self.openai_base_url = Some(value);
+        }
+        if let Some(value) = text("FOUNDRY_OPENAI_MODEL") {
+            self.openai_model = Some(value);
+        }
+        if let Some(value) = text("FOUNDRY_ARCHE_ROOT") {
+            self.arche_root = PathBuf::from(value);
+        }
+        if let Some(value) = text("FOUNDRY_ARCHE_SSH_URL") {
+            self.arche_ssh_url = Some(value);
+        }
+        if let Some(value) = text("FOUNDRY_SHELL_IMAGE") {
+            self.shell_image = value;
+        }
+        if let Some(value) = text("FOUNDRY_DESKTOP_IMAGE") {
+            self.desktop_image = value;
+        }
+        Ok(())
     }
 
     fn resolve(file: ConfigFile, config_file: Option<PathBuf>) -> Result<Self, ConfigError> {
+        Self::resolve_with_database_url(file, config_file, None)
+    }
+
+    fn resolve_with_database_url(
+        file: ConfigFile,
+        config_file: Option<PathBuf>,
+        fallback_database_url: Option<String>,
+    ) -> Result<Self, ConfigError> {
         let addr_text = file.addr.unwrap_or_else(|| DEFAULT_ADDR.to_string());
         let addr = addr_text
             .trim()
             .parse()
             .map_err(|_| ConfigError::InvalidAddr(addr_text))?;
-        let session_ttl_hours = file.session_ttl_hours.unwrap_or(168);
+        let session_ttl_hours =
+            checked_session_ttl(file.session_ttl_hours.unwrap_or(168), "168")?;
         let database_url = file
             .database_url
+            .or(fallback_database_url)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .ok_or(ConfigError::MissingDatabaseUrl)?;
@@ -245,6 +331,8 @@ impl Config {
             arche_root,
             editor_dir: PathBuf::from(
                 file.editor_dir
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "web/workflow-editor/dist".to_string()),
             ),
             github_app_id,
@@ -261,6 +349,21 @@ impl Config {
 /// `HOME` is not set.
 pub fn default_config_path() -> Option<PathBuf> {
     config_home(std::env::var_os("HOME")).map(|dir| dir.join(CONFIG_DIR).join(DEFAULT_CONFIG_FILE))
+}
+
+/// A session TTL the login path can add to "now" without leaving the range
+/// `time` can represent; `AuthService` adds it to `OffsetDateTime::now_utc()`
+/// and panics on an out-of-range result, which would make every login fail.
+fn checked_session_ttl(hours: i64, value: &str) -> Result<i64, ConfigError> {
+    const MAX_TTL_HOURS: i64 = 87600; // ten years
+    if (1..=MAX_TTL_HOURS).contains(&hours) {
+        Ok(hours)
+    } else {
+        Err(ConfigError::InvalidNumber {
+            name: "session_ttl_hours",
+            value: value.to_string(),
+        })
+    }
 }
 
 fn config_home(home: Option<OsString>) -> Option<PathBuf> {
@@ -480,6 +583,106 @@ mod tests {
 
     fn resolve(config: ConfigFile) -> Result<Config, ConfigError> {
         Config::resolve(config, None)
+    }
+
+    /// Resolve the file, then overlay `env` exactly as `from_file` overlays the
+    /// process environment.
+    fn resolve_with_env(config: ConfigFile, env: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        };
+        let mut config = Config::resolve_with_database_url(config, None, lookup("DATABASE_URL"))?;
+        config.apply_env(lookup)?;
+        Ok(config)
+    }
+
+    #[test]
+    fn environment_overrides_the_file_and_leaves_other_keys_alone() {
+        // The deployment shape: no config file in the image, everything from
+        // the environment (deploy/docker/Dockerfile, deploy/compose).
+        let config = resolve_with_env(
+            ConfigFile::default(),
+            &[
+                ("FOUNDRY_ADDR", "0.0.0.0:8080"),
+                ("DATABASE_URL", "postgres://foundry@postgres/foundry"),
+                ("FOUNDRY_BOOTSTRAP_PASSWORD", "setup-pass"),
+                ("FOUNDRY_EDITOR_DIR", "/usr/local/share/foundry-editor"),
+                ("FOUNDRY_SHELL_IMAGE", "ghcr.io/acme/shell:1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.addr.to_string(), "0.0.0.0:8080");
+        assert_eq!(config.database_url, "postgres://foundry@postgres/foundry");
+        assert_eq!(config.bootstrap_password.as_deref(), Some("setup-pass"));
+        assert_eq!(
+            config.editor_dir,
+            PathBuf::from("/usr/local/share/foundry-editor")
+        );
+        assert_eq!(config.shell_image, "ghcr.io/acme/shell:1");
+        // Keys nobody set keep the file/default values.
+        assert_eq!(config.session_ttl_hours, 168);
+        assert_eq!(config.desktop_image, "localhost/linux-capsule:1");
+    }
+
+    #[test]
+    fn environment_wins_over_the_file() {
+        let config = resolve_with_env(
+            file(
+                r#"
+                    addr = "127.0.0.1:9000"
+                    database_url = "postgres://foundry@db/foundry"
+                    "#,
+            ),
+            &[
+                ("FOUNDRY_ADDR", "0.0.0.0:8081"),
+                ("DATABASE_URL", "postgres://foundry@other/foundry"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.addr.to_string(), "0.0.0.0:8081");
+        assert_eq!(config.database_url, "postgres://foundry@other/foundry");
+    }
+
+    #[test]
+    fn a_session_ttl_the_login_path_cannot_add_is_refused() {
+        // `Session::new` adds the ttl to `now`; a zero ttl was silently clamped
+        // to one hour and an enormous one panicked on every login.
+        for value in ["0", "-5", "100000000"] {
+            let error = resolve_with_env(
+                ConfigFile::default(),
+                &[
+                    ("DATABASE_URL", "postgres://foundry@db/foundry"),
+                    ("FOUNDRY_SESSION_TTL_HOURS", value),
+                ],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidNumber { name: "session_ttl_hours", .. }),
+                "{value} should be refused, got {error:?}"
+            );
+        }
+        let error = resolve(file(
+            r#"
+                database_url = "postgres://foundry@db/foundry"
+                session_ttl_hours = 0
+                "#,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidNumber { .. }));
+    }
+
+    #[test]
+    fn an_empty_editor_dir_falls_back_to_the_default() {
+        let config = resolve(file(
+            r#"
+                database_url = "postgres://foundry@db/foundry"
+                editor_dir = "  "
+                "#,
+        ))
+        .unwrap();
+        assert_eq!(config.editor_dir, PathBuf::from("web/workflow-editor/dist"));
     }
 
     #[test]

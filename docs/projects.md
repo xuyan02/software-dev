@@ -1,8 +1,20 @@
 # 工程清单
 
-| 工程 | 路径 | 语言 | 负责人 | 状态 |
-|---|---|---|---|---|
-| foundry | `projects/foundry` | Rust | TBD | MVP 纵向切片可运行；完整生命周期设计见 RFC 0008–0019（设计稿，未实现） |
-| arche（`ds`） | `projects/arche` | Rust | TBD | 节点、loose store、pack、tree-sitter 解析、分支/工作状态、HTTP/SSH 远端同步已实现，见 `docs/design.md` |
+仓库的工程只有一个登记处：这份文件。根 `README.md` 的工程索引指向这里，
+`scripts/new-project.sh` 与 `docs/conventions.md` 也要求新工程登记在这一份清单里。
 
-新增工程后在 `scripts/new-project.sh` 创建，并在这里登记。
+| 工程 | 路径 | 语言 | 构建单元 | 负责人 | 状态 |
+|---|---|---|---|---|---|
+| foundry | `projects/foundry` | Rust | 根 workspace | TBD | MVP 纵向切片可运行；完整生命周期设计见 RFC 0008–0020（多为设计稿，见 `docs/rfcs/README.md` 的状态列） |
+| foundry/capsules/linux-capsule | `projects/foundry/capsules/linux-capsule` | Rust | 根 workspace | TBD | 容器胶囊（desktop/headless、files/setup 注入）已实现，`install.sh` 构建镜像 |
+| foundry/capsules/android-capsule | `projects/foundry/capsules/android-capsule` | Rust | 独立 workspace | TBD | Android 模拟器胶囊；`[workspace]` 自成一格，由 `scripts/check-all.sh` 与 CI `standalone` 作业校验 |
+| foundry/capsules/browser-capsule | `projects/foundry/capsules/browser-capsule` | Rust | 独立 workspace | TBD | CDP 浏览器胶囊；`[workspace]` 自成一格，同上 |
+| arche（`arche`/`ds`） | `projects/arche` | Rust | 根 workspace | TBD | 对象模型、loose store、pack、分支/工作状态、HTTP/SSH 远端同步、clone 租约与维护已实现；**不解析源码 AST**（`source sync` 只维护 `TechnicalDirectory`/`TechnicalFile`，见 `projects/arche/help/source.md`），见 `docs/design.md` |
+| graph-agent | `projects/graph-agent` | Rust | 根 workspace | TBD | 节点图、LLM 工具循环与 OpenAI 兼容 provider 已实现，见 `docs/tool-runtime.md` |
+| data-core | `projects/data-core` | Rust | 独立 workspace | TBD | 值/路径/JSON 基础类型库，带 `tests/value.rs`；由 `standalone` 门禁校验 |
+| template-core | `projects/template-core` | Rust | 独立 workspace | TBD | 模板渲染库（`{{ }}` 表达式），带 `tests/template.rs`；由 `standalone` 门禁校验 |
+| code-reader-agent | `projects/code-reader-agent` | 文档 | — | TBD | 只有 `docs/design.md`（设计稿，未实现） |
+
+新增工程后在 `scripts/new-project.sh` 创建，并在这里登记。「构建单元」列说明该工程是否属于根
+workspace：独立 workspace 的工程不会被根 `cargo test --workspace` 覆盖，必须列在
+`scripts/check-all.sh` 的 `STANDALONE` 里，否则它的测试不会在任何环节执行。

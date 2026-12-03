@@ -3,6 +3,7 @@ version = 2
 yanked = "warn"
 
 [licenses]
+version = 2
 allow = [
     "MIT",
     "Apache-2.0",
@@ -14,4 +15,53 @@ allow = [
 ]
 
 [bans]
+version = 2
 multiple-versions = "warn"
+
+# Dependency direction (docs/adr/0001-hexagonal-architecture.md).
+#
+# `foundry-domain` is the innermost layer: it may not see the application
+# services, the adapters, the HTTP layer or the composition roots. `foundry-app`
+# owns the use cases: it may not see the adapters, the HTTP layer or the
+# composition roots. Without these entries cargo would happily accept the
+# reversed edge (it is only a compile error if the edge does not parse) and
+# nothing in the workspace would notice, so the rule lives here and
+# `cargo deny check` enforces it.
+crates = [
+  { name = "foundry-domain", deny = [
+      { name = "foundry-app" },
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-cli" },
+      { name = "foundry-web" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-agentd" },
+      { name = "foundry-agent-runtime" },
+  ] },
+  { name = "foundry-app", deny = [
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-cli" },
+      { name = "foundry-web" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-agentd" },
+      { name = "foundry-agent-runtime" },
+  ] },
+  # `arche-core` is the storage/engine library; the CLI and the server are the
+  # composition roots around it.
+  { name = "arche-core", deny = [
+      { name = "arche" },
+      { name = "arche-server" },
+      { name = "arche-client" },
+  ] },
+]

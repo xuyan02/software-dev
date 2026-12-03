@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "__PROJECT__"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

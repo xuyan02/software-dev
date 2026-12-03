@@ -24,3 +24,62 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # deny.toml states the license/advisory/dependency-direction policy; it is
+      # only a gate when something runs it.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Policy
+        run: cargo deny check
+
+  # Workspaces that are not members of the root workspace (they carry their own
+  # `[workspace]`); `--workspace` above never reaches them.
+  standalone:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - projects/data-core
+          - projects/template-core
+          - projects/foundry/capsules/android-capsule
+          - projects/foundry/capsules/browser-capsule
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.workspace }}
+      - name: Format
+        run: cargo fmt --all --check
+        working-directory: ${{ matrix.workspace }}
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: ${{ matrix.workspace }}
+      - name: Test
+        run: cargo test --workspace
+        working-directory: ${{ matrix.workspace }}
+
+  # The workflow editor is a real deliverable (its dist/ is copied into the
+  # control-plane image and served at /workflows/editor/), so its type check,
+  # bundle and vitest suites run here.
+  editor:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/foundry/web/workflow-editor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: projects/foundry/web/workflow-editor/package-lock.json
+      - run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Test
+        run: npm test

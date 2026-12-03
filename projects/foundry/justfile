@@ -5,15 +5,22 @@ default: check
 fmt:
     cargo fmt --all
 
+# `check` must not rewrite the tree: formatting is verified, not applied.
+fmt-check:
+    cargo fmt --all -- --check
+
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
 test:
     cargo test --workspace
 
-check: fmt lint test
+check: fmt-check lint test
 
+# The control plane starts `foundry-agentd` from its own directory, so both
+# binaries have to exist before it runs (README "本地启动").
 run:
+    cargo build --bins
     cargo run -p foundry-control-plane
 
 db-up:

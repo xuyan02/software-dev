@@ -1,4 +1,9 @@
 services:
+  # The only local dependency with a consumer: the control plane connects to it
+  # through `database_url`. Object storage and policy have no client in the
+  # repository yet (`crates/adapters/{storage,policy}` are documents plus an
+  # in-process policy), so they are not started here; add them back together
+  # with their consumers.
   postgres:
     image: postgres:16
     environment:
@@ -15,24 +20,5 @@ services:
       timeout: 3s
       retries: 10
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: foundry
-      MINIO_ROOT_PASSWORD: foundry123
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    volumes:
-      - miniodata:/data
-
-  opa:
-    image: openpolicyagent/opa:latest
-    command: run --server --addr :8181
-    ports:
-      - "8181:8181"
-
 volumes:
   pgdata:
-  miniodata:

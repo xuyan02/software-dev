@@ -1,8 +1,12 @@
 [package]
 name = "__PROJECT__"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.93"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
+# Shared dependency versions live in the root `[workspace.dependencies]`; a
+# generated project starts out with the same declarations as the rest of the
+# repository instead of a second, independent one.
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio.workspace = true

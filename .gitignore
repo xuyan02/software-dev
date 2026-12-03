@@ -6,7 +6,11 @@ target/
 .DS_Store
 .idea/
 .vscode/
-.cargo/
+# The workspace's cargo configuration is versioned (the `xtask` alias the docs
+# and the Dockerfile's `COPY .cargo` rely on); only transient state inside it is
+# ignored.
+.cargo/*
+!.cargo/config.toml
 *.sqlite
 *.sqlite3
 data/

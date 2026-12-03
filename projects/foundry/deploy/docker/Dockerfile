@@ -3,11 +3,15 @@
 FROM rust:1.93.1-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# The workspace cargo config is versioned (the `xtask` alias);
+# without this COPY the builder failed before compiling anything.
 COPY .cargo ./.cargo
 COPY projects/arche ./projects/arche
 COPY projects/graph-agent ./projects/graph-agent
 COPY projects/foundry ./projects/foundry
-RUN cargo build --release -p foundry-control-plane
+# The control plane starts `foundry-agentd` from its own directory, so both
+# binaries have to be in the runtime image (README "本地启动").
+RUN cargo build --release -p foundry-control-plane -p foundry-agentd
 
 # The workflow editor is a separate SPA; its dist/ is not part of cargo.
 FROM node:22-bookworm-slim AS editor
@@ -22,7 +26,11 @@ RUN npm run build
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 --create-home foundry
 COPY --from=builder /src/target/release/foundry-control-plane /usr/local/bin/foundry-control-plane
+COPY --from=builder /src/target/release/foundry-agentd /usr/local/bin/foundry-agentd
 COPY --from=editor /src/web/workflow-editor/dist /usr/local/share/foundry-editor
+# Both binaries read `~/.foundry/foundry.toml`; the compose file mounts a volume
+# here so the Arche repositories, agent workspaces and the credential master key
+# survive a container rebuild.
 USER foundry
 EXPOSE 8080
 ENV FOUNDRY_ADDR=0.0.0.0:8080 \

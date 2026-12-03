@@ -12,7 +12,7 @@
 | [`browser-capsule/`](browser-capsule/) | 浏览器 | **已实现** | Chromium + CDP + rootless Podman |
 | [`android-capsule/`](android-capsule/) | Android 应用 | **已实现** | Android Emulator + KVM + rootless Podman |
 
-它们是**三个不同的项目**，各自有独立的 workspace、镜像、安装脚本和 CLI；暂不提前抽公共 crate，等两个以上项目出现真实重复再抽。
+它们是**三个不同的项目**，各自有独立的镜像、安装脚本和 CLI。构建单元不同：`linux-capsule` 是根 workspace 的成员（与 Foundry 其余 crate 一起被 `cargo test --workspace` 覆盖），`browser-capsule` 与 `android-capsule` 各自带 `[workspace]`，由 `scripts/check-all.sh` 的 `STANDALONE` 与 CI 的 `standalone` 作业分别校验。暂不提前抽公共 crate，等两个以上项目出现真实重复再抽。
 
 ## 命名规则
 

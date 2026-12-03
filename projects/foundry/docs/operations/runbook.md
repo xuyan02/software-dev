@@ -164,19 +164,20 @@ agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential`
 
 ## 更新 agent shell 镜像
 
-agent 的常驻 shell 使用 `shell_image`（默认 `localhost/openergasterion-shell:1`）。镜像里的 `arche` 是构建时复制进去的二进制，不会随 control plane 或工作区的重新编译自动更新。修改 `arche` 的 CLI 后，必须重建镜像：
+agent 的常驻 shell 使用 `shell_image`（默认 `localhost/foundry-shell:1`）。镜像里的 `arche` 是构建时复制进去的二进制，不会随 control plane 或工作区的重新编译自动更新。修改 `arche` 的 CLI 后，必须重建镜像：
 
 ```bash
 cd projects/foundry
 cargo build --release -p arche
-cp ../../target/release/arche deploy/shell/arche
-podman build -t localhost/openergasterion-shell:1 deploy/shell/
+deploy/shell/install.sh            # 复制 arche 进构建上下文、podman build、清理副本
+# 非默认 tag：deploy/shell/install.sh localhost/foundry-shell:dev
 ```
+`deploy/shell/install.sh` 就是这一段的脚本形式（`cargo` 产物被 `.gitignore` 忽略，脚本会在构建后删掉那份副本）；tag 必须与 `shell_image` 一致，否则 agent 启动时报 `image ... is missing`。
 
 已经运行的 shell 容器仍持有旧二进制。重启 agentd 会创建新容器；不重启时，对运行中的容器执行：
 
 ```bash
-for c in $(podman ps -q --filter ancestor=localhost/openergasterion-shell:1); do
+for c in $(podman ps -q --filter ancestor=localhost/foundry-shell:1); do
   podman cp ../../target/release/arche "$c":/usr/local/bin/arche
   podman exec "$c" chmod 755 /usr/local/bin/arche
 done
@@ -196,7 +197,7 @@ session_ttl_hours = 168
 editor_dir = "web/workflow-editor/dist"
 ```
 
-Foundry 只从 `~/.foundry/foundry.toml` 读取配置，不读环境变量；文件不存在时使用内置默认值。部署到其他位置时把配置文件挂载到这个路径。配置文件可能含密码，建议放在权限为 700 的目录中并 `chmod 600`。未知键会导致启动失败。旧版本的 `project` / `project_name` 键会被接受但忽略，启动时打印警告，可以删除。
+配置有两个来源、一份契约：`~/.foundry/foundry.toml`（开发机）与环境变量（容器），环境变量优先；文件不存在时全部使用内置默认值。每个文件键都有同名变量，完整清单见根目录 `foundry.toml.example`。配置文件可能含密码，建议放在权限为 700 的目录中并 `chmod 600`。未知键会导致启动失败。旧版本的 `project` / `project_name` 键会被接受但忽略，启动时打印警告，可以删除。
 
 默认监听 `127.0.0.1:8080`。启动时自动执行 `migrations/`。
 
@@ -207,17 +208,24 @@ Foundry 只从 `~/.foundry/foundry.toml` 读取配置，不读环境变量；文
 
 之后启动会复用已有账户和项目。数据库不可用时进程直接退出，不会退回到内存存储。
 
-| 变量 | 默认值 | 说明 |
+环境变量按名字覆盖同名文件键（`foundry.toml.example` 里每个文件键旁边写着对应的变量名）：
+
+| 变量 | 覆盖的键 / 默认值 | 说明 |
 |---|---|---|
-| `FOUNDRY_CONFIG` | `~/.foundry/foundry.toml`（存在时） | 配置文件路径 |
-| `DATABASE_URL` | 无（必填） | Postgres 连接串；缺失时启动失败 |
-| `FOUNDRY_ADDR` | `127.0.0.1:8080` | 监听地址 |
-| `FOUNDRY_BOOTSTRAP_HANDLE` | `admin` | 初始化登录的初始账号；不是系统账户 |
-| `FOUNDRY_BOOTSTRAP_NAME` | `Administrator` | 新建管理员表单预填的显示名 |
-| `FOUNDRY_BOOTSTRAP_PASSWORD` | 无 | 与初始账号配对的初始密码；账户表为空时必填，用于登录 `/setup`；不是管理员密码，账户表非空后忽略 |
-| `FOUNDRY_SESSION_TTL_HOURS` | `168` | 登录会话有效期（小时） |
-| `FOUNDRY_EDITOR_DIR` | `web/workflow-editor/dist` | 流程编辑器构建产物；缺失时 `/workflows/editor/` 返回 503 |
-| `RUST_LOG` | `foundry=info,tower_http=info` | 日志过滤 |
+| `FOUNDRY_ADDR` | `addr` = `127.0.0.1:8080` | 监听地址 |
+| `DATABASE_URL` | `database_url`（无默认，必填） | Postgres 连接串；文件与环境都没有时启动失败 |
+| `FOUNDRY_BOOTSTRAP_HANDLE` | `bootstrap_handle` = `admin` | 初始化登录的初始账号；不是系统账户 |
+| `FOUNDRY_BOOTSTRAP_NAME` | `bootstrap_name` = `Administrator` | 新建管理员表单预填的显示名 |
+| `FOUNDRY_BOOTSTRAP_PASSWORD` | `bootstrap_password`（无默认） | 与初始账号配对的初始密码；账户表为空时必填，用于登录 `/setup`；不是管理员密码，账户表非空后忽略 |
+| `FOUNDRY_SESSION_TTL_HOURS` | `session_ttl_hours` = `168` | 登录会话有效期（小时），合法范围 `1..=87600`；越界在启动时以 `invalid session_ttl_hours` 失败 |
+| `FOUNDRY_EDITOR_DIR` | `editor_dir` = `web/workflow-editor/dist` | 流程编辑器构建产物；缺失时 `/workflows/editor/` 返回 503 |
+| `FOUNDRY_SHELL_IMAGE` | `shell_image` = `localhost/foundry-shell:1` | agent 常驻 shell 镜像，用 `deploy/shell/install.sh` 构建 |
+| `FOUNDRY_DESKTOP_IMAGE` | `desktop_image` = `localhost/linux-capsule:1` | `test_capsule = desktop` 时使用的镜像 |
+| `FOUNDRY_ARCHE_ROOT` / `FOUNDRY_ARCHE_SSH_URL` | `arche_root` / `arche_ssh_url` | 设计空间仓库根目录与 agent 的 SSH 入口 |
+| `OPENAI_API_KEY` / `FOUNDRY_OPENAI_BASE_URL` / `FOUNDRY_OPENAI_MODEL` | `openai_api_key` / `openai_base_url` / `openai_model` | 平台模型 |
+| `FOUNDRY_GIT_GATEWAY_ROOT` | 无文件键，默认 `<arche_root>/git` | git 网关托管的裸仓库根 |
+| `FOUNDRY_GITLAB_TOKEN` | 无文件键 | 在 GitLab 上开合并请求用的 token |
+| `RUST_LOG` | 无文件键，默认 `foundry=info,tower_http=info` | 日志过滤 |
 
 初始账号/密码和会话 token 不会写入日志；配置文件中的数据库密码和初始密码不要提交到仓库。
 

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build the image every `shell = true` agent runs in.
+#
+# The Containerfile copies a prebuilt `arche` into the image, so the binary has
+# to be built first (and copied into the build context, which is this
+# directory). The tag defaults to `DEFAULT_SHELL_IMAGE`
+# (projects/foundry/crates/shared/src/lib.rs); agents fail to start with
+# "image ... is missing" when no image carries that tag.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+IMAGE="${1:-localhost/foundry-shell:1}"
+PROFILE="${PROFILE:-release}"
+ROOT="$(cd ../../../.. && pwd)"
+ARCH=$( if [ "$PROFILE" = "release" ]; then echo release; else echo debug; fi )
+
+if [ ! -x "$ROOT/target/${ARCH}/arche" ]; then
+  echo "error: $ROOT/target/${ARCH}/arche is missing" >&2
+  echo "build it first: (cd $ROOT && cargo build --profile $PROFILE -p arche)" >&2
+  exit 1
+fi
+
+# `arche` is a build artifact and is gitignored; leave no copy behind.
+install -m 0755 "$ROOT/target/${ARCH}/arche" ./arche
+trap 'rm -f ./arche' EXIT
+
+podman build -t "$IMAGE" .
+echo "built $IMAGE"
+echo "if this is not the default tag, set shell_image = \"$IMAGE\" in ~/.foundry/foundry.toml"

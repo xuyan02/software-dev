@@ -15,6 +15,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # `~/.foundry` holds the only copy of each project's Arche repository,
+    # the agent workspaces and the master key that decrypts agent credentials.
+    # Without this volume a rebuild of the container (image update, `down` then
+    # `up`) throws them away while Postgres keeps the rows pointing at them.
+    volumes:
+      - foundry-home:/home/foundry
     restart: unless-stopped
 
   postgres:
@@ -36,3 +42,4 @@ services:
 
 volumes:
   foundry-pg:
+  foundry-home:

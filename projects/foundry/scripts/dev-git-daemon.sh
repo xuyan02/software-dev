@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 GIT_ROOT="${FOUNDRY_GIT_ROOT:-$HOME/git}"
 REPO_NAME="${FOUNDRY_GIT_REPO:-$(basename "$ROOT").git}"
 PORT="${FOUNDRY_GIT_PORT:-9418}"
-IMAGE="${FOUNDRY_GIT_IMAGE:-localhost/openergasterion-shell:1}"
+IMAGE="${FOUNDRY_GIT_IMAGE:-localhost/foundry-shell:1}"
 NAME="${FOUNDRY_GIT_NAME:-foundry-git}"
 
 mkdir -p "$GIT_ROOT"

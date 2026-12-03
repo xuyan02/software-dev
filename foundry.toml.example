@@ -1,35 +1,47 @@
 # Foundry runtime configuration (example).
 #
-# Copy to ~/.foundry/foundry.toml. Foundry reads no environment variables.
-# Missing keys fall back to built-in defaults.
-# Unknown keys are rejected at startup so typos fail loudly.
+# Two sources, one contract:
+#   * `~/.foundry/foundry.toml` — what a developer keeps on their machine;
+#   * the environment — what a container gets (every file key has a variable,
+#     listed next to it below), and the environment wins.
+# Missing keys fall back to built-in defaults. Unknown file keys are rejected at
+# startup so typos fail loudly. An environment variable that is not listed here
+# is not read by anything.
 #
-# The config file can contain the database password and the initialization
-# passphrase; keep it readable only by its owner (chmod 600).
+# The file can contain the database password and the initialization passphrase;
+# keep it readable only by its owner (chmod 600).
 
-addr = "127.0.0.1:8080"
-database_url = "postgres://foundry:foundry@localhost:5432/foundry"
+addr = "127.0.0.1:8080"                  # FOUNDRY_ADDR
+database_url = "postgres://foundry:foundry@localhost:5432/foundry"  # DATABASE_URL
 
 # Initial account used to sign in to the first-run setup flow. This is an
 # authorization identity, not a system account.
-bootstrap_handle = "admin"
+bootstrap_handle = "admin"              # FOUNDRY_BOOTSTRAP_HANDLE
 # Display name prefilled on the new-administrator form.
-bootstrap_name = "Administrator"
+bootstrap_name = "Administrator"        # FOUNDRY_BOOTSTRAP_NAME
 
 # Initial password paired with bootstrap_handle. While the account table is
 # empty, this pair signs in to /setup and authorizes creation of the first
 # administrator. It is NOT the administrator's password; the operator chooses
 # that on the setup page. Required while the account table is empty, ignored
 # afterwards.
-bootstrap_password = "change-this-initialization-passphrase"
+bootstrap_password = "change-this-initialization-passphrase"  # FOUNDRY_BOOTSTRAP_PASSWORD
 
-session_ttl_hours = 168
+# Login session lifetime. Must be 1..=87600 hours: the login path adds it to
+# "now", so a value outside that range is refused at startup instead of failing
+# (or being silently clamped) on every login.
+session_ttl_hours = 168                 # FOUNDRY_SESSION_TTL_HOURS
 
 # Platform model used by managed agents. The key is never written to the
 # database. Keep this file chmod 600.
-openai_api_key = "sk-..."
-openai_base_url = "https://api.deepseek.com/v1"
-openai_model = "deepseek-chat"
+openai_api_key = "sk-..."               # OPENAI_API_KEY
+openai_base_url = "https://api.deepseek.com/v1"  # FOUNDRY_OPENAI_BASE_URL
+openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
+
+# Built workflow-editor SPA. The control plane serves `/workflows/editor/` from
+# this directory and answers 503 until it exists. In the container image the
+# editor is built into /usr/local/share/foundry-editor.
+# editor_dir = "web/workflow-editor/dist"               # FOUNDRY_EDITOR_DIR
 
 # GitHub App used to mint short-lived repository tokens. The private key stays
 # in this file's directory (or wherever this path points) and is never sent to
@@ -38,14 +50,21 @@ openai_model = "deepseek-chat"
 # github_app_private_key_file = "/home/me/.foundry/github-app.pem"
 # github_api_base = "https://api.github.com"
 
-# Arche repositories. New projects are created under this root;
-# each project is one Arche repository. Agents reach them through the SSH
-# address below, served by the forced command installed from
-# projects/arche/deploy/.
-# arche_root = "/home/me/.foundry/arche"
-# arche_ssh_url = "ssh://foundry-arche@192.0.2.10"
+# Arche repositories. New projects are created under this root; each project is
+# one Arche repository. Agents reach them through the SSH address below, served
+# by the forced command installed from projects/arche/deploy/.
+# arche_root = "/home/me/.foundry/arche"                 # FOUNDRY_ARCHE_ROOT
+# arche_ssh_url = "ssh://foundry-arche@192.0.2.10"      # FOUNDRY_ARCHE_SSH_URL
 
 # Image used for an agent's persistent shell (CLI/API/Web artifact tests).
-# shell_image = "localhost/openergasterion-shell:1"
+# Build it with projects/foundry/deploy/shell/install.sh, or set this to the tag
+# that script produced.
+# shell_image = "localhost/foundry-shell:1"             # FOUNDRY_SHELL_IMAGE
 # Desktop capsule image used when a project's test capsule is `desktop`.
-# desktop_image = "localhost/linux-capsule:1"
+# desktop_image = "localhost/linux-capsule:1"           # FOUNDRY_DESKTOP_IMAGE
+
+# Read straight from the environment by the control plane (no file key):
+#   FOUNDRY_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
+#                             (default `<arche_root>/git`)
+#   FOUNDRY_GITLAB_TOKEN      token used to open merge requests on GitLab
+#   RUST_LOG                  tracing filter

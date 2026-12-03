@@ -28,6 +28,10 @@ members = [
     "projects/arche/crates/arche-core",
     "projects/arche/crates/arche-client",
     "projects/arche/crates/arche-server",
+    # The new-project template is a real package: keeping it a member is what
+    # makes `cargo clippy/test --workspace` notice a broken template before a
+    # generated project inherits it.
+    "shared/templates/rust-service",
     # new projects: insert member below this line
 ]
 
