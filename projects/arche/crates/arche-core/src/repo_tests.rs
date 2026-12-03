@@ -3895,6 +3895,62 @@ fn a_pack_that_is_not_stored_is_not_answered_with_another_pack() {
     );
 }
 
+/// A reader that is answering with a record decides what the record may cost: it is asked about
+/// each piece and answers whether it wants the next one, and a record it refuses - larger than an
+/// answer may be, or one the process has no room for - is not walked past the piece that was
+/// refused. What this reads is a loose record, which is a file of its own; the same read of a
+/// record a pack holds is `pack::tests::a_read_stops_at_the_piece_a_caller_does_not_want`.
+#[test]
+fn a_loose_record_is_read_a_piece_at_a_time_and_stops_when_the_reader_does() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let relative = "symbols/aa/bb/cc";
+    let path = repo.dir().join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let payload = vec![b's'; 3 * 64 * 1024];
+    fs::write(&path, &payload).unwrap();
+
+    let mut pieces = 0;
+    let mut read = 0;
+    let here = repo
+        .read_record(relative, &mut |piece| {
+            pieces += 1;
+            read += piece.len();
+            Ok(false)
+        })
+        .unwrap();
+    assert!(here, "the loose record was answered as not here");
+    assert_eq!(
+        pieces, 1,
+        "the read went on past the piece that was refused"
+    );
+    assert_eq!(
+        read,
+        64 * 1024,
+        "a read is a piece of the record, not all of it"
+    );
+
+    // And what reads it all gets the record, as one value and as pieces.
+    let mut whole = Vec::new();
+    assert!(
+        repo.read_record(relative, &mut |piece| {
+            whole.extend_from_slice(piece);
+            Ok(true)
+        })
+        .unwrap()
+    );
+    assert_eq!(whole, payload);
+    assert_eq!(repo.record_bytes(relative).unwrap().unwrap(), payload);
+
+    // A name this repository does not have is `false`, which is `record_bytes`'s `None`.
+    assert!(
+        !repo
+            .read_record("symbols/aa/bb/absent", &mut |_| Ok(true))
+            .unwrap()
+    );
+    assert_eq!(repo.record_bytes("symbols/aa/bb/absent").unwrap(), None);
+}
+
 /// One edit is one change of the record set, however many records it writes: a listing is
 /// keyed on "the set moved", not on how many objects it gained, and a change per record made
 /// every edit pay an fsync of the record, an exclusive lock of the version file and a second

@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use arche_core::protocol::BRANCH_NOT_FOUND;
 
-use crate::body::{Body, BodyBudget, BodyReservation, MAX_IN_FLIGHT_BODIES, RequestBody};
+use crate::body::{
+    AnswerBody, Body, HeldBytes, HeldBytesCount, MAX_IN_FLIGHT_ANSWERS, MAX_IN_FLIGHT_BODIES,
+    RequestBody,
+};
 use crate::options::ServerOptions;
 use crate::routes::{Answer, Ask, Repositories, answer};
 use crate::session::PushSessions;
@@ -72,7 +75,8 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
         ),
         token: options.token.clone(),
         admin_token: options.admin_token.clone(),
-        bodies: Arc::new(BodyBudget::new()),
+        bodies: Arc::new(HeldBytes::new(MAX_IN_FLIGHT_BODIES)),
+        answers: Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS)),
         io_timeout: options.io_timeout,
         request_timeout: options.request_timeout,
     });
@@ -185,15 +189,20 @@ pub(crate) fn refuse_connection(mut stream: TcpStream, deadline: Deadline) {
 
 /// What every connection of one server is served with.
 ///
-/// The repositories and the tokens are the policy; the body budget is the state the
-/// connections share. They are one value because they belong to one server: a second copy
-/// of any of them - a second session registry ([`Repositories`] holds the one), a second
-/// budget - is a second limit that does not limit what the first one does.
+/// The repositories and the tokens are the policy; the room for the bodies being read and for
+/// the answers being written is the state the connections share. They are one value because
+/// they belong to one server: a second copy of any of them - a second session registry
+/// ([`Repositories`] holds the one), a second budget - is a second limit that does not limit
+/// what the first one does.
 pub(crate) struct ServeContext {
     repositories: Repositories,
     token: Option<String>,
     admin_token: Option<String>,
-    bodies: Arc<BodyBudget>,
+    bodies: Arc<HeldBytes>,
+    /// The room the answers being written hold of the process, which is what a route that
+    /// answers with a record - or with a listing of them - reads against
+    /// ([`crate::answers`]).
+    answers: Arc<HeldBytes>,
     /// How long one read or write on a connection may wait, and how long one whole
     /// request - its head, its body and the answer to it - may take; the deadline of each
     /// request is made from both, and it is what sets the wait of every operation.
@@ -293,12 +302,13 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
             path: &request.path,
             body: request.body.as_bytes(),
             admin,
+            answers: &context.answers,
         },
     );
     match response {
         Ok(answer) => {
             let (status, body) = frame(answer);
-            write_response(&mut stream, deadline.answer(), status, &body)
+            write_response(&mut stream, deadline.answer(), status, body.as_bytes())
         }
         // A route's error is this server failing to do what the request asked for, and the
         // answer to it is the same over both transports: one line saying why.
@@ -318,18 +328,31 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
 /// taken or the upload has to start again, and `Missing` and `MissingBranch` are both `404`
 /// with different bodies, because only the second one is a "not found" a client acts on by
 /// re-reading a listing.
-fn frame(answer: Answer) -> (&'static str, Vec<u8>) {
+///
+/// The body is an [`AnswerBody`] and not a `Vec`: an answer counted against the process's room
+/// ([`MAX_IN_FLIGHT_ANSWERS`]) holds that room until it has been written, so the count has to
+/// travel with the bytes to the line that writes them and be given back when they are done.
+fn frame(answer: Answer) -> (&'static str, AnswerBody) {
     match answer {
         Answer::Body(body) => ("200 OK", body),
-        Answer::Made => ("201 Created", Vec::new()),
-        Answer::Refused(text) => ("400 Bad Request", text.into_bytes()),
-        Answer::Forbidden(text) => ("403 Forbidden", text.into_bytes()),
-        Answer::Missing => ("404 Not Found", Vec::new()),
-        Answer::MissingBranch => ("404 Not Found", BRANCH_NOT_FOUND.as_bytes().to_vec()),
-        Answer::NotAllowed => ("405 Method Not Allowed", Vec::new()),
-        Answer::Conflict(text) => ("409 Conflict", text.into_bytes()),
-        Answer::TooLarge(text) => ("413 Content Too Large", text.into_bytes()),
-        Answer::Busy(text) => ("503 Service Unavailable", text.into_bytes()),
+        Answer::Made => ("201 Created", AnswerBody::bounded(Vec::new())),
+        Answer::Refused(text) => ("400 Bad Request", AnswerBody::bounded(text.into_bytes())),
+        Answer::Forbidden(text) => ("403 Forbidden", AnswerBody::bounded(text.into_bytes())),
+        Answer::Missing => ("404 Not Found", AnswerBody::bounded(Vec::new())),
+        Answer::MissingBranch => (
+            "404 Not Found",
+            AnswerBody::bounded(BRANCH_NOT_FOUND.as_bytes().to_vec()),
+        ),
+        Answer::NotAllowed => ("405 Method Not Allowed", AnswerBody::bounded(Vec::new())),
+        Answer::Conflict(text) => ("409 Conflict", AnswerBody::bounded(text.into_bytes())),
+        Answer::TooLarge(text) => (
+            "413 Content Too Large",
+            AnswerBody::bounded(text.into_bytes()),
+        ),
+        Answer::Busy(text) => (
+            "503 Service Unavailable",
+            AnswerBody::bounded(text.into_bytes()),
+        ),
     }
 }
 
@@ -503,7 +526,7 @@ impl RequestHead {
         mut self,
         stream: &mut TcpStream,
         deadline: Deadline,
-        reservation: &mut BodyReservation,
+        reservation: &mut HeldBytesCount,
     ) -> std::result::Result<Request, BodyError> {
         let body_end = self.body_start + self.content_length;
         let mut chunk = [0u8; 4096];

@@ -1,4 +1,4 @@
-//! The bodies a request may carry, and what the process holds of them.
+//! The bodies a request may carry and an answer may be, and what the process holds of them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,50 +151,78 @@ pub(crate) const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
 /// bounded by the request's own deadline ([`crate::http::Deadline`]).
 pub(crate) const MAX_IN_FLIGHT_BODIES: usize = 2 * MAX_BUNDLE_BODY;
 
-/// How much body the requests being read right now are charged against
-/// [`MAX_IN_FLIGHT_BODIES`].
-pub(crate) struct BodyBudget {
+/// Most one answer may carry.
+///
+/// An answer is what a repository holds, not what a request asks for: a record is one object,
+/// symbol or commit, and it can be a pack - a record set, which is the size of the repository
+/// that holds it ([`crate::routes::Answer::Body`], [`crate::answers::record_answer`]). What
+/// bounds one answer is what a client can read of it: this is the number the client's own
+/// transport refuses a declared body past, because one push bundle is the largest thing the
+/// two sides exchange - so an answer larger than it is one no `arche` client takes, and
+/// holding it would spend the process's memory on bytes whose only reader hangs up.
+pub(crate) const MAX_ANSWER_BODY: usize = MAX_BUNDLE_BODY;
+
+/// How much answer this process holds at once.
+///
+/// The bytes of an answer are held from the moment they are read to the moment the peer has
+/// read them, and a peer decides how long that is ([`crate::http::Deadline`] bounds it).
+/// [`MAX_ANSWER_BODY`] bounds one answer, and [`MAX_CONNECTIONS`] bounds how many answers are
+/// being written at once - their product is what the process would hold if only the first
+/// bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists for, on the
+/// side a request does not have to send anything to reach. So an answer is counted here as
+/// it is read or built, and the count goes back down when it has been written; a request that
+/// finds the process full of answers is answered `503` and can be sent again.
+pub(crate) const MAX_IN_FLIGHT_ANSWERS: usize = 2 * MAX_ANSWER_BODY;
+
+/// Bytes the process holds against one bound.
+///
+/// The two things a request brings and takes are counted with this, and they are counted the
+/// same way: what a request's body holds is bounded by [`MAX_IN_FLIGHT_BODIES`], what the
+/// answers being written hold by [`MAX_IN_FLIGHT_ANSWERS`], and what is counted is the bytes
+/// that are here at the moment of counting rather than a declared length
+/// ([`HeldBytesCount::count`]).
+pub(crate) struct HeldBytes {
+    limit: usize,
     charged: AtomicUsize,
 }
 
-impl BodyBudget {
-    pub(crate) fn new() -> Self {
+impl HeldBytes {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
+            limit,
             charged: AtomicUsize::new(0),
         }
     }
 
-    /// The count of one request's body, which starts at nothing and grows as the body
-    /// arrives ([`BodyReservation::count`]).
-    pub(crate) fn watch(self: &Arc<Self>) -> BodyReservation {
-        BodyReservation {
-            budget: Arc::clone(self),
+    /// The count of one request's body or one answer, which starts at nothing and grows as
+    /// the bytes arrive ([`HeldBytesCount::count`]).
+    pub(crate) fn watch(self: &Arc<Self>) -> HeldBytesCount {
+        HeldBytesCount {
+            held: Arc::clone(self),
             bytes: 0,
         }
     }
 }
 
-/// One body as the process holds it; dropping it gives the room back.
-pub(crate) struct BodyReservation {
-    budget: Arc<BodyBudget>,
+/// One body or one answer as the process holds it; dropping it gives the room back.
+pub(crate) struct HeldBytesCount {
+    held: Arc<HeldBytes>,
     bytes: usize,
 }
 
-impl BodyReservation {
-    /// Count `bytes` more of body, or answer `false` when the process has no room -
-    /// in which case nothing was counted and the request's bytes so far are given back
-    /// when it is dropped.
+impl HeldBytesCount {
+    /// Count `bytes` more, or answer `false` when the process has no room - in which case
+    /// nothing was counted and the bytes so far are given back when this is dropped.
     ///
-    /// The count may pass the limit for an instant - two requests counting at once -
-    /// and is put back before the request is refused, exactly like
-    /// [`crate::http::Connections`].
+    /// The count may pass the limit for an instant - two requests counting at once - and is
+    /// put back before the request is refused, exactly like [`crate::http::Connections`].
     pub(crate) fn count(&mut self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
         }
-        let charged = self.budget.charged.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        if charged > MAX_IN_FLIGHT_BODIES {
-            self.budget.charged.fetch_sub(bytes, Ordering::AcqRel);
+        let charged = self.held.charged.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if charged > self.held.limit {
+            self.held.charged.fetch_sub(bytes, Ordering::AcqRel);
             return false;
         }
         self.bytes += bytes;
@@ -202,9 +230,50 @@ impl BodyReservation {
     }
 }
 
-impl Drop for BodyReservation {
+impl Drop for HeldBytesCount {
     fn drop(&mut self) {
-        self.budget.charged.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.held.charged.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// The body of one answer, and the room it takes of [`MAX_IN_FLIGHT_ANSWERS`] until it has
+/// been written.
+///
+/// An answer is not a request: it is built here and read by the peer, so what it holds is
+/// held until the last byte of it has gone out. Carrying the count with the bytes is what
+/// makes that one lifetime - the room is given back when the answer is dropped, not when the
+/// route that answered returns - and what a transport writes is [`Self::as_bytes`].
+pub(crate) struct AnswerBody {
+    bytes: Vec<u8>,
+    /// The room this answer was counted against, when it had to be counted: the bytes of an
+    /// answer the rule that built it already bounds (a listing page, an error line) are not
+    /// one the process needs room for. Held for as long as the bytes are, and given back when
+    /// they are dropped ([`HeldBytesCount`]).
+    _held: Option<HeldBytesCount>,
+}
+
+impl AnswerBody {
+    /// An answer the rule that built it already bounds.
+    ///
+    /// A listing page carries `arche_core::protocol::LISTING_PAGE_BYTES` of names at most, a
+    /// refusal is one line, and a `GET source` is a repository's config: what such an answer
+    /// holds is a bound of its own, so it is not counted against the room the answers that
+    /// belong to the repository are counted against.
+    pub(crate) fn bounded(bytes: Vec<u8>) -> Self {
+        Self { bytes, _held: None }
+    }
+
+    /// An answer counted against the room it was read or built under
+    /// ([`HeldBytesCount`]).
+    pub(crate) fn held(bytes: Vec<u8>, held: HeldBytesCount) -> Self {
+        Self {
+            bytes,
+            _held: Some(held),
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -217,7 +286,7 @@ mod tests {
     /// share of the process behind.
     #[test]
     fn a_count_is_given_back_when_the_request_ends() {
-        let budget = Arc::new(BodyBudget::new());
+        let budget = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_BODIES));
         {
             let mut first = budget.watch();
             assert!(first.count(1024));
@@ -271,7 +340,7 @@ mod tests {
     /// budget to the requests that do send one.
     #[test]
     fn a_request_that_has_read_nothing_holds_nothing() {
-        let budget = Arc::new(BodyBudget::new());
+        let budget = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_BODIES));
         let mut declared = vec![budget.watch(), budget.watch(), budget.watch()];
         for reservation in &mut declared {
             assert!(reservation.count(0));

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,6 +70,13 @@ pub use crate::maintenance::{PUSH_SESSION_PREFIX, TRANSFER_SESSION_PREFIX};
 /// fold stays an order of magnitude under the set itself while the walk a lookup makes
 /// stays a handful of binary searches.
 pub const MAX_PACKS: usize = 32;
+
+/// How much of a loose record is read at a time.
+///
+/// A record is answered by a request, and what one request holds of it while it reads is this
+/// piece and the answer it is building - never the whole file on top of the answer, which for
+/// a record a listing named as a pack is a record set ([`Repository::read_record`]).
+const LOOSE_PIECE: usize = 64 * 1024;
 
 /// Which format a repacking pass writes its pack in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1335,16 +1343,26 @@ impl Repository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         let dir = root.join(ARCHE_DIR);
-        // What a removal of a `.arche` that was killed left beside it is collected here, before the
-        // `.arche` itself is looked at, best effort like the sweeps below: a command that opens a
-        // repository is the step that follows one (`lifecycle::sweep_taken_back`), and what a killed
-        // removal leaves is exactly "no `.arche`, a marked tree under `.arche-taken-back-<pid>-<n>`",
-        // the state the look below refuses the root in, so a sweep after it would never run for the
-        // state it exists for.
-        // What is collected is a tree somebody already decided to destroy, never a `.arche` that lost
-        // part of itself.
-        crate::lifecycle::sweep_taken_back(&root);
         if !dir.is_dir() {
+            // What a removal of a `.arche` that was killed left beside it is collected here, before
+            // the root is refused, best effort like the sweeps below: a command that opens a
+            // repository is the step that follows one (`lifecycle::sweep_taken_back`), and what a
+            // killed removal leaves is exactly "no `.arche`, a marked tree under
+            // `.arche-taken-back-<pid>-<n>`" - the state this branch is.
+            //
+            // The sweep is asked of this state and not of opening: what it collects is a tree a
+            // removal moved away, and a removal moves the whole `.arche` away, so a root that has
+            // one is not a root a kill left a leftover beside. Opening a repository is a step of
+            // every request a server answers ([`crate::Repository::open`] per request in
+            // `arche-server`), and the sweep is a walk of the workspace: asked of a repository, it
+            // would make every read pay for the names in the directory it is read from, for a
+            // leftover that state cannot hold. What a leftover beside a `.arche` that was filled
+            // again is collected by is the next claim, which sweeps before it looks
+            // (`lifecycle::Initialisation::claim`).
+            //
+            // What is collected is a tree somebody already decided to destroy, never a `.arche`
+            // that lost part of itself.
+            crate::lifecycle::sweep_taken_back(&root);
             bail!("{} is not an Arche repository", root.display());
         }
         // A command that opens a repository is a somebody, and the two leases say nothing about it:
@@ -1635,9 +1653,51 @@ impl Repository {
     /// commit and pack are all addressed by their hash - never "some record of
     /// that kind": a name nothing is stored under is answered as absent, so a
     /// fetch cannot take another record's bytes under this one's name.
+    ///
+    /// This is the whole of the record as one value. A caller that answers with the record
+    /// asks [`Self::read_record`] instead, so that what it holds of a record that is a
+    /// record set - a pack - is a piece of it and not the file.
     pub fn record_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.dir.join(relative)) {
-            Ok(bytes) => return Ok(Some(bytes)),
+        let mut bytes = Vec::new();
+        let here = self.read_record(relative, &mut |piece| {
+            bytes.extend_from_slice(piece);
+            Ok(true)
+        })?;
+        Ok(here.then_some(bytes))
+    }
+
+    /// Read a transferable record into `into`, a piece at a time, and answer whether this
+    /// repository has that name.
+    ///
+    /// The name is looked up exactly as [`Self::record_bytes`] looks it up - the loose file
+    /// under that path, then the packs of this repository for the hash it ends in - and what
+    /// differs is who owns the bytes while they are read: `into` is asked about each piece
+    /// and answers whether it wants the next one. A caller that is answering with the record
+    /// decides there what a record may cost: it appends the pieces to the answer it is
+    /// building, and a record that is larger than an answer may be - or one the process has
+    /// no room for right now - stops the read where it is (`false`) instead of walking bytes
+    /// it will not carry.
+    ///
+    /// `false` as the answer means "no such name": this repository does not serve it, which
+    /// is [`Self::record_bytes`]'s `None`.
+    pub fn read_record(
+        &self,
+        relative: &str,
+        into: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        match File::open(self.dir.join(relative)) {
+            Ok(mut file) => {
+                let mut piece = vec![0u8; LOOSE_PIECE];
+                loop {
+                    let count = file.read(&mut piece)?;
+                    if count == 0 {
+                        return Ok(true);
+                    }
+                    if !into(&piece[..count])? {
+                        return Ok(true);
+                    }
+                }
+            }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error.into());
             }
@@ -1646,28 +1706,38 @@ impl Repository {
         let name = relative.rsplit('/').next().unwrap_or(relative);
         if relative.starts_with("objects/") {
             let Ok(hash) = ObjectHash::from_hex(name) else {
-                return Ok(None);
+                return Ok(false);
             };
-            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Object, hash.0)? {
-                let mut bytes = b"DSO2".to_vec();
-                bytes.extend_from_slice(&payload);
-                return Ok(Some(bytes));
+            // A loose object is a header and a payload; a packed one is the payload alone, so
+            // the header is written before the pack's first piece - which is also how
+            // [`Self::record_bytes`] reads the two into one value.
+            let mut wrote_the_header = false;
+            let found =
+                crate::pack::find_into(&self.dir, PackKind::Object, hash.0, &mut |piece| {
+                    wrote_the_header = true;
+                    if !into(b"DSO2")? {
+                        return Ok(false);
+                    }
+                    into(piece)
+                })?;
+            if found && !wrote_the_header && !into(b"DSO2")? {
+                return Ok(true);
             }
-        } else if relative.starts_with("symbols/") {
+            return Ok(found);
+        }
+        if relative.starts_with("symbols/") {
             let Ok(hash) = SymbolHash::from_hex(name) else {
-                return Ok(None);
+                return Ok(false);
             };
-            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Symbol, hash.0)? {
-                return Ok(Some(payload));
-            }
-        } else if relative.starts_with("commits/") {
+            return crate::pack::find_into(&self.dir, PackKind::Symbol, hash.0, into);
+        }
+        if relative.starts_with("commits/") {
             let Ok(hash) = CommitHash::from_hex(name) else {
-                return Ok(None);
+                return Ok(false);
             };
-            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Commit, hash.0)? {
-                return Ok(Some(payload));
-            }
-        } else if let Some(hex) = relative
+            return crate::pack::find_into(&self.dir, PackKind::Commit, hash.0, into);
+        }
+        if let Some(hex) = relative
             .strip_prefix("packs/")
             .and_then(|rest| rest.strip_suffix(".pack"))
         {
@@ -1679,13 +1749,11 @@ impl Repository {
             // them would store one pack under another's name and lose what only the
             // missing one holds.
             let Ok(hash) = Hash32::from_hex(hex) else {
-                return Ok(None);
+                return Ok(false);
             };
-            if let Some(payload) = crate::pack::find(&self.dir, PackKind::Pack, hash)? {
-                return Ok(Some(payload));
-            }
+            return crate::pack::find_into(&self.dir, PackKind::Pack, hash, into);
         }
-        Ok(None)
+        Ok(false)
     }
 
     /// Transferable record paths needed by one branch, or `None` when this

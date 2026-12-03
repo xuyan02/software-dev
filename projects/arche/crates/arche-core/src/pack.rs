@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -800,6 +801,14 @@ fn read_hash(bytes: &[u8], position: &mut usize) -> Result<Hash32> {
     Ok(Hash32::from_bytes(value.try_into().expect("32 bytes")))
 }
 
+/// How much of one record is read at a time.
+///
+/// A record can be a record set - a pack a listing named - so what reading one costs is
+/// decided here and not by the file: a piece is what a reader holds of a record while it
+/// reads the record, and it is what a caller that answers with the record appends to the
+/// answer it is building.
+const PAYLOAD_PIECE: usize = 64 * 1024;
+
 struct PackIndex {
     /// Sorted by `(hash, kind)`.
     entries: Vec<IndexEntry>,
@@ -815,13 +824,33 @@ impl PackIndex {
             .map(|index| self.entries[index])
     }
 
-    fn read_payload(&self, entry: IndexEntry) -> Result<Vec<u8>> {
+    /// The records of the pack stored as the record `entry` names, taken to `into` a piece at
+    /// a time.
+    ///
+    /// A record is read into the answer of one request, and a record can be a record set -
+    /// a pack a listing named ([`crate::repo::Repository::record_bytes`]) - so what a piece
+    /// is decides how much of the process one request holds at a time: the whole payload is
+    /// never a `Vec` of its own here, and a caller that stops asking for pieces
+    /// ([`find_into`]) stops the read instead of walking bytes it will not carry.
+    fn read_payload_into(
+        &self,
+        entry: IndexEntry,
+        into: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
         let mut file = self.file.lock().expect("pack index lock poisoned");
         let (start, end) = record_region(&mut file, entry)?;
         file.seek(SeekFrom::Start(start))?;
-        let mut payload = vec![0u8; usize::try_from(end - start).context("record does not fit")?];
-        file.read_exact(&mut payload)?;
-        Ok(payload)
+        let mut left = end - start;
+        let mut piece = vec![0u8; PAYLOAD_PIECE];
+        while left > 0 {
+            let take = usize::try_from(left.min(PAYLOAD_PIECE as u64)).expect("piece fits");
+            file.read_exact(&mut piece[..take])?;
+            left -= take as u64;
+            if !into(&piece[..take])? {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// The records of the pack stored as the record `entry` names, with the offsets they
@@ -888,7 +917,27 @@ fn pack_stamp(path: &Path) -> Result<Option<PackStamp>> {
     }
 }
 
-static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PackStamp, Arc<PackIndex>)>>> = OnceLock::new();
+/// The index of one pack, kept while something else still holds it.
+///
+/// An index holds the file it reads through, and open files are what a process runs out of:
+/// `EMFILE` does not make one repository slower, it makes every lookup of every repository
+/// fail. So an entry here keeps no file open of its own: it is a path, the stamp of the file
+/// the index was read from, and a reference that holds nothing alive. What the process holds
+/// open is what the sets below are holding ([`PACK_SETS`]), and that is where the bound is
+/// ([`MAX_OPEN_PACK_FILES`]); a pack no set holds any more takes its open file with it when
+/// the last holder drops the index, and the entry that named it dies with the next
+/// insertion - which is also what keeps the paths a long running process has read from
+/// adding up.
+///
+/// What the entry is for is the other direction: a set that is read again - its record set
+/// changed, its directory moved, it was given up for the room and is being read back - reuses
+/// the index of every pack whose file did not change in between, instead of parsing the
+/// index of a record set that may hold a record per entry.
+static PACK_CACHE: OnceLock<PackCache> = OnceLock::new();
+
+/// The cache itself: a path, the stamp of the file's index, and the index while something
+/// holds it ([`PACK_CACHE`]).
+type PackCache = Mutex<HashMap<PathBuf, (PackStamp, Weak<PackIndex>)>>;
 
 /// Scan a legacy pack once, recording record offsets but not payloads.
 ///
@@ -1078,8 +1127,9 @@ fn pack_index(path: &Path) -> Result<Option<Arc<PackIndex>>> {
         let cache = cache.lock().expect("pack cache poisoned");
         if let Some((cached, index)) = cache.get(path)
             && *cached == stamp
+            && let Some(index) = index.upgrade()
         {
-            return Ok(Some(Arc::clone(index)));
+            return Ok(Some(index));
         }
     }
     let Some((stamp, index)) = load_stable_index(path)? else {
@@ -1087,18 +1137,15 @@ fn pack_index(path: &Path) -> Result<Option<Arc<PackIndex>>> {
     };
     let index = Arc::new(index);
     let mut cache = cache.lock().expect("pack cache poisoned");
-    // An entry is a path, the index read from it and the file that index reads
-    // through. Paths move: a repack publishes a pack under the name its records
-    // earn, a collection pass replaces the packs it rewrote, and both remove what
-    // nothing points at - and a path that is gone is never asked for again.
-    // An entry whose file is gone can therefore never be used, while it still holds
-    // an open file, so it is dropped here: what the cache keeps is one entry per
-    // pack that is there. Callers that move a pack also drop its entry themselves
-    // ([`invalidate_pack`]); this is what keeps the ones they cannot cover - a file
-    // removed by another process, a path this build renamed itself - from adding
-    // up.
-    cache.retain(|cached, _| cached.is_file());
-    cache.insert(path.to_path_buf(), (stamp, Arc::clone(&index)));
+    // An entry is a path, the stamp of the file the index was read from, and a reference
+    // that holds nothing alive: what keeps a file open is a set holding the index
+    // ([`PACK_SETS`]), so an entry whose index nobody holds is an entry that cannot be used
+    // and whose file is already closed. It is dropped here, which is what keeps the paths a
+    // long running process has read from adding up while it serves more repositories than it
+    // keeps sets for. Callers that move a pack also drop its entry themselves
+    // ([`invalidate_pack`]).
+    cache.retain(|_, (_, cached)| cached.strong_count() > 0);
+    cache.insert(path.to_path_buf(), (stamp, Arc::downgrade(&index)));
     drop(cache);
     Ok(Some(index))
 }
@@ -1122,7 +1169,8 @@ pub(crate) fn invalidate_pack(path: &Path) {
     }
 }
 
-/// The paths the pack cache holds an index for.
+/// The paths the pack cache holds an index for, as a test reads it: the entries whose index
+/// something still holds - the ones whose file is open.
 #[cfg(test)]
 pub(crate) fn cached_paths() -> Vec<PathBuf> {
     let Some(cache) = PACK_CACHE.get() else {
@@ -1131,8 +1179,9 @@ pub(crate) fn cached_paths() -> Vec<PathBuf> {
     cache
         .lock()
         .expect("pack cache poisoned")
-        .keys()
-        .cloned()
+        .iter()
+        .filter(|(_, (_, cached))| cached.strong_count() > 0)
+        .map(|(path, _)| path.clone())
         .collect()
 }
 
@@ -1146,6 +1195,9 @@ struct PackSet {
     stamp: PackStamp,
     version: crate::records::Version,
     packs: Arc<Vec<Arc<PackIndex>>>,
+    /// When this set was read, in the order the sets of this process were read: what says
+    /// which one is given up first when the room below is needed.
+    read_at: usize,
 }
 
 /// The pack sets this process has read, one per directory of packs.
@@ -1175,19 +1227,74 @@ struct PackSet {
 /// the file it was before, which is why there is none: [`invalidate_pack`] is also what the
 /// pass that moves or removes a pack calls, and it drops the entry of the directory it
 /// changed.
+///
+/// A set holds the files its indices are open on, and `arche serve` answers for every
+/// repository under its root: what a set costs belongs to the repository that was read and
+/// not to the request that asked for it, so past the room of [`MAX_OPEN_PACK_FILES`] the
+/// set read longest ago is given up ([`room_for_set`]).
 static PACK_SETS: OnceLock<Mutex<HashMap<PathBuf, PackSet>>> = OnceLock::new();
 
 fn pack_sets() -> &'static Mutex<HashMap<PathBuf, PackSet>> {
     PACK_SETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// How many directories of packs this process keeps a set for.
+/// How many pack files this process keeps open through the sets above.
 ///
-/// A set holds an open file per pack, so it cannot be kept for every directory a long
-/// running process has ever looked at. Past this many, the entries whose directory is gone
-/// are dropped, and a process still over it gives its cache up rather than its file
-/// descriptors: a set is an answer that can always be read from the directory again.
-const MAX_CACHED_PACK_SETS: usize = 64;
+/// A set holds an index per pack, and an index holds the file it reads through, so what a
+/// cache of sets costs is open files - and open files are what a process runs out of first:
+/// `EMFILE` does not make one repository slower, it makes [`pack_index`] fail and every
+/// lookup of every repository answer with an error, which on a server is every `GET
+/// files/<record>` and every fetch. A count of sets is therefore not the bound: `64` sets of
+/// [`crate::repo::MAX_PACKS`] packs is `2048` files, past the usual limit on its own, and it
+/// grows with the repositories a server is root for rather than with what it is asked. This
+/// is the count that is kept - one set can hold up to [`crate::repo::MAX_PACKS`] packs, so
+/// the room is that many repositories' worth of a full set - and it is counted over what the
+/// sets hold, so a repository whose packs directory holds more than this is answered without
+/// being kept ([`room_for_set`]).
+///
+/// A set that is given up takes its indices with it, and an index is what holds the file
+/// open: the file goes when the last holder drops it, which is also what the entries of
+/// [`PACK_CACHE`] are (a reference that holds nothing alive). A set is an answer that can
+/// always be read from the directory again, so what is given up is time, never an answer.
+const MAX_OPEN_PACK_FILES: usize = 256;
+
+/// The order the sets of this process were last read in, for [`room_for_set`].
+static SET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// Make room for a set of `packs` files, or answer `false` when it is more than the whole
+/// room ([`MAX_OPEN_PACK_FILES`]) - a set that large cannot be kept without giving up every
+/// other repository's.
+///
+/// What goes first is a set whose directory is gone: nothing asks for it again, and its
+/// packs are files this process would hold open for a repository no request can reach. The
+/// rest is given up oldest read first, so what a server keeps is the repositories it is
+/// being asked about, whatever the size of the root.
+fn room_for_set(cache: &mut HashMap<PathBuf, PackSet>, packs: usize) -> bool {
+    if packs > MAX_OPEN_PACK_FILES {
+        return false;
+    }
+    while held_pack_files(cache) + packs > MAX_OPEN_PACK_FILES {
+        let before = cache.len();
+        cache.retain(|packs, _| packs.is_dir());
+        if cache.len() != before {
+            continue;
+        }
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, set)| set.read_at)
+            .map(|(packs, _)| packs.clone());
+        let Some(oldest) = oldest else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+    true
+}
+
+/// How many pack files the sets of this process are holding open.
+fn held_pack_files(cache: &HashMap<PathBuf, PackSet>) -> usize {
+    cache.values().map(|set| set.packs.len()).sum()
+}
 
 /// The packs of the `packs` directory of `dir`, read from it when they changed since they
 /// were read.
@@ -1259,19 +1366,16 @@ fn pack_set(dir: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
     let mut cache = cache.lock().expect("pack set cache poisoned");
     // Whatever is stored for this directory is the set of a state that is not this one.
     cache.remove(&packs);
-    if let Some(version) = kept_for {
-        if cache.len() >= MAX_CACHED_PACK_SETS {
-            cache.retain(|directory, _| directory.is_dir());
-            if cache.len() >= MAX_CACHED_PACK_SETS {
-                cache.clear();
-            }
-        }
+    if let Some(version) = kept_for
+        && room_for_set(&mut cache, set.len())
+    {
         cache.insert(
             packs,
             PackSet {
                 stamp,
                 version,
                 packs: Arc::clone(&set),
+                read_at: SET_READS.fetch_add(1, Ordering::Relaxed),
             },
         );
     }
@@ -1420,13 +1524,37 @@ pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
 }
 
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
-    ask_the_packs_of(dir, |index| match index.find(kind, hash) {
-        Some(record) => Ok(Some(index.read_payload(record)?)),
-        // Not in this pack: the caller looks in the next one, and a name no pack holds
-        // any more is `None`, which the caller answers as "not here" instead of failing
-        // the request.
-        None => Ok(None),
-    })
+    let mut payload = Vec::new();
+    let found = find_into(dir, kind, hash, &mut |piece| {
+        payload.extend_from_slice(piece);
+        Ok(true)
+    })?;
+    Ok(found.then_some(payload))
+}
+
+/// The payload of one record, taken to `into` a piece at a time, and whether a pack of `dir`
+/// holds that name at all.
+///
+/// This is [`find`] for a caller that is answering with the record: what it holds of the
+/// record at one time is one piece, not the whole payload, and a caller that has decided the
+/// record is not one it will carry answers `false` to a piece - no room for it, or larger
+/// than one answer may be - and the read stops there ([`PackIndex::read_payload_into`]).
+/// The record is the first pack that names it, in the order of the set, and a name no pack
+/// holds any more answers `false` like [`find`] answers `None`.
+pub fn find_into(
+    dir: &Path,
+    kind: PackKind,
+    hash: Hash32,
+    into: &mut dyn FnMut(&[u8]) -> Result<bool>,
+) -> Result<bool> {
+    for index in pack_set(dir)?.iter() {
+        let Some(record) = index.find(kind, hash) else {
+            continue;
+        };
+        index.read_payload_into(record, into)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Whether a pack already carries the tail index.
@@ -1874,6 +2002,83 @@ mod tests {
         );
     }
 
+    /// A set holds a file per pack, so the room this process keeps for them is counted in
+    /// files and not in directories: past it, the set read longest ago is given up, and the
+    /// files it held are closed with it. A server is root for every repository it stores and
+    /// reads each of them more than once, so without this the descriptors it uses would be
+    /// the number of repositories an operator put under the root - and `EMFILE` is not one
+    /// repository getting slower, it is every lookup of every repository failing.
+    #[test]
+    fn the_sets_a_process_keeps_are_given_up_by_the_files_they_hold() {
+        let mut cache: HashMap<PathBuf, PackSet> = HashMap::new();
+        let per_set = crate::repo::MAX_PACKS;
+        let mut watched = Vec::new();
+        for _ in 0..=MAX_OPEN_PACK_FILES / per_set {
+            let dir = TempDir::new().unwrap();
+            let packs_dir = dir.path().join("packs");
+            fs::create_dir_all(&packs_dir).unwrap();
+            let mut packs = Vec::new();
+            let mut held = Vec::new();
+            for index in 0..per_set {
+                let path = packs_dir.join(format!("{index}.pack"));
+                fs::write(&path, b"").unwrap();
+                let pack = Arc::new(PackIndex {
+                    entries: Vec::new(),
+                    file: Mutex::new(File::open(&path).unwrap()),
+                });
+                held.push(Arc::downgrade(&pack));
+                packs.push(pack);
+            }
+            assert!(
+                room_for_set(&mut cache, packs.len()),
+                "the room refused a set of {per_set} packs"
+            );
+            cache.insert(
+                packs_dir.clone(),
+                PackSet {
+                    stamp: pack_stamp(&packs_dir).unwrap().unwrap(),
+                    version: crate::records::version(dir.path()),
+                    packs: Arc::new(packs),
+                    read_at: SET_READS.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+            watched.push((dir, packs_dir, held));
+        }
+        assert!(
+            held_pack_files(&cache) <= MAX_OPEN_PACK_FILES,
+            "the sets hold {} pack files, more than the {} the room allows",
+            held_pack_files(&cache),
+            MAX_OPEN_PACK_FILES
+        );
+        // The set read first is the one given up, and its files went with it: what holds a
+        // file open is the index a set holds, so an index nobody holds any more is a file
+        // this process has given back.
+        let (dir, packs, held) = &watched[0];
+        assert!(
+            packs.is_dir(),
+            "the set given up was not the one oldest read"
+        );
+        assert!(
+            dir.path().is_dir(),
+            "the set given up was removed from the disk instead of from the cache"
+        );
+        assert!(
+            held.iter().all(|pack| pack.upgrade().is_none()),
+            "the files of the set that was given up are still held open"
+        );
+        // The set read last is kept: what a process gives up is the repository it is not
+        // being asked about.
+        let (_, packs, held) = watched.last().unwrap();
+        assert!(
+            cache.contains_key(packs),
+            "the set of the last read is not kept"
+        );
+        assert!(
+            held.iter().all(|pack| pack.upgrade().is_some()),
+            "the set of the last read let go of its files"
+        );
+    }
+
     /// A repack publishes the packs it built and removes the ones it collected, so
     /// a reader can walk into a pack path that no longer names a file. "The records
     /// are not in that file" is an answer that sends the reader on to whichever pack
@@ -1935,6 +2140,36 @@ mod tests {
                 .expect("packed record");
             assert_eq!(payload, expected.payload);
         }
+    }
+
+    /// A caller that has decided a record is not one it will carry - it is larger than one answer
+    /// may be, or the process has no room for it - answers `false` to a piece, and the read stops
+    /// there: what it costs is the piece it looked at, not the record.
+    #[test]
+    fn a_read_stops_at_the_piece_a_caller_does_not_want() {
+        let dir = TempDir::new().unwrap();
+        let record = record(PackKind::Object, &vec![b'x'; 3 * PAYLOAD_PIECE]);
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&record)));
+
+        let mut pieces = 0;
+        let mut read = 0;
+        let found = find_into(dir.path(), PackKind::Object, record.hash, &mut |piece| {
+            pieces += 1;
+            read += piece.len();
+            Ok(false)
+        })
+        .unwrap();
+
+        assert!(found, "the record a pack holds was answered as not here");
+        assert_eq!(
+            pieces, 1,
+            "the read went on past the piece that was refused"
+        );
+        assert_eq!(read, PAYLOAD_PIECE, "a piece was not what was refused");
+        assert!(
+            path.is_file(),
+            "the pack was read from a file that is not there"
+        );
     }
 
     #[test]

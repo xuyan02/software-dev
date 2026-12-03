@@ -193,11 +193,13 @@ pub(crate) fn take_the_directory_away(dir: &Path) -> Result<()> {
 /// included) is not a tree a removal moved, and one that carries no marker of this tool's is not a
 /// tree a removal decided to destroy.
 ///
-/// Called where a `.arche` is claimed ([`crate::lifecycle::claim::Initialisation::claim`]) and where a repository is opened
-/// ([`Repository::open`], before the `.arche` is looked at - a removal that was killed leaves no
-/// `.arche` at all, so an entry that refused a root with no `.arche` first would never reach this),
-/// which are the two steps a rerun of the command that was killed takes: what a removal killed half
-/// way left stops outliving the next command in the same directory.
+/// Called where a `.arche` is claimed ([`crate::lifecycle::claim::Initialisation::claim`]) and where a root
+/// that is not a repository is opened ([`Repository::open`], in the branch that refuses it - a removal that
+/// was killed leaves no `.arche` at all, so an entry that refused a root with no `.arche` first would never
+/// reach this), which are the two steps a rerun of the command that was killed takes: what a removal killed
+/// half way left stops outliving the next command in the same directory. Opening a repository that has an
+/// `.arche` does not sweep: that state is not one a removal leaves, and opening is the step of every request
+/// a server answers.
 pub(crate) fn sweep_taken_back(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;

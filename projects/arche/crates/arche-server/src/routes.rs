@@ -27,10 +27,10 @@ use arche_core::protocol::{decode_query_value, valid_record_path, validate_repos
 use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
 
 use crate::answers::{
-    ListingAnswer, ListingRequest, listing_answer, listing_query, listing_too_large_message,
-    record_answer, ref_listing,
+    ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message, listing_answer,
+    listing_query, listing_too_large_message, record_answer, ref_listing, too_large_message,
 };
-use crate::body::text;
+use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle};
 use crate::session::{PushSession, PushSessions, SessionFull, SessionGivenUp, TooManySessions};
 
@@ -103,13 +103,19 @@ pub(crate) struct Ask<'a> {
     pub(crate) body: &'a [u8],
     /// Whether this identity may move a protected branch.
     pub(crate) admin: bool,
+    /// The room the process has for the answer being built, which is what a route that answers
+    /// with a repository's own size - a record that is a pack, a ref listing, the repositories
+    /// this server holds - reads against ([`crate::body::MAX_IN_FLIGHT_ANSWERS`]).
+    pub(crate) answers: &'a Arc<HeldBytes>,
 }
 
 /// The answer to a request, before a transport frames it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is not a value to copy or compare: a body carries the room it holds of the process until
+/// it has been written ([`AnswerBody`]), and that is one lifetime, not a shape.
 pub(crate) enum Answer {
     /// `200 OK`: this body is the answer.
-    Body(Vec<u8>),
+    Body(AnswerBody),
     /// `201 Created`: the repository was made, and there is nothing else to say.
     Made,
     /// `400 Bad Request`: the request itself is wrong, and this says what is wrong with it.
@@ -162,7 +168,7 @@ pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
         return Ok(Answer::Refused(format!("{error:#}")));
     }
     match (ask.method, repo, rest) {
-        ("GET", "repos", "") => list_repositories(repositories),
+        ("GET", "repos", "") => list_repositories(repositories, ask.answers),
         ("POST", "repos", "") => create_repository(repositories, ask),
         _ => {
             let repository = Repository::open(repositories.root.join(repo))?;
@@ -171,9 +177,36 @@ pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
     }
 }
 
+/// The answer that is a comment store, whole.
+///
+/// A comment store travels whole - a fetch merges the other end's table and a push writes its
+/// answer back with this one - so how large the answer is belongs to the store and not to the
+/// request. It is built as a table inside the store (`CommentStore::export`), which is where its
+/// size comes from, so the bound of one answer and the room the process has for answers are
+/// asked of it once it exists: what a store larger than one answer may carry is refused, and one
+/// the process has no room for right now is answered `503`. The bytes the store was built into
+/// are the store's own table, which is what its own bound (a table, not a repository) caps.
+fn comments_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> Answer {
+    if bytes.len() > MAX_ANSWER_BODY {
+        return Answer::TooLarge(too_large_message());
+    }
+    let mut held = answers.watch();
+    if !held.count(bytes.len()) {
+        return Answer::Busy(answer_room_message());
+    }
+    Answer::Body(AnswerBody::held(bytes, held))
+}
+
 /// `GET /repos`: the repositories this server offers, one name per line.
-fn list_repositories(repositories: &Repositories) -> Result<Answer> {
+///
+/// How many there are is the root's, not the request's, so the answer is built against the room
+/// the process has for answers and bounded by what one answer may carry - the same rule a ref
+/// listing and a record are answered under ([`crate::answers`]). The names are held twice while
+/// the answer is made - once as the sorted list, because one name per line has to be in order,
+/// and once as the lines - and both copies are under the same bound.
+fn list_repositories(repositories: &Repositories, answers: &Arc<HeldBytes>) -> Result<Answer> {
     let mut names = Vec::new();
+    let mut listed = 0usize;
     for entry in fs::read_dir(repositories.root())? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || !entry.path().join(".arche").is_dir() {
@@ -203,11 +236,26 @@ fn list_repositories(repositories: &Repositories) -> Result<Answer> {
         };
         let name = name.to_owned();
         if validate_repository_name(&name).is_ok() && !is_unfinished_initialisation(&entry.path()) {
+            if listed + name.len() + 1 > MAX_ANSWER_BODY {
+                return Ok(Answer::TooLarge(too_large_message()));
+            }
+            listed += name.len() + 1;
             names.push(name);
         }
     }
     names.sort();
-    Ok(Answer::Body(names.join("\n").into_bytes()))
+    let mut held = answers.watch();
+    let mut body = String::new();
+    for (index, name) in names.into_iter().enumerate() {
+        if !held.count(name.len() + 1) {
+            return Ok(Answer::Busy(answer_room_message()));
+        }
+        if index > 0 {
+            body.push('\n');
+        }
+        body.push_str(&name);
+    }
+    Ok(Answer::Body(AnswerBody::held(body.into_bytes(), held)))
 }
 
 /// `POST /repos:name=&source=`: make a repository, or say why it cannot be made.
@@ -264,15 +312,22 @@ fn about_a_repository(
         // The three read paths below are one implementation each, and the same ones the
         // stdio commands run: what a transport adds is the encoding of the answer, never the
         // rule that produced it.
-        ("GET", "refs") => Ok(Answer::Body(ref_listing(repo)?.into_bytes())),
-        ("GET", "source") => Ok(Answer::Body(
+        ("GET", "refs") => Ok(match ref_listing(repo, ask.answers)? {
+            RefListing::Body(body) => Answer::Body(body),
+            RefListing::TooLarge => Answer::TooLarge(too_large_message()),
+            RefListing::Busy => Answer::Busy(answer_room_message()),
+        }),
+        ("GET", "source") => Ok(Answer::Body(AnswerBody::bounded(
             repo.source_url().unwrap_or_default().as_bytes().to_vec(),
-        )),
+        ))),
         ("PUT", "refs") => ref_push(repositories, repo, ask),
         ("POST", "push-session") => open_session(repositories, repo),
         ("POST", "push") => bundle_push(repositories, repo, ask),
-        ("GET", "comments") => Ok(Answer::Body(repo.export_comments()?)),
-        ("PUT", "comments") => Ok(Answer::Body(repo.import_comments(ask.body, false)?)),
+        ("GET", "comments") => Ok(comments_answer(repo.export_comments()?, ask.answers)),
+        ("PUT", "comments") => Ok(comments_answer(
+            repo.import_comments(ask.body, false)?,
+            ask.answers,
+        )),
         ("GET", "files") => listing(repo, ask.path),
         (method, relative) if relative.starts_with("files/") => {
             let relative = relative.trim_start_matches("files/");
@@ -282,9 +337,13 @@ fn about_a_repository(
                 // every push. `record_bytes` serves a packed record through that same path;
                 // reading the loose file alone answers 500 for every record the branch
                 // listing just named.
-                "GET" => Ok(match record_answer(repo, relative) {
-                    Ok(Some(bytes)) => Answer::Body(bytes),
-                    Ok(None) => Answer::Missing,
+                "GET" => Ok(match record_answer(repo, relative, ask.answers) {
+                    Ok(RecordAnswer::Body(body)) => Answer::Body(body),
+                    Ok(RecordAnswer::Missing) => Answer::Missing,
+                    // The read stopped at the piece that would have taken the answer past its
+                    // bound, so what was read is given up here ([`RecordAnswer`]).
+                    Ok(RecordAnswer::TooLarge) => Answer::TooLarge(too_large_message()),
+                    Ok(RecordAnswer::Busy) => Answer::Busy(answer_room_message()),
                     Err(error) => Answer::Refused(format!("{error:#}")),
                 }),
                 // A record written on its own is made reachable by a later, separate refs
@@ -355,7 +414,7 @@ fn open_session(repositories: &Repositories, repo: &Repository) -> Result<Answer
     // says which of the two it was ([`session_answer`]), which is what lets a client tell
     // "busy" from "this server cannot stage anything right now".
     match repositories.sessions.open(repo) {
-        Ok(name) => Ok(Answer::Body(name.into_bytes())),
+        Ok(name) => Ok(Answer::Body(AnswerBody::bounded(name.into_bytes()))),
         Err(error) => session_answer(error),
     }
 }
@@ -417,7 +476,9 @@ fn listing(repo: &Repository, path: &str) -> Result<Answer> {
     Ok(match listing_answer(repo, branch.as_deref(), request)? {
         // Over HTTP a page and a whole listing are the same bytes: the page carries its
         // marker line, and a client that does not page reads the names it got.
-        ListingAnswer::Page(body) | ListingAnswer::Whole(body) => Answer::Body(body.into_bytes()),
+        ListingAnswer::Page(body) | ListingAnswer::Whole(body) => {
+            Answer::Body(AnswerBody::bounded(body.into_bytes()))
+        }
         // A branch the repository does not have is an answer - there is nothing of it to
         // list - and not the `500` a failed request gets.
         ListingAnswer::MissingBranch => Answer::MissingBranch,
@@ -449,7 +510,7 @@ fn write_record(
     // and that answer are one step, so a write cannot land in an area the upload has already
     // published or given up ([`PushSessions::stage`]).
     match repositories.sessions.stage(repo, &name, relative, ask.body) {
-        Ok(()) => Answer::Body(Vec::new()),
+        Ok(()) => Answer::Body(AnswerBody::bounded(Vec::new())),
         Err(error) => staging_answer(error),
     }
 }
@@ -541,7 +602,7 @@ fn staging_answer(error: anyhow::Error) -> Answer {
 /// published, and the client's next step is a transfer, not a corrected request.
 fn push_answer(result: Result<()>) -> Answer {
     match result {
-        Ok(()) => Answer::Body(Vec::new()),
+        Ok(()) => Answer::Body(AnswerBody::bounded(Vec::new())),
         Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
             Answer::Forbidden(format!("{error:#}"))
         }

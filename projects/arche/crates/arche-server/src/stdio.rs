@@ -10,10 +10,10 @@ use arche_core::pack::decode_bundle;
 use arche_core::protocol::BRANCH_NOT_FOUND;
 
 use crate::answers::{
-    ListingAnswer, ListingRequest, listing_answer, listing_too_large_message, record_answer,
-    ref_listing,
+    ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message, listing_answer,
+    listing_too_large_message, record_answer, ref_listing, too_large_message,
 };
-use crate::body::Body;
+use crate::body::{Body, HeldBytes, MAX_IN_FLIGHT_ANSWERS};
 use crate::options::ServerOptions;
 use crate::push::{
     MAX_REF_LINE, Push, PushPolicy, RefUpdate, RefUpdates, push_updates, stage_bundle,
@@ -227,6 +227,12 @@ pub(crate) fn run_stdio(
         options.protected_line()
     );
     let repo = Repository::open(&options.root)?;
+    // The room this session has for the answers it writes: a stdio session answers one command
+    // at a time, so what it holds of the process is one answer - counted here the way an HTTP
+    // server counts the answers of every connection against one room, because a record it
+    // answers with can be a pack, which is a record set
+    // ([`crate::answers::record_answer`]).
+    let answers = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
     // One branch rule for every push this session commits: the protected branches are the
     // server's, and the identity is the process's ([`StdioIdentity`]), never a command's.
     let policy = PushPolicy::new(options.protected.clone(), identity == StdioIdentity::Admin);
@@ -303,9 +309,26 @@ pub(crate) fn run_stdio(
         } else if line == "REFS" {
             // The same listing HTTP answers as its body; only the `END` line, the
             // frame every stdio command ends with, belongs to this transport.
-            let mut body = ref_listing(&repo)?;
-            body.push_str("END\n");
+            let body = match ref_listing(&repo, &answers) {
+                Ok(RefListing::Body(body)) => body,
+                Ok(RefListing::TooLarge) => {
+                    write_error(output, &anyhow!(too_large_message()))?;
+                    output.flush()?;
+                    continue;
+                }
+                Ok(RefListing::Busy) => {
+                    write_error(output, &anyhow!(answer_room_message()))?;
+                    output.flush()?;
+                    continue;
+                }
+                Err(error) => {
+                    write_error(output, &error)?;
+                    output.flush()?;
+                    continue;
+                }
+            };
             output.write_all(body.as_bytes())?;
+            output.write_all(b"END\n")?;
             output.flush()?;
         } else if let Some(rest) = line.strip_prefix("PAGELIST\t") {
             // One page of the record listing: the names after a cursor, and whether
@@ -357,10 +380,23 @@ pub(crate) fn run_stdio(
         } else if let Some(relative) = line.strip_prefix("GET ") {
             // `record_answer` is the read HTTP's `GET files/<record>` makes as well:
             // the name is checked once, for both transports.
-            let bytes = match record_answer(&repo, relative) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
+            let body = match record_answer(&repo, relative, &answers) {
+                Ok(RecordAnswer::Body(body)) => body,
+                Ok(RecordAnswer::Missing) => {
                     writeln!(output, "ERR record not found")?;
+                    output.flush()?;
+                    continue;
+                }
+                // The read stopped at the piece that would have taken the answer past what one
+                // answer may carry, or past the room this session has: said in the same words
+                // HTTP answers with, because the rule is the same one.
+                Ok(RecordAnswer::TooLarge) => {
+                    write_error(output, &anyhow!(too_large_message()))?;
+                    output.flush()?;
+                    continue;
+                }
+                Ok(RecordAnswer::Busy) => {
+                    write_error(output, &anyhow!(answer_room_message()))?;
                     output.flush()?;
                     continue;
                 }
@@ -370,8 +406,8 @@ pub(crate) fn run_stdio(
                     continue;
                 }
             };
-            writeln!(output, "OK {}", bytes.len())?;
-            output.write_all(&bytes)?;
+            writeln!(output, "OK {}", body.as_bytes().len())?;
+            output.write_all(body.as_bytes())?;
             output.flush()?;
         } else if let Some(rest) = line.strip_prefix("PUT ") {
             let Some((relative, declared)) = rest.rsplit_once(' ') else {

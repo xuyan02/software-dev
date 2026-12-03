@@ -1,4 +1,14 @@
 //! What both transports answer: the ref listing, the record listing, one record.
+//!
+//! Two of those answers are the repository's size and not the request's - a listing names every
+//! record a repository can serve, a ref listing every branch, and a record can be a pack, which
+//! is a record set - so both transports build them under one rule: a listing is answered a page
+//! at a time ([`listing_answer`]), and an answer that belongs to the repository is counted
+//! against the room the process has for answers ([`HeldBytes`]) and bounded by what one answer
+//! may carry ([`MAX_ANSWER_BODY`]). What a request asks for never decides how much of the
+//! process an answer takes.
+
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arche_core::Repository;
@@ -6,18 +16,54 @@ use arche_core::protocol::{
     LISTING_PAGE_BYTES, decode_query_value, listing_page, valid_record_path, validate_branch_name,
 };
 
+use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, MAX_IN_FLIGHT_ANSWERS};
+
+/// What one ref listing answers.
+pub(crate) enum RefListing {
+    /// The listing, and the room it holds of the process until it has been written.
+    Body(AnswerBody),
+    /// The repository names more branches than one answer may carry.
+    TooLarge,
+    /// The process is holding as much answer as it may right now.
+    Busy,
+}
+
 /// The refs this repository names, one line per branch: `<branch>\t<hash>`.
 ///
 /// The one implementation of the ref listing: HTTP answers it as the body, stdio adds
 /// its `END` line to it.
-pub(crate) fn ref_listing(repo: &Repository) -> Result<String> {
+///
+/// How many branches a repository has is the repository's, so the answer is built against the
+/// room the process has for answers and bounded by what one answer may carry - the same rule
+/// the record listing is answered under, and the one a record is read under
+/// ([`record_answer`]). A repository past either bound is refused with the sentence
+/// [`too_large_message`] (or [`answer_room_message`]) gives, instead of the process holding a
+/// listing whose size belongs to the repository.
+pub(crate) fn ref_listing(repo: &Repository, answers: &Arc<HeldBytes>) -> Result<RefListing> {
+    ref_listing_with(repo, answers, MAX_ANSWER_BODY)
+}
+
+/// [`ref_listing`] under a bound the caller chooses, so a test can fill one.
+pub(crate) fn ref_listing_with(
+    repo: &Repository,
+    answers: &Arc<HeldBytes>,
+    bound: usize,
+) -> Result<RefListing> {
+    let mut held = answers.watch();
+    let mut body = String::new();
     // One read per ref, and a branch another client deletes while the listing is made
     // is a branch this listing does not have: see `Repository::branch_refs`.
-    let mut body = String::new();
     for (branch, hash) in repo.branch_refs()? {
-        body.push_str(&format!("{branch}\t{}\n", hash.to_hex()));
+        let line = format!("{branch}\t{}\n", hash.to_hex());
+        if body.len() + line.len() > bound {
+            return Ok(RefListing::TooLarge);
+        }
+        if !held.count(line.len()) {
+            return Ok(RefListing::Busy);
+        }
+        body.push_str(&line);
     }
-    Ok(body)
+    Ok(RefListing::Body(AnswerBody::held(body.into_bytes(), held)))
 }
 
 /// What one record-listing request asks for.
@@ -114,15 +160,91 @@ pub(crate) fn listing_with(
     }
 }
 
-/// One record's bytes, or `None` when this repository does not have that name.
+/// What one request for a record answers.
+pub(crate) enum RecordAnswer {
+    /// The record, and the room it holds of the process until it has been written.
+    Body(AnswerBody),
+    /// This repository does not have that name.
+    Missing,
+    /// The record is larger than one answer may carry ([`MAX_ANSWER_BODY`]).
+    TooLarge,
+    /// The process is holding as much answer as it may right now.
+    Busy,
+}
+
+/// One record's bytes.
 ///
 /// The name comes from the other end, and it is the last place before it becomes a path
 /// under `.arche`: checked here, once, for both transports.
-pub(crate) fn record_answer(repo: &Repository, relative: &str) -> Result<Option<Vec<u8>>> {
+///
+/// A record is not one request's worth of bytes: it can be a pack, which is a record set
+/// (`Repository::read_record`), so the record is read a piece at a time and each piece is
+/// counted against the room the process has for answers - and against what one answer may
+/// carry - before it becomes part of the answer. A record past either bound is answered with
+/// [`too_large_message`] or [`answer_room_message`] and the read stops where it is, instead of
+/// the repository's size becoming an allocation the process did not account for.
+pub(crate) fn record_answer(
+    repo: &Repository,
+    relative: &str,
+    answers: &Arc<HeldBytes>,
+) -> Result<RecordAnswer> {
+    record_with(repo, relative, answers, MAX_ANSWER_BODY)
+}
+
+/// [`record_answer`] under a bound the caller chooses, so a test can fill one.
+pub(crate) fn record_with(
+    repo: &Repository,
+    relative: &str,
+    answers: &Arc<HeldBytes>,
+    bound: usize,
+) -> Result<RecordAnswer> {
     if !valid_record_path(relative) {
         bail!("invalid record path");
     }
-    repo.record_bytes(relative)
+    let mut held = answers.watch();
+    let mut bytes = Vec::new();
+    let mut refused = None;
+    let here = repo.read_record(relative, &mut |piece| {
+        if bytes.len() + piece.len() > bound {
+            refused = Some(RecordAnswer::TooLarge);
+            return Ok(false);
+        }
+        if !held.count(piece.len()) {
+            refused = Some(RecordAnswer::Busy);
+            return Ok(false);
+        }
+        bytes.extend_from_slice(piece);
+        Ok(true)
+    })?;
+    if !here {
+        return Ok(RecordAnswer::Missing);
+    }
+    Ok(match refused {
+        Some(answer) => answer,
+        None => RecordAnswer::Body(AnswerBody::held(bytes, held)),
+    })
+}
+
+/// The sentence a client gets for an answer it asked for that is larger than one answer may
+/// carry.
+///
+/// One sentence for both transports, because the answer is one: the size of what was asked for
+/// is the repository's - a pack that is a record set, a repository with more branches than one
+/// answer holds - and no request of any size changes that. HTTP sends it as the body of its
+/// `413` and stdio as its `ERR` line ([`crate::routes::Answer::TooLarge`]).
+pub(crate) fn too_large_message() -> String {
+    format!(
+        "the answer is larger than {MAX_ANSWER_BODY} bytes, which is more than one answer may carry"
+    )
+}
+
+/// The sentence a client gets when the process is holding as much answer as it may.
+///
+/// Nothing was truncated and nothing is queued: the room is given back as the answers being
+/// written are written, so the same request can be sent again - and that is what the status
+/// says (`503`, [`crate::routes::Answer::Busy`]).
+pub(crate) fn answer_room_message() -> String {
+    format!("more than {MAX_IN_FLIGHT_ANSWERS} bytes of answer in flight")
 }
 
 /// The `branch` and `after` a record listing was asked with, decoded.

@@ -1,6 +1,8 @@
+use std::fs;
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,11 @@ use tempfile::TempDir;
 use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
 use arche_core::{CommitHash, Repository};
 
-use crate::answers::{ListingAnswer, ListingRequest, listing_with};
+use crate::answers::{
+    ListingAnswer, ListingRequest, RecordAnswer, RefListing, listing_with, record_with,
+    ref_listing_with,
+};
+use crate::body::{HeldBytes, MAX_ANSWER_BODY, MAX_IN_FLIGHT_ANSWERS};
 use crate::http::{Deadline, write_response};
 use crate::options::ServerOptions;
 use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
@@ -68,6 +74,108 @@ fn a_listing_that_does_not_fit_one_answer_is_refused_whole() {
     };
     assert!(body.starts_with("commits/"), "{body:?}");
     assert!(body.contains("\nMORE commits/"), "{body:?}");
+}
+
+/// A record is not one request's worth of bytes: it can be a pack, which is a record set, and
+/// how large that is belongs to the repository. So a record is read a piece at a time, and each
+/// piece is counted against the room the process has for answers before it becomes part of the
+/// answer - a record past what one answer may carry is refused, and one the process has no room
+/// for right now is answered "busy, again". In both cases the read stops at the piece that did
+/// it, instead of the repository's size becoming an allocation the process did not account for.
+#[test]
+fn a_record_is_read_against_the_room_and_the_bound_of_one_answer() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let relative = "symbols/aa/bb/cc";
+    let path = repo.dir().join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Two pieces of a record, written as a loose record: what a `GET files/<record>` reads.
+    let payload = vec![b's'; 128 * 1024];
+    fs::write(&path, &payload).unwrap();
+
+    // An answer may carry less than the record holds: refused, and nothing of it is left in
+    // the process.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    assert!(
+        matches!(
+            record_with(&repo, relative, &room, 1024).unwrap(),
+            RecordAnswer::TooLarge
+        ),
+        "a record larger than one answer may be was answered"
+    );
+
+    // The process has no room for an answer of that size right now: "busy", which is a request
+    // that can be sent again unchanged.
+    let full = Arc::new(HeldBytes::new(1024));
+    assert!(
+        matches!(
+            record_with(&repo, relative, &full, MAX_ANSWER_BODY).unwrap(),
+            RecordAnswer::Busy
+        ),
+        "a record was read with no room for it"
+    );
+
+    // What fits is answered, and the room it took is given back when the answer it belongs to
+    // is dropped - not when the route that made it returned.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let RecordAnswer::Body(body) = record_with(&repo, relative, &room, MAX_ANSWER_BODY).unwrap()
+    else {
+        panic!("a record that fits one answer was not answered");
+    };
+    assert_eq!(body.as_bytes(), payload.as_slice());
+    drop(body);
+    let mut whole_room_again = room.watch();
+    assert!(
+        whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
+        "the room the answer took was not given back"
+    );
+}
+
+/// How many branches a repository names is the repository's size, so the ref listing is built
+/// against the same room and the same bound a record is read against: a repository past either
+/// is refused - with the one sentence both transports answer with - instead of the process
+/// holding a listing whose size belongs to the repository.
+#[test]
+fn a_ref_listing_is_built_against_the_room_and_the_bound_of_one_answer() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    let head = repo.commit_index("init", true).unwrap();
+    repo.set_ref("refs/heads/main", head).unwrap();
+    repo.set_ref("refs/heads/feature", head).unwrap();
+
+    // One answer may carry less than the lines of two branches take.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    assert!(
+        matches!(
+            ref_listing_with(&repo, &room, 1).unwrap(),
+            RefListing::TooLarge
+        ),
+        "a ref listing larger than one answer may be was answered"
+    );
+
+    // The process has no room for it: the same answer a record that does not fit gets.
+    let full = Arc::new(HeldBytes::new(1));
+    assert!(
+        matches!(
+            ref_listing_with(&repo, &full, MAX_ANSWER_BODY).unwrap(),
+            RefListing::Busy
+        ),
+        "a ref listing was built with no room for it"
+    );
+
+    // The listing itself is the lines of the branches, and it is answered while it fits.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let RefListing::Body(body) = ref_listing_with(&repo, &room, MAX_ANSWER_BODY).unwrap() else {
+        panic!("a ref listing that fits one answer was not answered");
+    };
+    let lines = String::from_utf8(body.as_bytes().to_vec()).unwrap();
+    assert_eq!(lines.lines().count(), 2, "{lines:?}");
+    assert!(
+        lines.starts_with("feature\t") || lines.starts_with("main\t"),
+        "{lines:?}"
+    );
 }
 
 /// A push is committed in one place, and both transports reach it: the HTTP and
