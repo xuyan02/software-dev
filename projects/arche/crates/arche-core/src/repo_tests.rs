@@ -637,55 +637,78 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     racers.finish().report();
 }
 
+/// The marker of a clone in `dir` as one look found it: `None` when there was no marker to ask
+/// about, and what it says about its holder when there was one.
+///
+/// [`Lease::state`] alone tells neither: it answers `Free` both for a marker nobody published and
+/// for one that is there with nobody holding it, and only the second is the window this race is
+/// about - the name of a clone that is still filling the directory, there before its lock is on
+/// it.
+fn a_clone_marker(dir: &Path) -> Option<LeaseState> {
+    let name = dir.join(CLONE_LEASE);
+    name.is_file().then(|| Lease::state(&name))
+}
+
 /// What one command opening a clone's directory observed: the marker as the call found it, and
-/// whether a marker is there after the call - one value, because the second only means something
-/// next to the first. A marker that was held and is gone is a marker taken away.
+/// the marker after it - one value, because the second only means something next to the first.
 struct OpeningOfACloneDirectory {
-    /// What the marker said about its holder as this ask found it.
-    marker: LeaseState,
-    /// Whether a marker is there after the call.
-    still_there: bool,
+    /// The marker as this ask found it, or `None` when there was none to ask about.
+    found: Option<LeaseState>,
+    /// The marker after the call, or `None` when it was taken down.
+    left: Option<LeaseState>,
 }
 
 impl OpeningOfACloneDirectory {
-    /// Open the directory as every command does: read the marker, then forget a marker nobody
-    /// holds ([`forget_clone_leftover`]). One call, so that the marker read first is the one the
-    /// call acts on and not a marker read after it.
+    /// Open the directory as every command does: look at the marker, then forget a marker nobody
+    /// holds ([`forget_clone_leftover`]). One call, so that both looks belong to the call this
+    /// ask is about and not one to a look before it and one to a look after.
     fn open(dir: &Path) -> Self {
-        let name = dir.join(CLONE_LEASE);
-        let marker = Lease::state(&name);
+        let found = a_clone_marker(dir);
         forget_clone_leftover(dir);
         Self {
-            marker,
-            still_there: name.is_file(),
+            found,
+            left: a_clone_marker(dir),
         }
     }
 
-    /// What this observation is worth: whether it was an ask about a marker the test held, an
-    /// ask about nothing, an ask that could not be made, or the rule this race is about seen
-    /// broken.
+    /// What this observation is worth: whether it was an ask about a marker the test held, an ask
+    /// about nothing, an ask that could not be made, or the rule this race is about seen broken.
     ///
-    /// A marker that was held and is gone is a clone that is still filling the directory being
-    /// told it is a clone that was killed - the rerun takes the branches, commits, index and
-    /// worktree built since with it. The ask that saw it reports it instead of counting itself as
-    /// the coverage that says the two sides met.
+    /// A marker that was there with nobody holding it, and that the call left held, is the window
+    /// this race is named after: the name was published while this ask was inside the
+    /// publication, before its lock was on it, and the lock the two sides publish and collect
+    /// under is all that kept the call from taking a live clone's marker away. A marker whose
+    /// holder was there and is not any more is the same rule seen from the other side. The ask
+    /// that saw either reports it instead of counting itself as the coverage that says the two
+    /// sides met.
     fn said(&self) -> Result<Asked> {
-        match (self.marker, self.still_there) {
-            (LeaseState::Unknown, _) => Ok(Asked::CouldNotAsk(
-                "the marker of a clone could not be asked about".to_string(),
-            )),
-            (LeaseState::Held, false) => Err(anyhow::anyhow!(
-                "the marker of a running clone was taken away"
-            )),
+        match (self.found, self.left) {
+            // A look that could not be answered is neither of the answers below: not the
+            // implementation breaking, and not this run's coverage.
+            (Some(LeaseState::Unknown), _) | (_, Some(LeaseState::Unknown)) => Ok(
+                Asked::CouldNotAsk("the marker of a clone could not be asked about".to_string()),
+            ),
+            // Nothing to ask about: no clone had a marker here as this ask looked, and a marker
+            // published after that look is not what this ask was about.
+            (None, _) => Ok(Asked::Nothing),
             // The marker of the clone this round is being filled for, left alone: the ask this
             // race counts.
-            (LeaseState::Held, true) => Ok(Asked::AboutTheHold),
-            // Nothing to ask about: no clone holds a marker in this directory. A marker nobody
-            // held is the leftover of a clone that was killed, and taking it down is what the
-            // call is for - not evidence about the window this race is about. (A leftover whose
-            // removal failed leaves its marker too, which is why this is the answer for a marker
-            // nobody held rather than "not there".)
-            (_, _) => Ok(Asked::Nothing),
+            (Some(LeaseState::Held), Some(LeaseState::Held)) => Ok(Asked::AboutTheHold),
+            // The window: there was a marker and nobody held it, and the call left it held - the
+            // name of a clone that is still filling the directory, there before its lock was on
+            // it.
+            (Some(LeaseState::Free), Some(LeaseState::Held)) => Err(anyhow::anyhow!(
+                "the marker of a running clone was read as a marker nobody holds"
+            )),
+            // A marker whose holder was there as this ask looked, and is not any more: taken away
+            // from a clone that is still filling the directory.
+            (Some(LeaseState::Held), _) => Err(anyhow::anyhow!(
+                "the marker of a running clone was taken away"
+            )),
+            // A marker nobody held, which the call took down or could not: the leftover of a
+            // clone that was killed, and taking it down is what the call is for - not evidence
+            // about the window this race is about.
+            (Some(LeaseState::Free), _) => Ok(Asked::Nothing),
         }
     }
 }
@@ -697,7 +720,8 @@ impl OpeningOfACloneDirectory {
 /// A function of the directory rather than a closure inside the race below, because the half of
 /// the coverage evidence the harness cannot see is this one: asked of a directory, and of a call
 /// that answers wrongly, it is a test of its own - one that fails when it stops telling "nothing
-/// to ask about" from "the marker of a running clone was taken away".
+/// to ask about" from "a marker that is there with nobody holding it" or from "the marker of a
+/// running clone was taken away".
 fn a_command_opening_the_directory(dir: &Path) -> Result<Asked> {
     OpeningOfACloneDirectory::open(dir).said()
 }
@@ -744,12 +768,23 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
     );
     assert!(!name.exists(), "a leftover marker was left behind");
 
-    // And the answers no correct call gives, built by hand: a marker that was held and is gone,
-    // and a marker that cannot be asked about at all. The first is the regression this race fails
-    // on, the second is not a rule that was seen broken.
+    // And the answers no correct call gives, built by hand: the two sides of the window this
+    // race is about, and a marker that cannot be asked about at all. The window is a marker that
+    // was there with nobody holding it, before its lock was on it; once published it is held, and
+    // a call that took it down took a live clone's marker away.
     let error = OpeningOfACloneDirectory {
-        marker: LeaseState::Held,
-        still_there: false,
+        found: Some(LeaseState::Free),
+        left: Some(LeaseState::Held),
+    }
+    .said()
+    .expect_err("a marker read as nobody's was reported as coverage");
+    assert!(
+        format!("{error:#}").contains("nobody holds"),
+        "the ask failed for another reason: {error:#}"
+    );
+    let error = OpeningOfACloneDirectory {
+        found: Some(LeaseState::Held),
+        left: None,
     }
     .said()
     .expect_err("a marker of a running clone taken away was reported as coverage");
@@ -759,8 +794,8 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
     );
     assert_eq!(
         OpeningOfACloneDirectory {
-            marker: LeaseState::Unknown,
-            still_there: true,
+            found: Some(LeaseState::Unknown),
+            left: Some(LeaseState::Held),
         }
         .said()
         .unwrap(),
@@ -769,16 +804,30 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
     );
 }
 
-/// A clone's `clone.lock` is published the same way, and the same window would be read by
-/// [`forget_clone_leftover`] - what every command that opens a directory does to a marker
-/// nobody holds - as "the clone is gone": it would take the marker of a clone that is still
-/// filling the directory away, and a rerun would then remove the repository underneath it.
+/// A clone's `clone.lock` is published the same way, and the same window is what
+/// [`forget_clone_leftover`] - what every command that opens a directory does to a marker nobody
+/// holds - asks about: a marker that is there with nobody holding it is the marker of a clone
+/// that is gone, and the call takes it down. On the marker of a clone that is still filling the
+/// directory, that removes a live clone's marker, and a rerun then takes the branches, commits,
+/// index and worktree built since with it.
+///
+/// The round is published before the marker is taken, as the races above publish it before the
+/// write they are about: the window is inside `CloneLease::take`, so a round published after the
+/// take would leave every ask about a marker that is already held, and the window the test is
+/// named after would never be entered.
+///
+/// What an ask can see of that window is the look, not the removal: the two sides publish and
+/// collect under `tmp/leases.lock`, so a call that looks while the marker is being published
+/// waits for the take to finish and then finds the marker held. The look is the answer
+/// [`a_command_opening_the_directory`] reports - a marker that is there with nobody holding it,
+/// and that the call left held, is the name of a clone that was published before its lock was on
+/// it - so the window is reported instead of counted as the coverage this race is for.
 ///
 /// The competitor asks for as long as the markers are published, not for a budget of its own:
 /// one that runs out before this loop ends leaves the rest of the rounds to a sequential take,
-/// which is the shape this test replaced. The two sides are serialised by `tmp/leases.lock`, as
-/// the claim's race above is, and the round is given back by `Round::end`: a marker that is held
-/// in an ask is one this thread still held ([`a_command_opening_the_directory`]).
+/// which is the shape this test replaced. The clone finishes inside `Round::end`
+/// ([`CloneLease::finish`]), so an ask counted in a round was one about a marker this thread
+/// still held, and no marker of a clone that looks killed is left for the rounds after it.
 #[test]
 fn a_clone_marker_being_published_is_never_taken_away() {
     let temp = TempDir::new().unwrap();
@@ -805,20 +854,37 @@ fn a_clone_marker_being_published_is_never_taken_away() {
             attempts <= rounds * 100,
             "no clone of {attempts} got the marker past the competitor"
         );
+        // The round this test is about, published for the ask before the marker is taken: the
+        // window this test is for is inside the take - a command opening the directory can ask
+        // while the marker is being published - so a round published after the take would leave
+        // every ask about a marker that is already held, and the window the test is named after
+        // would never be entered. The stretch before the marker exists is inside the round too,
+        // and the commands that get there say they had nothing to ask about ([`Asked`]).
+        let held_by_round = racers.round(&dir);
         let lease = match CloneLease::take(&dir) {
             Ok(Some(lease)) => lease,
-            // The competitor holds the marker: the answer a clone racing another one gets.
-            Ok(None) => continue,
-            Err(error) => panic!("taking a free clone marker failed: {error:#}"),
+            // The competitor holds the marker: the answer a clone racing another one gets. This
+            // round held nothing, so it is given back without a give-back - a round left in force
+            // here would stand for the next attempt's take.
+            Ok(None) => {
+                held_by_round.end(|| {});
+                continue;
+            }
+            Err(error) => {
+                held_by_round.end(|| {});
+                panic!("taking a free clone marker failed: {error:#}");
+            }
         };
-        let held_by_round = racers.round(&dir);
         let covered = held_by_round.wait_for_a_covered_ask(waited_for);
         // Read while this round is still in force, so this is the state the asks of this round
         // saw.
         assert_a_held_name_is_never_read_as_gone(&name, "a clone's marker");
         // The marker is given back inside the end of the round: an ask counted there was one
-        // about a marker this thread still held.
-        held_by_round.end(|| drop(lease));
+        // about a marker this thread still held. A clone finishes by taking its marker down
+        // ([`CloneLease::finish`]); one that is dropped leaves the marker of a clone that looks
+        // killed, and that leftover - not this clone - would be what the asks of the next round
+        // find in the directory.
+        held_by_round.end(|| lease.finish());
         if !covered {
             break;
         }
