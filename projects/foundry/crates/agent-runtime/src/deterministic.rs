@@ -1658,31 +1658,46 @@ async fn code_merger(
     for issue_id in issue_ids(request) {
         transition_issue(tools, context, &issue_id, "resolved", Some(&resolution)).await?;
     }
-    if let Ok(merge_request) = tool_json(
+    // The merge request is the review record of this merge, so its own merge has to agree with
+    // the branch merge. It used to be discarded (`let _ = ...`): an MR that stayed `open` because
+    // it was not approved, or whose `merge_commit` was empty, kept pointing at a branch that was
+    // already merged, and neither the evidence nor the stage said so.
+    let mut merge_request_state = "merge_request=not_found".to_string();
+    match tool_json(
         tools,
         context,
         "git_merge_request",
         json!({ "action": "get_for_task" }),
     )
     .await
-        && let Some(merge_request_id) = merge_request.get("id").and_then(Value::as_str)
     {
-        let _ = tool_json(
-            tools,
-            context,
-            "git_merge_request",
-            json!({
-                "action": "merge",
-                "merge_request_id": merge_request_id,
-                "merge_commit": recorded_head,
-            }),
-        )
-        .await;
+        Ok(merge_request) => {
+            if let Some(merge_request_id) = merge_request.get("id").and_then(Value::as_str) {
+                merge_request_state = match tool_json(
+                    tools,
+                    context,
+                    "git_merge_request",
+                    json!({
+                        "action": "merge",
+                        "merge_request_id": merge_request_id,
+                        "merge_commit": recorded_head,
+                    }),
+                )
+                .await
+                {
+                    Ok(_) => format!("merge_request={merge_request_id} merged"),
+                    Err(error) => {
+                        format!("merge_request={merge_request_id} not_synchronised: {error}")
+                    }
+                };
+            }
+        }
+        Err(error) => merge_request_state = format!("merge_request=not_found: {error}"),
     }
     let evidence = evidence(
         "代码合入",
         &format!(
-            "branch={work_branch}\nhead={recorded_head}\ntarget={target}\n{}",
+            "branch={work_branch}\nhead={recorded_head}\ntarget={target}\n{merge_request_state}\n{}",
             shell_evidence(&merged),
         ),
     );

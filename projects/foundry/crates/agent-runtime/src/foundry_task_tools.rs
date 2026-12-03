@@ -345,7 +345,7 @@ impl Tool for TaskOperationTool {
                 "required": ["task_id", "operation"],
                 "properties": {
                     "task_id": { "type": "string", "format": "uuid" },
-                    "operation": { "type": "string", "description": "Use the name returned by task_allowed_operations; it is already stage-qualified." }
+                    "operation": { "type": "string", "description": "Use the name returned by task_allowed_operations; it is already stage-qualified. The bare platform failure operation `failed` is qualified with the task stage for you." }
                 }
             }),
         }
@@ -357,12 +357,35 @@ impl Tool for TaskOperationTool {
         _context: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let task_id = parse_uuid(&arguments, "task_id")?;
-        let operation = parse_string(&arguments, "operation")?;
-        if operation != "failed" && !operation.contains(':') {
-            return Err(ToolError::InvalidArguments(
-                "operation must use the stage:operation form, or be the platform failure operation failed"
-                    .to_string(),
-            ));
+        let mut operation = parse_string(&arguments, "operation")?;
+        if !operation.contains(':') {
+            // The bare `failed` this tool accepted (and advertised in its error text) never
+            // reached the domain: the HTTP entry answers 400 `invalid_operation` for an
+            // operation without `stage:`, so a caller that sent `failed` - the issue-triage
+            // prompt does exactly that - left the task untouched in `in_progress`. The stage is
+            // read from the task and the platform failure operation is sent in its qualified
+            // form, which is the only one the API accepts.
+            if operation != "failed" {
+                return Err(ToolError::InvalidArguments(
+                    "operation must use the stage:operation form (see task_allowed_operations)"
+                        .to_string(),
+                ));
+            }
+            let stage = self
+                .client
+                .get_task(task_id)
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+                .get("stage")
+                .and_then(Value::as_str)
+                .filter(|stage| !stage.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ToolError::Failed(format!(
+                        "task {task_id} has no stage; send the qualified operation instead"
+                    ))
+                })?;
+            operation = format!("{stage}:failed");
         }
         // The model must not invent reusable keys: a repeated key from an
         // earlier visit to the same stage is treated as an idempotent no-op

@@ -39,6 +39,23 @@ pub async fn run(
         .filter(|branch| !branch.is_empty())
         .ok_or_else(|| RunError::Graph("project has no arche branch for design MR".to_owned()))?;
     let source_branch = format!("{source_prefix}/{}", request.task_id);
+    let operation = format!("{stage}:created");
+    let allowed = task
+        .get("allowed_operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RunError::Graph("design MR task has no allowed operations".to_owned()))?;
+    if !allowed
+        .iter()
+        .filter_map(|operation| operation.get("name").and_then(Value::as_str))
+        .any(|name| name == operation)
+    {
+        return Err(RunError::Graph(format!(
+            "stage {stage} does not allow operation {operation}"
+        )));
+    }
+    // The merge request is created only after the operation is known to be allowed: creating it
+    // first left a merge request attached to the task on platforms where the stage does not
+    // declare `created`, and the error path had no way to take it back.
     let merge_request = tool_json(
         tools,
         &context,
@@ -54,20 +71,6 @@ pub async fn run(
     )
     .await?;
 
-    let operation = format!("{stage}:created");
-    let allowed = task
-        .get("allowed_operations")
-        .and_then(Value::as_array)
-        .ok_or_else(|| RunError::Graph("design MR task has no allowed operations".to_owned()))?;
-    if !allowed
-        .iter()
-        .filter_map(|operation| operation.get("name").and_then(Value::as_str))
-        .any(|name| name == operation)
-    {
-        return Err(RunError::Graph(format!(
-            "stage {stage} does not allow operation {operation}"
-        )));
-    }
     tool_json(
         tools,
         &context,

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -95,33 +96,75 @@ impl Tool for LocalSandbox {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), process.output()).await {
+        let mut child = process
+            .spawn()
+            .map_err(|error| ToolError::Failed(format!("failed to run command: {error}")))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // The limit used to be applied to the strings after `process.output()` had already read
+        // both streams to the end, so it bounded what the caller saw and nothing else: a command
+        // that keeps writing (`yes`, `find /`, a build log) grew this process until it was
+        // killed, and the truncated answer never arrived. The streams are read here, up to the
+        // limit, and the rest is drained so the child can still exit.
+        let cap = self.max_output_bytes + 1;
+        let collect = async {
+            let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap),);
+            let status = child.wait().await;
+            (out, err, status)
+        };
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), collect).await {
             Err(_) => Ok(ToolOutput::error(format!(
                 "command timed out after {timeout_ms}ms"
             ))),
-            Ok(Err(error)) => Ok(ToolOutput::error(format!("failed to run command: {error}"))),
-            Ok(Ok(output)) => {
-                let stdout = truncate(
-                    &String::from_utf8_lossy(&output.stdout),
-                    self.max_output_bytes,
-                );
-                let stderr = truncate(
-                    &String::from_utf8_lossy(&output.stderr),
-                    self.max_output_bytes,
-                );
+            Ok((_out, _err, Err(error))) => {
+                Ok(ToolOutput::error(format!("failed to run command: {error}")))
+            }
+            Ok((out, err, Ok(status))) => {
+                let stdout = truncate(&String::from_utf8_lossy(&out.0), self.max_output_bytes);
+                let stderr = truncate(&String::from_utf8_lossy(&err.0), self.max_output_bytes);
                 let content = format!(
                     "exit: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                    output.status.code().unwrap_or(-1)
+                    status.code().unwrap_or(-1)
                 );
                 Ok(ToolOutput {
                     content,
-                    is_error: !output.status.success(),
+                    is_error: !status.success(),
                     images: Vec::new(),
                     structured: None,
                 })
             }
         }
     }
+}
+
+/// Read at most `cap` bytes from a child stream, discarding the rest.
+///
+/// `total` is the number of bytes the child wrote, so a caller can tell a long answer from a
+/// short one even though only `kept` was returned.
+async fn read_capped<R>(reader: Option<R>, cap: usize) -> (Vec<u8>, u64)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = reader else {
+        return (Vec::new(), 0);
+    };
+    let mut kept = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                total += read as u64;
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(read);
+                    kept.extend_from_slice(&buffer[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (kept, total)
 }
 
 impl LocalSandbox {

@@ -49,8 +49,13 @@ impl Tool for ArtifactStartTool {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| default_cwd(context));
+        // `setsid` puts the artifact in its own session and process group, so `artifact_stop`
+        // can end the whole tree. The pid recorded below used to be the `sh -c` wrapper only:
+        // stopping an artifact started by `npm run dev` / `cargo run` / `make serve` killed the
+        // wrapper, left the real server on its port and deleted the pid file, so neither
+        // `artifact_status` nor a later `artifact_start` could find or clean it up.
         let script = format!(
-            "mkdir -p {dir}; cd {cwd}; nohup sh -c {command} > {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
+            "mkdir -p {dir}; cd {cwd}; nohup setsid sh -c {command} > {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
             dir = ARTIFACT_DIR,
             cwd = quote(&cwd),
             command = quote(command),
@@ -188,8 +193,11 @@ impl Tool for ArtifactStopTool {
         _context: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let name = artifact_name(&arguments);
+        // Signalling the recorded pid alone only ended the wrapper. The group the artifact was
+        // started in (see `artifact_start`) is signalled instead, and the pid file is removed
+        // only once the process is really gone, so a stop that could not finish stays retryable.
         let script = format!(
-            "if [ -f {dir}/{name}.pid ]; then pid=$(cat {dir}/{name}.pid); kill \"$pid\" 2>/dev/null || true; for _ in 1 2 3 4 5; do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.2; done; kill -9 \"$pid\" 2>/dev/null || true; rm -f {dir}/{name}.pid; echo \"stopped pid=$pid\"; else echo 'artifact was not running'; fi",
+            "if [ -f {dir}/{name}.pid ]; then pid=$(cat {dir}/{name}.pid); pgid=$(ps -o pgid= -p \"$pid\" 2>/dev/null | tr -d ' '); if [ -n \"$pgid\" ]; then kill -TERM -\"$pgid\" 2>/dev/null || kill -TERM \"$pid\" 2>/dev/null || true; else kill -TERM \"$pid\" 2>/dev/null || true; fi; for _ in 1 2 3 4 5; do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.2; done; if kill -0 \"$pid\" 2>/dev/null; then if [ -n \"$pgid\" ]; then kill -KILL -\"$pgid\" 2>/dev/null || kill -KILL \"$pid\" 2>/dev/null || true; else kill -KILL \"$pid\" 2>/dev/null || true; fi; fi; if kill -0 \"$pid\" 2>/dev/null; then echo \"artifact pid=$pid is still running\"; exit 1; fi; rm -f {dir}/{name}.pid; echo \"stopped pid=$pid\"; else echo 'artifact was not running'; fi",
             dir = ARTIFACT_DIR,
             name = name,
         );

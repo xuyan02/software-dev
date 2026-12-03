@@ -172,6 +172,24 @@ where
             resource: Resource::Issue(command.id),
         })?;
 
+        // `duplicate_of` is a cross-row reference the aggregate cannot resolve. Without this
+        // check a missing target reached the database and came back as 500 (the foreign key is
+        // only enforced by postgres), and a target in another project was accepted, although
+        // issues are never visible across projects.
+        if let Some(duplicate_of) = command.duplicate_of
+            && duplicate_of != issue.id
+        {
+            self.repository
+                .get(duplicate_of)
+                .await?
+                .filter(|target| target.project_id == command.project_id)
+                .ok_or_else(|| {
+                    ServiceError::InvalidTransition(format!(
+                        "duplicate_of {duplicate_of} is not an issue in this project"
+                    ))
+                })?;
+        }
+
         let previous_version = issue.version;
         issue
             .transition_to(

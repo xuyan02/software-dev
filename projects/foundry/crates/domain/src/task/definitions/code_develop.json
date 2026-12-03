@@ -163,10 +163,10 @@
         "resolved": {"type": "bool", "display_name": "Resolved"}
       },
       "operations": [
-        {"name": "completed", "display_name": "Resolve conflicts", "description": "Resolve the merge conflict and refresh the merge request.", "roles": ["developer"], "action": "resolved = true"}
+        {"name": "completed", "display_name": "Resolve conflicts", "description": "Resolve the merge conflict, push the merge commit and re-run verification.", "roles": ["developer"], "action": "resolved = true"}
       ],
       "transitions": [
-        {"on": "resolved", "to": "human_review"}
+        {"on": "resolved", "to": "test"}
       ]
     },
     {

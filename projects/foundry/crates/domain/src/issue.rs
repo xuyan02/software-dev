@@ -489,13 +489,24 @@ impl Issue {
                     ));
                 }
             }
-            IssueStatus::Duplicate => {
-                if evidence.duplicate_of.is_none() {
+            IssueStatus::Duplicate => match evidence.duplicate_of {
+                None => {
                     return Err(IssueTransitionError::NotReady(
                         "duplicate_of is required".to_string(),
                     ));
                 }
-            }
+                // The value used to be stored unchecked: `duplicate_of = <self>` produced a
+                // duplicate that points at itself (a self loop for anything that groups by
+                // `duplicate_of`), and a foreign key violation on a missing target surfaced as
+                // a 500 from the postgres adapter instead of a rejected transition. The
+                // aggregate can decide both here.
+                Some(target) if target == self.id => {
+                    return Err(IssueTransitionError::NotReady(
+                        "duplicate_of must name another issue".to_string(),
+                    ));
+                }
+                Some(_) => {}
+            },
             IssueStatus::Pooled => {
                 if evidence.pool.is_none() {
                     return Err(IssueTransitionError::NotReady(
