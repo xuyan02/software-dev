@@ -29,7 +29,7 @@ impl Commit {
     /// prefix is what keeps such a walk the size of the history in commits rather than in
     /// the snapshots of every commit it passes, while the record itself is still checked
     /// against its name before it answers
-    /// ([`crate::object::repo::Repository::served_parent`] is the walk that needs it).
+    /// ([`crate::object::repo::Repository::served_step`] is the walk that needs it).
     ///
     /// `prefix` is the start of a commit record and may be longer than
     /// [`Self::PARENT_PREFIX`]; anything shorter is not a commit record this build can
