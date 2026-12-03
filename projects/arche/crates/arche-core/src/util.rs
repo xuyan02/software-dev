@@ -799,6 +799,62 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(file)
 }
 
+/// The use a command holds on a `.arche` directory while it works in it.
+///
+/// A command that opens a repository works in its `.arche` for as long as it runs, and neither of
+/// the two leases says so: the claim is an initialisation's and the marker is a clone's, so the
+/// repository a command is reading and writing is, in the evidence a rerun takes a directory back
+/// on ([`crate::lifecycle::clone_leftover`]), a directory nobody has - and the removal that evidence is for deleted
+/// the `.arche` a running `arche fetch` was working in, with both sides reporting success. The user
+/// of a repository is a somebody, so the use is a lock, and it is the kind many holders share: two
+/// commands work in one repository at the same time.
+///
+/// It is a lock on the directory itself and not on a name inside it. A name would be published and
+/// collected like every other lease, in a directory whose whole subject here is its removal, and
+/// publishing one writes into a repository that a read-only checkout must still open - opening a
+/// repository reads `.arche` and writes nothing, which is the "shared mirror" the sweeps are best
+/// effort for. The directory's inode needs neither: taking it writes nothing, and the removal takes
+/// it with the directory, so a directory a build makes again is a different one that nobody uses
+/// yet.
+///
+/// Held shared by [`crate::Repository::open`] for as long as the value that opened it lives, by
+/// [`crate::lifecycle::Initialisation::claim`] for as long as its build fills the directory, and alone for the length
+/// of a removal ([`crate::lifecycle::CloneLeftover::take_back`], [`crate::lifecycle::take_back_a_build_nobody_is_using`],
+/// [`crate::lifecycle::Initialisation`]'s `Drop`).
+///
+/// A removal is the one user whose whole subject is the directory's own end, and it is the use that
+/// covers the whole of it: the removal moves the tree away in one step and empties it under the name
+/// it was moved to ([`crate::lifecycle::take_the_directory_away`]), so a command or a build that was inside would be
+/// working in a directory that is gone from its path - while the names in the tree say nothing about
+/// the window, because they go with it. That is why a claim takes this use before it publishes its
+/// name.
+#[derive(Debug)]
+pub(crate) struct UseOfADirectory {
+    /// The lock on the directory's own inode, held until this value is dropped.
+    _lock: FileLock,
+}
+
+impl UseOfADirectory {
+    /// Take the use of `dir` as one of its users: shared, so every command that opens the repository
+    /// takes one and none of them keeps another out - and so does an initialisation claiming the
+    /// directory, which is one of its users for as long as its build fills it.
+    ///
+    /// `Ok(None)` is a removal holding the directory at this moment: the caller is told that the
+    /// directory it opened - or is about to claim - is going away, instead of reading, or filling, a
+    /// repository that is being deleted underneath it.
+    pub(crate) fn take(dir: &Path) -> Result<Option<Self>> {
+        Ok(try_lock_file_shared(dir)?.map(|lock| Self { _lock: lock }))
+    }
+
+    /// Take the use of `dir` away from every user for the length of a removal, unless one is using
+    /// it right now: the exclusive side, which no shared take is given while it is held.
+    /// `Ok(None)` is a directory a command is working in, or one a build is filling, and so one no
+    /// removal may empty.
+    pub(crate) fn take_alone(dir: &Path) -> Result<Option<Self>> {
+        Ok(try_lock_file_alone(dir)?.map(|lock| Self { _lock: lock }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

@@ -1303,7 +1303,7 @@ TechnicalClass/usage#e5f60718
   clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
 - 回收一个 `.arche`（被 kill 的 clone 的残留、失败 clone 的收尾、失败初始化的收尾）不是就地
   `remove_dir_all`：先把整个目录 rename 成它所在目录下的一个名字
-  `<workspace>/.arche-taken-back-<pid>-<n>`，再删那一份（`lifecycle::take_the_directory_away`）。
+  `<workspace>/.arche-taken-back-<pid>-<n>`，再删那一份（`lifecycle::removal::take_the_directory_away`）。
   rename 是一步，所以 `.arche` 在磁盘上要么完整、要么不存在；删到一半被 kill（一次真实 `.arche` 的
   `objects/` 是数千文件，删除耗时以秒计，而 SIGKILL / 容器停止 / agentd 空闲 kill 是本设计认定的常态）
   留下的是 `<workspace>` 下的一个名字，由下一次 `arche init` / `arche clone`（`Initialisation::claim`）

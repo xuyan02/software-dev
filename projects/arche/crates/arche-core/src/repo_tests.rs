@@ -7,9 +7,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
-use crate::lifecycle::{
-    CLONE_LEASE, ClaimOfADirectory, INITIALISATION_LEASE, Initialisation, clone_leftover,
-};
+use crate::lifecycle::claim::{INITIALISATION_LEASE, Initialisation};
+use crate::lifecycle::clone::CLONE_LEASE;
+use crate::lifecycle::{ClaimOfADirectory, clone_leftover};
 use crate::pack::PackRecord;
 use crate::util::fanout_path;
 

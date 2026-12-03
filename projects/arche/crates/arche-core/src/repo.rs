@@ -340,9 +340,9 @@ pub struct Repository {
     /// A command that opens a repository is a somebody in the evidence a clone's rerun reads before
     /// it takes a directory back, and the two leases do not say so: this is what keeps a rerun from
     /// emptying the directory a running command is working in
-    /// ([`crate::lifecycle::UseOfADirectory`]). Nothing a build makes has one - an initialisation
+    /// ([`crate::util::UseOfADirectory`]). Nothing a build makes has one - an initialisation
     /// and a clone hold their own leases for as long as they build - so it is `None` there.
-    _use_of_the_directory: Option<Arc<crate::lifecycle::UseOfADirectory>>,
+    _use_of_the_directory: Option<Arc<crate::util::UseOfADirectory>>,
 }
 
 /// The `.arche` an initialisation was asked for is already there.
@@ -1201,7 +1201,7 @@ impl Repository {
     ///
     /// The `.arche` this does not get is not always a repository: a claim another
     /// initialisation is filling right now - or one a clone is taking back, see
-    /// [`crate::lifecycle::CloneLeftover`] - is answered the same `Ok(None)`, since what the
+    /// [`crate::lifecycle::clone::CloneLeftover`] - is answered the same `Ok(None)`, since what the
     /// caller does with it is the same. One directory answers neither:
     /// [`crate::lifecycle::ClaimOfADirectory::CouldNotAsk`], a claim whose name cannot be asked
     /// about, is an error here instead of `already exists` - nothing was read as somebody
@@ -1215,10 +1215,10 @@ impl Repository {
     /// The one `.arche` an initialisation does take over is the leftover of an
     /// initialisation that was killed before it finished: its lease is free (the
     /// kernel released it with the process) and it is not a finished repository
-    /// ([`occupancy`]), so it is nobody's repository - whether the kill came before
+    /// ([`crate::lifecycle::claim::occupancy`]), so it is nobody's repository - whether the kill came before
     /// its bootstrap commit or between that commit and the tables published after it.
     /// Filling it again is the rerun the killed command's caller is asked for; see
-    /// [`Initialisation`].
+    /// [`crate::lifecycle::claim::Initialisation`].
     pub fn init_claiming(path: impl AsRef<Path>, source_url: Option<&str>) -> Result<Option<Self>> {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)
@@ -1255,7 +1255,7 @@ impl Repository {
     /// command. Its transfer, the branches it completes and the refs it points happen
     /// after [`Self::bootstrap`] published a repository, and they are the part of a
     /// clone that is most likely to be killed; the directory a kill leaves there is a
-    /// repository ([`crate::lifecycle::Occupancy::Repository`]) with no `init.lock`, so
+    /// repository ([`crate::lifecycle::claim::Occupancy::Repository`]) with no `init.lock`, so
     /// nothing in it tells the leftover apart from a clone that finished - a rerun would
     /// answer `already exists` about a repository that is missing every branch the
     /// remote has, and the caller has no other command to repair it with.
@@ -1276,7 +1276,7 @@ impl Repository {
     /// deletable by the next `arche clone`.
     ///
     /// Taking the directory back is the one step that empties a `.arche`, and it is taken under
-    /// the directory's own claim ([`crate::lifecycle::CloneLeftover`]): the answer `clone_leftover`
+    /// the directory's own claim ([`crate::lifecycle::clone::CloneLeftover`]): the answer `clone_leftover`
     /// hands over holds `init.lock`, so an initialisation that starts in this directory in between
     /// is refused that claim (`already exists`) instead of filling a `.arche` that is being emptied,
     /// and one that is filling it right now is answered `Ok(None)` here instead of losing what it
@@ -1284,7 +1284,7 @@ impl Repository {
     /// it, so the marker a killed clone left says nothing about a directory whose claim is held.
     ///
     /// The command using the repository is the third holder that answer has to cover, and it is one
-    /// no lease speaks for ([`crate::lifecycle::UseOfADirectory`]): a directory some command has
+    /// no lease speaks for ([`crate::util::UseOfADirectory`]): a directory some command has
     /// open is answered `Ok(None)` here as well - and so is one that a command opens while this
     /// call is about to empty it, which is told to run again - because the repository a running
     /// `arche fetch` is writing into is somebody's even though nobody is building it.
@@ -1353,7 +1353,7 @@ impl Repository {
         // of a killed clone's `arche clone` takes it back - emptying the `.arche` under every
         // command that had it open, both sides reporting success. The use is taken before anything
         // is read and held for as long as this value lives (`lifecycle::UseOfADirectory`).
-        let Some(use_of_the_directory) = crate::lifecycle::UseOfADirectory::take(&dir)
+        let Some(use_of_the_directory) = crate::util::UseOfADirectory::take(&dir)
             .with_context(|| format!("use {}", dir.display()))?
         else {
             // A removal holds the directory at this moment: either it is a killed clone's leftover
