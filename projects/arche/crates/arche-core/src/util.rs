@@ -152,6 +152,53 @@ fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((path, file))
 }
 
+/// What a take of a lease name answered: the name as this caller's own, or the one reason it is
+/// not - said apart because the two reasons are not the same fact about the directory.
+///
+/// A name another holder has is a competitor: a caller that waits for one retries, and a race's
+/// round is about the holder it met. A name that could not be asked about is nobody's answer -
+/// the directory, the name or its lock refused, so neither "another holder has it" nor "nobody
+/// has it" can be given - and no holder refused this take at all. A caller that folded them
+/// would wait for a competitor that was never there, or report a directory it cannot read as one
+/// somebody else is filling.
+///
+/// The answer is the take's own, and not one a caller may re-derive by asking the name again
+/// afterwards: the take is refused inside `tmp/leases.lock`, that read is outside it, and the
+/// name can change hands in between. [`Lease::take`] folds the two answers because a record-set
+/// change or a push session does the same thing with both - it has no name, and that is all it
+/// needs - while the callers whose next step depends on which one it met
+/// (`crate::lifecycle::Initialisation::claim`, `crate::lifecycle::CloneLease::take`) read them
+/// here.
+pub(crate) enum Take<T> {
+    /// The name is this caller's: taken over if it was free, published with its lock on it.
+    Taken(T),
+    /// Another holder has the name.
+    HeldByAnotherHolder,
+    /// The name could not be asked about, so neither of the other two answers can be given.
+    CouldNotAsk,
+}
+
+impl<T> Take<T> {
+    /// This answer as the thing a take hands over, or nothing: the two answers that are not a
+    /// take, folded into the one a caller that acts on them the same way reads
+    /// ([`Lease::take`]).
+    pub(crate) fn taken(self) -> Option<T> {
+        match self {
+            Take::Taken(taken) => Some(taken),
+            Take::HeldByAnotherHolder | Take::CouldNotAsk => None,
+        }
+    }
+
+    /// The same answer about what `f` makes of the thing the take handed over.
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Take<U> {
+        match self {
+            Take::Taken(taken) => Take::Taken(f(taken)),
+            Take::HeldByAnotherHolder => Take::HeldByAnotherHolder,
+            Take::CouldNotAsk => Take::CouldNotAsk,
+        }
+    }
+}
+
 /// Take the lock at `path` if its name is free, publishing the name from a file built and
 /// locked under `tmp_dir`.
 ///
@@ -161,15 +208,17 @@ fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
 /// holds this name" and "publish the name" - happen under [`lease_names_lock`], and the
 /// name appears only once its lock is on it ([`publish_lock_file`]), so "the name is there
 /// and nobody holds it" always means the holder is gone and never that a taker is between
-/// those two steps. `Ok(None)` is a name another holder has, and one whose state cannot be
-/// told: publishing over a name somebody may be holding is the failure this prevents.
-pub(crate) fn take_lock_file(path: &Path, tmp_dir: &Path) -> Result<Option<FileLock>> {
+/// those two steps. Publishing over a name somebody may be holding is the failure this
+/// prevents, which is why a name another holder has - and one that cannot be asked about, for
+/// the same reason - is not this caller's ([`Take`]).
+pub(crate) fn take_lock_file(path: &Path, tmp_dir: &Path) -> Result<Take<FileLock>> {
     let _names = lock_file(&lease_names_lock(tmp_dir))?;
     match Lease::state(path) {
         LeaseState::Free => {}
-        LeaseState::Held | LeaseState::Unknown => return Ok(None),
+        LeaseState::Held => return Ok(Take::HeldByAnotherHolder),
+        LeaseState::Unknown => return Ok(Take::CouldNotAsk),
     }
-    publish_lock_file(path, tmp_dir).map(Some)
+    publish_lock_file(path, tmp_dir).map(Take::Taken)
 }
 
 /// Publish the lock at `path` from a file built and locked under `tmp_dir`.
@@ -418,13 +467,31 @@ impl Lease {
     /// a taker killed between building it and publishing the name leaves one
     /// [`sweep_temporary`] collects instead of one that stays for the life of the repository.
     pub fn take(path: &Path, tmp_dir: &Path) -> Result<Option<Lease>> {
-        let Some(lock) = take_lock_file(path, tmp_dir)? else {
-            return Ok(None);
-        };
-        Ok(Some(Lease {
+        // The two answers that are not a take are the same for this caller: what it hands out
+        // is a name a record-set change or a push session has or has not, and either answer
+        // leaves it with nothing to publish. What they mean is said apart for the callers that
+        // act on them differently ([`Self::take_said_apart`]).
+        Ok(Self::take_said_apart(path, tmp_dir)?.taken())
+    }
+
+    /// The same take, with the two answers that are not a take said apart ([`Take`]).
+    ///
+    /// [`Self::take`] folds them, because its callers do the same thing with both; a caller
+    /// whose next step depends on which one it met reads them here: a claim refused by another
+    /// holder is a competitor to wait for, while a name that could not be asked about is no
+    /// holder at all, and a caller that waited on it would blame somebody who was never there.
+    /// The answer is the take's own and not one read back afterwards: the take is refused under
+    /// `tmp/leases.lock` and that read is outside it.
+    pub(crate) fn take_said_apart(path: &Path, tmp_dir: &Path) -> Result<Take<Lease>> {
+        Ok(take_lock_file(path, tmp_dir)?.map(|lock| Self::published(path, lock)))
+    }
+
+    /// The lease on `path`, from a take of that name that handed over its lock.
+    fn published(path: &Path, lock: FileLock) -> Self {
+        Self {
             path: path.to_path_buf(),
             _lock: lock,
-        }))
+        }
     }
 
     /// What the name at `path` says about the holder that published it, without keeping

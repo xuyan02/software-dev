@@ -1186,6 +1186,13 @@ impl Repository {
     /// cleanup that removed `.arche` on the strength of that stale answer would take
     /// away the repository the other process is building.
     ///
+    /// The `.arche` this does not get is not always a repository: a claim another
+    /// initialisation is filling right now is answered the same `Ok(None)`, since what the
+    /// caller does with it is the same. One directory answers neither:
+    /// [`crate::lifecycle::ClaimOfADirectory::CouldNotAsk`], a claim whose name cannot be asked
+    /// about, is an error here instead of `already exists` - nothing was read as somebody
+    /// else's repository, so `already exists` would name an answer this call never got.
+    ///
     /// The claim also owns the build: an initialisation that fails after it made
     /// `.arche` - a skeleton directory or the bootstrap commit cannot be written -
     /// takes that `.arche` back before it returns, so the failure never leaves a
@@ -1202,10 +1209,23 @@ impl Repository {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)
             .with_context(|| format!("create repository root {}", root.display()))?;
-        let Some(claim) = crate::lifecycle::Initialisation::claim(&root)? else {
-            return Ok(None);
-        };
-        Ok(Some(claim.fill(&root, source_url)?))
+        match crate::lifecycle::Initialisation::claim(&root)? {
+            crate::lifecycle::ClaimOfADirectory::Taken(claim) => {
+                Ok(Some(claim.fill(&root, source_url)?))
+            }
+            // A directory that holds a repository, something that is not a directory, and a
+            // claim another initialisation is filling right now: all the answer `already
+            // exists` the CLI gives, and none of them a directory this call may fill.
+            crate::lifecycle::ClaimOfADirectory::NotAClaim
+            | crate::lifecycle::ClaimOfADirectory::HeldByAnotherInitialisation => Ok(None),
+            // The claim's name could not be asked about, so whether there is a repository in
+            // the directory cannot be told. Saying `already exists` would report a directory
+            // this call never read as one somebody else's, and the reason is the directory's.
+            crate::lifecycle::ClaimOfADirectory::CouldNotAsk => bail!(
+                "{} holds a claim that could not be asked about",
+                root.display()
+            ),
+        }
     }
 
     /// Initialise the repository a clone fills in `path`, holding the clone's lease on
@@ -1213,7 +1233,9 @@ impl Repository {
     ///
     /// `Ok(None)` is the answer "this directory already has a repository", the same one
     /// [`Self::init_claiming`] gives: a clone does not build in a directory somebody
-    /// else's repository is in.
+    /// else's repository is in. The rest of that call's answers are the same here too - a
+    /// claim another initialisation is filling right now is answered `Ok(None)` as well, and
+    /// a claim whose name cannot be asked about is an error rather than `already exists`.
     ///
     /// What a clone does is longer than an initialisation, and it is answered as one
     /// command. Its transfer, the branches it completes and the refs it points happen
@@ -1253,15 +1275,34 @@ impl Repository {
             fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
             drop(leftover);
         }
-        let Some(claim) = crate::lifecycle::Initialisation::claim(&root)? else {
-            return Ok(None);
-        };
-        // Taken before the build publishes anything: from then on the directory is a
-        // repository, and a kill at any point of the clone is its own leftover.
-        let Some(lease) = crate::lifecycle::CloneLease::take(&dir)? else {
-            bail!("{} is being cloned right now", root.display());
-        };
-        Ok(Some((claim.fill(&root, source_url)?, lease)))
+        match crate::lifecycle::Initialisation::claim(&root)? {
+            crate::lifecycle::ClaimOfADirectory::Taken(claim) => {
+                // Taken before the build publishes anything: from then on the directory is a
+                // repository, and a kill at any point of the clone is its own leftover.
+                match crate::lifecycle::CloneLease::take(&dir)? {
+                    crate::util::Take::Taken(lease) => {
+                        Ok(Some((claim.fill(&root, source_url)?, lease)))
+                    }
+                    // A clone is filling the directory right now (see below).
+                    crate::util::Take::HeldByAnotherHolder => {
+                        bail!("{} is being cloned right now", root.display())
+                    }
+                    // The marker could not be asked about, so whether a clone holds it cannot
+                    // be told: this is the directory's answer, not one clone's.
+                    crate::util::Take::CouldNotAsk => bail!(
+                        "the clone marker of {} could not be asked about",
+                        root.display()
+                    ),
+                }
+            }
+            // The same answers [`Self::init_claiming`] gives, for the same reasons.
+            crate::lifecycle::ClaimOfADirectory::NotAClaim
+            | crate::lifecycle::ClaimOfADirectory::HeldByAnotherInitialisation => Ok(None),
+            crate::lifecycle::ClaimOfADirectory::CouldNotAsk => bail!(
+                "{} holds a claim that could not be asked about",
+                root.display()
+            ),
+        }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

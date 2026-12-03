@@ -295,6 +295,16 @@ impl Drop for Round {
 /// What this counts is each round's own answer and not a second read of it: a round is covered
 /// when an ask was about it and not when one ran past the end of the wait on it ([`Coverage`]),
 /// so the count a test may `break` on and the count the [`Report`] is read as have one source.
+///
+/// Every round the test gives back is counted ([`RoundsState::take_back`]), and a run covers its
+/// window only when an ask was about every one of them ([`Rounds::covered`]), so the moment a
+/// race publishes its round in is bound to this bookkeeping and not free: a round published
+/// before the thing it stands for exists - the window inside a take - is a round the test has to
+/// end up holding that thing in (retrying inside the round until it does), because an ask that
+/// arrives before the hold finds nothing to ask about ([`Asked::Nothing`]) and cannot make the
+/// round covered. A round given back holding nothing therefore fails the run as a window the two
+/// sides never met in, whatever the reason it was published empty; [`Racers::round`] is where a
+/// race chooses the timing, and it says the same from its side.
 struct Rounds {
     state: Mutex<RoundsState>,
 }
@@ -549,8 +559,14 @@ impl Racers {
     /// the round for the window inside the take itself (the publication of a lease name) - and an
     /// ask that gets there first finds nothing and says so ([`Asked`]), so such an ask is not
     /// counted as covering the take. It may equally be published once the thing is the test's
-    /// own, and then every ask about it is one about that hold; which of the two a race is about
-    /// is the race's to say, and its questions say what they were asked about either way. Ending
+    /// own. Which of the two a race is about is the race's to say, and its questions say what
+    /// they were asked about either way - but the two timings are not interchangeable with the
+    /// bookkeeping: every round the test gives back is counted and a run covers its window only
+    /// when an ask was about every one of them ([`Rounds`]), so a round published before the hold
+    /// has to be one the test ends up holding its thing in. A race whose take can be refused
+    /// either retries inside the round until it holds what the round stands for, or publishes the
+    /// round once it does; a round given back holding nothing is a round no ask could be about
+    /// ([`Asked::Nothing`]), and the run then fails as not covered instead of as a race. Ending
     /// it takes back what it held before the thing itself is given up, which [`Round::end`] does
     /// in one step.
     pub(crate) fn round(&self, subject: &Path) -> Round {
