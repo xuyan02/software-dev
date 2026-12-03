@@ -1112,6 +1112,12 @@ pub(crate) fn invalidate_pack(path: &Path) {
     if let Some(cache) = PACK_CACHE.get() {
         cache.lock().expect("pack cache poisoned").remove(path);
     }
+    // The set of packs the directory holds changed with it, so the entry that answers for
+    // that directory goes too: the stamp would say so on the next lookup, and dropping the
+    // entry here keeps a reader of this process from walking a set it has just changed.
+    if let Some(packs) = path.parent() {
+        forget_pack_set(packs);
+    }
 }
 
 /// The paths the pack cache holds an index for.
@@ -1126,6 +1132,143 @@ pub(crate) fn cached_paths() -> Vec<PathBuf> {
         .keys()
         .cloned()
         .collect()
+}
+
+/// The packs stored in one directory, and the state that directory was in when they were
+/// read.
+struct PackSet {
+    stamp: PackStamp,
+    packs: Arc<Vec<Arc<PackIndex>>>,
+}
+
+/// The pack sets this process has read, one per directory of packs.
+///
+/// A lookup of one record walks the packs of its repository ([`hashes`], [`contains`],
+/// [`find`]), and a transfer asks once per name it lists - so the walk may not begin with
+/// reading the directory. What is cached here is the set of packs itself, and not only the
+/// index of each one ([`PACK_CACHE`]): a lookup is then the directory's stamp and a binary
+/// search in each pack it holds, and the number of packs a lookup searches is what
+/// [`crate::repo::MAX_PACKS`] bounds.
+///
+/// The directory's stamp is what says whether the set is still the one stored. A pack is
+/// never written under the name it already has: a publication writes a temporary file and
+/// renames it into the directory ([`crate::util::write_atomic_with`]), a repack renames a
+/// pack to the name its records earn, and a collection pass removes the files it collected -
+/// and every one of those changes the directory whose stamp is compared here. A writer that
+/// rewrote a pack in place would leave this cache holding an index of the file it was
+/// before, which is why there is none: [`invalidate_pack`] is also what the pass that moves
+/// or removes a pack calls, and it drops the entry of the directory it changed.
+static PACK_SETS: OnceLock<Mutex<HashMap<PathBuf, PackSet>>> = OnceLock::new();
+
+fn pack_sets() -> &'static Mutex<HashMap<PathBuf, PackSet>> {
+    PACK_SETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How many directories of packs this process keeps a set for.
+///
+/// A set holds an open file per pack, so it cannot be kept for every directory a long
+/// running process has ever looked at. Past this many, the entries whose directory is gone
+/// are dropped, and a process still over it gives its cache up rather than its file
+/// descriptors: a set is an answer that can always be read from the directory again.
+const MAX_CACHED_PACK_SETS: usize = 64;
+
+/// The packs of the `packs` directory, read from it when it changed since they were read.
+fn pack_set(packs: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
+    let Some(stamp) = pack_stamp(packs)? else {
+        // No directory of packs: this repository holds no pack at all, and a set left
+        // for this path from when it did has nothing to answer with.
+        forget_pack_set(packs);
+        return Ok(Arc::new(Vec::new()));
+    };
+    let cache = pack_sets();
+    {
+        let cache = cache.lock().expect("pack set cache poisoned");
+        if let Some(set) = cache.get(packs)
+            && set.stamp == stamp
+        {
+            return Ok(Arc::clone(&set.packs));
+        }
+    }
+    // The stamp is taken before the directory is read, so a pack that arrives while it is
+    // being read leaves a stamp that is not the one the next lookup finds: the set a
+    // lookup answers from is one whose directory has not changed since it was read.
+    let mut read = Vec::new();
+    for entry in fs::read_dir(packs)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        // A pack the pass collected between the listing and this read is `None`: its
+        // records are in the pack that replaced it, which is the next entry.
+        if let Some(index) = pack_index(&entry.path())? {
+            read.push(index);
+        }
+    }
+    #[cfg(test)]
+    count_pack_set_read(packs);
+    let set = Arc::new(read);
+    let mut cache = cache.lock().expect("pack set cache poisoned");
+    if cache.len() >= MAX_CACHED_PACK_SETS {
+        cache.retain(|directory, _| directory.is_dir());
+        if cache.len() >= MAX_CACHED_PACK_SETS {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        packs.to_path_buf(),
+        PackSet {
+            stamp,
+            packs: Arc::clone(&set),
+        },
+    );
+    Ok(set)
+}
+
+/// Drop the set cached for `packs`, if one is.
+fn forget_pack_set(packs: &Path) {
+    if let Some(cache) = PACK_SETS.get() {
+        cache.lock().expect("pack set cache poisoned").remove(packs);
+    }
+}
+
+/// Ask the packs of `dir` for an answer, one pack at a time, until one has it.
+fn ask_the_packs_of<T>(
+    dir: &Path,
+    ask: impl Fn(&PackIndex) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    for index in pack_set(&dir.join("packs"))?.iter() {
+        if let Some(answer) = ask(index)? {
+            return Ok(Some(answer));
+        }
+    }
+    Ok(None)
+}
+
+/// How many times each directory of packs has been read, for the test that a lookup does
+/// not begin with one.
+#[cfg(test)]
+fn pack_set_reads(packs: &Path) -> usize {
+    reads_of_pack_sets()
+        .lock()
+        .expect("pack set reads poisoned")
+        .get(packs)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn count_pack_set_read(packs: &Path) {
+    *reads_of_pack_sets()
+        .lock()
+        .expect("pack set reads poisoned")
+        .entry(packs.to_path_buf())
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+fn reads_of_pack_sets() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static READS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    READS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Domain separator of a pack name, so a name cannot be confused with the hash of
@@ -1197,74 +1340,39 @@ pub fn stored_name(path: &Path) -> Result<Hash32> {
 /// Records move into packs: a repack collects the loose files and removes them,
 /// so a caller that lists what a repository can serve - or asks whether a record
 /// is there - cannot stop at the loose files next to the packs.
+///
+/// The packs themselves are read once for the state the directory is in ([`pack_set`]),
+/// so a listing that asks about every record of a repository does not walk the pack
+/// directory once per record.
 pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
-    let packs = dir.join("packs");
-    if !packs.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut hashes = Vec::new();
-    for entry in fs::read_dir(&packs)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(index) = pack_index(&entry.path())? else {
-            // A repack collected this pack between the listing and this read: its
-            // records are in the pack that replaced it, which is the next entry.
-            continue;
-        };
-        for record in &index.entries {
-            if record.kind == kind {
-                hashes.push(record.hash);
-            }
-        }
+    for index in pack_set(&dir.join("packs"))?.iter() {
+        hashes.extend(
+            index
+                .entries
+                .iter()
+                .filter(|record| record.kind == kind)
+                .map(|record| record.hash),
+        );
     }
     Ok(hashes)
 }
 
 pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
-    let packs = dir.join("packs");
-    if !packs.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(packs)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(index) = pack_index(&entry.path())? else {
-            // Gone between the listing and the read: the records it held are in
-            // the pack that replaced it, so this one answers nothing.
-            continue;
-        };
-        if index.find(kind, hash).is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let found = ask_the_packs_of(dir, |index| {
+        Ok(index.find(kind, hash).is_some().then_some(()))
+    })?;
+    Ok(found.is_some())
 }
 
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
-    let packs = dir.join("packs");
-    if !packs.is_dir() {
-        return Ok(None);
-    }
-    for entry in fs::read_dir(packs)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(index) = pack_index(&entry.path())? else {
-            // Gone between the listing and the read: skip it and look in the pack
-            // that replaced it. A name no pack holds any more is `None`, which the
-            // caller answers as "not here" instead of failing the request.
-            continue;
-        };
-        if let Some(record) = index.find(kind, hash) {
-            return Ok(Some(index.read_payload(record)?));
-        }
-    }
-    Ok(None)
+    ask_the_packs_of(dir, |index| match index.find(kind, hash) {
+        Some(record) => Ok(Some(index.read_payload(record)?)),
+        // Not in this pack: the caller looks in the next one, and a name no pack holds
+        // any more is `None`, which the caller answers as "not here" instead of failing
+        // the request.
+        None => Ok(None),
+    })
 }
 
 /// Whether a pack already carries the tail index.
@@ -1509,23 +1617,63 @@ mod tests {
         }
     }
 
+    /// A pack another process replaced is the one a lookup sees: a publication writes the
+    /// pack it built into a temporary file and renames it onto the name, which is a change
+    /// to the directory the set is confirmed by - the pack file itself is never written
+    /// under the name it already has.
     #[test]
-    fn cache_reloads_when_pack_is_rewritten_by_another_process() {
+    fn cache_reloads_when_a_pack_is_replaced_by_another_process() {
         let dir = TempDir::new().unwrap();
         let first = record(PackKind::Commit, b"commit-one");
         let second = record(PackKind::Commit, b"commit-two");
-        let path = write_pack(&dir, &encode_indexed(&[first.clone()]));
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&first)));
         assert_eq!(
             find(dir.path(), PackKind::Commit, first.hash).unwrap(),
             Some(first.payload.clone())
         );
 
-        // Simulate the server rewriting the tail index in place. This does not
-        // call invalidate_pack, so the cache must notice the file stamp change.
-        fs::write(&path, encode_indexed(&[first, second.clone()])).unwrap();
+        // Another process publishes the set that holds both, under the pack's own name.
+        let next = dir.path().join("packs").join("next.pack");
+        fs::write(&next, encode_indexed(&[first, second.clone()])).unwrap();
+        fs::rename(&next, &path).unwrap();
         assert_eq!(
             find(dir.path(), PackKind::Commit, second.hash).unwrap(),
             Some(second.payload)
+        );
+    }
+
+    /// A lookup of one record does not begin with reading the pack directory: a transfer
+    /// asks once per name it lists, so the directory is read once for the state it is in,
+    /// and what one lookup costs is the directory's stamp and a search in each pack.
+    #[test]
+    fn a_lookup_reads_the_pack_directory_once() {
+        let dir = TempDir::new().unwrap();
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let records = (0..4)
+            .map(|index| record(PackKind::Object, format!("object-{index}").as_bytes()))
+            .collect::<Vec<_>>();
+        for (index, record) in records.iter().enumerate() {
+            let path = packs.join(format!("{index}.pack"));
+            fs::write(&path, encode_indexed(std::slice::from_ref(record))).unwrap();
+        }
+        let missing = Hash32::sha256(b"missing");
+
+        let before = pack_set_reads(&packs);
+        for record in &records {
+            assert!(contains(dir.path(), record.kind, record.hash).unwrap());
+            assert!(
+                find(dir.path(), record.kind, record.hash)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(!contains(dir.path(), PackKind::Object, missing).unwrap());
+        assert_eq!(hashes(dir.path(), PackKind::Object).unwrap().len(), 4);
+        assert_eq!(
+            pack_set_reads(&packs) - before,
+            1,
+            "the pack directory was read once per lookup instead of once for its state"
         );
     }
 
@@ -1645,7 +1793,7 @@ mod tests {
         let record = record(PackKind::Object, b"packed");
         let missing = Hash32::sha256(b"missing");
         let dir = TempDir::new().unwrap();
-        write_pack(&dir, &encode_indexed(&[record.clone()]));
+        write_pack(&dir, &encode_indexed(std::slice::from_ref(&record)));
         assert!(contains(dir.path(), PackKind::Object, record.hash).unwrap());
         assert!(!contains(dir.path(), PackKind::Object, missing).unwrap());
         assert!(!contains(dir.path(), PackKind::Symbol, record.hash).unwrap());
