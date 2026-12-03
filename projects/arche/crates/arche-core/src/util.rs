@@ -211,8 +211,42 @@ impl<T> Take<T> {
 /// those two steps. Publishing over a name somebody may be holding is the failure this
 /// prevents, which is why a name another holder has - and one that cannot be asked about, for
 /// the same reason - is not this caller's ([`Take`]).
+///
+/// The lock is taken here and given back with this answer; a caller that asks about two names as one
+/// question takes it around both instead ([`lock_lease_names`],
+/// [`take_lock_file_under_the_names`]).
 pub(crate) fn take_lock_file(path: &Path, tmp_dir: &Path) -> Result<Take<FileLock>> {
-    let _names = lock_file(&lease_names_lock(tmp_dir))?;
+    let _names = lock_lease_names(tmp_dir)?;
+    take_lock_file_under_the_names(path, tmp_dir)
+}
+
+/// Take the lock that serialises publishing and collecting the leases of one repository.
+///
+/// [`take_lock_file`] and [`Lease::collect`] take it for their look and their one step, and they give
+/// it back with the answer they were asked for. A caller that asks about more than one name as one
+/// question takes it for the whole of that question instead, because what a look answers is true only
+/// while no name of the directory is published or collected: that is what this lock is for, and a
+/// name another caller publishes between two looks of the same question is a name the question never
+/// saw (`crate::lifecycle::clone_leftover`).
+///
+/// Held for as long as the guard lives and never across a caller's own long work: a collection runs
+/// what the name protected after it is given back ([`Lease::collect`]), and a question that hands a
+/// directory over to a removal answers first and empties afterwards.
+pub(crate) fn lock_lease_names(tmp_dir: &Path) -> Result<FileLock> {
+    lock_file(&lease_names_lock(tmp_dir))
+}
+
+/// [`take_lock_file`] for a caller that holds the names of the directory already
+/// ([`lock_lease_names`]): the two steps that lock is held for - the look at the name, and the publish
+/// of it - with the lock around them taken by the caller.
+///
+/// The two steps are one answer for the same reason as in [`take_lock_file`]; what a caller gains by
+/// holding the lock itself is that the look it made before this take is still true here, which is
+/// what a question about two names needs.
+pub(crate) fn take_lock_file_under_the_names(
+    path: &Path,
+    tmp_dir: &Path,
+) -> Result<Take<FileLock>> {
     match Lease::state(path) {
         LeaseState::Free => {}
         LeaseState::Held => return Ok(Take::HeldByAnotherHolder),
@@ -540,6 +574,16 @@ impl Lease {
     /// `tmp/leases.lock` and that read is outside it.
     pub(crate) fn take_said_apart(path: &Path, tmp_dir: &Path) -> Result<Take<Lease>> {
         Ok(take_lock_file(path, tmp_dir)?.map(|lock| Self::published(path, lock)))
+    }
+
+    /// The same take, under names the caller already holds ([`lock_lease_names`]).
+    ///
+    /// What a caller gains by holding the lock itself is that more than one name is asked as one
+    /// question: the take of this name happens under the same lock as the look that read the others,
+    /// so a name another holder published in between - a clone's marker, a second initialisation's
+    /// claim - is not a name the question missed (`crate::lifecycle::clone_leftover`).
+    pub(crate) fn take_under_the_names(path: &Path, tmp_dir: &Path) -> Result<Take<Lease>> {
+        Ok(take_lock_file_under_the_names(path, tmp_dir)?.map(|lock| Self::published(path, lock)))
     }
 
     /// The lease on `path`, from a take of that name that handed over its lock.

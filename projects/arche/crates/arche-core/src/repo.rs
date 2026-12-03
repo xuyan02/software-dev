@@ -1273,11 +1273,12 @@ impl Repository {
     /// deletable by the next `arche clone`.
     ///
     /// Taking the directory back is the one step that empties a `.arche`, and it is taken under
-    /// the directory's own claim as well as the clone's marker
-    /// ([`crate::lifecycle::CloneLeftover`]): the answer `clone_leftover` hands over holds
-    /// `init.lock`, so an initialisation that starts in this directory in between is refused that
-    /// claim (`already exists`) instead of filling a `.arche` that is being emptied, and one that
-    /// is filling it right now is answered `Ok(None)` here instead of losing what it built.
+    /// the directory's own claim ([`crate::lifecycle::CloneLeftover`]): the answer `clone_leftover`
+    /// hands over holds `init.lock`, so an initialisation that starts in this directory in between
+    /// is refused that claim (`already exists`) instead of filling a `.arche` that is being emptied,
+    /// and one that is filling it right now is answered `Ok(None)` here instead of losing what it
+    /// built. The same claim is what keeps a clone out: a clone takes its marker only after it holds
+    /// it, so the marker a killed clone left says nothing about a directory whose claim is held.
     ///
     /// The command using the repository is the third holder that answer has to cover, and it is one
     /// no lease speaks for ([`crate::lifecycle::UseOfADirectory`]): a directory some command has
@@ -1293,9 +1294,9 @@ impl Repository {
             .with_context(|| format!("create repository root {}", root.display()))?;
         let dir = root.join(ARCHE_DIR);
         if let Some(leftover) = crate::lifecycle::clone_leftover(&dir)? {
-            // Held until the directory is gone, both names at once: the marker a killed clone left
-            // and the directory's claim, which is what keeps an initialisation or a clone out while
-            // the directory is taken back (see `lifecycle::CloneLeftover`).
+            // Held until the directory is gone: the directory's claim, which is what keeps an
+            // initialisation or a clone out while the directory is taken back (see
+            // `lifecycle::CloneLeftover`), and the use that keeps a command out of it.
             leftover.take_back(&dir)?;
         }
         match crate::lifecycle::Initialisation::claim(&root)? {
