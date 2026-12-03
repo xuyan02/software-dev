@@ -298,24 +298,41 @@ Agent 写总结必须经过认证。模型 API key 不应进入容器；仓库�
 
 ## 9. 与现有工程的差距
 
-### 9.1 `graph-agent` 没有工具执行循环
+### 9.1 `graph-agent` 的工具执行循环已经存在
 
-当前接口：
+工具契约（`projects/graph-agent/src/tool.rs:130-201`）：
 
 ```rust
+pub trait Tool: Send + Sync {
+    fn definition(&self) -> ToolDefinition;
+    async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError>;
+}
+
 pub trait ToolRegistry: Send + Sync {
-    fn spec(&self, tool: &ToolRef) -> Result<ToolSpec, ToolError>;
+    fn register(&self, tool: Arc<dyn Tool>) -> Result<(), ToolError>;
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
+    fn names(&self) -> Vec<String>;
+    fn definition(&self, name: &str) -> Option<ToolDefinition>;
+    fn definitions(&self) -> Vec<ToolDefinition>;
+    async fn call(&self, name: &str, arguments: Value, context: &ToolContext)
+        -> Result<ToolOutput, ToolError>;
 }
 ```
 
-它只能把工具定义交给模型。`LlmResponse` 只有 `output`，没有 tool call、tool result 和多轮工具循环。
+多轮工具循环也在引擎里：`LlmRuntime.tools: Arc<ToolRegistry>` 与每节点可见工具
+`LlmConfig.tools: Vec<String>`（`src/llm.rs:33-61`），请求携带工具定义（`LlmRequest.tools`），
+回复携带 tool call（`LlmMessage.tool_calls`，见 `src/message.rs`），`Context` 同时持有注册表与
+tool context（`src/context.rs:159-176`）。`projects/graph-agent/docs/tool-runtime.md:3` 记录的状态是
+「核心、Foundry 适配、LLM tool loop 和 OpenAI 兼容 provider 已实现」，148-167 行给出
+「有 tool calls → 调 ToolRegistry → 追加结果 → 再问模型」的循环，`projects/graph-agent/tests/tool_loop.rs`
+覆盖它。Foundry 的 agentd 已经在用这条链路：它 `use graph_agent::{ToolError, ToolRegistry, LlmMessage,
+LlmRequest, ...}` 并把 `ShellTool` / `ReadFileTool` / `WriteFileTool` / `BrowserTool` 交给模型
+（`projects/foundry/services/agentd/src/main.rs:14-33`），`foundry-agent-runtime` 只负责实现
+`graph_agent::Tool` 并注册。
 
-因此：
-
-- 如果 shell 只是确定性 `fetch` 节点使用的底层能力，当前架构可以扩展实现；
-- 如果要求 LLM 自己调用 shell，需要新增工具执行、消息历史、工具调用循环、错误回传等，工作量明显更大，也会引入 prompt injection 执行命令的风险。
-
-当前推荐：**shell 不暴露给 LLM**。`fetch` 节点直接调用受控的容器工具，LLM 只负责总结。
+因此「LLM 能不能调用工具」不是引擎缺口，而是本工程自己的安全取舍：**本工程选择不给 LLM 任何工具**
+（见 §10.1）。`fetch` 节点直接调用受控的容器工具，LLM 只负责总结；需要放开时只要在
+`LlmConfig.tools` 里列出工具即可，不需要改动引擎。
 
 ### 9.2 没有 `foreach` 节点
 
@@ -337,12 +354,23 @@ next_file → summarize → save → next_file
 
 ### 9.4 镜像和凭据
 
-当前 `LinuxCapsule` 的公开 API 只有 `desktop()` / `headless()`，没有自定义镜像、`setup` 或秘密注入参数。
+`LinuxCapsule` 的公开构造器已经覆盖自定义镜像、可写层准备和配置注入
+（`projects/foundry/capsules/linux-capsule/src/lib.rs`）：
 
-这意味着：
+- `desktop()`(298) / `headless()`(308)；
+- `headless_with_image`(318)、`headless_with_image_and_workspace`(331)、
+  `headless_with_image_workspace_and_labels`(339)、`desktop_with_image_workspace_and_labels`(359)；
+- `LinuxCapsuleSpec`(135-157) 带 `image`、`app`、`env`、`files`、`setup`、`ports`、`labels`、
+  `startup_timeout`：`setup` 是「启动应用前在容器里跑的脚本，可装包、建用户、改可写层」（149-152），
+  `files` 会写进私有 session 目录并只读挂到 `/config`（96-102、383-385、388）——这正是「配置/凭据
+  不进命令行」的注入方式；`headless_with_image_and_workspace` 另外提供持久 `/home` 挂载（347-351）。
 
-- 第一版只能依赖默认镜像，因此必须把 git 加进默认镜像；
-- 私有仓库的凭据注入需要扩展 capsule API，或暂时只支持公开仓库。
+因此：
+
+- 第一版不需要改默认镜像：用 `headless_with_image` 指向一个自带 git 的镜像，或用 `setup` 在容器里
+  安装 git（默认镜像确实没有 git，见 `images/linux-capsule/Containerfile:13-22` 与本文件 §6.1）；
+- 私有仓库的凭据通过 `files`（只读 `/config`）或 `env` 注入，不需要扩展 capsule API；只是凭据会随
+  session 目录留在宿主上（§6.5 的取舍），因此仍需按 §9.3 在结束后清理 session 目录。
 
 ### 9.5 服务端和客户端缺失
 
@@ -442,7 +470,8 @@ next_file → summarize → save → next_file
 - [ ] 实现 summary 客户端；
 - [ ] 实现单文件提示词和输出校验；
 - [ ] 实现大文件限制和错误处理；
-- [ ] 如果确实需要 LLM 调用 shell，先扩展 `graph-agent` 的工具执行和多轮工具循环。
+- [ ] 如果确实需要 LLM 调用 shell，在节点的 `LlmConfig.tools` 里列出 shell 工具即可——工具执行与多轮
+  循环已由 `graph-agent` 提供（见 §9.1），不需要扩展引擎；这条只是策略开关。
 
 ### 12.4 安全
 
@@ -484,7 +513,7 @@ next_file → summarize → save → next_file
 | 编号 | 问题 | 推荐默认 | 影响 |
 |---|---|---|---|
 | D1 | 一次读一个 commit，还是读全部历史 | 先读一个固定 commit | 决定 fetch 复杂度、数据量和是否有历史版本遍历 |
-| D2 | 仓库访问方式 | 先支持公开 HTTPS | 决定是否需要凭据注入和 capsule API 扩展 |
+| D2 | 仓库访问方式 | 先支持公开 HTTPS | 决定是否需要凭据注入；`files`/`env` 已能注入，无需扩展 capsule API（§9.4） |
 | D3 | 版本键 | `repo_id + path + blob_oid` | 决定跨 commit 去重、改名行为和服务端唯一约束 |
 | D4 | 文件范围 | 先处理文本 blob；其他类型记录策略 | 决定“每一个文件”的实际语义 |
 | D5 | 大文件处理 | 先设置上限，超限失败或跳过 | 决定 token 成本和总结完整性 |
@@ -492,7 +521,7 @@ next_file → summarize → save → next_file
 | D7 | 总结格式变化 | 单份总结，记录 `format_version` | 决定覆盖策略和是否允许多份 |
 | D8 | 重复运行 | 先每次重新生成并 upsert，后续加跳过 | 决定成本和是否需要查询接口 |
 | D9 | 错误策略 | 第一版整体失败 | 决定 workflow 是否需要失败分支 |
-| D10 | LLM 是否可调用 shell | 不开放 | 决定是否需要扩展 `graph-agent` 的工具执行循环 |
+| D10 | LLM 是否可调用 shell | 不开放 | 纯策略选择：引擎的工具循环已实现，放开只需在 `LlmConfig.tools` 里列出工具（§9.1） |
 | D11 | 总结服务端位置 | 待定：Foundry 内或独立服务 | 决定部署、认证和数据模型 |
 | D12 | 非 UTF-8 路径 | 第一版要求路径可 UTF-8 表示 | 决定 manifest 和 API 编码方式 |
 | D13 | capsule 是否保持到总结结束 | 第一版批量导出后关闭 | 决定是否需要给 Context 增加资源槽 |

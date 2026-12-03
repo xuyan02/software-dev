@@ -115,7 +115,7 @@ async fn main() -> android_capsule::Result<()> {
 | `Text { text }` | 输入单行文本，空格会转成 `%s` |
 | `Key { key }` | `Home`、`Back`、`Return`、`Tab`、`ArrowUp` 等 |
 
-坐标与截图尺寸一致（Pixel AVD，默认 1080×2340）。
+坐标与截图尺寸一致（AVD 名为 `capsule`，设备型号 `pixel`，默认 1080×2340）。
 
 ## 固定默认值
 
@@ -124,13 +124,15 @@ async fn main() -> android_capsule::Result<()> {
 | 镜像 | `localhost/android-capsule:1` |
 | Android API | 34 |
 | System image | `system-images;android-34;google_apis;x86_64` |
-| AVD | `pixel` |
+| AVD | `capsule`（`avdmanager create avd -n capsule -d pixel`；`entrypoint.sh` 可用 `ANDROID_AVD` 覆盖） |
 | Emulator 内存 | 2048 MB |
 | ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` |
 | 网络 | Podman 默认 rootless 网络 |
 | 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids |
 
-最小 API 不暴露镜像、API、AVD、分辨率、资源等配置。
+最小 API 不暴露 API、AVD、分辨率、资源等配置；镜像可以通过
+`AndroidCapsule::create_with_image(tag)` 指定（`install.sh --image` / `IMAGE=` 构建的就是这个 tag），
+`create()` 使用默认标签 `localhost/android-capsule:1`。
 
 ## 限制
 

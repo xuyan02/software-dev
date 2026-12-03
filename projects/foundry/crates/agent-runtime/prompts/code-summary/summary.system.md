@@ -29,7 +29,14 @@
 
 写设计的步骤：
 1. arche show <qname> --format json，查看已有字段；已有字段就更新，不要重复创建对象。
-2. 不存在时用 arche create ... 创建；代码元素必须传 --namespace、--file、--module、--source；方法用 --prototype；Part 必须 --source。
+2. 不存在时用 arche create ... 创建。不同 kind 需要不同参数，不要照搬同一组：
+   - 类型（class / struct / enum / interface / mixin）：`--namespace <ns> --file <path> --module <module> --source <src>`；
+     只有 `technical-part` 的 `--source` 特殊处理，其余关联都按属性写入，而 Method/Part 的字段表里
+     没有 `namespace` / `file` / `module`，传了会以 `unknown property` 失败（且对象已经落盘，留下半成品）。
+   - 方法/函数：`--parent <type-qname> --prototype "<签名>" [--source <src>]`（必须传 `--parent`，
+     不传会报 `technical-method requires --parent <qname>`；方法不传 `--name`，名字取原型）。
+   - 代码片段 Part：`--parent <type-qname> --source <src>`（同样必须 `--parent`）。
+   - 先用 `arche help technical-method` / `arche help technical-part` 确认当前版本的参数。
 3. 用 arche update 的专用参数或 --json 写字段；复杂文档字段用 --json。
 4. 代码元素分类：同时有数据和方法→Class；只有常量变体→Enum；变体携带数据的 enum→Class（优先于 Struct）；只有数据→Struct；只有抽象方法→Interface；可复用行为片段→Mixin。
 5. 顶层元素用 arche structure assign <qname> --parent <system|module|layer> 加入所有者。

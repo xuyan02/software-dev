@@ -23,14 +23,14 @@ Desktop:
        │    ├─ openbox
        │    ├─ 你的应用
        │    └─ linux-capsule-sidecar  → 127.0.0.1:<随机端口>
-       └─ screenshot / input / exec / upload / download / logs / stop
+       └─ screenshot / input / exec / upload / download / close
 
 Headless:
 宿主
   └─ linux_capsule::LinuxCapsule
        ├─ Podman 容器（独立 mount/PID/net/IPC/user namespace）
        │    └─ 你的命令（默认 `sleep infinity`）
-       └─ exec / upload / download / logs / stop
+       └─ exec / upload / download / close
 ```
 
 容器共享宿主内核，不是硬安全边界；对抗性代码请用 microVM。
@@ -177,15 +177,18 @@ async fn main() -> linux_capsule::Result<()> {
 
 ### 固定默认值
 
-这个最小 API 不暴露逐 capsule 配置：
+`desktop()` / `headless()` 使用下面这组默认值；需要自定义镜像、持久 `/home` 或标签时使用
+`headless_with_image(image)`、`headless_with_image_and_workspace(image, workspace)`、
+`headless_with_image_workspace_and_labels(image, workspace, labels)`、
+`desktop_with_image_workspace_and_labels(image, workspace, labels)`：
 
-| 项 | 固定值 |
+| 项 | 默认值 |
 |---|---|
-| 镜像 | `localhost/linux-capsule:1` |
+| 镜像 | `localhost/linux-capsule:1`（可用 `*_with_image` 覆盖） |
 | 网络 | `linux-capsule` |
 | Desktop 屏幕 | 1280×800×24 |
-| 宿主挂载 | 无 |
-| 容器资源 | 2048 MB 内存 / 2 CPU / 512 pids |
+| 宿主挂载 | 无（`*_with_workspace` 会把宿主机目录挂到 `/home`） |
+| 容器资源 | 8192 MB 内存 / 2 CPU / 512 pids |
 
 `desktop()` 默认启动 xterm；需要其他应用时在创建后用 `exec("DISPLAY=:99 app &")`。
 `headless()` 默认 `sleep infinity`；命令、文件和网络都通过 `exec` / `upload` / `download` 操作。
@@ -207,8 +210,10 @@ async fn main() -> linux_capsule::Result<()> {
 - `--cap-drop ALL`
 - `--security-opt no-new-privileges`
 - `--memory 8192m`、`--cpus 2`、`--pids-limit 512`
-- `/tmp`、`/run` 使用带大小限制的 tmpfs
-- 不挂载宿主 X11 socket、docker socket 或家目录
+- `/run` 是 64 MB tmpfs；`/tmp` **不是** tmpfs，而是本次 session 在宿主临时目录下的 bind mount
+  （`<session>/tmp:/tmp:rw`，没有容量上限，容器里的写入直接落在宿主磁盘上）。`/tmp` 不用 64 MB
+  tmpfs 是刻意的：clone 仓库和跑构建放不下。
+- 不挂载宿主 X11 socket、docker socket 或家目录（`*_with_workspace` 的 `/home` 是显式传入的目录）
 - 容器的 writable layer 独立，`close()` 后删除
 
 ## 已知限制
@@ -218,6 +223,6 @@ async fn main() -> linux_capsule::Result<()> {
 - 默认设置 8192 MB 内存、2 CPU、512 pids；rootless 下要求 systemd 已委派 cpu/memory/pids 控制器，否则容器启动会报 `cgroup controller ... is not available`。
 - Desktop sidecar 的键盘映射按 Xvfb 默认的 US 布局；文本输入只支持可打印 ASCII。
 - Headless 模式不启动 Xvfb，因此 `screenshot()` / `input()` 返回 `Error::NoDesktop`；`exec`、`upload/download` 仍然可用。
-- `desktop()` 默认启动 xterm；`headless()` 默认 `sleep infinity`。没有逐 capsule 的 `app`、镜像、网络、资源、端口、`setup`、`files` 配置。
+- `desktop()` 默认启动 xterm；`headless()` 默认 `sleep infinity`。`*_with_image*` 构造器可以指定镜像、持久 `/home` 和标签；`LinuxCapsuleSpec` 里的 `app`、`env`、`files`、`setup`、`ports`、`screen`、`settle` 目前还没有公开写入口（见 `src/lib.rs` 的 `LinuxCapsuleSpec`），网络与资源限额固定。
 - 镜像同时包含桌面依赖；Headless 运行时不会启动 X，但镜像体积仍然较大。
 - 每次创建都会重新启动容器；需要毫秒级启动可在此基础上加预热池。

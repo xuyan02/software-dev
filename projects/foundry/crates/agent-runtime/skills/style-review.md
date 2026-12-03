@@ -98,10 +98,9 @@
   评论不属于对象提交，不需要 `arche add` 或 `arche commit`；`arche push`
   会同步当前分支的评论。
 
-- 需求文档等锚点文档：用 `document` 的 `action = "annotate"`；
-  `anchor` 传问题所在章节的 key，从 `toc` 获取；无法定位到具体锚点时，标注最近的父章节；
-  `quote` 引用原文中的问题短语；`body` 写原文、问题类型、为什么不清晰或矛盾，以及通过条件。
-- 设计空间设计字段：用 arche 评论，不修改正文：
+- 需求文档（Arche `requirement` 空间的对象）与设计空间设计字段：都用 arche 评论，不修改正文。
+  锚点文档与 `document` 工具已经移除（`migrations/0067_drop_anchor_documents.sql`），这里没有第二条
+  通道：
 
   ```bash
   arche comment add <qname> '原文：...。问题：...。为什么：...。通过条件：...。'

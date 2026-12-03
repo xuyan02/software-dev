@@ -144,7 +144,9 @@ BrowserCapsule **不提供** `exec`、`upload`、`download`：浏览器胶囊只
 | 宿主挂载 | 无 |
 | 容器资源 | 2048 MB 内存 / 2 CPU / 512 pids |
 
-最小 API 不暴露镜像、viewport、资源、启动参数等配置。
+最小 API 不暴露 viewport、资源、启动参数等配置；镜像可以通过
+`BrowserCapsule::create_with_image(tag)` 指定（`install.sh --image` / `IMAGE=` 构建的就是这个 tag），
+`create()` 使用默认标签 `localhost/browser-capsule:1`。
 
 ## 限制
 

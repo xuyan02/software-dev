@@ -131,8 +131,8 @@ arche create technical-module --name <module> --parent technical/<system>
 
 ```bash
 arche create technical-layer --name <layer> --parent technical/<system>
-arche create technical-layer --name <layer> --parent technical/<system>
-arche create technical-module --name <module> --parent technical/<system>
+# 有层的容器下，成员和子模块都要放进层里，不能再挂在容器上：
+arche create technical-module --name <module> --parent technical/<system>/<layer>
 ```
 
 3. 用 `arche structure assign <element> --parent <system-or-module-or-layer>` 加入成员。一个顶层元素恰好属于一个系统、模块或层；跨容器共用关系用依赖表达，不要重复归属。简单系统可以把元素直接挂在系统下；程序入口不是模块。

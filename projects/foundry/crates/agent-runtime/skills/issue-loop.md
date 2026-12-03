@@ -10,9 +10,11 @@
 - 分诊只做分类和路由；`design` / `design_baseline` / `code_develop` 任务由迭代分派器从池中创建。
 - 不在分诊阶段修代码或改设计；不在开发阶段重写需求。
 - 不并发执行；严格按当前阶段和依赖顺序。
-- 需要新增问题记录时用 `issue_create`；需要推进 Issue 状态时用 `issue_transition`。
+- 需要推进 Issue 状态时用 `issue_transition`（常驻分诊没有 `issue_create` / `trigger_create`，
+  不要调用它们；分诊用 `issue_triage_batch` / `issue_triage_result` 记录分类与路由）。
 - Agent 不能做拒绝、重复、关闭等处置决定；只能写建议，由人类处置。
-- 需要把某类检查变成周期任务时，可以用 `trigger_create` 创建项目触发器。
+- `issue_create`、`trigger_create` 只对拥有这两个工具的 agent 可用（例如 legacy 分诊与触发器管理）；
+  当前 agent 的工具清单里没有它们时不要尝试。
 
 Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在设计空间，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
 

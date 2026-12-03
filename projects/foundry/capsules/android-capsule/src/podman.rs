@@ -70,18 +70,42 @@ impl Podman {
         Ok(())
     }
 
+    /// Stop the container. A container that is already gone is not an error; any other
+    /// failure is. `output_allow_failure` only reports "podman could not be spawned", so a
+    /// non-zero exit used to be dropped here: `close()` returned `Ok(())` (and `Drop` stopped
+    /// trying) while the container, its 4 GB limit and its port mapping were still there.
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let _ = self
+        let output = self
             .output_allow_failure(&["stop".into(), "-t".into(), "2".into(), name.into()])
             .await?;
-        Ok(())
+        Self::check_cleanup(&["stop", name], &output)
     }
 
+    /// Remove the container, including a running one. Same rule as `stop`: "no such container"
+    /// is success, everything else is reported.
     pub async fn force_remove(&self, name: &str) -> Result<()> {
-        let _ = self
+        let output = self
             .output_allow_failure(&["rm".into(), "-f".into(), name.into()])
             .await?;
-        Ok(())
+        Self::check_cleanup(&["rm", "-f", name], &output)
+    }
+
+    fn check_cleanup(args: &[&str], output: &std::process::Output) -> Result<()> {
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let missing = stderr.contains("no such container")
+            || stderr.contains("no container with name or ID")
+            || stderr.contains("does not exist");
+        if missing {
+            return Ok(());
+        }
+        Err(Error::Backend(format!(
+            "podman {}: {stderr}",
+            args.join(" ")
+        )))
     }
 
     pub async fn logs(&self, name: &str) -> Result<String> {

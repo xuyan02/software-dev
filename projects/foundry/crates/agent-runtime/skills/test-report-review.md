@@ -18,7 +18,9 @@
 4. 用 `shell` 在 Arche 工作区执行 `arche pull`，用 `arche show` / `arche search --kind requirement-*` 读取需求；用 `arche ls` / `arche show` 读取技术设计对象。
 5. 读取 Issue 和任务评论中的测试计划、开发记录、测试报告和已有评审意见。
 6. `task_allowed_operations` 确认当前允许的操作。
-7. 用 `workspace_list` / `workspace_read` / `workspace_diff` 核对代码，用 `workspace_run` 重跑关键测试。
+7. 用 `shell` 在 Arche 工作区核对代码与产物：`git show <commit>` / `git diff <base> <head>` 读改动，
+   `ls` / `cat` 读报告与日志，按测试计划里的命令重跑关键用例（`cargo test`、`npm test`、脚本等）。
+   报告里的 commit、命令、退出码和输出都要能在工作区里复核。
 
 你不修改代码或文档。
 
@@ -39,7 +41,7 @@
 ### 3. 结果与证据
 
 - 每条用例结果是否有实际命令和真实输出？
-- 用 `workspace_run` 重跑关键用例，结果是否与报告一致？
+- 用 `shell` 重跑关键用例，结果是否与报告一致？
 - 失败、跳过、flaky 是否如实记录并关联缺陷？
 - 覆盖率是否有报告来源？
 - 是否只写“通过”而没有证据？

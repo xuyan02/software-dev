@@ -54,12 +54,17 @@ arche help requirement-function
 
 ## 评论
 
-评论不属于对象提交，不需要 `arche add` 或 `arche commit`；写完评论直接推送：
+评论不属于对象提交，不需要 `arche add` 或 `arche commit`。**不要执行 `arche push`**：设计类 agent 的
+阶段提示词明确禁止 `arche add` / `arche commit` / `arche push`，上传（含 `pull --rebase` 与冲突处理）
+由运行时的 `ArcheUploadNode` 统一负责。评论写到本地工作区即可，运行时会把它们一起推上去。
 
 ```bash
 arche comment add <qname> '<问题>'
 arche comment list [--open]
 arche comment resolve <id> --conclusion '<结论>' --agent <agent>
-arche comment clear [<qname>]
-arche push
 ```
+
+`arche comment clear [<qname>]` 不是整理命令：不给 target 时它会把**当前分支上所有**评论写成
+tombstone（`CommentStore::clear` 在 target 为 `None` 时不比较对象），tombstone 随后从所有 `--open`
+列表里消失，只能用 `arche comment list --cleared` 看到 id 再 `arche comment restore` 恢复。工作流里没有
+任何一步需要清空评论；需要关闭自己已处理完的评论时用 `arche comment resolve`。

@@ -16,6 +16,8 @@ use std::time::Duration;
 const DEFAULT_IMAGE: &str = "localhost/android-capsule:1";
 const ADB_PORT: u16 = 5555;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
+const PORT_ATTEMPTS: u8 = 3;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -69,22 +71,46 @@ pub struct AndroidCapsule {
 impl AndroidCapsule {
     /// Start the emulator and wait until Android reports boot completed.
     pub async fn create() -> Result<Self> {
+        Self::create_with_image(DEFAULT_IMAGE).await
+    }
+
+    /// Same as [`AndroidCapsule::create`] but with an explicit image tag. `install.sh --image`
+    /// (and `IMAGE`) build the tag the operator names, and this is how that image is used: the
+    /// container is created from `image` instead of the built-in default.
+    pub async fn create_with_image(image: &str) -> Result<Self> {
         let podman = podman::Podman::discover()?;
-        podman.ensure_image(DEFAULT_IMAGE).await?;
+        podman.ensure_image(image).await?;
 
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let name = format!("android-capsule-{}", &id[..12]);
-        let port = free_port()?;
-        let args = build_create_args(&name, port);
+        let mut last_error = None;
+        for _ in 0..PORT_ATTEMPTS {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let name = format!("android-capsule-{}", &id[..12]);
+            let port = free_port()?;
+            let args = build_create_args(&name, image, port);
 
-        podman.create(&args).await?;
-        if let Err(error) = podman.start(&name).await {
-            let _ = podman.force_remove(&name).await;
-            return Err(error);
+            podman.create(&args).await?;
+            match podman.start(&name).await {
+                Ok(()) => return Self::finish_create(podman, name, port).await,
+                Err(error) => {
+                    let _ = podman.force_remove(&name).await;
+                    // `free_port` only observed that the port was free; podman binds it at
+                    // `start`. Anything else on the host can take it in between, and the failure
+                    // is podman's "port already in use" - retry with another port instead of
+                    // handing that to the caller as a capsule error.
+                    if error.to_string().contains("port") {
+                        last_error = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
         }
+        Err(last_error.unwrap_or_else(|| Error::Backend("could not bind a host port".into())))
+    }
 
+    async fn finish_create(podman: podman::Podman, name: String, port: u16) -> Result<Self> {
         let serial = format!("127.0.0.1:{port}");
-        if let Err(error) = adb::connect(&serial).await {
+        if let Err(error) = adb::wait_for_device(&serial, BOOT_TIMEOUT).await {
             let logs = podman.logs(&name).await.unwrap_or_default();
             let _ = podman.force_remove(&name).await;
             return Err(Error::NotReady(format!(
@@ -166,7 +192,7 @@ impl Drop for AndroidCapsule {
     }
 }
 
-fn build_create_args(name: &str, host_port: u16) -> Vec<String> {
+fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
     vec![
         "create".to_string(),
         "--name".to_string(),
@@ -193,7 +219,7 @@ fn build_create_args(name: &str, host_port: u16) -> Vec<String> {
         "no-new-privileges".to_string(),
         "-p".to_string(),
         format!("127.0.0.1:{host_port}:{ADB_PORT}"),
-        DEFAULT_IMAGE.to_string(),
+        image.to_string(),
     ]
 }
 
@@ -210,7 +236,7 @@ mod tests {
 
     #[test]
     fn build_args_pass_kvm_and_adb_port() {
-        let args = build_create_args("android-capsule-test", 1234);
+        let args = build_create_args("android-capsule-test", DEFAULT_IMAGE, 1234);
         let joined = args.join(" ");
         assert!(joined.contains("--device /dev/kvm"));
         assert!(joined.contains("--shm-size 2g"));
@@ -220,5 +246,12 @@ mod tests {
         assert!(joined.contains("127.0.0.1:1234:5555"));
         assert!(joined.contains("--cap-drop ALL"));
         assert_eq!(args.last().unwrap(), DEFAULT_IMAGE);
+
+        let custom = build_create_args(
+            "android-capsule-test",
+            "localhost/android-capsule:dev",
+            1234,
+        );
+        assert_eq!(custom.last().unwrap(), "localhost/android-capsule:dev");
     }
 }

@@ -86,7 +86,9 @@ arche comment list requirement --open --subtree > /tmp/requirements-comments.md
    ```bash
    arche check
    ```
-   失败即打回。
+   `arche check` 把问题打到 stdout，**有输出即失败**（退出码恒为 0；同名检查在运行时里也是按
+   `empty_output` 判定的，见 `crates/agent-runtime/src/architecture_quality.rs` 的 `CheckSpec`）。
+   有输出时逐条修复后重跑，仍有输出即打回。
 
 ## 意见
 

@@ -295,4 +295,13 @@ Next steps:
 The demo creates the emulator, saves /tmp/android-capsule-before.png, launches
 the Settings app, saves /tmp/android-capsule-after.png, and removes the
 container. The library entry point is android_capsule::AndroidCapsule::create.
+
 EOF
+if [[ "$IMAGE" != "localhost/android-capsule:1" ]]; then
+    cat <<EOF
+This run built the image tag $IMAGE, not the library default
+localhost/android-capsule:1. Start the capsule from that tag with
+android_capsule::AndroidCapsule::create_with_image("$IMAGE") - create() uses the
+default tag and will report the image as missing.
+EOF
+fi

@@ -208,9 +208,16 @@ PY
 )"
         NAME="browser-capsule-smoke-$$"
         echo "==> smoke test on 127.0.0.1:$PORT"
+        # Same shape as BrowserCapsule::create: the limits the library always passes are part
+        # of what this script has to verify. A rootless host without delegated cpu/memory/pids
+        # controllers passes every flag below *except* these three, and the first real
+        # `create()` then fails inside podman with a cgroup error instead of here.
         CID="$(podman run -d --rm --name "$NAME" \
             --cap-drop ALL \
             --security-opt no-new-privileges \
+            --pids-limit 512 \
+            --memory 2048m \
+            --cpus 2 \
             --shm-size 1g \
             --tmpfs /tmp:rw,size=256m \
             --tmpfs /run:rw,size=64m \
@@ -251,4 +258,13 @@ Next steps:
 The demo creates a browser container, navigates to the page, saves
 /tmp/browser-capsule-before.png and /tmp/browser-capsule-after.png, sends input,
 and removes the container. The library entry point is browser_capsule::BrowserCapsule::create.
+
 EOF
+if [[ "$IMAGE" != "localhost/browser-capsule:1" ]]; then
+    cat <<EOF
+This run built the image tag $IMAGE, not the library default
+localhost/browser-capsule:1. Start the capsule from that tag with
+browser_capsule::BrowserCapsule::create_with_image("$IMAGE") - create() uses the
+default tag and will report the image as missing.
+EOF
+fi

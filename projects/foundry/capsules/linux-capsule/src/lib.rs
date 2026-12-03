@@ -47,7 +47,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, Copy)]
-struct Screen {
+pub struct Screen {
     pub width: u16,
     pub height: u16,
     pub depth: u8,
@@ -70,7 +70,7 @@ impl Screen {
 }
 
 #[derive(Debug, Clone)]
-struct NetworkSpec {
+pub struct NetworkSpec {
     pub name: String,
     /// Add `host.containers.internal` pointing at the bridge gateway.
     pub host_access: bool,
@@ -86,24 +86,41 @@ impl Default for NetworkSpec {
 }
 
 #[derive(Debug, Clone)]
-struct PortSpec {
+pub struct PortSpec {
     /// Host port, bound on 127.0.0.1.
     pub host: u16,
     /// Container port.
     pub container: u16,
 }
 
+impl PortSpec {
+    pub fn new(host: u16, container: u16) -> Self {
+        Self { host, container }
+    }
+}
+
 /// A file written into the session directory and mounted read-only at
 /// `/config` inside the container.  `path` is relative to that mount.
 #[derive(Debug, Clone)]
-struct FileSpec {
+pub struct FileSpec {
     pub path: String,
     pub content: Vec<u8>,
 }
 
+impl FileSpec {
+    /// A file written into the session directory and mounted read-only at `/config`.
+    /// `path` must be relative (no `..`, no leading `/`).
+    pub fn new(path: impl Into<String>, content: impl Into<Vec<u8>>) -> Self {
+        Self {
+            path: path.into(),
+            content: content.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-enum LinuxCapsuleMode {
+pub enum LinuxCapsuleMode {
     /// Xvfb + openbox + sidecar.  Screenshot and input are available.
     #[default]
     Desktop,
@@ -132,7 +149,7 @@ struct VolumeMount {
 }
 
 #[derive(Debug, Clone)]
-struct LinuxCapsuleSpec {
+pub struct LinuxCapsuleSpec {
     pub mode: LinuxCapsuleMode,
     pub image: String,
     pub app: Vec<String>,
@@ -190,6 +207,90 @@ impl LinuxCapsuleSpec {
             validate_relative(&file.path)?;
         }
         Ok(())
+    }
+}
+
+impl Screen {
+    pub fn new(width: u16, height: u16, depth: u8) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+        }
+    }
+}
+
+/// The fields `desktop()` / `headless()` keep at their defaults. They are reachable only
+/// through this type: without a public constructor the `files` / `setup` / `ports` / `env` /
+/// `screen` / `settle` paths existed in `create()` but no caller could ever set them.
+impl LinuxCapsuleSpec {
+    pub fn with_mode(mut self, mode: LinuxCapsuleMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = image.into();
+        self
+    }
+
+    pub fn with_app(mut self, app: Vec<String>) -> Self {
+        self.app = app;
+        self
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_file(mut self, file: FileSpec) -> Self {
+        self.files.push(file);
+        self
+    }
+
+    pub fn with_screen(mut self, screen: Screen) -> Self {
+        self.screen = screen;
+        self
+    }
+
+    pub fn with_port(mut self, port: PortSpec) -> Self {
+        self.ports.push(port);
+        self
+    }
+
+    /// Script run inside the container before the app starts (see the field docs).
+    pub fn with_setup(mut self, setup: impl Into<String>) -> Self {
+        self.setup = Some(setup.into());
+        self
+    }
+
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
+    }
+
+    pub fn with_labels(mut self, labels: Vec<(String, String)>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Mount a host directory at `container` (for example `workspace` at `/home`).
+    pub fn with_volume(
+        mut self,
+        host: impl Into<std::path::PathBuf>,
+        container: impl Into<String>,
+    ) -> Self {
+        self.volumes.push(VolumeMount {
+            host: host.into(),
+            container: container.into(),
+        });
+        self
     }
 }
 
@@ -387,6 +488,11 @@ impl LinuxCapsule {
     /// - Headless: waits for the container state to become `running`;
     /// - both: waits for the setup sentinel when `spec.setup` is set.
     ///
+    /// On failure every partial resource is removed before the error returns.
+    pub async fn create_with_spec(spec: LinuxCapsuleSpec) -> Result<Self> {
+        Self::create(spec).await
+    }
+
     /// On failure every partial resource is removed before the error returns.
     async fn create(spec: LinuxCapsuleSpec) -> Result<Self> {
         spec.validate()?;
@@ -749,6 +855,41 @@ mod tests {
     #[test]
     fn empty_app_is_allowed() {
         assert!(LinuxCapsuleSpec::default().validate().is_ok());
+    }
+
+    /// The spec fields `desktop()` / `headless()` leave at their defaults used to be write-only
+    /// in the docs: nothing could set `files`, `setup`, `ports`, `env`, `screen` or `settle`, so
+    /// those paths never ran and were never tested. `LinuxCapsuleSpec` is public now, and this
+    /// pins that the values reach the podman command line.
+    #[test]
+    fn spec_fields_reach_the_create_args() {
+        let spec = LinuxCapsuleSpec::default()
+            .with_env("GIT_TOKEN", "secret")
+            .with_file(FileSpec::new("gitconfig", b"[user]\n".to_vec()))
+            .with_port(PortSpec::new(18080, 80))
+            .with_screen(Screen::new(1024, 768, 24))
+            .with_setup("apt-get install -y git")
+            .with_labels(vec![("team".into(), "design".into())]);
+        let args = build_create_args(
+            &spec,
+            "linux-capsule-test",
+            "token",
+            Some(1234),
+            Path::new("/tmp/session"),
+            "id",
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-e GIT_TOKEN=secret"), "{joined}");
+        assert!(joined.contains("-p 127.0.0.1:18080:80"), "{joined}");
+        assert!(joined.contains("-v /tmp/session:/config:ro"), "{joined}");
+        assert!(
+            joined.contains("LINUX_CAPSULE_SCREEN=1024x768x24"),
+            "{joined}"
+        );
+        assert!(joined.contains("--label team=design"), "{joined}");
+        assert!(joined.contains("apt-get install -y git"), "{joined}");
+        assert!(joined.contains("/run/linux-capsule-setup-done"), "{joined}");
     }
 
     #[test]

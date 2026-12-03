@@ -16,8 +16,8 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 |---|---|---|
 | `总结工作项。当前工作项：kind=file，path=<path>。` | 文件总结 | `{"ok":true}` |
 | `总结工作项。当前工作项：kind=directory，path=<path>。` | 目录总结 | `{"ok":true}` |
-| `修改工作项。当前工作项：kind=file，path=<path>。Review 未通过。请查看评论列表。` | 文件修改 | `{"ok":true}` |
-| `修改工作项。当前工作项：kind=directory，path=<path>。Review 未通过。请查看评论列表。` | 目录修改 | `{"ok":true}` |
+| `修改工作项。当前工作项：kind=file，path=<path>。Review 未通过。请对每个对象运行 ...` | 文件修改 | `{"ok":true}` |
+| `修改工作项。当前工作项：kind=directory，path=<path>。Review 未通过。请对每个对象运行 ...` | 目录修改 | `{"ok":true}` |
 | `检查文件 <path> 的本次总结。` | 文件 Review | `{"passed":...,"sections":[...]}` |
 | `检查目录 <path> 的本次总结。` | 目录 Review | `{"passed":...,"sections":[...]}` |
 | `检查全部已暂存改动。` | 整体 Review | `{"passed":...,"files":[...],"directories":[...]}` |
@@ -26,7 +26,11 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 
 - 下表中的用户提示词是识别前缀；实际提示词还会包含输出格式等要求，以当前实际提示词为准。
 - 总结任务和修改任务使用不同的用户提示词：“总结工作项”是总结，“修改工作项”是修改。
-- 修改任务只收到“Review 未通过，请查看评论列表”；Review 的问题正文和对象列表不进入修改提示词，必须从 open 评论读取。Review JSON 里的对象只用于内部路由。
+- 修改任务同时收到打回原因**和被阻塞的对象列表**：`prompts/code-summary/fix.user.md` 的用户提示词里有
+  `需要处理的对象：{{input.sections}}`（图运行时把 Review 的 `sections` 按 path 存下并填入），并要求
+  「请对每个对象运行 `arche comment list <qname> --open`，只处理 open 评论；这些对象是 Review 明确指出
+  的阻塞位置，不要跳过」。Review 的问题正文不进入修改提示词，必须从 open 评论读取；`sections` 之外的
+  对象不要重扫。
 - `kind` 已经在用户提示词中写明，决定当前是文件还是目录。
 - Review 文件/目录的用户提示词会给出具体路径，并明确写“本次总结”；这是 Review，不是修改。
 - Review 全部的提示词明确写“全部已暂存改动”；它检查整个已暂存改动，不是单个工作项。
@@ -150,7 +154,8 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 
 ### 5.2 流程
 
-1. 用 `arche show technical/file/<path>` 查看 Directory 对象、设计字段和子对象；
+1. 用 `arche show technical/directory/<path>` 查看 Directory 对象、设计字段和子对象（`technical/file/<path>`
+   是 TechnicalFile，目录对象是 `technical/directory/<path>`）；
 2. 用 `arche status --porcelain --detail`、`arche source ls` 或源码读取确认直属子项；
 3. 根据直属子项反推目录定位：
    - 整个子树放哪类内容；

@@ -87,9 +87,12 @@
 
 ## 被审查打回后
 
-1. `task_get` 读取打回原因。
-2. `annotations_list` 读取全部批注。
-3. `content` / `toc` 读取当前测试报告。
-4. 补运行、补证据或说明原因。
-5. 每处理完一条立即 `resolve_annotation`。
-6. `validate` 后重新提交。
+测试证据写在任务评论里（本技能第 5、58 行），返工同样走任务评论；锚点文档与
+`annotations_*` / `content` / `toc` / `validate` 工具已经移除（见
+`migrations/0067_drop_anchor_documents.sql`、`0068_strip_document_review_links.sql`）。
+
+1. `task_get` 读取打回原因，`task_history` 读取本轮的评审意见与已有证据。
+2. 按打回原因补跑、补截图或补齐缺失的环境/commit 信息。
+3. 用 `task_comment` 追加一条新证据评论：写明本次 commit、执行命令、退出码、关键输出，以及针对每条
+   打回意见的结论。
+4. 全部补齐后再提交阶段操作；未补齐的项要写明原因和影响。

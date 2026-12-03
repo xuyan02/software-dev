@@ -3,12 +3,23 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
+/// How long one `adb` invocation may take. `adb` waits for the remote end with no
+/// time limit of its own: when adbd accepts the connection but the guest does not answer
+/// (startup stuck in system_server, guest OOM, KVM contention) the call never returns, so a
+/// deadline that is only checked *between* polls never expires and `create()` keeps the
+/// container and its port mapping for ever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn run(args: &[&str]) -> Result<std::process::Output> {
-    Command::new("adb")
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| Error::Unavailable(format!("adb: {error}")))
+    let call = Command::new("adb").args(args).output();
+    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(Error::Unavailable(format!("adb: {error}"))),
+        Err(_) => Err(Error::NotReady(format!(
+            "adb {} did not answer within {CALL_TIMEOUT:?}",
+            args.join(" ")
+        ))),
+    }
 }
 
 pub async fn connect(serial: &str) -> Result<()> {
@@ -22,14 +33,48 @@ pub async fn connect(serial: &str) -> Result<()> {
     Ok(())
 }
 
+/// Poll `adb connect` until the emulator's adbd answers. The container entrypoint starts the
+/// emulator, and qemu needs seconds before it listens on 5555 - and longer before the guest's
+/// adbd accepts commands. One `adb connect` right after `podman start` therefore sees
+/// `Connection refused`, which used to be taken as "the emulator is broken": the container was
+/// removed and `create()` failed on every cold start. The connect belongs to the readiness
+/// window, not before it.
+pub async fn wait_for_device(serial: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match connect(serial).await {
+            Ok(()) => return Ok(()),
+            Err(Error::Unavailable(error)) => {
+                // adb itself is missing or its server cannot start: polling cannot fix that.
+                return Err(Error::Unavailable(error));
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::NotReady(format!(
+                "adb could not connect to {serial} within {timeout:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub async fn wait_for_boot(serial: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let output = run(&["-s", serial, "shell", "getprop", "sys.boot_completed"]).await;
-        if let Ok(output) = output {
-            if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1" {
-                return Ok(());
+        match run(&["-s", serial, "shell", "getprop", "sys.boot_completed"]).await {
+            Ok(output) => {
+                if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1"
+                {
+                    return Ok(());
+                }
             }
+            // The device or adbd is not ready yet: keep polling.
+            Err(Error::NotReady(_)) => {}
+            // adb is unavailable - a missing binary or a dead adb server. Retrying for the whole
+            // boot window would report "did not finish booting" and throw away the container for
+            // an environment problem the emulator has nothing to do with.
+            Err(error) => return Err(error),
         }
         if Instant::now() >= deadline {
             return Err(Error::NotReady(format!(

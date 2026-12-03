@@ -223,15 +223,35 @@ fi
 # Image
 # ---------------------------------------------------------------------------
 build_image() {
-    if [[ ! -f Cargo.lock ]]; then
+    # `linux-capsule` is a member of the root workspace, so the lock file the Containerfile
+    # copies lives at the repository root - a `cargo generate-lockfile` run in this directory
+    # updates that same root lock and leaves this directory without one. The build context is
+    # assembled explicitly instead: Cargo.toml + src + the Containerfile's entrypoint + the
+    # root Cargo.lock, so `COPY Cargo.toml Cargo.lock ./` has both files.
+    local repo_root
+    repo_root="$(cd "$(dirname "$0")/../../../.." && pwd)"
+    local lock="$repo_root/Cargo.lock"
+    if [[ ! -f "$lock" ]]; then
         if command -v cargo >/dev/null 2>&1; then
-            echo "==> generating Cargo.lock"
-            cargo generate-lockfile
+            echo "==> generating Cargo.lock at $repo_root"
+            ( cd "$repo_root" && cargo generate-lockfile )
         else
-            echo "Cargo.lock is missing and cargo is not installed." >&2
+            echo "Cargo.lock is missing at $repo_root and cargo is not installed." >&2
             exit 1
         fi
     fi
+    if [[ ! -f "$lock" ]]; then
+        echo "Cargo.lock is still missing at $lock; cannot build $IMAGE." >&2
+        exit 1
+    fi
+
+    local context="$TMP_DIR/linux-capsule-build"
+    mkdir -p "$context/images/linux-capsule"
+    cp Cargo.toml "$context/Cargo.toml"
+    cp "$lock" "$context/Cargo.lock"
+    cp -r src "$context/src"
+    cp images/linux-capsule/Containerfile "$context/images/linux-capsule/Containerfile"
+    cp images/linux-capsule/entrypoint.sh "$context/images/linux-capsule/entrypoint.sh"
 
     echo "==> building $IMAGE"
     echo "    (the first build downloads Rust and Debian images, and compiles the sidecar)"
@@ -244,8 +264,8 @@ build_image() {
     fi
     podman build "${build_args[@]}" \
         -t "$IMAGE" \
-        -f images/linux-capsule/Containerfile \
-        .
+        -f "$context/images/linux-capsule/Containerfile" \
+        "$context"
 }
 
 if [[ "$SKIP_IMAGE" -eq 0 ]]; then
