@@ -818,8 +818,10 @@ pub(crate) fn fetch_over(
     // Everything that waits on the remote runs before the write guard is taken:
     // the guard is what a collection pass queues on, so it may only cover the
     // local work that has to stay together, never a transfer whose duration the
-    // remote decides (see `Repository::write_guard`).
-    let mut refs = transport.refs()?;
+    // remote decides (see `Repository::write_guard`). A server that answers
+    // `503` is waited out here for the same reason, and no lock of this workspace
+    // is held while it happens ([`retry_while_busy`]).
+    let mut refs = retry_while_busy(|| transport.refs())?;
     // `branch` is the branch the caller took this transfer for, or `None` for one that
     // reads every record: the branch a caller needs is not always the checked-out one
     // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
@@ -851,7 +853,8 @@ pub(crate) fn fetch_over(
     // The lock the last ref listing is read under, kept until the refs it implies
     // are written: a listing and the refs written from it are one step
     // ([`Repository::lock_remote_refs`]). It is taken for the last read only, so a
-    // walk taken again releases it before it starts.
+    // walk taken again releases it before it starts, and the wait between two
+    // attempts at that read is taken after it is released ([`refs_under_lock`]).
     let mut remotes: Option<FileLock> = None;
     if carry_records {
         // How many fresh listings this transfer has taken after names it was given
@@ -986,8 +989,8 @@ pub(crate) fn fetch_over(
             // (`publish_and_point_at` reads each tip against the listing they were
             // computed under), so the walk is never taken again because another
             // client pushed.
-            let held = repo.lock_remote_refs()?;
-            refs = transport.refs()?;
+            let (held, now) = refs_under_lock(repo, transport)?;
+            refs = now;
             if complete
                 && scoped
                 && let Some(branch) = branch
@@ -1026,8 +1029,8 @@ pub(crate) fn fetch_over(
         // Nothing was carried, so no ref listing was read after a walk: read it here,
         // under the same lock, because the refs written from it are one step with it
         // (`Repository::lock_remote_refs`).
-        let held = repo.lock_remote_refs()?;
-        refs = transport.refs()?;
+        let (held, now) = refs_under_lock(repo, transport)?;
+        refs = now;
         remotes = Some(held);
     }
     // The session is done before the maintenance guard is taken: waiting on the
@@ -1057,6 +1060,28 @@ pub(crate) fn fetch_over(
     })
 }
 
+/// The remote's refs, read under the lock the refs written from them go in.
+///
+/// The last ref listing of a transfer and the refs it implies are one step
+/// ([`Repository::lock_remote_refs`]), so the read is made while that lock is held. A server
+/// that answers `503` is a wait whose length the remote decides, though, and no such wait may
+/// be spent inside the lock: another `fetch`, `pull` or `push` of this workspace queues on it
+/// while it is held, whatever repository the busy server serves. Every attempt therefore
+/// takes the lock, asks once, and gives the lock back as it returns - so the wait
+/// [`retry_while_busy`] takes between two attempts is taken with nothing held, and what the
+/// lock's waiters wait for is one ref request rather than the remote's whole retry schedule.
+fn refs_under_lock(
+    repo: &Repository,
+    transport: &mut dyn Transport,
+) -> Result<(FileLock, Vec<(String, CommitHash)>)> {
+    retry_while_busy(|| {
+        let held = repo.lock_remote_refs()?;
+        // A busy answer gives `held` back with the early return, before the wait.
+        let refs = transport.refs()?;
+        Ok((held, refs))
+    })
+}
+
 use crate::local::copy_record_trees;
 use crate::local::repack_quiet;
 use crate::progress::Progress;
@@ -1070,4 +1095,5 @@ use crate::transport::is_ssh;
 use crate::transport::listed_record_paths;
 use crate::transport::listed_tip;
 use crate::transport::next_listing_cursor;
+use crate::transport::retry_while_busy;
 use crate::transport::ssh::ssh_fetch;

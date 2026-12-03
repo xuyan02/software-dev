@@ -3,76 +3,13 @@
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
 use arche_core::protocol::{BRANCH_NOT_FOUND, listing_cursor, validate_branch_name};
 use arche_core::{CommitHash, Repository};
 
-/// How many times one request is sent when the server answers `503 Service Unavailable`.
-///
-/// `arche serve` answers `503` for the three states that are about the process and not
-/// about the request ([`ServerBusy`]): every connection slot is in use, the per-process
-/// body budget is full, and the push-session table is full. Each of them ends by itself
-/// when the work in flight ends, and each of them answers before the request is served -
-/// the connection slot before the request is read, the body budget before its body is
-/// taken, the session table before a session is opened - so a `503` is the server saying
-/// that nothing of this request was done and that it can be sent again unchanged. That is
-/// what this does, and it is the answer the server documents on all three
-/// (`refuse_connection`, `MAX_IN_FLIGHT_BODIES` and `TooManySessions` all say "busy, try
-/// again").
-const BUSY_ATTEMPTS: usize = 5;
-
-/// How long the client waits before the first of those attempts, doubled for each further
-/// one: the five attempts are spread over about three seconds.
-///
-/// The wait is what gives the server the moment it asked for - a slot frees when the
-/// request that holds it ends, and a push session frees when its upload is published or
-/// goes idle - and it is bounded because the caller asked for one transfer, not for a
-/// client that waits for the server as long as the server likes.
-const BUSY_BACKOFF: Duration = Duration::from_millis(200);
-
-/// The `503` a server still answers after every attempt this client makes.
-///
-/// It is a type rather than the status message because the two are different answers: a
-/// `500` is the server failing, and this is the server being busy with normal work and
-/// asking to be tried again ([`BUSY_ATTEMPTS`]). The server's own text - `too many
-/// connections`, `more than … bytes of request body in flight`, `too many push sessions` -
-/// is kept in the message, because it is the only thing that says which of the three it
-/// was.
-#[derive(Debug)]
-pub(crate) struct ServerBusy {
-    /// What the request was for, worded as the messages of this file name it.
-    what: String,
-    /// What the server said was busy, if it answered with anything usable.
-    answer: String,
-    /// How many times the request was sent.
-    attempts: usize,
-}
-
-impl std::fmt::Display for ServerBusy {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: the server was busy", self.what)?;
-        if !self.answer.is_empty() {
-            write!(formatter, " ({})", self.answer)?;
-        }
-        // The command, not this client, is what can wait longer: an `arche fetch` or
-        // `arche push` that ran into a busy server is one a caller - a person, or the
-        // step that prepared a workspace - runs again.
-        write!(
-            formatter,
-            "; it answered HTTP 503 to all {} attempts and is asking to be tried again - run \
-             the command again",
-            self.attempts
-        )
-    }
-}
-
-impl std::error::Error for ServerBusy {}
-
-/// Send one request, sending it again while the server answers that it is busy.
+/// Send one request, trying it again while the server answers that it is busy.
 ///
 /// `what` names the request in the errors, the way every message of this file does. The
 /// request is cloned before each send ([`reqwest::blocking::RequestBuilder::try_clone`]),
@@ -81,13 +18,22 @@ impl std::error::Error for ServerBusy {}
 /// the clone shares instead of copying; a request whose body cannot be made again is sent
 /// once, and its `503` is returned as it came so that the caller reports it like any other
 /// failed status.
+///
+/// How often a busy answer is tried again, and how long the wait between two attempts is,
+/// belongs to the transport layer ([`retry_while_busy`]) and not to this file: the same
+/// policy is what `crate::fetch` uses for the ref read it makes under a local lock, so the
+/// two cannot drift apart.
 fn send_with_busy_retry(
-    mut request: reqwest::blocking::RequestBuilder,
+    request: reqwest::blocking::RequestBuilder,
     what: &str,
 ) -> Result<reqwest::blocking::Response> {
-    let mut attempts = 1;
-    let mut backoff = BUSY_BACKOFF;
-    loop {
+    // The request of the attempt about to be sent: the first one, and after a busy answer
+    // the clone that was taken before the send which was not served.
+    let mut next = Some(request);
+    retry_while_busy(|| {
+        let request = next
+            .take()
+            .expect("every attempt that is made has the request to send");
         // Taken before the send: what came back may say that this request was never
         // served, and the clone is then what sends it again.
         let retry = request.try_clone();
@@ -103,26 +49,28 @@ fn send_with_busy_retry(
         let Some(retry) = retry else {
             return Ok(response);
         };
-        if attempts == BUSY_ATTEMPTS {
-            let answer = read_http_text(response, MAX_ERROR_BODY, what)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            return Err(ServerBusy {
-                what: what.to_owned(),
-                answer,
-                attempts,
-            }
-            .into());
-        }
-        // The answer is of no use and its connection is closed by the server; what the
-        // client must not do is keep waiting while it holds one.
-        drop(response);
-        thread::sleep(backoff);
-        backoff *= 2;
-        attempts += 1;
-        request = retry;
-    }
+        next = Some(retry);
+        // The answer is read here, and the server closes its connection with it: what this
+        // client must not do is keep one while it waits for the next attempt.
+        Err(busy_answer(response, what))
+    })
+}
+
+/// The busy answer of one attempt, with the server's own text in it.
+///
+/// The text is the only thing that says which of the server's three capacity states this
+/// was, so it is read here - within [`MAX_ERROR_BODY`], because it is the peer's body like
+/// any other - and kept for the error [`retry_while_busy`] builds when the attempts are
+/// spent.
+fn busy_answer(response: reqwest::blocking::Response, what: &str) -> anyhow::Error {
+    ServerBusy::new(
+        what,
+        read_http_text(response, MAX_ERROR_BODY, what)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    )
+    .into()
 }
 
 pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
@@ -331,9 +279,21 @@ fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
     Ok((branch.to_owned(), CommitHash::from_hex(hash)?))
 }
 
+/// The refs of the remote, asked once.
+///
+/// It is one request and no wait of its own: a busy server is reported as [`ServerBusy`] and
+/// the caller waits for it with the lock released ([`retry_while_busy`]), because the refs
+/// are read under the lock that also writes them (`Repository::lock_remote_refs`) and a wait
+/// the remote decides must not be spent inside it.
 fn remote_refs(url: &str) -> Result<Vec<(String, CommitHash)>> {
     let base = url.trim_end_matches('/');
-    let response = send_with_busy_retry(http_client().get(format!("{base}/refs")), "fetch refs")?;
+    let response = http_client()
+        .get(format!("{base}/refs"))
+        .send()
+        .context("fetch refs: send the request")?;
+    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return Err(busy_answer(response, "fetch refs"));
+    }
     if !response.status().is_success() {
         bail!("fetch refs: HTTP {}", response.status());
     }
@@ -386,8 +346,10 @@ use crate::transport::MAX_LISTING_BODY;
 use crate::transport::MAX_RESPONSE_BODY;
 use crate::transport::MAX_SOURCE_BODY;
 use crate::transport::RecordListing;
+use crate::transport::ServerBusy;
 use crate::transport::Transport;
 use crate::transport::listing_path;
+use crate::transport::retry_while_busy;
 
 fn auth_token() -> Option<String> {
     if let Ok(token) = std::env::var("ARCHE_TOKEN") {

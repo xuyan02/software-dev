@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use arche_core::pack::{PushBundle, encode_bundle};
 use arche_core::protocol::record_files;
 use arche_core::{CommentFilter, Repository, SymbolHash};
 use arche_server::{ServerOptions, serve_with_listener};
@@ -135,6 +136,11 @@ const MAX_SESSIONS_THE_TABLE_MAY_HOLD: usize = 4096;
 /// to a client that then never retries, or `500`, which says this server is broken. The
 /// rows are given back when an upload is published or goes idle, so the same request
 /// succeeds later.
+///
+/// The table holds the uploads that are staged *across* requests, so a bundle push - which
+/// stages, publishes and gives its area up within one request - is not one of them and is
+/// not refused while the table is full: what bounds it is its own request, and its session
+/// never takes a row (`PushSession::open`, not `PushSessions::open`).
 #[test]
 fn a_full_session_table_is_answered_as_busy() {
     let root = TempDir::new().unwrap();
@@ -159,12 +165,25 @@ fn a_full_session_table_is_answered_as_busy() {
         body.contains("too many push sessions"),
         "the answer does not say what the server is full of: {body}"
     );
+    // A bundle push holds its own area for the length of its request only, so the full table
+    // is not a state it can be refused with: the same "busy" answer here would tell a client
+    // to wait for rows it does not need.
+    let bundle = encode_bundle(&PushBundle {
+        records: Vec::new(),
+        refs: Vec::new(),
+    });
+    let (status, body) = request_with_body(address, "POST", "/project/push", &bundle);
+    assert_eq!(
+        status,
+        200,
+        "a push that needed no row of the full table was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 /// A session the server cannot open is the server's own failure: nothing in the request is
 /// the client's (the session and its area are the server's), so a staging area or a lease
-/// that cannot be written is answered `500` - the same answer the same `PushSession::open`
-/// failure gets on `POST /push` - and not `400`.
+/// that cannot be written is answered `500` - on both routes that open one - and not `400`.
 #[test]
 fn a_session_the_server_cannot_open_is_a_server_error() {
     let root = TempDir::new().unwrap();
@@ -181,6 +200,17 @@ fn a_session_the_server_cannot_open_is_a_server_error() {
         status,
         500,
         "a session the server could not open was answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let bundle = encode_bundle(&PushBundle {
+        records: Vec::new(),
+        refs: Vec::new(),
+    });
+    let (status, body) = request_with_body(address, "POST", "/project/push", &bundle);
+    assert_eq!(
+        status,
+        500,
+        "a push whose session could not be opened was answered {status}: {}",
         String::from_utf8_lossy(&body)
     );
 }

@@ -783,6 +783,15 @@ pub(crate) fn route(
                     // The bundle lands in a session of its own, so a bundle that
                     // fails half-way - and leaves the records it wrote behind -
                     // gives its area up instead of leaving it in `incoming/`.
+                    // That session is this request's own - it is staged into,
+                    // published and given up before the answer goes out - so it
+                    // never enters the registry whose size the table bounds
+                    // ([`PushSessions`]): a full table is not a state this route
+                    // can be refused with, and the answer that says "busy, try
+                    // again" belongs to `POST /push-session` alone. What can fail
+                    // here is making the area or its lease, which is this server's
+                    // failure and is answered `500` by `handle`'s `Err` branch -
+                    // the answer `session_answer` gives that same failure.
                     let session = PushSession::open(&repo)?;
                     if let Err(error) = stage_bundle(&session, &bundle) {
                         return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
@@ -930,10 +939,13 @@ pub(crate) fn push_id(path: &str) -> Option<String> {
 /// A full table ([`TooManySessions`]) is a state of this process that ends by itself when an
 /// upload is published or goes idle, so it is `503 Service Unavailable` - the same "busy,
 /// try again" a peer with no connection slot gets (see [`refuse_connection`]) - and a client
-/// that retries a moment later gets its session. Everything else is the server failing to
-/// make the area (the staging directory or its lease cannot be written, [`PushSession::open`]),
-/// which is `500 Internal Server Error`: the answer `POST /push` gives when the same
-/// `PushSession::open` fails there, through `handle`'s `Err` branch.
+/// that retries a moment later gets its session. Only the registry answers it, so it is only
+/// `POST /push-session` that can be answered it: `POST /push` stages a bundle in a session of
+/// its own, which is published and given up within that request and never enters the table.
+/// Everything else is the server failing to make the area (the staging directory or its lease
+/// cannot be written, [`PushSession::open`]), which is `500 Internal Server Error`, and that
+/// is the half `POST /push` shares: making the area of its bundle session fails the same way
+/// there and reaches `handle`'s `Err` branch.
 pub(crate) fn session_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
     let status = if error.downcast_ref::<TooManySessions>().is_some() {
         "503 Service Unavailable"

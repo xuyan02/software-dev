@@ -279,6 +279,11 @@ pub(crate) const MAX_PUSH_SESSIONS: usize = 256;
 /// request is wrong" would never come back, so HTTP answers it "not now, try again"
 /// (`503 Service Unavailable`) rather than `400`, and not `500` either - this server is
 /// working, it is serving what it may stage.
+///
+/// The table is the registry's, so [`PushSessions::open`] is the only thing that answers
+/// this: `POST /push-session` is the request it refuses, while a bundle push stages in a
+/// session of its own that is published and given up within its request and never enters
+/// the table ([`PushSession::open`]).
 #[derive(Debug)]
 pub(crate) struct TooManySessions;
 
@@ -471,7 +476,9 @@ impl PushSessions {
     /// An upload that arrives while [`MAX_PUSH_SESSIONS`] are already staged is answered
     /// [`TooManySessions`]: the table is full now and the state ends when one of them is
     /// published or goes idle, so the answer a transport gives is "try again", not "your
-    /// request is wrong".
+    /// request is wrong". This is the only place the table is asked, so `POST /push-session`
+    /// is the route that answer belongs to; a bundle push opens its own session
+    /// ([`PushSession::open`]) and holds no row here.
     pub(crate) fn open(&self, repo: &Repository) -> Result<String> {
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);

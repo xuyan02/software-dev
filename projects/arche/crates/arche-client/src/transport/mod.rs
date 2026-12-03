@@ -9,6 +9,8 @@
 //! answer may cost.
 
 use std::collections::{HashSet, VecDeque};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use arche_core::CommitHash;
@@ -84,6 +86,115 @@ pub(crate) const MAX_SOURCE_BODY: usize = 64 * 1024;
 /// process holds - an allocation failure in Rust aborts, which for a push is a process
 /// that dies after the ref update was already sent.
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// How many times one request is sent when the server answers `503 Service Unavailable`.
+///
+/// `arche serve` answers `503` for the three states that are about the process and not
+/// about the request ([`ServerBusy`]): every connection slot is in use (`refuse_connection`),
+/// the per-process body budget is full (`MAX_IN_FLIGHT_BODIES`), and the push-session table
+/// is full (`TooManySessions`). Each of them ends by itself when the work in flight ends,
+/// and each of them is answered before anything of the request is done - the connection slot
+/// before the request is read, the body budget before its body is taken, the session table
+/// before a session is made or a record of the push is staged - so a `503` is the server
+/// saying that nothing of this request was done and that it can be sent again unchanged.
+/// That is what [`retry_while_busy`] does, and it is the answer the server documents on all
+/// three.
+pub(crate) const BUSY_ATTEMPTS: usize = 5;
+
+/// How long the client waits before the first of those attempts, doubled for each further
+/// one: the five attempts are spread over about three seconds.
+///
+/// The wait is what gives the server the moment it asked for - a slot frees when the
+/// request that holds it ends, and a push session frees when its upload is published or
+/// goes idle - and it is bounded because the caller asked for one transfer, not for a
+/// client that waits for the server as long as the server likes.
+pub(crate) const BUSY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// The `503` a server answered, on the way to the next attempt or as the end of them.
+///
+/// It is a type rather than the status message because the two are different answers: a
+/// `500` is the server failing, and this is the server being busy with normal work and
+/// asking to be tried again ([`BUSY_ATTEMPTS`]). The server's own text - `too many
+/// connections`, `more than … bytes of request body in flight`, `too many push sessions` -
+/// is kept in the message, because it is the only thing that says which of the three it
+/// was. [`retry_while_busy`] fills in how many attempts were made and is what a caller sees
+/// when they are used up.
+#[derive(Debug)]
+pub(crate) struct ServerBusy {
+    /// What the request was for, worded as the messages of the transport name it.
+    what: String,
+    /// What the server said was busy, if it answered with anything usable.
+    answer: String,
+    /// How many times the request was sent.
+    attempts: usize,
+}
+
+impl ServerBusy {
+    /// The answer of the attempt that was just sent.
+    pub(crate) fn new(what: &str, answer: String) -> Self {
+        Self {
+            what: what.to_owned(),
+            answer,
+            attempts: 1,
+        }
+    }
+}
+
+impl std::fmt::Display for ServerBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: the server was busy", self.what)?;
+        if !self.answer.is_empty() {
+            write!(formatter, " ({})", self.answer)?;
+        }
+        // The command, not this client, is what can wait longer: an `arche fetch` or
+        // `arche push` that ran into a busy server is one a caller - a person, or the
+        // step that prepared a workspace - runs again.
+        write!(
+            formatter,
+            "; it answered HTTP 503 to all {} attempts and is asking to be tried again - run \
+             the command again",
+            self.attempts
+        )
+    }
+}
+
+impl std::error::Error for ServerBusy {}
+
+/// Run one request until it is not answered [`ServerBusy`], waiting between the attempts.
+///
+/// `attempt` sends the request once and answers the busy refusal as the error it is; every
+/// other error ends the run as it came, because it is not a "try again" answer. The wait
+/// before an attempt is taken here, *after* `attempt` has returned - which is what keeps a
+/// wait the remote decides out of a local lock: a caller whose attempt takes something for
+/// the length of the attempt (`crate::fetch` reads the remote's refs under
+/// `Repository::lock_remote_refs`) gives it back when the attempt returns, so what it holds
+/// while the client waits is nothing, and the lock's waiters never pay for the remote's
+/// answer.
+pub(crate) fn retry_while_busy<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempts = 1;
+    let mut backoff = BUSY_BACKOFF;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(mut error) => {
+                // Only a busy answer is tried again: everything else is the request's or the
+                // server's failure, and sending it again would only cost the wait.
+                let Some(busy) = error.downcast_mut::<ServerBusy>() else {
+                    return Err(error);
+                };
+                if attempts == BUSY_ATTEMPTS {
+                    // What the caller reads: which request, what the server was busy with,
+                    // and that every attempt was spent.
+                    busy.attempts = attempts;
+                    return Err(error);
+                }
+                thread::sleep(backoff);
+                backoff *= 2;
+                attempts += 1;
+            }
+        }
+    }
+}
 
 /// Count one page against the pages one listing may have.
 ///
@@ -235,7 +346,13 @@ pub(crate) fn listing_path(base: &str, branch: Option<&str>, after: Option<&str>
 /// and once over stdio, line for line. A rule fixed in one of them stayed broken in
 /// the other, and neither copy could be read as "the rule".
 pub(crate) trait Transport {
-    /// The refs the remote names right now.
+    /// The refs the remote names right now, in one request.
+    ///
+    /// It is asked once and does not wait: a transfer reads the refs under the lock that
+    /// also writes them (`Repository::lock_remote_refs`), and a wait the remote decides must
+    /// not be spent inside it, so waiting out a [`ServerBusy`] is the caller's step
+    /// ([`retry_while_busy`]) and its attempts are made with the lock released
+    /// (`crate::fetch::fetch_over`).
     fn refs(&mut self) -> Result<Vec<(String, CommitHash)>>;
 
     /// The record listing of `branch` after `after`, or of every record when
