@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::lifecycle::{
     CLONE_FINISHED, CLONE_LEASE, CloneLease, INITIALISATION_LEASE, Initialisation, clone_leftover,
-    forget_clone_leftover,
+    forget_clone_leftover, is_claim,
 };
 use crate::pack::PackRecord;
 use crate::race::{Asked, Racers};
@@ -605,10 +605,13 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
         let dir = root.join(ARCHE_DIR);
         fs::create_dir_all(&dir).unwrap();
         let name = dir.join(INITIALISATION_LEASE);
-        // The round this test is about, published for the ask before the claim is taken: a
-        // second initialisation can arrive while the claim is being published, which is the
-        // window this test is for.
-        let held_by_round = racers.round(&dir);
+        // The claim this round is about, taken before the round is published: a round is the
+        // window in which this thread holds the claim, and an ask about it is evidence only
+        // while it is in force, so a round published for a claim that is not taken yet would
+        // stand for a hold the test does not have - and would have to be given back holding
+        // nothing whenever a competitor took the claim first, which the harness reads as a round
+        // no ask was about. The window inside the take itself is not what this race is about (see
+        // the doc above), so there is nothing here for the round to be published early for.
         let mut attempts = 0;
         let claim = loop {
             attempts += 1;
@@ -618,11 +621,43 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
             );
             match Initialisation::claim(&root) {
                 Ok(Some(claim)) => break claim,
-                // A competitor holds the claim: the answer a second initialisation is given.
-                Ok(None) => continue,
+                // A competitor holds the claim - the answer a second initialisation is given -
+                // or the name cannot be asked about at all: `claim` answers both with `Ok(None)`
+                // ([`take_lock_file`]), so the name is read back to tell them apart. Only a
+                // holder is the competition this round retries.
+                Ok(None) => match Lease::state(&name) {
+                    // A competitor holds the claim: the answer a second initialisation is given
+                    // while the claim is held, and the one case this round retries.
+                    LeaseState::Held => continue,
+                    // A name that could not be asked about is no competitor: `claim` folds it
+                    // into the answer above, and reporting it as one would send the reader of
+                    // this failure at the scheduler instead of at the directory.
+                    LeaseState::Unknown => panic!(
+                        "the claim at {} could not be asked about, so no claim of round {round} \
+                         was refused by a competitor",
+                        name.display()
+                    ),
+                    // The other `Ok(None)` of `claim`: a directory it will not fill as a claim.
+                    // This round made its own directory and only leases are published in it, so
+                    // the third answer cannot be this round's - and a directory that stopped
+                    // being a claim is a finding of its own rather than one more attempt. What is
+                    // left here is a name that changed hands between `claim`'s own look and this
+                    // one, which the next claim decides.
+                    LeaseState::Free => {
+                        assert!(
+                            is_claim(&dir),
+                            "the directory of round {round} stopped being a claim, so no claim \
+                             of this round could be taken"
+                        );
+                        continue;
+                    }
+                },
                 Err(error) => panic!("claiming a free directory failed: {error:#}"),
             }
         };
+        // The round this test is about, published once the claim is this thread's: every ask
+        // counted for it is one about a claim the test holds.
+        let held_by_round = racers.round(&dir);
         let covered = held_by_round.wait_for_a_covered_ask(waited_for);
         // Read while this round is still in force, so this is the state the asks of this round
         // saw: a claim handed out again leaves the name of the claim this thread holds elsewhere.
@@ -809,10 +844,13 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
 /// directory, that removes a live clone's marker, and a rerun then takes the branches, commits,
 /// index and worktree built since with it.
 ///
-/// The round is published before the marker is taken, as the races above publish it before the
-/// write they are about: the window is inside `CloneLease::take`, so a round published after the
-/// take would leave every ask about a marker that is already held, and the window the test is
-/// named after would never be entered.
+/// The round is published once the marker is taken, not before it: a round is the window in
+/// which this thread holds the marker, and an ask is evidence about it only while it is in force,
+/// so a round published for a take that has not happened yet would stand for a hold the test does
+/// not have - and would have to be given back holding nothing whenever the take is refused, which
+/// the harness reads as a round no ask was about. The window between the marker's appearance and
+/// its lock is inside `CloneLease::take`, and no ask of this race can be about it (below), so
+/// there is nothing here for the round to be published early for.
 ///
 /// What an ask can see of that window is the look, not the removal: the two sides publish and
 /// collect under `tmp/leases.lock`, so a call that looks while the marker is being published
@@ -827,9 +865,10 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
 /// A marker an ask found held is the marker of this round: the only other holder here is the
 /// competitor itself, which takes a marker nobody holds inside the call it asks with and finishes
 /// it there ([`forget_clone_leftover`]), so the read that ask makes before the call and the one
-/// it makes after are on the two sides of its own hold. That is why the round is only given back
-/// once this thread holds the marker: a take told that the marker is somebody else's is retried
-/// inside the round, and never ends a round that holds nothing.
+/// it makes after are on the two sides of its own hold. That is why the round is published only
+/// once the marker is this thread's and given back before the marker is finished: a take the
+/// competitor refuses is retried outside any round, so no round of this test ever stands for a
+/// hold it does not have.
 ///
 /// The competitor asks for as long as the markers are published, not for a budget of its own:
 /// one that runs out before this loop ends leaves the rest of the rounds to a sequential take,
@@ -856,21 +895,15 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     let waited_for = Duration::from_secs(5);
     let mut taken = 0;
     while taken < rounds {
-        // The round this test is about, published for the ask before the marker is taken: the
-        // window this test is for is inside the take - a command opening the directory can ask
-        // while the marker is being published - so a round published after the take would leave
-        // every ask about a marker that is already held, and the window the test is named after
-        // would never be entered. The stretch before the marker exists is inside the round too,
-        // and the commands that get there say they had nothing to ask about ([`Asked`]).
-        let held_by_round = racers.round(&dir);
-        // The take is retried inside the round, which is where the claim race above retries its
-        // claim: a round is the window this thread holds the marker in, so it is never given back
-        // before the marker is this thread's. `Ok(None)` is the answer a clone racing another one
-        // gets and not an unreachable fallback - [`take_lock_file`] answers it for a name that is
-        // held and for one it cannot read - so a round ended on it holds nothing, and a round that
-        // held nothing is one the harness counts and no ask can be about ([`Rounds`]): the report
-        // would call a run that raced nothing but the scheduler "not covered". The next take in
-        // this round is the window this round is about.
+        // The marker this round is about, taken before the round is published: a round is the
+        // window in which this thread holds the marker, so it is published only once a take has
+        // answered with it - a round published for a take that has not happened yet would stand
+        // for a hold the test does not have. The stretch before the marker exists is not what
+        // this test is for: the window between its appearance and its lock is inside the take,
+        // and the state-only reader of
+        // `util::tests::a_name_being_published_is_never_read_as_a_name_nobody_holds` is the one
+        // that can meet it, while an ask of this race that gets there first finds nothing to ask
+        // about ([`Asked`]).
         let mut attempts = 0;
         let lease = loop {
             attempts += 1;
@@ -880,16 +913,29 @@ fn a_clone_marker_being_published_is_never_taken_away() {
             );
             match CloneLease::take(&dir) {
                 Ok(Some(lease)) => break lease,
-                Ok(None) => continue,
-                Err(error) => {
-                    // A round that never held a marker has nothing to give back: taken back
-                    // before the failure, so that the report does not read this round as a window
-                    // the test held.
-                    held_by_round.end(|| {});
-                    panic!("taking a free clone marker failed: {error:#}");
-                }
+                // A competitor holds the marker, or the name cannot be asked about at all:
+                // `take_lock_file` folds the two into one answer, so the name is read back to
+                // tell them apart. Only a holder is the competition this round retries.
+                Ok(None) => match Lease::state(&name) {
+                    // A competitor holds the marker - the answer a clone racing one is given - or
+                    // the name changed hands between the take's own look and this one: the next
+                    // take decides.
+                    LeaseState::Held | LeaseState::Free => continue,
+                    // A marker that could not be asked about is no competitor: reporting it as
+                    // one would send the reader of this failure at the scheduler instead of at
+                    // the directory, after 10,000 takes that could never be answered.
+                    LeaseState::Unknown => panic!(
+                        "the clone marker at {} could not be asked about, so no take of round \
+                         {taken} was refused by a competitor",
+                        name.display()
+                    ),
+                },
+                Err(error) => panic!("taking a free clone marker failed: {error:#}"),
             }
         };
+        // The round this test is about, published once the marker is this thread's: every ask
+        // counted for it is one about a marker the test holds.
+        let held_by_round = racers.round(&dir);
         let covered = held_by_round.wait_for_a_covered_ask(waited_for);
         // Read while this round is still in force, so this is the state the asks of this round
         // saw.

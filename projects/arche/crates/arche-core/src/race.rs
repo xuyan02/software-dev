@@ -545,11 +545,14 @@ impl Racers {
     /// One round at a time: two in force at once would leave a competitor asking about one of
     /// them, and the end of a round takes the whole of it back ([`Rounds`]).
     ///
-    /// Publish it before the thing it stands for exists - the window some of these tests are
-    /// about is inside the take itself (the publication of a lease name): the asks that get
-    /// there first find nothing and say so ([`Asked`]), so covering the take does not count
-    /// them. Ending it takes back what it held before the thing itself is given up, which
-    /// [`Round::end`] does in one step.
+    /// It may be published before the thing it stands for exists - some of these tests publish
+    /// the round for the window inside the take itself (the publication of a lease name) - and an
+    /// ask that gets there first finds nothing and says so ([`Asked`]), so such an ask is not
+    /// counted as covering the take. It may equally be published once the thing is the test's
+    /// own, and then every ask about it is one about that hold; which of the two a race is about
+    /// is the race's to say, and its questions say what they were asked about either way. Ending
+    /// it takes back what it held before the thing itself is given up, which [`Round::end`] does
+    /// in one step.
     pub(crate) fn round(&self, subject: &Path) -> Round {
         let mut state = self.rounds.lock();
         assert!(
