@@ -437,7 +437,6 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     let rounds = 200;
     let contenders = 3;
     let current = Arc::new(Mutex::new(None::<PathBuf>));
-    let barrier = Arc::new(Barrier::new(contenders + 1));
     // Set while this thread holds its claim. A competitor that meets another competitor's take
     // is asking about a name no initialisation of this test is publishing, so the count of
     // asks that found the name held is kept under this flag: it is the only overlap the test
@@ -449,46 +448,39 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     let mut racers = Racers::new();
     for _ in 0..contenders {
         let current = Arc::clone(&current);
-        let barrier = Arc::clone(&barrier);
         let claim_held = Arc::clone(&claim_held);
         let asked = Arc::clone(&asked);
-        racers.spawn(
-            "a second initialisation",
-            move || {
-                barrier.wait();
-            },
-            move || {
-                let Some(dir) = current.lock().unwrap().clone() else {
-                    thread::yield_now();
-                    return Ok(());
-                };
-                // A second initialisation asks the same question of the same name - "is this
-                // claim anybody's" - and takes it if it is told "nobody's".
-                let name = dir.join(INITIALISATION_LEASE);
-                // The flag is put back before the claim is given back, so a competitor that
-                // reads it here is asking about a name this thread still holds. Sequential
-                // consistency keeps the flag and the name's state in the same order for both
-                // sides: whether the ask saw the flag set or the claim gone, it never counts a
-                // name held by another competitor.
-                if claim_held.load(Ordering::SeqCst) && Lease::state(&name) == LeaseState::Held {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                }
-                match Lease::take(&name, &dir.join("tmp")) {
-                    // It was told "nobody's": the claim of a live initialisation was handed
-                    // out again, and the checks this thread makes after its own claim say so.
-                    Ok(Some(claim)) => drop(claim),
-                    Ok(None) => {}
-                    // The round this name belonged to was given back and removed under this
-                    // ask: there is no claim left to ask about, which is not a competitor
-                    // that stopped asking.
-                    Err(error) if is_missing(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                Ok(())
-            },
-        );
+        racers.spawn("a second initialisation", move || {
+            let Some(dir) = current.lock().unwrap().clone() else {
+                thread::yield_now();
+                return Ok(());
+            };
+            // A second initialisation asks the same question of the same name - "is this
+            // claim anybody's" - and takes it if it is told "nobody's".
+            let name = dir.join(INITIALISATION_LEASE);
+            // The flag is put back before the claim is given back, so a competitor that
+            // reads it here is asking about a name this thread still holds. Sequential
+            // consistency keeps the flag and the name's state in the same order for both
+            // sides: whether the ask saw the flag set or the claim gone, it never counts a
+            // name held by another competitor.
+            if claim_held.load(Ordering::SeqCst) && Lease::state(&name) == LeaseState::Held {
+                asked.fetch_add(1, Ordering::SeqCst);
+            }
+            match Lease::take(&name, &dir.join("tmp")) {
+                // It was told "nobody's": the claim of a live initialisation was handed
+                // out again, and the checks this thread makes after its own claim say so.
+                Ok(Some(claim)) => drop(claim),
+                Ok(None) => {}
+                // The round this name belonged to was given back and removed under this
+                // ask: there is no claim left to ask about, which is not a competitor
+                // that stopped asking.
+                Err(error) if is_missing(&error) => {}
+                Err(error) => return Err(error),
+            }
+            Ok(())
+        });
     }
-    barrier.wait();
+    racers.start();
     // The overlap is what this test is for: hold the claim until a competitor has asked about
     // it, so that a run which scheduled the two sides apart fails as "not covered" below
     // instead of passing without ever having raced anything. One hold is enough, and it is
@@ -554,7 +546,6 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     fs::create_dir_all(&dir).unwrap();
     let name = dir.join(CLONE_LEASE);
     let rounds = 400;
-    let barrier = Arc::new(Barrier::new(2));
     // Asked while this thread held the marker: the race is only covered if the two sides were
     // asking about the same name at the same time.
     let asked = Arc::new(AtomicUsize::new(0));
@@ -562,24 +553,17 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     {
         let dir = dir.clone();
         let name = name.clone();
-        let barrier = Arc::clone(&barrier);
         let asked = Arc::clone(&asked);
-        racers.spawn(
-            "a command opening the directory",
-            move || {
-                barrier.wait();
-            },
-            move || {
-                if Lease::state(&name) == LeaseState::Held {
-                    asked.fetch_add(1, Ordering::Relaxed);
-                }
-                // What every command that opens a directory does to a marker nobody holds.
-                forget_clone_leftover(&dir);
-                Ok(())
-            },
-        );
+        racers.spawn("a command opening the directory", move || {
+            if Lease::state(&name) == LeaseState::Held {
+                asked.fetch_add(1, Ordering::Relaxed);
+            }
+            // What every command that opens a directory does to a marker nobody holds.
+            forget_clone_leftover(&dir);
+            Ok(())
+        });
     }
-    barrier.wait();
+    racers.start();
     let mut taken = 0;
     let mut attempts = 0;
     while taken < rounds {

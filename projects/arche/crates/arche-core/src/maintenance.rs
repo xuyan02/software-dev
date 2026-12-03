@@ -304,11 +304,15 @@ pub(crate) fn discard(dir: &Path, id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::race::Racers;
     use crate::util::LeaseState;
 
     /// A sweep that runs while a session is opening its area is told the session is there:
@@ -316,28 +320,61 @@ mod tests {
     /// ([`crate::util::Lease::take`]), so a sweep can never meet the name of a live session in
     /// the window between its appearance and its holder - the window in which it would
     /// collect the area of a session that is still writing into it.
+    ///
+    /// The sweep is a competitor, run by [`Racers`] like the races of `crate::repo`: it sweeps
+    /// for as long as this test's rounds last, not for a budget of its own - one that ran out
+    /// before the loop ended would leave the rest of the rounds to a sequential take, which is
+    /// the shape this test replaced - and it stops with the test, the panic path included.
+    ///
+    /// The window is inside a taker, so no assertion made after the taker returns can see it:
+    /// what it takes is a sweep asking about the name while the session holds it. The hold of
+    /// the first round therefore waits until a whole sweep has run inside it (bounded at
+    /// 500 ms, once, so a run that never overlapped fails as "not covered" instead of waiting),
+    /// and the count is the evidence that the two sides met rather than ran one after the
+    /// other.
     #[test]
     fn a_sweep_never_collects_the_area_of_a_live_session() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
         let rounds = 400;
-        let barrier = Arc::new(Barrier::new(2));
-        let sweeper = {
+        // Set while this thread holds the lease of the round it is in: a sweep that sees it set
+        // on both sides of its own run swept a directory in which a live session had published
+        // its lease, which is the state the rule is about.
+        let held = Arc::new(AtomicBool::new(false));
+        // Sweeps that ran from end to end while a lease was held: the overlap this test claims.
+        let swept = Arc::new(AtomicUsize::new(0));
+        let mut racers = Racers::new();
+        {
             let dir = dir.clone();
-            let barrier = Arc::clone(&barrier);
-            std::thread::spawn(move || {
-                barrier.wait();
-                for _ in 0..rounds {
-                    sweep(&dir);
+            let held = Arc::clone(&held);
+            let swept = Arc::clone(&swept);
+            racers.spawn("a sweep", move || {
+                let asked_while_held = held.load(Ordering::SeqCst);
+                sweep(&dir);
+                if asked_while_held && held.load(Ordering::SeqCst) {
+                    swept.fetch_add(1, Ordering::SeqCst);
                 }
-            })
-        };
-        barrier.wait();
+                Ok(())
+            });
+        }
+        racers.start();
+        // The overlap is what this test is for: hold the lease of the first round until a sweep
+        // has run inside it, so that a run which scheduled the two sides apart fails as "not
+        // covered" below instead of passing over rounds that swept nothing.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut met = false;
         for _ in 0..rounds {
             let id = unique_session_id(TRANSFER_SESSION_PREFIX);
             let lease = try_lease(&dir, &id)
                 .unwrap()
                 .expect("a name of this process's own was not leased");
+            held.store(true, Ordering::SeqCst);
+            if !met && Instant::now() < deadline {
+                while swept.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                met = swept.load(Ordering::SeqCst) > 0;
+            }
             let name = incoming_lease_path(&dir, &id).unwrap();
             assert_eq!(
                 Lease::state(&name),
@@ -352,9 +389,18 @@ mod tests {
                 incoming_path(&dir, &id).unwrap().is_dir(),
                 "a sweep collected the area of a live session"
             );
+            held.store(false, Ordering::SeqCst);
             drop(lease);
         }
-        sweeper.join().unwrap();
+        let failures = racers.finish();
+        assert!(
+            failures.is_empty(),
+            "the sweeps could not go on: {failures:#?}"
+        );
+        assert!(
+            swept.load(Ordering::SeqCst) > 0,
+            "no sweep ran while a session held its lease: the race was not covered"
+        );
     }
 
     /// The area a session left and the lease next to it are collected together: a kill leaves

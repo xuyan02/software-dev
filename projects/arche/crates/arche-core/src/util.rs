@@ -604,7 +604,7 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -657,7 +657,6 @@ mod tests {
         let readers = 4;
         let current = Arc::new(Mutex::new(None::<PathBuf>));
         let gate = Arc::new(Mutex::new(()));
-        let started = Arc::new(Barrier::new(readers + 1));
         // How often a reader asked while a published name was in the way: without that the two
         // sides never met and the rounds prove nothing.
         let asked = Arc::new(AtomicUsize::new(0));
@@ -665,38 +664,31 @@ mod tests {
         for _ in 0..readers {
             let current = Arc::clone(&current);
             let gate = Arc::clone(&gate);
-            let started = Arc::clone(&started);
             let asked = Arc::clone(&asked);
-            racers.spawn(
-                "a reader of a lease name",
-                move || {
-                    started.wait();
-                },
-                move || {
-                    let Some(path) = current
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                    else {
-                        thread::yield_now();
-                        return Ok(());
-                    };
-                    {
-                        // The name is only taken down while this gate is held, so a name that
-                        // is here in an ask is one no holder has taken down yet.
-                        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if path.is_file() {
-                            if Lease::state(&path) != LeaseState::Held {
-                                bail!("the name of a live holder was read as a name nobody holds");
-                            }
-                            asked.fetch_add(1, Ordering::Relaxed);
+            racers.spawn("a reader of a lease name", move || {
+                let Some(path) = current
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                else {
+                    thread::yield_now();
+                    return Ok(());
+                };
+                {
+                    // The name is only taken down while this gate is held, so a name that
+                    // is here in an ask is one no holder has taken down yet.
+                    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if path.is_file() {
+                        if Lease::state(&path) != LeaseState::Held {
+                            bail!("the name of a live holder was read as a name nobody holds");
                         }
+                        asked.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(())
-                },
-            );
+                }
+                Ok(())
+            });
         }
-        started.wait();
+        racers.start();
         for round in 0..rounds {
             let path = temp.path().join("leases").join(format!("pass-{round}"));
             *current.lock().unwrap() = Some(path.clone());
