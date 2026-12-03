@@ -398,6 +398,12 @@ impl CloneLease {
     /// so the fallback is the case that survives. Where both are refused the directory is
     /// one whose contents a rerun cannot remove either, and it answers with that error
     /// instead of taking the repository back.
+    ///
+    /// It is also how a marker is given back by a caller that took the name and is not the clone
+    /// that ends here: [`clone_leftover`] publishes this marker as the first step of its question and
+    /// loses it on every answer that does not hand the directory over, because a free marker in a
+    /// directory nobody is cloning is the evidence the next rerun removes that directory on
+    /// ([`MarkerOfAnAsk`]).
     pub fn finish(mut self) {
         if fs::remove_file(&self.path).is_err() {
             let _ = fs::write(&self.path, CLONE_FINISHED);
@@ -545,6 +551,55 @@ impl CloneLeftover {
     }
 }
 
+/// The marker a question about a directory published, until the answer hands the directory over as a
+/// leftover.
+///
+/// [`clone_leftover`] publishes the clone's marker as the first of the names a leftover is, and every
+/// answer after that is either the leftover or a name given back: what it published is free and does
+/// not say [`CLONE_FINISHED`], so a directory that keeps it reads as a killed clone's leftover to the
+/// next rerun - which removes the whole `.arche` on that answer
+/// ([`forget_clone_leftover`] is the same going-back, done by the build that takes a directory over).
+///
+/// The give-back is the drop of this value and not a call at every way out, because the ways out are
+/// all of the question's answers after the marker is taken: the two refusals of the claim, and the
+/// error of a claim that could not be taken at all - a `?` on a directory whose `tmp/leases.lock`, or
+/// the rename onto `init.lock`, was refused. This value owns the marker for the whole of that, and
+/// the answer that hands the directory over is the only thing that takes it out of it
+/// ([`Self::kept`]).
+struct MarkerOfAnAsk {
+    /// The marker, held until the ask is answered.
+    marker: Option<CloneLease>,
+}
+
+impl MarkerOfAnAsk {
+    /// The marker of `dir`, unless a clone holds it or it could not be asked about: the take's own
+    /// answer, with the two that are not a marker said apart ([`Take`]).
+    fn take(dir: &Path) -> Result<Take<Self>> {
+        Ok(CloneLease::take(dir)?.map(|marker| Self {
+            marker: Some(marker),
+        }))
+    }
+
+    /// The marker, for the one answer that hands the directory over: it leaves with the
+    /// [`CloneLeftover`] and is not given back by this value.
+    fn kept(mut self) -> CloneLease {
+        self.marker
+            .take()
+            .expect("the marker of an ask is handed over once")
+    }
+}
+
+impl Drop for MarkerOfAnAsk {
+    fn drop(&mut self) {
+        if let Some(marker) = self.marker.take() {
+            // Taken down the way a clone that ended takes its marker down
+            // ([`CloneLease::finish`]); a directory that refuses the removal keeps a marker that
+            // says [`CLONE_FINISHED`] instead.
+            marker.finish();
+        }
+    }
+}
+
 /// The lease a killed clone left in `dir`, when `dir` holds that leftover.
 ///
 /// `Ok(None)` is every other answer there is: no `.arche`, a directory nobody is cloning (no
@@ -552,6 +607,10 @@ impl CloneLeftover {
 /// marker that could not be asked about, a directory an initialisation is filling right now, a
 /// repository a command is working in ([`UseOfADirectory`]), and the lease of a clone that
 /// finished - which is a clone, not something a rerun may take back.
+///
+/// Every one of them - and the error of a claim that could not be taken at all - is answered with
+/// the names this call published given back: an ask that does not hand the directory over leaves it
+/// with what it had ([`MarkerOfAnAsk`]).
 ///
 /// The answer is about a clone, so it only holds while the marker does: a directory that
 /// was adopted after the kill - an `arche init` that filled it, a command that opened it
@@ -569,8 +628,9 @@ impl CloneLeftover {
 /// The directory's use is taken with them ([`UseOfADirectory`]): a command that opened the
 /// repository in it is a somebody the two names say nothing about, and it is exactly the caller
 /// whose `.arche` this removal would empty. Everything this call takes is taken only when it can
-/// all be taken: a name it took and could not keep is given back before it answers `Ok(None)`, so
-/// asking about a directory leaves the directory with what it had.
+/// all be taken: a name it took and could not keep is given back before it answers - `Ok(None)` or
+/// the error of a claim it could not take ([`MarkerOfAnAsk`]) - so asking about a directory leaves
+/// the directory with what it had.
 pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     let marker_name = dir.join(CLONE_LEASE);
     if !dir.is_dir() || !marker_name.is_file() {
@@ -590,11 +650,11 @@ pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     let Some(use_of_the_directory) = UseOfADirectory::take_alone(dir)? else {
         return Ok(None);
     };
-    // The marker next, because it is the take that can be given up: a marker taken and dropped is
-    // the free marker this call found, while a claim taken and dropped takes its name with it - and
-    // a directory a build was killed in before it published its tables is a claim only while that
-    // name is there ([`occupancy`]).
-    let marker = match CloneLease::take(dir)? {
+    // The marker next, because it is the take that can be given up: a marker taken here and given
+    // back leaves no leftover in the directory ([`MarkerOfAnAsk`]), while a claim taken and given
+    // back takes its name with it - and a directory a build was killed in before it published its
+    // tables is a claim only while that name is there ([`occupancy`]).
+    let marker = match MarkerOfAnAsk::take(dir)? {
         Take::Taken(marker) => marker,
         // A clone is running right now, or the marker could not be asked about: neither is a
         // leftover this call may hand back, and a caller that is not handed one answers
@@ -603,25 +663,21 @@ pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     };
     // The claim, taken the way an initialisation takes a directory over ([`Initialisation::claim`]):
     // whoever holds this name fills the directory, and the other one is refused instead of
-    // emptying what it is building.
+    // emptying what it is building. Every answer that is not the leftover gives the marker back as
+    // `marker` goes - the two refusals below, and the error of a claim that could not be taken at
+    // all, which leaves this call through `?`.
     let claim = match Lease::take_said_apart(&dir.join(INITIALISATION_LEASE), &dir.join("tmp"))? {
         Take::Taken(claim) => claim,
         // An initialisation is filling the directory right now - it took this clone's directory
         // over, marker and all - and a claim that could not be asked about is not a directory this
-        // call may take back either.
-        Take::HeldByAnotherHolder | Take::CouldNotAsk => {
-            // The marker was this call's and the directory is somebody else's, so it is given back
-            // the way the marker of a clone that ended is: an ask about a directory leaves nothing
-            // of its own in it. A marker left here would be a free marker in a directory a build is
-            // filling, which is the state the next rerun hands to a removal as a killed clone's
-            // leftover ([`forget_clone_leftover`] is the same going-back, done by the build).
-            marker.finish();
-            return Ok(None);
-        }
+        // call may take back either. A marker left here would be a free marker in a directory a
+        // build is filling, which is the state the next rerun hands to a removal as a killed
+        // clone's leftover ([`forget_clone_leftover`] is the same going-back, done by the build).
+        Take::HeldByAnotherHolder | Take::CouldNotAsk => return Ok(None),
     };
     Ok(Some(CloneLeftover {
         claim,
-        marker,
+        marker: marker.kept(),
         use_of_the_directory,
     }))
 }
@@ -818,6 +874,52 @@ mod tests {
                 ClaimOfADirectory::Taken(_)
             ),
             "the directory was not fillable once the leftover was given back"
+        );
+    }
+
+    /// An ask that took the marker and could not take the claim gives the marker back before its
+    /// error goes out. The marker it published is free and does not say [`CLONE_FINISHED`], so a
+    /// directory left with it is the state [`forget_clone_leftover`]'s other end removes a whole
+    /// `.arche` on: the take of the claim fails on the directory's own state (a `tmp/leases.lock`
+    /// that cannot be opened, a `tmp` that is not a directory, a rename the directory refuses), so
+    /// this is a way out of the question that needs no unusual input from a caller.
+    ///
+    /// The claim that cannot be published is `init.lock` as a directory: the name can be asked about
+    /// (`Lease::state` reads it as free), and the rename onto it is the step the directory refuses.
+    #[test]
+    fn an_ask_that_could_not_take_the_claim_leaves_no_marker_behind() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(ARCHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(CLONE_LEASE);
+        fs::write(&marker, b"").unwrap();
+        let claim_name = dir.join(INITIALISATION_LEASE);
+        fs::create_dir_all(claim_name.join("what a claim is not")).unwrap();
+        assert_eq!(
+            Lease::state(&claim_name),
+            LeaseState::Free,
+            "the claim of this directory was not asked about as a free name"
+        );
+
+        let error = match clone_leftover(&dir) {
+            Ok(_) => panic!("an ask that could not publish the claim answered"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("publish the lock file"),
+            "the ask did not fail on the claim it could not publish: {error:#}"
+        );
+        assert!(
+            !marker.exists(),
+            "the marker an ask published was left in a directory it did not hand over"
+        );
+        assert!(
+            claim_name.is_dir(),
+            "the claim an ask could not publish was taken away from the directory"
+        );
+        assert!(
+            clone_leftover(&dir).unwrap().is_none(),
+            "the directory a failed ask left behind was read as a killed clone's leftover"
         );
     }
 
