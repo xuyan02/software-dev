@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -12,7 +12,7 @@ use crate::lifecycle::{
     forget_clone_leftover,
 };
 use crate::pack::PackRecord;
-use crate::util::{Lease, LeaseState, fanout_path};
+use crate::util::{Lease, LeaseState, assert_a_held_name_is_never_read_as_gone, fanout_path};
 
 #[test]
 fn init_creates_roots_and_commit() {
@@ -405,24 +405,88 @@ fn a_lease_taken_over_stops_saying_the_clone_finished() {
     );
 }
 
-/// What a holder of a lease name is told while it holds it: the name, held, every time it is
-/// asked. A taker that makes its name first and locks it afterwards is read as a holder that
-/// is gone for the length of that window, and the readers of the lifecycle's two names act on
-/// that reading - [`clone_leftover`] hands the directory to a rerun that deletes it, a second
-/// claim fills a directory the first one is filling. So "a live holder is never told it is
-/// gone, and its name is never taken away" is what the two tests below race against, and the
-/// window is between two steps *inside* the taker: no assertion made after the taker returns
-/// can see it, only a competitor asking throughout the publication can.
-fn assert_a_held_name_is_never_read_as_gone(name: &Path, what: &str) {
-    for _ in 0..64 {
-        assert_eq!(
-            Lease::state(name),
-            LeaseState::Held,
-            "{what} was read as a holder that is gone"
-        );
-        assert!(name.is_file(), "the name of a live {what} was taken away");
-        thread::yield_now();
+/// The competitors of a race below, stopped and joined when the test's own work ends - whether
+/// it returns or unwinds.
+///
+/// A racer that is only stopped on the success path goes on taking leases and rebuilding `tmp/`
+/// under a directory the test has already thrown away, for the rest of the test binary's run:
+/// the panic path is the main path of a test like these - it is what a regression looks like -
+/// and the rest of this crate's tests run next to it. A racer whose own call fails is reported
+/// instead of dropped for the same reason: a competitor that stopped asking would let the test
+/// pass without a competitor at all.
+struct Racers {
+    stop: Arc<AtomicBool>,
+    /// One entry per competitor that could not go on.
+    failures: Arc<Mutex<Vec<String>>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl Racers {
+    fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            failures: Arc::new(Mutex::new(Vec::new())),
+            handles: Vec::new(),
+        }
     }
+
+    /// Ask `question` in a competing thread until the test's own work ends.
+    ///
+    /// `start` runs once, before the first ask: it is where the racers meet each other and the
+    /// test at the barrier.
+    fn spawn(
+        &mut self,
+        what: &'static str,
+        start: impl FnOnce() + Send + 'static,
+        question: impl Fn() -> Result<()> + Send + 'static,
+    ) {
+        let stop = Arc::clone(&self.stop);
+        let failures = Arc::clone(&self.failures);
+        self.handles.push(thread::spawn(move || {
+            start();
+            while !stop.load(Ordering::Relaxed) {
+                if let Err(error) = question() {
+                    failures.lock().unwrap().push(format!("{what}: {error:#}"));
+                    // Nothing is being asked any more: the test reports it instead.
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Stop the competitors and report what they could not do.
+    fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::Relaxed);
+        for handle in self.handles.drain(..) {
+            if handle.join().is_err() {
+                self.failures
+                    .lock()
+                    .unwrap()
+                    .push("a competitor panicked".to_string());
+            }
+        }
+        self.failures.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Racers {
+    fn drop(&mut self) {
+        // The test's own work is over, whatever it ended with: its competitors stop here
+        // instead of outliving it.
+        self.stop.store(true, Ordering::Relaxed);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Whether `error` is the file system saying a name this ask needed is no longer there: a
+/// round that ends takes its directory back under a competing ask.
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The claim's `init.lock` is published the way every other lease name is - built and locked
@@ -433,36 +497,58 @@ fn assert_a_held_name_is_never_read_as_gone(name: &Path, what: &str) {
 /// Each round claims a directory of its own: giving a claim back removes the directory, and a
 /// directory that comes back carries a new `tmp/leases.lock`, so a shared one would let the two
 /// sides publish on behalf of two different lock files.
+///
+/// The two sides are serialised by that lock - a take looks at the name and publishes it under
+/// it - so the regression this race fails on is a taker that checks and publishes without it.
+/// The window *inside* one take is what
+/// `util::tests::a_name_being_published_is_never_read_as_a_name_nobody_holds` asks about: a
+/// state-only reader is the only one that can meet it.
 #[test]
 fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
     let temp = TempDir::new().unwrap();
     let rounds = 200;
     let contenders = 3;
     let current = Arc::new(Mutex::new(None::<PathBuf>));
-    let stop = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(contenders + 1));
-    let racers = (0..contenders)
-        .map(|_| {
-            let current = Arc::clone(&current);
-            let stop = Arc::clone(&stop);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
+    // Asked while this thread held a claim: the race is only covered if the two sides were
+    // asking about the same name at the same time.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut racers = Racers::new();
+    for _ in 0..contenders {
+        let current = Arc::clone(&current);
+        let barrier = Arc::clone(&barrier);
+        let asked = Arc::clone(&asked);
+        racers.spawn(
+            "a second initialisation",
+            move || {
                 barrier.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    let Some(dir) = current.lock().unwrap().clone() else {
-                        thread::yield_now();
-                        continue;
-                    };
-                    // A second initialisation asks the same question of the same name - "is
-                    // this claim anybody's" - and takes it if it is told "nobody's".
-                    let name = dir.join(INITIALISATION_LEASE);
-                    if let Ok(Some(claim)) = Lease::take(&name, &dir.join("tmp")) {
-                        drop(claim);
-                    }
+            },
+            move || {
+                let Some(dir) = current.lock().unwrap().clone() else {
+                    thread::yield_now();
+                    return Ok(());
+                };
+                // A second initialisation asks the same question of the same name - "is this
+                // claim anybody's" - and takes it if it is told "nobody's".
+                let name = dir.join(INITIALISATION_LEASE);
+                if Lease::state(&name) == LeaseState::Held {
+                    asked.fetch_add(1, Ordering::Relaxed);
                 }
-            })
-        })
-        .collect::<Vec<_>>();
+                match Lease::take(&name, &dir.join("tmp")) {
+                    // It was told "nobody's": the claim of a live initialisation was handed
+                    // out again, and the checks this thread makes after its own claim say so.
+                    Ok(Some(claim)) => drop(claim),
+                    Ok(None) => {}
+                    // The round this name belonged to was given back and removed under this
+                    // ask: there is no claim left to ask about, which is not a competitor
+                    // that stopped asking.
+                    Err(error) if is_missing(&error) => {}
+                    Err(error) => return Err(error),
+                }
+                Ok(())
+            },
+        );
+    }
     barrier.wait();
     for round in 0..rounds {
         let root = temp.path().join(format!("round-{round}"));
@@ -487,16 +573,26 @@ fn a_claim_being_published_is_never_read_as_a_claim_nobody_owns() {
         assert_a_held_name_is_never_read_as_gone(&name, "a claim");
         drop(claim);
     }
-    stop.store(true, Ordering::Relaxed);
-    for racer in racers {
-        racer.join().unwrap();
-    }
+    let failures = racers.finish();
+    assert!(
+        failures.is_empty(),
+        "the competing initialisations could not go on: {failures:#?}"
+    );
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "no competitor asked while a claim was published: the race was not covered"
+    );
 }
 
 /// A clone's `clone.lock` is published the same way, and the same window would be read by
 /// [`forget_clone_leftover`] - what every command that opens a directory does to a marker
 /// nobody holds - as "the clone is gone": it would take the marker of a clone that is still
 /// filling the directory away, and a rerun would then remove the repository underneath it.
+///
+/// The competitor asks for as long as the markers are published, not for a budget of its own:
+/// one that runs out before this loop ends leaves the rest of the rounds to a sequential take,
+/// which is the shape this test replaced. The two sides are serialised by `tmp/leases.lock`,
+/// as the claim's race above is.
 #[test]
 fn a_clone_marker_being_published_is_never_taken_away() {
     let temp = TempDir::new().unwrap();
@@ -505,16 +601,30 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     let name = dir.join(CLONE_LEASE);
     let rounds = 400;
     let barrier = Arc::new(Barrier::new(2));
-    let contender = {
+    // Asked while this thread held the marker: the race is only covered if the two sides were
+    // asking about the same name at the same time.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut racers = Racers::new();
+    {
         let dir = dir.clone();
+        let name = name.clone();
         let barrier = Arc::clone(&barrier);
-        thread::spawn(move || {
-            barrier.wait();
-            for _ in 0..rounds * 16 {
+        let asked = Arc::clone(&asked);
+        racers.spawn(
+            "a command opening the directory",
+            move || {
+                barrier.wait();
+            },
+            move || {
+                if Lease::state(&name) == LeaseState::Held {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                }
+                // What every command that opens a directory does to a marker nobody holds.
                 forget_clone_leftover(&dir);
-            }
-        })
-    };
+                Ok(())
+            },
+        );
+    }
     barrier.wait();
     let mut taken = 0;
     let mut attempts = 0;
@@ -534,7 +644,15 @@ fn a_clone_marker_being_published_is_never_taken_away() {
         drop(lease);
         taken += 1;
     }
-    contender.join().unwrap();
+    let failures = racers.finish();
+    assert!(
+        failures.is_empty(),
+        "the commands opening the directory could not go on: {failures:#?}"
+    );
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "no command asked while a clone's marker was published: the race was not covered"
+    );
 }
 
 /// Opening a repository is a read, and the sweep it runs is maintenance: a

@@ -504,6 +504,34 @@ impl Drop for Lease {
     }
 }
 
+/// What a holder of a lease name is told while it holds it: the name, held, every time it is
+/// asked.
+///
+/// A taker that makes its name first and locks it afterwards is read as a holder that is gone
+/// for the length of that window, and every reader of these names acts on that reading - a
+/// collector hands what the name protects to a caller that removes it, `clone_leftover` hands a
+/// clone's directory to a rerun, a second initialisation fills the directory the first one is
+/// filling. The window is between two steps *inside* the taker, so only a competitor asking
+/// throughout the publication can see it: no assertion made after the taker returns can.
+#[cfg(test)]
+pub(crate) fn assert_a_held_name_is_never_read_as_gone(name: &Path, what: &str) {
+    for _ in 0..64 {
+        a_held_name_is_still_there(name, what);
+        std::thread::yield_now();
+    }
+}
+
+/// One ask of the name a holder holds: [`assert_a_held_name_is_never_read_as_gone`], asked once.
+#[cfg(test)]
+pub(crate) fn a_held_name_is_still_there(name: &Path, what: &str) {
+    assert_eq!(
+        Lease::state(name),
+        LeaseState::Held,
+        "{what} was read as a holder that is gone"
+    );
+    assert!(name.is_file(), "the name of a live {what} was taken away");
+}
+
 /// The lock that serialises publishing and collecting the leases of one repository.
 ///
 /// Publishing a name is a look followed by a rename and collecting one a look followed by a
@@ -575,8 +603,8 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -603,29 +631,88 @@ mod tests {
         );
     }
 
-    /// A lock published with its name appears already held: a reader that finds the name
-    /// never meets a holder that has not taken its lock yet, which is what makes the name of
-    /// such a file an answer to "is anybody holding this".
+    /// The name of a lease appears only once its lock is on it ([`take_lock_file`]): the file is
+    /// built and locked under `tmp/` and renamed onto the name. What a reader asks with is
+    /// [`Lease::state`] - the probe of a record set is one (`crate::records`) - and a name that
+    /// is there and free is read as "the holder is gone": a name that appears before its lock
+    /// is a live holder read as gone.
+    ///
+    /// The window is between two steps inside a taker, so no assertion made after the taker
+    /// returns can see it: what it takes is a reader asking throughout the publication. A name
+    /// that its holder takes down and the next take publishes again is what a reader cannot
+    /// tell apart from that window, so the name goes only while this test's gate is held, and
+    /// an ask is made under the same gate.
     #[test]
-    fn a_name_published_with_its_lock_is_held_from_the_start() {
+    fn a_name_being_published_is_never_read_as_a_name_nobody_holds() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("leases").join("pass-1");
-        let held = Lease::take(&path, &temp.path().join("tmp"))
-            .unwrap()
-            .expect("the name was free");
-        assert!(path.is_file(), "the name was not published");
-        assert_eq!(
-            Lease::state(&path),
-            LeaseState::Held,
-            "the name was published without its lock"
+        let tmp = temp.path().join("tmp");
+        let rounds = 4_000;
+        let readers = 4;
+        let current = Arc::new(Mutex::new(None::<PathBuf>));
+        let gate = Arc::new(Mutex::new(()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Barrier::new(readers + 1));
+        let askers = (0..readers)
+            .map(|_| {
+                let current = Arc::clone(&current);
+                let gate = Arc::clone(&gate);
+                let stop = Arc::clone(&stop);
+                let started = Arc::clone(&started);
+                thread::spawn(move || {
+                    started.wait();
+                    // How often it asked while a published name was in the way: without that
+                    // the two sides never met and the rounds prove nothing.
+                    let mut asked = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(path) = current.lock().unwrap().clone() else {
+                            thread::yield_now();
+                            continue;
+                        };
+                        {
+                            // The name is only taken down while this gate is held, so a name
+                            // that is here in an ask is one no holder has taken down yet.
+                            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                            if path.is_file() {
+                                assert_eq!(
+                                    Lease::state(&path),
+                                    LeaseState::Held,
+                                    "the name of a live holder was read as a name nobody holds"
+                                );
+                                asked += 1;
+                            }
+                        }
+                    }
+                    asked
+                })
+            })
+            .collect::<Vec<_>>();
+        started.wait();
+        for round in 0..rounds {
+            let path = temp.path().join("leases").join(format!("pass-{round}"));
+            *current.lock().unwrap() = Some(path.clone());
+            let held = Lease::take(&path, &tmp)
+                .unwrap()
+                .unwrap_or_else(|| panic!("round {round}: the name was not free"));
+            a_held_name_is_still_there(&path, "a lease");
+            {
+                // Only here does the name go, and no ask is halfway through it.
+                let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                drop(held);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let asked: i32 = askers.into_iter().map(|asker| asker.join().unwrap()).sum();
+        assert!(
+            asked > 0,
+            "no reader asked while a lease name was published"
         );
-        drop(held);
-        assert_eq!(Lease::state(&path), LeaseState::Free);
     }
 
-    /// A name a holder that is gone left behind is taken over, and one a live holder has is
-    /// left exactly as it is: taking a name over is what publishes _and_ holds it, so the
-    /// holder of a name never loses it to another one.
+    /// A name a holder that is gone left behind is taken over, and one a live holder has is left
+    /// exactly as it is: taking a name over is what publishes _and_ holds it, so the holder of a
+    /// name never loses it to another one. This is the rule once a name is published - the
+    /// window in which it is being published is what
+    /// [`a_name_being_published_is_never_read_as_a_name_nobody_holds`] races against.
     #[test]
     fn a_name_is_taken_over_only_when_its_holder_is_gone() {
         let temp = TempDir::new().unwrap();
