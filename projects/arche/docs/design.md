@@ -1395,6 +1395,9 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 - pack 不会被原地改写：新记录发布成自己的 pack，文件名是这个记录集的哈希（12.8）。已有 pack 原样
   保留即可，读侧按名字在多个 pack 上查找（`pack::find`/`pack::contains`/`pack::hashes`），记录集
   分布在多个 pack 上是读侧本来就支持的状态；文件名因此永远描述它实际持有的记录集；
+- 索引是记录段旁边的一份声明，而不是记录段本身：本构建写出的 pack 里索引恰好列出记录段的每一条记录，
+  整包落地前由 `pack::check_records` 逐条校验并要求两者一致（§12.8）；v1 与 v2 之间的转换写的是记录段
+  （`pack::write_in_format`），因此「被校验的记录」就是「被发布的记录」；
 - 旧版 Arche 不能读取版本 2 pack，会报 unsupported pack version；新版可以读取版本 1 和版本 2。
 
 ### 12.6 原子写入
@@ -1487,8 +1490,12 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
   文件原样留在 loose 里——它读不出来（`store::serves_the_record` 答「不提供」），所以下一次传输会
   带上已校验的拷贝把它修好，这与 `adopt_record` / `publish_incoming` 的判据是同一个；
   - 整包到达（push 带来的 pack、`publish_packs_of` 复制过来的 pack、来自异常服务端的一次 fetch）
-  在落地前由 `pack::check_records` 逐条按索引里的名字校验 payload，pack 里套的 pack 也一样
-  （repack 会把它里面的记录当成这个文件的记录继续搬），不一致就整包拒绝：不会有任何名字进入本仓库；
+  在落地前由 `pack::check_records` 校验：被校验的是**记录段本身**，不是索引列出的那部分——逐条从记录区第一条
+  走到最后一条，每条 payload 按它自己记录头里的名字校验，索引必须恰好列出记录区里的那些记录，header 的
+  count 必须就是记录条数；`pack::write_in_format` 的格式转换写的正是记录段（不是索引的清单），所以
+  「校验过的集合」与「发布出去的集合」必须是同一个。pack 里套的 pack 也一样（repack 会把它里面的记录当成
+  这个文件的记录继续搬），但只下钻一层（`MAX_NESTED_PACK_DEPTH`）：更深的嵌套直接拒绝，调用栈深度不能由
+  对端写下的字节数决定。不一致就整包拒绝：不会有任何名字进入本仓库；
   - 否则 (`store::serves_the_record` / `store::holds_the_record` 的 pack 分支只凭索引回答，
   `pack::check_file` 只看容器形状）一条名字与内容不符的记录会被答成「本仓库提供」：fetch 跳过对端那份
   正确副本、本地写的修复路径永远走不到，而 `gc` 以 ref 为根不会收它，坏字节就这样留在 pack 里；

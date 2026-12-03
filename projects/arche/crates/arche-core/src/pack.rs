@@ -147,6 +147,45 @@ pub fn encode_indexed(records: &[PackRecord]) -> Vec<u8> {
     bytes
 }
 
+/// A v2 pack whose index is a claim of its own: the record section holds `records`, and each
+/// entry of `index` names the record the first number names, at the offset of the record the
+/// second number names.
+///
+/// This is the shape a pack of another end has - a record section, and an index beside it that
+/// says what the section holds - and it is not what this build writes: [`encode_indexed`] and
+/// [`PackWriter`] index exactly the records they wrote. A test that needs a pack whose index
+/// says something else about its records builds it here.
+#[cfg(test)]
+pub(crate) fn pack_with_index(records: &[PackRecord], index: &[(usize, usize)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(PACK_MAGIC);
+    bytes.push(PACK_INDEXED_VERSION);
+    bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    let mut offsets = Vec::new();
+    for record in records {
+        offsets.push(bytes.len() as u64);
+        encode_record(&mut bytes, record);
+    }
+    let mut entries: Vec<IndexEntry> = index
+        .iter()
+        .map(|(name, offset)| IndexEntry {
+            kind: records[*name].kind,
+            hash: records[*name].hash,
+            offset: offsets[*offset],
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.key());
+    let index_offset = bytes.len() as u64;
+    for entry in &entries {
+        encode_index_entry(&mut bytes, *entry);
+    }
+    bytes.extend_from_slice(INDEX_FOOTER_MAGIC);
+    bytes.push(INDEX_FOOTER_VERSION);
+    bytes.extend_from_slice(&index_offset.to_le_bytes());
+    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    bytes
+}
+
 /// Check that `path` holds a pack this build can read.
 ///
 /// A pack is a container, not a record of a snapshot: its file name is the hash of
@@ -192,7 +231,17 @@ pub fn check_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Check that every record the pack at `path` holds is the record its own name spells.
+/// How many packs a pack may hold, one inside the next.
+///
+/// A pack holds a pack as a record, and what a caller reasons about are the records inside it
+/// ([`records_of`] lists them in its place): one level down is the level this repository
+/// reads, and [`write_in_format`] carries a pack record on as the whole pack it is. What is
+/// nested deeper is refused rather than descended, because the depth of the walk would
+/// otherwise be a number the other end picks: a pack of a few dozen bytes can nest another
+/// one, so an arrival of one body limit would be a call stack the size of the file.
+const MAX_NESTED_PACK_DEPTH: u32 = 1;
+
+/// Check that the pack at `path` holds the records it names, and no others.
 ///
 /// A pack's index is what every reader answers out of: [`contains`] - and with it
 /// `store::serves_the_record` and `store::holds_the_record` - says "this repository holds that
@@ -202,11 +251,20 @@ pub fn check_file(path: &Path) -> Result<()> {
 /// of the sort: each record is at an offset its index chose, under a name its index chose.
 ///
 /// So this is the check a pack is published with
-/// ([`crate::repo::Repository::publish_incoming`]): the payload of every record is hashed
-/// against the name the index gives it, and a record of kind [`PackKind::Pack`] is a whole pack
-/// that arrived as one record, whose records are what a reader asks for by name - they are
-/// checked the same way, because a repack lists them as records of this file
-/// ([`records_of`]) and would otherwise carry them on under names nothing ever checked.
+/// ([`crate::repo::Repository::publish_incoming`]): the record section is walked from its
+/// first record to its last, and what is checked is the section - not the index's list of it.
+/// A v2 pack's index is a claim beside the records, and the two are not the same claim: the
+/// records are what a conversion to the other format writes and what a repack lists
+/// ([`write_in_format`], [`records_of`]), so a record the index does not name would still be
+/// published under a name nothing checked, and one the index names at another record's offset
+/// would be answered with the wrong bytes. Every record of the section is therefore hashed
+/// against the name its own header gives it, the index has to name exactly the records the
+/// section holds, and the header's count has to be how many there are.
+///
+/// A record of kind [`PackKind::Pack`] is a pack stored as a record, whose records are what a
+/// reader asks for by name; they are checked the same way, one level down
+/// ([`MAX_NESTED_PACK_DEPTH`]) - what is nested deeper is refused, so the walk's depth is a
+/// property of this build and not a number the other end picks.
 ///
 /// What it costs is one read of the file, a piece at a time, and no copy of a record: the file
 /// arrived as a whole and this reads it once, the way [`check_file`] reads its head and its
@@ -218,33 +276,87 @@ pub fn check_records(path: &Path) -> Result<()> {
         .with_context(|| format!("read {}", path.display()))?
         .len();
     let mut piece = vec![0u8; PAYLOAD_PIECE];
-    check_region(&mut file, 0, len, &mut piece)
+    check_region(&mut file, 0, len, &mut piece, 0)
         .with_context(|| format!("check the records of {}", path.display()))
 }
 
 /// Check the records of the pack in `start..end` of `file`, and the records of the packs it
 /// holds as records.
-fn check_region(file: &mut File, start: u64, end: u64, piece: &mut [u8]) -> Result<()> {
-    for entry in region_entries(file, start, end)? {
-        let (payload, payload_end) = record_region(file, entry)?;
-        match entry.kind {
+fn check_region(file: &mut File, start: u64, end: u64, piece: &mut [u8], depth: u32) -> Result<()> {
+    let region = pack_region(file, start, end)?;
+    // The index's entries by offset: the record section is walked in the order the records are
+    // in, and the entry that names each one is the one at its offset.
+    let mut named = region.entries.clone();
+    named.sort_by_key(|entry| entry.offset);
+    let mut held = 0usize;
+    let mut offset = start + 9;
+    while offset < region.records_end {
+        let (kind, hash, payload, payload_end) = record_at(file, offset, region.records_end)?;
+        let Some(entry) = named.get(held) else {
+            bail!("the pack holds a record at offset {offset} that its index does not name");
+        };
+        if entry.offset != offset || entry.kind != kind || entry.hash != hash {
+            bail!(
+                "the record at offset {offset} of the pack is not the record its index names: the index names {} at offset {}",
+                entry.hash.to_hex(),
+                entry.offset
+            );
+        }
+        held += 1;
+        match kind {
             // A record of kind `Pack` is a pack stored as a record, and the records inside it
             // are records of this file at the offsets they have here: they are checked where
-            // they are.
-            PackKind::Pack => check_region(file, payload, payload_end, piece)?,
+            // they are, one level down from this one.
+            PackKind::Pack => {
+                if depth >= MAX_NESTED_PACK_DEPTH {
+                    bail!(
+                        "the pack record at offset {offset} holds a pack inside a pack, which is deeper than a record set this repository reads"
+                    );
+                }
+                check_region(file, payload, payload_end, piece, depth + 1)?;
+            }
             kind => {
                 let name = payload_name(file, kind, payload, payload_end, piece)?;
-                if name != entry.hash {
+                if name != hash {
                     bail!(
-                        "the record at offset {} of the pack is not the record its index names: {} is not the hash of its content",
-                        entry.offset,
-                        entry.hash.to_hex()
+                        "the record at offset {offset} of the pack is not the record its index names: {} is not the hash of its content",
+                        hash.to_hex()
                     );
                 }
             }
         }
+        offset = payload_end;
+    }
+    if held != region.count || held != region.entries.len() {
+        bail!(
+            "the pack header says {} records, the record section holds {held} and its index names {}",
+            region.count,
+            region.entries.len()
+        );
     }
     Ok(())
+}
+
+/// The record at `offset` of a record section ending at `end`: its kind, the name its header
+/// gives it, and where its payload is.
+fn record_at(file: &mut File, offset: u64, end: u64) -> Result<(PackKind, Hash32, u64, u64)> {
+    if end - offset < 37 {
+        bail!("unexpected end of pack record");
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 37];
+    file.read_exact(&mut header)?;
+    let kind = PackKind::from_tag(header[0])?;
+    let hash = Hash32::from_bytes(header[1..33].try_into().expect("32 bytes"));
+    let size = u32::from_le_bytes(header[33..37].try_into().expect("four bytes")) as u64;
+    let start = offset + 37;
+    let payload_end = start
+        .checked_add(size)
+        .context("pack record offset overflow")?;
+    if payload_end > end {
+        bail!("unexpected end of pack record");
+    }
+    Ok((kind, hash, start, payload_end))
 }
 
 /// The name the payload in `start..end` of `file` earns as a record of `kind`, read a piece at
@@ -1128,12 +1240,14 @@ fn scan_legacy_index(
 ///
 /// The index belongs to the pack in `start..end` of `file`; what the footer and the entries
 /// hold are offsets inside that pack, and what is recorded here are the offsets in `file`.
+/// Returned with the index is where the record section it follows ends (the index offset in
+/// `file`), which is what a walk of the records stops at.
 fn read_indexed_index(
     file: &mut File,
     start: u64,
     end: u64,
     record_count: usize,
-) -> Result<Vec<IndexEntry>> {
+) -> Result<(u64, Vec<IndexEntry>)> {
     if end.saturating_sub(start) < (9 + INDEX_FOOTER_SIZE) as u64 {
         bail!("indexed pack is too short");
     }
@@ -1180,11 +1294,31 @@ fn read_indexed_index(
     if entries.windows(2).any(|pair| pair[0].key() > pair[1].key()) {
         bail!("pack index is not sorted");
     }
-    Ok(entries)
+    Ok((start + index_offset, entries))
 }
 
 /// The records of the pack in `start..end` of `file`, with the offsets they have there.
 fn region_entries(file: &mut File, start: u64, end: u64) -> Result<Vec<IndexEntry>> {
+    Ok(pack_region(file, start, end)?.entries)
+}
+
+/// What the pack in `start..end` of `file` says about its own records: where its record
+/// section ends, how many records its header promises, and what its index names.
+///
+/// A v1 pack has no index, so what it names is what its record headers say
+/// ([`scan_legacy_index`]); a v2 pack's index is a claim of its own, and whether it names the
+/// records the section holds is a question [`check_records`] answers.
+struct PackRegion {
+    /// Where the records end: the index offset of a v2 pack, the end of the region for a v1
+    /// one.
+    records_end: u64,
+    /// How many records the header promises.
+    count: usize,
+    /// What the index names; for a v1 pack, the records the section holds.
+    entries: Vec<IndexEntry>,
+}
+
+fn pack_region(file: &mut File, start: u64, end: u64) -> Result<PackRegion> {
     if end.saturating_sub(start) < 9 {
         bail!("pack is too short");
     }
@@ -1196,11 +1330,16 @@ fn region_entries(file: &mut File, start: u64, end: u64) -> Result<Vec<IndexEntr
         bail!("invalid pack magic");
     }
     let count = u32::from_le_bytes(header[5..9].try_into().expect("four bytes")) as usize;
-    match header[4] {
-        PACK_VERSION => scan_legacy_index(file, start + 9, end, count),
-        PACK_INDEXED_VERSION => read_indexed_index(file, start, end, count),
+    let (records_end, entries) = match header[4] {
+        PACK_VERSION => (end, scan_legacy_index(file, start + 9, end, count)?),
+        PACK_INDEXED_VERSION => read_indexed_index(file, start, end, count)?,
         other => bail!("unsupported pack version {other}"),
-    }
+    };
+    Ok(PackRegion {
+        records_end,
+        count,
+        entries,
+    })
 }
 
 fn load_pack_index(path: &Path) -> Result<PackIndex> {
@@ -1948,6 +2087,102 @@ mod tests {
                 });
             assert_eq!(held.payload, record.payload);
         }
+    }
+
+    /// What a pack is published with is the records it names - the name a reader answers with,
+    /// and the name a conversion to the other format writes ([`write_in_format`] writes the
+    /// record section, not the index's list of it) - so a pack's index has to name exactly the
+    /// records the section holds. An index that names a part of them, or names another record
+    /// at an entry's offset, or a header whose count is not how many records there are, is a
+    /// pack this repository cannot answer for.
+    #[test]
+    fn a_pack_whose_index_does_not_name_its_records_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![
+            record(PackKind::Symbol, b"the symbol the index names"),
+            record(PackKind::Symbol, b"the symbol the index leaves out"),
+        ];
+
+        // Two records held, one of them named: what the conversion to another format would
+        // carry in as a record nothing checked.
+        let path = write_pack(&dir, &pack_with_index(&records, &[(0, 0)]));
+        let error = check_records(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("that its index does not name"),
+            "{error:#}"
+        );
+        // What the refusal is for: the conversion writes the record section, so the record the
+        // index leaves out is one that would have been published in this repository.
+        let mut converted = Vec::new();
+        write_in_format(&path, &mut converted, false).unwrap();
+        assert_eq!(
+            decode(&converted).unwrap().len(),
+            2,
+            "the conversion does not write the record section"
+        );
+
+        // One entry, named after the first record and pointing at the second.
+        let path = write_pack(&dir, &pack_with_index(&records, &[(0, 1)]));
+        let error = check_records(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not the record its index names"),
+            "{error:#}"
+        );
+
+        // Both records named, and the header promising one more.
+        let mut bytes = pack_with_index(&records, &[(0, 0), (1, 1)]);
+        bytes[5..9].copy_from_slice(&3u32.to_le_bytes());
+        let path = write_pack(&dir, &bytes);
+        let error = check_records(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the pack header says 3 records"),
+            "{error:#}"
+        );
+
+        // The pack a writer of this build makes is what the check is for: it names every
+        // record it holds.
+        let path = write_pack(&dir, &encode_indexed(&records));
+        check_records(&path).unwrap();
+    }
+
+    /// A pack can hold a pack, and the records inside it are records of the repository
+    /// ([`records_of`] lists them in its place), so one level down is checked. What is nested
+    /// deeper is refused rather than descended: how deep the walk goes would otherwise be a
+    /// number the other end picks, and the call stack with it.
+    #[test]
+    fn a_pack_holding_a_pack_inside_a_pack_is_refused() {
+        let dir = TempDir::new().unwrap();
+        // One level down is the level a repository reads, and a pack of two records inside a
+        // pack is checked record by record.
+        let inner_records = vec![
+            record(PackKind::Symbol, b"a symbol inside a pack"),
+            record(PackKind::Commit, b"a commit inside a pack"),
+        ];
+        let inner = encode_indexed(&inner_records);
+        let one_level = PackRecord {
+            kind: PackKind::Pack,
+            hash: Hash32::sha256(&inner),
+            payload: inner,
+        };
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&one_level)));
+        check_records(&path).unwrap();
+
+        // The same, sixty-four times: what the other end wrote decides how many layers there
+        // are, and a pack of 46 bytes holds another one.
+        let mut bytes = encode_indexed(&inner_records);
+        for _ in 0..64 {
+            bytes = encode_indexed(&[PackRecord {
+                kind: PackKind::Pack,
+                hash: Hash32::sha256(&bytes),
+                payload: bytes,
+            }]);
+        }
+        let path = write_pack(&dir, &bytes);
+        let error = check_records(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("a pack inside a pack"),
+            "{error:#}"
+        );
     }
 
     /// A pack another process replaced is the one a lookup sees. This is the writer the

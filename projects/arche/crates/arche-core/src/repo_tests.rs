@@ -2716,6 +2716,55 @@ fn a_pack_naming_one_commit_and_holding_another_is_not_published() {
     drop(lease);
 }
 
+/// A pack is published in the format this repository holds, and that conversion is written from
+/// the record section, not from the index that arrived beside it ([`crate::pack::write_in_format`]
+/// walks the section and rebuilds the index). So what decides what lands is the section: a record
+/// the index leaves out would be carried in by that conversion as a record of this repository -
+/// under its own header's name, which nothing checked - while the file it landed in is named after
+/// the set the index named. A pack of that shape is refused whole, the way one that names another
+/// record's bytes is, and nothing of it is served.
+#[test]
+fn a_pack_whose_index_leaves_out_a_record_is_not_published() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("one").unwrap();
+    // A repository whose packs are all v1 - the state `arche repack --legacy` leaves for a server
+    // that cannot read v2 - writes an arriving v2 pack again in that format, which is the path
+    // where a record the index does not name would be published.
+    assert!(repo.repack().unwrap() > 0);
+    assert!(repo.repack_legacy().unwrap() > 0);
+    let packs_before = pack_count(&repo);
+
+    let named = PackRecord {
+        kind: PackKind::Symbol,
+        hash: Hash32::sha256(b"the symbol the index names"),
+        payload: b"the symbol the index names".to_vec(),
+    };
+    let held = PackRecord {
+        kind: PackKind::Symbol,
+        hash: Hash32::sha256(b"the symbol the index leaves out"),
+        payload: b"the symbol the index leaves out".to_vec(),
+    };
+    let bytes = crate::pack::pack_with_index(&[named.clone(), held.clone()], &[(0, 0)]);
+    let name = crate::pack::record_set_name(std::slice::from_ref(&named));
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(&id, &format!("packs/{}.pack", name.to_hex()), &bytes)
+        .unwrap();
+    let error = repo.publish_incoming(&id).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("that its index does not name"),
+        "{error:#}"
+    );
+    assert_eq!(
+        pack_count(&repo),
+        packs_before,
+        "the arrival was published in this repository's format"
+    );
+    assert!(!repo.serves_record(PackKind::Symbol, held.hash).unwrap());
+    assert!(!repo.serves_record(PackKind::Symbol, named.hash).unwrap());
+    drop(lease);
+}
+
 /// The record a client already has is carried by every push, and a transfer
 /// that brings the same bytes must not write them again - nor replace them.
 #[test]

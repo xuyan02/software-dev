@@ -2208,13 +2208,15 @@ impl Repository {
     /// can serve instead of one it cannot ([`crate::pack::write_in_format`]).
     ///
     /// A pack's index is what this repository answers "held" and "served" with from then on
-    /// ([`crate::pack::contains`]), so the records it names are checked before it lands:
-    /// every record of the pack is hashed against the name its index gives it, and the packs
-    /// it holds as records are checked the same way
-    /// ([`crate::pack::check_records`]). A pack that names one record and carries another's
-    /// bytes - what a constructed push, or a fetch from a server that answers the wrong bytes,
-    /// brings - is refused whole, the way a loose record whose content its name does not
-    /// describe is, and no name in it becomes a name this repository serves.
+    /// ([`crate::pack::contains`]), so the records it describes are checked before it lands:
+    /// the record section is walked as the section it is - every record hashed against the
+    /// name its own header gives it - and the index has to name exactly those records, which
+    /// is also what a conversion to this repository's format writes. The packs it holds as
+    /// records are checked the same way ([`crate::pack::check_records`]). A pack that names
+    /// one record and carries another's bytes, or leaves a record out of its index - what a
+    /// constructed push, or a fetch from a server that answers the wrong bytes, brings - is
+    /// refused whole, the way a loose record whose content its name does not describe is, and
+    /// no name in it becomes a name this repository serves.
     ///
     /// Collection stays off for the import - the commit that makes a bundle's
     /// objects reachable may be the last record to move, and a pass must not run
@@ -2351,12 +2353,13 @@ impl Repository {
                 if replace {
                     // What a pack's index says about a name is what this repository answers
                     // "held" and "served" with from then on, so it has to be true of the
-                    // records before the pack is published: every record the index names is
-                    // checked against the payload it points at, one at a time
+                    // records before the pack is published: the record section is walked
+                    // record by record, and the index has to name exactly those records
                     // ([`crate::pack::check_records`]). A pack that names one record and
-                    // carries another's bytes - what a constructed push, or a fetch from a
-                    // server that answers the wrong bytes, brings - is refused whole, so no
-                    // name in it becomes a name this repository serves.
+                    // carries another's bytes, or holds a record its index does not name -
+                    // what a constructed push, or a fetch from a server that answers the
+                    // wrong bytes, brings - is refused whole, so no name in it becomes a
+                    // name this repository serves.
                     if kind == PackKind::Pack {
                         crate::pack::check_records(&path).with_context(|| {
                             format!(
