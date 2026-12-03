@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use arche_core::protocol::validate_branch_name;
 
@@ -28,6 +28,10 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 /// its thread back. The body of a push arrives in one request, so what one read waits
 /// for is one chunk of it. It is the connection's own bound and the one an answer gets
 /// when the request it answers has already used up its time ([`REQUEST_TIMEOUT`]).
+///
+/// It has no zero value: a zero wait cannot be set on a socket, so
+/// [`ServerOptions::validate`] refuses it rather than starting a server whose every
+/// request fails.
 pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one request may take, by default, counted from its first byte to its last.
@@ -66,10 +70,14 @@ pub struct ServerOptions {
     /// and closed.
     pub max_connections: usize,
     /// How long one read or write on a connection may wait before the server gives the
-    /// connection up (`CONNECTION_TIMEOUT`).
+    /// connection up (`CONNECTION_TIMEOUT`); zero is refused by
+    /// [`ServerOptions::validate`], because the socket refuses a zero wait and every
+    /// request would fail.
     pub io_timeout: Duration,
     /// How long one whole request may take - its head and its body, and the answer it is
-    /// given - before the server gives the connection up (`REQUEST_TIMEOUT`).
+    /// given - before the server gives the connection up (`REQUEST_TIMEOUT`); zero is
+    /// refused by [`ServerOptions::validate`], because a request with no time at all can
+    /// never be served.
     pub request_timeout: Duration,
 }
 
@@ -134,10 +142,29 @@ impl ServerOptions {
     /// HTTP): an option whose value cannot take effect is refused rather than dropped.
     /// An empty set is a policy of its own - nothing is protected - and it is left to
     /// [`ServerOptions::protected_line`] to say so out loud.
+    ///
+    /// The two timeouts are refused at zero for the same reason. A zero wait cannot be
+    /// set on a socket (`set_read_timeout` / `set_write_timeout` answer `InvalidInput`),
+    /// and a request given no time at all can never be served: the server would still
+    /// start, still accept, and fail every request with an error that blames the request
+    /// rather than the configuration. Zero is not a way of saying "no limit" here - the
+    /// timeouts are what keeps a peer from holding a thread, a connection slot and its
+    /// share of the body budget for as long as it likes, so a value that turns them off
+    /// is not one this server has.
     pub fn validate(&self) -> Result<()> {
         for branch in &self.protected {
             validate_branch_name(branch)
                 .with_context(|| format!("invalid protected branch name {branch:?}"))?;
+        }
+        if self.io_timeout.is_zero() {
+            bail!(
+                "io_timeout must be longer than zero: a zero wait on a read or a write is refused by the socket"
+            );
+        }
+        if self.request_timeout.is_zero() {
+            bail!(
+                "request_timeout must be longer than zero: a request given no time can never be served"
+            );
         }
         Ok(())
     }

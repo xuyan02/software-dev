@@ -354,14 +354,25 @@ impl Deadline {
     /// of a zero wait: a zero timeout is not "give up now" at the socket, and reading
     /// without one is exactly the unbounded wait this exists to rule out.
     fn read(&self, stream: &mut TcpStream, chunk: &mut [u8]) -> Result<usize> {
-        let left = self.left().with_context(|| {
-            format!(
-                "the request took longer than the {:?} one request may take",
-                self.timeout
-            )
-        })?;
-        stream.set_read_timeout(Some(left.min(self.io_timeout)))?;
-        Ok(stream.read(chunk)?)
+        loop {
+            let left = self.left().with_context(|| {
+                format!(
+                    "the request took longer than the {:?} one request may take",
+                    self.timeout
+                )
+            })?;
+            stream.set_read_timeout(Some(left.min(self.io_timeout)))?;
+            match stream.read(chunk) {
+                Ok(count) => return Ok(count),
+                // A wait interrupted by a signal is neither the peer's answer nor the
+                // deadline: the read did not happen, the request is still readable, and
+                // `read_to_end` would have retried it. Foundry runs this server inside
+                // its control plane, which takes signals for its children, so not
+                // retrying would drop a sound request on an unrelated timer.
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Write one chunk of the answer, waiting at most what the answer has left.
@@ -374,14 +385,23 @@ impl Deadline {
     /// the server logs about a request it gave up has to name the answer that was not read,
     /// or the slot it was holding looks like one that leaked.
     fn write(&self, stream: &mut TcpStream, chunk: &[u8]) -> Result<usize> {
-        let left = self.left().with_context(|| self.unread())?;
-        stream.set_write_timeout(Some(left.min(self.io_timeout)))?;
-        match stream.write(chunk) {
-            Ok(count) => Ok(count),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                bail!("{}: {error}", self.unread())
+        loop {
+            let left = self.left().with_context(|| self.unread())?;
+            stream.set_write_timeout(Some(left.min(self.io_timeout)))?;
+            match stream.write(chunk) {
+                Ok(count) => return Ok(count),
+                // The same rule as the read side: a signal that interrupts the wait did
+                // not write anything and did not use up the answer's time, so the piece
+                // is offered again instead of ending the answer half-written - the peer
+                // would otherwise see fewer bytes than the head promised.
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    bail!("{}: {error}", self.unread())
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => Err(error.into()),
         }
     }
 

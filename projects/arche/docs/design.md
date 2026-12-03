@@ -1617,6 +1617,15 @@ token 在读完头之后、读 body 之前判定：未认证的对端不能先�
 `io_timeout` 窗口，因为「你的请求超时了」这条 `400` 是客户端唯一能知道自己为什么被断开的途径。
 `refuse_connection` 那条 `503` 同样按一个期限写，读不走的拒绝不能比一个请求活得更久。
 
+这两个数都没有「0 表示不限制」这一档：0 等待在 socket 上是被拒绝的参数（`set_read_timeout` /
+`set_write_timeout` 回 `InvalidInput`），而 0 时限的请求在读第一个字节之前就已经超时，于是服务端会
+照常启动、照常 `accept`、然后让每个请求都失败，错误文本还指向请求而不是配置。所以
+`validate()` 在启动时拒绝它们（和 `--protect` 的非法分支名同一条规则：不能生效的值不允许看起来
+生效）。被信号打断的读写（`ErrorKind::Interrupted`，EINTR）不当作对端出错：`write_all` /
+`read_to_end` 的语义就是重试，这里的每块读写也重试——Foundry 把 server 嵌在会为自己子进程收信号的
+进程里，不重试就会把一次本来会成功的传输截断在一半，客户端收到的字节少于 `Content-Length` 里承诺
+的，日志里只有一行 `Interrupted system call`。
+
 body 的上限按**请求种类**分级（`arche_server::Body`）：整包 push 一个 bundle 是
 `MAX_BUNDLE_BODY`（128 MiB），一条记录是 `MAX_RECORD_BODY`（32 MiB），一份评论表是
 `MAX_COMMENTS_BODY`（64 MiB）；stdio 的 `BUNDLE` / `COMMENTS` / `PUT` 用同一组上限（`PUT` 由

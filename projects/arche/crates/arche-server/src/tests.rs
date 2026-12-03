@@ -308,6 +308,49 @@ fn a_protected_branch_rule_is_validated_and_named() {
     assert_eq!(nothing.protected_line(), "none");
 }
 
+/// A zero timeout is not "no limit", it is a server that fails every request: the socket
+/// refuses a zero wait (`set_read_timeout` / `set_write_timeout` answer `InvalidInput`, so
+/// the head is never read and even the `400` cannot be written), and a request given no
+/// time at all runs out before its first byte is read. Neither value can take effect, so
+/// both are refused where the protected names are refused - when the server starts, with
+/// an error naming the option, instead of on every request with one blaming the request.
+#[test]
+fn a_timeout_that_cannot_take_effect_is_refused() {
+    ServerOptions::new("root").validate().unwrap();
+
+    let no_io_wait = ServerOptions::new("root").io_timeout(Duration::ZERO);
+    let error = format!("{:#}", no_io_wait.validate().unwrap_err());
+    assert!(
+        error.contains("io_timeout"),
+        "a zero wait on a read or a write was accepted: {error}"
+    );
+
+    let no_request_time = ServerOptions::new("root").request_timeout(Duration::ZERO);
+    let error = format!("{:#}", no_request_time.validate().unwrap_err());
+    assert!(
+        error.contains("request_timeout"),
+        "a request given no time at all was accepted: {error}"
+    );
+
+    // The startup path asks the same question, so the refusal happens before the listening
+    // line is printed and before the first `accept`: a server that cannot serve a single
+    // request is not one that starts and then blames each request for it.
+    let temp = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let error = format!(
+        "{:#}",
+        crate::http::serve_with_listener(
+            &ServerOptions::new(temp.path()).io_timeout(Duration::ZERO),
+            listener,
+        )
+        .unwrap_err()
+    );
+    assert!(
+        error.contains("io_timeout"),
+        "a server with a zero io_timeout started anyway: {error}"
+    );
+}
+
 /// An answer is bounded by the time of the request it answers, like the request itself:
 /// a peer that reads a byte inside every write window never trips the per-write timeout,
 /// so without that bound a `GET` of one large record would take as long as the peer chose
