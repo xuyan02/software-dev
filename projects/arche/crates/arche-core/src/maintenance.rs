@@ -23,9 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::protocol::valid_record_path;
-use crate::util::{
-    FileLock, lock_file, lock_file_shared, try_lock_file, unique_session_id, write_atomic,
-};
+use crate::util::{FileLock, Lease, lock_file, lock_file_shared, unique_session_id, write_atomic};
 
 /// Name prefix of the staging areas a client fetch creates under `incoming/`.
 ///
@@ -145,7 +143,7 @@ fn incoming_lease_path(dir: &Path, id: &str) -> Result<PathBuf> {
 ///
 /// `prefix` is one of [`SESSION_PREFIXES`], because that is what [`sweep`] looks for
 /// when a session leaves an area behind.
-pub(crate) fn lease_session(dir: &Path, prefix: &str) -> Result<(String, FileLock)> {
+pub(crate) fn lease_session(dir: &Path, prefix: &str) -> Result<(String, Lease)> {
     for _ in 0..INCOMING_NAME_ATTEMPTS {
         let id = unique_session_id(prefix);
         if let Some(lease) = try_lease(dir, &id)? {
@@ -161,14 +159,21 @@ pub(crate) fn lease_session(dir: &Path, prefix: &str) -> Result<(String, FileLoc
 /// Take the lease of `id` and create its area, if no other session holds it.
 ///
 /// This is the one step [`lease_session`] tries names with, and what the test of
-/// that name check uses; ['sweep'] takes leases the same way.
+/// that name check uses; [`sweep`] collects a lease of the same kind.
 ///
 /// The lease is taken before the area is created, so an area never exists without
 /// an owner: a sweep that finds one can rely on its lease. The other order would
 /// let a sweep take the lease between the two steps and then remove a live
 /// session's area.
-pub(crate) fn try_lease(dir: &Path, id: &str) -> Result<Option<FileLock>> {
-    let Some(lease) = try_lock_file(&incoming_lease_path(dir, id)?)? else {
+///
+/// The name of the lease appears only once its lock is held
+/// ([`crate::util::Lease::take`]): the two steps the other order would take apart -
+/// the name being there and the session holding it - are one, so a sweep that runs
+/// while a session is opening its area is told that the session is there. Taking
+/// the name and creating the area stay two steps, because only the lease says who
+/// owns the area: an area whose lease is free is what [`sweep`] collects.
+pub(crate) fn try_lease(dir: &Path, id: &str) -> Result<Option<Lease>> {
+    let Some(lease) = Lease::take(&incoming_lease_path(dir, id)?, &dir.join("tmp"))? else {
         return Ok(None);
     };
     fs::create_dir_all(incoming_path(dir, id)?)?;
@@ -186,23 +191,28 @@ pub(crate) fn try_lease(dir: &Path, id: &str) -> Result<Option<FileLock>> {
 /// server push session) and leases it ([`lease_session`]), so an area of that kind
 /// whose lease is free has no owner left and is garbage.
 ///
-/// Both the area and its lease are collected, by the same rule: the two are ordered
-/// (the lease is taken before the area is created, and the area is removed before
-/// the lease goes), so a process killed inside either window leaves one of them
-/// without the other. A sweep that only looked at areas would leave a lease whose
-/// area is already gone in place for the life of the repository.
-pub(crate) fn sweep(dir: &Path) -> Result<usize> {
+/// Both the area and its lease are collected, as one step: a lease's name appears
+/// only while its holder is there ([`crate::util::Lease`]), so an area whose lease
+/// nobody holds has no owner left, and [`crate::util::Lease::collect`] removes the
+/// area and the name together. Collecting is best effort, like every collection of
+/// a leftover - what cannot be removed is left for the next sweep, and that is not
+/// a failure of the pass that looked - and the answer is what this pass collected.
+pub(crate) fn sweep(dir: &Path) -> usize {
     let root = dir.join("incoming");
     if !root.is_dir() {
-        return Ok(0);
+        return 0;
     }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return 0;
+    };
     let mut removed = 0;
     // An area and its lease are two entries of the directory, so the pair is
     // handled once: whichever of the two is met first collects both.
     let mut seen = std::collections::HashSet::new();
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -233,32 +243,21 @@ pub(crate) fn sweep(dir: &Path) -> Result<usize> {
         if !seen.insert(id.to_owned()) {
             continue;
         }
-        let lease = incoming_lease_path(dir, id)?;
-        // A free lease means the process that took it is gone. Taking it also keeps
-        // a second sweep out of what this one is removing.
-        let Some(_lease) = try_lock_file(&lease)? else {
+        let Ok(lease) = incoming_lease_path(dir, id) else {
             continue;
         };
-        // An area is given up by its transfer only after it has released the lease,
-        // so one that disappears from here was already being removed; the same holds
-        // for the lease of an area that is already gone.
-        match fs::remove_dir_all(&area) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("remove {}", area.display()));
-            }
+        // A free lease means the process that took it is gone; the area and the
+        // name go together, and a second sweep cannot meet either of them halfway.
+        let collected = Lease::collect(&lease, &dir.join("tmp"), || {
+            // An area is given up by its transfer only after it has released the
+            // lease, so one that disappears from here was already being removed.
+            let _ = fs::remove_dir_all(&area);
+        });
+        if collected {
+            removed += 1;
         }
-        match fs::remove_file(&lease) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("remove {}", lease.display()));
-            }
-        }
-        removed += 1;
     }
-    Ok(removed)
+    removed
 }
 
 /// Write one record into the staging area `id`.
@@ -297,4 +296,101 @@ pub(crate) fn discard(dir: &Path, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::util::LeaseState;
+
+    /// A sweep that runs while a session is opening its area is told the session is there:
+    /// the name of a lease and the lock that stands for its holder are published as one step
+    /// ([`crate::util::Lease::take`]), so a sweep can never meet the name of a live session in
+    /// the window between its appearance and its holder - the window in which it would
+    /// collect the area of a session that is still writing into it.
+    #[test]
+    fn a_sweep_never_collects_the_area_of_a_live_session() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+        let rounds = 400;
+        let barrier = Arc::new(Barrier::new(2));
+        let sweeper = {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..rounds {
+                    sweep(&dir);
+                }
+            })
+        };
+        barrier.wait();
+        for _ in 0..rounds {
+            let id = unique_session_id(TRANSFER_SESSION_PREFIX);
+            let lease = try_lease(&dir, &id)
+                .unwrap()
+                .expect("a name of this process's own was not leased");
+            let name = incoming_lease_path(&dir, &id).unwrap();
+            assert_eq!(
+                Lease::state(&name),
+                LeaseState::Held,
+                "a sweep was told the holder of a live session was gone"
+            );
+            assert!(
+                name.is_file(),
+                "the lease of a live session was collected while it was being taken"
+            );
+            assert!(
+                incoming_path(&dir, &id).unwrap().is_dir(),
+                "a sweep collected the area of a live session"
+            );
+            drop(lease);
+        }
+        sweeper.join().unwrap();
+    }
+
+    /// The area a session left and the lease next to it are collected together: a kill leaves
+    /// one without the other, and neither is what a sweep may leave behind for the life of
+    /// the repository.
+    #[test]
+    fn the_area_and_lease_of_a_session_that_is_gone_are_collected_as_one() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().to_path_buf();
+
+        // Killed: the name is there and the kernel gave the lock back with the process, and
+        // the area it was staging into stays.
+        let killed = unique_session_id(PUSH_SESSION_PREFIX);
+        drop(
+            try_lease(&dir, &killed)
+                .unwrap()
+                .expect("a fresh name was not leased"),
+        );
+        assert_eq!(
+            sweep(&dir),
+            1,
+            "the area of a killed session was not collected"
+        );
+        assert!(!incoming_path(&dir, &killed).unwrap().exists());
+        assert!(!incoming_lease_path(&dir, &killed).unwrap().exists());
+
+        // A session that is still running keeps its area, and the name is left exactly as it
+        // is; it goes when the session does.
+        let running = unique_session_id(PUSH_SESSION_PREFIX);
+        let lease = try_lease(&dir, &running)
+            .unwrap()
+            .expect("a fresh name was not leased");
+        assert_eq!(sweep(&dir), 0, "a sweep collected a live session");
+        assert!(incoming_path(&dir, &running).unwrap().is_dir());
+        assert_eq!(
+            Lease::state(&incoming_lease_path(&dir, &running).unwrap()),
+            LeaseState::Held
+        );
+        drop(lease);
+        assert_eq!(sweep(&dir), 1);
+        assert!(!incoming_path(&dir, &running).unwrap().exists());
+    }
 }

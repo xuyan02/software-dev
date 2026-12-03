@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use arche_core::pack::PackKind;
 use arche_core::protocol::valid_record_path;
 use arche_core::repo::TRANSFER_SESSION_PREFIX;
-use arche_core::util::FileLock;
+use arche_core::util::{FileLock, Lease};
 use arche_core::{CommitHash, Repository};
 
 pub(crate) struct FetchTransfer {
@@ -108,7 +108,7 @@ pub(crate) struct FetchStaging<'a> {
     /// Held for as long as the transfer runs: it is what tells a sweep that this
     /// area still has an owner. Dropping it hands the area over to
     /// [`Repository::sweep_incoming`], the way a killed process does.
-    lease: Option<FileLock>,
+    lease: Option<Lease>,
 }
 
 impl<'a> FetchStaging<'a> {
@@ -119,7 +119,7 @@ impl<'a> FetchStaging<'a> {
         // remove them itself, so every transfer first reclaims the areas of the
         // transfers that are gone. A transfer still running keeps its lease, so
         // its area is not touched.
-        repo.sweep_incoming()?;
+        repo.sweep_incoming();
         // The name is leased, not chosen: two transfers in one process can read
         // the same clock tick, and one of them waiting on the other's lease would
         // hold the lock the caller took to get here for the whole transfer.

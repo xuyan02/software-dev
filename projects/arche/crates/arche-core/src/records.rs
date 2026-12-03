@@ -67,8 +67,8 @@
 //! number of readers take at the same time. Two readers probing together get the same
 //! answer, and neither of them is taken for an operation by the other - which is what the
 //! exclusive side would make of them, on the very lock the writers hold. A lease file also
-//! only gets its name once the lock is there ([`crate::util::lock_new_file`]), so a lease
-//! file is never found half-made.
+//! only gets its name once the lock is there ([`crate::util::Lease`]), so a lease file is
+//! never found half-made.
 //!
 //! Several operations run at the same time and each has its own lease, which is why no
 //! operation waits for a reader's probe: the file a reader looks at belongs to one
@@ -94,15 +94,14 @@
 //! The step is taken under a lock file of its own, and the file is published whole
 //! ([`crate::util::write_atomic`]), so a reader sees the old numbers or the new ones.
 
-use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
-use crate::util::{FileLock, lock_file, lock_new_file, unique_session_id, write_atomic};
+use crate::util::{Lease, LeaseState, lock_file, unique_session_id, write_atomic};
 
 /// The file that counts the changes to the record set of the same directory.
 const VERSION_FILE: &str = "records.version";
@@ -113,6 +112,10 @@ const VERSION_LOCK: &str = "records.lock";
 /// The directory of the leases operations hold while they change the record set: one file
 /// per operation, named after the operation and held exclusively by it.
 const LEASES_DIR: &str = "records.leases";
+
+/// The name an operation's lease carries. It is also what tells a lease from anything else
+/// that ends up in [`LEASES_DIR`] - the lock that serialises the names of its leases.
+const LEASE_PREFIX: &str = "pass-";
 
 /// The one lease file an earlier version kept, shared by every operation of a record set.
 /// This version reads nothing from it and holds nothing on it: all that is left of it is the
@@ -499,35 +502,32 @@ impl Drop for InFlight<'_> {
 /// the leases are only sound together.
 #[derive(Debug)]
 struct Pass {
-    path: PathBuf,
-    /// The lease itself; dropping it releases the lock the name stands for.
-    _lease: FileLock,
+    /// The lease itself: dropping it removes the name and releases the lock the name stands
+    /// for ([`crate::util::Lease`]).
+    _lease: Lease,
 }
 
 impl Pass {
     /// Take the lease of an operation that is about to change the record set of `dir`.
     ///
     /// The name carries the operation - pid, clock and a counter, so no two operations of
-    /// this process share one - and appears only once the lock is held
-    /// ([`lock_new_file`]), so a reader that finds a lease file is looking at a file whose
-    /// operation holds it, or at one whose operation is gone, never at one in between.
-    /// Leases an operation killed before it counted itself left behind are collected here:
-    /// no count names them, so no [`clear`] would ever reach them.
+    /// this process share one - and appears only once the lock is held, so a reader that
+    /// finds a lease file is looking at a file whose operation holds it, or at one whose
+    /// operation is gone, never at one in between ([`crate::util::Lease::take`]). Leases an
+    /// operation killed before it counted itself left behind are collected here: no count
+    /// names them, so no [`clear`] would ever reach them.
     fn begin(dir: &Path) -> Result<Self> {
         sweep_leases(dir);
-        let path = leases_dir(dir).join(unique_session_id("pass-"));
-        Ok(Self {
-            _lease: lock_new_file(&path, &dir.join("tmp"))?,
-            path,
-        })
-    }
-}
-
-impl Drop for Pass {
-    fn drop(&mut self) {
-        // The name goes while the lock is still held - the field after this one - so no
-        // reader is handed a lease whose operation has just released it.
-        let _ = std::fs::remove_file(&self.path);
+        let path = leases_dir(dir).join(unique_session_id(LEASE_PREFIX));
+        let Some(lease) = Lease::take(&path, &dir.join("tmp"))? else {
+            // The name is this process's own, so another holder on it is no name of this
+            // operation: an operation without a lease may not count itself as running.
+            bail!(
+                "could not lease a record set change under {}",
+                leases_dir(dir).display()
+            );
+        };
+        Ok(Self { _lease: lease })
     }
 }
 
@@ -561,10 +561,10 @@ fn settle(dir: &Path) -> bool {
     match probe(dir) {
         // An operation is here, or the count cannot be told from one that is: either way the
         // record set is not one to keep an answer for. Only a recomputed listing is lost by
-        // the second, and a lease that cannot be probed is one no writer can take either, so
-        // nothing can change the record set while that lasts.
-        Lease::Held | Lease::Unknown => false,
-        Lease::Gone => clear(dir),
+        // the second, and a lease that cannot be probed is one no holder could take either,
+        // so nothing can change the record set while that lasts.
+        LeaseState::Held | LeaseState::Unknown => false,
+        LeaseState::Free => clear(dir),
     }
 }
 
@@ -579,7 +579,7 @@ fn clear(dir: &Path) -> bool {
     if current.moving == 0 {
         return true;
     }
-    if !matches!(probe(dir), Lease::Gone) {
+    if !matches!(probe(dir), LeaseState::Free) {
         return false;
     }
     // Best effort: a count that cannot be cleared is cleared by the next reader that finds
@@ -599,80 +599,46 @@ fn clear(dir: &Path) -> bool {
     true
 }
 
-/// What the leases of the record set of `dir` say about the operations the version counts.
-enum Lease {
-    /// An operation holds one: the record set is changing.
-    Held,
-    /// Nobody holds one: the count names an operation that is gone.
-    Gone,
-    /// One cannot be probed, so the count cannot be told from a live one.
-    Unknown,
-}
-
-/// What one lease file says about the operation that made it.
-enum Held {
-    /// Its operation holds it: that operation is running.
-    Held,
-    /// Nobody holds it: the operation that made it is gone.
-    Free,
-    /// It cannot be probed, so it says neither.
-    Unknown,
-}
-
 /// Probe the leases of the record set of `dir`, without keeping anybody out.
 ///
-/// The question is "is anybody there", so the answer must not be taken with the side the
-/// operations hold: a lease is held *exclusively* by the operation that made it, and the
-/// *shared* side is what a reader takes - any number of readers take it on the same lease at
-/// the same time, so two of them never read each other's probe as an operation, and a probe
-/// is refused at once by a live operation's lock instead of waiting for it.
-fn probe(dir: &Path) -> Lease {
+/// An operation holds its lease exclusively, so the shared side is what a reader asks with
+/// ([`crate::util::Lease::state`]): any number of readers take it on the same lease at the
+/// same time, so two of them never read each other's probe as an operation, and a probe is
+/// refused at once by a live operation's lock instead of waiting for it.
+fn probe(dir: &Path) -> LeaseState {
     let entries = match std::fs::read_dir(leases_dir(dir)) {
         Ok(entries) => entries,
         // No lease directory means no operation ever took a lease here, and certainly none
         // holds one now.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Lease::Gone,
-        Err(_) => return Lease::Unknown,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LeaseState::Free,
+        Err(_) => return LeaseState::Unknown,
     };
     for entry in entries {
         let Ok(entry) = entry else {
-            return Lease::Unknown;
+            return LeaseState::Unknown;
         };
+        // A lease is a file named after the operation that made it; anything else in the
+        // directory is not one this version made, and says nothing about the operations the
+        // count names.
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(LEASE_PREFIX) {
+            continue;
+        }
         match entry.file_type() {
-            // A lease is a file; anything else in the directory is not one this version made,
-            // and says nothing about the operations the count names.
             Ok(file_type) if !file_type.is_file() => continue,
             Ok(_) => {}
-            Err(_) => return Lease::Unknown,
+            Err(_) => return LeaseState::Unknown,
         }
-        match hold(&entry.path()) {
-            Held::Held => return Lease::Held,
-            Held::Free => {}
-            Held::Unknown => return Lease::Unknown,
+        match Lease::state(&entry.path()) {
+            LeaseState::Held => return LeaseState::Held,
+            LeaseState::Free => {}
+            LeaseState::Unknown => return LeaseState::Unknown,
         }
     }
-    Lease::Gone
-}
-
-/// Ask one lease file whether its operation still holds it.
-fn hold(path: &Path) -> Held {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        // The operation ended between the directory read and this open: its lease is gone
-        // with it, which is the answer this would have got anyway.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Held::Free,
-        Err(_) => return Held::Unknown,
-    };
-    match file.try_lock_shared() {
-        // Nobody holds it exclusively: the operation that made this lease is gone. The shared
-        // lock is given back on the way out, and kept nobody out while it was held.
-        Ok(()) => Held::Free,
-        Err(TryLockError::WouldBlock) => Held::Held,
-        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Held::Free
-        }
-        Err(TryLockError::Error(_)) => Held::Unknown,
-    }
+    LeaseState::Free
 }
 
 /// Remove the leases of operations that are gone.
@@ -680,20 +646,22 @@ fn hold(path: &Path) -> Held {
 /// An operation removes its own name when it ends ([`Pass`]), and [`clear`] removes the ones
 /// its count named, so this is what collects the lease of an operation that was killed
 /// before it counted itself: no count names it, so no reader's [`clear`] would ever reach
-/// it, and without this a repository would keep one file per such kill for its life. A
-/// lease's name appears only under its holder's exclusive lock ([`lock_new_file`]), so one
-/// this finds free has nobody behind it.
+/// it, and without this a repository would keep one file per such kill for its life.
 fn sweep_leases(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(leases_dir(dir)) else {
         return;
     };
-    // Best effort: a lease that is held is an operation running, and one that cannot be
-    // probed or removed is left for the next sweep, which costs a reader only one probe.
     for entry in entries.flatten() {
-        let path = entry.path();
-        if matches!(hold(&path), Held::Free) {
-            let _ = std::fs::remove_file(&path);
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(LEASE_PREFIX) {
+            continue;
         }
+        // Best effort: a lease that is held is an operation running, and one that cannot be
+        // asked about or removed is left for the next sweep, which costs a reader one probe.
+        Lease::collect(&entry.path(), &dir.join("tmp"), || {});
     }
 }
 
@@ -731,19 +699,29 @@ mod tests {
 
     use super::*;
 
-    /// The leases one record set holds: the files of the operations changing it.
+    /// The leases one record set holds: the names of the operations changing it.
     fn leases(dir: &Path) -> Vec<PathBuf> {
-        match std::fs::read_dir(leases_dir(dir)) {
-            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
-            Err(_) => Vec::new(),
-        }
+        let Ok(entries) = std::fs::read_dir(leases_dir(dir)) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(LEASE_PREFIX))
+            })
+            .collect()
     }
 
     /// The lease a killed operation leaves behind: its name is there and the kernel gave the
-    /// lock back with the process, so nothing holds it.
+    /// lock back with the process, so nothing holds it. A name is published only under its
+    /// holder's lock ([`Lease::take`]), which is why a kill is what an unheld name means.
     fn killed_lease(dir: &Path) {
-        let path = leases_dir(dir).join(unique_session_id("pass-"));
-        drop(lock_new_file(&path, &dir.join("tmp")).unwrap());
+        std::fs::create_dir_all(leases_dir(dir)).unwrap();
+        let path = leases_dir(dir).join(unique_session_id(LEASE_PREFIX));
+        std::fs::write(&path, b"").unwrap();
     }
 
     /// The version counts changes and never goes back: a listing cached for one

@@ -2270,7 +2270,7 @@ fn a_staging_area_of_a_push_session_is_collected_when_its_owner_is_gone() {
     let (running, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
     repo.stage_incoming(&running, &relative, b"symbol").unwrap();
 
-    assert_eq!(repo.sweep_incoming().unwrap(), 1);
+    assert_eq!(repo.sweep_incoming(), 1);
     assert!(!repo.incoming_path(&abandoned).unwrap().exists());
     assert!(
         !repo

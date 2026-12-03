@@ -47,7 +47,7 @@ use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::SourceSpan;
 use crate::store::{CommitStore, LooseObjectStore, Store};
 use crate::symbol::SymbolStore;
-use crate::util::{FileLock, list_files, lock_file, lock_path, write_atomic};
+use crate::util::{FileLock, Lease, list_files, lock_file, lock_path, write_atomic};
 
 /// The kind of session a staging area in `incoming/` belongs to.
 ///
@@ -1845,13 +1845,18 @@ impl Repository {
     ///
     /// See [`crate::maintenance::lease_session`] for the lease that says the name is
     /// free and that the area still has an owner.
-    pub fn lease_incoming_session(&self, prefix: &str) -> Result<(String, FileLock)> {
+    pub fn lease_incoming_session(&self, prefix: &str) -> Result<(String, Lease)> {
         crate::maintenance::lease_session(&self.dir, prefix)
     }
 
     /// Remove the staging areas, and the leases left over from them, that a session
     /// with no owner left behind.
-    pub fn sweep_incoming(&self) -> Result<usize> {
+    ///
+    /// Collecting a leftover is best effort ([`crate::util::Lease::collect`]): what
+    /// cannot be removed is left for the next pass, and the answer is what this one
+    /// collected - a repository whose `incoming/` cannot be looked at is one whose
+    /// leftovers stay until it can, not one whose operations fail.
+    pub fn sweep_incoming(&self) -> usize {
         crate::maintenance::sweep(&self.dir)
     }
 
@@ -2984,7 +2989,7 @@ impl Repository {
         // no other path looks at them; a live transfer keeps its lease, so it is
         // not touched here even though it holds no maintenance lock while it waits
         // on the remote.
-        self.sweep_incoming()?;
+        self.sweep_incoming();
         // So are the temporary files a writer was killed while filling - a pack
         // rewrite is the largest file one operation writes. A live writer holds its
         // file, so what is removed here is only what has no writer left.

@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 
 use arche_core::Repository;
 use arche_core::repo::PUSH_SESSION_PREFIX;
-use arche_core::util::FileLock;
+use arche_core::util::Lease;
 
 /// One push session: the staging area a client uploads records into before it
 /// sends the refs that make them reachable.
@@ -27,7 +27,7 @@ pub(crate) struct PushSession {
     area: String,
     /// Held while the session exists; the kernel drops it with the process, which
     /// is what makes the area of a killed server collectable.
-    _lease: FileLock,
+    _lease: Lease,
     /// When the client last addressed the session.
     touched: Instant,
 }

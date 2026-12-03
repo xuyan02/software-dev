@@ -295,41 +295,172 @@ pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
-/// Take the exclusive lock at `path`, whose name appears only once the lock is held.
+/// A name published by its holder, and the lock that says the holder is still there.
 ///
-/// A holder whose file is itself the answer to "is anybody holding this" - a lease another
-/// process may find and probe instead of locking - cannot create the file and then lock
-/// it: between the two steps the name is there and nobody holds it, and a reader asking in
-/// that window is told the holder is gone. Building the file under `tmp_dir` and renaming
-/// it onto `path` closes the window, because the rename is what publishes both the name and
-/// the lock at once. The file is built under the same lock a sweep takes, so a holder that
-/// is killed in between leaves a temporary file [`sweep_temporary`] collects, not a name
-/// that looks held.
-pub fn lock_new_file(path: &Path, tmp_dir: &Path) -> Result<FileLock> {
-    fs::create_dir_all(tmp_dir)
-        .with_context(|| format!("create directory {}", tmp_dir.display()))?;
-    let temporary = unique_tmp_path(tmp_dir, "write");
-    let file = {
-        // Held only while the name is created and locked, so a sweep never sees an
-        // unlocked temporary file that someone is about to take.
-        let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
-        let file = fs::File::create(&temporary)
-            .with_context(|| format!("create temporary file {}", temporary.display()))?;
-        if let Err(error) = file.lock() {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).with_context(|| format!("lock {}", temporary.display()));
+/// Every lease in this crate is one of these: the staging area of a transfer
+/// ([`crate::maintenance`]) and the change of a record set ([`crate::records`]) are held the
+/// same way, so the three rules a lease is made of - the name appears only once the lock is
+/// held, "is anybody there" is asked with the shared side, and a name nobody holds is
+/// collected best effort - each have one place, here.
+///
+/// The name is the answer to "is its holder still there": the lock lives on the file itself,
+/// so the kernel releases it when the holder's process ends, however it ends, and a name
+/// nobody holds is a holder that is gone ([`Lease::state`]). It cannot be created first and
+/// locked afterwards - between those two steps the name is there and nobody holds it, and a
+/// reader asking in that window is told the holder is gone - so it is built under the
+/// directory of the temporary files, locked there, and only then given its name
+/// ([`Lease::take`]).
+#[derive(Debug)]
+pub struct Lease {
+    path: PathBuf,
+    /// The lock the name stands for. Dropped after the name, so no reader is handed a name
+    /// whose lock has just been released.
+    _lock: FileLock,
+}
+
+/// What the name of a lease says about the holder that published it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseState {
+    /// Its holder has it: the name belongs to a live holder.
+    Held,
+    /// Nobody has it: the holder that published the name is gone.
+    Free,
+    /// It cannot be asked - the directory, the file or its lock refused - so neither answer
+    /// can be given.
+    Unknown,
+}
+
+impl Lease {
+    /// Publish the name at `path` and hold it, unless a holder that is still there has it.
+    ///
+    /// The file is built under `tmp_dir` with its lock already on it, and renamed onto
+    /// `path`, so the name and the lock appear as one step. A name a holder that is gone
+    /// left behind is taken over - what is left of it is a name, and replacing it is the
+    /// only thing this does to one. `Ok(None)` is a name another holder has, and one whose
+    /// state cannot be told: publishing over a name somebody may be holding is the failure
+    /// this exists to prevent.
+    ///
+    /// The two steps a taker shares with a collector - "who holds this name" and "publish
+    /// or remove it" - are taken under [`lease_names_lock`], so a name never changes owner
+    /// behind the back of either of them. That lock is held for those two steps only, never
+    /// for as long as a holder lives, so a caller that takes leases while holding a lock of
+    /// its own (the push session registry does) waits for another publication, not for
+    /// another session.
+    pub fn take(path: &Path, tmp_dir: &Path) -> Result<Option<Lease>> {
+        fs::create_dir_all(tmp_dir)
+            .with_context(|| format!("create directory {}", tmp_dir.display()))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create directory {}", parent.display()))?;
         }
-        file
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create directory {}", parent.display()))?;
+        let _names = lock_file(&lease_names_lock(tmp_dir))?;
+        match Self::state(path) {
+            LeaseState::Free => {}
+            LeaseState::Held | LeaseState::Unknown => return Ok(None),
+        }
+        let temporary = unique_tmp_path(tmp_dir, "lease");
+        let file = {
+            // Held only while the name is created and locked, so a sweep of `tmp_dir`
+            // never meets an unlocked temporary file someone is about to take.
+            let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
+            let file = fs::File::create(&temporary)
+                .with_context(|| format!("create temporary file {}", temporary.display()))?;
+            if let Err(error) = file.lock() {
+                let _ = fs::remove_file(&temporary);
+                return Err(error).with_context(|| format!("lock {}", temporary.display()));
+            }
+            file
+        };
+        // The rename publishes the name together with the lock. What it replaces is the name
+        // of a holder that is gone, or nothing at all - the only states a name may be in
+        // here, because the ones it may not be in were answered above.
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("publish the lease {}", path.display()));
+        }
+        Ok(Some(Lease {
+            path: path.to_path_buf(),
+            _lock: FileLock { file },
+        }))
     }
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("lock {}", path.display()));
+
+    /// What the name at `path` says about the holder that published it, without keeping
+    /// anybody out.
+    ///
+    /// The question is "is anybody there", so it is asked with the *shared* side, while
+    /// every holder takes its lease *exclusively*: any number of askers take the shared side
+    /// of one lease at the same time, so two of them never read each other's ask as a
+    /// holder, and a live holder's lock refuses the question at once instead of making the
+    /// asker wait for the holder to finish.
+    pub fn state(path: &Path) -> LeaseState {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            // A name that is not there is one nobody published, or one whose holder already
+            // took it down: either way there is nobody behind it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LeaseState::Free,
+            Err(_) => return LeaseState::Unknown,
+        };
+        match file.try_lock_shared() {
+            // Nobody holds it exclusively: the holder that published this name is gone. The
+            // shared lock is given back on the way out and kept nobody out while it was
+            // held.
+            Ok(()) => LeaseState::Free,
+            Err(TryLockError::WouldBlock) => LeaseState::Held,
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                LeaseState::Free
+            }
+            Err(TryLockError::Error(_)) => LeaseState::Unknown,
+        }
     }
-    Ok(FileLock { file })
+
+    /// Remove the name at `path` if its holder is gone, and what that holder left behind.
+    ///
+    /// `leftovers` runs while the name is known to have no holder and no other holder of a
+    /// lease of the same repository can publish or collect a name, so the name of a lease and
+    /// the thing it protects are collected as one step - never one without the other, and
+    /// never out from under a holder that published its name in between.
+    ///
+    /// Best effort, like every collection of a leftover: a directory or a name that cannot be
+    /// asked about or removed is left for the next pass, and nothing is reported - a leftover
+    /// that was not collected is not a failure of the operation that looked. The answer is
+    /// whether this call found the holder gone.
+    pub fn collect(path: &Path, tmp_dir: &Path, leftovers: impl FnOnce()) -> bool {
+        let Ok(_names) = lock_file(&lease_names_lock(tmp_dir)) else {
+            return false;
+        };
+        if !matches!(Self::state(path), LeaseState::Free) {
+            return false;
+        }
+        leftovers();
+        // A name that cannot be removed is one the next pass collects; what it protected is
+        // already gone, and that is what this call was for.
+        let _ = fs::remove_file(path);
+        true
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The name goes while the lock is still held - the field after this one - so no
+        // reader is handed a name whose lock is being released. No taker can be publishing
+        // the same name here: one only takes over a name whose holder is gone, and this
+        // holder is still there until after this removal.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The lock that serialises publishing and collecting the leases of one repository.
+///
+/// Publishing a name is a look followed by a rename and collecting one a look followed by a
+/// removal, so the two have to be one step with respect to each other: a collector must not
+/// remove the name a holder published after its look, and a holder must not take over a name
+/// a collector is removing. Both take this lock for their two steps. It is a lock of its own
+/// rather than one of the leases, because "nobody holds it" is exactly the state in which
+/// there is no lease to exclude anybody with - and it lives under the temporary directory,
+/// the one directory of the repository whose names answer for nothing
+/// ([`sweep_temporary`] removes only the files a writer was building).
+fn lease_names_lock(tmp_dir: &Path) -> PathBuf {
+    tmp_dir.join("leases.lock")
 }
 
 /// Open the lock file at `path`, creating it and its directory if needed.
@@ -424,14 +555,79 @@ mod tests {
     fn a_name_published_with_its_lock_is_held_from_the_start() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("leases").join("pass-1");
-        let held = lock_new_file(&path, &temp.path().join("tmp")).unwrap();
+        let held = Lease::take(&path, &temp.path().join("tmp"))
+            .unwrap()
+            .expect("the name was free");
         assert!(path.is_file(), "the name was not published");
-        assert!(
-            try_lock_file(&path).unwrap().is_none(),
+        assert_eq!(
+            Lease::state(&path),
+            LeaseState::Held,
             "the name was published without its lock"
         );
         drop(held);
-        assert!(try_lock_file(&path).unwrap().is_some());
+        assert_eq!(Lease::state(&path), LeaseState::Free);
+    }
+
+    /// A name a holder that is gone left behind is taken over, and one a live holder has is
+    /// left exactly as it is: taking a name over is what publishes _and_ holds it, so the
+    /// holder of a name never loses it to another one.
+    #[test]
+    fn a_name_is_taken_over_only_when_its_holder_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("leases").join("pass-1");
+        let tmp = temp.path().join("tmp");
+
+        let held = Lease::take(&path, &tmp)
+            .unwrap()
+            .expect("the name was free");
+        assert!(
+            Lease::take(&path, &tmp).unwrap().is_none(),
+            "the name of a live holder was handed out again"
+        );
+        assert_eq!(Lease::state(&path), LeaseState::Held);
+        drop(held);
+
+        // Killed: the name is there and the kernel gave the lock back with the process.
+        assert_eq!(Lease::state(&path), LeaseState::Free);
+        let taken_over = Lease::take(&path, &tmp)
+            .unwrap()
+            .expect("the name of a holder that is gone was not taken over");
+        assert_eq!(Lease::state(&path), LeaseState::Held);
+        drop(taken_over);
+    }
+
+    /// A name nobody holds is collected together with what its holder left, and one a live
+    /// holder has is never collected: "the lock is free" is the whole answer, so a collector
+    /// cannot mistake a running holder for a killed one.
+    #[test]
+    fn the_leftovers_of_a_holder_that_is_gone_are_collected_as_one() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("leases").join("pass-1");
+        let tmp = temp.path().join("tmp");
+        let leftovers = temp.path().join("area");
+        fs::create_dir_all(&leftovers).unwrap();
+
+        let held = Lease::take(&path, &tmp)
+            .unwrap()
+            .expect("the name was free");
+        assert!(
+            !Lease::collect(&path, &tmp, || {
+                panic!("a name a live holder has was collected")
+            }),
+            "the name of a live holder was collected"
+        );
+        assert!(path.is_file(), "collecting took the name of a live holder");
+        drop(held);
+
+        let collected = Lease::collect(&path, &tmp, || {
+            fs::remove_dir_all(&leftovers).unwrap();
+        });
+        assert!(
+            collected,
+            "the name of a holder that is gone was not collected"
+        );
+        assert!(!path.exists(), "the name outlived its collection");
+        assert!(!leftovers.exists(), "the leftovers outlived their lease");
     }
 
     /// Two locks taken through separate handles exclude each other, so handles
