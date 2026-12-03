@@ -45,6 +45,10 @@ pub(crate) enum Body {
     /// One push: a whole bundle of records, or the ref lines of a push whose records
     /// arrived one at a time.
     Bundle,
+    /// One record set, uploaded as a pack of its own rather than inside a bundle: a push
+    /// that carries its records one at a time sends the pack it prepared this way
+    /// ([`Body::of_a_record_write`], design.md §12.8).
+    Pack,
     /// One record, staged for a push that is completed by a later request.
     Record,
     /// One comment store, exported or imported whole.
@@ -56,6 +60,9 @@ impl Body {
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Bundle => MAX_BUNDLE_BODY,
+            // A pack is one record set, which is what a bundle carries as well: see
+            // [`Self::of_a_record_write`].
+            Self::Pack => MAX_BUNDLE_BODY,
             Self::Record => MAX_RECORD_BODY,
             Self::Comments => MAX_COMMENTS_BODY,
         }
@@ -77,16 +84,41 @@ impl Body {
         match (method, relative) {
             ("POST", "push") | ("PUT", "refs") => Self::Bundle,
             ("PUT", "comments") => Self::Comments,
+            ("PUT", relative) => match relative.strip_prefix("files/") {
+                Some(relative) => Self::of_a_record_write(relative),
+                None => Self::Record,
+            },
+            _ => Self::Record,
+        }
+    }
+
+    /// What a write of `files/<relative>` carries, which is what decides its bound.
+    ///
+    /// Most of what a push stages is one record: an object, a symbol or a commit is read,
+    /// checked against the hash it is named by, and moved, so one file's worth of bytes is
+    /// the whole of it ([`MAX_RECORD_BODY`]) - and the line a client writes such a record
+    /// with is the same on both transports, so both ask this.
+    ///
+    /// A pack is not one of them: it is one record set, the same thing a bundle carries as a
+    /// pack record, so the bytes uploaded here are a repository's worth and not a file's
+    /// ([`MAX_BUNDLE_BODY`]). Both ways of bringing the records of one push are then bounded
+    /// by one number - design.md §12.8 names them as the two ways to send a pack - and a
+    /// repository whose packs grew past a single record's bound can still be pushed to by a
+    /// client that uploads its records one at a time.
+    pub(crate) fn of_a_record_write(relative: &str) -> Self {
+        match relative.strip_prefix("packs/") {
+            Some(name) if !name.contains('/') && name.ends_with(".pack") => Self::Pack,
             _ => Self::Record,
         }
     }
 }
 
 /// Most a whole push may declare: the records of one bundle, or the ref lines that
-/// publish records uploaded one at a time.
+/// publish records uploaded one at a time. A pack a push uploads on its own is a record set
+/// as well and is bounded by this same number ([`Body::of_a_record_write`]).
 pub(crate) const MAX_BUNDLE_BODY: usize = 128 * 1024 * 1024;
 
-/// Most one record may declare. A record is one object, symbol, commit or pack: it is
+/// Most one record may declare. A record is one object, symbol or commit: it is
 /// read, checked against the hash it is named by, and moved, so it is one file's worth
 /// of bytes and not a repository's.
 pub(crate) const MAX_RECORD_BODY: usize = 32 * 1024 * 1024;
@@ -193,6 +225,41 @@ mod tests {
             "the count was not returned"
         );
         assert!(!second.count(1), "the budget handed out more than it holds");
+    }
+
+    /// A write of a pack and a bundle carry the same thing - one record set - so they declare
+    /// under the same bound, while a record write declares what one record is worth. The judgement
+    /// is the relative path's, not the method's, and both transports ask it
+    /// ([`Body::of_a_record_write`]).
+    #[test]
+    fn a_pack_write_declares_a_record_set_and_a_record_write_one_record() {
+        let pack = "packs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.pack";
+        assert_eq!(Body::of("PUT", &format!("/repo/files/{pack}")), Body::Pack);
+        assert_eq!(
+            Body::of("PUT", &format!("/repo/files/{pack}")).limit(),
+            MAX_BUNDLE_BODY,
+            "a pack was bounded by what one record is worth"
+        );
+        assert_eq!(
+            Body::of_a_record_write(pack).limit(),
+            MAX_BUNDLE_BODY,
+            "the stdio write of a pack declared less than the HTTP one"
+        );
+        let record =
+            "objects/01/23/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            Body::of("PUT", &format!("/repo/files/{record}")),
+            Body::Record
+        );
+        assert_eq!(
+            Body::of_a_record_write(record).limit(),
+            MAX_RECORD_BODY,
+            "one record was bounded by what a record set is worth"
+        );
+        // Nothing that is not a pack file gets a record set's bound: a name that only looks like
+        // one is a record write, and is read as the smallest body there is.
+        assert_eq!(Body::of_a_record_write("packs/notes.txt"), Body::Record);
+        assert_eq!(Body::of_a_record_write("packs/a/b.pack"), Body::Record);
     }
 
     /// A declared length is not a byte: a request that has not read anything holds

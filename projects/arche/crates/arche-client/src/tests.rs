@@ -6,6 +6,8 @@ use anyhow::{Result, bail};
 use arche_core::pack::{PackKind, encode_bundle};
 use arche_core::{CommitHash, Hash32, Repository, SymbolHash};
 
+use crate::local::local_record_exists;
+
 use std::io::Cursor;
 
 /// A branch name is a query value, and `&`, `=`, `#` and `%` are legal in one
@@ -275,6 +277,46 @@ fn a_record_this_transfer_staged_is_not_asked_for_again() {
     assert!(
         !staging.holds("../config").unwrap(),
         "a name outside the record trees was answered as staged"
+    );
+}
+
+/// What a transfer asks before it skips a listed record is whether this repository *serves* it, and
+/// a file that names a record without being it is not one it serves: bytes under a record's name that
+/// are not that record cannot be read, are refused by the history that names them, and are kept by a
+/// collection pass - so the transfer carries the record, and the copy that arrives repairs it
+/// ([`Repository::adopt_record`]). The local transport repairs that state by taking every record it
+/// copies; this is the same answer, asked by a fetch over a network.
+#[test]
+fn a_record_the_repository_cannot_serve_is_not_one_the_transfer_already_has() {
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    let (hash, _) = repo
+        .list_objects()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a repository that made an object holds none");
+    let hex = hash.to_hex();
+    let relative = format!("objects/{}/{}/{hex}", &hex[..2], &hex[2..4]);
+
+    assert!(
+        local_record_exists(&repo, &relative).unwrap(),
+        "a record the repository wrote was answered as one it does not have"
+    );
+
+    // A writer killed halfway, an interrupted copy, a file an older version wrote: bytes under the
+    // object's name that are not the object.
+    std::fs::write(
+        repo.dir().join(&relative),
+        b"DSO2\x01\x00a file that names an object it is not",
+    )
+    .unwrap();
+    assert!(
+        !local_record_exists(&repo, &relative).unwrap(),
+        "a file that names a record it is not was answered as the record"
     );
 }
 

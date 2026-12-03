@@ -45,7 +45,7 @@ use crate::records;
 use crate::refs::StringRefList;
 use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::SourceSpan;
-use crate::store::{CommitStore, LooseObjectStore, Store};
+use crate::store::{CommitStore, LooseObjectStore, Store, check_record_content};
 use crate::symbol::SymbolStore;
 use crate::util::{FileLock, Lease, list_files, lock_file, lock_path, write_atomic};
 
@@ -419,54 +419,6 @@ fn record_path_name(relative: &str) -> Result<(PackKind, Hash32)> {
     let hash = Hash32::from_hex(name)
         .with_context(|| format!("record {relative} is not named after a hash"))?;
     Ok((kind, hash))
-}
-
-/// Check that `bytes` are the record `kind` stores under `hash`.
-///
-/// The record trees are content addressed, so the bytes of a record and the name
-/// it is stored under have to agree. A record can arrive from another end - a
-/// push bundle, a fetch from a server, a stdio transfer - and storing one whose
-/// content its name does not describe replaces whatever this repository already
-/// serves under that name with bytes nothing can read; the name is the only thing
-/// that points at a record, so the damage shows up as "this object cannot be
-/// decoded" with no trace of where it came from.
-///
-/// A pack is the one kind whose file name is not a hash of its current bytes -
-/// appending to a pack keeps its name - so for a pack the check is that it is a
-/// pack at all ([`crate::pack::check_file`]).
-fn check_record_content(kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<()> {
-    match kind {
-        PackKind::Object => {
-            if crate::store::object_record_name(bytes)?.0 != hash {
-                bail!(
-                    "object {} is not the content its name is the hash of",
-                    hash.to_hex()
-                );
-            }
-        }
-        PackKind::Symbol => {
-            let text = std::str::from_utf8(bytes).context("symbol is not UTF-8")?;
-            if SymbolStore::hash(text).0 != hash {
-                bail!(
-                    "symbol {} is not the text its name is the hash of",
-                    hash.to_hex()
-                );
-            }
-        }
-        PackKind::Commit => {
-            if Hash32::sha256(bytes) != hash {
-                bail!(
-                    "commit {} is not the content its name is the hash of",
-                    hash.to_hex()
-                );
-            }
-        }
-        PackKind::Pack => {
-            crate::pack::decode(bytes)
-                .with_context(|| format!("pack {} does not decode", hash.to_hex()))?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether the file at `path` starts with `magic`.

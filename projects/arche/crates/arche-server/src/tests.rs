@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use arche_core::Repository;
+use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
+use arche_core::{CommitHash, Repository};
 
 use crate::answers::{ListingAnswer, ListingRequest, listing_with};
 use crate::options::ServerOptions;
-use crate::push::{MAX_REF_UPDATES, RefUpdates};
+use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
 use crate::session::PushSessions;
 use crate::stdio::{StdioIdentity, run_stdio};
 
@@ -95,6 +96,65 @@ fn a_push_is_as_many_refs_as_the_client_named_and_no_more() {
     assert!(
         too_many.finish().is_err(),
         "a push carried more ref updates than one push may"
+    );
+}
+
+/// How many refs one push may move is one answer for both ways a push can arrive, and the bundle
+/// is held to it twice: where it stops being bytes - so a count the sender chose never becomes an
+/// allocation here - and where every push is committed, which is the one place all four commands
+/// reach.
+#[test]
+fn a_bundle_is_as_many_refs_as_a_push_may_carry_and_no_more() {
+    let mut bundle = PushBundle {
+        records: Vec::new(),
+        refs: Vec::new(),
+    };
+    for _ in 0..=MAX_REF_UPDATES {
+        bundle.refs.push(RefCommand {
+            branch: "main".to_owned(),
+            expected: CommitHash::ZERO,
+            new: CommitHash::ZERO,
+            force: false,
+        });
+    }
+    let error = decode_bundle(&encode_bundle(&bundle))
+        .expect_err("a bundle carrying more refs than a push may was decoded");
+    assert!(
+        format!("{error:#}").contains(&MAX_REF_UPDATES.to_string()),
+        "the bundle was refused for another reason: {error:#}"
+    );
+
+    // The same count on the path the transports build: a push is committed in one place, and a
+    // count neither framing refused is refused there, before any of it is published.
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let token = bundle.refs.remove(0);
+    let updates = bundle
+        .refs
+        .iter()
+        .chain(std::iter::once(&token))
+        .map(|command| {
+            (
+                format!("refs/heads/{}", command.branch),
+                None,
+                command.new,
+                command.force,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), MAX_REF_UPDATES + 1);
+    let push = Push::new(
+        None,
+        updates,
+        "test push",
+        PushPolicy::new(Vec::new(), true),
+    );
+    let error = push
+        .commit(&repo)
+        .expect_err("a push with more refs than one push may was committed");
+    assert!(
+        format!("{error:#}").contains(&MAX_REF_UPDATES.to_string()),
+        "the push was refused for another reason: {error:#}"
     );
 }
 

@@ -18,8 +18,10 @@ use crate::session::PushSession;
 /// here, where both transports read them, and not by the transport that framed them.
 pub(crate) const MAX_REF_LINE: usize = 4096;
 
-/// Most ref updates one push may carry, however it framed them.
-pub(crate) const MAX_REF_UPDATES: usize = 4096;
+/// Most ref updates one push may carry, however it framed them
+/// ([`arche_core::protocol::MAX_REF_UPDATES`]): the bundle path and the ref lines are held to
+/// the one number where the push is committed.
+pub(crate) use arche_core::protocol::MAX_REF_UPDATES;
 
 /// One ref update of a push, as `REFSET` and `PUT refs` carry it.
 pub(crate) type RefUpdate = (String, Option<CommitHash>, CommitHash, bool);
@@ -103,6 +105,14 @@ impl Push {
     /// not make the records it carried reachable either, and which transport decoded the
     /// refs is not part of the rule ([`PushPolicy::check`]).
     pub(crate) fn commit(self, repo: &Repository) -> Result<()> {
+        // How many refs one push may move is one answer for every framing, and this is the one
+        // place a push is committed: the lines a transport read are bounded as it read them
+        // ([`RefUpdates`]) and a bundle's are bounded as it is decoded, but neither transport
+        // decides the rule - a push they let through is refused here, before any of it is
+        // published.
+        if self.updates.len() > MAX_REF_UPDATES {
+            bail!("a push carries more than {MAX_REF_UPDATES} ref updates");
+        }
         self.policy.check(&self.updates)?;
         let result = {
             let _records = repo.write_guard()?;

@@ -1302,25 +1302,25 @@ TechnicalClass/usage#e5f60718
   认领上拿到租约，而 `clone_leftover` 会把一个仍在建立中的 clone 的 `clone.lock` 读成「被 kill 的
   clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
 - 回收一个 `.arche`（被 kill 的 clone 的残留、失败 clone 的收尾、失败初始化的收尾）不是就地
-  `remove_dir_all`：先把整个目录 rename 成 `<workspace>/.arche-taken-back/<pid>-<n>`，再删那一份
-  （`lifecycle::take_the_directory_away`）。rename 是一步，所以 `.arche` 在磁盘上要么完整、要么不存在；
-  删到一半被 kill（一次真实 `.arche` 的 `objects/` 是数千文件，删除耗时以秒计，而 SIGKILL / 容器停止
-  / agentd 空闲 kill 是本设计认定的常态）留下的是 `.arche-taken-back/` 下的一个名字，由下一次
-  `arche init` / `arche clone`（`Initialisation::claim`）或打开仓库（`Repository::open`，在它看
-  `.arche` 之前——被 kill 的删除留下的正是「没有 `.arche`、`.arche-taken-back/` 下有一个名字」，
-  先拒绝这个 root 的入口永远走不到回收）时的 `sweep_taken_back` 回收，所以重跑仍能填完。就地删除会让
-  `.arche` 在整段删除期间处于「`init.lock` 已被删掉、head ref 还在」的中间态——那正是
-  `Occupancy::Damaged`：`Repository::open` 把它当仓库打开，
-  `arche init` / `arche clone` 回 `already exists`，除手工 `rm -rf .arche` 外没有入口能修回来。删除本身
-  仍在目录的 use（独占）下进行（`UseOfADirectory`）：rename 会把目录从正在使用它的命令、正在填它的
-  初始化的脚下拿走，所以这类进程在删除期间一个都不能有。
-- rename 的 `NotFound` 只能有一个含义「树已不在」。它本来有第二个：被移入的 `.arche-taken-back/` 不见了，
-  而那个目录空着的时候正好会被另一个命令的 `sweep_taken_back` 收掉——也就是「刚建出来、还没移进去」的
-  那一小段。这一段由锁关掉，而不是靠重试猜：`take_the_directory_away` 从建出 `.arche-taken-back/` 到
-  rename 完成，一直持有该目录本身的独占锁（`util::lock_a_directory_alone`，等而不是跳过），而
-  `sweep_taken_back` 只在自己能立刻独占该目录时才动手（`try_lock_file_alone`），抢不到就整趟跳过、留给
-  下一趟（best effort）。于是删除期间它要移入的目录一定还在，`NotFound` 只剩「树已经不在了」这一个答案；
-  反过来，搬不动的树是错误——调用方按「什么都没删」处理（残留仍可被重跑填充），绝不会被回答成「已清空」。
+  `remove_dir_all`：先把整个目录 rename 成它所在目录下的一个名字
+  `<workspace>/.arche-taken-back-<pid>-<n>`，再删那一份（`lifecycle::take_the_directory_away`）。
+  rename 是一步，所以 `.arche` 在磁盘上要么完整、要么不存在；删到一半被 kill（一次真实 `.arche` 的
+  `objects/` 是数千文件，删除耗时以秒计，而 SIGKILL / 容器停止 / agentd 空闲 kill 是本设计认定的常态）
+  留下的是 `<workspace>` 下的一个名字，由下一次 `arche init` / `arche clone`（`Initialisation::claim`）
+  或打开仓库（`Repository::open`，在它看 `.arche` 之前——被 kill 的删除留下的正是「没有 `.arche`、
+  旁边有一个这样的名字」，先拒绝这个 root 的入口永远走不到回收）时的 `sweep_taken_back` 回收，所以重跑
+  仍能填完。就地删除会让 `.arche` 在整段删除期间处于「`init.lock` 已被删掉、head ref 还在」的中间态——
+  那正是 `Occupancy::Damaged`：`Repository::open` 把它当仓库打开，`arche init` / `arche clone` 回
+  `already exists`，除手工 `rm -rf .arche` 外没有入口能修回来。删除本身仍在目录的 use（独占）下进行
+  （`UseOfADirectory`）：rename 会把目录从正在使用它的命令、正在填它的初始化的脚下拿走，所以这类进程在
+  删除期间一个都不能有。
+- 这份名字放在 `<workspace>` 里、而不是放在删除自己建出来的一个目录（如 `.arche-taken-back/`）里，是
+  rename 的 `NotFound` 只有一个含义的前提：删除期间第二个成因只能是「被移入的那个目录被别的命令收掉了」，
+  而那样的目录在「刚建出来、还没移进去」时正好是空的，`sweep_taken_back` 把它收掉就让「树还在」的搬移
+  答出与「树已不在」相同的 `NotFound`——一次什么都没搬的删除会告诉调用方「已清空」，残留被留在盘上却被
+  报告成已删除。`<workspace>` 没有这个窗口：`.arche` 在它里面，`rmdir` 只能删空目录，所以 `.arche` 还在
+  时它一定还在，`NotFound` 只剩「树已经不在了」这一个答案，其间没有任何锁、重试或时序假设；反过来，搬不
+  动的树是错误——调用方按「什么都没删」处理（残留仍可被重跑填充），绝不会被回答成「已清空」。
 
 ### 12.2 DSO2
 
@@ -1589,8 +1589,13 @@ token 在读完头之后、读 body 之前判定：未认证的对端不能先�
 
 body 的上限按**请求种类**分级（`arche_server::Body`）：整包 push 一个 bundle 是
 `MAX_BUNDLE_BODY`（128 MiB），一条记录是 `MAX_RECORD_BODY`（32 MiB），一份评论表是
-`MAX_COMMENTS_BODY`（64 MiB）；stdio 的 `BUNDLE` / `COMMENTS` / `PUT` 用同一组上限。一个数管
-所有种类会让「一条记录」花掉整包 push 的预算。这几个上限管的是**一个请求**，进程实际持有的
+`MAX_COMMENTS_BODY`（64 MiB）；stdio 的 `BUNDLE` / `COMMENTS` / `PUT` 用同一组上限（`PUT` 由
+`Body::of_a_record_write` 按相对路径判，两条传输问同一处）。一个数管所有种类会让「一条记录」
+花掉整包 push 的预算。**一个 pack 不是一个档的记录**：`PUT /<repo>/files/packs/<hash>.pack` 承载的是
+一份记录集，与 bundle 里的 pack record 是同一份字节，所以它的档位与 bundle 同源（`Body::Pack` →
+`MAX_BUNDLE_BODY`）——否则 12.8 写下的「逐条记录上传一个 pack」在 pack 大过 32 MiB 的仓库上永远
+不可用，而同一个 pack 走 bundle 能收、走逐条上传被 400，取的方向（`MAX_RESPONSE_BODY` 128 MiB）也
+与它不一致。这几个上限管的是**一个请求**，进程实际持有的
 量由 `MAX_IN_FLIGHT_BODIES`（2 × `MAX_BUNDLE_BODY`）单独限住，而不是
 `max_connections × 每个请求的上限`——那是 128 × 128 MiB ≈ 16 GiB，而 Rust 里分配失败是
 abort，Foundry 嵌进的是承载一切的进程。声明长度先计入这份进程级预算才被读取，超出的请求回
@@ -1673,6 +1678,17 @@ POST /<repo>/push
 一次操作没有写出任何记录就不动版本（例如内容寻址下重存一个已有的对象、一次没匹配到任何对象的
 编辑），算出来的清单因此仍然有效；`RecordChanges` 那种「pass 自己记一次」的独立类型不再需要，
 记账收口在 `write_guard` 这一处。
+
+「这次有没有记录要写」按内容判，而不是按名字在不在：loose 记录直接写在最终名字下，被 kill 的
+写者、被打断的拷贝、旧版本写下的文件都会在名字下留下不是这条记录的字节——而这样的记录读不出来，
+引用它的历史在服务端被拒（`verify_record` 按名字与内容校验），`gc` 也不会收（活记录的名字指着
+它）。所以三个 loose store 的写入口（`store::LooseObjectStore::write_record`、`CommitStore::write`、
+`SymbolStore::intern`）跳过写的条件是「已经存着的字节就是这些字节」（`store::holds_the_record`：
+loose 文件按内容比、pack 按已被整体校验过的记录集索引查），不是「这个名字下有东西」。否则一次本地
+重写会把坏记录当成已有记录跳过，而唯一还能修它的入口只剩下「从另一个仓库传一份过来」。同一个判断
+也是 `Repository::adopt_record`、`publish_incoming`、同机传输的逐条复制，以及一次 fetch 的「这条
+我已经有了」（`local_record_exists`，`fetch.rs` 里那次跳过）用的：名字与内容不符的记录到哪都按
+「没有」处理，本地写、同机传输与网络传输于是对同一条记录给出同一个答案。
 
 只有一次变更还不够：变更计数在整段操作里只动一次，而记录是一条条搬的，所以中间那段时间里
 版本命名的是一个记录集已经不在的状态。所以版本里还有第三个数：这份记录集此刻被几个操作改着。
@@ -1946,8 +1962,10 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 - 「提交一次 push」只有一份实现（`arche_server::Push::commit`）：判定分支保护规则、发布
   staging 区的记录、移动 ref、成功后 repack，都在同一处，四个入口（HTTP `PUT /refs`、
   `POST /push`、stdio `REFSET`、`BUNDLE`）只是把客户端发来的东西解成同一种值、再把结果编码
-  回去。ref 行的判定（跳过不是 ref 行的行、校验分支名、单行长度与一次 push 的 ref 条数上限）
-  也只有一份（`RefUpdates`）。受保护分支的判定是 push 值的一部分（`PushPolicy::check`，在
+  回去。ref 行的判定（跳过不是 ref 行的行、校验分支名、单行长度）也只有一份（`RefUpdates`），而
+  「一次 push 能带多少条 ref」对两种装帧是同一个答案（`protocol::MAX_REF_UPDATES`）：ref 行按它
+  停止读入，bundle 在 `decode_bundle` 里按它拒收（连容量都不分配），`Push::commit`——四个入口共同的
+  那一处——再按它拒绝任何漏过去的 push。受保护分支的判定是 push 值的一部分（`PushPolicy::check`，在
   `Push::commit` 里第一个跑，先于任何记录被发布），两条传输的差别只有「谁在推」这一个输入：
   HTTP 从请求的 bearer token 读，stdio 从启动进程的 `StdioIdentity` 读。所以同一个 ref 更新
   不论从 HTTP 还是 SSH 到达都由同一条规则判定，「HTTP 上是事务、stdio 上不是」或「一种传输

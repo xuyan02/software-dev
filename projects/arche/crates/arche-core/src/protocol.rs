@@ -168,6 +168,16 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// repository. A protocol-level string is what both ends can agree on.
 pub const BRANCH_NOT_FOUND: &str = "branch not found";
 
+/// Most ref updates one push may carry, however it framed them.
+///
+/// A push arrives either as ref lines - HTTP `PUT refs`, stdio `REFSET` - or as the ref commands of
+/// a bundle (`POST /<repo>/push`, stdio `BUNDLE`), and both are the same rule: every ref costs the
+/// receiving side a walk of the history it brings and of the snapshot records that history names,
+/// all of it under `refs.lock`, so how many refs one push may move is one number for both framings
+/// and it lives here, where the decoder of a bundle and the reading of ref lines can be held to the
+/// same one. A count the sender chooses is never a capacity the receiver allocates for.
+pub const MAX_REF_UPDATES: usize = 4096;
+
 /// Most bytes one page of a record listing carries.
 ///
 /// A listing names every record the remote can serve, so how many names it holds

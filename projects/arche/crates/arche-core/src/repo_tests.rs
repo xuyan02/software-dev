@@ -3788,6 +3788,49 @@ fn an_edit_writes_no_record_a_pack_already_holds() {
     );
 }
 
+/// A record the repository holds bytes of that are not that record is not a record it has: the next
+/// save of it writes it again, and that write is the one step that repairs it. Taking the name for
+/// the record instead answers "already stored" about an object nothing can read, a history naming it
+/// refused by the server (`verify_record`), and a collection pass could not collect it - and no
+/// operation in the workspace would put it right.
+#[test]
+fn a_record_the_repository_cannot_serve_is_written_again_by_a_save() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let qname = repo.intern("requirement/story/unservable").unwrap();
+    let object = Object::ObjectList(ObjectList {
+        qname,
+        name: repo.intern("unservable").unwrap(),
+        parent: repo.intern("requirement/story").unwrap(),
+        items: Vec::new(),
+    });
+    let hash = repo.save_object(&object).unwrap();
+    let loose = fanout_path(&repo.dir().join("objects"), hash.0);
+    let record = fs::read(&loose).unwrap();
+    // A writer killed halfway, an interrupted copy, a file an older version wrote: bytes under the
+    // object's name that are not the object.
+    fs::write(&loose, b"DSO2\x01\x00a file that names an object it is not").unwrap();
+    assert!(
+        Object::load(&repo, hash).is_err(),
+        "a file that names an object it is not was read as the object"
+    );
+
+    assert_eq!(
+        repo.save_object(&object).unwrap(),
+        hash,
+        "the object was stored under another name"
+    );
+    assert_eq!(
+        fs::read(&loose).unwrap(),
+        record,
+        "saving the object again left the bytes that name it without being it"
+    );
+    assert!(
+        Object::load(&repo, hash).is_ok(),
+        "the object a save repaired still cannot be read"
+    );
+}
+
 /// An operation that writes no record leaves the version where it was: a listing computed
 /// before it stays the answer, which is what saving a record the repository already has
 /// byte for byte has to cost - nothing.

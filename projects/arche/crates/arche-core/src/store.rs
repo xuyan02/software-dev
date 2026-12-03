@@ -28,12 +28,106 @@ use crate::util::{fanout_path, list_files, write_atomic};
 /// The pack is therefore asked as well - the same judgement
 /// [`Repository::has_record`](crate::object::repo::Repository::has_record) makes, and the
 /// read paths already fall back to the pack the same way.
+///
+/// What it answers is whether the name is taken, and not whether the record under it can be
+/// served: a file that names a record without being it takes the name as well
+/// ([`holds_the_record`] is the judgement of a writer, and [`check_record_content`] the one every
+/// arrival asks).
 pub(crate) fn stored_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     if fanout_path(root, hash).is_file() {
         return Ok(true);
     }
     let base = root.parent().context("record tree has no parent")?;
     crate::pack::contains(base, kind, hash)
+}
+
+/// Check that `bytes` are the record `kind` stores under `hash`.
+///
+/// The record trees are content addressed, so the bytes of a record and the name
+/// it is stored under have to agree. A record can arrive from another end - a
+/// push bundle, a fetch from a server, a stdio transfer - and storing one whose
+/// content its name does not describe replaces whatever this repository already
+/// serves under that name with bytes nothing can read; the name is the only thing
+/// that points at a record, so the damage shows up as "this object cannot be
+/// decoded" with no trace of where it came from.
+///
+/// A pack is the one kind whose file name is not a hash of its current bytes -
+/// appending to a pack keeps its name - so for a pack the check is that it is a
+/// pack at all ([`crate::pack::check_file`]).
+///
+/// It is asked wherever "this repository holds that name" has to be "this repository can serve
+/// that record": by the publication of an arrival ([`crate::repo::Repository::publish_incoming`],
+/// [`crate::repo::Repository::adopt_record`]), by the check a ref update makes of the history it
+/// names ([`crate::repo::Repository::verify_record`]), and by a transfer deciding whether it
+/// already has a record it was told about (the client's `local_record_exists`, which a fetch
+/// over the network asks about every record a listing names).
+pub fn check_record_content(kind: PackKind, hash: Hash32, bytes: &[u8]) -> Result<()> {
+    match kind {
+        PackKind::Object => {
+            if object_record_name(bytes)?.0 != hash {
+                bail!(
+                    "object {} is not the content its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Symbol => {
+            let text = std::str::from_utf8(bytes).context("symbol is not UTF-8")?;
+            if crate::symbol::SymbolStore::hash(text).0 != hash {
+                bail!(
+                    "symbol {} is not the text its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Commit => {
+            if Hash32::sha256(bytes) != hash {
+                bail!(
+                    "commit {} is not the content its name is the hash of",
+                    hash.to_hex()
+                );
+            }
+        }
+        PackKind::Pack => {
+            crate::pack::decode(bytes)
+                .with_context(|| format!("pack {} does not decode", hash.to_hex()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether what the store holds under `hash` is these bytes: the record its name stands for, in
+/// whichever of the two forms the record tree keeps it.
+///
+/// [`stored_record`] answers whether the name is taken, which is all a reader asking "is a record
+/// of that name stored here" needs; a writer that would skip its work on that answer has to ask
+/// more, because a name is taken by whatever file stands on it. A loose file is written under its
+/// final name, so a writer killed halfway, a copy interrupted and a file an older version wrote can
+/// all leave bytes that name a record they are not - and such a record cannot be read, is refused by
+/// the history that names it ([`crate::repo::Repository::verify_record`]), and is kept by a
+/// collection pass, because a live record names it. Writing the record is the one step that puts it
+/// right ([`crate::repo::Repository::adopt_record`] repairs the same state when a checked copy
+/// arrives from another end), so "the name is here" is not what makes a write a no-op: these bytes
+/// are.
+pub(crate) fn holds_the_record(
+    root: &Path,
+    kind: PackKind,
+    hash: Hash32,
+    bytes: &[u8],
+) -> Result<bool> {
+    let path = fanout_path(root, hash);
+    match fs::read(&path) {
+        // The loose file is the record only if it is these bytes.
+        Ok(stored) => Ok(stored == bytes),
+        // A record a pack holds is a record the pack earns: the format of a record set is checked
+        // whole when the pack is published ([`crate::pack::check_file`]), so there is no partly
+        // written file to read here - either the set is in the pack or the name is not held there.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let base = root.parent().context("record tree has no parent")?;
+            crate::pack::contains(base, kind, hash)
+        }
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// Storage for design objects and symbols.
@@ -321,14 +415,16 @@ impl LooseObjectStore {
 
     fn write_record(&self, hash: ObjectHash, bytes: &[u8]) -> Result<()> {
         let path = fanout_path(&self.root, hash.0);
-        // A record is content addressed, so a name the repository already holds - loose or
-        // in a pack - is these bytes: a write of it publishes nothing a listing does not
-        // already name. It is not written again either: what publishing a record the
-        // repository already has would cost is a second fsync of the same bytes, a loose
-        // copy beside the pack it is in, and a change of the version every listing is keyed
-        // on, which is what makes re-saving an unchanged object
+        // A record is content addressed, so a name the repository already holds these bytes under -
+        // loose or in a pack - is a write of nothing: what publishing it would cost is a second fsync
+        // of the same bytes, a loose copy beside the pack it is in, and a change of the version every
+        // listing is keyed on, which is what makes re-saving an unchanged object
         // ([`crate::object::repo::Repository::save_object`]) a no-op here.
-        if stored_record(&self.root, PackKind::Object, hash.0)? {
+        //
+        // The bytes are what is asked, and not the name ([`holds_the_record`]): a file that names
+        // this object without being it is a record this repository cannot serve, and this write is
+        // the one step that repairs it.
+        if holds_the_record(&self.root, PackKind::Object, hash.0, bytes)? {
             return Ok(());
         }
         // A record the store gains is a change of the record set a listing is computed
@@ -462,12 +558,16 @@ impl CommitStore {
         let bytes = commit.encode();
         let hash = CommitHash(Hash32::sha256(&bytes));
         let path = fanout_path(&self.root, hash.0);
-        // A commit is content addressed like every other record: a name the repository
-        // already holds - loose or in a pack - is this commit, and rewriting it would be a
-        // change of the record set that publishes nothing. A commit the store gains is one
-        // a listing has to see, and the operation that writes it records that once for all
-        // of its records ([`crate::records::Operation`]).
-        if !stored_record(&self.root, PackKind::Commit, hash.0)? {
+        // A commit is content addressed like every other record: a name the repository already
+        // holds these bytes under - loose or in a pack - is a write of nothing, and rewriting it
+        // would be a change of the record set that publishes nothing. A commit the store gains is
+        // one a listing has to see, and the operation that writes it records that once for all of
+        // its records ([`crate::records::Operation`]).
+        //
+        // The bytes are what is asked, and not the name ([`holds_the_record`]): a file that names
+        // this commit without being it is a commit no ref update can accept, and this write is the
+        // one step that repairs it.
+        if !holds_the_record(&self.root, PackKind::Commit, hash.0, &bytes)? {
             self.records
                 .writing(|| write_atomic(&path, &bytes, &self.tmp))?;
         }

@@ -47,11 +47,13 @@ impl SymbolStore {
     }
 
     pub fn intern(&self, text: &str) -> Result<SymbolHash> {
-        let hash = self.find(text)?;
-        if !hash.is_zero() {
+        let hash = Self::hash(text);
+        // A name the store already holds this text under is a write of nothing - in its own file or
+        // in a pack - and a name it holds something else under is a symbol no read can serve
+        // ([`crate::store::holds_the_record`]): the text is written there, which is what repairs it.
+        if crate::store::holds_the_record(&self.root, PackKind::Symbol, hash.0, text.as_bytes())? {
             return Ok(hash);
         }
-        let hash = Self::hash(text);
         let path = fanout_path(&self.root, hash.0);
         // The record set gained a name, and the fanout directory it landed in already
         // existed in most cases: the operation this write belongs to records that once for

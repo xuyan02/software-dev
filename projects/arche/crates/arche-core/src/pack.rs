@@ -713,6 +713,16 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<PushBundle> {
     let records = decode(bytes.get(9..pack_end).context("push bundle is truncated")?)?;
     let mut position = pack_end;
     let refs_len = read_u32(bytes, &mut position)? as usize;
+    // How many refs one push may move is one number for every framing
+    // ([`crate::protocol::MAX_REF_UPDATES`]), and it is asked before the count becomes a
+    // capacity: a bundle from a client cannot make this end allocate for refs it is going to
+    // refuse - nor, in the other direction, carry more of them than a push may commit.
+    if refs_len > crate::protocol::MAX_REF_UPDATES {
+        bail!(
+            "push bundle carries {refs_len} ref updates, more than the {} a push may",
+            crate::protocol::MAX_REF_UPDATES
+        );
+    }
     // A ref command carries a length prefix, two hashes and the force flag, so a
     // count the remaining bytes cannot hold is rejected before it becomes a
     // capacity; the bundle arrives from a client.

@@ -370,8 +370,12 @@ pub(crate) fn run_stdio(
                 continue;
             };
             // The payload is read before anything else is decided about it, so the
-            // stream stays in step with the client whatever the answer is.
-            let bytes = match read_declared(input, declared, Body::Record.limit()) {
+            // stream stays in step with the client whatever the answer is. What it may
+            // declare is what that kind of write carries - a pack is a record set and a
+            // record is a file, the same judgement HTTP's `PUT files/<record>` makes
+            // ([`Body::of_a_record_write`]).
+            let limit = Body::of_a_record_write(relative).limit();
+            let bytes = match read_declared(input, declared, limit) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     write_error(output, &error)?;

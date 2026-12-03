@@ -39,13 +39,27 @@ fn packed_identity(relative: &str) -> Option<(PackKind, Hash32)> {
     }
 }
 
-/// A loose file already present by path, or the same record in a local pack.
+/// Whether this repository already serves the record a listing named: the loose file under its
+/// name, or the same record in a local pack.
 ///
-/// A transfer's listing names records, and a record's name is the whole of what it
-/// says: objects, symbols and commits are named after their content, so a local
-/// pack that holds that record means the transfer has nothing to do for it. The
-/// decision is per record, and that is what makes a transfer cost what the two
-/// ends differ by rather than what the repository holds.
+/// A transfer's listing names records, and a record's name is the whole of what it says: objects,
+/// symbols and commits are named after their content, so a repository that serves that record
+/// means the transfer has nothing to do for it. The decision is per record, and that is what makes
+/// a transfer cost what the two ends differ by rather than what the repository holds.
+///
+/// "Serves" is not "has a file there" ([`arche_core::store::check_record_content`]): a loose file
+/// is written under its final name, so a writer killed halfway, a copy interrupted and a file an
+/// older version wrote all leave bytes under a record's name that are not that record - and a
+/// transfer that took the name for the record would never carry the one that can be served, so the
+/// record would stay unreadable and unrefused by everything a network transport does (a collection
+/// pass keeps it, because a live record names it, and a push of the history that names it is refused
+/// by the server). The local transport repairs that state by taking the record anyway
+/// ([`copy_record_trees`] takes each one the way a transport takes an arrival); this is what lets a
+/// fetch over the network repair it too, by carrying the record it was told about.
+///
+/// A record of a pack is a record the pack earns - the format of a record set is checked whole when
+/// the pack is published - so a pack that holds the name answers without reading the record back:
+/// the record is there or the name is not held there.
 ///
 /// A pack named by a listing is the one name this cannot be decided from: a pack is
 /// named after the record set it holds, and this repository's pack holds its own
@@ -69,13 +83,16 @@ pub(crate) fn local_record_exists(repo: &Repository, relative: &str) -> Result<b
         // ([`arche_core::pack::occupant`]), so that "already here" means one thing.
         return Ok(arche_core::pack::occupant(&path, expected) == arche_core::pack::Occupant::Earns);
     }
-    if path.exists() {
-        return Ok(true);
-    }
     let Some((kind, hash)) = packed_identity(relative) else {
         return Ok(false);
     };
-    repo.has_packed_record(kind, hash)
+    match fs::read(&path) {
+        Ok(bytes) => Ok(arche_core::store::check_record_content(kind, hash, &bytes).is_ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            repo.has_packed_record(kind, hash)
+        }
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// Copy the record trees of `from` into `to`, with the packs published rather than copied.
