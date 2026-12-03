@@ -1672,6 +1672,9 @@ abort，Foundry 嵌进的是承载一切的进程。声明长度先计入这份�
 - 清单仍然是唯一「按页回答」的答复（`LISTING_PAGE_BYTES`，整份超限回 `413`），因为它是唯一
   按页就能读完的东西：记录与 ref 清单没有分页形式。评论表（`GET`/`PUT /<repo>/comments`）是
   整表构建的，所以先受上限与预算判断、再计入预算——它的峰值是 store 自己那张表，不是文件。
+  这条规则写在 `answers::comments_answer`，两条传输问同一处：stdio 的 `COMMENTS` 与
+  `COMMENTS <len>` 同样在限额内回 `ERR`，而不是因为会话本来就把整表拿在手里就整表写出——
+  否则同一张表在 HTTP 上被 `413`、在 stdio 上照发。
 
 HTTP API 保留：
 

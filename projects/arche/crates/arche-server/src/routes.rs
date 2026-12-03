@@ -27,8 +27,9 @@ use arche_core::protocol::{decode_query_value, valid_record_path, validate_repos
 use arche_core::{AlreadyExists, Repository, is_unfinished_initialisation};
 
 use crate::answers::{
-    ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message, listing_answer,
-    listing_query, listing_too_large_message, record_answer, ref_listing, too_large_message,
+    CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message,
+    comments_answer, listing_answer, listing_query, listing_too_large_message, record_answer,
+    ref_listing, too_large_message,
 };
 use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle};
@@ -177,24 +178,18 @@ pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
     }
 }
 
-/// The answer that is a comment store, whole.
+/// The answer that is a comment store, as one transport answers it.
 ///
-/// A comment store travels whole - a fetch merges the other end's table and a push writes its
-/// answer back with this one - so how large the answer is belongs to the store and not to the
-/// request. It is built as a table inside the store (`CommentStore::export`), which is where its
-/// size comes from, so the bound of one answer and the room the process has for answers are
-/// asked of it once it exists: what a store larger than one answer may carry is refused, and one
-/// the process has no room for right now is answered `503`. The bytes the store was built into
-/// are the store's own table, which is what its own bound (a table, not a repository) caps.
-fn comments_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> Answer {
-    if bytes.len() > MAX_ANSWER_BODY {
-        return Answer::TooLarge(too_large_message());
+/// The rule is [`crate::answers::comments_answer`]'s - a table that belongs to the store, held
+/// against the room the process has for answers and bounded by what one answer may carry - and
+/// this is only that answer in the words of this transport's [`Answer`]: a table past the bound
+/// is `413`, one the process has no room for is `503`, and both can be sent again.
+fn comment_store_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> Answer {
+    match comments_answer(bytes, answers) {
+        CommentsAnswer::Body(body) => Answer::Body(body),
+        CommentsAnswer::TooLarge => Answer::TooLarge(too_large_message()),
+        CommentsAnswer::Busy => Answer::Busy(answer_room_message()),
     }
-    let mut held = answers.watch();
-    if !held.count(bytes.len()) {
-        return Answer::Busy(answer_room_message());
-    }
-    Answer::Body(AnswerBody::held(bytes, held))
 }
 
 /// `GET /repos`: the repositories this server offers, one name per line.
@@ -323,8 +318,8 @@ fn about_a_repository(
         ("PUT", "refs") => ref_push(repositories, repo, ask),
         ("POST", "push-session") => open_session(repositories, repo),
         ("POST", "push") => bundle_push(repositories, repo, ask),
-        ("GET", "comments") => Ok(comments_answer(repo.export_comments()?, ask.answers)),
-        ("PUT", "comments") => Ok(comments_answer(
+        ("GET", "comments") => Ok(comment_store_answer(repo.export_comments()?, ask.answers)),
+        ("PUT", "comments") => Ok(comment_store_answer(
             repo.import_comments(ask.body, false)?,
             ask.answers,
         )),

@@ -12,13 +12,14 @@ use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
 use arche_core::{CommitHash, Repository};
 
 use crate::answers::{
-    ListingAnswer, ListingRequest, RecordAnswer, RefListing, listing_with, record_with,
-    ref_listing_with,
+    CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, comments_with,
+    listing_with, record_with, ref_listing_with,
 };
 use crate::body::{HeldBytes, MAX_ANSWER_BODY, MAX_IN_FLIGHT_ANSWERS};
 use crate::http::{Deadline, write_response};
 use crate::options::ServerOptions;
 use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
+use crate::routes::{Answer, Ask, Repositories, answer};
 use crate::session::PushSessions;
 use crate::stdio::{StdioIdentity, run_stdio};
 
@@ -175,6 +176,133 @@ fn a_ref_listing_is_built_against_the_room_and_the_bound_of_one_answer() {
     assert!(
         lines.starts_with("feature\t") || lines.starts_with("main\t"),
         "{lines:?}"
+    );
+}
+
+/// A comment store travels whole, so how large the answer is belongs to the store and not to the
+/// request: a table past what one answer may carry is refused, one the process has no room for is
+/// "busy, again", and what fits is the store's own table, counted against the room until the
+/// answer it belongs to is dropped.
+#[test]
+fn a_comment_store_is_answered_against_the_room_and_the_bound_of_one_answer() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.comment_add("technical/app", "a comment the store carries")
+        .unwrap();
+    let table = repo.export_comments().unwrap();
+
+    // One answer may carry less than the table is.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    assert!(
+        matches!(
+            comments_with(table.clone(), &room, 1),
+            CommentsAnswer::TooLarge
+        ),
+        "a comment store larger than one answer may be was answered"
+    );
+
+    // The process has no room for it: the same answer a record that does not fit gets, and the
+    // table is the store's own, so nothing was truncated.
+    let full = Arc::new(HeldBytes::new(1));
+    assert!(
+        matches!(
+            comments_with(table.clone(), &full, MAX_ANSWER_BODY),
+            CommentsAnswer::Busy
+        ),
+        "a comment store was answered with no room for it"
+    );
+
+    // What fits is the store's table, and the room it took comes back when the answer is
+    // dropped - not when the route that made it returned.
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let CommentsAnswer::Body(body) = comments_with(table.clone(), &room, MAX_ANSWER_BODY) else {
+        panic!("a comment store that fits one answer was not answered");
+    };
+    assert_eq!(body.as_bytes(), table.as_slice());
+    drop(body);
+    let mut whole_room_again = room.watch();
+    assert!(
+        whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
+        "the room the answer took was not given back"
+    );
+}
+
+/// The comment store is one answer on both transports: what stdio writes for `COMMENTS` and for
+/// `COMMENTS <len>` is the table the same rule answers with, framed the way this transport frames
+/// an answer - not a whole table written out because a session happens to build it in memory
+/// anyway.
+#[test]
+fn a_stdio_session_answers_a_comment_store_the_way_the_rule_does() {
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("app")).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.comment_add("technical/app", "a comment the store carries")
+        .unwrap();
+    let table = repo.export_comments().unwrap();
+
+    // `COMMENTS`: this repository's table, after the length that frames it.
+    let answered = stdio_session_bytes(
+        &root.path().join("app"),
+        StdioIdentity::Admin,
+        b"COMMENTS\n",
+    );
+    let (answered_table, declared) = a_comment_store_answer(&answered);
+    assert_eq!(
+        declared,
+        answered_table.len(),
+        "the length line does not say how much followed it"
+    );
+    assert_eq!(
+        answered_table,
+        table.as_slice(),
+        "the session answered something other than the store's own table"
+    );
+
+    // `COMMENTS <len>`: the table the store merged it into, under the same rule and the same
+    // framing - so both commands that answer with a table answer it the same way.
+    // The declared length frames the rest of the stream, so nothing follows the table.
+    let mut script = format!("COMMENTS {}\n", table.len()).into_bytes();
+    script.extend_from_slice(&table);
+    let answered = stdio_session_bytes(&root.path().join("app"), StdioIdentity::Admin, &script);
+    let (answered_table, declared) = a_comment_store_answer(&answered);
+    assert_eq!(
+        declared,
+        answered_table.len(),
+        "the length line does not say how much followed it"
+    );
+    assert_eq!(
+        answered_table,
+        repo.export_comments().unwrap().as_slice(),
+        "the session answered something other than the table it merged into"
+    );
+
+    // The same table over HTTP: `GET <repo>/comments` answers what the session answered, because
+    // the rule is one (`crate::answers::comments_answer`) and both transports reach it - the
+    // framing is the only part that differs.
+    let repositories = Repositories::new(
+        root.path().to_path_buf(),
+        Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+        Arc::from([String::from("main")]),
+    );
+    let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    let Answer::Body(body) = answer(
+        &repositories,
+        &Ask {
+            method: "GET",
+            path: "/app/comments",
+            body: &[],
+            admin: true,
+            answers: &room,
+        },
+    )
+    .unwrap() else {
+        panic!("HTTP did not answer the comment store with a body");
+    };
+    assert_eq!(
+        body.as_bytes(),
+        answered_table,
+        "the two transports answered one comment store differently"
     );
 }
 
@@ -408,11 +536,31 @@ fn a_stdio_session_is_judged_by_the_same_branch_rule() {
 
 /// One stdio session over a script, and the answer it wrote.
 fn stdio_session(root: &Path, identity: StdioIdentity, commands: &str) -> String {
+    String::from_utf8(stdio_session_bytes(root, identity, commands.as_bytes())).unwrap()
+}
+
+/// The same session over a script of bytes, for a command that carries a store rather than text.
+fn stdio_session_bytes(root: &Path, identity: StdioIdentity, commands: &[u8]) -> Vec<u8> {
     let options = ServerOptions::new(root);
-    let mut input = BufReader::new(commands.as_bytes());
+    let mut input = BufReader::new(commands);
     let mut output = Vec::new();
     run_stdio(&options, identity, &mut input, &mut output).unwrap();
-    String::from_utf8(output).unwrap()
+    output
+}
+
+/// The table a `COMMENTS` answer carried, and the length its `OK` line declared.
+fn a_comment_store_answer(answer: &[u8]) -> (&[u8], usize) {
+    let end = answer
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .expect("the answer has no length line");
+    let head = std::str::from_utf8(&answer[..end]).expect("the length line is not text");
+    let declared = head
+        .strip_prefix("OK ")
+        .unwrap_or_else(|| panic!("the answer is not an OK line: {head:?}"))
+        .parse::<usize>()
+        .expect("the length line is not a number");
+    (&answer[end + 1..], declared)
 }
 
 /// The branch rule is a policy that has to be readable back, and one that cannot be

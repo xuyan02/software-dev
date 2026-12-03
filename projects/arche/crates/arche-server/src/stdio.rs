@@ -10,8 +10,9 @@ use arche_core::pack::decode_bundle;
 use arche_core::protocol::BRANCH_NOT_FOUND;
 
 use crate::answers::{
-    ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message, listing_answer,
-    listing_too_large_message, record_answer, ref_listing, too_large_message,
+    CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, answer_room_message,
+    comments_answer, listing_answer, listing_too_large_message, record_answer, ref_listing,
+    too_large_message,
 };
 use crate::body::{Body, HeldBytes, MAX_IN_FLIGHT_ANSWERS};
 use crate::options::ServerOptions;
@@ -28,6 +29,26 @@ use crate::session::{PushSession, SessionFull};
 /// way to open a session is each transport's own, and this transport's is not HTTP's
 /// `?push=` query parameter.
 const SESSION_HINT: &str = "open one with PUSH";
+
+/// Write one comment-store answer, as the stdio transport frames it: the length of the table,
+/// then the table itself.
+///
+/// Both `COMMENTS` commands answer with a table - the one this repository has, and the one it
+/// merged from the store it was sent - so the frame is written once for both, and what decides
+/// whether there is a table to write is [`comments_answer`]'s rule, the same one HTTP answers
+/// the same two requests under. A table too large for one answer, or one this session has no
+/// room for, is the `ERR` line HTTP sends as the body of its `413` and `503`.
+pub(crate) fn write_comment_store(output: &mut dyn Write, answer: CommentsAnswer) -> Result<()> {
+    match answer {
+        CommentsAnswer::Body(body) => {
+            writeln!(output, "OK {}", body.as_bytes().len())?;
+            output.write_all(body.as_bytes())?;
+        }
+        CommentsAnswer::TooLarge => write_error(output, &anyhow!(too_large_message()))?,
+        CommentsAnswer::Busy => write_error(output, &anyhow!(answer_room_message()))?,
+    }
+    Ok(())
+}
 
 pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Result<()> {
     let message = format!("{error:#}").replace(['\r', '\n'], " ");
@@ -290,9 +311,12 @@ pub(crate) fn run_stdio(
             // is still open is given up, records and all.
             session = Some(PushSession::open(&repo)?);
         } else if line == "COMMENTS" {
-            let bytes = repo.export_comments()?;
-            writeln!(output, "OK {}", bytes.len())?;
-            output.write_all(&bytes)?;
+            // A comment store travels whole, so how large the answer is belongs to the store:
+            // it is answered under the same rule HTTP's `GET comments` is
+            // ([`comments_answer`]), which is why a table too large for one answer - or one
+            // this session has no room for - is an `ERR` line here instead of being written
+            // out because a session happens to build it in memory anyway.
+            write_comment_store(output, comments_answer(repo.export_comments()?, &answers))?;
             output.flush()?;
         } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
             let bytes = match read_declared(input, declared, Body::Comments.limit()) {
@@ -303,8 +327,7 @@ pub(crate) fn run_stdio(
                 }
             };
             let merged = repo.import_comments(&bytes, false)?;
-            writeln!(output, "OK {}", merged.len())?;
-            output.write_all(&merged)?;
+            write_comment_store(output, comments_answer(merged, &answers))?;
             output.flush()?;
         } else if line == "REFS" {
             // The same listing HTTP answers as its body; only the `END` line, the

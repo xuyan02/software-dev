@@ -1709,14 +1709,18 @@ impl Repository {
                 return Ok(false);
             };
             // A loose object is a header and a payload; a packed one is the payload alone, so
-            // the header is written before the pack's first piece - which is also how
-            // [`Self::record_bytes`] reads the two into one value.
+            // the header is written before the pack's first piece and not again - which is
+            // also how [`Self::record_bytes`] reads the two into one value. A payload read in
+            // several pieces (64 KiB a piece) is still one object: the header belongs to the
+            // object, not to a piece of it.
             let mut wrote_the_header = false;
             let found =
                 crate::pack::find_into(&self.dir, PackKind::Object, hash.0, &mut |piece| {
-                    wrote_the_header = true;
-                    if !into(b"DSO2")? {
-                        return Ok(false);
+                    if !wrote_the_header {
+                        wrote_the_header = true;
+                        if !into(b"DSO2")? {
+                            return Ok(false);
+                        }
                     }
                     into(piece)
                 })?;

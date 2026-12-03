@@ -1,4 +1,4 @@
-//! What both transports answer: the ref listing, the record listing, one record.
+//! What both transports answer: the ref listing, the record listing, one record, a comment store.
 //!
 //! Two of those answers are the repository's size and not the request's - a listing names every
 //! record a repository can serve, a ref listing every branch, and a record can be a pack, which
@@ -6,7 +6,9 @@
 //! at a time ([`listing_answer`]), and an answer that belongs to the repository is counted
 //! against the room the process has for answers ([`HeldBytes`]) and bounded by what one answer
 //! may carry ([`MAX_ANSWER_BODY`]). What a request asks for never decides how much of the
-//! process an answer takes.
+//! process an answer takes. The comment store is the same shape - a table that belongs to the
+//! store and travels whole ([`comments_answer`]) - so it is answered under that rule too, which
+//! is why the rule lives here rather than in one transport's routes.
 
 use std::sync::Arc;
 
@@ -223,6 +225,47 @@ pub(crate) fn record_with(
         Some(answer) => answer,
         None => RecordAnswer::Body(AnswerBody::held(bytes, held)),
     })
+}
+
+/// What one comment-store answer is.
+pub(crate) enum CommentsAnswer {
+    /// The store's table, and the room it holds of the process until it has been written.
+    Body(AnswerBody),
+    /// The table is larger than one answer may carry ([`MAX_ANSWER_BODY`]).
+    TooLarge,
+    /// The process is holding as much answer as it may right now.
+    Busy,
+}
+
+/// The one implementation of a comment-store answer.
+///
+/// A comment store travels whole - a fetch merges the other end's table, and a push writes its
+/// answer back with the one it has - so how large the answer is belongs to the store and not to
+/// the request. It is built as a table inside the store ([`Repository::export_comments`],
+/// [`Repository::import_comments`]), so what one answer may carry and what the process has room
+/// for are asked of the table once it exists. The bounds are the ones a ref listing
+/// ([`ref_listing`]) and a record ([`record_answer`]) are answered under, and they are asked
+/// here so that both transports answer one table the same way: an over-large table is refused
+/// over stdio as well as over HTTP, instead of being written out whole because a stdio session
+/// builds it in memory anyway.
+pub(crate) fn comments_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> CommentsAnswer {
+    comments_with(bytes, answers, MAX_ANSWER_BODY)
+}
+
+/// [`comments_answer`] under a bound the caller chooses, so a test can fill one.
+pub(crate) fn comments_with(
+    bytes: Vec<u8>,
+    answers: &Arc<HeldBytes>,
+    bound: usize,
+) -> CommentsAnswer {
+    if bytes.len() > bound {
+        return CommentsAnswer::TooLarge;
+    }
+    let mut held = answers.watch();
+    if !held.count(bytes.len()) {
+        return CommentsAnswer::Busy;
+    }
+    CommentsAnswer::Body(AnswerBody::held(bytes, held))
 }
 
 /// The sentence a client gets for an answer it asked for that is larger than one answer may

@@ -3951,6 +3951,72 @@ fn a_loose_record_is_read_a_piece_at_a_time_and_stops_when_the_reader_does() {
     assert_eq!(repo.record_bytes("symbols/aa/bb/absent").unwrap(), None);
 }
 
+/// What a reader of `objects/<hash>` gets is the `DSO2` header once and the payload the pack
+/// holds, however many pieces the payload is read in.
+///
+/// A pack stores a record as `version + kind + fields`, without the header a loose file carries
+/// ([`crate::store::LooseInputObject::from_payload`]), so the header belongs to the read and not
+/// to a piece of it: a header per piece gave a packed object the bytes `DSO2<piece>DSO2<piece>…`,
+/// which is a record whose name and content disagree - refused by the check of a ref's target, by
+/// a client's `publish_incoming`, and by `arche_client`'s `push_record`, which strips one header
+/// and sends the rest as the payload. So the header is written before the first piece and the
+/// answer is `DSO2` + the packed payload, which is the same record the loose file held.
+#[test]
+fn a_packed_object_is_answered_with_its_header_once() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    // A document is one object, and this one is longer than a piece of a read (64 KiB) - the
+    // size a record has to pass for the read to be one of several pieces.
+    let text = "x".repeat(200 * 1024);
+    let (_, object) = repo
+        .set_document_text("technical/app", "position", &text)
+        .unwrap();
+    repo.pack_arrivals().unwrap();
+
+    let relative = crate::listing::relative_record("objects", object.0);
+    assert!(
+        !repo.dir().join(&relative).exists(),
+        "the loose object is still there, so this read did not come from the pack"
+    );
+    // What the pack holds under the name: the payload, without the header a loose file carries.
+    let packed = crate::pack::find(repo.dir(), PackKind::Object, object.0)
+        .unwrap()
+        .expect("a record the repository wrote is not in its pack");
+    assert!(
+        packed.len() > 64 * 1024,
+        "the payload is one piece, so this says nothing about a header per piece"
+    );
+    let mut expected = b"DSO2".to_vec();
+    expected.extend_from_slice(&packed);
+
+    // As pieces, with the header ahead of the first one.
+    let mut pieces = Vec::new();
+    assert!(
+        repo.read_record(&relative, &mut |piece| {
+            pieces.push(piece.to_vec());
+            Ok(true)
+        })
+        .unwrap(),
+        "a record the pack holds was answered as not here"
+    );
+    assert!(
+        pieces.len() > 1,
+        "the payload was read in one piece, so this says nothing about a header per piece"
+    );
+    assert_eq!(pieces[0], b"DSO2", "the read did not begin with a header");
+    let answered: Vec<u8> = pieces.concat();
+    assert_eq!(
+        answered, expected,
+        "the header was written once per piece instead of once per object"
+    );
+    assert_eq!(
+        repo.record_bytes(&relative).unwrap().unwrap(),
+        expected,
+        "the record as one value is not the header and the payload the pack holds"
+    );
+}
+
 /// One edit is one change of the record set, however many records it writes: a listing is
 /// keyed on "the set moved", not on how many objects it gained, and a change per record made
 /// every edit pay an fsync of the record, an exclusive lock of the version file and a second
