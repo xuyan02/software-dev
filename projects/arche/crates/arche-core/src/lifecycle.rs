@@ -19,12 +19,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::object::repo::{ARCHE_DIR, Repository};
 use crate::util::{
-    FileLock, Lease, LeaseState, Take, lock_lease_names, take_lock_file, try_lock_file_alone,
-    try_lock_file_shared,
+    FileLock, Lease, LeaseState, Take, lock_a_directory_alone, lock_lease_names, take_lock_file,
+    try_lock_file_alone, try_lock_file_shared,
 };
 
 /// Name of the lease an initialisation holds on the `.arche` directory it claimed.
@@ -156,6 +156,15 @@ fn a_name_of_its_own(taken_back: &Path) -> PathBuf {
     taken_back.join(format!("{}-{removal}", std::process::id()))
 }
 
+/// How many times a removal makes the directory of names again before it gives the move up.
+///
+/// One making can be taken: a [`sweep_taken_back`] in another command collects the empty directory
+/// of names it moves a tree into, and it can hold that directory when this removal comes to lock it
+/// ([`take_the_directory_away`]). A removal that keeps meeting that is not one that can be made now,
+/// and what it answers is the error the caller treats as "nothing of the tree was removed" - a call
+/// that kept making the directory without ever moving into it would be a loop, not a removal.
+const MAKINGS_OF_THE_DIRECTORY_OF_NAMES: usize = 8;
+
 /// Empty the `.arche` at `dir` in one step, or not at all.
 ///
 /// The directory is renamed to a name of its own in [`TAKEN_BACK_DIRECTORY`] first, and only that
@@ -173,6 +182,16 @@ fn a_name_of_its_own(taken_back: &Path) -> PathBuf {
 /// the moved tree answers that error as well - the `.arche` is gone by then, and the name it was
 /// moved to is what the next [`sweep_taken_back`] collects.
 ///
+/// A move that answers `NotFound` is a tree that is not there any more - and it says that only
+/// because the directory of names is this removal's for the length of the move: a [`sweep_taken_back`]
+/// collects the directory of names whenever it holds nothing, and it holds nothing between being
+/// made and being moved into, so the two steps are taken under the lock on that directory
+/// ([`lock_a_directory_alone`]) that a sweep never takes from a holder. Without it the error would
+/// say "the tree is gone" and "the directory of names is gone" in one breath, and a removal that
+/// moved nothing would tell its caller the `.arche` was emptied - the leftover the rerun asks about
+/// again left whole, and a `take_back_a_build_nobody_is_using` that says a directory was taken back
+/// while it is still there.
+///
 /// The caller holds the directory's use alone for the whole of this ([`UseOfADirectory`]): a command
 /// working in it, or a build filling it, is one the rename would take the directory out from under.
 fn take_the_directory_away(dir: &Path) -> Result<()> {
@@ -180,16 +199,47 @@ fn take_the_directory_away(dir: &Path) -> Result<()> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(TAKEN_BACK_DIRECTORY);
-    fs::create_dir_all(&taken_back).with_context(|| format!("create {}", taken_back.display()))?;
     let moved = a_name_of_its_own(&taken_back);
     // A name this process is about to use may be one a removal killed under a pid this one took
     // over: the tree it names was somebody's to destroy as well, and the rename below needs the name
     // free.
     let _ = fs::remove_dir_all(&moved);
-    match fs::rename(dir, &moved) {
+    let mut makings = 0;
+    let _names = loop {
+        makings += 1;
+        fs::create_dir_all(&taken_back)
+            .with_context(|| format!("create {}", taken_back.display()))?;
+        match lock_a_directory_alone(&taken_back)
+            .with_context(|| format!("lock {}", taken_back.display()))?
+        {
+            Some(names) => break names,
+            // The sweep that was collecting the directory of names took the empty one this removal
+            // had just made, before this call could open it: it holds nothing, so there is nothing
+            // to collect, and making it again is the whole of what that costs.
+            None if makings < MAKINGS_OF_THE_DIRECTORY_OF_NAMES => continue,
+            None => bail!(
+                "the directory of names a removal moves {} into kept being collected",
+                dir.display()
+            ),
+        }
+    };
+    let movement = fs::rename(dir, &moved);
+    // The names are given back before the tree is emptied: the emptying is the long part of a
+    // removal, needs nothing of the directory of names, and a sweep in another command that finds
+    // the name meanwhile collects it - which is the same answer.
+    drop(_names);
+    match movement {
         Ok(()) => {}
-        // Nothing to take away: the directory is not there any more.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Nothing to take away: the directory is not there any more. The directory of names was this
+        // removal's for the length of the move (see above), so this cannot be about it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Nothing of the tree was taken, so there is nothing to empty: the directory of names goes
+            // the way every other one goes, unless a removal is in the middle of using it.
+            if let Ok(Some(_)) = try_lock_file_alone(&taken_back) {
+                let _ = fs::remove_dir(&taken_back);
+            }
+            return Ok(());
+        }
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("move {} into {}", dir.display(), taken_back.display()));
@@ -204,9 +254,12 @@ fn take_the_directory_away(dir: &Path) -> Result<()> {
         Err(error) => Err(error).with_context(|| format!("remove {}", moved.display())),
     };
     // The directory of names goes with the last one that was moved into it: a removal that ends
-    // where it began leaves the root of the repository as it found it. One that is being used by a
-    // removal of its own stays, and its names are collected then.
-    let _ = fs::remove_dir(&taken_back);
+    // where it began leaves the root of the repository as it found it. One another removal is in the
+    // middle of using - between making it and moving a tree into it - stays, and the sweep that
+    // finds it empty collects it then.
+    if let Ok(Some(_)) = try_lock_file_alone(&taken_back) {
+        let _ = fs::remove_dir(&taken_back);
+    }
     emptied
 }
 
@@ -219,15 +272,31 @@ fn take_the_directory_away(dir: &Path) -> Result<()> {
 /// the next pass, and a directory this call cannot empty is not one a command opening a repository
 /// may fail over.
 ///
+/// One of those passes is a removal itself: a removal holds the directory of names from making it to
+/// moving a tree into it ([`lock_a_directory_alone`]), and this call skips a directory somebody
+/// holds - which is what keeps it from taking the empty one out from under that move and turning the
+/// move into one this crate could not tell apart from a tree that is gone.
+///
 /// Called where a `.arche` is claimed ([`Initialisation::claim`]) and where a repository is opened
-/// ([`Repository::open`]), which are the two steps a rerun of the command that was killed takes: what
-/// a removal killed half way left stops outliving the next command in the same directory.
+/// ([`Repository::open`], before the `.arche` is looked at - a removal that was killed leaves no
+/// `.arche` at all, so an entry that refused a root with no `.arche` first would never reach this),
+/// which are the two steps a rerun of the command that was killed takes: what a removal killed half
+/// way left stops outliving the next command in the same directory.
 pub(crate) fn sweep_taken_back(root: &Path) -> usize {
     let taken_back = root.join(TAKEN_BACK_DIRECTORY);
     if !taken_back.is_dir() {
         // Nothing was ever taken back here, and nothing is read to find that out.
         return 0;
     }
+    // A removal between making the directory of names and moving a tree into it holds it
+    // ([`lock_a_directory_alone`]), and takes an empty directory out from under that move if it does
+    // not: the move would answer `NotFound` about a directory that is not gone, and the removal would
+    // have to tell "the tree is gone" apart from "the directory of names is gone" - the ambiguity
+    // this lock exists to keep out. A sweep is best effort, so a directory somebody is using is
+    // skipped and collected by the next pass.
+    let Ok(Some(_names)) = try_lock_file_alone(&taken_back) else {
+        return 0;
+    };
     let Ok(entries) = fs::read_dir(&taken_back) else {
         return 0;
     };
@@ -238,6 +307,8 @@ pub(crate) fn sweep_taken_back(root: &Path) -> usize {
         }
     }
     // Gone once it holds nothing: a root that is not in the middle of a removal does not keep it.
+    // Held for the whole of this, so the removal that finds it gone is the step that makes it again
+    // ([`take_the_directory_away`]) and never a move into a directory that just went.
     let _ = fs::remove_dir(&taken_back);
     collected
 }
@@ -1301,6 +1372,60 @@ mod tests {
         );
     }
 
+    /// A removal holds the directory of names between making it and moving a tree into it, and a
+    /// sweep in another command does not take it in that window. The directory holds nothing then, so
+    /// it is exactly what a sweep collects - and a move into a directory that just went answers
+    /// `NotFound`, which no removal can tell apart from the tree being gone
+    /// ([`take_the_directory_away`]). What a sweep may not take from a removal, it collects once the
+    /// removal is done with it.
+    #[test]
+    fn a_sweep_leaves_the_directory_of_names_a_removal_is_moving_a_tree_into() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let taken_back = root.join(TAKEN_BACK_DIRECTORY);
+        fs::create_dir_all(&taken_back).unwrap();
+        // The hold a removal has over the directory of names for the length of its move.
+        let naming = try_lock_file_alone(&taken_back)
+            .unwrap()
+            .expect("the directory of names of a fresh root was held");
+
+        sweep_taken_back(root);
+        assert!(
+            taken_back.is_dir(),
+            "a sweep took the directory of names a removal was moving a tree into"
+        );
+
+        // Nobody is moving a tree into it any more: the directory holds nothing and goes.
+        drop(naming);
+        sweep_taken_back(root);
+        assert!(
+            !taken_back.exists(),
+            "the directory of names a sweep did not take stayed after the removal let it go"
+        );
+    }
+
+    /// A removal of a tree that is not there takes nothing away and says so: the move answers
+    /// `NotFound`, and the directory of names is this removal's for the length of that move, so the
+    /// answer is about the tree. What it leaves is the root as it found it - no directory of names it
+    /// made and did not need.
+    #[test]
+    fn a_removal_of_a_tree_that_is_not_there_answers_nothing_was_taken() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        take_the_directory_away(&root.join(ARCHE_DIR))
+            .expect("the removal of a tree that is not there answered an error");
+
+        assert!(
+            !root.join(ARCHE_DIR).exists(),
+            "a removal of a tree that is not there made the tree"
+        );
+        assert!(
+            !root.join(TAKEN_BACK_DIRECTORY).exists(),
+            "a removal of a tree that is not there left its directory of names behind"
+        );
+    }
+
     /// What a removal killed in the middle of emptying leaves is a name in
     /// [`TAKEN_BACK_DIRECTORY`] and no `.arche` at all - the state a rerun fills. The `.arche` it was
     /// made from is never the leftover: a removal in place would have left the tree half gone, which
@@ -1345,22 +1470,35 @@ mod tests {
     /// A command that opens a repository collects what a killed removal left as well: a root that is
     /// being used keeps no tree somebody already decided to destroy, so the junk of one kill does not
     /// wait for the next `arche init` or `arche clone` in a directory that is only read.
+    ///
+    /// The state the collection is for is exactly "no `.arche`, a name in [`TAKEN_BACK_DIRECTORY`]",
+    /// which is why the collection happens before the root is looked at: a command that refused the
+    /// root first would never look at the junk of the removal that emptied it.
     #[test]
     fn opening_a_repository_collects_a_tree_a_killed_removal_left() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
-        drop(Repository::init(root).unwrap());
+        let dir = root.join(ARCHE_DIR);
+        // A repository a removal was opening when it was killed: the tree was moved away whole, and
+        // the root holds no `.arche` at all - the state in which a command's look at the root would
+        // otherwise refuse it before anything is collected. Moving it by hand is what a killed
+        // removal does in one step ([`take_the_directory_away`]).
+        fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
         let taken_back = root.join(TAKEN_BACK_DIRECTORY);
-        let moved = taken_back.join("a removal that was killed");
-        fs::create_dir_all(&moved).unwrap();
-        fs::write(moved.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&taken_back).unwrap();
+        fs::rename(&dir, taken_back.join("a removal that was killed")).unwrap();
 
-        let opened = Repository::open(root).expect("the repository was not opened");
+        let error =
+            Repository::open(root).expect_err("a root with no `.arche` was opened as a repository");
+        assert!(
+            format!("{error:#}").contains("not an Arche repository"),
+            "the root a killed removal left was refused for another reason: {error:#}"
+        );
         assert!(
             !taken_back.exists(),
             "the tree a killed removal left outlived the command that opened the repository"
         );
-        drop(opened);
     }
 
     /// A command working in a repository is a somebody: the marker a killed clone left says no

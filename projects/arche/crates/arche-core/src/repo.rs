@@ -1332,6 +1332,14 @@ impl Repository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         let dir = root.join(ARCHE_DIR);
+        // What a removal of a `.arche` that was killed left beside it is collected here, before the
+        // `.arche` itself is looked at, best effort like the sweeps below: a command that opens a
+        // repository is the step that follows one (`lifecycle::sweep_taken_back`), and what a killed
+        // removal leaves is exactly "no `.arche`, a name in `.arche-taken-back`" - the state the look
+        // below refuses the root in, so a sweep after it would never run for the state it exists for.
+        // What is collected is a tree somebody already decided to destroy, never a `.arche` that lost
+        // part of itself.
+        let _ = crate::lifecycle::sweep_taken_back(&root);
         if !dir.is_dir() {
             bail!("{} is not an Arche repository", root.display());
         }
@@ -1372,11 +1380,6 @@ impl Repository {
         // The clone's own opens happen while it holds that lease, and a running clone's
         // marker is left alone. Best effort: see `lifecycle::forget_clone_leftover`.
         crate::lifecycle::forget_clone_leftover(&dir);
-        // What a removal of a `.arche` that was killed left beside it is collected here, best effort
-        // like the sweep below: a command that opens a repository is the step that follows one
-        // (`lifecycle::sweep_taken_back`), and what it left is a tree somebody already decided to
-        // destroy - never a `.arche` that lost part of itself.
-        let _ = crate::lifecycle::sweep_taken_back(&root);
         let tmp = dir.join("tmp");
         let records = Arc::new(records::Operation::new(&dir));
         let config = fs::read_to_string(dir.join("config")).unwrap_or_default();

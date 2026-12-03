@@ -499,6 +499,31 @@ pub(crate) fn try_lock_file_alone(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+/// [`try_lock_file_alone`] for a caller that cannot give the work up: the lock on `path`, waited
+/// for instead of skipped.
+///
+/// The wait is bounded by the holder's own work, and the holder cannot outlive its process (the
+/// kernel releases an operating-system lock however its holder ends): a caller that must be in the
+/// critical section - a removal that has to know whether the directory it moves a tree into is still
+/// the one it made - queues there instead of answering `Ok(None)`, which would be an answer about a
+/// window rather than about the directory. `Ok(None)` is a `path` that is not there any more: the
+/// collector that held it took it before this caller opened it, and making it again is that
+/// caller's next step.
+pub(crate) fn lock_a_directory_alone(path: &Path) -> Result<Option<FileLock>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open {}", path.display()));
+        }
+    };
+    match file.lock() {
+        Ok(()) => Ok(Some(FileLock { file })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
 /// A name published by its holder, and the lock that says the holder is still there.
 ///
 /// Every lease in this crate is one of these: the staging area of a transfer

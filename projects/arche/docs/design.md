@@ -1306,12 +1306,21 @@ TechnicalClass/usage#e5f60718
   （`lifecycle::take_the_directory_away`）。rename 是一步，所以 `.arche` 在磁盘上要么完整、要么不存在；
   删到一半被 kill（一次真实 `.arche` 的 `objects/` 是数千文件，删除耗时以秒计，而 SIGKILL / 容器停止
   / agentd 空闲 kill 是本设计认定的常态）留下的是 `.arche-taken-back/` 下的一个名字，由下一次
-  `arche init` / `arche clone`（`Initialisation::claim`）或打开仓库（`Repository::open`）时的
-  `sweep_taken_back` 回收，所以重跑仍能填完。就地删除会让 `.arche` 在整段删除期间处于「`init.lock`
-  已被删掉、head ref 还在」的中间态——那正是 `Occupancy::Damaged`：`Repository::open` 把它当仓库打开，
+  `arche init` / `arche clone`（`Initialisation::claim`）或打开仓库（`Repository::open`，在它看
+  `.arche` 之前——被 kill 的删除留下的正是「没有 `.arche`、`.arche-taken-back/` 下有一个名字」，
+  先拒绝这个 root 的入口永远走不到回收）时的 `sweep_taken_back` 回收，所以重跑仍能填完。就地删除会让
+  `.arche` 在整段删除期间处于「`init.lock` 已被删掉、head ref 还在」的中间态——那正是
+  `Occupancy::Damaged`：`Repository::open` 把它当仓库打开，
   `arche init` / `arche clone` 回 `already exists`，除手工 `rm -rf .arche` 外没有入口能修回来。删除本身
   仍在目录的 use（独占）下进行（`UseOfADirectory`）：rename 会把目录从正在使用它的命令、正在填它的
   初始化的脚下拿走，所以这类进程在删除期间一个都不能有。
+- rename 的 `NotFound` 只能有一个含义「树已不在」。它本来有第二个：被移入的 `.arche-taken-back/` 不见了，
+  而那个目录空着的时候正好会被另一个命令的 `sweep_taken_back` 收掉——也就是「刚建出来、还没移进去」的
+  那一小段。这一段由锁关掉，而不是靠重试猜：`take_the_directory_away` 从建出 `.arche-taken-back/` 到
+  rename 完成，一直持有该目录本身的独占锁（`util::lock_a_directory_alone`，等而不是跳过），而
+  `sweep_taken_back` 只在自己能立刻独占该目录时才动手（`try_lock_file_alone`），抢不到就整趟跳过、留给
+  下一趟（best effort）。于是删除期间它要移入的目录一定还在，`NotFound` 只剩「树已经不在了」这一个答案；
+  反过来，搬不动的树是错误——调用方按「什么都没删」处理（残留仍可被重跑填充），绝不会被回答成「已清空」。
 
 ### 12.2 DSO2
 
