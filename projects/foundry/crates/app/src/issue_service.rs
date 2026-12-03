@@ -52,6 +52,8 @@ where
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
         issue.severity = command.severity;
+        issue.impact = command.impact;
+        issue.assignee = command.assignee;
         issue.area = command.area;
         issue.labels = command.labels;
         issue.environment = command.environment;

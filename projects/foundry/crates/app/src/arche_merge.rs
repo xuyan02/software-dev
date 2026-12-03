@@ -859,7 +859,7 @@ impl MergeRequestService {
                         .await?;
                     if comments > 0 {
                         return Err(ServiceError::Validation(format!(
-                            "源分支还有 {comments} 条设计评论；合并到受保护分支前请清理评论并刷新合并请求"
+                            "源分支还有 {comments} 条未解决的设计评论；请解决后刷新合并请求"
                         )));
                     }
                 }

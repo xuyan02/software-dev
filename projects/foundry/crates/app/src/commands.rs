@@ -85,6 +85,10 @@ pub struct UpdateProject {
     pub status: Option<ProjectStatus>,
     pub skip_human_review: Option<bool>,
     pub test_capsule: Option<CapsuleProfile>,
+    /// Arche design-space address; empty values were unreachable after 0042/0043
+    /// because no update path accepted them.
+    pub arche_url: Option<String>,
+    pub git_repository: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +142,11 @@ pub struct CreateIssue {
     pub expected: Option<String>,
     pub actual: Option<String>,
     pub pool: Option<IssuePool>,
+    /// Who owns the issue. Without this the `assignee` filter and column could
+    /// never match a row.
+    pub assignee: Option<foundry_domain::Actor>,
+    /// Expected effect of the issue (impact), separate from severity.
+    pub impact: Option<String>,
 }
 
 #[derive(Debug, Clone)]

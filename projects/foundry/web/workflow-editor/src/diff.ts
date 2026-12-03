@@ -492,6 +492,21 @@ function diffStage(
     });
   }
 
+  // Recovery targets decide whether a failed task can be retried or rejected,
+  // so a version that only changes them is not "identical".
+  for (const [field, label] of [
+    ['reject_to', 'reject_to'],
+    ['retry_to', 'retry_to'],
+  ] as const) {
+    if ((before[field] ?? null) !== (after[field] ?? null)) {
+      entries.push({
+        kind: 'changed',
+        scope,
+        text: `${label}：${before[field] ?? '未设置'} → ${after[field] ?? '未设置'}`,
+        selection: selectStage,
+      });
+    }
+  }
   diffVars(before, after, entries, selectStage);
   diffOperations(before, after, entries, selectStage);
   diffEvents(before, after, entries, selectStage);

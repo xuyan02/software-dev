@@ -31,7 +31,8 @@ Arche 工作区在 /home/project，平台已经准备好并检出需求分支。
 - 项目有代码时，用 arche source fetch，再用 arche source ls 和
   arche source cat <path> 读取现状证据。
 - 只记录项目文档、议题、已有需求和源码能确认的事实。
-  缺少关键决定时用 issue_comment 提问并结束本轮。
+  缺少关键决定时用 issue_comment 提问，并把待定问题写进任务评论；本阶段没有「暂停等待回答」
+  的出口，本轮仍会提交评审，待定项由后续评审或反馈轮补齐，不要自行编造结论。
 
 每次 work 阶段：
 

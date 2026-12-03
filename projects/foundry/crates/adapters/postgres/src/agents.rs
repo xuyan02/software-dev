@@ -879,6 +879,21 @@ impl PostgresStore {
             .collect())
     }
 
+    /// Revoke every live session of an agent account. A process gets a fresh
+    /// session on every start and nothing else ever revoked the old ones, so a
+    /// stopped agent kept a usable token until it expired.
+    pub async fn revoke_account_sessions(&self, account_id: Uuid) -> Result<(), RepoError> {
+        sqlx::query(
+            "update sessions set revoked_at = now() \
+             where account_id = $1 and revoked_at is null",
+        )
+        .bind(account_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
     pub async fn agent_process_started(&self, id: Uuid, pid: i32) -> Result<(), RepoError> {
         sqlx::query(
             "insert into agent_processes \

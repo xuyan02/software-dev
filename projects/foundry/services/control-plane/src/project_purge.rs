@@ -1,7 +1,7 @@
 //! Permanent project deletion.
 //!
 //! Deleting a project removes its agents, workspaces, logs, capsules, SSH
-//! access, Arche repository and source cache. The database delete is
+//! access, Arche repository, source cache and Git gateway repository. The database delete is
 //! synchronous so the project disappears from the UI immediately; stopping the
 //! remaining processes and removing the filesystem resources run in the
 //! background.
@@ -25,6 +25,7 @@ pub struct ProjectPurger {
     store: Arc<PostgresStore>,
     supervisor: Arc<AgentSupervisor>,
     design_root: PathBuf,
+    git_gateway_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
     foundry_dir: PathBuf,
@@ -36,6 +37,7 @@ impl ProjectPurger {
         store: Arc<PostgresStore>,
         supervisor: Arc<AgentSupervisor>,
         design_root: PathBuf,
+        git_gateway_root: PathBuf,
         agent_logs: Arc<AgentLogFiles>,
         arche_ssh: Arc<ArcheSsh>,
     ) -> Self {
@@ -44,6 +46,7 @@ impl ProjectPurger {
             store,
             supervisor,
             design_root,
+            git_gateway_root,
             agent_logs,
             arche_ssh,
             foundry_dir: foundry_shared::default_foundry_dir(),
@@ -58,23 +61,23 @@ impl ProjectPurger {
             .await
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
 
-        // Capture pids before the database rows disappear, then tell the
-        // agents to stop. Waiting for them and removing resources happens in
-        // the background.
+        // Capture pids before the database rows disappear.
         let pids = self.project_processes(&definitions, project_id).await;
+
+        // Delete the database rows now so the project leaves the UI. If this
+        // fails, the project still exists and nothing is cleaned up; stopping
+        // the agents (an irreversible side effect) only happens afterwards.
+        self.projects.delete(actor, project_id).await?;
         for definition in &definitions {
             if let Some(pid) = pids.get(&definition.id) {
                 self.supervisor.stop_pid(definition.id, *pid).await;
             }
         }
 
-        // Delete the database rows now so the project leaves the UI. If this
-        // fails, the project still exists and nothing is cleaned up.
-        self.projects.delete(actor, project_id).await?;
-
         let cleanup = PurgeCleanup {
             store: Arc::clone(&self.store),
             design_root: self.design_root.clone(),
+            git_gateway_root: self.git_gateway_root.clone(),
             agent_logs: Arc::clone(&self.agent_logs),
             arche_ssh: Arc::clone(&self.arche_ssh),
             foundry_dir: self.foundry_dir.clone(),
@@ -117,6 +120,7 @@ impl ProjectPurger {
 struct PurgeCleanup {
     store: Arc<PostgresStore>,
     design_root: PathBuf,
+    git_gateway_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
     foundry_dir: PathBuf,
@@ -129,6 +133,7 @@ impl PurgeCleanup {
     async fn run(self) {
         self.wait_for_agents().await;
         self.remove_arche();
+        self.remove_git_gateway();
         self.remove_source_cache();
         for definition in &self.definitions {
             self.remove_workspace(definition);
@@ -167,6 +172,45 @@ impl PurgeCleanup {
         }
     }
 
+    /// The gateway's bare repository holds every ref the user pushed for this
+    /// project, so it must not outlive the project.
+    fn remove_git_gateway(&self) {
+        let repo = self
+            .git_gateway_root
+            .join(format!("{}.git", self.project_id));
+        if repo.starts_with(&self.git_gateway_root) {
+            match std::fs::remove_dir_all(&repo) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %repo.display(), %error, "cannot remove Git gateway repository")
+                }
+            }
+        }
+        // Spool files are per-request temporaries; a crash leaves them behind
+        // and no request will ever read them again.
+        let spool_dir = self.git_gateway_root.join("tmp");
+        let Ok(entries) = std::fs::read_dir(&spool_dir) else {
+            return;
+        };
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(60 * 60))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.modified().map(|time| time > cutoff).unwrap_or(true)
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::warn!(path = %path.display(), %error, "cannot remove stale git spool file");
+            }
+        }
+    }
+
     fn remove_source_cache(&self) {
         let cache = self.foundry_dir.join("source-cache");
         let prefix = format!("{}-", self.project_id);
@@ -191,8 +235,10 @@ impl PurgeCleanup {
     }
 
     fn remove_workspace(&self, definition: &AgentDefinition) {
-        let workspace = foundry_shared::default_agent_workspace_dir(&definition.id.to_string())
-            .join(self.project_id.to_string());
+        // The whole `/home` of the agent, not just this project's subdirectory:
+        // agents are project-scoped, and a clone or config file agentd left in
+        // the home root would otherwise belong to nobody.
+        let workspace = foundry_shared::default_agent_workspace_dir(&definition.id.to_string());
         match std::fs::remove_dir_all(&workspace) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -204,10 +250,14 @@ impl PurgeCleanup {
 
     fn remove_log(&self, definition: &AgentDefinition) {
         let path = self.agent_logs.path(&definition.id.to_string());
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(path = %path.display(), %error, "cannot remove agent log"),
+        for path in [path.clone(), path.with_extension("log.1")] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "cannot remove agent log")
+                }
+            }
         }
     }
 

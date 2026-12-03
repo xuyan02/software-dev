@@ -100,19 +100,11 @@
           "description": "存在无法完成的设计，相关议题已退回议题池，轮次议题已写结论并关闭。",
           "roles": ["verifier"],
           "action": "outcome = 'blocked'"
-        },
-        {
-          "name": "rework",
-          "display_name": "需要继续完善",
-          "description": "存在不合格但可继续完善的设计；已创建同类型后续任务并转交议题。",
-          "roles": ["verifier"],
-          "action": "outcome = 'rework'"
         }
       ],
       "transitions": [
         {"on": "outcome == 'ready'", "to": "dispatch"},
-        {"on": "outcome == 'blocked'", "to": "waiting"},
-        {"on": "outcome == 'rework'", "to": "working"}
+        {"on": "outcome == 'blocked'", "to": "waiting"}
       ]
     }
   ]

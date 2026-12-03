@@ -47,6 +47,19 @@ impl TaskViewer {
 
 /// One child task requested by a running task, typically a scanner that
 /// produced a bounded work group.
+/// Task input is read as a JSON object by every consumer (`input["issue_id"]`
+/// and friends), so a scalar or an array would make those lookups silently
+/// miss. Accept a missing value as `{}` and reject every other non-object.
+fn task_input(input: Value) -> Result<Value, ServiceError> {
+    match input {
+        Value::Null => Ok(json!({})),
+        Value::Object(_) => Ok(input),
+        other => Err(ServiceError::Validation(format!(
+            "task input must be a JSON object, got {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpawnTask {
     pub workflow: String,
@@ -292,7 +305,7 @@ impl TaskService {
         // The description is what the assigned actor is told to do, and both batch paths
         // required it while dropping it: the row kept the empty string `TaskDAO::new`
         // starts with, so the caller's instruction was lost with no way to add it later.
-        task.input = spec.input;
+        task.input = task_input(spec.input)?;
         let events = [
             DomainEvent::new(
                 DomainEventKind::TaskCreated,
@@ -373,7 +386,7 @@ impl TaskService {
         // required it while dropping it: the row kept the empty string `TaskDAO::new`
         // starts with, so the caller's instruction was lost with no way to add it later.
         task.description = spec.description;
-        task.input = spec.input;
+        task.input = task_input(spec.input)?;
         let events = [
             DomainEvent::new(
                 DomainEventKind::TaskCreated,
@@ -426,9 +439,13 @@ impl TaskService {
         }
         let parent = self.load(project_id, parent_id).await?;
         let now = OffsetDateTime::now_utc();
-        let mut created: Vec<Uuid> = Vec::with_capacity(tasks.len());
-        let mut previous: Option<Uuid> = None;
-        for (index, spec) in tasks.into_iter().enumerate() {
+        // The batch is one logical unit (`POST /tasks/{id}/children`), so every
+        // item is validated before the first one is written: a title, workflow
+        // or `depends_on` error halfway through used to leave the earlier
+        // children created and dispatched, and the caller only got an error
+        // with no way to learn what already exists.
+        let mut prepared = Vec::with_capacity(tasks.len());
+        for spec in tasks {
             if spec.title.trim().is_empty() {
                 return Err(ServiceError::Validation(
                     "child task title is required".to_string(),
@@ -458,6 +475,19 @@ impl TaskService {
                     return Err(ServiceError::not_found_named("workflow", workflow.as_str()));
                 }
             };
+            for dependency in &spec.depends_on {
+                if *dependency >= prepared.len() {
+                    return Err(ServiceError::Validation(format!(
+                        "child task depends_on index {dependency} is not an earlier task"
+                    )));
+                }
+            }
+            prepared.push((spec, reference));
+        }
+
+        let mut created: Vec<Uuid> = Vec::with_capacity(prepared.len());
+        let mut previous: Option<Uuid> = None;
+        for (index, (spec, reference)) in prepared.into_iter().enumerate() {
             let mut task = TaskDAO::new(
                 project_id,
                 Some(parent_id),
@@ -471,16 +501,16 @@ impl TaskService {
             // children kept the empty string `TaskDAO::new` starts with and the caller's
             // instruction could never be recovered (there is no update path for it).
             task.description = spec.description;
-            task.input = spec.input;
+            task.input = task_input(spec.input)?;
             let mut dependencies = if sequential {
                 previous.into_iter().collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
-            for index in spec.depends_on {
-                let dependency = created.get(index).ok_or_else(|| {
+            for dependency_index in spec.depends_on {
+                let dependency = created.get(dependency_index).ok_or_else(|| {
                     ServiceError::Validation(format!(
-                        "child task depends_on index {index} is not an earlier task"
+                        "child task depends_on index {dependency_index} is not an earlier task"
                     ))
                 })?;
                 dependencies.push(*dependency);

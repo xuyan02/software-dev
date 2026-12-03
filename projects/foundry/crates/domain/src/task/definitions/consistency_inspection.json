@@ -14,10 +14,6 @@
         "completed": {
           "type": "bool",
           "display_name": "Completed"
-        },
-        "failed": {
-          "type": "bool",
-          "display_name": "Failed"
         }
       },
       "operations": [
@@ -29,34 +25,15 @@
             "consistency_inspector"
           ],
           "action": "completed = true"
-        },
-        {
-          "name": "failed",
-          "display_name": "代码-设计一致性检查失败",
-          "description": "无法完成检查。",
-          "roles": [
-            "consistency_inspector"
-          ],
-          "action": "failed = true"
         }
       ],
       "transitions": [
-        {
-          "on": "failed",
-          "action": "result = 'failed'",
-          "to": "failed"
-        },
         {
           "on": "completed",
           "action": "result = 'completed'",
           "to": "ended"
         }
       ]
-    },
-    {
-      "name": "failed",
-      "active_roles": [],
-      "retry_to": "inspect"
     }
   ]
 }

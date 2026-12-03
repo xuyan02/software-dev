@@ -121,24 +121,42 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(EchoTool));
-    if let Some(root) = &args.sandbox_root {
-        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
-    }
-
-    match (&args.foundry_url, &args.foundry_token, &args.project_id) {
-        (Some(_), Some(_), Some(_)) => {}
-        (None, None, None) => {}
+    // The three Foundry connection arguments only make sense together: either
+    // the run works against a project (project/task/issue tools registered) or
+    // it is a plain local agent with no Foundry access.
+    let client = match (&args.foundry_url, &args.foundry_token, &args.project_id) {
+        (Some(url), Some(token), Some(project_id)) => {
+            Some(Arc::new(FoundryClient::new(
+                url.clone(),
+                token.clone(),
+                project_id.clone(),
+            )))
+        }
+        (None, None, None) => None,
         _ => {
             return Err(
                 "foundry_url, foundry_token and project_id must be provided together".into(),
             );
         }
+    };
+    if let Some(client) = &client {
+        let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
+        let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
+    }
+    if let Some(root) = &args.sandbox_root {
+        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
     }
 
     let runtime = AgentRuntime::new(model, Arc::new(tools));
 
     let mut request = AgentRunRequest::new("agent-cli", "task-cli", args.system, args.message);
-    request.context = ContextBundle::default();
+    if let Some(project_id) = &args.project_id {
+        request = request.with_project_id(project_id.clone());
+    }
 
     let result = runtime.run(request).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);

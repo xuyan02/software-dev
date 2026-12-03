@@ -68,6 +68,14 @@ pub trait GitMergeRequestRepository: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError>;
 
+    /// Record the upstream review URL Git delivery created for this request.
+    async fn save_delivery_url(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        url: &str,
+    ) -> Result<bool, RepoError>;
+
     async fn insert_thread(
         &self,
         thread: &GitReviewThreadDAO,
@@ -222,6 +230,7 @@ impl GitMergeRequestService {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            delivery_url: None,
         };
         merge_request.validate().map_err(ServiceError::Validation)?;
         if let Some(task_id) = merge_request.task_id
@@ -394,7 +403,7 @@ impl GitMergeRequestService {
             .await?
         {
             return Err(ServiceError::Validation(
-                "merge request was already merged or closed".to_string(),
+                "merge request was already merged".to_string(),
             ));
         }
         self.get(project_id, id).await
@@ -456,10 +465,14 @@ impl GitMergeRequestService {
             .await?
         {
             return Err(ServiceError::Validation(
-                "merge request was already merged or closed".to_string(),
+                "merge request was already merged".to_string(),
             ));
         }
-        let _ = outcome.url;
+        if let Some(url) = outcome.url.as_deref() {
+            self.repository
+                .save_delivery_url(project_id, id, url)
+                .await?;
+        }
         self.get(project_id, id).await
     }
 

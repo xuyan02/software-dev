@@ -363,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&store),
             Arc::clone(&supervisor),
             config.arche_root.clone(),
+            git_gateway_root.clone(),
             Arc::clone(&agent_logs),
             Arc::clone(&arche_ssh),
         ));

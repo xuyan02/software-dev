@@ -1,5 +1,5 @@
 use crate::state_machine::StateMachine;
-use crate::{Actor, Link};
+use crate::Actor;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -372,8 +372,6 @@ pub struct Issue {
     #[serde(default)]
     pub comments: Vec<IssueComment>,
     #[serde(default)]
-    pub links: Vec<Link>,
-    #[serde(default)]
     pub history: Vec<IssueStatusChange>,
     pub version: u32,
     #[serde(with = "time::serde::rfc3339")]
@@ -416,7 +414,6 @@ impl Issue {
             duplicate_of: None,
             resolution: None,
             comments: Vec::new(),
-            links: Vec::new(),
             history: Vec::new(),
             version: 1,
             created_at: now,

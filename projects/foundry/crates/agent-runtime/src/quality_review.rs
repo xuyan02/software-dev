@@ -3,7 +3,8 @@
 //! Reviewer graphs prepare the branch, run their LLM review node and upload
 //! comments. This node then does all mechanical gate work:
 //!
-//! 1. read open comments on the current branch;
+//! 1. read the open comments the round started with and the ones on the branch
+//!    now; only the comments added by this reviewer count as `has_comments`;
 //! 2. read the project quality level through the `project` tool;
 //! 3. compute the blocking budget and clean-prefix candidate;
 //! 4. send the stage operation (`approved`, `approved_with_comments` or
@@ -14,6 +15,83 @@ use crate::tool_shell::{call_shell, command_error, quote};
 use async_trait::async_trait;
 use graph_agent::{Context, Node, NodeError, TransitionIndex};
 use serde_json::{Value, json};
+
+/// Snapshots the ids of the comments already open before the reviewer writes
+/// any, so the gate can tell this reviewer's comments from inherited ones.
+pub struct CommentSnapshotNode {
+    /// Arche comment command without the leading `arche`, ending in `--open`.
+    comment_command: String,
+}
+
+impl CommentSnapshotNode {
+    pub fn new(comment_command: impl Into<String>) -> Self {
+        Self {
+            comment_command: comment_command.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Node for CommentSnapshotNode {
+    async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
+        let workspace = workspace(ctx)?;
+        let output = match call_shell(
+            ctx,
+            &format!("cd {} && arche {}", quote(&workspace), self.comment_command),
+        )
+        .await
+        {
+            Ok(output) if output.exit_code == Some(0) => output,
+            Ok(output) => {
+                return Ok(json!({
+                    "ok": false,
+                    "error": command_error("arche comment list", &output),
+                }));
+            }
+            Err(error) => return Ok(json!({"ok": false, "error": error})),
+        };
+        let ids = open_comment_ids(&output.stdout);
+        let count = ids.len();
+        ctx.set_var("review_open_comments_before", ids)?;
+        Ok(json!({"ok": true, "open_comments": count}))
+    }
+
+    fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
+        Ok(TransitionIndex(
+            if output.get("ok").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            },
+        ))
+    }
+
+    fn transition_count(&self) -> usize {
+        2
+    }
+}
+
+/// Comment ids in `arche comment list` output. Each comment starts a line with
+/// its id, followed by tab-separated state, target and body; indented lines are
+/// annotations.
+fn open_comment_ids(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let id = line.split('\t').next()?.trim();
+            let bytes = id.as_bytes();
+            let shape_ok = bytes.len() == 36
+                && bytes.iter().enumerate().all(|(index, byte)| {
+                    if matches!(index, 8 | 13 | 18 | 23) {
+                        *byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                });
+            shape_ok.then(|| id.to_owned())
+        })
+        .collect()
+}
 
 pub struct QualityGateNode {
     /// Workflow stage name, for example `review_l2`.
@@ -61,7 +139,17 @@ impl Node for QualityGateNode {
             }
             Err(error) => return Ok(json!({"ok": false, "error": error})),
         };
-        let has_comments = !comments.stdout.trim().is_empty();
+        // `has_comments` means "this reviewer wrote at least one open
+        // comment". A plain "any open comment exists" test would also count
+        // comments left open by an earlier reviewer of the same round (they
+        // return `approved_with_comments` on purpose) or carried over from the
+        // branch baseline, and would reject a round nobody reviewed.
+        let has_comments = match ctx.var::<Vec<String>>("review_open_comments_before") {
+            Ok(before) => open_comment_ids(&comments.stdout)
+                .iter()
+                .any(|id| !before.contains(id)),
+            Err(_) => !comments.stdout.trim().is_empty(),
+        };
 
         let registry = ctx.tool_registry()?.clone();
         let project = match registry

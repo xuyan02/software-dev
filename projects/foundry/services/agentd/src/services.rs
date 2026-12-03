@@ -14,11 +14,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// `podman exec` has no timeout of its own; a stuck container must not hang the
+/// tool call (and the task) forever.
+const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub struct ServiceCapsules {
     agent_id: String,
     image: String,
     workspace: PathBuf,
-    services: Mutex<HashMap<String, LinuxCapsule>>,
+    services: Mutex<HashMap<String, Arc<LinuxCapsule>>>,
+}
+
+async fn exec_with_timeout(
+    capsule: &LinuxCapsule,
+    script: &str,
+) -> Result<linux_capsule::ExecOutput, String> {
+    match tokio::time::timeout(EXEC_TIMEOUT, capsule.exec(script)).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err(format!(
+            "podman exec did not finish within {}s",
+            EXEC_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 impl ServiceCapsules {
@@ -41,25 +59,33 @@ impl ServiceCapsules {
         image: Option<&str>,
     ) -> Result<Value, String> {
         let handle = service_handle(name)?;
-        let mut services = self.services.lock().await;
-        if services.contains_key(&handle) {
+        if self.services.lock().await.contains_key(&handle) {
             return Err(format!("service {handle} already exists"));
         }
         let image = image.unwrap_or(self.image.as_str()).to_string();
-        let capsule = LinuxCapsule::headless_with_image_workspace_and_labels(
-            image,
-            self.workspace.clone(),
-            vec![
-                ("foundry.agent_id".to_string(), self.agent_id.clone()),
-                ("foundry.service".to_string(), handle.clone()),
-                (
-                    "foundry.project".to_string(),
-                    project_id.unwrap_or_default().to_string(),
-                ),
-            ],
+        // Creating the capsule may pull the image; it must not happen under the
+        // `services` lock, which `service_stop` needs to reclaim a stuck service.
+        let capsule = match tokio::time::timeout(
+            CREATE_TIMEOUT,
+            LinuxCapsule::headless_with_image_workspace_and_labels(
+                image,
+                self.workspace.clone(),
+                vec![
+                    ("foundry.agent_id".to_string(), self.agent_id.clone()),
+                    ("foundry.service".to_string(), handle.clone()),
+                    (
+                        "foundry.project".to_string(),
+                        project_id.unwrap_or_default().to_string(),
+                    ),
+                ],
+            ),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        {
+            Ok(Ok(capsule)) => capsule,
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err(format!("service {handle} image was not ready in time")),
+        };
         let container = capsule.name().to_string();
         let cwd = cwd
             .map(str::to_string)
@@ -73,10 +99,7 @@ impl ServiceCapsules {
             log = quote(&log),
             handle = handle,
         );
-        let output = capsule
-            .exec(&script)
-            .await
-            .map_err(|error| error.to_string())?;
+        let output = exec_with_timeout(&capsule, &script).await?;
         if !output.success() {
             let _ = capsule.close().await;
             return Err(format!(
@@ -85,7 +108,12 @@ impl ServiceCapsules {
                 output.stderr_string()
             ));
         }
-        services.insert(handle.clone(), capsule);
+        let mut services = self.services.lock().await;
+        if services.contains_key(&handle) {
+            let _ = capsule.close().await;
+            return Err(format!("service {handle} already exists"));
+        }
+        services.insert(handle.clone(), Arc::new(capsule));
         Ok(json!({
             "handle": handle,
             "container": container,
@@ -99,16 +127,23 @@ impl ServiceCapsules {
 
     async fn status(&self, name: &str) -> Result<String, String> {
         let handle = service_handle(name)?;
-        let services = self.services.lock().await;
-        let capsule = services
-            .get(&handle)
-            .ok_or_else(|| format!("unknown service {handle}"))?;
-        let output = capsule
-            .exec(&format!(
+        // Clone the handle and release the lock: a stuck `exec` must not block
+        // `service_stop`, which is the only way to reclaim the capsule.
+        let capsule = {
+            let services = self.services.lock().await;
+            Arc::clone(
+                services
+                    .get(&handle)
+                    .ok_or_else(|| format!("unknown service {handle}"))?,
+            )
+        };
+        let output = exec_with_timeout(
+            capsule.as_ref(),
+            &format!(
                 "if [ -f /tmp/foundry-services/{handle}.pid ]; then pid=$(cat /tmp/foundry-services/{handle}.pid); if kill -0 \"$pid\" 2>/dev/null; then echo \"running pid=$pid\"; else echo \"stopped pid=$pid\"; fi; else echo not_started; fi; echo '--- log ---'; tail -n 80 /tmp/foundry-services/{handle}.log 2>/dev/null || true"
-            ))
-            .await
-            .map_err(|error| error.to_string())?;
+            ),
+        )
+        .await?;
         Ok(format!(
             "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,
@@ -119,17 +154,22 @@ impl ServiceCapsules {
 
     async fn logs(&self, name: &str, lines: u64) -> Result<String, String> {
         let handle = service_handle(name)?;
-        let services = self.services.lock().await;
-        let capsule = services
-            .get(&handle)
-            .ok_or_else(|| format!("unknown service {handle}"))?;
-        let output = capsule
-            .exec(&format!(
+        let capsule = {
+            let services = self.services.lock().await;
+            Arc::clone(
+                services
+                    .get(&handle)
+                    .ok_or_else(|| format!("unknown service {handle}"))?,
+            )
+        };
+        let output = exec_with_timeout(
+            capsule.as_ref(),
+            &format!(
                 "tail -n {} /tmp/foundry-services/{handle}.log 2>/dev/null || echo 'no log yet'",
                 lines.clamp(1, 2000)
-            ))
-            .await
-            .map_err(|error| error.to_string())?;
+            ),
+        )
+        .await?;
         Ok(output.stdout_string())
     }
 
@@ -140,6 +180,17 @@ impl ServiceCapsules {
             .remove(&handle)
             .ok_or_else(|| format!("unknown service {handle}"))?;
         let container = capsule.name().to_string();
+        // `close` consumes the capsule; a concurrent `status`/`logs` clone is
+        // short-lived, so give it a moment rather than leaking the container.
+        let capsule = match Arc::try_unwrap(capsule) {
+            Ok(capsule) => capsule,
+            Err(shared) => {
+                services.insert(handle.clone(), shared);
+                return Err(format!(
+                    "service {handle} is being inspected right now; retry stop"
+                ));
+            }
+        };
         capsule.close().await.map_err(|error| error.to_string())?;
         Ok(format!("stopped service {handle} ({container})"))
     }

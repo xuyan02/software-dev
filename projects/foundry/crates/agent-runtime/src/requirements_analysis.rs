@@ -98,6 +98,18 @@ pub async fn run(
         format!("{rendered_context}\n\n{}", request.user_message)
     };
 
+    // The `work` stage only declares `started`/`completed`, so a failed
+    // self-check would leave the task parked in `work` with nothing to see.
+    // Keep a handle on the tools to report the failure through the platform's
+    // `failed` operation, which makes the task retryable.
+    let failure_tools = Arc::clone(&tools);
+    let tool_context = graph_agent::ToolContext {
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
+        project_id: request.project_id.clone(),
+    };
+
     // The LLM must not complete the stage itself; TaskCompleteNode owns that.
     let mut tool_names = tools.names();
     tool_names
@@ -130,25 +142,51 @@ pub async fn run(
             params: LlmParams::default(),
         },
     );
-    context.set_tool_context(graph_agent::ToolContext {
-        run_id: request.task_id.clone(),
-        agent_id: Some(request.agent_id.clone()),
-        task_id: Some(request.task_id.clone()),
-        project_id: request.project_id.clone(),
-    });
+    context.set_tool_context(tool_context.clone());
 
     let agent = Agent::new("requirement-analysis", agent.graph, llm);
-    let output = agent
-        .run(context, Value::Null)
-        .await
-        .map_err(|error| RunError::Graph(error.to_string()))?;
+    let output = match agent.run(context, Value::Null).await {
+        Ok(output) => output,
+        Err(error) => {
+            report_failure(&failure_tools, &tool_context, &error.to_string()).await;
+            return Err(RunError::Graph(error.to_string()));
+        }
+    };
     let text = output.output.to_string();
     if output.exit.as_str() == FAILED_EXIT {
+        report_failure(&failure_tools, &tool_context, &text).await;
         return Err(RunError::Graph(text));
     }
     Ok(RunResult {
         final_message: Some(text),
     })
+}
+
+/// Record the failed self-check on the task and move it into the platform's
+/// `Failed` state, so the round is visible and can be retried.
+async fn report_failure(
+    tools: &Arc<ToolRegistry>,
+    context: &graph_agent::ToolContext,
+    reason: &str,
+) {
+    let task_id = context.task_id.clone().unwrap_or_default();
+    let _ = tools
+        .call(
+            "task_comment",
+            json!({
+                "task_id": task_id,
+                "body": format!("需求自检未通过：{reason}"),
+            }),
+            context,
+        )
+        .await;
+    let _ = tools
+        .call(
+            "task_operation",
+            json!({ "task_id": task_id, "operation": "failed" }),
+            context,
+        )
+        .await;
 }
 
 const ANALYSIS_USER_PROMPT: &str = include_str!("../prompts/requirement-analysis/analysis.user.md");

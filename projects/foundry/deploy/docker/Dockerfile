@@ -24,6 +24,16 @@ RUN npm run build
 
 # Runtime
 FROM debian:bookworm-slim
+# The control plane starts agentd, which starts a capsule per agent: the runtime
+# image therefore needs the capsule driver and the tools the capsule setup uses.
+# Without them `create_shell` fails with "podman not found" and no agent can run.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        openssh-client \
+        podman \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --create-home foundry
 COPY --from=builder /src/target/release/foundry-control-plane /usr/local/bin/foundry-control-plane
 COPY --from=builder /src/target/release/foundry-agentd /usr/local/bin/foundry-agentd

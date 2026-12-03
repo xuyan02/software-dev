@@ -327,6 +327,43 @@ impl Project {
         Ok(())
     }
 
+    /// Set the two repository addresses. They are required by every design-space
+    /// and source read (`repo_name`, `ensure_source`), so an explicit update path
+    /// has to exist: provisioning fills them for new projects only.
+    pub fn set_repositories(
+        &mut self,
+        arche_url: Option<String>,
+        git_repository: Option<String>,
+    ) -> Result<(), ProjectValidationError> {
+        if self.is_archived() {
+            return Err(ProjectValidationError(vec![
+                "archived projects cannot be edited".to_string(),
+            ]));
+        }
+        let mut errors = Vec::new();
+        if let Some(arche_url) = arche_url {
+            let arche_url = arche_url.trim().to_string();
+            if arche_url.is_empty() {
+                errors.push("arche_url cannot be empty".to_string());
+            } else {
+                self.arche_url = arche_url;
+            }
+        }
+        if let Some(git_repository) = git_repository {
+            let git_repository = git_repository.trim().to_string();
+            if git_repository.is_empty() {
+                errors.push("git_repository cannot be empty".to_string());
+            } else {
+                self.git_repository = git_repository;
+            }
+        }
+        if !errors.is_empty() {
+            return Err(ProjectValidationError(errors));
+        }
+        self.touch();
+        Ok(())
+    }
+
     pub fn update(
         &mut self,
         name: Option<String>,

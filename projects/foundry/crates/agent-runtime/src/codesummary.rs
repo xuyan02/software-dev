@@ -1124,7 +1124,12 @@ impl Node for VerifyNode {
                 )));
             }
         }
-        if ctx.var::<Vec<String>>("group_files").is_ok() {
+        // A group only reaches the review stage through a pushed branch. When
+        // the group's sources already match the design nothing is staged, so
+        // `design-consistency-groups/<task>` was never pushed and creating a
+        // merge request would fail the platform's source-branch check and take
+        // the whole run down with it.
+        if has_staged && ctx.var::<Vec<String>>("group_files").is_ok() {
             let registry = ctx.tool_registry()?.clone();
             let task_id = ctx.var::<String>("task_id")?;
             let source_branch = ctx.var::<String>("group_source_branch")?;
@@ -1147,7 +1152,8 @@ impl Node for VerifyNode {
                     NodeError::failed(format!("merge request creation failed: {}", error.message))
                 })?;
         }
-        Ok(json!({"next":"done", "commit": commit, "staged": has_staged}))
+        let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
+        Ok(json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": has_staged && group_mode}))
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {

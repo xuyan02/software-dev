@@ -34,6 +34,7 @@
         }
       ],
       "transitions": [
+        {"on": "count_active_children('detailed_design') > 0", "to": "working"},
         {"on": "no_work", "to": "waiting"},
         {"on": "attempted and count_active_children('detailed_design') > 0", "to": "working"},
         {"on": "attempted and count_active_children('detailed_design') == 0", "to": "waiting"}

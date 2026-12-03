@@ -630,20 +630,6 @@ impl ProjectRepository for PostgresStore {
         .await
         .map_err(backend)?;
         sqlx::query(
-            "delete from links \
-             where from_id in ( \
-                 select id from issues where project_id = $1 \
-                 union all select id from tasks where project_id = $1 \
-             ) or to_id in ( \
-                 select id from issues where project_id = $1 \
-                 union all select id from tasks where project_id = $1 \
-             )",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query(
             "delete from event_consumer_cursors \
              where partition_key in (select id::text from tasks where project_id = $1)",
         )
@@ -696,11 +682,6 @@ impl ProjectRepository for PostgresStore {
             .await
             .map_err(backend)?;
         sqlx::query("delete from documents where project_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
-        sqlx::query("delete from decisions where project_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await

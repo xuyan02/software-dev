@@ -14,7 +14,7 @@
 
 use crate::arche_upload::ArcheUploadNode;
 use crate::quality_gate::QualityGate;
-use crate::quality_review::QualityGateNode;
+use crate::quality_review::{CommentSnapshotNode, QualityGateNode};
 use crate::tool_shell::{call_shell, command_error, quote};
 use crate::{AgentRunRequest, RunError, RunResult, TaskCompleteNode};
 use async_trait::async_trait;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 const PREPARE_NODE: &str = "quality_prepare";
 const DESIGN_NODE: &str = "quality_design";
+const SNAPSHOT_NODE: &str = "quality_comment_snapshot";
 const REVIEW_NODE: &str = "quality_review";
 const VERIFY_NODE: &str = "quality_verify";
 const UPLOAD_NODE: &str = "quality_upload";
@@ -138,14 +139,20 @@ impl StageReviewAgent {
                     create_branch: false,
                 },
             )
+            .node(
+                SNAPSHOT_NODE,
+                CommentSnapshotNode::new(comment_command.clone()),
+            )
             .llm_node(REVIEW_NODE, PromptNode { system, user })
             .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(
                 GATE_NODE,
                 QualityGateNode::new(stage, spec.quality_stage, level, comment_command),
             )
-            .edge(PREPARE_NODE, 0, REVIEW_NODE)
+            .edge(PREPARE_NODE, 0, SNAPSHOT_NODE)
             .edge(PREPARE_NODE, 1, FAILED_EXIT)
+            .edge(SNAPSHOT_NODE, 0, REVIEW_NODE)
+            .edge(SNAPSHOT_NODE, 1, FAILED_EXIT)
             .edge(REVIEW_NODE, 0, UPLOAD_NODE)
             .edge(UPLOAD_NODE, 0, GATE_NODE)
             .edge(UPLOAD_NODE, 1, FAILED_EXIT)
@@ -227,6 +234,48 @@ pub async fn run_finalize(
         task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     };
+    match run_finalize_steps(spec, Arc::clone(&tools), request, context.clone()).await {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            // `finalize` declares only `done`, so a failed step would leave the
+            // task parked in the stage forever. Report the failure on the task
+            // and use the platform-level `failed` operation so it becomes
+            // visible and retryable.
+            let reason = match &error {
+                RunError::Graph(message) => message.clone(),
+                other => other.to_string(),
+            };
+            let _ = tool_json(
+                &tools,
+                &context,
+                "task_comment",
+                json!({
+                    "task_id": context.task_id.clone().unwrap_or_default(),
+                    "body": format!("finalize 失败：{reason}"),
+                }),
+            )
+            .await;
+            let _ = tool_json(
+                &tools,
+                &context,
+                "task_operation",
+                json!({
+                    "task_id": context.task_id.clone().unwrap_or_default(),
+                    "operation": "failed",
+                }),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+async fn run_finalize_steps(
+    spec: &StageSpec,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+    context: graph_agent::ToolContext,
+) -> Result<RunResult, RunError> {
     let task = tool_json(
         &tools,
         &context,
@@ -813,6 +862,15 @@ async fn run_graph(
         .run(context, Value::Null)
         .await
         .map_err(|error| RunError::Graph(error.to_string()))?;
+    // Token usage used to stop at the provider response; without a consumer a
+    // run's cost was unobservable.
+    tracing::info!(
+        agent = agent_id,
+        task_id = %request.task_id,
+        input_tokens = output.usage.input_tokens,
+        output_tokens = output.usage.output_tokens,
+        "agent run token usage"
+    );
     let text = output.output.to_string();
     if output.exit.as_str() == FAILED_EXIT {
         return Err(RunError::Graph(text));

@@ -3,10 +3,11 @@
 检查前：
 
 1. 完整运行 `arche help interaction` 和本次涉及类型的帮助。
-2. 读取交互空间全文：
-   `arche show interaction --format md --recursive --with-qname`
-3. 读取需求文档全文：
-   `arche show requirement --format md --recursive --with-qname`
+2. 读取交互空间与需求文档全文。`shell` 只把前 64 KiB 交给模型，超长输出会被截断且
+   没有任何提示，所以先落盘再分块读，直到覆盖 `wc -l` 的全部行：
+   `arche show interaction --format md --recursive --with-qname > /tmp/interaction.md && wc -l /tmp/interaction.md`
+   `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`
+   用 `sed -n '1,800p' /tmp/interaction.md` 分块读取，再用下一段继续，直到读完。
 
 审查方式：
 
@@ -14,12 +15,12 @@
 - 每张图都必须下载并用 `read_image` 亲眼看过：
   `arche download <image-qname> --file /tmp/<name>.png`
   `read_image /tmp/<name>.png`
-- 检查：
-  - 图片是否只包含该元素，或页面元素是否完整表达页面；
-  - 文案、字段标签、按钮文字是否与交互设计一致；
-  - 状态是否覆盖完整、状态之间是否可区分；
-  - 布局、层级、可读性是否足以指导实现；
-  - 是否有缺失元素、错误文案、不可用状态没有表达。
+- 只判本等级标准（L2）：
+  - 每个交互元素至少有一个默认状态图；
+  - `ui-mockups` 的 topic 标题非空；
+  - topic.body 恰好一张 DocumentImage，media_type 为 image/png，数据非空；
+  - 图片能打开、能看清，且确实对应这个元素。
+  覆盖范围、状态完备性、文案与视觉风格属于 L3/L4/L5，不要在这里判。
 - 不合格的图片写清楚问题：元素 qname、状态、图片 qname、问题和期望修改。
 - 不要修改设计对象，不要重新生成图片；只写审查评论。
 

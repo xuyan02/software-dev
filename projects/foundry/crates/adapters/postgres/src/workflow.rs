@@ -161,8 +161,9 @@ impl PostgresStore {
     /// pins a published version.
     ///
     /// The platform catalog is system state, not business data: it is
-    /// reproduced on every startup. A mismatch with an existing v1 is fatal
-    /// because published versions are immutable.
+    /// reproduced on every startup. Published versions are immutable, so a
+    /// builtin whose body changed in the binary is published as a new version;
+    /// tasks that pinned the older version keep it.
     pub async fn seed_builtin_workflows(&self) -> Result<(), RepoError> {
         let workflows = foundry_domain::builtin_workflows();
         for workflow in &workflows {
@@ -213,16 +214,22 @@ impl PostgresStore {
                 .map_err(backend)?;
                 let stored: WorkflowBody = serde_json::from_value(stored).map_err(backend)?;
                 if &stored != workflow.body_ref() {
-                    // Builtins are shipped with the application, unlike
-                    // user-published workflows. Reconcile v1 so an existing
-                    // database follows the embedded definition.
+                    // Published versions are immutable: the catalog caches a
+                    // resolved AST per `(workflow_id, version)` forever, and
+                    // tasks pin the version they started on. Rewriting v1 in
+                    // place would give one `(workflow_id, version)` two
+                    // definitions in the same process. Publish the embedded
+                    // definition as the next version instead, so new tasks
+                    // follow the binary and running tasks keep their pinned
+                    // AST.
                     tracing::warn!(
                         workflow = id,
-                        "builtin workflow v1 changed; updating it from the embedded definition"
+                        "builtin workflow changed; publishing it as a new version"
                     );
                     sqlx::query(
-                        "update workflow_versions set body = $2 \
-                         where workflow_id = $1 and version = 1",
+                        "insert into workflow_versions (workflow_id, version, body) \
+                         select $1, coalesce(max(version), 0) + 1, $2 \
+                         from workflow_versions where workflow_id = $1",
                     )
                     .bind(id)
                     .bind(&body)

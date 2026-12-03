@@ -784,6 +784,12 @@ impl AgentRuntime {
             .run(context, Value::String(user))
             .await
             .map_err(|error| RunError::Graph(error.to_string()))?;
+        tracing::info!(
+            agent = "foundry-agent",
+            input_tokens = output.usage.input_tokens,
+            output_tokens = output.usage.output_tokens,
+            "agent run token usage"
+        );
         let final_message = output
             .output
             .get("message")

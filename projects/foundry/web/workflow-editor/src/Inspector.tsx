@@ -1158,6 +1158,8 @@ function StageInspector({
         <h3>Stage</h3>
         <DocField label="name">{stage.name}</DocField>
         <DocField label="初始 stage">{isInitial ? '是' : '否'}</DocField>
+        <DocField label="reject_to">{stage.reject_to ?? '未设置'}</DocField>
+        <DocField label="retry_to">{stage.retry_to ?? '未设置'}</DocField>
         <DocField label="active roles">
           <DocChips values={stage.active_roles} empty="无角色" />
         </DocField>

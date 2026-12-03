@@ -17,8 +17,6 @@ pub enum DomainEventKind {
     IssueTransitioned,
     DesignCreated,
     DesignTransitioned,
-    DecisionOpened,
-    DecisionDecided,
     TaskCreated,
     TaskStateChanged,
     TaskStageChanged,

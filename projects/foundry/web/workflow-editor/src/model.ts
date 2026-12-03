@@ -223,8 +223,8 @@ export function addTransition(
 }
 
 /**
- * Renames a stage and every reference to it. `initial_stage` and transition
- * targets are the only places a stage name appears in the AST.
+ * Renames a stage and every reference to it: `initial_stage`, transition
+ * targets and the per-stage `reject_to` / `retry_to` recovery targets.
  */
 export function renameStage(
   body: WorkflowBody,
@@ -237,6 +237,8 @@ export function renameStage(
     stages: body.stages.map((stage) => {
       const copy = structuredClone(stage);
       if (copy.name === from) copy.name = to;
+      if (copy.reject_to === from) copy.reject_to = to;
+      if (copy.retry_to === from) copy.retry_to = to;
       for (const transition of copy.transitions) {
         if (transition.to === from) transition.to = to;
       }
@@ -280,6 +282,8 @@ export function stageReferences(body: WorkflowBody, name: string): string[] {
   const references: string[] = [];
   if (body.initial_stage === name) references.push('初始 stage');
   for (const stage of body.stages) {
+    if (stage.reject_to === name) references.push(`${stage.name} 的 reject_to`);
+    if (stage.retry_to === name) references.push(`${stage.name} 的 retry_to`);
     stage.transitions.forEach((transition, index) => {
       if (transition.to === name) {
         references.push(`${stage.name} 的转移 ${index + 1}`);
@@ -570,6 +574,15 @@ export function stageIncomingReferences(
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
   for (const stage of body.stages) {
+    // A stage referenced by a recovery target cannot be deleted either; the
+    // runtime would fail to re-enter it. The editor has no field selection for
+    // those, so point at the owning stage.
+    if (stage.reject_to === name || stage.retry_to === name) {
+      references.push({
+        label: `${stage.name} 的失败恢复目标`,
+        selection: { kind: 'stage', stage: stage.name },
+      });
+    }
     stage.transitions.forEach((transition, index) => {
       if (transition.to === name) {
         references.push({

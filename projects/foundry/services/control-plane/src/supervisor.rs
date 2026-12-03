@@ -257,6 +257,11 @@ impl AgentSupervisor {
             Err(error) => {
                 let message = format!("cannot start {}: {error}", binary.display());
                 tracing::warn!(agent_id = %id, error = %message, "agentd spawn failed");
+                // The session was minted for a process that does not exist.
+                let _ = self
+                    .store
+                    .revoke_account_sessions(definition.account_id)
+                    .await;
                 return Err(message);
             }
         };
@@ -268,17 +273,23 @@ impl AgentSupervisor {
         }
 
         let pid = child.id().unwrap_or(0) as i32;
-        self.store
-            .agent_process_started(id, pid)
-            .await
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = self.store.agent_process_started(id, pid).await {
+            let _ = self
+                .store
+                .revoke_account_sessions(definition.account_id)
+                .await;
+            return Err(error.to_string());
+        }
         self.running.lock().await.insert(id);
         tracing::info!(agent_id = %id, pid, "agentd started");
 
         let supervisor = Arc::clone(self);
+        let account_id = definition.account_id;
         tokio::spawn(async move {
             let status = child.wait().await;
-            supervisor.running.lock().await.remove(&id);
+            // Write the terminal state before leaving `running`: `restart` treats
+            // "not in running" as "old process is gone" and starts a new one, whose
+            // `agent_process_started` must not be overwritten by this write.
             let deliberate = supervisor.stopping.lock().await.remove(&id);
             if deliberate {
                 let _ = supervisor.store.agent_process_stopped(id).await;
@@ -291,6 +302,9 @@ impl AgentSupervisor {
                 let _ = supervisor.store.agent_process_failed(id, &message).await;
                 tracing::warn!(agent_id = %id, error = %message, "agentd exited unexpectedly");
             }
+            // The process is gone: its token must not stay usable.
+            let _ = supervisor.store.revoke_account_sessions(account_id).await;
+            supervisor.running.lock().await.remove(&id);
         });
         Ok(())
     }
@@ -301,8 +315,8 @@ impl AgentSupervisor {
             terminate(pid);
         }
         if !self.running.lock().await.contains(&id) {
-            // The child-exit task removes this entry before logging. Only log
-            // here when that task has not handled the stop.
+            // The child-exit task writes the terminal state and then removes
+            // this entry; when it already ran, there is nothing left to record.
             let pending = self.stopping.lock().await.remove(&id);
             self.store
                 .agent_process_stopped(id)
@@ -406,7 +420,6 @@ fn role_can_start_without_model(role: &str) -> bool {
     matches!(
         role,
         "dispatcher"
-            | "software_development:assessor"
             | "code_develop:merge_request_creator"
             | "code_develop:tester"
             | "code_develop:merger"
@@ -507,7 +520,6 @@ mod tests {
     fn deterministic_roles_start_without_a_model_key() {
         for role in [
             "dispatcher",
-            "software_development:assessor",
             "code_develop:tester",
             "release:observer",
         ] {

@@ -311,6 +311,11 @@ pub struct UpdateProjectRequest {
     pub skip_human_review: Option<bool>,
     #[serde(default)]
     pub test_capsule: Option<CapsuleProfile>,
+    /// Fill the addresses that 0042/0043 added for projects created before them.
+    #[serde(default)]
+    pub arche_url: Option<String>,
+    #[serde(default)]
+    pub git_repository: Option<String>,
 }
 
 impl UpdateProjectRequest {
@@ -323,6 +328,8 @@ impl UpdateProjectRequest {
             status: self.status,
             skip_human_review: self.skip_human_review,
             test_capsule: self.test_capsule,
+            arche_url: self.arche_url,
+            git_repository: self.git_repository,
         }
     }
 }
@@ -416,6 +423,10 @@ pub struct ProjectUpdateForm {
     pub skip_human_review: bool,
     #[serde(default)]
     pub test_capsule: String,
+    #[serde(default)]
+    pub arche_url: String,
+    #[serde(default)]
+    pub git_repository: String,
 }
 
 impl ProjectUpdateForm {
@@ -432,6 +443,8 @@ impl ProjectUpdateForm {
             },
             skip_human_review: Some(self.skip_human_review),
             test_capsule: self.test_capsule.trim().parse().ok(),
+            arche_url: optional_text(&self.arche_url),
+            git_repository: optional_text(&self.git_repository),
         }
     }
 }
@@ -518,6 +531,11 @@ pub struct CreateIssueRequest {
     pub actual: Option<String>,
     #[serde(default)]
     pub pool: Option<IssuePool>,
+    /// Account handle that owns the issue.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub impact: Option<String>,
 }
 
 impl CreateIssueRequest {
@@ -537,7 +555,19 @@ impl CreateIssueRequest {
             expected: self.expected,
             actual: self.actual,
             pool: self.pool,
+            assignee: self.assignee.map(IssueAssignee::from_handle),
+            impact: self.impact,
         }
+    }
+}
+
+/// The create/update inputs name an assignee by account handle; the aggregate
+/// stores the actor it resolves to.
+struct IssueAssignee;
+
+impl IssueAssignee {
+    fn from_handle(handle: String) -> foundry_domain::Actor {
+        foundry_domain::Actor::human(handle)
     }
 }
 
@@ -646,6 +676,10 @@ pub struct NewIssueForm {
     pub expected: String,
     #[serde(default)]
     pub actual: String,
+    #[serde(default)]
+    pub assignee: String,
+    #[serde(default)]
+    pub impact: String,
 }
 
 impl NewIssueForm {
@@ -686,6 +720,8 @@ impl NewIssueForm {
             expected: optional_text(&self.expected),
             actual: optional_text(&self.actual),
             pool: None,
+            assignee: optional_text(&self.assignee).map(IssueAssignee::from_handle),
+            impact: optional_text(&self.impact),
         }
     }
 }

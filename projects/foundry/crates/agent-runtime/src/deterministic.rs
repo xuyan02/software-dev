@@ -7,35 +7,12 @@
 
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_EVIDENCE: usize = 12_000;
 const DESIGN_BATCH_LIMIT: usize = 5;
 const DEVELOPMENT_BATCH_LIMIT: usize = 1;
-const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "c", "cc", "cpp", "h", "hpp", "go", "java", "kt", "kts", "scala", "cs", "fs", "swift",
-    "m", "mm", "py", "rb", "php", "js", "jsx", "ts", "tsx", "vue", "svelte", "html", "css", "scss",
-    "sass", "less", "sql", "sh", "bash", "zsh", "fish", "ps1", "lua", "r", "jl", "ex", "exs",
-    "erl", "hs", "ml", "clj", "dart", "sol", "zig", "nim",
-];
-const MANIFESTS: &[&str] = &[
-    "Cargo.toml",
-    "package.json",
-    "pyproject.toml",
-    "requirements.txt",
-    "go.mod",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "Gemfile",
-    "composer.json",
-    "CMakeLists.txt",
-    "Makefile",
-    "Dockerfile",
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesignIterationScope {
     Legacy,
@@ -77,7 +54,6 @@ impl DesignIterationScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeterministicMode {
-    Assessor,
     ArchitectureDesignDispatcher,
     ArchitectureDesignVerifier,
     CodeMergeRequestCreator,
@@ -139,7 +115,6 @@ pub async fn run(
     };
     let task_id = parse_task_id(&request)?;
     let result = match mode {
-        DeterministicMode::Assessor => assessor(tools, shell, &context, &request, task_id).await,
         DeterministicMode::CodeMergeRequestCreator => {
             code_merge_request_creator(tools, shell, &context, &request, task_id).await
         }
@@ -226,115 +201,6 @@ pub async fn run(
     result.map(|message| RunResult {
         final_message: Some(message),
     })
-}
-
-async fn assessor(
-    tools: &ToolRegistry,
-    shell: Option<&Arc<dyn Shell>>,
-    context: &ToolContext,
-    request: &AgentRunRequest,
-    task_id: Uuid,
-) -> Result<String, RunError> {
-    let shell = required_shell(shell)?;
-    let project = project_info(tools, context).await?;
-    let project_id = context
-        .project_id
-        .as_deref()
-        .or_else(|| project.get("id").and_then(Value::as_str))
-        .ok_or_else(|| RunError::Graph("assessment requires a project id".to_string()))?;
-    let Some(url) = project.get("git_repository").and_then(Value::as_str) else {
-        let evidence = "项目没有 git_repository，无法读取源码。";
-        comment(tools, context, task_id, evidence).await?;
-        send(tools, context, task_id, "assessment:failed").await?;
-        return Ok(evidence.to_string());
-    };
-    let branch = project
-        .get("git_branch")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let (arche, prepared) = ensure_arche(shell, &project, project_id).await?;
-    if prepared.exit_code != Some(0) {
-        let evidence = evidence(
-            "项目评估",
-            &format!("无法准备 Arche 工作区\n{}", shell_evidence(&prepared)),
-        );
-        comment(tools, context, task_id, &evidence).await?;
-        send(tools, context, task_id, "assessment:failed").await?;
-        return Ok(evidence);
-    }
-    let mut fetch = format!("cd {} && arche source fetch", quote(&arche));
-    if !branch.is_empty() {
-        fetch.push_str(&format!(" && arche source checkout {}", quote(branch)));
-    }
-    let fetched = shell.exec(&fetch).await.map_err(shell_error)?;
-    if fetched.exit_code != Some(0) {
-        let evidence = evidence(
-            "项目评估",
-            &format!("无法读取源码仓库 {url}\n{}", shell_evidence(&fetched)),
-        );
-        comment(tools, context, task_id, &evidence).await?;
-        send(tools, context, task_id, "assessment:failed").await?;
-        return Ok(evidence);
-    }
-
-    let listing = shell
-        .exec(&format!("cd {} && arche source ls", quote(&arche)))
-        .await
-        .map_err(shell_error)?;
-    if listing.exit_code != Some(0) {
-        let evidence = evidence(
-            "项目评估",
-            &format!("无法列出源码文件\n{}", shell_evidence(&listing)),
-        );
-        comment(tools, context, task_id, &evidence).await?;
-        send(tools, context, task_id, "assessment:failed").await?;
-        return Ok(evidence);
-    }
-    let files = listing
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    let has_code = has_code_files(files.iter().copied());
-    let languages = language_counts(files.iter().copied());
-    let commit = shell
-        .exec(&format!("git -C {} rev-parse --short HEAD", quote(&arche)))
-        .await
-        .ok()
-        .filter(|output| output.exit_code == Some(0))
-        .map(|output| output.stdout.trim().to_string())
-        .unwrap_or_default();
-    let language_summary = languages
-        .iter()
-        .map(|(language, count)| format!("{language}={count}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let evidence = evidence(
-        "项目评估",
-        &format!(
-            "branch={}\ncommit={}\nfiles={}\nhas_code={}\nlanguages={}\nmanifests={}",
-            if branch.is_empty() {
-                "(default)"
-            } else {
-                branch
-            },
-            commit,
-            files.len(),
-            has_code,
-            language_summary,
-            manifest_names(files.iter().copied()).join(", "),
-        ),
-    );
-    let _ = request;
-    comment(tools, context, task_id, &evidence).await?;
-    let operation = if has_code {
-        "assessment:code_present"
-    } else {
-        "assessment:no_code"
-    };
-    send(tools, context, task_id, operation).await?;
-    Ok(evidence)
 }
 
 async fn code_merge_request_creator(
@@ -2037,6 +1903,13 @@ async fn batch_dispatcher(
         .map(|issue| format!("- {}: {}", issue_title(issue), issue_description(issue)))
         .collect::<Vec<_>>()
         .join("\n");
+    // Each dispatch marks the children it spawns with the round it belongs to.
+    // The verifier uses the newest marker: "this round" is the last dispatch,
+    // not every child the iteration ever created (a child that failed once
+    // would otherwise block every later round).
+    let round = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
     let task = tool_json(
         tools,
         context,
@@ -2051,6 +1924,7 @@ async fn batch_dispatcher(
                 "input": {
                     "issue_ids": issue_ids,
                     "requirements": requirements,
+                    "round": round,
                 }
             }]
         }),
@@ -2144,6 +2018,20 @@ async fn batch_verifier(
         .iter()
         .filter(|child| child.get("workflow").and_then(Value::as_str) == Some(child_workflow))
         .collect::<Vec<_>>();
+    let latest_round = tasks
+        .iter()
+        .filter_map(|child| child_round(child))
+        .max()
+        .map(str::to_owned);
+    let tasks = tasks
+        .into_iter()
+        .filter(|child| match (&latest_round, child_round(child)) {
+            // Children without a marker predate the marker; keep them so an
+            // iteration that is already running still finishes.
+            (Some(latest), Some(round)) => round == latest,
+            _ => true,
+        })
+        .collect::<Vec<_>>();
     let verified = !tasks.is_empty()
         && tasks.iter().all(|child| {
             child.get("state").and_then(Value::as_str) == Some("completed")
@@ -2227,6 +2115,14 @@ async fn batch_verifier(
     comment(tools, context, task_id, &evidence).await?;
     send(tools, context, task_id, "verify:blocked").await?;
     Ok(evidence)
+}
+
+/// Round marker a dispatcher writes into every child it spawns.
+fn child_round(child: &Value) -> Option<&str> {
+    child
+        .get("input")
+        .and_then(|input| input.get("round"))
+        .and_then(Value::as_str)
 }
 
 async fn children(
@@ -2932,45 +2828,6 @@ fn truncate(text: &str, limit: usize) -> String {
     truncated
 }
 
-fn has_code_files<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
-    paths.into_iter().any(|path| {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        MANIFESTS.contains(&name)
-            || path
-                .rsplit_once('.')
-                .map(|(_, extension)| {
-                    SOURCE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-                })
-                .unwrap_or(false)
-    })
-}
-
-fn language_counts<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for path in paths {
-        let Some((_, extension)) = path.rsplit_once('.') else {
-            continue;
-        };
-        let extension = extension.to_ascii_lowercase();
-        if SOURCE_EXTENSIONS.contains(&extension.as_str()) {
-            *counts.entry(extension).or_insert(0) += 1;
-        }
-    }
-    counts
-}
-
-fn manifest_names<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut names = paths
-        .into_iter()
-        .filter_map(|path| path.rsplit('/').next())
-        .filter(|name| MANIFESTS.contains(name))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    names
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2991,17 +2848,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_source_files_and_ignores_documents() {
-        assert!(has_code_files(
-            ["src/main.rs", "README.md", "docs/design.md"].into_iter()
-        ));
-        assert!(has_code_files(["Cargo.toml"].into_iter()));
-        assert!(!has_code_files(
-            ["README.md", "docs/design.md", "images/logo.png"].into_iter()
-        ));
-    }
-
-    #[test]
     fn branches_are_restricted_to_git_safe_characters() {
         assert!(valid_branch("code/issue-1"));
         assert!(valid_branch("release/2026.11"));
@@ -3009,15 +2855,6 @@ mod tests {
         assert!(!valid_branch("/main"));
         assert!(!valid_branch("code;rm -rf /"));
         assert!(!valid_branch(""));
-    }
-
-    #[test]
-    fn language_counts_only_include_known_source_extensions() {
-        let counts =
-            language_counts(["src/a.rs", "src/b.rs", "web/app.ts", "README.md"].into_iter());
-        assert_eq!(counts.get("rs"), Some(&2));
-        assert_eq!(counts.get("ts"), Some(&1));
-        assert!(!counts.contains_key("md"));
     }
 
     #[test]

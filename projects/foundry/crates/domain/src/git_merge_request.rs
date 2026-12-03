@@ -13,7 +13,6 @@ use uuid::Uuid;
 pub enum GitMergeRequestStatus {
     Open,
     Merged,
-    Closed,
 }
 
 impl GitMergeRequestStatus {
@@ -21,7 +20,6 @@ impl GitMergeRequestStatus {
         match self {
             Self::Open => "open",
             Self::Merged => "merged",
-            Self::Closed => "closed",
         }
     }
 
@@ -29,7 +27,6 @@ impl GitMergeRequestStatus {
         match value {
             "open" => Some(Self::Open),
             "merged" => Some(Self::Merged),
-            "closed" => Some(Self::Closed),
             _ => None,
         }
     }
@@ -61,6 +58,9 @@ pub struct GitMergeRequestDAO {
     pub approved_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub merge_commit: Option<String>,
+    /// Review URL created upstream by Git delivery, when there is one.
+    #[serde(default)]
+    pub delivery_url: Option<String>,
 }
 
 impl GitMergeRequestDAO {
@@ -106,6 +106,7 @@ pub struct GitMergeRequest {
     #[serde(with = "time::serde::rfc3339::option")]
     pub approved_at: Option<OffsetDateTime>,
     pub merge_commit: Option<String>,
+    pub delivery_url: Option<String>,
 }
 
 impl From<GitMergeRequestDAO> for GitMergeRequest {
@@ -127,6 +128,7 @@ impl From<GitMergeRequestDAO> for GitMergeRequest {
             approved_by: value.approved_by,
             approved_at: value.approved_at,
             merge_commit: value.merge_commit,
+            delivery_url: value.delivery_url,
         }
     }
 }
@@ -329,6 +331,7 @@ mod tests {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            delivery_url: None,
         }
     }
 

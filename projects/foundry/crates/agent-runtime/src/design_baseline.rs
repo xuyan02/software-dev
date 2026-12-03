@@ -641,23 +641,26 @@ async fn restore_workspace(
         }
     }
 
-    // A restored workspace keeps its source checkout and any uncommitted work.
-    // Only rebuild the source checkout when it is missing.
+    // The restored workspace may belong to another task: agentd reuses one
+    // workspace per agent, and a snapshot survives every failed run. Re-align
+    // the source worktree with this project's branch instead of trusting
+    // whatever checkout the previous task left behind, otherwise the design
+    // baseline would be written against foreign source code.
     let _ = arche_ok(
         shell,
         arche_workspace,
         format!("source set-url {}", q(&project.git_repository)),
     )
     .await;
-    let source_status = arche(shell, arche_workspace, "source status".to_owned()).await?;
-    if source_status.exit_code != Some(0) || source_status.stdout.contains("no source worktree") {
-        arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
-        arche_source(
-            shell,
-            arche_workspace,
-            format!("checkout {}", q(&project.git_branch)),
-        )
-        .await?;
+    arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
+    arche_source(
+        shell,
+        arche_workspace,
+        format!("checkout {}", q(&project.git_branch)),
+    )
+    .await?;
+    if stage == "baseline" {
+        arche_ok(shell, arche_workspace, "source sync".to_owned()).await?;
     }
     if stage == "baseline" || stage == "fix" {
         // Nothing else: the restored snapshot carries the stage-specific state.

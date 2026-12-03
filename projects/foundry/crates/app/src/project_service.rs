@@ -244,6 +244,11 @@ where
                 .set_test_capsule(test_capsule)
                 .map_err(|error| ServiceError::Validation(error.to_string()))?;
         }
+        if command.arche_url.is_some() || command.git_repository.is_some() {
+            project
+                .set_repositories(command.arche_url, command.git_repository)
+                .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        }
         if command.status == Some(ProjectStatus::Archived) {
             project
                 .archive()

@@ -10,7 +10,15 @@
 
 工作方式：
 
-1. 读取需求空间和当前分支的 open 评论；
+1. Arche 工作区在 `/home/project`，平台已检出需求分支。先确认工作区：
+   `cd /home/project && arche status`；命令报错时停止本轮并返回错误，不要自行修复。
+   读取需求空间全文（`shell` 只把前 64 KiB 交给模型，超长输出会被截断且没有提示，
+   所以先落盘再分块读，直到覆盖 `wc -l` 给出的全部行）：
+   `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`
+   `sed -n '1,800p' /tmp/requirement.md`，再用下一段继续，直到读完。
+   读取当前分支的 open 评论：
+   `arche comment list requirement --subtree --open`；
+   写评论用 `arche comment add <target> "<审查意见>"`。
 2. 只检查 L5 文风，假设 L2、L3、L4 已通过；
 3. 对不准确、不一致、有歧义的表述写具体评论；
 4. 不修改需求对象；

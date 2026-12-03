@@ -80,6 +80,22 @@ impl ArcheSsh {
         repo: &str,
     ) -> Result<ArcheSshCredential, String> {
         let _guard = self.lock.lock().await;
+        // A revoked key must not be silently replaced by a fresh one: the
+        // account is not allowed to reach the design space until an operator
+        // issues access again explicitly.
+        let revoked: Option<bool> = sqlx::query_scalar(
+            "select revoked_at is not null from agent_arche_keys where account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| format!("load agent SSH key state: {error}"))?;
+        if revoked == Some(true) {
+            return Err(
+                "Arche SSH access for this account was revoked; issue a new key explicitly"
+                    .to_string(),
+            );
+        }
         let private_key = match self.load_key(account_id).await? {
             Some(private_key) => private_key,
             None => {
@@ -126,6 +142,17 @@ impl ArcheSsh {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("remove allowlist: {error}")),
         }
+        // Record the revocation, otherwise the next `credential` call re-issues
+        // a key for the account (`load_key` only filtered the column that nothing
+        // ever wrote) and the allowlist comes back with it.
+        sqlx::query(
+            "update agent_arche_keys set revoked_at = now() \
+             where account_id = $1 and revoked_at is null",
+        )
+        .bind(account_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| format!("revoke agent SSH key: {error}"))?;
         self.write_authorized_keys().await
     }
 

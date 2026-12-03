@@ -155,6 +155,8 @@ async fn call_tool(
                         expected: args.expected,
                         actual: args.actual,
                         pool: args.pool,
+                        assignee: args.assignee.map(foundry_domain::Actor::human),
+                        impact: args.impact,
                     },
                 )
                 .await
@@ -361,6 +363,8 @@ fn tool_definitions() -> Value {
                     "reproduction": { "type": "string" },
                     "expected": { "type": "string" },
                     "actual": { "type": "string" },
+                    "assignee": { "type": "string", "description": "Account handle that owns the issue." },
+                    "impact": { "type": "string" },
                     "pool": {
                         "type": "string",
                         "enum": ["requirements", "design", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
@@ -560,6 +564,10 @@ struct CreateIssueArgs {
     actual: Option<String>,
     #[serde(default)]
     pool: Option<IssuePool>,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    impact: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

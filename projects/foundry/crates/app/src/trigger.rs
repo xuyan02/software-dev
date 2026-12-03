@@ -825,7 +825,14 @@ where
                 "上一轮触发器任务还没有结束".to_string(),
             ));
         }
-        let mut input = trigger.input.clone();
+        // Rows written before trigger input was validated can still hold a
+        // scalar or an array. Keep that payload instead of dropping it, so the
+        // documented `trigger_*` fields are always present on the task input.
+        let mut input = match trigger.input.clone() {
+            Value::Object(object) => Value::Object(object),
+            Value::Null => json!({}),
+            other => json!({ "value": other }),
+        };
         if let Some(object) = input.as_object_mut() {
             object.insert("trigger_id".to_string(), json!(trigger.id));
             object.insert("trigger_name".to_string(), json!(trigger.name));

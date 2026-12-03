@@ -269,7 +269,7 @@
         }
       ],
       "transitions": [
-        {"on": "resolved", "to": "human_review"}
+        {"on": "resolved", "to": "merge_request"}
       ]
     }
   ]

@@ -191,6 +191,19 @@ impl ArcheAccess {
         let dir = cache_root.join(key);
         let _guard = self.git_lock.lock().map_err(|error| error.to_string())?;
 
+        // A project that changed its `git_repository` gets a different cache
+        // key. Drop the clones of the previous URLs: they belong to this
+        // project and no request can ever resolve to them again.
+        if let Ok(entries) = fs::read_dir(cache_root) {
+            let prefix = format!("{}-", project.id);
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix) && entry.path() != dir {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
         if !dir.join("HEAD").is_file() {
             if dir.exists() {
                 fs::remove_dir_all(&dir)

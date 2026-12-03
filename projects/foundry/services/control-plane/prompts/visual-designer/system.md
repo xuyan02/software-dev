@@ -7,10 +7,11 @@
 
 1. 完整运行 `arche help interaction`、`arche help interaction-page`、
    `arche help interaction-button` 等本次涉及的交互类型帮助。
-2. 读取交互空间全文：
-   `arche show interaction --format md --recursive --with-qname`
-3. 读取需求文档全文：
-   `arche show requirement --format md --recursive --with-qname`
+2. 读取交互空间与需求文档全文。`shell` 只把前 64 KiB 交给模型，超长输出会被截断且
+   没有任何提示，所以先落盘再分块读，直到覆盖 `wc -l` 的全部行：
+   `arche show interaction --format md --recursive --with-qname > /tmp/interaction.md && wc -l /tmp/interaction.md`
+   `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`
+   用 `sed -n '1,800p' /tmp/interaction.md` 分块读取，再用下一段继续，直到读完。
 
 工作方式：
 

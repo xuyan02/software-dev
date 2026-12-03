@@ -29,9 +29,10 @@
    - 只在备份中存在：这是本地新增的对象。根据 qname、`kind`、`name`、父对象和字段重新创建；整个对象树优先用一个 `arche batch --json <file>` 计划创建。先创建父对象，再创建子对象。
    - 只在当前存在：这是本地删除的对象。用 `arche rm` 删除；必要时加 `--recursive`。
 3. 检查合并结果，不要丢失远程已有的改动，也不要遗漏 `local_changes` 中的本地改动。
-4. 如果产生了对象改动，运行 `arche add -A`，再运行 `arche commit -m "Rebase local changes onto origin"`。如果没有对象改动，可以跳过提交。
-5. 运行 `arche status`，确认 worktree 和索引干净。
-6. 成功后只返回 {"ok":true,"message":"<简述重新应用和合并了哪些内容>"}。
+4. 如果产生了对象改动，运行 `arche add -A`，再运行 `arche commit -m "Rebase local changes onto origin"`。
+5. 验证本地改动确实已经回到当前分支：对 `local_changes` 中的每个 qname 运行 `arche show <qname> --format json`，确认对象存在且包含备份里的改动（冲突对象则确认两边的意图都在）。任何一个 qname 读不到或内容缺失，都返回 {"ok":false,"error":"<哪个 qname 没有重新应用>"}。没有对象改动时这一步同样必须执行——「没有改动」只有在备份里的改动本来就在当前分支上时才成立。
+6. 运行 `arche status`，确认 worktree 和索引干净。
+7. 只有上一步验证通过后才返回 {"ok":true,"message":"<简述重新应用和合并了哪些内容>"}。
 7. 如果无法判断如何合并，或无法安全重新应用，返回 {"ok":false,"error":"<具体原因>"}，不要编造成功。
 
 限制：

@@ -6960,7 +6960,6 @@ fn git_merge_request_status_label(status: GitMergeRequestStatus) -> &'static str
     match status {
         GitMergeRequestStatus::Open => "开放",
         GitMergeRequestStatus::Merged => "已合并",
-        GitMergeRequestStatus::Closed => "已关闭",
     }
 }
 
@@ -7014,6 +7013,7 @@ mod git_merge_request_web_tests {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            delivery_url: None,
         };
         let thread = GitReviewThread {
             thread: foundry_domain::GitReviewThreadDAO {

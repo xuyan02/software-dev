@@ -42,6 +42,7 @@ struct MergeRequestRow {
     approved_by: Option<Uuid>,
     approved_at: Option<OffsetDateTime>,
     merge_commit: Option<String>,
+    delivery_url: Option<String>,
 }
 
 fn merge_request(row: MergeRequestRow) -> Result<GitMergeRequestDAO, RepoError> {
@@ -64,6 +65,7 @@ fn merge_request(row: MergeRequestRow) -> Result<GitMergeRequestDAO, RepoError> 
         approved_by: row.approved_by,
         approved_at: row.approved_at,
         merge_commit: row.merge_commit,
+        delivery_url: row.delivery_url,
     })
 }
 
@@ -222,7 +224,7 @@ impl GitMergeRequestRepository for PostgresStore {
         let row = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit \
+             approved_by, approved_at, merge_commit, delivery_url \
              from git_merge_requests where project_id = $1 and id = $2",
         )
         .bind(project_id)
@@ -241,7 +243,7 @@ impl GitMergeRequestRepository for PostgresStore {
         let row = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit \
+             approved_by, approved_at, merge_commit, delivery_url \
              from git_merge_requests where project_id = $1 and task_id = $2 \
              order by created_at desc limit 1",
         )
@@ -257,7 +259,7 @@ impl GitMergeRequestRepository for PostgresStore {
         let rows = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit \
+             approved_by, approved_at, merge_commit, delivery_url \
              from git_merge_requests where project_id = $1 order by created_at desc",
         )
         .bind(project_id)
@@ -351,6 +353,25 @@ impl GitMergeRequestRepository for PostgresStore {
         .bind(id)
         .bind(merge_commit)
         .bind(now)
+        .execute(self.pool())
+        .await
+        .map_err(map_write_error)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn save_delivery_url(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        url: &str,
+    ) -> Result<bool, RepoError> {
+        let result = sqlx::query(
+            "update git_merge_requests set delivery_url = $3 \
+             where project_id = $1 and id = $2",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(url)
         .execute(self.pool())
         .await
         .map_err(map_write_error)?;

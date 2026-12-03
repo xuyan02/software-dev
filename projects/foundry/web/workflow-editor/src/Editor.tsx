@@ -168,6 +168,7 @@ export function Editor({ workflow }: { workflow: string }) {
   const nudgeRef = useRef<{ label: string; time: number } | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const layoutKeepalive = useRef<() => void>(() => {});
+  const layoutDirty = useRef(false);
 
   const runValidation = useCallback(
     (candidate: WorkflowBody) => {
@@ -321,6 +322,7 @@ export function Editor({ workflow }: { workflow: string }) {
     return api
       .saveLayout(workflow, { positions: filtered }, keepalive)
       .then(() => {
+        layoutDirty.current = false;
         setLayoutState('saved');
         setLayoutSavedAt(new Date());
         return true;
@@ -342,6 +344,7 @@ export function Editor({ workflow }: { workflow: string }) {
 
   function scheduleLayoutSave(): void {
     if (saverRef.current === null) return;
+    layoutDirty.current = true;
     setLayoutState('saving');
     if (layoutTimer.current !== null) clearTimeout(layoutTimer.current);
     layoutTimer.current = setTimeout(() => void saveLayoutNow(), 1000);
@@ -872,7 +875,11 @@ export function Editor({ workflow }: { workflow: string }) {
             if (saverRef.current?.hasUnsaved()) {
               saverRef.current.saveKeepalive();
             }
-            void saveLayoutNow(0, true);
+            // The layout is shared metadata: writing it unconditionally on every
+            // page hide overwrote positions another editor had just saved.
+            if (layoutDirty.current) {
+              void saveLayoutNow(0, true);
+            }
           };
           const backup = readBackup(workflow);
           if (backup) {
@@ -1167,8 +1174,18 @@ export function Editor({ workflow }: { workflow: string }) {
         setMessage({ kind: 'error', text: '保存未完成，未发布。' });
         return;
       }
-      const result = await api.publish(workflow, saver.getRevision());
+      // Edits typed during the publish round-trip used to be dropped by
+      // `reset` (with a "saved" indicator on top). Suspend autosave for the
+      // round-trip and re-queue anything typed meanwhile as a new draft.
+      const bodyAtPublish = structuredClone(bodyRef.current);
+      saver.suspend();
+      const result = await api
+        .publish(workflow, saver.getRevision())
+        .finally(() => saver.resume());
       saver.reset(result.revision);
+      if (JSON.stringify(bodyRef.current) !== JSON.stringify(bodyAtPublish)) {
+        saver.markDirty(bodyRef.current);
+      }
       setRevision(result.revision);
       setValidation({ errors: [], warnings: result.warnings });
       setValidationBody(JSON.stringify(bodyRef.current));

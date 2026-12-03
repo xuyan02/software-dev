@@ -66,6 +66,9 @@ export interface WorkflowStage {
   events: EventSpec[];
   created: CreatedEffect[];
   transitions: TransitionSpec[];
+  /** Failure recovery: where a platform retry enters. */
+  reject_to?: string | null;
+  retry_to?: string | null;
 }
 
 export interface WorkflowBody {

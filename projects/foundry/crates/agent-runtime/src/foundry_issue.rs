@@ -189,7 +189,9 @@ impl Tool for IssueCreateTool {
                     "affected_versions": { "type": "array", "items": { "type": "string" } },
                     "reproduction": { "type": "string" },
                     "expected": { "type": "string" },
-                    "actual": { "type": "string" }
+                    "actual": { "type": "string" },
+                    "assignee": { "type": "string", "description": "Account handle that owns the issue." },
+                    "impact": { "type": "string" }
                 }
             }),
         }

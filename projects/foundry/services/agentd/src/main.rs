@@ -142,7 +142,13 @@ async fn main() -> anyhow::Result<()> {
         "agentd started"
     );
 
-    let capsule_profile = if definition.role == "test_execution:executor" {
+    // The integration-test reviewers also drive the product: their prompts
+    // promise `desktop_screenshot`/`desktop_input` for desktop deliverables, and
+    // a headless capsule answers `NoDesktop`. They get the project's test
+    // capsule exactly like the executor.
+    let needs_test_capsule = definition.role == "test_execution:executor"
+        || definition.role.starts_with("integration_test:");
+    let capsule_profile = if needs_test_capsule {
         store
             .project_test_capsule(definition.project_id)
             .await
@@ -1230,13 +1236,59 @@ async fn upload_text(
     container_path: &str,
     text: &str,
 ) -> Result<(), ToolError> {
+    // The payload is an agent SSH private key or a git token. Create it 0600 (a
+    // plain write would be 0644 under the usual umask) and sweep files a killed
+    // process left behind, so a credential never survives on the host.
+    sweep_stale_credentials().await;
     let local = std::env::temp_dir().join(format!("foundry-cred-{}", Uuid::now_v7()));
-    tokio::fs::write(&local, text.as_bytes())
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&local)
         .await
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    let result = shell.upload(&local, container_path).await;
+    let write = async {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(text.as_bytes())
+            .await
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
+        file.flush()
+            .await
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
+        Ok::<(), ToolError>(())
+    }
+    .await;
+    let result = match write {
+        Ok(()) => shell.upload(&local, container_path).await,
+        Err(error) => Err(error),
+    };
     let _ = tokio::fs::remove_file(&local).await;
     result
+}
+
+/// Remove credential files older than an hour: only an abnormal exit leaves one.
+async fn sweep_stale_credentials() {
+    let dir = std::env::temp_dir();
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if !entry.file_name().to_string_lossy().starts_with("foundry-cred-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
+        if metadata.modified().map(|time| time > cutoff).unwrap_or(true) {
+            continue;
+        }
+        let _ = tokio::fs::remove_file(entry.path()).await;
+    }
 }
 
 async fn inject_task_credentials(
@@ -1657,7 +1709,6 @@ fn build_runtime(
 
 fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
     match role {
-        "software_development:assessor" => Some(DeterministicMode::Assessor),
         "code_develop:merge_request_creator" => Some(DeterministicMode::CodeMergeRequestCreator),
         "code_develop:tester" => Some(DeterministicMode::CodeTester),
         "code_develop:merger" => Some(DeterministicMode::CodeMerger),
@@ -1908,7 +1959,6 @@ mod tests {
     #[test]
     fn mechanical_roles_do_not_use_the_llm_runtime() {
         for role in [
-            "software_development:assessor",
             "code_develop:merge_request_creator",
             "code_develop:tester",
             "code_develop:merger",

@@ -185,6 +185,23 @@ impl GitMergeRequestRepository for InMemoryStore {
         Ok(true)
     }
 
+    async fn save_delivery_url(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        url: &str,
+    ) -> Result<bool, RepoError> {
+        let mut requests = self.git_merge_requests.write().expect("lock poisoned");
+        let Some(request) = requests
+            .get_mut(&id)
+            .filter(|request| request.project_id == project_id)
+        else {
+            return Ok(false);
+        };
+        request.delivery_url = Some(url.to_string());
+        Ok(true)
+    }
+
     async fn insert_thread(
         &self,
         thread: &GitReviewThreadDAO,

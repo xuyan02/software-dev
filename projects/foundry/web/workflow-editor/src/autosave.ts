@@ -49,6 +49,7 @@ export class DraftSaver {
   private waiters: Array<(ok: boolean) => void> = [];
   private epoch = 0;
   private disposed = false;
+  private suspended = false;
 
   constructor(
     private readonly workflow: string,
@@ -93,6 +94,9 @@ export class DraftSaver {
   /** Saves immediately and resolves once the pending edits are durable. */
   flush(): Promise<boolean> {
     if (this.state === 'conflict') return Promise.resolve(false);
+    // Suspended means a publish owns the revision right now; there is nothing
+    // this call could safely save, so do not leave the caller waiting.
+    if (this.suspended) return Promise.resolve(false);
     if (!this.pending && !this.inFlight) return Promise.resolve(true);
     return new Promise((resolve) => {
       this.waiters.push(resolve);
@@ -127,10 +131,33 @@ export class DraftSaver {
     this.resolveWaiters(false);
   }
 
+  /**
+   * Stop autosave while a publish round-trip is in flight. Local edits keep
+   * being recorded (and backed up) but are not sent against the revision the
+   * publish is about to advance.
+   */
+  suspend(): void {
+    this.suspended = true;
+    this.clearTimers();
+  }
+
+  /** Resume autosave and send whatever was recorded while suspended. */
+  resume(): void {
+    this.suspended = false;
+    if (this.pending !== null) {
+      this.setState('dirty');
+      this.schedule(0);
+    }
+  }
+
   /** Last-chance save on page hide; failures are irrelevant by then. */
   saveKeepalive(): void {
     if (this.disposed || this.state === 'conflict') return;
     if (!this.hasUnsaved()) return;
+    // A save is already on the wire. Sending a second PUT with the same
+    // revision but a new client_save_id misses the server's dedupe and makes
+    // the in-flight save fail with a 409 this page caused itself.
+    if (this.inFlight || this.state === 'saving') return;
     const body = this.pending?.body ?? this.getBody();
     const saveId = this.pending?.saveId ?? crypto.randomUUID();
     writeBackup(this.workflow, this.revision, body, saveId);
@@ -156,6 +183,7 @@ export class DraftSaver {
     this.clearTimers();
     if (
       this.disposed ||
+      this.suspended ||
       this.state === 'conflict' ||
       this.inFlight ||
       !this.pending
@@ -216,6 +244,10 @@ export class DraftSaver {
       return;
     }
     this.setState('retrying');
+    // The save is retried, but `flush()` must not wait forever: its callers
+    // (leaving the page, publishing) would hang with no visible result. They
+    // get `false` and can warn the user while the retry continues.
+    this.resolveWaiters(false);
     this.retryTimer = setTimeout(() => this.save(), this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY_MS);
   }

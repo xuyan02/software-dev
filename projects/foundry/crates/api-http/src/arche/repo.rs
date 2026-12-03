@@ -16,7 +16,7 @@ use foundry_domain::{
     MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff, MergeRequestFieldChange,
 };
 use foundry_web::{
-    ArcheComment, ArcheDetail, ArcheElement, ArcheMember, ArcheOverview, ArcheSource,
+    ArcheComment, ArcheDetail, ArcheElement, ArcheMember, ArcheOverview, ArcheSection, ArcheSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -492,6 +492,31 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
         })
         .collect();
     let index = children(&repo, &commit)?;
+    let mut sections = Vec::new();
+    for (name, _) in repo
+        .object_attributes(&object)
+        .map_err(|error| error.to_string())?
+    {
+        if matches!(object, Object::InteractionFlow(_)) && name == "description" {
+            // Rendered as the flow description below.
+            continue;
+        }
+        sections.push(ArcheSection {
+            qname: format!("{}/{}", found.qname, name),
+            title: attribute_label(&object, &name),
+            children: Vec::new(),
+        });
+    }
+    for (field, value) in arche_core::repo::doc_fields(&object) {
+        if value.is_empty() {
+            continue;
+        }
+        sections.push(ArcheSection {
+            qname: format!("{}/{}", found.qname, field),
+            title: doc_field_label(&object, field),
+            children: Vec::new(),
+        });
+    }
     let members = if matches!(object, Object::RequirementSystem(_)) {
         // Modules stay in the tree, not in the system detail pane.
         Vec::new()
@@ -522,7 +547,7 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
         design,
         comments,
         members,
-        sections: Vec::new(),
+        sections,
     })
 }
 
@@ -538,11 +563,54 @@ pub(super) fn section(
     };
     let elements = collect_elements(&repo, &commit)?;
     let found = element(&elements, hash).ok_or_else(|| format!("对象不存在: {hash}"))?;
-    if !qname.is_empty() && !qname.starts_with(&format!("{}/", found.qname)) {
+    let Some(field) = qname.strip_prefix(&format!("{}/", found.qname)) else {
+        if qname.is_empty() || qname == found.qname {
+            let object = repo.read(found.hash).map_err(|error| error.to_string())?;
+            return design_markdown(&repo, &object, &elements)?
+                .ok_or_else(|| "对象没有文档字段".to_string());
+        }
         return Err(format!("章节不属于该对象: {qname}"));
-    }
+    };
     let object = repo.read(found.hash).map_err(|error| error.to_string())?;
-    design_markdown(&repo, &object, &elements)?.ok_or_else(|| "对象没有文档字段".to_string())
+    let markdown = design_markdown(&repo, &object, &elements)?
+        .ok_or_else(|| "对象没有文档字段".to_string())?;
+    if field.is_empty() {
+        return Ok(markdown);
+    }
+    // One section is one rendered `##` block; the qname carries the field name
+    // and the heading carries its label.
+    let label = section_label(&repo, &object, field)?;
+    let heading = format!("## {label}");
+    let mut out = String::new();
+    let mut inside = false;
+    for line in markdown.lines() {
+        if line.trim_end() == heading {
+            inside = true;
+        } else if inside && line.starts_with("## ") {
+            break;
+        }
+        if inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.trim().is_empty() {
+        return Err(format!("章节不存在: {qname}"));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// Label used for one section of an object: attributes and document fields
+/// share the qname space (`<object qname>/<field>`), so both are looked up.
+fn section_label(repo: &Repository, object: &Object, field: &str) -> Result<String, String> {
+    let attributes = repo
+        .object_attributes(object)
+        .map_err(|error| error.to_string())?;
+    Ok(if attributes.iter().any(|(name, _)| name == field) {
+        attribute_label(object, field)
+    } else {
+        doc_field_label(object, field)
+    })
 }
 
 pub(super) fn source(
@@ -645,8 +713,18 @@ pub(super) fn comment_count(path: &Path, branch: &str, commit: &str) -> Result<u
         .iter()
         .map(|(qname, _)| symbol(&repo, *qname))
         .collect::<BTreeSet<_>>();
+    // Only unresolved comments block a merge: resolving a comment is the
+    // workflow's way of saying it was handled, and every design prompt tells
+    // the designer to resolve instead of clearing comments.
     let comments = repo
-        .comment_list_on(branch, None, CommentFilter::default())
+        .comment_list_on(
+            branch,
+            None,
+            CommentFilter {
+                open_only: true,
+                cleared: false,
+            },
+        )
         .map_err(|error| error.to_string())?;
     Ok(comments
         .into_iter()
