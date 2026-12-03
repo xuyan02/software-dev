@@ -59,8 +59,12 @@ const CHECK_BUFFER_BYTES: usize = 64 * 1024;
 /// final name, so a writer killed halfway, a copy interrupted and a file an older version wrote all
 /// leave bytes on a name that are not the record there.
 ///
-/// The loose file is checked in pieces and only its own length is held: this is asked once per name a
-/// listing gives, so the check costs one read of the record and not a copy of it.
+/// The loose file is read through the handle this check opens, and never opened a second time by its
+/// path: a repack or a collection pass moves a record into a pack and unlinks the loose file, and a
+/// second open would turn that ordinary state - "no loose file here, ask the pack" - into a failed
+/// read, which a fetch asking about every name a listing gives would fail on. A symbol is held whole,
+/// because its name is the hash of its text; the other two are hashed in pieces, so the check costs
+/// one read of the record and not a copy of it.
 pub(crate) fn serves_the_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     let path = fanout_path(root, hash);
     match the_loose_file_answers(&path, kind, hash)? {
@@ -89,33 +93,26 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
             }
         };
     }
-    let file = match fs::File::open(path) {
+    let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     let answers = match kind {
         // A symbol's name is the hash of its text, so the text is read as text: bytes that are not
-        // text are not the record the name stands for.
-        PackKind::Symbol => {
-            let text = match fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                    return Ok(Some(false));
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| format!("read {}", path.display()));
-                }
-            };
-            crate::symbol::SymbolStore::hash(&text).0 == hash
-        }
+        // text are not the record the name stands for. The text comes out of the file this check
+        // opened, not out of a second open of the path: a record that a pass moves into a pack
+        // between the two is a record the pack holds, not a read that failed.
+        PackKind::Symbol => match text_of_the_file(&mut file, path)? {
+            Some(text) => crate::symbol::SymbolStore::hash(&text).0 == hash,
+            None => return Ok(Some(false)),
+        },
         PackKind::Commit => sha256_of_the_rest(file, Sha256::new())? == hash,
         // An object's name is the hash of the kind, the version and the fields the record holds, in
         // the order [`object_record_name`] hashes them: the header is read first so the hash it is
         // checked against is the same one, in pieces and without the copy that function makes.
         PackKind::Object => {
             let mut header = [0u8; 6];
-            let mut file = file;
             if let Err(error) = file.read_exact(&mut header) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     // Shorter than a record's header: not a record, whatever its name.
@@ -134,6 +131,21 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
         PackKind::Pack => unreachable!("a pack is judged by the name it earns"),
     };
     Ok(Some(answers))
+}
+
+/// The whole text of `file`, or `None` when its bytes are not text.
+///
+/// The handle is the one the caller opened, and it is what the text comes out of: the record can be
+/// unlinked while a pass moves it into a pack, and the bytes of the file that was opened are still
+/// the answer to "is this loose file the record" even then.
+fn text_of_the_file(file: &mut fs::File, path: &Path) -> Result<Option<String>> {
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => Ok(Some(text)),
+        // Bytes that are not text are not a record a symbol name stands for.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// The SHA-256 of what is left in `file`, read in pieces into `hasher`.
@@ -746,7 +758,24 @@ mod tests {
         LooseInputObject::from_record(record).unwrap()
     }
 
-    /// A record is content that arrives from other repositories, so a count it
+    /// The answer about a loose file is read through the handle the check opened. A repack or a
+    /// collection pass moves a record into a pack and unlinks the loose file, and a check that
+    /// opened the path a second time would report that ordinary state - the record is in the pack
+    /// now - as a read that failed.
+    #[test]
+    fn a_loose_file_answers_through_the_handle_it_was_opened_with() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("symbol");
+        fs::write(&path, "foundry:demo").unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            text_of_the_file(&mut file, &path).unwrap().as_deref(),
+            Some("foundry:demo")
+        );
+    }
+
+    /// An object record is content that arrives from other repositories, so a count it
     /// cannot hold has to fail the read instead of reserving memory for
     /// elements that cannot exist.
     #[test]
