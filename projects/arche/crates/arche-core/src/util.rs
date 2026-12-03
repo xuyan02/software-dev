@@ -517,9 +517,8 @@ pub(crate) fn try_lock_file_alone(path: &Path) -> Result<Option<FileLock>> {
 #[derive(Debug)]
 pub struct Lease {
     path: PathBuf,
-    /// Whether the name at `path` is still this holder's to give back when it goes. False once
-    /// the directory the name is in was removed, where the name went with it and what is at that
-    /// path afterwards is somebody else's ([`Self::name_went_with_the_directory`]).
+    /// Whether the name at `path` is still this holder's to give back when it goes. False once the
+    /// name is not this holder's to take down any more ([`Self::give_back_the_lock_only`]).
     name_is_here: bool,
     /// The lock the name stands for. Dropped after the name, so no reader is handed a name
     /// whose lock has just been released.
@@ -595,16 +594,29 @@ impl Lease {
         }
     }
 
-    /// Give the lock up without removing the name: the name went with the directory it was in.
+    /// Give the lock up without removing the name: the name at `path` is not this holder's to take
+    /// down.
     ///
-    /// A removal of the directory a name lives in takes the name with it, and what is at the same
-    /// path afterwards is a different name - one a build that made the directory again published,
-    /// with its own lock on it. Unlinking that path when this holder goes would take the new
-    /// holder's name away while it still holds it, and a name that is not there is a name nobody
-    /// publishes: the next taker would fill the directory the build is filling. So a holder whose
-    /// directory was removed gives up the lock alone, which is all it still has
-    /// (`crate::lifecycle::CloneLeftover::take_back`, `crate::lifecycle::Initialisation::drop`).
-    pub(crate) fn name_went_with_the_directory(mut self) {
+    /// Two things make a name not its publisher's to unlink, and both are a directory this holder
+    /// does not have to itself any more:
+    ///
+    /// * the directory the name lives in was removed, and what is at the same path afterwards is a
+    ///   different name - one a build that made the directory again published, with its own lock on
+    ///   it. Unlinking that path when this holder goes would take the new holder's name away while it
+    ///   still holds it, and a name that is not there is a name nobody publishes: the next taker
+    ///   would fill the directory the build is filling
+    ///   (`crate::lifecycle::Initialisation::take_back`,
+    ///   `crate::lifecycle::CloneLeftover::take_back`);
+    /// * the directory was left behind - the removal was refused, or failed part-way - and the name
+    ///   is what makes it fillable: a `.arche` carrying a free `init.lock` is an unfinished claim a
+    ///   rerun fills (`crate::lifecycle::occupancy`), while the same directory with the name taken
+    ///   away from it is damage no rerun may fill. A removal that could not take the directory
+    ///   therefore brings the name back as it found it, free
+    ///   (`crate::lifecycle::Initialisation::take_back`, `crate::lifecycle::CloneLeftover::take_back`).
+    ///
+    /// Those are one thing to this holder: what it still has is the lock, and the name is not its
+    /// business any more, whichever of the two left it that way.
+    pub(crate) fn give_back_the_lock_only(mut self) {
         self.name_is_here = false;
     }
 
@@ -680,9 +692,9 @@ impl Drop for Lease {
         // The name goes while the lock is still held - the field after this one - so no
         // reader is handed a name whose lock is being released. No taker can be publishing
         // the same name here: one only takes over a name whose holder is gone, and this
-        // holder is still there until after this removal. A name that went with the directory it
-        // was in is not unlinked again: the path names somebody else's name now
-        // ([`Lease::name_went_with_the_directory`]).
+        // holder is still there until after this removal. A name that is not this holder's to
+        // take down is not unlinked, and left where it is
+        // ([`Lease::give_back_the_lock_only`]).
         if self.name_is_here {
             let _ = fs::remove_file(&self.path);
         }

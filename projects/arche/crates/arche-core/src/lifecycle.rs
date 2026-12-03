@@ -160,6 +160,11 @@ pub fn is_unfinished_initialisation(root: &Path) -> bool {
 /// directory's own use, shared ([`UseOfADirectory`]), which a removal takes alone: a claim is
 /// refused while a directory is being emptied, whatever the names left in it say.
 ///
+/// The name is also what a failed build leaves whole when its removal does not happen: a removal it
+/// was refused is a directory that stays, and a directory whose name it took away would be damage no
+/// rerun may fill (`already exists`) instead of the claim the error it returns asks the caller to
+/// fill by running the command again ([`Self::take_back`]).
+///
 /// The lease is also what makes a claim its process never came back for
 /// recognisable: it is an operating-system lock, so the kernel releases it when the
 /// process ends, however it ends. A `.arche` whose lease is free and which is not
@@ -175,12 +180,12 @@ pub(crate) struct Initialisation {
     dir: PathBuf,
     /// The use of the directory, shared, held for as long as the build fills it: a build is one of
     /// the users of the directory it fills, and the removal that empties one is the same use alone
-    /// ([`CloneLeftover::take_back`], [`take_back_a_build_nobody_is_using`], [`Self::drop`]) - so
-    /// what a removal holds a command out of is what it holds a build out of as well. Taken before
-    /// any name of the directory is published ([`Self::claim`]).
+    /// ([`CloneLeftover::take_back`], [`take_back_a_build_nobody_is_using`], [`Self::take_back`]) -
+    /// so what a removal holds a command out of is what it holds a build out of as well. Taken
+    /// before any name of the directory is published ([`Self::claim`]).
     ///
-    /// Given back before the removal [`Self::drop`] may run, and taken again alone for it: the same
-    /// inode cannot be held both ways at once.
+    /// Given back before the removal [`Self::take_back`] may run, and taken again alone for it: the
+    /// same inode cannot be held both ways at once.
     use_of_the_directory: Option<UseOfADirectory>,
     /// The lease, held until the build finishes and released by the kernel if the
     /// process ends first.
@@ -349,46 +354,54 @@ impl Initialisation {
         self.use_of_the_directory = None;
         Ok(repo)
     }
+
+    /// Give the directory back: what a build that did not finish does with the `.arche` it claimed,
+    /// and what [`Self::drop`] does with one.
+    ///
+    /// The removal is the directory's use alone ([`UseOfADirectory`]), like every removal of a
+    /// `.arche`: the shared use this build holds is given back for it first, and while it is held
+    /// alone nothing of the directory publishes a name - an initialisation's claim is published
+    /// under that same use ([`Self::claim`]), and the claim this value published is held until it is
+    /// given back below. A command using the directory, a clone taking one back, or a second
+    /// initialisation filling it is somebody this removal is refused for: nothing is removed, and
+    /// what the failed build left stays.
+    ///
+    /// The claim's name is then given back as its lock alone, never unlinked
+    /// ([`Lease::give_back_the_lock_only`]), whichever way the removal went:
+    ///
+    /// * a removal that took the directory took the name with it, and what is at that path
+    ///   afterwards is a claim a build that made the directory again published - unlinking it would
+    ///   take it away from a holder that still holds it;
+    /// * a removal that did not take the directory - refused above, or failed part-way with its tree
+    ///   half gone - leaves the name as the one thing that makes the leftover refillable:
+    ///   [`occupancy`] reads a `.arche` carrying a free `init.lock` as an unfinished claim, while the
+    ///   same directory without it is a repository that lost something, which no rerun may fill
+    ///   (`already exists`). That is the state a killed build leaves, and the one the error this
+    ///   build returns asks the caller about: run the command again.
+    fn take_back(&mut self) {
+        self.use_of_the_directory = None;
+        // Held until this function returns, so the name is given back while the directory is still
+        // this value's alone: `None` is a directory somebody else is using, and one nothing is
+        // removed from.
+        let removal = UseOfADirectory::take_alone(&self.dir).ok().flatten();
+        if removal.is_some() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+        if let Some(lease) = self.lease.take() {
+            lease.give_back_the_lock_only();
+        }
+    }
 }
 
 impl Drop for Initialisation {
     fn drop(&mut self) {
-        // The error the caller reads is the one that made this initialisation fail:
-        // a directory that cannot be removed leaves what a failed initialisation left
-        // before this guard existed. A claim the process is killed under never reaches this point
-        // at all: the kernel releases the lease, and `claim` fills the directory again.
-        //
-        // The removal is the directory's use alone ([`UseOfADirectory`]), like every removal of a
-        // `.arche`: the shared use this build holds is given back for it first, and while it is held
-        // alone nothing of the directory publishes a name - an initialisation's claim is published
-        // under that same use ([`Self::claim`]), and the claim this value published is held until it
-        // is given back below. A command using the directory, or a clone taking one back, is one
-        // this removal is refused for: what the failed build left stays, and `claim` fills it again.
+        // The error the caller reads is the one that made this initialisation fail, and what the
+        // directory is left as is the leftover that error asks the caller to fill by running the
+        // command again ([`Self::take_back`]). A claim the process is killed under never reaches this
+        // point at all: the kernel releases the lease, and `claim` fills the directory again.
         if !self.finished {
-            self.use_of_the_directory = None;
-            if let Ok(Some(_removal)) = UseOfADirectory::take_alone(&self.dir) {
-                if fs::remove_dir_all(&self.dir).is_ok() {
-                    // The claim's name went with the directory. Giving the lease up is releasing
-                    // the lock, not unlinking the path again: a build that made the directory in
-                    // the meantime published a claim of its own there, and unlinking the path would
-                    // take that name away from a holder that still holds it
-                    // ([`Lease::name_went_with_the_directory`]).
-                    if let Some(lease) = self.lease.take() {
-                        lease.name_went_with_the_directory();
-                    }
-                } else {
-                    // What the removal could not take away is still a directory this value holds:
-                    // the name is given back as every lease gives it back - unlinked by the holder -
-                    // and while the directory is still held alone, so the name it unlinks is the
-                    // one it published.
-                    self.lease = None;
-                }
-            }
+            self.take_back();
         }
-        // The lease is given up last, and by path where the removal could not be taken at all: the
-        // name at that path is still this value's, because nothing publishes a claim over a held
-        // name and a command using the directory publishes none.
-        self.lease = None;
     }
 }
 
@@ -607,35 +620,29 @@ impl CloneLeftover {
     /// be asked about, by that name as well ([`Take`]) - instead of filling, or emptying, a directory
     /// somebody is taking back, and a command that opens the repository is refused the use of a
     /// directory that is going away.
+    ///
+    /// A removal that could not empty it leaves the directory and the claim's name in it, free, and
+    /// hands the error back: what it left is the leftover the rerun after it asks about again
+    /// ([`Lease::give_back_the_lock_only`]).
     pub(crate) fn take_back(self, dir: &Path) -> Result<()> {
         let Self {
             claim,
             use_of_the_directory,
         } = self;
-        match fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display())) {
-            Ok(()) => {
-                // The names went with the directory, so what is at those paths now is what a build
-                // that made the directory again published there: unlinking one would take that
-                // name away from the holder that has it. The claim is given up as a lock alone
-                // ([`Lease::name_went_with_the_directory`]), and the use is given up last - once
-                // there is nothing left that a command opening the directory a build makes next
-                // could be held out of.
-                claim.name_went_with_the_directory();
-                drop(use_of_the_directory);
-                Ok(())
-            }
-            // Nothing was removed, and the directory the claim is in is still there: the claim is
-            // given back as every lease is given back - the name it published, unlinked - and it is
-            // done while the directory is still held alone, so the name it unlinks is the one it
-            // published: an initialisation's claim is published under this same use
-            // ([`Initialisation::claim`]), and no clone publishes a marker without holding the
-            // claim.
-            Err(error) => {
-                drop(claim);
-                drop(use_of_the_directory);
-                Err(error)
-            }
-        }
+        let removal = fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()));
+        // The claim's name is not this value's to unlink, whether the removal went through or not
+        // ([`Lease::give_back_the_lock_only`]): a removal that emptied the directory took the name
+        // with it, and what is at that path afterwards is a claim a build that made the directory
+        // again published; a removal that failed left a tree half gone, and the name is then what
+        // makes that leftover the one a rerun fills - a `.arche` whose name was taken away from it
+        // is [`Occupancy::Damaged`], which `claim` answers `already exists` about. Given back while
+        // the use is still held alone, so the name is still this value's: an initialisation's claim
+        // is published under this same use ([`Initialisation::claim`]), and no clone publishes a
+        // marker without holding the claim. The use is given up last - once there is nothing left
+        // that a command opening the directory a build makes next could be held out of.
+        claim.give_back_the_lock_only();
+        drop(use_of_the_directory);
+        removal
     }
 }
 
@@ -1065,7 +1072,7 @@ mod tests {
             .unwrap()
             .expect("the claim of the directory a build made again was held");
 
-        claim.name_went_with_the_directory();
+        claim.give_back_the_lock_only();
         assert!(
             name.is_file(),
             "the claim of a build that made the directory again was unlinked by the holder before it"
@@ -1307,8 +1314,14 @@ mod tests {
 
     /// The removal a failed initialisation takes its own directory back with is the directory's use
     /// alone as well, and a directory a command is working in is not one any removal may empty. What
-    /// the failed build left stays - a claim without a holder that the rerun fills - instead of the
-    /// repository the command is writing into being deleted underneath it.
+    /// the failed build left stays - the tree as it stood, and the claim's name with it, free -
+    /// instead of the repository the command is writing into being deleted underneath it.
+    ///
+    /// What it leaves has to be the leftover a rerun fills, and the name is the whole of why: the
+    /// directory left with a head ref it had published and with its claim taken away is
+    /// [`Occupancy::Damaged`], which `claim` answers `NotAClaim` about - the `already exists` no
+    /// rerun gets past - while the same directory carrying a free `init.lock` is the claim the error
+    /// of the failed build asks the caller to fill by running the command again.
     #[test]
     fn a_failed_initialisation_does_not_empty_a_directory_a_command_is_using() {
         let temp = TempDir::new().unwrap();
@@ -1318,6 +1331,11 @@ mod tests {
             _ => panic!("a directory this test just made was not a claim"),
         };
         let dir = root.join(ARCHE_DIR);
+        // A build that got as far as its head ref before it failed: a tree a removal would leave half
+        // of, and one whose name is the only thing between the leftover and "damage".
+        fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(dir.join("refs/heads/main"), b"the commit the build made\n").unwrap();
         let using = UseOfADirectory::take(&dir)
             .unwrap()
             .expect("the use of a claim was a removal's");
@@ -1328,8 +1346,28 @@ mod tests {
             "the directory a command was using was emptied by a failed initialisation"
         );
         assert!(
-            !dir.join(INITIALISATION_LEASE).exists(),
-            "the claim of a failed initialisation outlived the build it spoke for"
+            dir.join("refs/heads/main").is_file(),
+            "the head a failed build had published was taken away by the removal it was refused"
+        );
+        let claim_name = dir.join(INITIALISATION_LEASE);
+        assert!(
+            claim_name.is_file(),
+            "the claim of a failed initialisation was taken away from the directory it left behind"
+        );
+        assert_eq!(
+            Lease::state(&claim_name),
+            LeaseState::Free,
+            "the claim a failed initialisation left behind is still held by the build that failed"
+        );
+        assert_eq!(
+            occupancy(&dir),
+            Occupancy::Unfinished,
+            "the leftover of a failed initialisation was not read as the claim a rerun fills"
+        );
+        let error = Repository::open(root).expect_err("the leftover of a failed build was opened");
+        assert!(
+            format!("{error:#}").contains("never finished"),
+            "the leftover of a failed build was reported as something else: {error:#}"
         );
 
         // The leftover it could not remove is the one a rerun fills, instead of a directory a rerun
