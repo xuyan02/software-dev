@@ -28,7 +28,9 @@ impl Commit {
     /// a commit record repeats its whole snapshot after these bytes. Reading only the
     /// prefix is what keeps such a walk the size of the history in commits rather than in
     /// the snapshots of every commit it passes, while the record itself is still checked
-    /// against its name before it answers
+    /// against its name before it answers: a parent is only read out of a record this
+    /// repository serves, because the bytes under a name that is not this commit's can name
+    /// any parent at all
     /// ([`crate::object::repo::Repository::served_step`] is the walk that needs it).
     ///
     /// `prefix` is the start of a commit record and may be longer than

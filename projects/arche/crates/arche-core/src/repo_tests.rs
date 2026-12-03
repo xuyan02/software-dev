@@ -3822,11 +3822,11 @@ fn a_ref_update_stops_at_a_commit_a_ref_serves_under_its_tip() {
 /// out of that set - the walk then reaches it, fails on it, and refuses the update that would
 /// build on it - while a branch built on the commits above it is still created.
 ///
-/// What is *under* a damaged record is a different question, and the last case here is why:
-/// a record that is gone names no parent, so the chain ends there and the commits under it are
-/// read again when a branch is built under them
-/// (`a_ref_update_stops_at_a_commit_under_a_commit_this_repository_cannot_serve` is the other
-/// half); a record whose bytes are not its own still says where it goes, so the chain goes on.
+/// A record that is not its own commit ends the chain as well: it is the only thing that would
+/// say what is under the commit it stands for, and its bytes can name any parent at all. What
+/// that costs - the history under the gap is read again rather than recognized - is the subject
+/// of `a_ref_update_does_not_build_on_a_commit_a_damaged_record_names`; what it buys is that the
+/// commits it names are not answered for as this repository's past.
 #[test]
 fn a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve() {
     let temp = TempDir::new().unwrap();
@@ -3841,10 +3841,7 @@ fn a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve() {
     assert_eq!(repo.served_commits(), HashSet::from([tip, behind, base]));
 
     // `behind` is a served commit until its record goes: a branch created on it is the case
-    // a stop set of readable records used to accept, and a branch on top of it is not. The
-    // record that is gone names no parent, so the chain ends there: `base` under it is read
-    // again rather than recognized, which is what the next case and
-    // `a_ref_update_stops_at_a_commit_under_a_commit_this_repository_cannot_serve` separate.
+    // a stop set of readable records used to accept, and a branch on top of it is not.
     fs::remove_file(fanout_path(&repo.dir().join("commits"), behind.0)).unwrap();
     assert_eq!(repo.served_commits(), HashSet::from([tip]));
 
@@ -3874,14 +3871,15 @@ fn a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve() {
     // A record whose bytes are not the commit its name spells is the same answer: the name
     // is the only thing that points at a record, so a read through it hands out something
     // else - which is what `verify_record` refuses everywhere else, and a stop cannot be a
-    // commit it would refuse. It still names a parent, though, so the chain goes on: `base`
-    // under the gap stays in the set instead of the gap ending the history there.
+    // commit it would refuse. Its bytes also name a parent, and that is exactly why the chain
+    // ends here: what such a record says is under the commit it stands for is not this
+    // repository's past.
     let other = write_commit(&repo, base_commit.clone(), base, "another commit");
     let path = fanout_path(&repo.dir().join("commits"), behind.0);
     fs::write(&path, repo.read_commit(other).unwrap().encode()).unwrap();
     assert_eq!(
         repo.served_commits(),
-        HashSet::from([built_on_the_tip, tip, base])
+        HashSet::from([built_on_the_tip, tip])
     );
     let built_on_the_wrong_bytes = write_commit(
         &repo,
@@ -3897,31 +3895,22 @@ fn a_ref_update_does_not_build_on_a_commit_this_repository_cannot_serve() {
         "{error:#}"
     );
     assert_eq!(repo.ref_hash("refs/heads/below").unwrap(), None);
-
-    // A record that names itself as its parent is the one chain a damaged record can build
-    // that goes nowhere new: the walk ends at a name it has already looked at instead of
-    // following it again, and it is still not a stop.
-    let names_itself = write_commit(&repo, base_commit, behind, "a record that names itself");
-    fs::write(&path, repo.read_commit(names_itself).unwrap().encode()).unwrap();
-    assert_eq!(
-        repo.served_commits(),
-        HashSet::from([built_on_the_tip, tip])
-    );
 }
 
-/// A commit this repository cannot serve is left out of the stop set on its own account, and
-/// not as the end of the chain: the record still says where it goes, so the commits under it
-/// are this repository's own past all the same.
+/// A record that is not the commit its name spells says nothing trustworthy about what is under
+/// the commit it stands for: its bytes can name any parent at all. The state where that matters
+/// is the one a refused push leaves behind - commit records are published before the ref update
+/// is checked, so the store holds commits no ref names and whose snapshot nothing ever checked.
+/// Writing such a commit's name into a record on a served chain must not put it, or the history
+/// it names, into the set a walk stops at: a stop is skipped without being read, so a branch
+/// built on it would be accepted although nothing ever checked that history.
 ///
-/// A branch built under the gap is what shows the difference. The base under the gap has its
-/// record removed here, so a walk that read the gap's past would fail on it: with the commits
-/// under the gap left out of the set, that branch could not be created at all - it would be
-/// refused for a record its own history never touches, and a repository whose history is
-/// deeper than one walk may read (`MAX_ANCESTRY_DEPTH`) would be unable to create a branch
-/// from an old commit. A branch built *on* the gap is refused either way: that commit is not
-/// served, and the walk reads it.
+/// A branch built under the gap therefore reads that history again - the price of the record
+/// being the only thing that names what is under it - while a branch built above the gap is
+/// still created, and a branch built *on* the gap is refused: that commit is not served, and
+/// the walk reads it.
 #[test]
-fn a_ref_update_stops_at_a_commit_under_a_commit_this_repository_cannot_serve() {
+fn a_ref_update_does_not_build_on_a_commit_a_damaged_record_names() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     let base = repo.head_commit().unwrap();
@@ -3939,28 +3928,55 @@ fn a_ref_update_stops_at_a_commit_under_a_commit_this_repository_cannot_serve() 
         .unwrap();
     assert_eq!(repo.served_commits(), HashSet::from([tip, gap, low, base]));
 
-    // The record of the commit under the gap goes, so a walk that read under `low` fails on
-    // it; `gap`'s own record is written over with another commit's bytes, which still name
-    // `low` - the commit is not served, and where the chain goes is still there to read.
-    fs::remove_file(fanout_path(&repo.dir().join("commits"), base.0)).unwrap();
-    let other = write_commit(&repo, base_commit.clone(), low, "another commit");
+    // What a refused push leaves: a commit record under its own name, no ref naming it, and a
+    // snapshot that was never served - nothing under that object hash was ever written.
+    let unchecked = Commit {
+        parent: Some(low),
+        root: ObjectHash(Hash32::sha256(b"a snapshot that was never served")),
+        message: "a commit a refused push left behind".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: Vec::new(),
+    };
+    let unchecked_hash = unchecked.hash();
+    let stored = fanout_path(&repo.dir().join("commits"), unchecked_hash.0);
+    fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    fs::write(&stored, unchecked.encode()).unwrap();
+
+    // `gap`'s record is written over with a commit whose parent is that unchecked commit: the
+    // bytes still say where the chain would go, and that is the point - nothing in it is this
+    // repository's past.
+    let stranger = Commit {
+        parent: Some(unchecked_hash),
+        root: base_commit.root,
+        message: "bytes that name a commit nothing checked".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: base_commit.objects.clone(),
+    };
     let path = fanout_path(&repo.dir().join("commits"), gap.0);
-    fs::write(&path, repo.read_commit(other).unwrap().encode()).unwrap();
+    fs::write(&path, stranger.encode()).unwrap();
 
-    // `gap` is out of the set and `low` under it is still in it: the missing record under
-    // `low` is not what a branch built under the gap pays for.
-    assert_eq!(repo.served_commits(), HashSet::from([tip, low]));
-    let under_the_gap = write_commit(&repo, base_commit.clone(), low, "built under the gap");
-    repo.update_ref_checked("refs/heads/under", None, under_the_gap, false)
-        .unwrap();
-    assert_eq!(
-        repo.ref_hash("refs/heads/under").unwrap(),
-        Some(under_the_gap)
+    // The gap is out of the set, and so is everything its bytes name: a commit nothing checked
+    // is not a stop, so a branch built on it is read and fails on the snapshot it claims.
+    assert_eq!(repo.served_commits(), HashSet::from([tip]));
+    let built_on_the_unchecked = write_commit(
+        &repo,
+        base_commit.clone(),
+        unchecked_hash,
+        "built on a commit nothing checked",
     );
+    let error = repo
+        .update_ref_checked("refs/heads/unchecked", None, built_on_the_unchecked, false)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot be served"),
+        "{error:#}"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/unchecked").unwrap(), None);
 
-    // A branch built on the gap itself is refused: the walk reaches that commit, it is not
-    // served, and the update that depends on it says so.
-    let on_the_gap = write_commit(&repo, base_commit, gap, "built on the gap");
+    // A branch built on the gap itself is refused as well: that commit is not served.
+    let on_the_gap = write_commit(&repo, base_commit.clone(), gap, "built on the gap");
     let error = repo
         .update_ref_checked("refs/heads/on", None, on_the_gap, false)
         .unwrap_err();
@@ -3969,6 +3985,13 @@ fn a_ref_update_stops_at_a_commit_under_a_commit_this_repository_cannot_serve() 
         "{error:#}"
     );
     assert_eq!(repo.ref_hash("refs/heads/on").unwrap(), None);
+
+    // A branch built above the gap is still created: what this repository serves above the gap
+    // is a stop, and the damaged record is never read.
+    let above = write_commit(&repo, base_commit, tip, "one commit on top of the tip");
+    repo.update_ref_checked("refs/heads/above", None, above, false)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/above").unwrap(), Some(above));
 }
 
 /// A ref file this repository cannot read is a leftover a branch creation must not pay for.

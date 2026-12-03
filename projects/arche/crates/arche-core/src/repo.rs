@@ -191,17 +191,16 @@ impl VerifiedRecords {
     }
 }
 
-/// One name in the chain a served walk follows ([`Repository::served_commits`]).
-///
-/// The two answers are separate on purpose: a commit this repository cannot serve is not a
-/// stop, but it is still a place the chain may go on from, so a gap leaves out itself and not
-/// the history under it.
-struct ServedStep {
-    /// Whether the commit itself is served: its record is here, it is the commit its name
-    /// spells, and it starts like a commit this build can read.
-    serves: bool,
-    /// The parent the record names, when the record names one this build can read.
-    parent: Option<CommitHash>,
+/// Where the chain of served commits goes from one name
+/// ([`Repository::served_commits`]).
+enum ServedStep {
+    /// This repository does not serve this commit: its record is missing, cut short, or not
+    /// the commit its own name spells. Nothing here may say where the chain goes from it,
+    /// because the only thing that would say so - the record - is not this commit's.
+    NotServed,
+    /// This commit is served, and this is where its record says the chain goes (`None` at the
+    /// root of the chain).
+    Served(Option<CommitHash>),
 }
 
 type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
@@ -3506,10 +3505,13 @@ impl Repository {
     /// branch names whose record is missing, cut short, or not the commit its own name
     /// spells is not one of them, so the walk reads it and refuses the update - a branch
     /// built on it would be a history no read can open, which is the case this check
-    /// exists for in the first place. The commits *under* such a commit are still stops
-    /// ([`Self::served_commits`]): a damaged record says nothing about the history it sits
-    /// on, and a branch built under the gap is this repository's own past as much as any
-    /// other.
+    /// exists for in the first place. The chain of stops ends there as well
+    /// ([`Self::served_commits`]): the parent of a commit is a field of its record, and a
+    /// record that is not that commit's can name any parent at all - the commits a refused
+    /// push published, which no ref names and whose snapshot nothing checked, are named by
+    /// exactly such records. A branch built under the gap therefore reads that history again
+    /// instead of being recognized, and one deep enough is refused for that depth; what sits
+    /// under a damaged record is only in this repository's past while a record says so.
     ///
     /// Every commit in that stretch is checked in full, not just `new`: the
     /// commits after `since` (or after the last commit a ref already serves) are what
@@ -3621,43 +3623,38 @@ impl Repository {
     /// every branch creation for good. A commit this repository cannot serve is left out on its
     /// own account: the walk reads it, fails on it, and refuses the update that would build on
     /// it, which is the one answer that keeps a branch off a history no read can open
-    /// ([`Self::check_ref_target`]) - and the chain does not end with it. A record being
-    /// damaged says nothing about what is under it, so the walk goes on from the parent the
-    /// record still names wherever its first [`Commit::PARENT_PREFIX`] bytes are a commit
-    /// record: the commits under the gap are this repository's past all the same, and a branch
-    /// built under the gap - `arche branch create` from an old commit, the base a fork last saw,
-    /// the value a clone was made at - still stops at one of them instead of reading the whole
-    /// history below the gap on every update, and instead of being refused because that history
-    /// is deeper than one walk may read ([`MAX_ANCESTRY_DEPTH`]). The checks that made this
-    /// repository serve those commits were done when a branch first reached them; only the
-    /// commit the damaged record stands for was checked again.
-    ///
-    /// A chain ends where nothing here names what is under it: a record that is gone, one
-    /// shorter than a commit's start, or one whose start is not a commit this build reads names
-    /// no parent, and the commits under that gap are not in the set - a branch built under them
-    /// reads them again, and one deep enough is refused for that depth rather than recognized.
-    /// The walk also ends at a name it has already looked at, served or not: a record that is
-    /// not the commit its name spells can name any parent, its own name included, and such a
-    /// name never reaches the set that would say it was walked.
+    /// ([`Self::check_ref_target`]) - and the chain of the set ends there, because nothing here
+    /// says what is under it. The parent of a commit is a field of its record
+    /// ([`Self::served_step`]), and a record that is not the commit its name spells can name
+    /// any parent at all - a commit no ref names, whose snapshot this repository never checked,
+    /// is the state a refused push leaves behind. Walking on from such a parent would put those
+    /// commits in the set as if they were this repository's past, and the walk that uses the set
+    /// skips a stop without reading it, so a branch could be built on history nothing ever
+    /// checked. The gap therefore ends the chain: a branch built under it - `arche branch
+    /// create` from an old commit, the base a fork last saw, the value a clone was made at -
+    /// reads that history again instead of recognizing it, and one deep enough is refused for
+    /// that depth ([`MAX_ANCESTRY_DEPTH`]) rather than trusted. That only touches repositories
+    /// whose served history holds a damaged record, and only the history under that record: it
+    /// is the price of the record being the only thing that names what is under it.
     fn served_commits(&self) -> HashSet<CommitHash> {
         let mut served = HashSet::new();
-        // The names this walk has looked at, whether or not they turned out to be served: a
-        // record that is not its own name can point anywhere, so `served` alone does not say
-        // the walk has been here.
-        let mut looked_at = HashSet::new();
         for tip in crate::protocol::served_branch_tips(&self.dir) {
             let mut cursor = Some(tip);
             while let Some(hash) = cursor {
-                // A hash this walk already read ends it: the branches share their history,
-                // so what is below this one is served once.
-                if hash.is_zero() || served.contains(&hash) || !looked_at.insert(hash) {
+                // A hash this walk already answers ends it: the branches share their history,
+                // so what is below this one is served once. No separate set of walked names is
+                // needed: the walk only goes on past a name it serves, and it answers that name
+                // before it goes on, so a chain that loops back meets it here.
+                if hash.is_zero() || served.contains(&hash) {
                     break;
                 }
-                let step = self.served_step(hash);
-                if step.serves {
-                    served.insert(hash);
+                match self.served_step(hash) {
+                    ServedStep::NotServed => break,
+                    ServedStep::Served(parent) => {
+                        served.insert(hash);
+                        cursor = parent;
+                    }
                 }
-                cursor = step.parent;
             }
         }
         served
@@ -3667,31 +3664,38 @@ impl Repository {
     /// where its record says the chain goes.
     ///
     /// A commit in the set [`Self::served_commits`] answers is skipped by the walk that uses
-    /// it ([`Self::check_ref_target`]), so "served" has to mean everything such a skip
-    /// assumes: a record is here, it is the commit its name spells, and it starts like a commit
-    /// this build can read. A record whose bytes are not what its name says - the half-written
-    /// or overwritten file a killed writer leaves, which [`Self::served_commit`] refuses
-    /// wherever a commit is read - would otherwise turn a hash into a stop, and a branch could
-    /// be built on a history no read can open: its commits, its snapshot and its `gc` roots
-    /// would be there without any record to answer for them. The judgement of the name is
+    /// it ([`Self::check_ref_target`]) without being read, so "served" has to mean everything
+    /// such a skip assumes: a record is here, it is the commit its name spells, and it starts
+    /// like a commit this build can read. A record whose bytes are not what its name says - the
+    /// half-written or overwritten file a killed writer leaves, which [`Self::served_commit`]
+    /// refuses wherever a commit is read - would otherwise turn a hash into a stop, and a branch
+    /// could be built on a history no read can open: its commits, its snapshot and its `gc`
+    /// roots would be there without any record to answer for them. The judgement of the name is
     /// [`Self::serves_record`], the same one a transfer asks before it decides it already holds
     /// a record, so a name means one thing here and there.
     ///
-    /// The parent is one of the first fields of a commit record, so this reads
-    /// [`Commit::PARENT_PREFIX`] bytes of it - loose or inside a pack - and stops there: a walk
-    /// that follows a chain needs where a commit goes, and a commit record repeats its whole
-    /// snapshot after those bytes, so reading all of the record would make
-    /// [`Self::served_commits`] cost the snapshot of every commit in the history.
+    /// Where the chain goes is that record's parent, which is one of its first fields: this
+    /// reads [`Commit::PARENT_PREFIX`] bytes of it - loose or inside a pack - and stops there,
+    /// because a commit record repeats its whole snapshot after those bytes and reading all of
+    /// the record would make [`Self::served_commits`] cost the snapshot of every commit in the
+    /// history.
     ///
-    /// The parent is read whether or not the commit is served, because it is what keeps the
-    /// commits under a damaged record in the set ([`Self::served_commits`]); a record that has
-    /// no parent to read ends the chain, and an error here is answered the same way - as "not
-    /// served, names no parent" - because this set only ever makes a walk shorter, and the walk
-    /// itself reads the record and says what is wrong with it when an update depends on it.
+    /// The parent is only ever read out of a record this repository serves, and a name it does
+    /// not serve ends the chain where it stands ([`Self::served_commits`]): the record under the
+    /// name is not that commit's, so the parent it spells is not necessarily under any branch at
+    /// all - the commits a refused push published, whose snapshot this repository never checked,
+    /// are named by exactly such records. A record that is here and is its own name but names no
+    /// parent this build reads (a root commit, or a start this build cannot parse) ends the
+    /// chain too, and an error reading it is answered the same way: this set only ever ends a
+    /// walk early, and the walk itself reads the record and says what is wrong with it when an
+    /// update depends on it.
     fn served_step(&self, hash: CommitHash) -> ServedStep {
         let serves = self
             .serves_record(PackKind::Commit, hash.0)
             .unwrap_or(false);
+        if !serves {
+            return ServedStep::NotServed;
+        }
         let mut prefix = Vec::with_capacity(Commit::PARENT_PREFIX);
         let here = self
             .read_record(&relative_record("commits", hash.0), &mut |piece| {
@@ -3701,17 +3705,11 @@ impl Repository {
             })
             .unwrap_or(false);
         if !here || prefix.len() < Commit::PARENT_PREFIX {
-            return ServedStep {
-                serves: false,
-                parent: None,
-            };
+            return ServedStep::NotServed;
         }
         match Commit::parent_of(&prefix) {
-            Ok(parent) => ServedStep { serves, parent },
-            Err(_) => ServedStep {
-                serves: false,
-                parent: None,
-            },
+            Ok(parent) => ServedStep::Served(parent),
+            Err(_) => ServedStep::NotServed,
         }
     }
 
