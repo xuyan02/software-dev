@@ -18,6 +18,7 @@
 //! once), and where it ends. What the caller does with each commit - collect it,
 //! read it back, stop at it - stays with the caller.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -78,7 +79,12 @@ pub struct Ancestry<'a> {
     /// as this repository's own past: the value a ref update was based on, or the
     /// commits this repository's branches already serve - their tips and every commit
     /// under them.
-    stops: HashSet<CommitHash>,
+    ///
+    /// A caller's set can be the whole served history - one entry per commit of the
+    /// repository - and the walk only ever asks it `contains`, so a set the caller
+    /// already holds is borrowed ([`Self::until_any`]) rather than copied into the walk
+    /// once per ref update.
+    stops: Cow<'a, HashSet<CommitHash>>,
     /// How many commits the walk may read, when the caller asked for the first
     /// few rather than for the whole chain.
     limit: Option<usize>,
@@ -98,7 +104,7 @@ impl<'a> Ancestry<'a> {
             repo,
             seen,
             next: (!start.is_zero()).then_some(start),
-            stops: HashSet::new(),
+            stops: Cow::Owned(HashSet::new()),
             limit: None,
             depth: 0,
             repeat,
@@ -111,7 +117,9 @@ impl<'a> Ancestry<'a> {
     /// to the value it was based on, and that commit is this repository's own past
     /// - checked when the ref first reached it - so it is not read again.
     pub fn until(mut self, stop: Option<CommitHash>) -> Self {
-        self.stops.extend(stop);
+        if let Some(stop) = stop {
+            self.stops.to_mut().insert(stop);
+        }
         self
     }
 
@@ -123,8 +131,26 @@ impl<'a> Ancestry<'a> {
     /// history this repository already serves whenever a branch serves a commit in it -
     /// a branch created on a commit another branch serves, at its tip or under it, is
     /// the normal case, and those commits were checked when a branch first reached them.
-    pub fn until_any(mut self, stops: impl IntoIterator<Item = CommitHash>) -> Self {
-        self.stops.extend(stops);
+    ///
+    /// The set is the caller's, and the walk only ever asks it whether it holds a commit,
+    /// so it is borrowed as it is: a ref update's set is every commit the repository
+    /// serves, and copying it into the walk would cost a set the size of the history per
+    /// ref update. A caller that has values rather than a set gives them to
+    /// [`Self::until_all`].
+    pub fn until_any(mut self, stops: &'a HashSet<CommitHash>) -> Self {
+        if !stops.is_empty() {
+            self.stops = Cow::Borrowed(stops);
+        }
+        self
+    }
+
+    /// End the walk before it reads any of `stops`, which the walk takes as its own.
+    ///
+    /// This is [`Self::until_any`] for a caller that holds the commits, not a set of them:
+    /// a few values are copied into the set the walk keeps, and a caller that already holds
+    /// the whole set borrows it instead.
+    pub fn until_all(mut self, stops: impl IntoIterator<Item = CommitHash>) -> Self {
+        self.stops.to_mut().extend(stops);
         self
     }
 
@@ -312,7 +338,7 @@ mod tests {
 
         let mut seen = HashSet::new();
         let mut walk =
-            Ancestry::new(&repo, third, &mut seen, Repeat::Refuse).until_any([base, second]);
+            Ancestry::new(&repo, third, &mut seen, Repeat::Refuse).until_all([base, second]);
         let first = walk.next_commit().unwrap().unwrap();
         assert_eq!(first.0, third);
         assert!(walk.next_commit().unwrap().is_none());

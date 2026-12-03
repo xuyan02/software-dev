@@ -2612,6 +2612,110 @@ fn a_loose_record_its_name_does_not_describe_is_not_published_into_a_pack() {
     assert!(!repo.serves_record(PackKind::Object, hash.0).unwrap());
 }
 
+/// A pack answers "this repository holds that name" out of its index alone - the question a
+/// ref update asks about every commit it walks past, and the one a transfer asks about every
+/// record a listing names - so what makes an index entry an answer about the record is the
+/// check a pack is published with: every record of it is the payload the index points at. A
+/// pack that names one commit and holds another's bytes - what a constructed push, or a fetch
+/// from a server that answers the wrong bytes, brings - is refused whole, so no name in it
+/// becomes a name this repository serves, and no commit it names becomes a commit a ref may be
+/// built on.
+///
+/// A pack can hold a pack, and the records inside that one are records of this repository as
+/// well ([`crate::pack::records_of`] lists them): they are checked the same way, because a
+/// repack carries them on as records of the pack it writes.
+#[test]
+fn a_pack_naming_one_commit_and_holding_another_is_not_published() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+    let held = write_commit(
+        &repo,
+        base_commit.clone(),
+        base,
+        "the commit the pack holds",
+    );
+    let held_record = repo
+        .record_bytes(&relative_record("commits", held.0))
+        .unwrap()
+        .expect("the record of a commit that was just written");
+    // The name the pack's index gives the record, and a name no record of this repository is
+    // stored under: what a refused push leaves of a commit whose snapshot nothing served.
+    let named = Commit {
+        parent: Some(base),
+        root: base_commit.root,
+        message: "a commit whose record this repository never held".to_owned(),
+        author: "client".to_owned(),
+        timestamp: 0,
+        objects: base_commit.objects.clone(),
+    }
+    .hash();
+
+    let lying = PackRecord {
+        kind: PackKind::Commit,
+        hash: named.0,
+        payload: held_record,
+    };
+    let name = crate::pack::record_set_name(std::slice::from_ref(&lying));
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(
+        &id,
+        &format!("packs/{}.pack", name.to_hex()),
+        &crate::pack::encode_indexed(std::slice::from_ref(&lying)),
+    )
+    .unwrap();
+    let error = repo.publish_incoming(&id).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not hold the records its index names"),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("is not the record its index names"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read_dir(repo.dir().join("packs"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "a pack holding a record its index does not name was published"
+    );
+    assert!(!repo.serves_record(PackKind::Commit, named.0).unwrap());
+    drop(lease);
+
+    // The same index one level down: the outer pack names an inner pack, and the records the
+    // inner index names are what a reader of this pack would be answered with.
+    let inner = crate::pack::encode_indexed(std::slice::from_ref(&lying));
+    let nested = PackRecord {
+        kind: PackKind::Pack,
+        hash: Hash32::sha256(&inner),
+        payload: inner,
+    };
+    let name = crate::pack::record_set_name(std::slice::from_ref(&nested));
+    let (id, lease) = repo.lease_incoming_session(PUSH_SESSION_PREFIX).unwrap();
+    repo.stage_incoming(
+        &id,
+        &format!("packs/{}.pack", name.to_hex()),
+        &crate::pack::encode_indexed(std::slice::from_ref(&nested)),
+    )
+    .unwrap();
+    let error = repo.publish_incoming(&id).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the record its index names"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read_dir(repo.dir().join("packs"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "a pack whose records an index inside it names was published"
+    );
+    assert!(!repo.serves_record(PackKind::Commit, named.0).unwrap());
+    drop(lease);
+}
+
 /// The record a client already has is carried by every push, and a transfer
 /// that brings the same bytes must not write them again - nor replace them.
 #[test]
@@ -2799,14 +2903,14 @@ fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     let first = PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(b"stale-pack-one"),
-        payload: b"one".to_vec(),
+        payload: b"stale-pack-one".to_vec(),
     };
     let second = PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(b"stale-pack-two"),
-        payload: b"two".to_vec(),
+        payload: b"stale-pack-two".to_vec(),
     };
     let stale = crate::pack::encode_indexed(std::slice::from_ref(&first));
     let wanted = crate::pack::record_set_name(&[first.clone(), second.clone()]).to_hex();
@@ -2828,11 +2932,11 @@ fn a_pack_stored_under_a_name_its_records_do_not_earn_is_renamed_aside() {
         "the records the stale pack holds were dropped"
     );
     assert!(
-        repo.has_packed_record(PackKind::Object, first.hash)
+        repo.has_packed_record(PackKind::Symbol, first.hash)
             .unwrap()
     );
     assert!(
-        repo.has_packed_record(PackKind::Object, second.hash)
+        repo.has_packed_record(PackKind::Symbol, second.hash)
             .unwrap()
     );
     drop(lease);
@@ -2850,7 +2954,7 @@ fn a_pack_whose_name_another_record_set_holds_is_named_aside_not_dropped() {
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
     let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(payload),
         payload: payload.to_vec(),
     };
@@ -2902,7 +3006,7 @@ fn a_pack_whose_name_another_record_set_holds_is_named_aside_not_dropped() {
     for set in [&arriving, &standing, &holding] {
         for record in set {
             assert!(
-                repo.has_packed_record(PackKind::Object, record.hash)
+                repo.has_packed_record(PackKind::Symbol, record.hash)
                     .unwrap(),
                 "the records of a set that was already here were dropped"
             );
@@ -2921,7 +3025,7 @@ fn a_pack_holding_a_set_that_is_here_under_its_name_is_the_copy_to_drop() {
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
     let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(payload),
         payload: payload.to_vec(),
     };
@@ -2955,11 +3059,11 @@ fn a_pack_holding_a_set_that_is_here_under_its_name_is_the_copy_to_drop() {
         arriving_name
     );
     assert!(
-        repo.has_packed_record(PackKind::Object, held[0].hash)
+        repo.has_packed_record(PackKind::Symbol, held[0].hash)
             .unwrap()
     );
     assert!(
-        repo.has_packed_record(PackKind::Object, arriving[0].hash)
+        repo.has_packed_record(PackKind::Symbol, arriving[0].hash)
             .unwrap()
     );
     drop(lease);
@@ -2977,7 +3081,7 @@ fn a_refused_transfer_moves_no_pack_of_this_repository() {
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
     let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(payload),
         payload: payload.to_vec(),
     };
@@ -3115,7 +3219,7 @@ fn a_transfer_that_brings_two_sets_frees_every_name_it_needs() {
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
     let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(payload),
         payload: payload.to_vec(),
     };
@@ -3165,7 +3269,7 @@ fn a_transfer_that_brings_two_sets_frees_every_name_it_needs() {
     for set in [&arriving, &standing, &holding] {
         for record in set {
             assert!(
-                repo.has_packed_record(PackKind::Object, record.hash)
+                repo.has_packed_record(PackKind::Symbol, record.hash)
                     .unwrap(),
                 "the records of a set that was here or arrived were dropped"
             );
@@ -3186,7 +3290,7 @@ fn a_transfer_that_brings_one_set_twice_frees_its_name_once() {
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
     let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(payload),
         payload: payload.to_vec(),
     };
@@ -3216,7 +3320,7 @@ fn a_transfer_that_brings_one_set_twice_frees_its_name_once() {
     for set in [&arriving, &standing] {
         for record in set {
             assert!(
-                repo.has_packed_record(PackKind::Object, record.hash)
+                repo.has_packed_record(PackKind::Symbol, record.hash)
                     .unwrap()
             );
         }
@@ -3315,14 +3419,14 @@ fn a_pack_that_holds_the_same_records_is_not_published_again() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     let first = PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(b"same-set-one"),
-        payload: b"one".to_vec(),
+        payload: b"same-set-one".to_vec(),
     };
     let second = PackRecord {
-        kind: PackKind::Object,
+        kind: PackKind::Symbol,
         hash: Hash32::sha256(b"same-set-two"),
-        payload: b"two".to_vec(),
+        payload: b"same-set-two".to_vec(),
     };
     let whole = crate::pack::encode_indexed(&[first.clone(), second.clone()]);
 

@@ -192,6 +192,149 @@ pub fn check_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Check that every record the pack at `path` holds is the record its own name spells.
+///
+/// A pack's index is what every reader answers out of: [`contains`] - and with it
+/// `store::serves_the_record` and `store::holds_the_record` - says "this repository holds that
+/// name" from the index alone, and a reader that was told a name reads the bytes the index
+/// points at without hashing them. That is only an answer about the records when the payloads
+/// agree with the names the index gives them, and a pack written by another end says nothing
+/// of the sort: each record is at an offset its index chose, under a name its index chose.
+///
+/// So this is the check a pack is published with
+/// ([`crate::repo::Repository::publish_incoming`]): the payload of every record is hashed
+/// against the name the index gives it, and a record of kind [`PackKind::Pack`] is a whole pack
+/// that arrived as one record, whose records are what a reader asks for by name - they are
+/// checked the same way, because a repack lists them as records of this file
+/// ([`records_of`]) and would otherwise carry them on under names nothing ever checked.
+///
+/// What it costs is one read of the file, a piece at a time, and no copy of a record: the file
+/// arrived as a whole and this reads it once, the way [`check_file`] reads its head and its
+/// tail.
+pub fn check_records(path: &Path) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?
+        .len();
+    let mut piece = vec![0u8; PAYLOAD_PIECE];
+    check_region(&mut file, 0, len, &mut piece)
+        .with_context(|| format!("check the records of {}", path.display()))
+}
+
+/// Check the records of the pack in `start..end` of `file`, and the records of the packs it
+/// holds as records.
+fn check_region(file: &mut File, start: u64, end: u64, piece: &mut [u8]) -> Result<()> {
+    for entry in region_entries(file, start, end)? {
+        let (payload, payload_end) = record_region(file, entry)?;
+        match entry.kind {
+            // A record of kind `Pack` is a pack stored as a record, and the records inside it
+            // are records of this file at the offsets they have here: they are checked where
+            // they are.
+            PackKind::Pack => check_region(file, payload, payload_end, piece)?,
+            kind => {
+                let name = payload_name(file, kind, payload, payload_end, piece)?;
+                if name != entry.hash {
+                    bail!(
+                        "the record at offset {} of the pack is not the record its index names: {} is not the hash of its content",
+                        entry.offset,
+                        entry.hash.to_hex()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name the payload in `start..end` of `file` earns as a record of `kind`, read a piece at
+/// a time.
+fn payload_name(
+    file: &mut File,
+    kind: PackKind,
+    start: u64,
+    end: u64,
+    piece: &mut [u8],
+) -> Result<Hash32> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut payload = file.take(end - start);
+    match kind {
+        // The name of an object is the hash of its kind, its version and its fields, in that
+        // order ([`crate::store::object_record_name`]): the payload holds the record version
+        // and the kind tag ahead of the fields, and the magic a loose file carries is not part
+        // of a pack record.
+        PackKind::Object => {
+            let mut header = [0u8; 2];
+            payload
+                .read_exact(&mut header)
+                .context("read an object record header")?;
+            crate::object::ObjectKind::from_tag(header[1])?;
+            let mut hasher = Sha256::new();
+            hasher.update([header[1], header[0]]);
+            hash_the_rest(&mut payload, &mut hasher, piece)?;
+            Ok(Hash32::from_bytes(hasher.finalize().into()))
+        }
+        // A symbol's name is the hash of its text, so bytes that are not text earn no name:
+        // they are judged as they are read.
+        PackKind::Symbol => symbol_name(payload, piece),
+        PackKind::Commit => {
+            let mut hasher = Sha256::new();
+            hash_the_rest(&mut payload, &mut hasher, piece)?;
+            Ok(Hash32::from_bytes(hasher.finalize().into()))
+        }
+        // A pack's own name is the record set it holds, which is the index's judgement
+        // ([`stored_name`]) and not a hash of its bytes: what is checked here is the records
+        // inside it.
+        PackKind::Pack => unreachable!("a pack record is checked as a pack of its own"),
+    }
+}
+
+/// Hash what is left of `reader`, a piece at a time.
+fn hash_the_rest(mut reader: impl Read, hasher: &mut Sha256, piece: &mut [u8]) -> Result<()> {
+    loop {
+        let read = reader.read(piece)?;
+        if read == 0 {
+            return Ok(());
+        }
+        hasher.update(&piece[..read]);
+    }
+}
+
+/// The name a symbol's text earns ([`crate::symbol::SymbolStore::hash`]), read from `payload` a
+/// piece at a time.
+///
+/// The name is the hash of the text, so bytes that are not text earn no name at all - and a
+/// character can straddle two pieces. The bytes of an unfinished sequence are carried into the
+/// next piece, checked with the bytes that finish it, and hashed once, so a symbol is judged
+/// without being held whole.
+fn symbol_name(mut payload: impl Read, piece: &mut [u8]) -> Result<Hash32> {
+    let mut hasher = Sha256::new();
+    let mut carried: Vec<u8> = Vec::new();
+    loop {
+        let read = payload.read(piece)?;
+        if read == 0 {
+            break;
+        }
+        let mut joined = std::mem::take(&mut carried);
+        joined.extend_from_slice(&piece[..read]);
+        match std::str::from_utf8(&joined) {
+            Ok(_) => hasher.update(&joined),
+            Err(error) if error.error_len().is_some() => {
+                bail!("a symbol record holds bytes that are not UTF-8")
+            }
+            Err(error) => {
+                let text = error.valid_up_to();
+                hasher.update(&joined[..text]);
+                carried = joined[text..].to_vec();
+            }
+        }
+    }
+    if !carried.is_empty() {
+        bail!("a symbol record ends in the middle of a character");
+    }
+    Ok(Hash32::from_bytes(hasher.finalize().into()))
+}
+
 /// What stands on a pack's name, against the record set that name stands for.
 ///
 /// A pack is stored under the name of the record set it holds, and every question about a
@@ -358,9 +501,11 @@ impl<W: Write> PackWriter<W> {
     /// trusted on: every reader answers "this repository holds that name" out of the pack's
     /// index alone ([`contains`], which is what `store::serves_the_record` and its
     /// "the bytes are already in hand" form `store::holds_the_record` ask), so a pack may
-    /// store a record only under the name its content earns. A packed record is
-    /// checked against the index entry that names it, and a loose one against its own
-    /// content - the bytes written into the pack are the bytes that were checked.
+    /// store a record only under the name its content earns. A loose record is checked
+    /// against its own content - the bytes written into the pack are the bytes that were
+    /// checked - and a packed one against the index entry that names it, which is an answer
+    /// about the record because the pack it is read from was checked when it was published
+    /// ([`check_records`]).
     ///
     /// A loose file is the case this matters for: it is written under its final name, so a
     /// writer killed halfway, a copy interrupted and a file an older version wrote all leave
@@ -1516,6 +1661,12 @@ pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
     Ok(hashes)
 }
 
+/// Whether the packs of `dir` hold the record `kind`/`hash`.
+///
+/// The answer is the packs' indexes, not their payloads: a record is where an index says it
+/// is, and the bytes there are the record that name spells because the pack was checked when
+/// it was published ([`check_records`]). That is what makes this cheap enough to ask about
+/// every name of a listing, and it is why nothing else may store a pack without that check.
 pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     let found = ask_the_packs_of(dir, |index| {
         Ok(index.find(kind, hash).is_some().then_some(()))

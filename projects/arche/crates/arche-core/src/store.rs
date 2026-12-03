@@ -51,6 +51,11 @@ const CHECK_BUFFER_BYTES: usize = 64 * 1024;
 /// under that name when its bytes are the record the name spells, and otherwise the pack that holds
 /// the name.
 ///
+/// A pack answers out of its index, and that is an answer about the records because a pack is
+/// published with every record of it checked against the name the index gives it
+/// ([`crate::pack::check_records`]): what stands under a name a pack's index lists is the record
+/// that name spells, not just the offset it is listed at.
+///
 /// This is the one judgement of "this repository can serve that record", and the callers differ only
 /// in what they already hold: a writer that has the bytes in hand asks [`holds_the_record`] - the same
 /// answer, without hashing a record it already has - and a reader that was told a name asks this one

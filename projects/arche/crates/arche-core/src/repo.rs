@@ -2207,6 +2207,15 @@ impl Repository {
     /// push carrying a pack from a repository prepared the other way adds a pack this one
     /// can serve instead of one it cannot ([`crate::pack::write_in_format`]).
     ///
+    /// A pack's index is what this repository answers "held" and "served" with from then on
+    /// ([`crate::pack::contains`]), so the records it names are checked before it lands:
+    /// every record of the pack is hashed against the name its index gives it, and the packs
+    /// it holds as records are checked the same way
+    /// ([`crate::pack::check_records`]). A pack that names one record and carries another's
+    /// bytes - what a constructed push, or a fetch from a server that answers the wrong bytes,
+    /// brings - is refused whole, the way a loose record whose content its name does not
+    /// describe is, and no name in it becomes a name this repository serves.
+    ///
     /// Collection stays off for the import - the commit that makes a bundle's
     /// objects reachable may be the last record to move, and a pass must not run
     /// with the objects in place and the commit still in `incoming/`.
@@ -2243,7 +2252,9 @@ impl Repository {
                 // A record of a snapshot is small enough to be read and checked as it
                 // is. A pack is a container - far too large to hold in memory for a
                 // check - so its shape is checked, and the name it earns is read from
-                // the record set inside it.
+                // the record set inside it; what it holds is checked a record at a time
+                // once the name settles whether it is published at all
+                // ([`crate::pack::check_records`]).
                 let bytes =
                     if kind == PackKind::Pack {
                         crate::pack::check_file(&path).with_context(|| {
@@ -2338,6 +2349,21 @@ impl Repository {
                     }
                 };
                 if replace {
+                    // What a pack's index says about a name is what this repository answers
+                    // "held" and "served" with from then on, so it has to be true of the
+                    // records before the pack is published: every record the index names is
+                    // checked against the payload it points at, one at a time
+                    // ([`crate::pack::check_records`]). A pack that names one record and
+                    // carries another's bytes - what a constructed push, or a fetch from a
+                    // server that answers the wrong bytes, brings - is refused whole, so no
+                    // name in it becomes a name this repository serves.
+                    if kind == PackKind::Pack {
+                        crate::pack::check_records(&path).with_context(|| {
+                            format!(
+                                "incoming record {relative} does not hold the records its index names"
+                            )
+                        })?;
+                    }
                     plan.push(Landing {
                         path,
                         target,
@@ -3552,7 +3578,10 @@ impl Repository {
         // them names is a commit whose history is served as it is, so there is nothing
         // below it to check either. The read is kept in `served` across the updates of one
         // request: a transaction that moves many refs reads the served history once, not
-        // once per ref.
+        // once per ref - and the walk borrows that set instead of taking a copy of it
+        // ([`crate::ancestry::Ancestry::until_any`]), because it is one entry per commit of
+        // the repository and a copy per ref would cost the history once per ref under
+        // `refs.lock`.
         let mut from_the_ref = HashSet::new();
         let stops: &HashSet<CommitHash> = if let Some(since) = since {
             from_the_ref.insert(since);
@@ -3573,8 +3602,7 @@ impl Repository {
         // rather than left as a generic walk error.
         let mut seen = HashSet::new();
         let start = commit.parent.unwrap_or(CommitHash::ZERO);
-        let mut walk =
-            Ancestry::new(self, start, &mut seen, Repeat::Refuse).until_any(stops.iter().copied());
+        let mut walk = Ancestry::new(self, start, &mut seen, Repeat::Refuse).until_any(stops);
         loop {
             let next = walk.next_read(|hash| self.check_commit_served(name, hash, &mut verified));
             let next = match next {
@@ -3672,7 +3700,11 @@ impl Repository {
     /// could be built on a history no read can open: its commits, its snapshot and its `gc`
     /// roots would be there without any record to answer for them. The judgement of the name is
     /// [`Self::serves_record`], the same one a transfer asks before it decides it already holds
-    /// a record, so a name means one thing here and there.
+    /// a record, so a name means one thing here and there: a loose file is hashed against its
+    /// name, and a packed record is answered out of its pack's index - which is a judgement of
+    /// the record and not only of the name, because a pack is published with every record of it
+    /// checked against the name its index gives it ([`crate::pack::check_records`]), so what
+    /// stands under a name a published pack's index lists is that record's bytes.
     ///
     /// Where the chain goes is that record's parent, which is one of its first fields: this
     /// reads [`Commit::PARENT_PREFIX`] bytes of it - loose or inside a pack - and stops there,

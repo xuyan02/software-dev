@@ -1481,14 +1481,20 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
   （`pack::PackWriter`，与 `pack::write_in_format` 同一条思路），可达集与垃圾集只用 `(kind, hash)`
   计算、从不碰 payload。一次合并或回收占用的内存因此是「记录集的索引 + 一条记录」，与仓库规模无关；
 - 「pack 里的记录都是它名字所说的那份记录」这条不变量由**写 pack 的那一步**负责，而不是由读端在
-  每次回答「有」时重新校验：`PackWriter::copy` 从 loose 文件抄一条记录时按名字校验内容
+  每次回答「有」时重新校验，两条写入路径合起来才覆盖所有 pack：
+  - 从 loose 文件抄一条记录（`PackWriter::copy`）时按名字校验内容
   （`store::check_record_content`，校验的正是写进 pack 的那些字节），不一致就整次 pass 失败并把这个
   文件原样留在 loose 里——它读不出来（`store::serves_the_record` 答「不提供」），所以下一次传输会
-  带上已校验的拷贝把它修好，这与 `adopt_record` / `publish_incoming` 的判据是同一个。否则
-  (`store::serves_the_record` / `store::holds_the_record` 的 pack 分支只凭索引回答，`pack::check_file`
-  只看容器形状）一条名字与内容不符的 loose 记录会被搬进 pack、原文件随之删除，此后被答成「本仓库能
-  提供」：fetch 跳过对端那份正确副本、本地写的修复路径永远走不到、而 `gc` 以 commits 为根不会收它，
-  坏字节就这样留在 pack 里；
+  带上已校验的拷贝把它修好，这与 `adopt_record` / `publish_incoming` 的判据是同一个；
+  - 整包到达（push 带来的 pack、`publish_packs_of` 复制过来的 pack、来自异常服务端的一次 fetch）
+  在落地前由 `pack::check_records` 逐条按索引里的名字校验 payload，pack 里套的 pack 也一样
+  （repack 会把它里面的记录当成这个文件的记录继续搬），不一致就整包拒绝：不会有任何名字进入本仓库；
+  - 否则 (`store::serves_the_record` / `store::holds_the_record` 的 pack 分支只凭索引回答，
+  `pack::check_file` 只看容器形状）一条名字与内容不符的记录会被答成「本仓库提供」：fetch 跳过对端那份
+  正确副本、本地写的修复路径永远走不到，而 `gc` 以 ref 为根不会收它，坏字节就这样留在 pack 里；
+  对 ref 更新来说更严重——`served_commits` 的停点正是按索引收进来的，而停点被跳过、不再读，
+  于是一个「索引说 A、payload 是 B」的记录能把 B 的 parent 那条链拉进本仓库的过去，ref 就可以
+  移到一个谁都没校验过的历史上（§14.3）；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，
@@ -2154,10 +2160,13 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
   `MAX_ANCESTRY_DEPTH` 的仓库再也建不出分支，「旧版本写下的、本版本没校验过的记录」也会让
   新建分支被永久拒绝。这份集合只读 `refs/heads`（远端跟踪 ref 是别的仓库的分支，不是本仓库
   的历史），并且只收「本仓库服务得了的提交」：名字与内容一致（`Repository::serves_record`，
-  pack 里是按索引查名，loose 是读一遍记录），parent 从记录的定长前缀里取（`Commit::parent_of`，
+  pack 里是按索引查名，loose 是读一遍记录——索引之所以能回答「这个名字下的字节就是这条提交」，
+  是因为整包落地前已按索引逐条校验过 payload（`pack::check_records`），所以「按名字查索引」与
+  「读一遍记录」在这里是同一个判断），parent 从记录的定长前缀里取（`Commit::parent_of`，
   magic + 版本 + parent），不读快照、不读对象符号，所以它的代价是「每条走过的提交一次
   『名字对内容』的判定加一次前缀读」，而它只在一个 ref 更新没有值可停时算一次（一次事务里的
-  多个 ref 共用）。停点是被 walk 跳过、不再读的提交，所以停点只能是服务得了的提交：读不出来的
+  多个 ref 共用，且 walk 借用这份集合而不是每个 ref 复制一份）。停点是被 walk 跳过、不再读的提交，
+  所以停点只能是服务得了的提交：读不出来的
   分支 ref 让集合变小、让那次 walk 多读一点本仓库的历史，而不是让仓库再也建不出分支——这是它
   与清单读取（严格，`refs_under`）的区别；读不出来、或者名字与内容不符的提交不进集合，walk
   会走到它并失败，这次更新按现有错误被拒绝（`check_commit_served` 也把 commit 记录按名字
