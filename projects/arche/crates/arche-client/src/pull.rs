@@ -160,6 +160,9 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 /// carries branches this command does not touch - would both judge it by the wrong
 /// listing and make one branch's reset pay for the whole repository.
 pub fn pull_discard(repo: &Repository) -> Result<()> {
+    // The transfer below is the same whole-repository one `pull` runs, so it reports a
+    // heartbeat for the same reason.
+    let progress = Progress::new("pull --discard (fetch)");
     let branch = repo.current_branch()?;
     transfer_carrying(repo, &branch, "pull --discard")?;
     let Some(remote_head) = repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? else {
@@ -169,6 +172,7 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
         );
     };
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+    progress.set_phase("pull --discard (reset)");
     repo.adopt_commit(remote_head)?;
     repack_quiet(repo, "pull --discard");
     Ok(())

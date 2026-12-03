@@ -1143,17 +1143,20 @@ fn finish(
         downloaded,
         held,
     } = carried;
-    // The session is done before the maintenance guard is taken: waiting on the remote must
-    // not be part of the critical section a collection pass queues on. It is inside the ref
-    // lock, which only another transfer queues on and which covers the ref listing being
-    // written. Over HTTP the session has nothing to close; a stdio child is waited for here.
-    transport.finish()?;
     // Only what this transfer carried may move a ref: see `publish_and_point_at`.
     let scope = if scoped { branch } else { None };
     let stale = staging.publish_and_point_at(&held, &refs, &anchored, scope, complete)?;
     // The refs the remote's branch set implies are written: another transfer may read that
     // branch set and apply it now.
     drop(held);
+    // The session is closed only once the ref lock is given back. `finish` waits for the
+    // `ssh` child to exit - a wait whose length the remote decides, with no timeout - and the
+    // ref lock is behind every `fetch`, `pull` and `push` of this workspace: a peer that
+    // stops answering after its last byte would otherwise stop all of them, with no output
+    // (the heartbeat says nothing while it waits in the lock). The lock covers "read the
+    // remote's listing, then point and prune from it", which is over by here; closing a pipe
+    // is not part of it. Over HTTP the session has nothing to close.
+    transport.finish()?;
     if let Some(bytes) = comments {
         repo.import_comments(&bytes, true)?;
     }

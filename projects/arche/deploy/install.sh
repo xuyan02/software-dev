@@ -194,19 +194,34 @@ if ! mv -f "$record_tmp" "$record_file"; then
 fi
 
 if command -v setfacl >/dev/null 2>&1; then
-    # The service account must be able to traverse the parent directories of
-    # a repository root that lives under an operator's home directory.
-    parent=$(dirname "$repos_root")
-    while [ -n "$parent" ] && [ "$parent" != "/" ]; do
-        setfacl -m "u:$service_user:--x" "$parent" 2>/dev/null || true
-        parent=$(dirname "$parent")
-    done
-    setfacl -m "u:$service_user:rwx" "$repos_root"
-    find "$repos_root" -type d -exec setfacl -m "u:$service_user:rwx" {} +
-    find "$repos_root" -type f -exec setfacl -m "u:$service_user:rw" {} +
-    # New repositories and object files are written by the control plane, so
-    # carry the service account ACL through the directory defaults.
-    find "$repos_root" -type d -exec setfacl -d -m "u:$service_user:rwX" {} +
+    # `setfacl` being installed does not mean this filesystem stores an ACL: NFS
+    # without the `acl` option, some fuse and container mounts, and read-only mounts
+    # answer `Operation not supported`/`Read-only file system`. By the time this runs
+    # the binaries, the keys and the repository-root record are installed, so a
+    # refusal here must not end the installation - and must not replace the report
+    # this script closes with (which key source is in effect, where the root is
+    # recorded) with a bare setfacl error. The grants are therefore attempted once,
+    # and the rest only if that host can store them; README.md calls this section
+    # "where available", and that is what it now means.
+    if setfacl -m "u:$service_user:rwx" "$repos_root" 2>/dev/null; then
+        # The service account must be able to traverse the parent directories of
+        # a repository root that lives under an operator's home directory.
+        parent=$(dirname "$repos_root")
+        while [ -n "$parent" ] && [ "$parent" != "/" ]; do
+            setfacl -m "u:$service_user:--x" "$parent" 2>/dev/null || true
+            parent=$(dirname "$parent")
+        done
+        find "$repos_root" -type d -exec setfacl -m "u:$service_user:rwx" {} +
+        find "$repos_root" -type f -exec setfacl -m "u:$service_user:rw" {} +
+        # New repositories and object files are written by the control plane, so
+        # carry the service account ACL through the directory defaults.
+        find "$repos_root" -type d -exec setfacl -d -m "u:$service_user:rwX" {} +
+    else
+        echo "setfacl is installed but $repos_root does not take an ACL (NFS without the"
+        echo "acl option, a read-only or special mount); the service account was not given"
+        echo "access through ACLs. Give it traversal and write access another way (group"
+        echo "ownership, or a repository root under a directory it already reaches)."
+    fi
 fi
 
 # Which key source this host has is decided by sshd's configuration, not by this

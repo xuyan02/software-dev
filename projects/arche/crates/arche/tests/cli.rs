@@ -472,6 +472,27 @@ fn requirement_function_create_update_and_batch_accept_all_fields() {
     }
 }
 
+/// Run `arche check`, which answers non-zero exactly when it printed a problem.
+///
+/// These tests read the diagnostics on stdout, so the helper asserts the pairing instead of
+/// the exit status alone: a check that finds nothing prints nothing and answers zero, and one
+/// that finds something answers non-zero (a script or an agent told to stop on failure reads
+/// the status).
+fn check(current_dir: &std::path::Path, args: &[&str]) -> String {
+    let output = arche()
+        .current_dir(current_dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    assert_eq!(
+        output.status.success(),
+        stdout.trim().is_empty(),
+        "{args:?}: {output:?}"
+    );
+    stdout
+}
+
 fn arche() -> Command {
     Command::new(env!("CARGO_BIN_EXE_arche"))
 }
@@ -2180,13 +2201,7 @@ fn requirement_check_reports_each_field_as_a_diagnostic() {
         "张三",
     ]);
 
-    let output = arche()
-        .current_dir(temp.path())
-        .args(["check", "requirement"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stdout = check(temp.path(), &["check", "requirement"]);
     assert!(stdout.starts_with("error[missing-field]:"), "{stdout}");
     for expected in [
         "requirement/user/alice (RequirementUser)",
@@ -2254,13 +2269,7 @@ fn requirement_check_rejects_fields_forbidden_by_function_type() {
         "不应出现的输出",
     ]);
 
-    let output = arche()
-        .current_dir(temp.path())
-        .args(["check", "requirement"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stdout = check(temp.path(), &["check", "requirement"]);
     assert!(stdout.contains("field-not-allowed"), "{stdout}");
     for expected in [
         "动作由系统发起，不能有用户输入",
@@ -2460,6 +2469,52 @@ fn requirement_story_display_name_is_required_and_updated() {
     assert!(shown.contains("\"display_name\":\"重新结账\""), "{shown}");
 }
 
+/// `arche help <kind>` prints that kind's section of `design.md` and nothing more.
+///
+/// `design.md` has one heading that names three kinds at once
+/// (`RequirementSystem / RequirementModule / RequirementFunction`); matching headings by
+/// equality printed nothing for all three, and stopping sections at the next *known* kind line
+/// ran `RequirementStory` on into the sections after it.
+#[test]
+fn help_prints_one_design_section() {
+    for kind in ["requirementsystem", "requirementmodule", "requirementfunction"] {
+        let output = arche().args(["help", kind]).output().unwrap();
+        assert!(output.status.success(), "{kind}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("定义：需求空间的分层"), "{kind}: {stdout}");
+    }
+    let story = arche().args(["help", "requirementstory"]).output().unwrap();
+    assert!(story.status.success(), "{story:?}");
+    let stdout = String::from_utf8(story.stdout).unwrap();
+    assert!(stdout.starts_with("RequirementStory"), "{stdout}");
+    assert!(
+        !stdout.contains("Concept"),
+        "the story section ran into the sections after it: {stdout}"
+    );
+}
+
+/// `--require-ui-mockups` is a judgement about the interaction space. Given with the
+/// requirement space it used to be accepted and never applied, so a script that expected the
+/// mockup rule to be enforced read a pass; it is refused instead.
+#[test]
+fn require_ui_mockups_is_refused_where_it_cannot_be_judged() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let output = arche()
+        .current_dir(temp.path())
+        .args(["check", "requirement", "--require-ui-mockups"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--require-ui-mockups asks about the interaction space"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn interaction_space_create_show_check() {
     let temp = TempDir::new().unwrap();
@@ -2565,7 +2620,7 @@ fn interaction_space_create_show_check() {
         "interaction/system/platform/page/home/element/start",
     ]);
 
-    let before = run(&["check", "interaction"]);
+    let before = check(temp.path(), &["check", "interaction"]);
     assert!(before.contains("properties.text: missing"), "{before}");
     run(&[
         "update",
@@ -2573,7 +2628,7 @@ fn interaction_space_create_show_check() {
         "--text",
         "启动",
     ]);
-    let after = run(&["check", "interaction"]);
+    let after = check(temp.path(), &["check", "interaction"]);
     assert!(after.trim().is_empty(), "{after}");
 
     let shown = run(&["show", "interaction", "--format", "md", "--recursive"]);
@@ -2909,8 +2964,12 @@ fn uploads_and_downloads_ui_mockup_images() {
         "启动",
     ]);
 
-    let before = run(&["check", "interaction", "--require-ui-mockups"]);
+    let before = check(temp.path(), &["check", "interaction", "--require-ui-mockups"]);
     assert!(before.contains("ui_mockups: missing"), "{before}");
+    // Without a space the flag widens the default check to the interaction space, instead of
+    // being accepted and ignored.
+    let widened = check(temp.path(), &["check", "--require-ui-mockups"]);
+    assert!(widened.contains("ui_mockups: missing"), "{widened}");
 
     let page = run(&[
         "upload",
@@ -2937,7 +2996,7 @@ fn uploads_and_downloads_ui_mockup_images() {
     ]);
     let button_image = button.lines().nth(1).unwrap().to_owned();
 
-    let after = run(&["check", "interaction", "--require-ui-mockups"]);
+    let after = check(temp.path(), &["check", "interaction", "--require-ui-mockups"]);
     assert!(!after.contains("ui_mockups: missing"), "{after}");
 
     let md = run(&[

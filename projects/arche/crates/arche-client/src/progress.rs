@@ -5,10 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Emit a heartbeat line while a long fetch/pull is running.
+/// Emit a heartbeat line while a long transfer runs.
 ///
-/// `agentd` treats five minutes without stdout/stderr as an idle timeout.
-/// Fetch and repack can be silent for longer than that.
+/// `agentd` treats five minutes without stdout/stderr as an idle timeout, and a
+/// transfer or a `repack_quiet` can be silent for longer than that. The rule is
+/// therefore about the shape of the command, not about two of them: every public
+/// entry point that runs a transfer or a repack reports one (`fetch`, `pull`,
+/// `pull_discard`, `push`, `clone`), because the entry a caller reaches is picked by
+/// its task, not by how quiet it happens to be. `arche clone` is the worst case - it
+/// carries the whole repository and is what Foundry runs for every new workspace.
 pub(crate) struct Progress {
     phase: Arc<Mutex<String>>,
     stop: Option<mpsc::Sender<()>>,

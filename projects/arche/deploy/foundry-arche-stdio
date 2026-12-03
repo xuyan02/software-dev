@@ -64,13 +64,23 @@ if [ -z "$repos_root" ] || [ -z "$allowed_repo" ]; then
 fi
 
 original=${SSH_ORIGINAL_COMMAND:-}
-set -- $original
-if [ "$#" -ne 5 ] || [ "$1" != "arche" ] || [ "$2" != "serve" ] || [ "$3" != "--stdio" ] || [ "$4" != "--root" ]; then
+# The one command this account runs is `arche serve --stdio --root <path>`.
+#
+# The path is not split into shell words here. `set -- $original` split it at its
+# spaces - a repository root with a space in it is what install.sh accepts and
+# deploy/README.md documents - and expanded `*`, `?` and `[` against the service
+# account's working directory, so the value compared against the allowlist was
+# neither what the client sent nor a path. The words before the path are a fixed
+# prefix, so what follows it is the path, byte for byte.
+requested=""
+case "$original" in
+    "arche serve --stdio --root "*) requested=${original#"arche serve --stdio --root "} ;;
+esac
+if [ -z "$requested" ]; then
     warn "unsupported command: $original"
     exit 64
 fi
 
-requested=$5
 case "$requested" in
     "$repos_root"/*) repo=${requested#"$repos_root"/} ;;
     /*) repo=${requested#/} ;;

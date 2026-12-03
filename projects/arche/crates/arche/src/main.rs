@@ -1355,16 +1355,38 @@ fn main() -> Result<()> {
         } => {
             let repo = Repository::open(".")?;
             // Other Arche repositories do not have field checkers yet. `check`
-            // therefore reports only the requirement-space diagnostics it can
-            // currently produce.
-            let errors = match space {
-                Some(CheckSpace::Requirement) | None => repo.check_requirement_space()?,
-                Some(CheckSpace::Interaction) => {
-                    repo.check_interaction_space_with_ui(require_ui_mockups)?
+            // therefore reports only the diagnostics it can currently produce.
+            //
+            // `--require-ui-mockups` is a judgement about the interaction space, so it is
+            // either the space the caller asked for, or it widens the default check to that
+            // space. Accepting it where nobody can judge it (a requirement check, where it
+            // used to be ignored) would report a pass for a rule that was never applied.
+            let errors = match (space, require_ui_mockups) {
+                (Some(CheckSpace::Requirement), true) => bail!(
+                    "--require-ui-mockups asks about the interaction space: run \
+                     `arche check interaction --require-ui-mockups`"
+                ),
+                (Some(CheckSpace::Requirement), false) => repo.check_requirement_space()?,
+                (Some(CheckSpace::Interaction), require) => {
+                    repo.check_interaction_space_with_ui(require)?
+                }
+                (None, false) => repo.check_requirement_space()?,
+                (None, true) => {
+                    let mut errors = repo.check_requirement_space()?;
+                    errors.extend(repo.check_interaction_space_with_ui(true)?);
+                    errors
                 }
             };
+            let found = errors.len();
             for error in errors {
                 println!("{error}");
+            }
+            // The exit status is what a script or an agent that is told to run `arche check`
+            // and stop on failure reads: printing the problems and answering zero says the
+            // repository is fine. (Readers that look at the output instead of the status -
+            // `CheckSpec { empty_output: true }` in Foundry - still see the same lines.)
+            if found > 0 {
+                bail!("{found} problems found");
             }
         }
         Command::Add {

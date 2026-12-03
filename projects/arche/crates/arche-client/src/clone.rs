@@ -128,6 +128,10 @@ pub fn clone_from(
     branch: Option<&str>,
 ) -> Result<Repository> {
     let path = dir.as_ref().to_path_buf();
+    // A clone carries the whole repository and ends with a repack of it, so it is the
+    // longest silent command there is (`agentd` ends a command after five minutes
+    // without output, and Foundry clones for every new workspace).
+    let progress = Progress::new("clone");
     // Whatever this clone creates under `path` is dropped again unless it finishes:
     // the directory it makes is not a repository anyone can use, and the error paths
     // below tell the caller to run the same clone again.
@@ -199,9 +203,21 @@ pub fn clone_from(
             repo.set_ref(&format!("refs/heads/{name}"), *remote_hash)?;
         }
         repo.set_ref(&format!("refs/heads/{branch}"), hash)?;
-        repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
+        // `refs/remotes/origin/*` is written under the lock every writer of that
+        // batch takes (`Repository::lock_remote_refs`; see
+        // `FetchStaging::publish_and_point_at`, `point_at_listing` and the push
+        // side's `record_pushed_refs`): the lock covers "read the remote's
+        // listing, then point and prune from it", and a clone writing these refs
+        // outside it can overwrite a tip another command (an `arche fetch` in the
+        // same directory) read before its own write, or have this ref pruned as
+        // if the remote did not have the branch.
+        {
+            let _remotes = repo.lock_remote_refs()?;
+            repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
+        }
         repo.set_head(&branch)?;
         repo.adopt_commit(hash)?;
+        progress.set_phase("clone (repack)");
         repack_quiet(&repo, "clone");
         let cloned = Repository::open(&path)?;
         // The repository it published is the one that stays: the lease says the clone
@@ -252,18 +268,29 @@ pub fn clone_from(
             continue;
         }
         repo.set_ref(&format!("refs/heads/{name}"), hash)?;
-        repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
     }
     // The branch this clone was asked for is read before the copy, so its tip is the one
     // the listing above may have moved past since: it is what the caller asked for.
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
-    repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+    // Both remote-tracking writes happen under the lock that owns that batch, as in the
+    // transport branch above.
+    {
+        let _remotes = repo.lock_remote_refs()?;
+        for (name, hash) in remote.branch_refs()? {
+            if !repo.has_record(PackKind::Commit, hash.0)? {
+                continue;
+            }
+            repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
+        }
+        repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+    }
     repo.import_comments(&remote.export_comments()?, true)?;
     if branch != DEFAULT_BRANCH {
         repo.set_head(&branch)?;
     }
     repo.adopt_commit(remote_head)?;
     repo.set_remote(remote_path)?;
+    progress.set_phase("clone (repack)");
     repack_quiet(&repo, "clone");
     let cloned = Repository::open(&path)?;
     // The repository it published is the one that stays, as in the transport branch.
@@ -275,6 +302,7 @@ pub fn clone_from(
 use crate::fetch::complete_every_branch;
 use crate::local::copy_record_trees;
 use crate::local::repack_quiet;
+use crate::progress::Progress;
 use crate::transport::http::http_fetch;
 use crate::transport::is_http;
 use crate::transport::is_ssh;

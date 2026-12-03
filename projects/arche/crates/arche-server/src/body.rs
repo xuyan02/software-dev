@@ -72,6 +72,27 @@ impl Body {
         }
     }
 
+    /// The request line's path, as a repository-relative one: what follows
+    /// `/<repository>/`.
+    ///
+    /// This is the split the routing and the bound share. Two implementations of it drift:
+    /// `strip_prefix("files/")` and `trim_start_matches("files/")` read
+    /// `files/files/packs/<hex>.pack` as two different requests, so the route judged it a pack
+    /// write while the bound judged it a record write.
+    pub(crate) fn relative(path: &str) -> &str {
+        let path = path.split('?').next().unwrap_or(path);
+        path.trim_start_matches('/')
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or("")
+    }
+
+    /// What a write of `<relative>` carries, when it is a write of a record at
+    /// `files/<what follows>`.
+    pub(crate) fn record_write(relative: &str) -> Option<&str> {
+        relative.strip_prefix("files/")
+    }
+
     /// What the request line says this body is.
     ///
     /// The limit is chosen by what the request asks to do, never by what the peer
@@ -79,16 +100,11 @@ impl Body {
     /// sending more bytes. Anything the server does not route to a write is read under
     /// the smallest bound and answered like any unknown path.
     pub(crate) fn of(method: &str, path: &str) -> Self {
-        let path = path.split('?').next().unwrap_or(path);
-        let relative = path
-            .trim_start_matches('/')
-            .split_once('/')
-            .map(|(_, rest)| rest)
-            .unwrap_or("");
+        let relative = Self::relative(path);
         match (method, relative) {
             ("POST", "push") | ("PUT", "refs") => Self::Bundle,
             ("PUT", "comments") => Self::Comments,
-            ("PUT", relative) => match relative.strip_prefix("files/") {
+            ("PUT", relative) => match Self::record_write(relative) {
                 Some(relative) => Self::of_a_record_write(relative),
                 None => Self::Record,
             },

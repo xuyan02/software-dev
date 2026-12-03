@@ -1579,6 +1579,65 @@ impl Object {
             Self::InteractionFlowDirectory(value) => value.qname,
         }
     }
+    /// Give this object another qname.
+    ///
+    /// A source file's document fields are objects of their own, named after the file
+    /// (`technical/file/<path>/position`); moving such an object to another path is
+    /// changing this field and saving it again, because the qname is part of the record's
+    /// content and therefore of its name.
+    pub fn set_qname(&mut self, qname: SymbolHash) {
+        match self {
+            Self::TechnicalRoot(value) => value.qname = qname,
+            Self::RequirementRoot(value) => value.qname = qname,
+            Self::ConceptDirectory(value) => value.qname = qname,
+            Self::TechnicalSystem(value) => value.qname = qname,
+            Self::TechnicalModule(value) => value.qname = qname,
+            Self::Root(value) => value.qname = qname,
+            Self::ObjectList(value) => value.qname = qname,
+            Self::DocumentText(value) => value.qname = qname,
+            Self::DocumentList(value) => value.qname = qname,
+            Self::DocumentParagraphList(value) => value.qname = qname,
+            Self::DocumentTopic(value) => value.qname = qname,
+            Self::DocumentCode(value) => value.qname = qname,
+            Self::DocumentMermaid(value) => value.qname = qname,
+            Self::DocumentHtml(value) => value.qname = qname,
+            Self::DocumentImage(value) => value.qname = qname,
+            Self::Concept(value) => value.qname = qname,
+            Self::RequirementUser(value) => value.qname = qname,
+            Self::RequirementStory(value) => value.qname = qname,
+            Self::RequirementSystem(value) => value.qname = qname,
+            Self::RequirementModule(value) => value.qname = qname,
+            Self::RequirementFunction(value) => value.qname = qname,
+            Self::TechnicalDirectory(value) => value.qname = qname,
+            Self::TechnicalFile(value) => value.qname = qname,
+            Self::TechnicalLayer(value) => value.qname = qname,
+            Self::TechnicalNamespace(value) => value.qname = qname,
+            Self::TechnicalClass(value) => value.qname = qname,
+            Self::TechnicalStruct(value) => value.qname = qname,
+            Self::TechnicalEnum(value) => value.qname = qname,
+            Self::TechnicalInterface(value) => value.qname = qname,
+            Self::TechnicalMethod(value) => value.qname = qname,
+            Self::TechnicalFunction(value) => value.qname = qname,
+            Self::TechnicalMixin(value) => value.qname = qname,
+            Self::TechnicalPart(value) => value.qname = qname,
+            Self::TechnicalVariable(value) => value.qname = qname,
+            Self::TechnicalConstant(value) => value.qname = qname,
+            Self::TechnicalMember(value) => value.qname = qname,
+            Self::TechnicalProperty(value) => value.qname = qname,
+            Self::TechnicalEnumValue(value) => value.qname = qname,
+            Self::TechnicalArgument(value) => value.qname = qname,
+            Self::TechnicalReturnValue(value) => value.qname = qname,
+            Self::ProjectRoot(value) => value.qname = qname,
+            Self::ProjectDocument(value) => value.qname = qname,
+            Self::InteractionRoot(value) => value.qname = qname,
+            Self::InteractionSystemRoot(value) => value.qname = qname,
+            Self::InteractionFlowRoot(value) => value.qname = qname,
+            Self::InteractionSystem(value) => value.qname = qname,
+            Self::InteractionElement(value) => value.common.qname = qname,
+            Self::InteractionFlow(value) => value.qname = qname,
+            Self::InteractionFlowDirectory(value) => value.qname = qname,
+        }
+    }
 
     pub fn for_each_reference_mut(&mut self, mut f: impl FnMut(&mut ObjectHash)) {
         let f = &mut f;
@@ -1620,6 +1679,12 @@ impl Object {
                 f(&mut value.technical);
                 f(&mut value.requirement);
                 f(&mut value.concept);
+                // `root.interaction` is written by `ensure_interaction_root` and
+                // readable through `arche set`/`object_attributes`; leaving it
+                // out made `arche remove interaction --recursive` delete the
+                // whole interaction space while the root kept pointing at the
+                // deleted hash, and hid those objects from the gc walk.
+                f(&mut value.interaction);
             }
             Self::ObjectList(value) => list_ref(f, &mut value.items),
             Self::DocumentList(value) => list_ref(f, &mut value.items),

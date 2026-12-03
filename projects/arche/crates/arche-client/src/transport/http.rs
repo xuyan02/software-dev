@@ -61,7 +61,9 @@ fn send_with_busy_retry(
 /// The text is the only thing that says which of the server's three capacity states this
 /// was, so it is read here - within [`MAX_ERROR_BODY`], because it is the peer's body like
 /// any other - and kept for the error [`retry_while_busy`] builds when the attempts are
-/// spent.
+/// spent. Reading it is a wait the peer decides, so this is only reached where no lock of
+/// this workspace is held ([`Failure::Explained`]): a `503` answered to a request made under
+/// the ref lock is reported as busy without its body, and the retry reads the sentence.
 fn busy_answer(response: reqwest::blocking::Response, what: &str) -> anyhow::Error {
     ServerBusy::new(
         what,
@@ -300,7 +302,16 @@ fn remote_refs(url: &str, failure: Failure) -> Result<Vec<(String, CommitHash)>>
         .send()
         .context("fetch refs: send the request")?;
     if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-        return Err(busy_answer(response, "fetch refs"));
+        // A busy answer's body is the same kind of wait as any other failed answer's: the
+        // peer sends its status and may then stop, and this read is made under the ref
+        // lock whenever `failure` says the sentence may not be read (see `Failure`). The
+        // retry `retry_while_busy` takes happens outside the lock and asks again, which is
+        // where the sentence is read; the error the spent attempts build still says the
+        // server was busy and to run the command again, which is all the answer was for.
+        return Err(match failure {
+            Failure::Status => ServerBusy::new("fetch refs", String::new()).into(),
+            Failure::Explained => busy_answer(response, "fetch refs"),
+        });
     }
     if !response.status().is_success() {
         // The body of a failure is the other end's sentence about it, and the refs are the

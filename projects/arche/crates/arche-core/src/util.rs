@@ -300,7 +300,12 @@ where
             .expect("the temporary file stays open until it is published");
         // A failed fill returns here, and dropping the guard removes the file.
         fill(file)?;
-        file.sync_all().ok();
+        // The publish is a rename onto the name the content earns, so the bytes
+        // have to be on disk before the name exists: an fsync failure (ENOSPC on
+        // a delayed-allocation filesystem, EIO, a network volume timing out)
+        // would otherwise be published as a complete record, and the only thing
+        // the name would vouch for is the length the page cache had.
+        file.sync_all()?;
     }
     Ok(temporary)
 }

@@ -18,7 +18,6 @@
 //! once), and where it ends. What the caller does with each commit - collect it,
 //! read it back, stop at it - stays with the caller.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -77,14 +76,19 @@ pub struct Ancestry<'a> {
     next: Option<CommitHash>,
     /// The commits the walk ends before reading, when the caller already knows them
     /// as this repository's own past: the value a ref update was based on, or the
-    /// commits this repository's branches already serve - their tips and every commit
-    /// under them.
+    /// The commits the caller named one by one ([`Self::until`],
+    /// [`Self::until_all`]).
+    stops: HashSet<CommitHash>,
+    /// The sets the caller already holds - typically every commit this repository
+    /// serves, one entry per commit of the history.
     ///
-    /// A caller's set can be the whole served history - one entry per commit of the
-    /// repository - and the walk only ever asks it `contains`, so a set the caller
-    /// already holds is borrowed ([`Self::until_any`]) rather than copied into the walk
-    /// once per ref update.
-    stops: Cow<'a, HashSet<CommitHash>>,
+    /// The walk only ever asks a set `contains`, so a set the caller already holds
+    /// is borrowed ([`Self::until_any`]) rather than copied into the walk once per
+    /// ref update. The three builders are additive: what a walk was told to stop at
+    /// is the union of all of them, whichever order they were called in (a builder
+    /// that replaced an earlier one would silently drop stop points, and a walk that
+    /// runs past a stop point reads history this repository already checked).
+    borrowed_stops: Vec<&'a HashSet<CommitHash>>,
     /// How many commits the walk may read, when the caller asked for the first
     /// few rather than for the whole chain.
     limit: Option<usize>,
@@ -104,7 +108,8 @@ impl<'a> Ancestry<'a> {
             repo,
             seen,
             next: (!start.is_zero()).then_some(start),
-            stops: Cow::Owned(HashSet::new()),
+            stops: HashSet::new(),
+            borrowed_stops: Vec::new(),
             limit: None,
             depth: 0,
             repeat,
@@ -118,7 +123,7 @@ impl<'a> Ancestry<'a> {
     /// - checked when the ref first reached it - so it is not read again.
     pub fn until(mut self, stop: Option<CommitHash>) -> Self {
         if let Some(stop) = stop {
-            self.stops.to_mut().insert(stop);
+            self.stops.insert(stop);
         }
         self
     }
@@ -139,7 +144,7 @@ impl<'a> Ancestry<'a> {
     /// [`Self::until_all`].
     pub fn until_any(mut self, stops: &'a HashSet<CommitHash>) -> Self {
         if !stops.is_empty() {
-            self.stops = Cow::Borrowed(stops);
+            self.borrowed_stops.push(stops);
         }
         self
     }
@@ -150,7 +155,7 @@ impl<'a> Ancestry<'a> {
     /// a few values are copied into the set the walk keeps, and a caller that already holds
     /// the whole set borrows it instead.
     pub fn until_all(mut self, stops: impl IntoIterator<Item = CommitHash>) -> Self {
-        self.stops.to_mut().extend(stops);
+        self.stops.extend(stops);
         self
     }
 
@@ -219,7 +224,10 @@ impl<'a> Ancestry<'a> {
         let Some(hash) = self.next.take() else {
             return Ok(None);
         };
-        if hash.is_zero() || self.stops.contains(&hash) {
+        if hash.is_zero()
+            || self.stops.contains(&hash)
+            || self.borrowed_stops.iter().any(|stops| stops.contains(&hash))
+        {
             return Ok(None);
         }
         if self.limit.is_some_and(|limit| self.depth >= limit) {
@@ -347,6 +355,43 @@ mod tests {
             "the walk read a commit it was told to stop at"
         );
         assert!(!seen.contains(&base));
+    }
+
+    /// The three ways of naming a stop point are additive: a walk told to stop at a
+    /// value and then at a set of commits ends at whichever it reaches first,
+    /// whichever order the builders were called in. Replacing the earlier stops
+    /// would walk past history this repository already checked (and, for a
+    /// `Repeat::Refuse` caller sharing `seen`, refuse a legitimate update).
+    #[test]
+    fn a_walk_stops_at_every_commit_it_was_told_to_whichever_order() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let base = repo.head_commit().unwrap();
+        let second = commit(&repo, Some(base));
+        let third = commit(&repo, Some(second));
+
+        // `until` first, `until_any` second: the earlier stop point survives.
+        let mut seen = HashSet::new();
+        let mut served = HashSet::new();
+        served.insert(third);
+        {
+            let mut walk = Ancestry::new(&repo, third, &mut seen, Repeat::Refuse)
+                .until(Some(second))
+                .until_any(&served);
+            assert!(walk.next_commit().unwrap().is_none(), "a served commit was read");
+        }
+
+        // `until_any` first, `until_all` second: the borrowed set survives.
+        let mut seen = HashSet::new();
+        let mut served = HashSet::new();
+        served.insert(second);
+        let mut walk = Ancestry::new(&repo, third, &mut seen, Repeat::Refuse)
+            .until_any(&served)
+            .until_all([base]);
+        let first = walk.next_commit().unwrap().unwrap();
+        assert_eq!(first.0, third);
+        assert!(walk.next_commit().unwrap().is_none(), "a served commit was read");
+        assert!(!seen.contains(&second), "the borrowed stop point was dropped");
     }
 
     /// A walk told to read at most a few commits ends there, and ends normally:

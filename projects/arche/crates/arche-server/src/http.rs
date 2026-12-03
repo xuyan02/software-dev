@@ -605,6 +605,17 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
                     .with_context(|| format!("invalid Content-Length {:?}", value.trim()))?;
             } else if name.eq_ignore_ascii_case("authorization") {
                 authorization = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                // This server reads a body by its `Content-Length` and implements no other
+                // framing. Ignoring the header would make the request one with an empty body
+                // and the route would run and answer 200 - a chunked `PUT refs` would report
+                // a successful push whose refs were never read. A request body this server
+                // cannot frame is the request's own answer, not an empty body.
+                bail!(
+                    "unsupported Transfer-Encoding {:?}: request bodies are read by their \
+                     Content-Length",
+                    value.trim()
+                );
             }
         }
     }
@@ -614,6 +625,12 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
     let limit = Body::of(&method, &path).limit();
     if content_length > limit {
         bail!("request body of {content_length} bytes exceeds {limit}");
+    }
+    // Bytes after the header block without a `Content-Length` to account for them are a body
+    // this server cannot frame either: reading it as "no body" runs the route on an empty one
+    // (a `PUT refs` with a body nobody read answers 200).
+    if content_length == 0 && buffer.len() > header_end + 4 && method != "GET" {
+        bail!("a request body needs a Content-Length");
     }
     Ok(RequestHead {
         method,

@@ -434,9 +434,21 @@ fn reconcile(local: &Comment, remote: &Comment, remote_id_wins: bool) -> Comment
     } else {
         (local, remote)
     };
-    let resolved = if newest.resolved {
+    // `resolved` is one-way, and `CommentStore::resolve` refuses an empty
+    // conclusion or agent, so a resolution the merge carries has to be one of
+    // those: a copy that claims `resolved` without them (another workspace's
+    // export, an older revision whose conclusion was blanked, a hand-built CMB1
+    // payload) is not a resolution. Keeping it would publish a comment that is
+    // gone from every `--open` list - and that no command can un-resolve - with
+    // no conclusion to say what was decided.
+    let resolution = |comment: &Comment| {
+        comment.resolved
+            && !comment.conclusion.trim().is_empty()
+            && !comment.resolved_by.trim().is_empty()
+    };
+    let resolved = if resolution(newest) {
         Some(newest)
-    } else if older.resolved {
+    } else if resolution(older) {
         Some(older)
     } else {
         None
@@ -715,9 +727,19 @@ fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
         let deleted = version >= 5 && reader.u8()? != 0;
         let updated_by = if version >= 6 {
             reader.text()?
-        } else if deleted || updated_at != created_at {
-            // Older stores did not record who wrote the state: a change was
-            // written by someone the record does not name.
+        } else if deleted {
+            // The tombstone is the change, and a v5 record does not name the agent
+            // that cleared the comment.
+            String::new()
+        } else if resolved && !resolved_by.trim().is_empty() {
+            // A v5 record does not have an `updated_by` field, but a resolution
+            // *does* name its writer in `resolved_by`: a change was written by
+            // someone this record can answer for. Leaving it empty here lost the
+            // attribution for good, because the record is then re-encoded as v6
+            // where an empty `updated_by` means "nobody recorded it".
+            resolved_by.clone()
+        } else if updated_at != created_at {
+            // Some other change: a v5 record does not name its writer.
             String::new()
         } else {
             created_by.clone()
@@ -878,6 +900,92 @@ mod tests {
             writer.text("reviewer");
         }
         writer.finish()
+    }
+
+    /// A record in the layout of `version`, resolved by `resolved_by`.
+    fn encoded_resolution(version: u8, resolved_by: &str) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.raw(COMMENT_MAGIC);
+        writer.u8(version);
+        writer.u32(1);
+        writer.u64(9);
+        if version >= 4 {
+            writer.text("main");
+        }
+        writer.text("technical/app");
+        writer.text("body");
+        writer.text("已处理");
+        writer.text(resolved_by);
+        writer.u8(1);
+        writer.text("reviewer");
+        writer.u64(10);
+        // `resolve` stamps the change after the state it replaces.
+        writer.u64(11);
+        if version >= 5 {
+            writer.u8(0);
+        }
+        if version >= 6 {
+            writer.text(resolved_by);
+        }
+        writer.finish()
+    }
+
+    /// A v5 record does not have an `updated_by` field, but a resolution names its
+    /// writer in `resolved_by`. Reading it as "nobody recorded it" lost the
+    /// attribution for good: the record is re-encoded as v6, where an empty
+    /// `updated_by` means exactly that.
+    #[test]
+    fn a_store_written_by_v5_names_the_agent_that_resolved_the_comment() {
+        let comments = decode_comments_at(&encoded_resolution(5, "agent"), 1000).unwrap();
+        assert!(comments[0].resolved);
+        assert_eq!(comments[0].resolved_by, "agent");
+        assert_eq!(comments[0].updated_by, "agent");
+
+        // v3/v4 carry no `deleted` flag and no resolution either; the same record
+        // read from the current layout keeps what it wrote.
+        let comments = decode_comments_at(&encoded_resolution(COMMENT_VERSION, "agent"), 1000)
+            .unwrap();
+        assert_eq!(comments[0].updated_by, "agent");
+    }
+
+    /// A merged record is a legal record: `resolved` is one-way and no command
+    /// un-resolves it, so a resolution that arrives without its conclusion must
+    /// not be kept (`--open` would stop listing a comment whose conclusion nobody
+    /// can read, for ever).
+    #[test]
+    fn a_merge_does_not_keep_a_resolution_without_a_conclusion() {
+        let mut local = comment(1, "body", false);
+        local.updated_at = 5;
+        let mut remote = comment(1, "body", true);
+        remote.conclusion = String::new();
+        remote.updated_by = "agent".to_owned();
+        remote.updated_at = 6;
+
+        let merged = reconcile(&local, &remote, false);
+        assert!(!merged.resolved, "a resolution with no conclusion was kept");
+        assert!(merged.conclusion.is_empty());
+        assert!(merged.resolved_by.is_empty());
+
+        // A copy that carries the conclusion is still the one that wins, whichever
+        // side it is on.
+        let mut remote = comment(1, "body", true);
+        remote.updated_at = 6;
+        let merged = reconcile(&local, &remote, false);
+        assert!(merged.resolved);
+        assert_eq!(merged.conclusion, "已处理");
+        assert_eq!(merged.resolved_by, "agent");
+
+        let mut local = comment(1, "body", true);
+        local.conclusion = String::new();
+        local.resolved_by = String::new();
+        let mut remote = comment(1, "body", false);
+        remote.updated_by = "agent".to_owned();
+        remote.updated_at = 6;
+        let merged = reconcile(&local, &remote, false);
+        assert!(
+            !merged.resolved,
+            "a resolution with no conclusion won because it was older"
+        );
     }
 
     /// A workspace, and therefore every clone, holds a store written by whichever

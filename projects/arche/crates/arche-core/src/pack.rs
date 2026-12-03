@@ -308,6 +308,28 @@ fn check_region(file: &mut File, start: u64, end: u64, piece: &mut [u8], depth: 
             // are records of this file at the offsets they have here: they are checked where
             // they are, one level down from this one.
             PackKind::Pack => {
+                // A container record is the one kind whose name is not a hash of its
+                // bytes: it is the name of the record set it holds (`stored_name`,
+                // `record_set_name`). That name is what `contains`, `hashes` and every
+                // other answer out of the index stand on, so it is judged here - the
+                // records inside are checked one level down, but the record *around*
+                // them would otherwise be published under a name no record set earned,
+                // and `packs/<name>.pack` would name bytes whose own set name is
+                // another.
+                let held_by = pack_region(file, payload, payload_end)?;
+                let earned = record_set_name_of(
+                    held_by
+                        .entries
+                        .iter()
+                        .map(|entry| (entry.kind, entry.hash)),
+                );
+                if earned != hash {
+                    bail!(
+                        "the pack record at offset {offset} is named {} but the record set it holds is {}",
+                        hash.to_hex(),
+                        earned.to_hex()
+                    );
+                }
                 if depth >= MAX_NESTED_PACK_DEPTH {
                     bail!(
                         "the pack record at offset {offset} holds a pack inside a pack, which is deeper than a record set this repository reads"
@@ -2161,21 +2183,25 @@ mod tests {
         let inner = encode_indexed(&inner_records);
         let one_level = PackRecord {
             kind: PackKind::Pack,
-            hash: Hash32::sha256(&inner),
+            hash: record_set_name(&inner_records),
             payload: inner,
         };
         let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&one_level)));
         check_records(&path).unwrap();
 
         // The same, sixty-four times: what the other end wrote decides how many layers there
-        // are, and a pack of 46 bytes holds another one.
-        let mut bytes = encode_indexed(&inner_records);
+        // are, and a pack of 46 bytes holds another one. Each layer is named by the set it
+        // holds, so what refuses this is the depth and not the name.
+        let mut records = inner_records.clone();
+        let mut bytes = encode_indexed(&records);
         for _ in 0..64 {
-            bytes = encode_indexed(&[PackRecord {
+            let wrapped = PackRecord {
                 kind: PackKind::Pack,
-                hash: Hash32::sha256(&bytes),
+                hash: record_set_name(&records),
                 payload: bytes,
-            }]);
+            };
+            records = vec![wrapped];
+            bytes = encode_indexed(&records);
         }
         let path = write_pack(&dir, &bytes);
         let error = check_records(&path).unwrap_err();
@@ -2183,6 +2209,39 @@ mod tests {
             format!("{error:#}").contains("a pack inside a pack"),
             "{error:#}"
         );
+    }
+
+    /// A container record's name is the record set it holds, not a hash of its bytes. Every
+    /// answer out of the index - `contains`, `serves_the_record`, `hashes` - stands on that
+    /// name, so a pack arriving named by something else would be published as a set no
+    /// record set earned, and be answered as a set two ends disagree about.
+    #[test]
+    fn a_pack_record_named_by_something_else_than_the_set_it_holds_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let inner_records = vec![record(PackKind::Symbol, b"a symbol inside a pack")];
+        let inner = encode_indexed(&inner_records);
+
+        // The shape the check used to accept: the name is a hash of the bytes.
+        let misnamed = PackRecord {
+            kind: PackKind::Pack,
+            hash: Hash32::sha256(&inner),
+            payload: inner.clone(),
+        };
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&misnamed)));
+        let error = check_records(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the record set it holds is"),
+            "{error:#}"
+        );
+
+        // The same bytes, named by the set they hold, pass.
+        let named = PackRecord {
+            kind: PackKind::Pack,
+            hash: record_set_name(&inner_records),
+            payload: inner,
+        };
+        let path = write_pack(&dir, &encode_indexed(std::slice::from_ref(&named)));
+        check_records(&path).unwrap();
     }
 
     /// A pack another process replaced is the one a lookup sees. This is the writer the

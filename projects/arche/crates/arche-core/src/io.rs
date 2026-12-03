@@ -132,7 +132,12 @@ fn read_topics(input: &mut dyn InputObject) -> Result<TopicList> {
     // flag, so a count the record cannot hold is rejected before it becomes a
     // capacity.
     let len = input.bounded_count(9)?;
-    let mut topics = Vec::with_capacity(len);
+    // `bounded_count` bounds how many elements the record can *hold*, not what
+    // they cost in memory: a `Topic` is a `String`, a `ParagraphList` and an
+    // `Option<ObjectHash>` (about 88 bytes) against at least nine bytes on the
+    // wire. Reserving `len` of them would let one record of R bytes ask for
+    // ~10R of memory, so the vector grows with the elements actually read.
+    let mut topics = Vec::new();
     for _ in 0..len {
         let title = input.text()?;
         let body = read_paragraphs(input)?;
@@ -149,13 +154,24 @@ fn read_topics(input: &mut dyn InputObject) -> Result<TopicList> {
     Ok(TopicList::new(topics))
 }
 
+/// How deep a legacy document field may nest before it is refused.
+///
+/// The depth of this walk is a number the other end picks: a record set that
+/// arrives over a transfer can be a chain of `DocumentList`s, one item each, and
+/// `Object::load` frames are large. `store::check_record_content` only checks
+/// that a record's content hashes to its name, so nothing else bounds it; a few
+/// thousand links would exhaust the stack of the thread reading it (`arche
+/// serve` runs one thread per connection). Real documents nest a handful of
+/// levels deep, so the limit is generous.
+const MAX_LEGACY_DOCUMENT_DEPTH: usize = 64;
+
 /// Resolve a legacy document field into an inline text list.
 fn legacy_texts(store: &dyn Store, hash: ObjectHash) -> Result<Vec<String>> {
     if hash.is_zero() {
         return Ok(Vec::new());
     }
     let mut values = Vec::new();
-    collect_legacy_texts(store, hash, &mut values)?;
+    collect_legacy_texts(store, hash, &mut values, 0)?;
     Ok(values)
 }
 
@@ -163,24 +179,28 @@ fn collect_legacy_texts(
     store: &dyn Store,
     hash: ObjectHash,
     values: &mut Vec<String>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_LEGACY_DOCUMENT_DEPTH {
+        bail!("legacy document field nests deeper than {MAX_LEGACY_DOCUMENT_DEPTH} levels");
+    }
     match Object::load(store, hash)? {
         Object::DocumentText(value) => values.push(value.content().to_owned()),
         Object::DocumentList(value) => {
             for item in value.items().as_slice() {
-                collect_legacy_texts(store, *item, values)?;
+                collect_legacy_texts(store, *item, values, depth + 1)?;
             }
         }
         Object::DocumentParagraphList(value) => {
             for item in value.items().as_slice() {
-                collect_legacy_texts(store, *item, values)?;
+                collect_legacy_texts(store, *item, values, depth + 1)?;
             }
         }
         Object::DocumentTopic(value) => {
             if !value.title().trim().is_empty() {
                 values.push(value.title().to_owned());
             }
-            collect_legacy_texts(store, value.body().get(), values)?;
+            collect_legacy_texts(store, value.body().get(), values, depth + 1)?;
         }
         Object::DocumentCode(value) => values.push(value.source().to_owned()),
         Object::DocumentMermaid(value) => values.push(value.source().to_owned()),
@@ -195,7 +215,7 @@ fn collect_legacy_texts(
 fn legacy_paragraphs(store: &dyn Store, hash: ObjectHash) -> Result<ParagraphList> {
     let mut values = Vec::new();
     if !hash.is_zero() {
-        collect_legacy_texts(store, hash, &mut values)?;
+        collect_legacy_texts(store, hash, &mut values, 0)?;
     }
     Ok(ParagraphList::new(values))
 }
@@ -204,7 +224,7 @@ fn legacy_paragraphs(store: &dyn Store, hash: ObjectHash) -> Result<ParagraphLis
 fn legacy_topics(store: &dyn Store, hash: ObjectHash) -> Result<TopicList> {
     let mut topics = Vec::new();
     if !hash.is_zero() {
-        collect_legacy_topics(store, hash, &mut topics)?;
+        collect_legacy_topics(store, hash, &mut topics, 0)?;
     }
     Ok(TopicList::new(topics))
 }
@@ -212,7 +232,11 @@ fn legacy_topics(store: &dyn Store, hash: ObjectHash) -> Result<TopicList> {
 fn legacy_topic_body(
     store: &dyn Store,
     hash: ObjectHash,
+    depth: usize,
 ) -> Result<(ParagraphList, Option<ObjectHash>)> {
+    if depth > MAX_LEGACY_DOCUMENT_DEPTH {
+        bail!("legacy document field nests deeper than {MAX_LEGACY_DOCUMENT_DEPTH} levels");
+    }
     let mut body = Vec::new();
     let mut image = None;
     if !hash.is_zero() {
@@ -221,11 +245,11 @@ fn legacy_topic_body(
                 match Object::load(store, *item)? {
                     Object::DocumentImage(_) if image.is_none() => image = Some(*item),
                     Object::DocumentImage(_) => {}
-                    _ => collect_legacy_texts(store, *item, &mut body)?,
+                    _ => collect_legacy_texts(store, *item, &mut body, depth + 1)?,
                 }
             }
         } else {
-            collect_legacy_texts(store, hash, &mut body)?;
+            collect_legacy_texts(store, hash, &mut body, depth + 1)?;
         }
     }
     Ok((ParagraphList::new(body), image))
@@ -235,15 +259,19 @@ fn collect_legacy_topics(
     store: &dyn Store,
     hash: ObjectHash,
     topics: &mut Vec<Topic>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_LEGACY_DOCUMENT_DEPTH {
+        bail!("legacy document field nests deeper than {MAX_LEGACY_DOCUMENT_DEPTH} levels");
+    }
     match Object::load(store, hash)? {
         Object::DocumentParagraphList(value) => {
             for item in value.items().as_slice() {
-                collect_legacy_topics(store, *item, topics)?;
+                collect_legacy_topics(store, *item, topics, depth + 1)?;
             }
         }
         Object::DocumentTopic(value) => {
-            let (body, image) = legacy_topic_body(store, value.body().get())?;
+            let (body, image) = legacy_topic_body(store, value.body().get(), depth + 1)?;
             topics.push(match image {
                 Some(image) => Topic::with_image(value.title().to_owned(), body, image),
                 None => Topic::new(value.title().to_owned(), body),
@@ -260,7 +288,7 @@ fn collect_legacy_topics(
         )),
         Object::DocumentList(value) => {
             for item in value.items().as_slice() {
-                collect_legacy_topics(store, *item, topics)?;
+                collect_legacy_topics(store, *item, topics, depth + 1)?;
             }
         }
         Object::DocumentCode(value) => topics.push(Topic::new(
@@ -505,66 +533,73 @@ impl Object {
     }
 
     pub fn compute_object_hash(&self) -> Hash32 {
+        // The name an object earns is `compute_object_hash(object_version(kind))`:
+        // `Object::save` writes a record at that version, and
+        // `store::object_record_name` hashes the payload with the version it reads
+        // out of the record header. Hashing with any other version produces a
+        // name the repository never stores, so a caller comparing this value with
+        // a record name would never match.
+        let version = object_version(self.kind());
         match self {
-            Self::TechnicalRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::RequirementRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::ConceptDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalSystem(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalModule(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::Root(value) => value.compute_object_hash(object_version(ObjectKind::Root)),
-            Self::ObjectList(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentText(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentList(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentParagraphList(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentTopic(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentCode(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentMermaid(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentHtml(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::DocumentImage(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::Concept(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::TechnicalRoot(value) => value.compute_object_hash(version),
+            Self::RequirementRoot(value) => value.compute_object_hash(version),
+            Self::ConceptDirectory(value) => value.compute_object_hash(version),
+            Self::TechnicalSystem(value) => value.compute_object_hash(version),
+            Self::TechnicalModule(value) => value.compute_object_hash(version),
+            Self::Root(value) => value.compute_object_hash(version),
+            Self::ObjectList(value) => value.compute_object_hash(version),
+            Self::DocumentText(value) => value.compute_object_hash(version),
+            Self::DocumentList(value) => value.compute_object_hash(version),
+            Self::DocumentParagraphList(value) => value.compute_object_hash(version),
+            Self::DocumentTopic(value) => value.compute_object_hash(version),
+            Self::DocumentCode(value) => value.compute_object_hash(version),
+            Self::DocumentMermaid(value) => value.compute_object_hash(version),
+            Self::DocumentHtml(value) => value.compute_object_hash(version),
+            Self::DocumentImage(value) => value.compute_object_hash(version),
+            Self::Concept(value) => value.compute_object_hash(version),
             Self::RequirementUser(value) => {
-                value.compute_object_hash(object_version(ObjectKind::RequirementUser))
+                value.compute_object_hash(version)
             }
             Self::RequirementStory(value) => {
-                value.compute_object_hash(object_version(ObjectKind::RequirementStory))
+                value.compute_object_hash(version)
             }
             Self::RequirementSystem(value) => {
-                value.compute_object_hash(object_version(ObjectKind::RequirementSystem))
+                value.compute_object_hash(version)
             }
             Self::RequirementModule(value) => {
-                value.compute_object_hash(object_version(ObjectKind::RequirementModule))
+                value.compute_object_hash(version)
             }
             Self::RequirementFunction(value) => {
-                value.compute_object_hash(object_version(ObjectKind::RequirementFunction))
+                value.compute_object_hash(version)
             }
-            Self::TechnicalDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalFile(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalLayer(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalNamespace(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalClass(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalStruct(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalEnum(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalInterface(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalMethod(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalFunction(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalMixin(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalPart(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalVariable(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalConstant(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalMember(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalProperty(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalEnumValue(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalArgument(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::TechnicalReturnValue(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::ProjectRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::ProjectDocument(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionSystemRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionFlowRoot(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionSystem(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionElement(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionFlow(value) => value.compute_object_hash(OBJECT_VERSION),
-            Self::InteractionFlowDirectory(value) => value.compute_object_hash(OBJECT_VERSION),
+            Self::TechnicalDirectory(value) => value.compute_object_hash(version),
+            Self::TechnicalFile(value) => value.compute_object_hash(version),
+            Self::TechnicalLayer(value) => value.compute_object_hash(version),
+            Self::TechnicalNamespace(value) => value.compute_object_hash(version),
+            Self::TechnicalClass(value) => value.compute_object_hash(version),
+            Self::TechnicalStruct(value) => value.compute_object_hash(version),
+            Self::TechnicalEnum(value) => value.compute_object_hash(version),
+            Self::TechnicalInterface(value) => value.compute_object_hash(version),
+            Self::TechnicalMethod(value) => value.compute_object_hash(version),
+            Self::TechnicalFunction(value) => value.compute_object_hash(version),
+            Self::TechnicalMixin(value) => value.compute_object_hash(version),
+            Self::TechnicalPart(value) => value.compute_object_hash(version),
+            Self::TechnicalVariable(value) => value.compute_object_hash(version),
+            Self::TechnicalConstant(value) => value.compute_object_hash(version),
+            Self::TechnicalMember(value) => value.compute_object_hash(version),
+            Self::TechnicalProperty(value) => value.compute_object_hash(version),
+            Self::TechnicalEnumValue(value) => value.compute_object_hash(version),
+            Self::TechnicalArgument(value) => value.compute_object_hash(version),
+            Self::TechnicalReturnValue(value) => value.compute_object_hash(version),
+            Self::ProjectRoot(value) => value.compute_object_hash(version),
+            Self::ProjectDocument(value) => value.compute_object_hash(version),
+            Self::InteractionRoot(value) => value.compute_object_hash(version),
+            Self::InteractionSystemRoot(value) => value.compute_object_hash(version),
+            Self::InteractionFlowRoot(value) => value.compute_object_hash(version),
+            Self::InteractionSystem(value) => value.compute_object_hash(version),
+            Self::InteractionElement(value) => value.compute_object_hash(version),
+            Self::InteractionFlow(value) => value.compute_object_hash(version),
+            Self::InteractionFlowDirectory(value) => value.compute_object_hash(version),
         }
     }
 }
@@ -4030,7 +4065,8 @@ fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
     // Every text carries at least its four-byte length prefix, so a count the
     // record cannot hold is rejected before it becomes a capacity.
     let len = input.bounded_count(4)?;
-    let mut values = Vec::with_capacity(len);
+    // Four bytes on the wire per element, 24 bytes in memory: see `read_topics`.
+    let mut values = Vec::new();
     for _ in 0..len {
         values.push(input.text()?);
     }

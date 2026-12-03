@@ -184,62 +184,110 @@ impl Repository {
         if !cache.join("HEAD").is_file() {
             bail!("source repository is missing; run `arche source fetch`");
         }
-        let commit = self.source_git_text(&cache, ["rev-parse", "HEAD"])?;
-        let commit = commit.trim();
-        let parent = self
-            .root()
-            .parent()
-            .context("workspace root has no parent")?
-            .to_path_buf();
-        let temp = parent.join(format!(
-            ".arche-worktree-{}-{}",
-            std::process::id(),
-            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if temp.exists() {
-            fs::remove_dir_all(&temp)?;
-        }
-        let mut command = Command::new("git");
-        command
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "submodule.recurse=false",
-            ])
-            .arg("--git-dir")
-            .arg(&cache)
-            .args(["worktree", "add", "--detach", "--force"])
-            .arg(&temp)
-            .arg(commit);
-        if let Err(error) = run_git(command, "create source worktree") {
-            let _ = fs::remove_dir_all(&temp);
-            return Err(error);
-        }
-        if temp.join(".arche").exists() {
-            let _ = fs::remove_dir_all(&temp);
-            bail!("source repository contains a .arche directory");
-        }
+        // A materialisation that was interrupted - killed, a full disk, a rename that
+        // failed - leaves the entries it had not moved yet in its temporary worktree. The
+        // marker names that directory so the next run finishes *that* tree instead of
+        // building a second one on top of the entries the first run already moved: the
+        // second run would then collide with its own work ("source file collides with
+        // workspace data") and remove the temporary tree, which is the only remaining copy
+        // of the entries the first run had not moved yet.
+        let marker = self.root().join(".arche").join("source-worktree-in-progress");
+        let resumed = fs::read_to_string(&marker).ok().and_then(|path| {
+            let path = PathBuf::from(path.trim());
+            path.is_dir().then_some(path)
+        });
+        let temp = match resumed {
+            Some(temp) => temp,
+            None => {
+                let _ = fs::remove_file(&marker);
+                let commit = self.source_git_text(&cache, ["rev-parse", "HEAD"])?;
+                let commit = commit.trim();
+                let parent = self
+                    .root()
+                    .parent()
+                    .context("workspace root has no parent")?
+                    .to_path_buf();
+                let temp = parent.join(format!(
+                    ".arche-worktree-{}-{}",
+                    std::process::id(),
+                    WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                if temp.exists() {
+                    fs::remove_dir_all(&temp)?;
+                }
+                let mut command = Command::new("git");
+                command
+                    .args([
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "submodule.recurse=false",
+                    ])
+                    .arg("--git-dir")
+                    .arg(&cache)
+                    .args(["worktree", "add", "--detach", "--force"])
+                    .arg(&temp)
+                    .arg(commit);
+                if let Err(error) = run_git(command, "create source worktree") {
+                    let _ = fs::remove_dir_all(&temp);
+                    return Err(error);
+                }
+                if temp.join(".arche").exists() {
+                    let _ = fs::remove_dir_all(&temp);
+                    bail!("source repository contains a .arche directory");
+                }
+                fs::create_dir_all(self.root().join(".arche"))?;
+                fs::write(&marker, format!("{}\n", temp.display()))?;
+                temp
+            }
+        };
         let gitfile = fs::read_to_string(temp.join(".git"))?;
         let admin = gitfile
             .trim()
             .strip_prefix("gitdir: ")
             .map(PathBuf::from)
             .context("source worktree has no gitdir pointer")?;
+        // What is to be moved is decided before anything is moved. Iterating a directory
+        // that is being emptied and moving each entry as it is read leaves `read_dir`'s
+        // positions unspecified (the standard library says so), so an entry could be
+        // skipped and then deleted with the temporary tree - a clean worktree missing a few
+        // tracked files, which `git status` reports as deletions rather than as an error.
+        let mut entries = Vec::new();
         for entry in fs::read_dir(&temp)? {
             let entry = entry?;
             if entry.file_name() == ".git" {
                 continue;
             }
-            let target = self.root().join(entry.file_name());
+            entries.push((entry.file_name(), entry.path()));
+        }
+        // Every target is judged before the first move, so a collision cannot leave half
+        // the tree in the workspace.
+        for (name, _) in &entries {
+            let target = self.root().join(name);
             if target.exists() {
                 let _ = fs::remove_dir_all(&temp);
+                let _ = fs::remove_file(&marker);
                 bail!(
                     "source file collides with workspace data: {}",
                     target.display()
                 );
             }
-            fs::rename(entry.path(), target)?;
+        }
+        let mut moved = Vec::new();
+        for (name, path) in entries {
+            let target = self.root().join(&name);
+            if let Err(error) = fs::rename(&path, &target) {
+                // What this run moved goes back, so the workspace is the one it was and the
+                // retry (which resumes this temporary tree) starts from the same place.
+                for name in moved.into_iter().rev() {
+                    let _ = fs::rename(self.root().join(&name), temp.join(&name));
+                }
+                let _ = fs::remove_dir_all(&temp);
+                let _ = fs::remove_file(&marker);
+                return Err(error)
+                    .with_context(|| format!("move {} into the workspace", name.to_string_lossy()));
+            }
+            moved.push(name);
         }
         let worktrees = cache.join("worktrees");
         let final_admin = worktrees.join("root");
@@ -248,9 +296,11 @@ impl Repository {
         }
         fs::create_dir_all(&worktrees)?;
         fs::rename(&admin, &final_admin)?;
+        let root_git = self.root().join(".git");
         fs::write(root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
         fs::write(final_admin.join("gitdir"), "../../../.git\n")?;
         let _ = fs::remove_dir_all(&temp);
+        let _ = fs::remove_file(&marker);
         self.ensure_source_exclude()?;
         Ok(self.root().to_path_buf())
     }
@@ -487,7 +537,13 @@ impl Repository {
         }
         self.sync_directories(&mut snapshot, &dir_paths)?;
 
-        let mut removed = 0;
+        // A file's document fields are snapshot entries of their own
+        // (`technical/file/<path>/position`, and the document objects below it), so a file
+        // that leaves the source takes them with it, and one that is renamed carries them to
+        // the new path. Deleting only the file object left the rest behind: `find_by_qname`
+        // still answered them, every listing carried them into every transfer, and `gc` keeps
+        // them because the worktree snapshot is a root.
+        let mut removed_files = Vec::new();
         for (qname, hash) in snapshot.entries().to_vec() {
             let Ok(Object::TechnicalFile(file)) = self.read(hash) else {
                 continue;
@@ -496,10 +552,11 @@ impl Repository {
             if !tracked.contains(&path) {
                 file_list.items.retain(|item| *item != hash);
                 snapshot.remove(qname);
-                removed += 1;
+                removed_files.push(self.resolve(file.qname)?);
             }
         }
 
+        let mut renamed_files = Vec::new();
         let mut count = 0;
         for path in &tracked {
             let qname_text = format!("technical/file/{path}");
@@ -520,6 +577,10 @@ impl Repository {
                     position = old.position;
                     file_list.items.retain(|item| *item != old_hash);
                     snapshot.remove(old_qname);
+                    renamed_files.push((
+                        format!("technical/file/{old_path}"),
+                        qname_text.clone(),
+                    ));
                 }
             }
             let file = Object::TechnicalFile(TechnicalFile {
@@ -540,6 +601,7 @@ impl Repository {
             snapshot.insert(qname, hash);
             count += 1;
         }
+        self.retarget_file_objects(&mut snapshot, &removed_files, &renamed_files)?;
         let files_hash = self.save_object(&Object::ObjectList(file_list))?;
         snapshot.insert(files_qname, files_hash);
         let technical = self.intern("technical")?;
@@ -560,8 +622,54 @@ impl Repository {
             }
         }
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
-        let _ = removed;
         Ok(count)
+    }
+
+    /// Remove the objects a source file owns, or move them to the path it was renamed to.
+    ///
+    /// `removed` and `renamed` hold the files' own qnames (`technical/file/<path>`); what is
+    /// moved is every snapshot entry under them, and the object is re-saved with its new qname
+    /// because the qname is part of a record's content and therefore of the name it is stored
+    /// under ([`Object::set_qname`]). One pass over the snapshot serves every file of the
+    /// sync, so a run that removes or renames many files does not scan it once per file.
+    fn retarget_file_objects(
+        &self,
+        snapshot: &mut Snapshot,
+        removed: &[String],
+        renamed: &[(String, String)],
+    ) -> Result<()> {
+        let mut moves = Vec::new();
+        for (qname, hash) in snapshot.entries().to_vec() {
+            let text = self.resolve(qname)?;
+            // The file object itself is the caller's: it is removed from the file list, or
+            // re-created for the new path, in `source_sync`.
+            if let Some((from, to)) = renamed
+                .iter()
+                .find(|(from, _)| text.strip_prefix(from.as_str()).is_some())
+            {
+                let rest = &text[from.len()..];
+                if rest.is_empty() {
+                    continue;
+                }
+                moves.push((qname, Some(format!("{to}{rest}")), hash));
+            } else if removed
+                .iter()
+                .any(|from| text == *from || text.starts_with(&format!("{from}/")))
+            {
+                moves.push((qname, None, hash));
+            }
+        }
+        for (qname, target, hash) in moves {
+            snapshot.remove(qname);
+            let Some(target) = target else {
+                continue;
+            };
+            let mut object = self.read(hash)?;
+            object.set_qname(self.intern(&target)?);
+            let saved = self.save_object(&object)?;
+            snapshot.insert(self.intern(&target)?, saved);
+        }
+        Ok(())
     }
 
     pub fn source_changes(&self, base: Option<&str>) -> Result<String> {
@@ -832,16 +940,43 @@ impl Repository {
 
         // `.git/info/exclude` remains a local fallback. Also install a hook so
         // even `git add -f .arche` cannot commit arche data into source.
+        //
+        // A `pre-commit` the project already has is its own check - formatting, lint, type
+        // checking - and it is run first instead of being replaced: this rule only needs to
+        // refuse `.arche/`, while overwriting the file silenced every check the project had,
+        // with no backup and no notice. The project's script keeps its name and mode under
+        // `pre-commit.arche-project`, and a second run of this function does not wrap it
+        // twice (the marker below is what tells the two apart).
+        const MARKER: &str = "# arche: keep .arche/ out of the project's commits";
         let hooks = git_dir.join("hooks");
         fs::create_dir_all(&hooks)?;
         let hook = hooks.join("pre-commit");
+        let project_hook = hooks.join("pre-commit.arche-project");
+        if hook.is_file() {
+            let existing = fs::read_to_string(&hook).unwrap_or_default();
+            if !existing.contains(MARKER) {
+                if project_hook.exists() {
+                    fs::remove_file(&project_hook)?;
+                }
+                // The rename keeps the executable bit, which is what git runs.
+                fs::rename(&hook, &project_hook)?;
+            }
+        }
         fs::write(
             &hook,
-            "#!/bin/sh\n\
-             if git diff --cached --name-only | grep -q '^\\.arche/'; then\n\
-             \tprintf '%s\\n' 'refusing to commit .arche/: Arche data is not source' >&2\n\
-             \texit 1\n\
-             fi\n",
+            format!(
+                "#!/bin/sh\n{MARKER}\n\
+                 # The project's own pre-commit, if it had one, runs first: its refusal still\n\
+                 # stops the commit, and its output is the one the author expects.\n\
+                 hooks=$(dirname \"$0\")\n\
+                 if [ -x \"$hooks/pre-commit.arche-project\" ]; then\n\
+                 \t\"$hooks/pre-commit.arche-project\" \"$@\" || exit $?\n\
+                 fi\n\
+                 if git diff --cached --name-only | grep -q '^\\.arche/'; then\n\
+                 \tprintf '%s\\n' 'refusing to commit .arche/: Arche data is not source' >&2\n\
+                 \texit 1\n\
+                 fi\n"
+            ),
         )?;
         #[cfg(unix)]
         {

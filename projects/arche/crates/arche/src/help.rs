@@ -26,6 +26,9 @@ const SOURCE: &str = include_str!("../../../help/source.md");
 const REMOTE: &str = include_str!("../../../help/remote.md");
 const EXAMPLES: &str = include_str!("../../../help/examples.md");
 
+/// The kinds `arche help <kind>` answers for, and the topics [`design_kind`] maps to
+/// `design.md`. Sections of that file are found by their heading (see
+/// [`print_design_section`]), not by this list.
 const DESIGN_KINDS: &[&str] = &[
     "TechnicalSystem",
     "TechnicalModule",
@@ -117,21 +120,41 @@ fn design_kind(topic: &str) -> Option<&'static str> {
         .find(|kind| kind.to_ascii_lowercase() == topic)
 }
 
-fn print_design_section(kind: &str) {
+/// Print one kind's section of `design.md`.
+///
+/// A section starts at a line that names the kind and ends at the next line that starts a
+/// section - a line at the left margin - not at the next *known* kind line. Those two
+/// judgements used to be `line == kind` and `DESIGN_KINDS.contains(&line)`, and `design.md`
+/// has a heading that names three kinds at once
+/// (`RequirementSystem / RequirementModule / RequirementFunction`): it matches none of the
+/// three, so `arche help requirementsystem` printed nothing and answered zero, and it is not
+/// a member of `DESIGN_KINDS` either, so `RequirementStory` ran past the end of its own
+/// section and printed the rest of the file.
+///
+/// A topic that has no section is an error rather than an empty answer: the caller asked for
+/// documentation and could not tell "there is none" from "this build reads it wrong".
+fn print_design_section(kind: &str) -> Result<()> {
     let mut printing = false;
+    let mut found = false;
     for line in DESIGN.lines() {
+        let heading = !line.trim().is_empty() && !line.starts_with([' ', '\t']);
         if !printing {
-            if line == kind {
+            if heading && line.split(" / ").any(|name| name.trim() == kind) {
                 printing = true;
+                found = true;
                 println!("{line}");
             }
             continue;
         }
-        if DESIGN_KINDS.contains(&line) {
+        if heading {
             break;
         }
         println!("{line}");
     }
+    if !found {
+        bail!("arche help has no design section for {kind}");
+    }
+    Ok(())
 }
 
 pub fn print(topic: Option<&str>) -> Result<()> {
@@ -146,7 +169,7 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         Some("kinds") | Some("kind") => print!("{KINDS}"),
         Some("naming") | Some("names") => print!("{NAMING}"),
         Some(topic) if design_kind(topic).is_some() => {
-            print_design_section(design_kind(topic).expect("checked"))
+            print_design_section(design_kind(topic).expect("checked"))?
         }
         Some("technical") => print!("{TECHNICAL}"),
         Some("requirement") | Some("requirements") => print!("{REQUIREMENT}"),

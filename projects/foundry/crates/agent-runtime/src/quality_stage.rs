@@ -45,9 +45,10 @@ pub(crate) fn review_stage(level: u8) -> String {
 #[derive(Clone, Copy)]
 pub struct CheckSpec {
     pub command: &'static str,
-    /// `arche check ...` always exits zero and reports problems on stdout.
-    /// Commands such as `arche structure check` signal success through the
-    /// exit status and may print a success line.
+    /// `arche check ...` reports each problem on stdout and exits non-zero when
+    /// there is at least one. Commands such as `arche structure check` signal
+    /// success through the exit status and may print a success line, so their
+    /// bound is the exit status (`empty_output: false`).
     pub empty_output: bool,
 }
 

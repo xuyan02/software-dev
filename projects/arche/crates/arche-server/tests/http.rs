@@ -115,6 +115,55 @@ fn request_with(
         .unwrap_or(0)
 }
 
+/// A request whose body this server cannot frame is the request's own answer, not an empty
+/// body: a chunked `PUT refs` used to be read as "no body", routed on empty refs and answered
+/// `200` - a push reported as landed whose refs were never read.
+#[test]
+fn a_body_that_is_not_framed_by_content_length_is_refused() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    // Chunked, which this server does not implement.
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "PUT /project/refs HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n\
+         0\r\n\r\n"
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(
+        line.contains("400"),
+        "a chunked body was not refused: {line:?}"
+    );
+
+    // A body with no `Content-Length` at all: the same, rather than an empty one.
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "PUT /project/refs HTTP/1.1\r\nHost: test\r\n\r\nrefs/heads/main 0\r\n"
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(
+        line.contains("400"),
+        "an unframed body was not refused: {line:?}"
+    );
+}
+
+/// An empty body is still a body: what the server reads is `Content-Length: 0`, which the
+/// routes judge on their own (an empty `PUT refs` moves no refs and is answered `200`).
+#[test]
+fn an_empty_body_is_read_as_one() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+    assert_eq!(request(address, "PUT", "/project/refs", b""), 200);
+}
+
 /// Open a push session the way a client does: the server names the session, and every later
 /// request of that upload carries the name it answered. A client cannot bring the name
 /// itself, because two uploads that picked the same one would stage into one area and

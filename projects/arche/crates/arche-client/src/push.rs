@@ -9,6 +9,10 @@ use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand};
 use arche_core::{CommitHash, Hash32, Repository, SymbolHash};
 
 pub fn push(repo: &Repository, force: bool) -> Result<()> {
+    // The bundle upload and the remote's merge can be silent for longer than the idle
+    // timeout, and a push that is killed mid-flight leaves the remote to expire the
+    // session on its own (see `progress`).
+    let progress = Progress::new("push");
     let remote_url = repo.remote_url().context("no remote configured")?;
     if is_http(remote_url) {
         http_push(repo, remote_url, force)?;
@@ -46,6 +50,7 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         repo.import_comments(&merged, true)?;
         repack_quiet(&remote, "local push");
     }
+    progress.set_phase("push (repack)");
     repack_quiet(repo, "push");
     Ok(())
 }
@@ -229,3 +234,5 @@ use crate::transport::http::http_push;
 use crate::transport::is_http;
 use crate::transport::is_ssh;
 use crate::transport::ssh::ssh_push;
+
+use crate::progress::Progress;

@@ -615,6 +615,25 @@ fn snapshot_cache_sees_writes_from_other_handles() {
     assert_eq!(reader.find_by_qname("technical").unwrap(), technical);
 }
 
+/// Open a repository before the race starts, and reach `start` either way.
+///
+/// A `Barrier` waits for a fixed number of participants: a worker that panics on its way
+/// there - `Repository::open` failing is one of the states these two races are about - leaves
+/// the main thread waiting for a participant that never arrives. The test then neither fails
+/// nor returns, and the whole test binary (and the CI job) waits for the platform timeout, so
+/// no other test in this file runs either. This opens the repository, but always arrives at
+/// `start` first and lets the panic out afterwards, where `join` turns it into a visible
+/// failure.
+fn open_before_the_start(root: &Path, start: &Barrier) -> Repository {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Repository::open(root))) {
+        Ok(opened) => opened.expect("the repository opens"),
+        Err(payload) => {
+            start.wait();
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
 /// Two requests that append to the same field are two read-modify-writes of
 /// one table. The second one has to read the field with the first item in it,
 /// instead of publishing the field it read before the first append: that
@@ -632,8 +651,8 @@ fn concurrent_appends_to_one_field_keep_both_items() {
         let root = root.clone();
         let start = Arc::clone(&start);
         thread::spawn(move || {
-            let repo = Repository::open(&root).unwrap();
             // Both requests have the repository open before either writes.
+            let repo = open_before_the_start(&root, &start);
             start.wait();
             repo.doc_list_item_add("requirement/story/order-story", "requirement", text)
                 .unwrap();
@@ -678,7 +697,7 @@ fn concurrent_module_creations_keep_both_modules() {
         let root = root.clone();
         let start = Arc::clone(&start);
         thread::spawn(move || {
-            let repo = Repository::open(&root).unwrap();
+            let repo = open_before_the_start(&root, &start);
             start.wait();
             repo.create_technical_module("technical/app", name).unwrap();
         })
@@ -2689,7 +2708,9 @@ fn a_pack_naming_one_commit_and_holding_another_is_not_published() {
     let inner = crate::pack::encode_indexed(std::slice::from_ref(&lying));
     let nested = PackRecord {
         kind: PackKind::Pack,
-        hash: Hash32::sha256(&inner),
+        // Named by the set it holds, so what refuses this pack is the lying record inside it
+        // and not its own name (`check_records` judges both).
+        hash: crate::pack::record_set_name(std::slice::from_ref(&lying)),
         payload: inner,
     };
     let name = crate::pack::record_set_name(std::slice::from_ref(&nested));

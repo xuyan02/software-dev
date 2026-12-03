@@ -31,7 +31,7 @@ use crate::answers::{
     answer_room_message, comments_answer, listing_answer, listing_query, listing_too_large_message,
     record_answer, ref_listing, too_large_message,
 };
-use crate::body::{AnswerBody, HeldBytes, MAX_ANSWER_BODY, text};
+use crate::body::{AnswerBody, Body, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{
     InvalidBundleRecord, ProtectedBranch, Push, PushPolicy, RefUpdates, push_updates, stage_bundle,
 };
@@ -346,9 +346,11 @@ fn about_a_repository(
             ask.answers,
         )),
         ("GET", "files") => listing(repo, ask.path),
-        (method, relative) if relative.starts_with("files/") => {
-            let relative = relative.trim_start_matches("files/");
-            match method {
+        (method, relative) => match Body::record_write(relative) {
+            None => Ok(Answer::Missing),
+            // The same split `Body::of` bounds the request with, so the route and the bound
+            // cannot read one path as two different requests.
+            Some(relative) => match method {
                 // A listing names the path a record is stored under, and a repack moves
                 // loose records into a pack and removes them - which is what happens after
                 // every push. `record_bytes` serves a packed record through that same path;
@@ -375,9 +377,8 @@ fn about_a_repository(
                 // push session, which publishes them and moves the refs under one guard.
                 "PUT" => write_record(repositories, repo, ask, relative),
                 _ => Ok(Answer::NotAllowed),
-            }
-        }
-        _ => Ok(Answer::Missing),
+            },
+        },
     }
 }
 
