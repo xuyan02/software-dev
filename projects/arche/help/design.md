@@ -839,8 +839,10 @@ TechnicalPart
     类字段。
       应改为 TechnicalMember 或 TechnicalProperty。
 
-  创建
-    arche create technical-part --name <name> --parent <class> --source <path:start-end>
+  创建：
+    arche create technical-part --parent <class> --source <path:start-end>
+
+  Part 没有独立名字，qname 里的 name 由 Arche 生成，不接受 --name。
 
   结构字段
     source
@@ -849,6 +851,12 @@ TechnicalPart
 
   文档字段
     Part 不关联设计文档，不建文档字段。
+
+以下七类子对象当前没有 `arche create` 入口（`arche create` 只覆盖类型、方法、
+Part 与需求/交互对象）：TechnicalVariable、TechnicalConstant、TechnicalMember、
+TechnicalProperty、TechnicalEnumValue、TechnicalArgument、TechnicalReturnValue。
+下面各节的「创建：…」说明的是它们在一个设计里的归属位置，供阅读已有记录使用；
+CLI 暂时还不能把它们写进仓库。
 
 TechnicalVariable
   定义：不属于任何对象的全局变量。
@@ -899,7 +907,8 @@ TechnicalArgument
   正例：login(String user, String password) 的两个参数。
   反例：方法内部临时变量。
         不建对象。
-  注意：参数名不参与方法 hash；hash8 只取类型。
+  注意：参数名不影响方法的 qname。方法 qname 是 `<parent>/<prototype>`，
+        原型文本即身份；没有 hash 段。
 
 TechnicalReturnValue
   定义：TechnicalMethod / TechnicalFunction 的返回值。

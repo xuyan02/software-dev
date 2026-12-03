@@ -7,7 +7,7 @@ interaction-dialog
   字段：
     --display-name   对话框控件名称，必填；如“确认删除对话框”
     --position       一句话说明对话框让用户完成什么
-    --modal          true 模态，false 非模态；必填
+    --modal          可选：true 模态（缺省），false 非模态
     --note           特殊状态或边界说明
 
   宿主：

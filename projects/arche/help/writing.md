@@ -11,8 +11,8 @@ TechnicalMethod、TechnicalFunction、TechnicalMixin 的文档字段按 schema �
   non_features
   invariants
   constraints
-  usage
   design_principles
+  usage
   design_points
 
 参数和返回值不是文档字段：
@@ -66,12 +66,14 @@ constraints：
 
 参数与返回值
 
-parameters：
-  每个参数写含义、类型、取值约束、默认值和特殊说明。
-returns：
-  返回值含义、类型、失败/空值语义；不写实现过程。
-prototype：
-  函数原型，使用规范化签名，不包含 pub/private 等可见性修饰符。
+parameters / returns / prototype 都不是对象字段，写不进 --json：
+
+  arguments       ObjectList<TechnicalArgument>，每个参数一个对象
+  return_value    TechnicalReturnValue，返回值一个对象
+
+prototype 只是 `arche create technical-method --prototype` 的输入：它决定方法的
+name 与 qname，文本本身不保存，`arche update --prototype` 会被拒绝。参数与返回值
+的含义写在对应 TechnicalArgument / TechnicalReturnValue 对象的文档字段里。
 
 用法与设计
 

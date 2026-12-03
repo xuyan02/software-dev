@@ -43,6 +43,10 @@ TechnicalDirectory 和 TechnicalFile。
   arche help requirement-module
   arche help requirement-function
   arche help concept
+  arche help interaction
+  arche help interaction-system
+  arche help interaction-flow
+  arche help interaction-<kind>     交互空间的 37 种元素类型
   arche help staging
   arche help source
   arche help remote

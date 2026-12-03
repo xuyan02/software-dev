@@ -11,7 +11,10 @@ interaction-mode
     --note          特殊状态说明
 
   宿主：
-    InteractionSystem；mode 是顶层对象，自动进入系统 top_level。
+    InteractionSystem，且该系统必须是 medium = cli；mode 是顶层对象，自动进入系统
+    top_level。在 medium = ui 的系统下建 mode 会被 `arche check interaction` 判为
+    「与 medium 不匹配」，所以先确认系统：`arche show interaction/system/<system>` 的
+    medium。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

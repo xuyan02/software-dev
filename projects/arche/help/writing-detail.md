@@ -62,8 +62,8 @@ arche concept create concept/domain/identity/agent \
 - 改名是设计变化：同步更新所有引用、文档内容和概念。
 - 审阅者遇到看不懂、有歧义的名字必须提出质疑。
 
-qname 只能包含字母、数字、`/`、`#`。中文名称放 `display_name`，
-不要放进 qname。
+qname 只能包含字母、数字、`/`、`#`、`-` 与 `_`；不能含空格和 `.`。中文名称放
+`display_name`，不要放进 qname。requirement 空间的 name 使用 ASCII kebab-case。
 
 ## 2. 如何选择对象类型
 

@@ -24,8 +24,8 @@ mod help;
     long_about = "Arche is a versioned design repository for technical, requirement and concept \
 design objects. Documents are object fields; Arche does not parse source ASTs.",
     after_help = "Run `arche help` for full built-in documentation: objects, fields, design, \
-writing, writing-detail, kinds, naming, technical, requirement, concept, staging, source, \
-remote, examples.",
+writing, writing-detail, kinds, naming, technical, requirement, concept, interaction, \
+interaction-system, interaction-flow, interaction-<kind>, staging, source, remote, examples.",
     disable_help_subcommand = true
 )]
 struct Cli {

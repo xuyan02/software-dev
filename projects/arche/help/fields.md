@@ -13,7 +13,7 @@
 
 文档字段存储类型：
 
-  position, prototype, returns, app_form      DocumentText
+  position, app_form                          DocumentText
   responsibilities, features, needs, ...      内联字符串列表（JSON 字符串数组）
   usage, design_points, ui_mockups, ...       内联 topic 列表
   explanation                                 内联段落列表（JSON 字符串数组）
@@ -22,11 +22,18 @@
 
 内联 topic 列表的 JSON 形状：
 
-  [{"title": "标题", "body": ["第一段", "第二段"]}]
+  [{"type": "topic", "title": "标题", "body": ["第一段", "第二段"]}]
+
+`type` 不能省略：没有 `type` 的对象块会按文档块的规则解析，要求有
+`text`/`content`，否则以 "document block has no text" 失败。
 
 视觉稿 topic 也可以带一张图片：
 
-  [{"title": "默认", "body": [], "image": "interaction/.../image/..."}]
+  [{"type": "topic", "title": "默认", "body": [], "image": "interaction/.../image/..."}]
+
+注意：`prototype` 和 `returns` 不是任何对象的文档字段。方法原型只是
+`arche create technical-method --prototype` 的输入（原型文本构成方法的 name 与
+qname，文本本身不保存），返回值是 `return_value` 指向的 TechnicalReturnValue 对象。
 
 DocumentParagraphList 仍用于文档正文，其元素可以是：
 

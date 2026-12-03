@@ -903,7 +903,12 @@ impl InteractionElementData {
             (Self::List(v), "item_description") => text(&v.item_description),
             (Self::Tree(v), "data_description") => text(&v.data_description),
             (Self::Tree(v), "node_description") => text(&v.node_description),
-            (Self::Pagination(_), "page_size") => true,
+            // A pagination without a page size is not a filled field: `--page-size`
+            // is required by the interaction documentation, and `arche check` reads
+            // this answer. Returning true unconditionally made a pagination of 0
+            // items per page pass as complete - and `show` hides the zero, so nothing
+            // said the field had never been set.
+            (Self::Pagination(v), "page_size") => v.page_size != 0,
             (Self::Mode(v), "prompt_text") => text(&v.prompt_text),
             _ => false,
         }

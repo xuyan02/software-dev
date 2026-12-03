@@ -34,7 +34,7 @@ DocumentCode、DocumentMermaid、DocumentHtml 等对象块。例如：
       },
       "responsibilities": ["签发令牌", "校验过期时间"],
       "usage": [
-        {"title": "登录流程", "body": ["客户端提交用户名和密码。"]}
+        {"type": "topic", "title": "登录流程", "body": ["客户端提交用户名和密码。"]}
       ]
     }
   }

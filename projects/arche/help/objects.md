@@ -6,9 +6,12 @@
 
 方法 qname：
 
-  <parent>/<name>#<hash8>
+  <parent>/<prototype>
 
-hash8 由参数类型和修饰符计算；参数只取类型，不含参数名。
+方法没有独立的 name：`arche create technical-method --prototype "<name>(<types>) -> <return>"`
+的规范化原型文本就是本地 key，例如 `technical/ns/task/add(int,int)`。hash8 或 `#`
+分隔的写法不存在，用 `#` 拼出的 qname 任何命令都找不到。原型文本不保存为字段，
+`arche update --prototype` 会被拒绝。
 
 技术对象：
 
@@ -24,7 +27,9 @@ hash8 由参数类型和修饰符计算；参数只取类型，不含参数名�
   <owner>/<name>                   TechnicalVariable / TechnicalConstant / TechnicalMember /
                                    TechnicalProperty / TechnicalEnumValue /
                                    TechnicalArgument / TechnicalReturnValue
-  <type>/<name>#<hash8>            TechnicalMethod
+                                   这些类型目前没有 `arche create` 入口，只能被读取；
+                                   它们的 qname 规则用于识别已有记录。
+  <type>/<prototype>               TechnicalMethod
   <class>/<random>                 TechnicalPart
 
 项目对象：

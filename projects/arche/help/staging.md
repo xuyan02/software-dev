@@ -32,7 +32,8 @@
   对象级暂存，不做字段级暂存；
   commit 只使用 index；
   空提交需要 --allow-empty；
-  checkout 有未提交修改时拒绝，--force 丢弃；
+  checkout 有未提交修改时拒绝；丢弃本地改动用 `arche pull --discard` 或
+  `arche reset --hard`；
   rm 默认拒绝删除有子对象或仍被引用的对象。
 
 Pack：

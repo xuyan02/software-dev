@@ -10,7 +10,11 @@ interaction-badge
     --note       特殊状态说明
 
   宿主：
-    page、panel、dialog、menu、notification、tooltip 或 table 行内。
+    page、panel、dialog、menu、notification 或 tooltip。
+
+  行内徽标（表格某一行上的数量/状态）没有独立对象位置：table 只接受 columns 与
+  data_description，不能作为 badge 的 parent。这类标记写进 table 元素的 position
+  或 note，不要建 badge。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

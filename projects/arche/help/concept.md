@@ -6,19 +6,22 @@
 
 目录：
 
-  arche concept mkdir concept/domain/agent
+  arche concept mkdir concept/domain/identity
 
 概念：
 
-  arche concept create concept/domain/agent \
+  arche concept create concept/domain/identity/agent \
     --name "智能体" \
     --explanation "能够感知环境并采取行动的系统"
 
 字段：
 
-  name            qname 的本地 key，如 agent
-  display_name    展示名称，如“智能体”
-  explanation     段落列表（JSON 字符串数组）
+  name            qname 的本地 key，取 qname 的最后一段；不是命令参数
+  display_name    展示名称，由 --name 给出，如“智能体”
+  explanation     一段解释文本，由 --explanation 给出；只接受一个字符串
+
+目录与概念共用同一个命名空间：同一个 qname 不能既是目录又是概念，
+上面的目录是 concept/domain/identity，概念是它下面的 agent。
 
 同一个 key 可以同时存在于三个目录：
 

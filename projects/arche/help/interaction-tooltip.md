@@ -10,10 +10,11 @@ interaction-tooltip
     --note       触发方式、显示时机或边界说明
 
   宿主：
-    由 anchor 元素所在的容器决定；不单独写 host。
+    page、panel 或 dialog；不单独写 host 字段，parent 就是宿主。
+    `arche create interaction-tooltip` 会拒绝不存在的宿主与非 page/panel/dialog 的宿主。
 
   写法：
-    - anchor 必须指向同一系统中的交互对象。
+    - anchor 必须指向同一交互系统中的交互对象（创建与 `arche check interaction` 都校验）。
     - children 只放基础元素，通常是 text 或 link。
     - 触发方式（hover/focus）和显示时机写在 notes 或 Flow。
     - display_name 写控件名称，如“保存按钮提示气泡”；不设 placement、delay、interactive。

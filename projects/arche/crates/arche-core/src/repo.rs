@@ -910,6 +910,19 @@ fn set_doc_field(object: &mut Object, field: &str, value: ObjectHash) -> Result<
     Ok(())
 }
 
+/// The interaction system a qname belongs to, when it is one of the space's qnames.
+///
+/// Interaction objects are addressed as `interaction/system/<system>/...`, so the first
+/// segment after `system` names the system every element of one design belongs to. A
+/// reference between two objects of the space has to stay inside one system; comparing
+/// this prefix is what says whether it does.
+pub(crate) fn interaction_system_of(qname: &str) -> Option<&str> {
+    qname
+        .strip_prefix("interaction/system/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|system| !system.is_empty())
+}
+
 pub fn interaction_element_required(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "button" | "link" | "badge" => &["text"],
@@ -5861,6 +5874,35 @@ impl Repository {
         if !matches!(self.read(anchor_hash)?, Object::InteractionElement(_)) {
             bail!("{anchor_qname} is not an interaction object");
         }
+        // The documentation says a tooltip's host is a page, panel or dialog, and that its
+        // anchor is an element of the same interaction system. Neither was checked, so a
+        // tooltip could be created under a qname that names nothing (or under a leaf
+        // element) and point at another system's element, `arche check interaction` said
+        // nothing about either, and every reader that places a tooltip by its parent/anchor
+        // pair put it in the wrong place.
+        let host_hash = snapshot
+            .get(parent)
+            .with_context(|| format!("{host_qname} not found"))?;
+        let host_kind = match self.read(host_hash)? {
+            Object::InteractionElement(host) => Some(host.kind()),
+            _ => None,
+        };
+        if !matches!(
+            host_kind,
+            Some(
+                InteractionElementKind::Page
+                    | InteractionElementKind::Panel
+                    | InteractionElementKind::Dialog
+            )
+        ) {
+            bail!("{host_qname} cannot host a tooltip: the host must be a page, panel or dialog");
+        }
+        match interaction_system_of(host_qname) {
+            Some(host_system) if Some(host_system) != interaction_system_of(anchor_qname) => {
+                bail!("{anchor_qname} belongs to another interaction system");
+            }
+            _ => {}
+        }
         let common = InteractionElementCommon {
             qname,
             name: self.intern(name)?,
@@ -6907,6 +6949,11 @@ impl Repository {
         let mut errors = Vec::new();
         let mut flow_functions = HashMap::new();
         let objects = self.list_objects()?;
+        // A flow directory names its container with one reference, so a chain of
+        // directories can return to one it already passed: nothing in the record
+        // structure prevents it (a pushed set can carry any shape), and every walk over
+        // the space - `show --recursive`, the flow listing - would then never terminate.
+        let mut directory_parents: HashMap<String, String> = HashMap::new();
         for (_hash, object) in &objects {
             let qname = self.resolve(object.qname())?;
             match object {
@@ -6960,6 +7007,7 @@ impl Repository {
                 }
                 Object::InteractionFlowDirectory(value) => {
                     let parent = self.resolve(value.parent())?;
+                    directory_parents.insert(qname.clone(), parent.clone());
                     let parent_ok = self
                         .find_by_qname(&parent)
                         .ok()
@@ -7054,16 +7102,44 @@ impl Repository {
                         }
                     }
                     if let InteractionElementData::Tooltip(tooltip) = data {
-                        if self.find_by_qname(&tooltip.anchor).is_err() {
-                            errors.push(format!(
+                        match self.find_by_qname(&tooltip.anchor) {
+                            Err(_) => errors.push(format!(
                                 "{qname}.properties.anchor: missing {}",
                                 tooltip.anchor
-                            ));
+                            )),
+                            Ok(hash) => {
+                                // The anchor is the element the tooltip explains, so it has
+                                // to be an interaction object of this same interaction
+                                // system: a qname that resolves to a requirement object (or to
+                                // another system's element) left the tooltip pointing outside
+                                // the space it belongs to, and the design read back from the
+                                // parent/anchor pair was wrong with no diagnostic.
+                                match self.read(hash) {
+                                    Ok(Object::InteractionElement(_)) => {
+                                        let host_system = interaction_system_of(&qname);
+                                        let anchor_system =
+                                            interaction_system_of(&tooltip.anchor);
+                                        if host_system.is_some() && host_system != anchor_system {
+                                            errors.push(format!(
+                                                "{qname}.properties.anchor: {} belongs to another \
+                                                 interaction system",
+                                                tooltip.anchor
+                                            ));
+                                        }
+                                    }
+                                    _ => errors.push(format!(
+                                        "{qname}.properties.anchor: {} is not an interaction object",
+                                        tooltip.anchor
+                                    )),
+                                }
+                            }
                         }
                     }
                     if matches!(
                         kind,
-                        InteractionElementKind::Menu | InteractionElementKind::Notification
+                        InteractionElementKind::Menu
+                            | InteractionElementKind::Notification
+                            | InteractionElementKind::Tooltip
                     ) {
                         let parent = self.resolve(value.parent())?;
                         let parent_kind = self
@@ -7083,7 +7159,8 @@ impl Repository {
                             )
                         ) {
                             errors.push(format!(
-                                "{qname}.parent: menu/notification host must be a page, panel or dialog"
+                                "{qname}.parent: menu/notification/tooltip host must be a page, \
+                                 panel or dialog"
                             ));
                         }
                     }
@@ -7146,6 +7223,23 @@ impl Repository {
                     for hash in value.elements().as_slice() {
                         match self.read(*hash) {
                             Ok(Object::InteractionElement(element)) => {
+                                // The Flow and the elements it names are one design: an
+                                // element of another interaction system (or a requirement
+                                // object, which the `Ok(_)` arm below sees) left the Flow
+                                // describing behaviour that belongs to a different system,
+                                // and `arche check interaction` said nothing about it.
+                                if let Ok(element_qname) = self.resolve(element.qname())
+                                    && let (Some(flow_system), Some(element_system)) = (
+                                        interaction_system_of(&qname),
+                                        interaction_system_of(&element_qname),
+                                    )
+                                    && flow_system != element_system
+                                {
+                                    errors.push(format!(
+                                        "{qname}.elements: {element_qname} belongs to another \
+                                         interaction system"
+                                    ));
+                                }
                                 if !element.kind().is_container() {
                                     has_element = true;
                                 }
@@ -7164,6 +7258,24 @@ impl Repository {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A chain of flow directories that returns to one it already passed is a cycle:
+        // each directory names its container with a single reference, so the walks over
+        // the space would not terminate. Reachable from a pushed set alone - the record
+        // structure says nothing about the shape the references make.
+        for (qname, _) in &directory_parents {
+            let mut seen = HashSet::new();
+            let mut current = qname.clone();
+            loop {
+                if !seen.insert(current.clone()) {
+                    errors.push(format!("{qname}.parent: flow directories form a cycle"));
+                    break;
+                }
+                match directory_parents.get(&current) {
+                    Some(parent) => current = parent.clone(),
+                    None => break,
+                }
             }
         }
         errors.sort();
@@ -8525,8 +8637,18 @@ fn inline_topics(repo: &Repository, value: &Value) -> Result<TopicList> {
             topics.push(Topic::new(text.to_owned(), ParagraphList::default()));
             continue;
         }
+        // An item that names a `title` is a topic even without the explicit `"type"`
+        // tag: the shape the documentation uses for an inline topic list is
+        // `{title, body}`, and reading it as a document block made every topic written
+        // that way fail with "document block has no text". The tag stays supported so a
+        // mixed list keeps its meaning.
+        let is_topic = match item.get("type").and_then(Value::as_str) {
+            Some("topic") => true,
+            Some(_) => false,
+            None => item.get("title").is_some(),
+        };
         match item.get("type").and_then(Value::as_str) {
-            Some("topic") => {
+            _ if is_topic => {
                 let title = document_text(item.get("title").unwrap_or(&Value::Null))?;
                 let (body, body_image) =
                     inline_topic_body(repo, item.get("body").unwrap_or(&Value::Null))?;

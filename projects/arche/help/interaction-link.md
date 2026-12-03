@@ -6,7 +6,7 @@ interaction-link
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --text       链接文字，必填
-    --position   一句话说明链接打开什么
+    --position   一句话说明链接打开什么，必填（`arche check interaction` 要求非空）
     --note       特殊状态说明
 
   宿主：

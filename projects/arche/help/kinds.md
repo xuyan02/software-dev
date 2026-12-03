@@ -52,4 +52,7 @@ TechnicalFunction / TechnicalMethod / TechnicalPart
   TechnicalMethod：定义在 TechnicalClass / TechnicalInterface / TechnicalMixin 内部。
   TechnicalPart：没有独立名字、但需要说明的代码片段，parent 必须是 TechnicalClass。
 
-TechnicalStruct / TechnicalEnum 没有方法；字段和枚举变体不是独立对象。
+TechnicalStruct / TechnicalEnum 自身没有方法；字段与枚举变体是独立对象
+（TechnicalMember / TechnicalEnumValue，分别由 members / values 列表引用），
+方法是挂在类型下的 TechnicalMethod。当前 CLI 没有这三类子对象的 create 入口，
+它们只出现在已有记录里。
