@@ -195,7 +195,14 @@ fn take_the_directory_away(dir: &Path) -> Result<()> {
                 .with_context(|| format!("move {} into {}", dir.display(), taken_back.display()));
         }
     }
-    let emptied = fs::remove_dir_all(&moved).with_context(|| format!("remove {}", moved.display()));
+    let emptied = match fs::remove_dir_all(&moved) {
+        Ok(()) => Ok(()),
+        // Nothing left to empty: a [`sweep_taken_back`] in another command of the same directory
+        // collected the tree this removal had already moved away - the answer this removal wanted,
+        // and not something to fail it over.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", moved.display())),
+    };
     // The directory of names goes with the last one that was moved into it: a removal that ends
     // where it began leaves the root of the repository as it found it. One that is being used by a
     // removal of its own stays, and its names are collected then.
