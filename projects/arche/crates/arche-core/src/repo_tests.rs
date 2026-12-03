@@ -824,6 +824,13 @@ fn the_question_of_a_command_opening_a_clone_directory_says_what_it_asked_about(
 /// marker that was held as the call looked and is gone after it, the marker of a running clone
 /// taken away - reported, not counted as the coverage this race is for.
 ///
+/// A marker an ask found held is the marker of this round: the only other holder here is the
+/// competitor itself, which takes a marker nobody holds inside the call it asks with and finishes
+/// it there ([`forget_clone_leftover`]), so the read that ask makes before the call and the one
+/// it makes after are on the two sides of its own hold. That is why the round is only given back
+/// once this thread holds the marker: a take told that the marker is somebody else's is retried
+/// inside the round, and never ends a round that holds nothing.
+///
 /// The competitor asks for as long as the markers are published, not for a budget of its own:
 /// one that runs out before this loop ends leaves the rest of the rounds to a sequential take,
 /// which is the shape this test replaced. The clone finishes inside `Round::end`
@@ -848,13 +855,7 @@ fn a_clone_marker_being_published_is_never_taken_away() {
     // test's: an earlier round's ask cannot cut the wait on a later one short.
     let waited_for = Duration::from_secs(5);
     let mut taken = 0;
-    let mut attempts = 0;
     while taken < rounds {
-        attempts += 1;
-        assert!(
-            attempts <= rounds * 100,
-            "no clone of {attempts} got the marker past the competitor"
-        );
         // The round this test is about, published for the ask before the marker is taken: the
         // window this test is for is inside the take - a command opening the directory can ask
         // while the marker is being published - so a round published after the take would leave
@@ -862,18 +863,31 @@ fn a_clone_marker_being_published_is_never_taken_away() {
         // would never be entered. The stretch before the marker exists is inside the round too,
         // and the commands that get there say they had nothing to ask about ([`Asked`]).
         let held_by_round = racers.round(&dir);
-        let lease = match CloneLease::take(&dir) {
-            Ok(Some(lease)) => lease,
-            // The competitor holds the marker: the answer a clone racing another one gets. This
-            // round held nothing, so it is given back without a give-back - a round left in force
-            // here would stand for the next attempt's take.
-            Ok(None) => {
-                held_by_round.end(|| {});
-                continue;
-            }
-            Err(error) => {
-                held_by_round.end(|| {});
-                panic!("taking a free clone marker failed: {error:#}");
+        // The take is retried inside the round, which is where the claim race above retries its
+        // claim: a round is the window this thread holds the marker in, so it is never given back
+        // before the marker is this thread's. `Ok(None)` is the answer a clone racing another one
+        // gets and not an unreachable fallback - [`take_lock_file`] answers it for a name that is
+        // held and for one it cannot read - so a round ended on it holds nothing, and a round that
+        // held nothing is one the harness counts and no ask can be about ([`Rounds`]): the report
+        // would call a run that raced nothing but the scheduler "not covered". The next take in
+        // this round is the window this round is about.
+        let mut attempts = 0;
+        let lease = loop {
+            attempts += 1;
+            assert!(
+                attempts <= 10_000,
+                "no clone of {attempts} got the marker past the competitor in round {taken}"
+            );
+            match CloneLease::take(&dir) {
+                Ok(Some(lease)) => break lease,
+                Ok(None) => continue,
+                Err(error) => {
+                    // A round that never held a marker has nothing to give back: taken back
+                    // before the failure, so that the report does not read this round as a window
+                    // the test held.
+                    held_by_round.end(|| {});
+                    panic!("taking a free clone marker failed: {error:#}");
+                }
             }
         };
         let covered = held_by_round.wait_for_a_covered_ask(waited_for);
