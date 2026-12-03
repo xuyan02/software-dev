@@ -12,7 +12,7 @@ use crate::lifecycle::{
     forget_clone_leftover,
 };
 use crate::pack::PackRecord;
-use crate::util::fanout_path;
+use crate::util::{Lease, LeaseState, fanout_path};
 
 #[test]
 fn init_creates_roots_and_commit() {
@@ -403,6 +403,34 @@ fn a_lease_taken_over_stops_saying_the_clone_finished() {
         clone_leftover(&dir).unwrap().is_some(),
         "a killed clone was not read as a leftover"
     );
+}
+
+/// The two leases a directory's lifecycle publishes - the claim's `init.lock` and a clone's
+/// `clone.lock` - are published the way every other lease name is: built and locked under
+/// `tmp/` and renamed onto the name, so a name that is there always has a holder. Every
+/// answer in this file rests on it - [`clone_leftover`] reads a `clone.lock` nobody holds as
+/// a killed clone and has the directory removed on it, and a second initialisation reads a
+/// free `init.lock` as a claim nobody owns.
+#[test]
+fn the_lifecycle_leases_are_published_with_their_lock_on_them() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join(ARCHE_DIR);
+    let claim = Initialisation::claim(temp.path()).unwrap().unwrap();
+    assert_eq!(
+        Lease::state(&dir.join(INITIALISATION_LEASE)),
+        LeaseState::Held,
+        "a claim's name is there without its lock"
+    );
+    let lease = CloneLease::take(&dir)
+        .unwrap()
+        .expect("the clone lease was free");
+    assert_eq!(
+        Lease::state(&dir.join(CLONE_LEASE)),
+        LeaseState::Held,
+        "a clone's name is there without its lock"
+    );
+    drop(lease);
+    drop(claim);
 }
 
 /// Opening a repository is a read, and the sweep it runs is maintenance: a

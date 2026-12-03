@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::object::repo::{ARCHE_DIR, Repository};
-use crate::util::{FileLock, try_lock_file};
+use crate::util::{FileLock, Lease, take_lock_file};
 
 /// Name of the lease an initialisation holds on the `.arche` directory it claimed.
 ///
@@ -165,7 +165,7 @@ pub(crate) struct Initialisation {
     dir: PathBuf,
     /// The lease, held until the build finishes and released by the kernel if the
     /// process ends first.
-    lease: Option<FileLock>,
+    lease: Option<Lease>,
     /// Whether the build gave the directory up as a repository.
     finished: bool,
 }
@@ -198,8 +198,11 @@ impl Initialisation {
             // a directory at all.
             return Ok(None);
         }
-        let leased = lease_path.is_file();
-        let lease = match try_lock_file(&lease_path) {
+        // Published the one way a lease name is ([`Lease::take`]): built and locked
+        // under `dir/tmp` and renamed onto the name, so a second initialisation is never
+        // told the claim is free while this one is between making the file and locking
+        // it - it would fill a directory this claim is already filling.
+        let lease = match Lease::take(&lease_path, &dir.join("tmp")) {
             Ok(Some(lease)) => lease,
             // Another initialisation holds the claim right now.
             Ok(None) => return Ok(None),
@@ -215,13 +218,9 @@ impl Initialisation {
         };
         if !made && !is_claim(&dir) {
             // The owner gave the directory up as a repository while this claim was
-            // waiting for the lease.
-            drop(lease);
-            if !leased {
-                // The lease file is this attempt's; it does not belong in a
-                // repository this claim never made.
-                let _ = fs::remove_file(&lease_path);
-            }
+            // waiting for the lease. Dropping the lease takes the name this attempt
+            // published down; the build that finished took its own lease down, so that
+            // name is this attempt's and does not belong in a repository it never made.
             return Ok(None);
         }
         Ok(Some(Self {
@@ -260,9 +259,11 @@ impl Initialisation {
         // bootstrap commit and both tables are published, which is what
         // [`occupancy`] reads as a repository even if removing the lease below fails.
         // The lease is taken down only after that, so a kill anywhere earlier leaves
-        // a directory that carries it and stays a claim.
+        // a directory that carries it and stays a claim. Giving the lease up is giving
+        // its name up while the lock is still held, so no reader is handed a name whose
+        // holder has just gone.
         self.finished = true;
-        let _ = fs::remove_file(dir.join(INITIALISATION_LEASE));
+        self.lease = None;
         Ok(repo)
     }
 }
@@ -320,21 +321,21 @@ pub struct CloneLease {
 impl CloneLease {
     /// Take the clone's lease in `dir`, unless a clone is still holding it.
     ///
-    /// Only a clone that claimed `dir` first calls this: the file is created here, so a
-    /// directory nobody is cloning is not written to at all ([`clone_leftover`] looks
-    /// for the file before it opens it).
+    /// Only a clone that claimed `dir` first calls this: the name is published the one
+    /// way a lease name is published ([`take_lock_file`]), from a temporary file under
+    /// `dir/tmp` that is locked before it is renamed onto the name. A file created here
+    /// and locked afterwards would be a name nobody holds for the length of that window,
+    /// which is exactly what [`clone_leftover`] reads as a clone that was killed - and its
+    /// caller removes the directory on that answer.
+    ///
+    /// The name it publishes is a fresh one, so a clone that takes over the name left by a
+    /// clone whose removal of the file failed starts from a marker that does not say it
+    /// finished ([`CLONE_FINISHED`]).
     pub(crate) fn take(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(CLONE_LEASE);
-        let Some(lease) = try_lock_file(&path)? else {
+        let Some(lease) = take_lock_file(&path, &dir.join("tmp"))? else {
             return Ok(None);
         };
-        // The file has to start as this clone's own marker, and an empty file is the one
-        // content that does not claim the clone finished: one taken over from a clone whose
-        // removal failed still holds [`CLONE_FINISHED`], and a kill of this clone would then
-        // be read as a clone that finished - the answer this lease exists to tell apart.
-        if says_finished(&path) {
-            fs::write(&path, b"").with_context(|| format!("write {}", path.display()))?;
-        }
         Ok(Some(Self {
             path,
             lease: Some(lease),
@@ -382,13 +383,15 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
         // Nothing to take down, and nothing written to find that out.
         return;
     }
-    let Ok(Some(lease)) = try_lock_file(&path) else {
+    // Taken and given up the way a clone takes and gives it up: the name is only ever
+    // there with its lock on it ([`take_lock_file`]), so a clone that has just published
+    // it is never read as a marker nobody holds, and `finish` leaves the marker saying
+    // [`CLONE_FINISHED`] if it cannot be removed.
+    let Ok(Some(lease)) = CloneLease::take(dir) else {
         // A clone is running right now, or the file cannot be looked at.
         return;
     };
-    // The name goes while the lock is held, as [`CloneLease::finish`] takes it down.
-    let _ = fs::remove_file(&path);
-    drop(lease);
+    lease.finish();
 }
 
 /// The lease a killed clone left in `dir`, when `dir` holds that leftover.

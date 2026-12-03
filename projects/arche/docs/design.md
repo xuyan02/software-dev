@@ -1291,6 +1291,11 @@ TechnicalClass/usage#e5f60718
   一起静默消失，而 CLI 的目标目录默认就是 `.`。反过来，仍被 clone 持有的租约不会被取下，新 clone
   拿到的租约也从「不声称自己完成」开始（被接管的一律清空），所以「被 kill」与「已完成」两种答案
   始终只有一个含义。
+- `init.lock` 与 `clone.lock` 都是真正的租约，名字的发布和 `incoming/`、`records.leases/` 走同一步
+  （`util::take_lock_file`）：文件在 `tmp/` 下建好、锁上，再 rename 成名字，所以「名字在」永远意味着
+  「持有者还在」，绝不会出现「文件已建、锁还没加上」的窗口。否则第二个初始化会在一个刚 `create_dir`
+  出来、`init.lock` 还空着的认领上拿到租约，而 `clone_leftover` 会把一个仍在建立中的 clone 的
+  `clone.lock` 读成「被 kill 的 clone」，让 `clone_claiming` 删掉一个活着的 clone 正在写的 `.arche`。
 
 ### 12.2 DSO2
 
@@ -1677,7 +1682,9 @@ POST /<repo>/push
 「看名字」和「发布/删除名字」这两步：名字删掉之后，它保护的暂存区在锁外删除，所以一次清扫删
 一份大暂存区时不会挡住同一仓库的其它租约发布（每次记录集改动、每个 push 会话，包括调用方
 自己持锁时取的租约）；中间被 kill 只会留下「有区域、无租约」，而「没有持有者的租约」本来就是
-清扫的判据，下一次扫描照样把它收掉。
+清扫的判据，下一次扫描照样把它收掉。`init.lock` 与 `clone.lock` 也走同一步发布
+（`util::take_lock_file`），所以生命周期的那两个名字同样没有「文件先建、锁后加」的窗口——读它们
+的人（`Initialisation::claim`、`clone_leftover`）读到的空闲只意味着持有者已经不在。
 
 版本也不能从目录时间戳读出来：记录存放在三层 fanout 路径下（`objects/<aa>/<bb>/<hash>`），
 在已有叶子目录里新增、删除或 rename 一条记录只改最里层目录的戳，`objects/` 自身的戳不变

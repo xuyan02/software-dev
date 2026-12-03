@@ -176,18 +176,45 @@ impl PushSessions {
                 let Some(sessions) = sessions.upgrade() else {
                     return;
                 };
-                let mut sessions = sessions_guard(&sessions);
-                Self::expire(&mut sessions, idle);
+                let expired = {
+                    let mut sessions = sessions_guard(&sessions);
+                    Self::expire(&mut sessions, idle)
+                };
+                // The areas of those sessions are removed here, with the registry's lock
+                // released: one abandoned upload must not hold up every push of the process
+                // while its records are deleted.
+                drop(expired);
             }
         });
     }
 
     /// The area of the session `name` stages into, opened when this is its first
     /// request.
+    ///
+    /// Sessions past their deadline are given up here too, and the areas they hold are
+    /// removed after the registry's lock is released ([`Self::expire`]).
     pub(crate) fn area(&self, repo: &Repository, name: &str) -> Result<String> {
         let key = SessionKey::new(repo, name)?;
         let mut sessions = self.lock();
-        Self::expire(&mut sessions, self.idle);
+        let expired = Self::expire(&mut sessions, self.idle);
+        let answer = Self::area_of(&mut sessions, repo, key);
+        // Dropping a session deletes the whole staging area it holds, so the sessions given
+        // up above go after the lock, not under it.
+        drop(sessions);
+        drop(expired);
+        answer
+    }
+
+    /// The area of `key`, opened when this is its first request.
+    ///
+    /// The caller holds the registry's lock and has already given up the expired sessions:
+    /// this neither expires nor drops one, so what it does stays inside the lock for as
+    /// long as a look and an insert take.
+    fn area_of(
+        sessions: &mut HashMap<SessionKey, PushSession>,
+        repo: &Repository,
+        key: SessionKey,
+    ) -> Result<String> {
         if let Some(session) = sessions.get_mut(&key) {
             session.touched = Instant::now();
             return Ok(session.area.clone());
@@ -207,19 +234,93 @@ impl PushSessions {
     /// every record, and a caller that fails before publishing leaves the records
     /// for the sweep instead of making them reachable. Sessions past their deadline
     /// are given up here too, so a request that only carries the refs of an
-    /// abandoned upload still collects it instead of publishing it.
+    /// abandoned upload still collects it instead of publishing it - and their areas
+    /// are removed after this registry's lock is released ([`Self::expire`]).
     pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<Option<PushSession>> {
         let key = SessionKey::new(repo, name)?;
         let mut sessions = self.lock();
-        Self::expire(&mut sessions, self.idle);
-        Ok(sessions.remove(&key))
+        let expired = Self::expire(&mut sessions, self.idle);
+        let taken = sessions.remove(&key);
+        // The areas of the sessions given up above are removed after the lock, as in
+        // [`Self::area`].
+        drop(sessions);
+        drop(expired);
+        Ok(taken)
     }
 
-    pub(crate) fn expire(sessions: &mut HashMap<SessionKey, PushSession>, idle: Duration) {
-        sessions.retain(|_, session| session.touched.elapsed() < idle);
+    /// Give up the sessions that have not been addressed for `idle`, for the caller to
+    /// drop once it has released the registry's lock.
+    ///
+    /// Dropping a session deletes the staging area it holds ([`PushSession`]'s `Drop`), and
+    /// that area is a whole abandoned upload - every record one client staged, one of
+    /// `MAX_PUSH_SESSIONS` - while the map is the lock every push request of the process
+    /// shares, for every repository under the server's root. Removing an area under it
+    /// would make every `PUT files?push=` and `PUT refs?push=` wait for a deletion whose
+    /// size it has nothing to do with, and a `PUT refs` that only publishes its own session
+    /// would pay for somebody else's. So the sessions past their deadline are taken out
+    /// here and the caller drops them after the guard is gone.
+    pub(crate) fn expire(
+        sessions: &mut HashMap<SessionKey, PushSession>,
+        idle: Duration,
+    ) -> Vec<PushSession> {
+        // The keys first, because `retain` cannot hand back what it drops; the second pass
+        // removes exactly the sessions the first one found.
+        let expired: Vec<SessionKey> = sessions
+            .iter()
+            .filter(|(_, session)| session.touched.elapsed() >= idle)
+            .map(|(key, _)| key.clone())
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|key| sessions.remove(&key))
+            .collect()
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, PushSession>> {
         sessions_guard(&self.sessions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Giving up a session deletes the staging area it holds, and that area is a whole
+    /// abandoned upload. The registry is the lock every push request of the process shares,
+    /// for every repository under the server's root, so the removal must happen after it is
+    /// released: `expire` therefore hands the sessions to its caller instead of dropping
+    /// them. The test holds the lock across `expire`, and the area is still there until what
+    /// `expire` returned is dropped.
+    #[test]
+    fn an_expired_sessions_area_is_removed_after_the_registry_lock_is_released() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        // A reaper that stays out of the test: the deadline is passed by hand.
+        let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+        let area = sessions.area(&repo, "abandoned").unwrap();
+        repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
+            .unwrap();
+        let path = repo.incoming_path(&area).unwrap();
+        let key = SessionKey::new(&repo, "abandoned").unwrap();
+
+        let mut guard = sessions.lock();
+        guard.get_mut(&key).unwrap().touched = Instant::now() - Duration::from_secs(1);
+        let expired = PushSessions::expire(&mut guard, Duration::from_millis(1));
+        assert_eq!(expired.len(), 1, "the expired session was kept");
+        assert!(
+            !guard.contains_key(&key),
+            "the expired session was left in the registry"
+        );
+        assert!(
+            path.is_dir(),
+            "the area of an expired session was deleted while the registry was locked"
+        );
+        drop(guard);
+        drop(expired);
+        assert!(!path.exists(), "the area of the expired session was kept");
     }
 }

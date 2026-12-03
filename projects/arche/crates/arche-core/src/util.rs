@@ -152,6 +152,50 @@ fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((path, file))
 }
 
+/// Take the lock at `path` if its name is free, publishing the name from a file built and
+/// locked under `tmp_dir`.
+///
+/// This is the one sequence a lease is published by, whether the caller keeps it as a
+/// [`Lease`], a name of its own, or hands it to a caller that reads the name directly
+/// (`crate::lifecycle::CloneLease`): the two steps a taker shares with a collector - "who
+/// holds this name" and "publish the name" - happen under [`lease_names_lock`], and the
+/// name appears only once its lock is on it ([`publish_lock_file`]), so "the name is there
+/// and nobody holds it" always means the holder is gone and never that a taker is between
+/// those two steps. `Ok(None)` is a name another holder has, and one whose state cannot be
+/// told: publishing over a name somebody may be holding is the failure this prevents.
+pub(crate) fn take_lock_file(path: &Path, tmp_dir: &Path) -> Result<Option<FileLock>> {
+    let _names = lock_file(&lease_names_lock(tmp_dir))?;
+    match Lease::state(path) {
+        LeaseState::Free => {}
+        LeaseState::Held | LeaseState::Unknown => return Ok(None),
+    }
+    publish_lock_file(path, tmp_dir).map(Some)
+}
+
+/// Publish the lock at `path` from a file built and locked under `tmp_dir`.
+///
+/// The name and its lock appear as one step: the file is built and locked where a sweep
+/// looks for temporary files, and renamed onto `path`, so the lock travels with the name.
+/// A file created first and locked afterwards would be a name that is there with nobody
+/// holding it for the length of that window, and every reader of these names takes a free
+/// one as "the holder is gone" ([`Lease::state`], `crate::lifecycle::clone_leftover`).
+///
+/// What it replaces is the name of a holder that is gone, or nothing at all: it is not the
+/// place that decides whether the name is free, [`take_lock_file`] asks first and the
+/// other callers check as well.
+fn publish_lock_file(path: &Path, tmp_dir: &Path) -> Result<FileLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    let (temporary, file) = lock_temporary(tmp_dir)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("publish the lock file {}", path.display()));
+    }
+    Ok(FileLock { file })
+}
+
 /// Build a file under `tmp_dir`, held by the returned guard until it is published.
 ///
 /// The caller publishes it under the name its content earns - a pack is named
@@ -358,46 +402,28 @@ pub enum LeaseState {
 impl Lease {
     /// Publish the name at `path` and hold it, unless a holder that is still there has it.
     ///
-    /// The file is built under `tmp_dir` with its lock already on it, and renamed onto
-    /// `path`, so the name and the lock appear as one step. A name a holder that is gone
-    /// left behind is taken over - what is left of it is a name, and replacing it is the
-    /// only thing this does to one. `Ok(None)` is a name another holder has, and one whose
-    /// state cannot be told: publishing over a name somebody may be holding is the failure
-    /// this exists to prevent.
+    /// A name a holder that is gone left behind is taken over - what is left of it is a
+    /// name, and replacing it is the only thing this does to one. `Ok(None)` is a name
+    /// another holder has, and one whose state cannot be told.
     ///
-    /// The two steps a taker shares with a collector - "who holds this name" and "publish
-    /// or remove it" - are taken under [`lease_names_lock`], so a name never changes owner
-    /// behind the back of either of them. That lock is held for those two steps only, never
-    /// for as long as a holder lives, so a caller that takes leases while holding a lock of
-    /// its own (the push session registry does) waits for another publication, not for
-    /// another session.
+    /// The name appears already locked, published by [`take_lock_file`]: the file is built
+    /// under `tmp_dir` with its lock on it and renamed onto `path`, so "the name is there
+    /// and nobody holds it" means "the holder is gone" for every reader. That is the one
+    /// step a holder shares with a collector, so it is held for as long as publishing a
+    /// name takes and never for as long as a holder lives: a caller that takes leases while
+    /// holding a lock of its own (the push session registry does) waits for another
+    /// publication, not for another session.
     ///
     /// The file it builds is the file every other temporary file is ([`lock_temporary`]), so
     /// a taker killed between building it and publishing the name leaves one
     /// [`sweep_temporary`] collects instead of one that stays for the life of the repository.
     pub fn take(path: &Path, tmp_dir: &Path) -> Result<Option<Lease>> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create directory {}", parent.display()))?;
-        }
-        let _names = lock_file(&lease_names_lock(tmp_dir))?;
-        match Self::state(path) {
-            LeaseState::Free => {}
-            LeaseState::Held | LeaseState::Unknown => return Ok(None),
-        }
-        // Built and locked under `tmp_dir`, where a sweep looks for it, and only then renamed
-        // onto its name.
-        let (temporary, file) = lock_temporary(tmp_dir)?;
-        // The rename publishes the name together with the lock. What it replaces is the name
-        // of a holder that is gone, or nothing at all - the only states a name may be in
-        // here, because the ones it may not be in were answered above.
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).with_context(|| format!("publish the lease {}", path.display()));
-        }
+        let Some(lock) = take_lock_file(path, tmp_dir)? else {
+            return Ok(None);
+        };
         Ok(Some(Lease {
             path: path.to_path_buf(),
-            _lock: FileLock { file },
+            _lock: lock,
         }))
     }
 
