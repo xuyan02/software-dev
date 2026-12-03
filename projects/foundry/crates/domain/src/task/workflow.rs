@@ -448,6 +448,10 @@ impl<'a> WorkflowContext<'a> {
         self.task.state = TaskState::Completed;
         self.task.result = result.clone();
         self.task.completed_at = Some(self.now);
+        // `set_state` and `enter_stage` bump this the same way: a task that is complete was
+        // updated, and a view whose "last updated" stops before its completion contradicts
+        // `completed_at`.
+        self.task.updated_at = self.now;
 
         self.events.push(system_event(
             DomainEventKind::TaskCompleted,

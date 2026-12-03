@@ -153,6 +153,7 @@ impl TaskRepository for PostgresStore {
              ) t \
              where $8::text is null \
                 or ($8 = 'closed' and t.state = 'completed') \
+                or ($8 = 'failed' and t.state = 'failed') \
                 or ($8 = 'running' and t.state = 'in_progress') \
                 or ($8 = 'ready' and t.state = 'pending' and t.dependencies_ready) \
                 or ($8 = 'blocked' and t.state = 'pending' and not t.dependencies_ready) \
@@ -1381,11 +1382,9 @@ mod auto_approval_tests {
         assert!(needs_merge_request_service(&design_change));
         assert!(!needs_merge_request_service(&code_develop));
 
-        let (arche_merge, _) = auto_approval_operation(
-            find("arche_merge"),
-            &task_for("arche_merge", "review"),
-        )
-        .unwrap();
+        let (arche_merge, _) =
+            auto_approval_operation(find("arche_merge"), &task_for("arche_merge", "review"))
+                .unwrap();
         assert_eq!(arche_merge.as_str(), "review:review_approved");
 
         let (clarification, _) = auto_approval_operation(

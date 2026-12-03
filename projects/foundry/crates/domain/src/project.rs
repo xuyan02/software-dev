@@ -268,6 +268,12 @@ impl Project {
         identity: &str,
         enabled: bool,
     ) -> Result<(), ProjectError> {
+        // Every other write of this aggregate refuses an archived project, and an identity
+        // switch decides which human may act as a human role: leaving it open kept the project
+        // frozen in name only.
+        if self.is_archived() {
+            return Err(ProjectError::Archived);
+        }
         let Some(member) = self
             .members
             .iter_mut()

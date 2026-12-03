@@ -169,11 +169,8 @@ impl Config {
         // `DATABASE_URL` is the one key the file cannot be expected to carry in
         // a container: resolve it first so a deployment that only sets the
         // environment does not fail with `MissingDatabaseUrl`.
-        let mut config = Self::resolve_with_database_url(
-            file,
-            path,
-            std::env::var("DATABASE_URL").ok(),
-        )?;
+        let mut config =
+            Self::resolve_with_database_url(file, path, std::env::var("DATABASE_URL").ok())?;
         config.apply_env(|name| std::env::var(name).ok())?;
         Ok(config)
     }
@@ -182,10 +179,7 @@ impl Config {
     ///
     /// `lookup` is the environment (`std::env::var` in production) so the rules
     /// below can be exercised without touching the process environment.
-    fn apply_env(
-        &mut self,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<(), ConfigError> {
+    fn apply_env(&mut self, lookup: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let text = |name: &str| {
             lookup(name)
                 .map(|value| value.trim().to_string())
@@ -209,10 +203,12 @@ impl Config {
             self.bootstrap_password = Some(value);
         }
         if let Some(value) = text("FOUNDRY_SESSION_TTL_HOURS") {
-            let hours = value.parse::<i64>().map_err(|_| ConfigError::InvalidNumber {
-                name: "session_ttl_hours",
-                value: value.clone(),
-            })?;
+            let hours = value
+                .parse::<i64>()
+                .map_err(|_| ConfigError::InvalidNumber {
+                    name: "session_ttl_hours",
+                    value: value.clone(),
+                })?;
             self.session_ttl_hours = checked_session_ttl(hours, &value)?;
         }
         if let Some(value) = text("FOUNDRY_EDITOR_DIR") {
@@ -256,8 +252,7 @@ impl Config {
             .trim()
             .parse()
             .map_err(|_| ConfigError::InvalidAddr(addr_text))?;
-        let session_ttl_hours =
-            checked_session_ttl(file.session_ttl_hours.unwrap_or(168), "168")?;
+        let session_ttl_hours = checked_session_ttl(file.session_ttl_hours.unwrap_or(168), "168")?;
         let database_url = file
             .database_url
             .or(fallback_database_url)
@@ -659,7 +654,13 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(error, ConfigError::InvalidNumber { name: "session_ttl_hours", .. }),
+                matches!(
+                    error,
+                    ConfigError::InvalidNumber {
+                        name: "session_ttl_hours",
+                        ..
+                    }
+                ),
                 "{value} should be refused, got {error:?}"
             );
         }

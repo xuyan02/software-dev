@@ -226,7 +226,10 @@ impl<'a> Ancestry<'a> {
         };
         if hash.is_zero()
             || self.stops.contains(&hash)
-            || self.borrowed_stops.iter().any(|stops| stops.contains(&hash))
+            || self
+                .borrowed_stops
+                .iter()
+                .any(|stops| stops.contains(&hash))
         {
             return Ok(None);
         }
@@ -378,7 +381,10 @@ mod tests {
             let mut walk = Ancestry::new(&repo, third, &mut seen, Repeat::Refuse)
                 .until(Some(second))
                 .until_any(&served);
-            assert!(walk.next_commit().unwrap().is_none(), "a served commit was read");
+            assert!(
+                walk.next_commit().unwrap().is_none(),
+                "a served commit was read"
+            );
         }
 
         // `until_any` first, `until_all` second: the borrowed set survives.
@@ -390,8 +396,14 @@ mod tests {
             .until_all([base]);
         let first = walk.next_commit().unwrap().unwrap();
         assert_eq!(first.0, third);
-        assert!(walk.next_commit().unwrap().is_none(), "a served commit was read");
-        assert!(!seen.contains(&second), "the borrowed stop point was dropped");
+        assert!(
+            walk.next_commit().unwrap().is_none(),
+            "a served commit was read"
+        );
+        assert!(
+            !seen.contains(&second),
+            "the borrowed stop point was dropped"
+        );
     }
 
     /// A walk told to read at most a few commits ends there, and ends normally:

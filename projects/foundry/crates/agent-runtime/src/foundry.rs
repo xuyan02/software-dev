@@ -24,6 +24,10 @@ pub struct FoundryClient {
     http: reqwest::Client,
 }
 
+/// How long one Foundry request may take, and how long its connection may take to open.
+const HTTP_TIMEOUT_SECONDS: u64 = 60;
+const CONNECT_TIMEOUT_SECONDS: u64 = 10;
+
 impl FoundryClient {
     pub fn new(
         base_url: impl Into<String>,
@@ -34,7 +38,17 @@ impl FoundryClient {
             base_url: base_url.into(),
             token: token.into(),
             project_id: project_id.into(),
-            http: reqwest::Client::new(),
+            // A request that never answers used to leave the agent on this task for ever:
+            // unlike a shell command (`CapsuleShell` ends one after five idle minutes),
+            // `execute_task` awaits `runtime.run` with nothing bounding it, so one stuck
+            // `task_comment` stopped the agent from taking any task, while its heartbeat kept
+            // the process looking healthy. Both waits are bounded, and a timeout is an error
+            // the caller already handles.
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECONDS))
+                .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 

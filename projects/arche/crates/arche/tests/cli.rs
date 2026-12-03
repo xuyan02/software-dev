@@ -2477,7 +2477,11 @@ fn requirement_story_display_name_is_required_and_updated() {
 /// ran `RequirementStory` on into the sections after it.
 #[test]
 fn help_prints_one_design_section() {
-    for kind in ["requirementsystem", "requirementmodule", "requirementfunction"] {
+    for kind in [
+        "requirementsystem",
+        "requirementmodule",
+        "requirementfunction",
+    ] {
         let output = arche().args(["help", kind]).output().unwrap();
         assert!(output.status.success(), "{kind}: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -2964,7 +2968,10 @@ fn uploads_and_downloads_ui_mockup_images() {
         "启动",
     ]);
 
-    let before = check(temp.path(), &["check", "interaction", "--require-ui-mockups"]);
+    let before = check(
+        temp.path(),
+        &["check", "interaction", "--require-ui-mockups"],
+    );
     assert!(before.contains("ui_mockups: missing"), "{before}");
     // Without a space the flag widens the default check to the interaction space, instead of
     // being accepted and ignored.
@@ -2996,7 +3003,10 @@ fn uploads_and_downloads_ui_mockup_images() {
     ]);
     let button_image = button.lines().nth(1).unwrap().to_owned();
 
-    let after = check(temp.path(), &["check", "interaction", "--require-ui-mockups"]);
+    let after = check(
+        temp.path(),
+        &["check", "interaction", "--require-ui-mockups"],
+    );
     assert!(!after.contains("ui_mockups: missing"), "{after}");
 
     let md = run(&[

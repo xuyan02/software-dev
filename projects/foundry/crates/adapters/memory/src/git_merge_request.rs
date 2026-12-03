@@ -55,12 +55,17 @@ impl GitMergeRequestRepository for InMemoryStore {
         project_id: Uuid,
         task_id: Uuid,
     ) -> Result<Option<GitMergeRequestDAO>, RepoError> {
+        // The newest one, like the Postgres adapter's `order by created_at desc limit 1`.
+        // HashMap order is not an answer: a task can have a merged request and a newer open
+        // one, and "whichever came first out of the map" decided whether `create` refreshed
+        // the open request or tried to insert a second one (a hard `Duplicate`).
         Ok(self
             .git_merge_requests
             .read()
             .expect("lock poisoned")
             .values()
-            .find(|request| request.project_id == project_id && request.task_id == Some(task_id))
+            .filter(|request| request.project_id == project_id && request.task_id == Some(task_id))
+            .max_by_key(|request| (request.created_at, request.id))
             .cloned())
     }
 

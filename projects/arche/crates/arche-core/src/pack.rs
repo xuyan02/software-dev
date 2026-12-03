@@ -318,10 +318,7 @@ fn check_region(file: &mut File, start: u64, end: u64, piece: &mut [u8], depth: 
                 // another.
                 let held_by = pack_region(file, payload, payload_end)?;
                 let earned = record_set_name_of(
-                    held_by
-                        .entries
-                        .iter()
-                        .map(|entry| (entry.kind, entry.hash)),
+                    held_by.entries.iter().map(|entry| (entry.kind, entry.hash)),
                 );
                 if earned != hash {
                     bail!(

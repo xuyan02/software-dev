@@ -97,7 +97,12 @@ impl TriggerRepository for PostgresStore {
         .await
         .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(RepoError::Backend("trigger version conflict".to_string()));
+            // A conflict is what the caller can act on (re-read and submit again), and it is
+            // what every other aggregate answers with: `Backend` became `internal_error` at
+            // the HTTP boundary, while `Conflict`/`NotFound` are 409/404.
+            return Err(self
+                .cas_error("triggers", trigger.id, expected_version)
+                .await);
         }
         Ok(())
     }
@@ -146,7 +151,7 @@ impl TriggerRepository for PostgresStore {
                 .await
                 .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(RepoError::Backend("trigger version conflict".to_string()));
+            return Err(self.cas_error("triggers", id, expected_version).await);
         }
         Ok(())
     }

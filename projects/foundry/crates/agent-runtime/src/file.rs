@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::AsyncWriteExt;
 
 use crate::shell::Shell;
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -213,10 +214,32 @@ async fn write_shell_file(
             }
         }
     }
+    // The staging file is created exclusively and readable only by this process: agentd
+    // runs on the host and the temporary directory is shared, so a name another local user
+    // can predict (pid + counter) let them put a symlink there first and have agentd write
+    // through it, and the default mode made the content - whatever the agent is writing into
+    // the workspace - readable by every local account until it was uploaded. `create_new`
+    // refuses an existing path (a planted symlink included), so the file is this run's.
     let temp = temp_path();
-    tokio::fs::write(&temp, content.as_bytes())
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
         .await
-        .map_err(|error| ToolError::Failed(format!("write temporary file: {error}")))?;
+        .map_err(|error| ToolError::Failed(format!("create temporary file: {error}")))?;
+    // tokio's `File` buffers writes in a blocking task, and dropping it does not flush what
+    // is still buffered: the upload would read a short or empty file.
+    let written = async {
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(error) = written {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(ToolError::Failed(format!("write temporary file: {error}")));
+    }
+    drop(file);
     let result = shell.upload(&temp, path).await;
     let _ = tokio::fs::remove_file(&temp).await;
     result

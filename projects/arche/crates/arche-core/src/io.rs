@@ -557,21 +557,11 @@ impl Object {
             Self::DocumentHtml(value) => value.compute_object_hash(version),
             Self::DocumentImage(value) => value.compute_object_hash(version),
             Self::Concept(value) => value.compute_object_hash(version),
-            Self::RequirementUser(value) => {
-                value.compute_object_hash(version)
-            }
-            Self::RequirementStory(value) => {
-                value.compute_object_hash(version)
-            }
-            Self::RequirementSystem(value) => {
-                value.compute_object_hash(version)
-            }
-            Self::RequirementModule(value) => {
-                value.compute_object_hash(version)
-            }
-            Self::RequirementFunction(value) => {
-                value.compute_object_hash(version)
-            }
+            Self::RequirementUser(value) => value.compute_object_hash(version),
+            Self::RequirementStory(value) => value.compute_object_hash(version),
+            Self::RequirementSystem(value) => value.compute_object_hash(version),
+            Self::RequirementModule(value) => value.compute_object_hash(version),
+            Self::RequirementFunction(value) => value.compute_object_hash(version),
             Self::TechnicalDirectory(value) => value.compute_object_hash(version),
             Self::TechnicalFile(value) => value.compute_object_hash(version),
             Self::TechnicalLayer(value) => value.compute_object_hash(version),

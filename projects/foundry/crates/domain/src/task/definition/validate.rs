@@ -9,7 +9,10 @@ use super::ast::{
 use crate::script::{
     EventAccess, ScriptIssue, ScriptScope, VarType, compile_action, compile_condition, is_reserved,
 };
-use crate::{ACCEPT_OPERATION, REJECT_OPERATION, START_OPERATION, TaskState};
+use crate::{
+    ABANDON_OPERATION, ACCEPT_OPERATION, REJECT_OPERATION, RETRY_OPERATION, START_OPERATION,
+    TaskState,
+};
 
 pub const MAX_STAGES: usize = 200;
 pub const MAX_ROLES: usize = 50;
@@ -304,7 +307,21 @@ fn validate_stage(
     for (operation_index, operation) in stage.operations.iter().enumerate() {
         let operation_path = format!("{path}.operations[{operation_index}]");
         validate_operation(operation, &operation_path, &active_roles, validation);
-        if [START_OPERATION, ACCEPT_OPERATION, REJECT_OPERATION].contains(&operation.name.as_str())
+        // `retry` and `abandon` are platform commands as well: the runtime intercepts them
+        // before a workflow operation of that name (`runtime.rs`), and the HTTP entry refuses
+        // `<stage>:retry` / `<stage>:abandon` as reserved. A definition that declares one
+        // publishes an operation nobody can call, or one whose action is replaced by the
+        // platform's, so it is refused here like the other three. `failed` is deliberately not
+        // in this list: a workflow operation of that name takes precedence over the platform
+        // failure operation.
+        if [
+            START_OPERATION,
+            ACCEPT_OPERATION,
+            REJECT_OPERATION,
+            RETRY_OPERATION,
+            ABANDON_OPERATION,
+        ]
+        .contains(&operation.name.as_str())
         {
             validation.error(
                 format!("{operation_path}.name"),

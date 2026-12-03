@@ -191,7 +191,10 @@ impl Repository {
         // second run would then collide with its own work ("source file collides with
         // workspace data") and remove the temporary tree, which is the only remaining copy
         // of the entries the first run had not moved yet.
-        let marker = self.root().join(".arche").join("source-worktree-in-progress");
+        let marker = self
+            .root()
+            .join(".arche")
+            .join("source-worktree-in-progress");
         let resumed = fs::read_to_string(&marker).ok().and_then(|path| {
             let path = PathBuf::from(path.trim());
             path.is_dir().then_some(path)
@@ -284,8 +287,9 @@ impl Repository {
                 }
                 let _ = fs::remove_dir_all(&temp);
                 let _ = fs::remove_file(&marker);
-                return Err(error)
-                    .with_context(|| format!("move {} into the workspace", name.to_string_lossy()));
+                return Err(error).with_context(|| {
+                    format!("move {} into the workspace", name.to_string_lossy())
+                });
             }
             moved.push(name);
         }
@@ -577,10 +581,7 @@ impl Repository {
                     position = old.position;
                     file_list.items.retain(|item| *item != old_hash);
                     snapshot.remove(old_qname);
-                    renamed_files.push((
-                        format!("technical/file/{old_path}"),
-                        qname_text.clone(),
-                    ));
+                    renamed_files.push((format!("technical/file/{old_path}"), qname_text.clone()));
                 }
             }
             let file = Object::TechnicalFile(TechnicalFile {

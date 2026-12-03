@@ -943,8 +943,8 @@ mod tests {
 
         // v3/v4 carry no `deleted` flag and no resolution either; the same record
         // read from the current layout keeps what it wrote.
-        let comments = decode_comments_at(&encoded_resolution(COMMENT_VERSION, "agent"), 1000)
-            .unwrap();
+        let comments =
+            decode_comments_at(&encoded_resolution(COMMENT_VERSION, "agent"), 1000).unwrap();
         assert_eq!(comments[0].updated_by, "agent");
     }
 

@@ -902,8 +902,8 @@ button.role.active {
 
 .marker-disconnected {
   border-style: dashed;
-  border-color: var(--warn);
-  color: var(--warn);
+  border-color: var(--warning);
+  color: var(--warning);
 }
 
 .marker-draggable {

@@ -8,10 +8,21 @@ import './styles.css';
 function segments(): string[] {
   const path = window.location.pathname;
   const rest = path.startsWith(BASE) ? path.slice(BASE.length) : path;
+  // `decodeURIComponent` throws on a segment that is not valid percent-encoding
+  // (`/workflows/editor/wf_abc%2`, a `%` another tool left unescaped). `segments()` runs while
+  // `App` renders and there is no error boundary, so a throw blanks the whole SPA instead of
+  // reaching the "no such page" answer below; an unreadable segment is that page.
   return rest
     .split('/')
     .filter(Boolean)
-    .map((segment) => decodeURIComponent(segment));
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return null;
+      }
+    })
+    .filter((segment): segment is string => segment !== null);
 }
 
 function App() {

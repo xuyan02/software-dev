@@ -45,17 +45,15 @@ where
     Q: QualityRepository,
 {
     async fn get(&self, project_id: Uuid) -> Result<ProjectQuality, ServiceError> {
-        self.quality
-            .project_quality(project_id)
-            .await
-            .map_err(|error| ServiceError::Internal(error.to_string()))
+        // The repository's answer is kept as it is: a level outside `0..=4` is `Invalid`
+        // (422) and a missing row is `NotFound` (404), while `Internal` turned both into
+        // `500 internal_error` - the same mistake looked like a server fault, and the client
+        // could neither correct its input nor retry safely.
+        Ok(self.quality.project_quality(project_id).await?)
     }
 
     async fn history(&self, project_id: Uuid) -> Result<Vec<ProjectQualityHistory>, ServiceError> {
-        self.quality
-            .project_quality_history(project_id)
-            .await
-            .map_err(|error| ServiceError::Internal(error.to_string()))
+        Ok(self.quality.project_quality_history(project_id).await?)
     }
 
     async fn raise(
@@ -66,10 +64,10 @@ where
         source: &str,
         evidence: &str,
     ) -> Result<ProjectQuality, ServiceError> {
-        self.quality
+        Ok(self
+            .quality
             .raise_project_quality(project_id, stage, level, source, None, evidence)
-            .await
-            .map_err(|error| ServiceError::Internal(error.to_string()))
+            .await?)
     }
 
     async fn set(
@@ -80,9 +78,9 @@ where
         source: &str,
         evidence: &str,
     ) -> Result<ProjectQuality, ServiceError> {
-        self.quality
+        Ok(self
+            .quality
             .set_project_quality(project_id, stage, level, source, None, evidence)
-            .await
-            .map_err(|error| ServiceError::Internal(error.to_string()))
+            .await?)
     }
 }

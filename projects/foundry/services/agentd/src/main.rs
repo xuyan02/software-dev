@@ -108,9 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_args();
     // One process per platform agent; keep each pool small so the whole
     // fleet stays below Postgres max_connections.
-    let store = Arc::new(
-        PostgresStore::connect_with_max_connections(&config.database_url, 1).await?,
-    );
+    let store =
+        Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 1).await?);
 
     let definition = store
         .agent_definition(config.agent_id)
@@ -1503,10 +1502,7 @@ fn build_runtime(
             Arc::new(tools),
         ))
     } else if definition.role == "code_develop:developer" {
-        Ok(AgentRuntime::new_code_develop(
-            model,
-            Arc::new(tools),
-        ))
+        Ok(AgentRuntime::new_code_develop(model, Arc::new(tools)))
     } else if let Some(level) = definition
         .role
         .strip_prefix("code_develop:l")

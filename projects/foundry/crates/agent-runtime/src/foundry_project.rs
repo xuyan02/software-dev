@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 use crate::{FoundryClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
+/// The highest quality grade a project can hold (the server's `MAX_STORED_LEVEL`): a level
+/// outside `0..=MAX_QUALITY_LEVEL` is refused here instead of being written as another grade.
+const MAX_QUALITY_LEVEL: u8 = 4;
+
 pub struct ProjectTool {
     client: Arc<FoundryClient>,
 }
@@ -110,8 +114,19 @@ impl Tool for ProjectTool {
                 let level = arguments
                     .get("level")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
-                    as u8;
+                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?;
+                // The schema says 0..=4, but it is a hint to the model, not a check: `as u8`
+                // turned 256 into 0 and 260 into 4, so an out-of-range level silently became
+                // another grade - and with `allow_decrease` it really was written as that
+                // grade. The level the caller asked for is compared here instead.
+                let level = u8::try_from(level)
+                    .ok()
+                    .filter(|level| *level <= MAX_QUALITY_LEVEL)
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments(format!(
+                            "level must be 0..={MAX_QUALITY_LEVEL}, got {level}"
+                        ))
+                    })?;
                 let source = arguments
                     .get("source")
                     .and_then(Value::as_str)

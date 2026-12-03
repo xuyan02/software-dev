@@ -29,5 +29,5 @@ Foundry 需要同时提供 HTTP API、MCP 工具、CLI、服务端渲染控制�
 ## 后果
 
 - 编译期能阻止大部分架构腐蚀；新增适配器不影响用例。
-- 泛型 + trait object 增加少量样板代码，由 `RequirementUseCases` 收敛。
+- 泛型 + trait object 增加少量样板代码；收敛点是 `crates/app/src/ports.rs` 的仓储与用例 trait（`IssueRepository`、`TaskRepository`、`TaskLinkRepository` …）与 `use_cases.rs` 里的 `*UseCases` 门面。需求聚合已随 `0067`/`0069` 迁移退役，需求由 Arche 的 `requirement` 空间承载，因此没有 `RequirementUseCases`。
 - `domain` 可以根据规则需要引入运行时库；引入 I/O 后，相关测试需要提供测试替身。

@@ -44,6 +44,6 @@
 2. 运行 `arche check interaction --require-ui-mockups`，有错误就修复。
 3. 运行 `arche structure check`。
 4. 用 `arche comment list interaction --subtree --open` 读取审查评论；逐条修复后
-   用 `arche comment resolve <id> --conclusion "<修复说明>"` 写结论并 resolve。
+   用 `arche comment resolve <id> --conclusion "<修复说明>" --agent <你的 agent 名>` 写结论并 resolve（`--agent` 是必填参数，漏掉会被 clap 拒绝）。
 5. 再次运行 `arche check interaction --require-ui-mockups`，直到没有输出。
 6. 提交你的工作结论，说明覆盖了哪些元素、每个元素有哪些状态图。
