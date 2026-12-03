@@ -197,28 +197,30 @@ impl GitMergeRequestService {
         command: CreateGitMergeRequest,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let now = OffsetDateTime::now_utc();
-        if let Some(task_id) = command.task_id {
-            if let Some(existing) = self.repository.find_for_task(project_id, task_id).await? {
-                if existing.status == GitMergeRequestStatus::Open {
-                    if !self
-                        .repository
-                        .update_head(
-                            project_id,
-                            existing.id,
-                            command.base_commit.trim(),
-                            command.head_commit.trim(),
-                            now,
-                        )
-                        .await?
-                    {
-                        return Err(ServiceError::not_found("git merge request", existing.id));
-                    }
-                    self.repository
-                        .outdate_threads(project_id, existing.id, command.head_commit.trim())
-                        .await?;
-                    return self.get(project_id, existing.id).await;
-                }
+        if let Some(task_id) = command.task_id
+            && let Some(existing) = self.repository.find_for_task(project_id, task_id).await?
+            && existing.status == GitMergeRequestStatus::Open
+        {
+            // The open merge request of this task is the one this delivery belongs to, so
+            // its head moves to the new commit and the approval it no longer covers is
+            // cleared (in the same transaction, in both adapters).
+            if !self
+                .repository
+                .update_head(
+                    project_id,
+                    existing.id,
+                    command.base_commit.trim(),
+                    command.head_commit.trim(),
+                    now,
+                )
+                .await?
+            {
+                return Err(ServiceError::not_found("git merge request", existing.id));
             }
+            self.repository
+                .outdate_threads(project_id, existing.id, command.head_commit.trim())
+                .await?;
+            return self.get(project_id, existing.id).await;
         }
         let merge_request = GitMergeRequestDAO {
             id: Uuid::now_v7(),

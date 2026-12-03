@@ -84,7 +84,7 @@ impl InteractionReviewAgent {
         system: PromptTemplate,
         user: PromptTemplate,
     ) -> Result<Self, GraphError> {
-        let graph = Graph::builder(&format!("interaction-{}-review", kind.as_str()))
+        let graph = Graph::builder(format!("interaction-{}-review", kind.as_str()))
             .entry(PREPARE_NODE)
             .exit(DONE_EXIT)
             .exit(FAILED_EXIT)

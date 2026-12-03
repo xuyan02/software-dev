@@ -120,6 +120,9 @@ impl GitDelivery for GitDeliveryService {
 }
 
 impl GitDeliveryService {
+    // The open request's coordinates: the API base, the token, the repository it belongs
+    // to and the three branch/title values the provider names. One call site, one shape.
+    #[allow(clippy::too_many_arguments)]
     async fn github_pull_request(
         &self,
         api: &str,

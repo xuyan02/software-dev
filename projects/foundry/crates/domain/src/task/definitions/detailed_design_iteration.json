@@ -7,8 +7,7 @@
   "vars": {
     "done": {"type": "int", "display_name": "Completed detailed design tasks"},
     "failed": {"type": "int", "display_name": "Failed detailed design tasks"},
-    "no_work": {"type": "bool", "display_name": "No work"},
-    "outcome": {"type": "string", "display_name": "Outcome"}
+    "no_work": {"type": "bool", "display_name": "No work"}
   },
   "initial_stage": "dispatch",
   "stages": [
@@ -74,6 +73,9 @@
     },
     {
       "name": "verify",
+      "vars": {
+        "outcome": {"type": "string", "display_name": "Outcome"}
+      },
       "active_roles": ["verifier"],
       "operations": [
         {

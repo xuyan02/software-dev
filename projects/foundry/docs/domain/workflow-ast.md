@@ -237,12 +237,12 @@ count_children('iteration') >= 2
 ```
 
 - 语句：赋值 `x = expr`、`add expr to x`、`create_issue(...)`、`if`/`else`、块；空 action 合法。
-- 表达式：字面量、变量、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、布尔/比较/整数运算、括号。
+- 表达式：字面量、变量、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、`count_failed_children('workflow')`、布尔/比较/整数运算、括号。
 - 类型只有 `bool`、`string`、`int`、`actor_set`，以及只在 event 上下文出现的 `actor` 和 `string?`。
 - action 可以执行受控副作用（目前是 `create_issue`），但不能改变 task state/stage、不能完成任务；这些仍由 transition 和进入效果负责。
 - `on` 必须是纯 boolean 表达式，没有副作用。
-- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children` 和 `count_active_children` 是唯一的受控读取：Postgres 适配器直接在调用方事务里查询 `tasks` 表，不使用聚合快照；没有数据库的适配器（内存适配器、单元测试）使用其内存中的子任务。标题模板中的 `count_children` 在运行期同样优先按数据库计数。
-- `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”。两者都按 `parent_id` 和 workflow 精确匹配，不递归。
+- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children`、`count_active_children` 和 `count_failed_children` 是唯一的受控读取：Postgres 适配器直接在调用方事务里查询 `tasks` 表，不使用聚合快照；没有数据库的适配器（内存适配器、单元测试）使用其内存中的子任务。标题模板中的 `count_children` 在运行期同样优先按数据库计数。
+- `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”；`count_failed_children` 只统计 `failed`，用于判断“有没有子任务停在平台失败态、还等着 retry 或 abandon”。三者都按 `parent_id` 和 workflow 精确匹配，不递归。`failed` 不是终态，父任务在它存在时无法 `complete_task`，所以“本轮结束”的判据要用 `count_active_children(...) == 0 and count_failed_children(...) == 0`，而不是只看活跃子任务。
 - 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出或子任务查询失败。
 - 源文本上限 16 KiB，嵌套深度 32，语句数 1024。
 

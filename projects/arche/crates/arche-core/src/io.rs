@@ -3161,6 +3161,315 @@ impl TechnicalReturnValue {
     }
 }
 
+impl ObjectCodec for InteractionRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionRoot version {}", input.version());
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.system = input.object()?;
+        self.flow = input.object()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.object(self.system);
+        output.object(self.flow);
+        Ok(hash)
+    }
+}
+impl InteractionRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionRoot, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.hash(self.system);
+        object.hash(self.flow);
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionSystemRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionSystemRoot version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.systems = input.objects()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.systems);
+        Ok(hash)
+    }
+}
+impl InteractionSystemRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionSystemRoot, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.systems);
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlowRoot {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionFlowRoot version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.directories = input.objects()?;
+        self.flows = input.objects()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.directories);
+        output.objects(&self.flows);
+        Ok(hash)
+    }
+}
+impl InteractionFlowRoot {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowRoot, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.directories);
+        object.objects(&self.flows);
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlowDirectory {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!(
+                "unsupported InteractionFlowDirectory version {}",
+                input.version()
+            );
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.directories = input.objects()?;
+        self.flows = input.objects()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.objects(&self.directories);
+        output.objects(&self.flows);
+        Ok(hash)
+    }
+}
+impl InteractionFlowDirectory {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowDirectory, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.objects(&self.directories);
+        object.objects(&self.flows);
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionSystem {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionSystem version {}", input.version());
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.requirement_system = input.symbol()?;
+        self.medium = input.u8()?;
+        self.top_level = input.objects()?;
+        self.entry = input.symbol()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.symbol(self.requirement_system);
+        output.u8(self.medium);
+        output.objects(&self.top_level);
+        output.symbol(self.entry);
+        Ok(hash)
+    }
+}
+impl InteractionSystem {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionSystem, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.symbol(self.requirement_system);
+        object.u8(self.medium);
+        object.objects(&self.top_level);
+        object.symbol(self.entry);
+        object.finish()
+    }
+}
+
+fn write_texts(output: &mut dyn OutputObject, values: &[String]) {
+    output.u32(values.len() as u32);
+    for value in values {
+        output.text(value);
+    }
+}
+
+fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
+    // Every text carries at least its four-byte length prefix, so a count the
+    // record cannot hold is rejected before it becomes a capacity.
+    let len = input.bounded_count(4)?;
+    // Four bytes on the wire per element, 24 bytes in memory: see `read_topics`.
+    let mut values = Vec::new();
+    for _ in 0..len {
+        values.push(input.text()?);
+    }
+    Ok(values)
+}
+
+fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
+    object.u32(values.len() as u32);
+    for value in values {
+        object.text(value);
+    }
+}
+
+impl ObjectCodec for InteractionElement {
+    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
+        match input.version() {
+            1..=3 => {}
+            version => bail!("unsupported InteractionElement version {version}"),
+        }
+        let version = input.version();
+        self.common.qname = input.symbol()?;
+        self.common.name = input.symbol()?;
+        self.common.parent = input.symbol()?;
+        self.common.display_name = input.text()?;
+        self.common.position = input.text()?;
+        self.common.notes = read_texts(input)?;
+        self.common.children = input.objects()?;
+        if version == 3 {
+            self.common.ui_mockups = read_topics(input)?;
+        } else if version == 2 {
+            self.common.ui_mockups = legacy_topics(store, input.object()?)?;
+        }
+        let kind = InteractionElementKind::from_tag(input.u8()?)
+            .ok_or_else(|| anyhow::anyhow!("invalid InteractionElement kind tag"))?;
+        self.data = InteractionElementData::from_json(kind, &input.text()?)?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        if output.version() < 3 {
+            bail!(
+                "InteractionElement v{} is read-only; save it as v3",
+                output.version()
+            );
+        }
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.common.qname);
+        output.symbol(self.common.name);
+        output.symbol(self.common.parent);
+        output.text(&self.common.display_name);
+        output.text(&self.common.position);
+        write_texts(output, &self.common.notes);
+        output.objects(&self.common.children);
+        write_topics(output, &self.common.ui_mockups);
+        output.u8(self.data.kind().tag());
+        output.text(&self.data.to_json());
+        Ok(hash)
+    }
+}
+impl InteractionElement {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionElement, version);
+        object.symbol(self.common.qname);
+        object.symbol(self.common.name);
+        object.symbol(self.common.parent);
+        object.text(&self.common.display_name);
+        object.text(&self.common.position);
+        hash_texts(&mut object, &self.common.notes);
+        object.objects(&self.common.children);
+        if version >= 3 {
+            object.topics(&self.common.ui_mockups);
+        }
+        object.u8(self.data.kind().tag());
+        object.text(&self.data.to_json());
+        object.finish()
+    }
+}
+
+impl ObjectCodec for InteractionFlow {
+    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
+        if input.version() != 1 {
+            bail!("unsupported InteractionFlow version {}", input.version());
+        }
+        self.qname = input.symbol()?;
+        self.name = input.symbol()?;
+        self.parent = input.symbol()?;
+        self.function = input.symbol()?;
+        self.elements = input.objects()?;
+        self.description = input.text()?;
+        Ok(())
+    }
+    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        let hash = self.compute_object_hash(output.version());
+        output.symbol(self.qname);
+        output.symbol(self.name);
+        output.symbol(self.parent);
+        output.symbol(self.function);
+        output.objects(&self.elements);
+        output.text(&self.description);
+        Ok(hash)
+    }
+}
+impl InteractionFlow {
+    fn compute_object_hash(&self, version: u8) -> Hash32 {
+        let mut object = ObjectHasher::new(ObjectKind::InteractionFlow, version);
+        object.symbol(self.qname);
+        object.symbol(self.name);
+        object.symbol(self.parent);
+        object.symbol(self.function);
+        object.objects(&self.elements);
+        object.text(&self.description);
+        object.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3211,7 +3520,9 @@ mod tests {
             aa,
             ab,
         ] = zero_refs::<28>();
-        let _ = (n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab);
+        let _ = (
+            g, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, ab,
+        );
 
         let objects = vec![
             Object::TechnicalRoot(TechnicalRoot {
@@ -3859,314 +4170,5 @@ mod tests {
         assert_eq!(system.usage().items().len(), 1);
         assert_eq!(system.usage().items()[0].title(), "用法");
         assert_eq!(system.usage().items()[0].body().items(), ["用法段落。"]);
-    }
-}
-
-impl ObjectCodec for InteractionRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!("unsupported InteractionRoot version {}", input.version());
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.system = input.object()?;
-        self.flow = input.object()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.object(self.system);
-        output.object(self.flow);
-        Ok(hash)
-    }
-}
-impl InteractionRoot {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionRoot, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.hash(self.system);
-        object.hash(self.flow);
-        object.finish()
-    }
-}
-
-impl ObjectCodec for InteractionSystemRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!(
-                "unsupported InteractionSystemRoot version {}",
-                input.version()
-            );
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.systems = input.objects()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.objects(&self.systems);
-        Ok(hash)
-    }
-}
-impl InteractionSystemRoot {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionSystemRoot, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.objects(&self.systems);
-        object.finish()
-    }
-}
-
-impl ObjectCodec for InteractionFlowRoot {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!(
-                "unsupported InteractionFlowRoot version {}",
-                input.version()
-            );
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.directories = input.objects()?;
-        self.flows = input.objects()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.objects(&self.directories);
-        output.objects(&self.flows);
-        Ok(hash)
-    }
-}
-impl InteractionFlowRoot {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowRoot, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.objects(&self.directories);
-        object.objects(&self.flows);
-        object.finish()
-    }
-}
-
-impl ObjectCodec for InteractionFlowDirectory {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!(
-                "unsupported InteractionFlowDirectory version {}",
-                input.version()
-            );
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.directories = input.objects()?;
-        self.flows = input.objects()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.objects(&self.directories);
-        output.objects(&self.flows);
-        Ok(hash)
-    }
-}
-impl InteractionFlowDirectory {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionFlowDirectory, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.objects(&self.directories);
-        object.objects(&self.flows);
-        object.finish()
-    }
-}
-
-impl ObjectCodec for InteractionSystem {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!("unsupported InteractionSystem version {}", input.version());
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.requirement_system = input.symbol()?;
-        self.medium = input.u8()?;
-        self.top_level = input.objects()?;
-        self.entry = input.symbol()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.symbol(self.requirement_system);
-        output.u8(self.medium);
-        output.objects(&self.top_level);
-        output.symbol(self.entry);
-        Ok(hash)
-    }
-}
-impl InteractionSystem {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionSystem, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.symbol(self.requirement_system);
-        object.u8(self.medium);
-        object.objects(&self.top_level);
-        object.symbol(self.entry);
-        object.finish()
-    }
-}
-
-fn write_texts(output: &mut dyn OutputObject, values: &[String]) {
-    output.u32(values.len() as u32);
-    for value in values {
-        output.text(value);
-    }
-}
-
-fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
-    // Every text carries at least its four-byte length prefix, so a count the
-    // record cannot hold is rejected before it becomes a capacity.
-    let len = input.bounded_count(4)?;
-    // Four bytes on the wire per element, 24 bytes in memory: see `read_topics`.
-    let mut values = Vec::new();
-    for _ in 0..len {
-        values.push(input.text()?);
-    }
-    Ok(values)
-}
-
-fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
-    object.u32(values.len() as u32);
-    for value in values {
-        object.text(value);
-    }
-}
-
-impl ObjectCodec for InteractionElement {
-    fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
-        match input.version() {
-            1 | 2 | 3 => {}
-            version => bail!("unsupported InteractionElement version {version}"),
-        }
-        let version = input.version();
-        self.common.qname = input.symbol()?;
-        self.common.name = input.symbol()?;
-        self.common.parent = input.symbol()?;
-        self.common.display_name = input.text()?;
-        self.common.position = input.text()?;
-        self.common.notes = read_texts(input)?;
-        self.common.children = input.objects()?;
-        if version == 3 {
-            self.common.ui_mockups = read_topics(input)?;
-        } else if version == 2 {
-            self.common.ui_mockups = legacy_topics(store, input.object()?)?;
-        }
-        let kind = InteractionElementKind::from_tag(input.u8()?)
-            .ok_or_else(|| anyhow::anyhow!("invalid InteractionElement kind tag"))?;
-        self.data = InteractionElementData::from_json(kind, &input.text()?)?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 3 {
-            bail!(
-                "InteractionElement v{} is read-only; save it as v3",
-                output.version()
-            );
-        }
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.common.qname);
-        output.symbol(self.common.name);
-        output.symbol(self.common.parent);
-        output.text(&self.common.display_name);
-        output.text(&self.common.position);
-        write_texts(output, &self.common.notes);
-        output.objects(&self.common.children);
-        write_topics(output, &self.common.ui_mockups);
-        output.u8(self.data.kind().tag());
-        output.text(&self.data.to_json());
-        Ok(hash)
-    }
-}
-impl InteractionElement {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionElement, version);
-        object.symbol(self.common.qname);
-        object.symbol(self.common.name);
-        object.symbol(self.common.parent);
-        object.text(&self.common.display_name);
-        object.text(&self.common.position);
-        hash_texts(&mut object, &self.common.notes);
-        object.objects(&self.common.children);
-        if version >= 3 {
-            object.topics(&self.common.ui_mockups);
-        }
-        object.u8(self.data.kind().tag());
-        object.text(&self.data.to_json());
-        object.finish()
-    }
-}
-
-impl ObjectCodec for InteractionFlow {
-    fn load_into(&mut self, input: &mut dyn InputObject, _store: &dyn Store) -> Result<()> {
-        if input.version() != 1 {
-            bail!("unsupported InteractionFlow version {}", input.version());
-        }
-        self.qname = input.symbol()?;
-        self.name = input.symbol()?;
-        self.parent = input.symbol()?;
-        self.function = input.symbol()?;
-        self.elements = input.objects()?;
-        self.description = input.text()?;
-        Ok(())
-    }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let hash = self.compute_object_hash(output.version());
-        output.symbol(self.qname);
-        output.symbol(self.name);
-        output.symbol(self.parent);
-        output.symbol(self.function);
-        output.objects(&self.elements);
-        output.text(&self.description);
-        Ok(hash)
-    }
-}
-impl InteractionFlow {
-    fn compute_object_hash(&self, version: u8) -> Hash32 {
-        let mut object = ObjectHasher::new(ObjectKind::InteractionFlow, version);
-        object.symbol(self.qname);
-        object.symbol(self.name);
-        object.symbol(self.parent);
-        object.symbol(self.function);
-        object.objects(&self.elements);
-        object.text(&self.description);
-        object.finish()
     }
 }

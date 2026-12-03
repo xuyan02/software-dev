@@ -7264,7 +7264,7 @@ impl Repository {
         // each directory names its container with a single reference, so the walks over
         // the space would not terminate. Reachable from a pushed set alone - the record
         // structure says nothing about the shape the references make.
-        for (qname, _) in &directory_parents {
+        for qname in directory_parents.keys() {
             let mut seen = HashSet::new();
             let mut current = qname.clone();
             loop {
@@ -7436,7 +7436,7 @@ impl Repository {
                 PropertyValue::ObjectRefList(values) if !values.is_empty() => values
                     .as_slice()
                     .iter()
-                    .map(|value| Ok(self.resolve(self.read(*value)?.qname())?))
+                    .map(|value| self.resolve(self.read(*value)?.qname()))
                     .collect::<Result<Vec<String>>>()?
                     .join("、"),
                 _ => continue,

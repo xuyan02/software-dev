@@ -1426,9 +1426,9 @@ fn the_stdio_listing_answers_a_missing_branch_instead_of_failing() {
         .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
-        write!(stdin, "PAGELIST\tmain\t\n").unwrap();
-        write!(stdin, "PAGELIST\tnever-pushed\t\n").unwrap();
-        write!(stdin, "LIST never-pushed\n").unwrap();
+        writeln!(stdin, "PAGELIST\tmain\t").unwrap();
+        writeln!(stdin, "PAGELIST\tnever-pushed\t").unwrap();
+        writeln!(stdin, "LIST never-pushed").unwrap();
         stdin.flush().unwrap();
     }
     let output = child.wait_with_output().unwrap();

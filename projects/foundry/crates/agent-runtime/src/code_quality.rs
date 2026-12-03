@@ -140,7 +140,7 @@ pub async fn run_review(
         project_id: request.project_id.clone(),
     });
     let agent = Agent::new(
-        &format!("code-develop-{}", review_stage(level)),
+        format!("code-develop-{}", review_stage(level)),
         agent.graph,
         llm,
     );

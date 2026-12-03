@@ -111,14 +111,28 @@ impl TitleTemplate {
                 continue;
             }
             let count = if let Some(conn) = conn.as_deref_mut() {
-                sqlx::query_scalar(
-                    "select count(*) from tasks where parent_id = $1 and workflow = $2",
+                let stored: Vec<Uuid> = sqlx::query_scalar(
+                    "select id from tasks where parent_id = $1 and workflow = $2",
                 )
                 .bind(ctx.task_id)
                 .bind(workflow)
-                .fetch_one(&mut *conn)
+                .fetch_all(&mut *conn)
                 .await
-                .map_err(|error| TaskError::Workflow(error.to_string()))?
+                .map_err(|error| TaskError::Workflow(error.to_string()))?;
+                // Titles are rendered for the children one stage creates, and those rows
+                // are not in the table yet (`create_child` only adds them to the
+                // aggregate). Counting rows alone gave two children of one stage the same
+                // number, so `count_children('x') + 1` did not count. The in-memory
+                // children are the stored ones plus the ones this mutation created, so the
+                // union of ids is the exact number: an id is in one side or the other.
+                let mut ids: std::collections::BTreeSet<Uuid> = stored.into_iter().collect();
+                ids.extend(
+                    ctx.children
+                        .iter()
+                        .filter(|child| child.workflow.as_str() == workflow)
+                        .map(|child| child.task_id),
+                );
+                ids.len() as i64
             } else {
                 ctx.children
                     .iter()

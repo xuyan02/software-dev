@@ -59,6 +59,10 @@ impl PostgresStore {
             .await
     }
 
+    // The grade, its source and the evidence are one write; the flag says whether a
+    // lower grade may replace a higher one. Splitting them into a struct would move the
+    // same list to the two call sites.
+    #[allow(clippy::too_many_arguments)]
     async fn apply_project_quality(
         &self,
         project_id: Uuid,

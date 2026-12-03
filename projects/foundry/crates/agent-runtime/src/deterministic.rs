@@ -2103,6 +2103,10 @@ async fn test_verifier(
     .await
 }
 
+// The stage's shape: which children count, which pool to hand back to, what to open
+// next and whether a release is expected. Bundling them in a struct would only move
+// the same list to the call sites, one of which has to name every field anyway.
+#[allow(clippy::too_many_arguments)]
 async fn batch_verifier(
     tools: &ToolRegistry,
     context: &ToolContext,

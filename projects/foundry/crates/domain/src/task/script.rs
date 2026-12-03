@@ -178,6 +178,7 @@ pub const RESERVED: &[&str] = &[
     "active_actors",
     "count_children",
     "count_active_children",
+    "count_failed_children",
     "create_issue",
     "result",
 ];
@@ -216,6 +217,7 @@ enum TokenKind {
     ActiveActors,
     CountChildren,
     CountActiveChildren,
+    CountFailedChildren,
     CreateIssue,
     LParen,
     RParen,
@@ -311,6 +313,7 @@ fn lex(source: &str) -> Result<Vec<Token>, ScriptIssue> {
                 "active_actors" => TokenKind::ActiveActors,
                 "count_children" => TokenKind::CountChildren,
                 "count_active_children" => TokenKind::CountActiveChildren,
+                "count_failed_children" => TokenKind::CountFailedChildren,
                 "create_issue" => TokenKind::CreateIssue,
                 _ => TokenKind::Ident(text),
             };
@@ -474,6 +477,7 @@ enum ExpressionKind {
     ActiveActors(String),
     CountChildren(String),
     CountActiveChildren(String),
+    CountFailedChildren(String),
     Not(Box<Expression>),
     And(Box<Expression>, Box<Expression>),
     Or(Box<Expression>, Box<Expression>),
@@ -1072,11 +1076,15 @@ impl Parser {
                     column: token.column,
                 })
             }
-            TokenKind::ActiveActors | TokenKind::CountChildren | TokenKind::CountActiveChildren => {
+            TokenKind::ActiveActors
+            | TokenKind::CountChildren
+            | TokenKind::CountActiveChildren
+            | TokenKind::CountFailedChildren => {
                 let kind = match token.kind {
                     TokenKind::ActiveActors => 0,
                     TokenKind::CountChildren => 1,
                     TokenKind::CountActiveChildren => 2,
+                    TokenKind::CountFailedChildren => 3,
                     _ => unreachable!(),
                 };
                 self.next();
@@ -1096,7 +1104,8 @@ impl Parser {
                     kind: match kind {
                         0 => ExpressionKind::ActiveActors(argument_value),
                         1 => ExpressionKind::CountChildren(argument_value),
-                        _ => ExpressionKind::CountActiveChildren(argument_value),
+                        2 => ExpressionKind::CountActiveChildren(argument_value),
+                        _ => ExpressionKind::CountFailedChildren(argument_value),
                     },
                     line: token.line,
                     column: token.column,
@@ -1419,7 +1428,8 @@ impl<'a> Checker<'a> {
                 Some(Type::ActorSet)
             }
             ExpressionKind::CountChildren(workflow)
-            | ExpressionKind::CountActiveChildren(workflow) => {
+            | ExpressionKind::CountActiveChildren(workflow)
+            | ExpressionKind::CountFailedChildren(workflow) => {
                 if !(self.scope.known_workflow)(workflow) {
                     self.issues.push(ScriptIssue::new(
                         "script_unknown_workflow",
@@ -1881,10 +1891,13 @@ async fn evaluate(
         },
         ExpressionKind::ActiveActors(role) => Value::ActorSet((context.active_actors)(role)),
         ExpressionKind::CountChildren(workflow) => {
-            Value::Int(child_count(context, workflow, false).await?)
+            Value::Int(child_count(context, workflow, ChildFilter::All).await?)
         }
         ExpressionKind::CountActiveChildren(workflow) => {
-            Value::Int(child_count(context, workflow, true).await?)
+            Value::Int(child_count(context, workflow, ChildFilter::Active).await?)
+        }
+        ExpressionKind::CountFailedChildren(workflow) => {
+            Value::Int(child_count(context, workflow, ChildFilter::Failed).await?)
         }
         ExpressionKind::Not(operand) => {
             match Box::pin(evaluate(operand, variables, context)).await? {
@@ -1962,7 +1975,37 @@ async fn evaluate(
     })
 }
 
-/// Count the task's direct children of `workflow`.
+/// Which children [`child_count`] counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildFilter {
+    /// Every child of the workflow.
+    All,
+    /// Children still waiting or running.
+    Active,
+    /// Children that ended in the platform failure state and are waiting to be retried or
+    /// abandoned. They are not terminal, so a parent cannot complete while one exists.
+    Failed,
+}
+
+impl ChildFilter {
+    fn state_clause(self) -> &'static str {
+        match self {
+            ChildFilter::All => "",
+            ChildFilter::Active => " and state in ('pending', 'in_progress')",
+            ChildFilter::Failed => " and state = 'failed'",
+        }
+    }
+
+    fn accepts(self, state: TaskState) -> bool {
+        match self {
+            ChildFilter::All => true,
+            ChildFilter::Active => matches!(state, TaskState::Pending | TaskState::InProgress),
+            ChildFilter::Failed => matches!(state, TaskState::Failed),
+        }
+    }
+}
+
+/// Count the task's direct children of `workflow` that `filter` accepts.
 ///
 /// A database connection is authoritative: the count comes from the `tasks`
 /// table inside the caller's transaction and never from the aggregate snapshot.
@@ -1971,30 +2014,38 @@ async fn evaluate(
 async fn child_count(
     context: &mut RuntimeContext<'_>,
     workflow: &str,
-    active_only: bool,
+    filter: ChildFilter,
 ) -> Result<i64, RuntimeError> {
     if let Some(conn) = context.conn.as_deref_mut() {
-        let query = if active_only {
-            "select count(*) from tasks \
-             where parent_id = $1 and workflow = $2 and state in ('pending', 'in_progress')"
-        } else {
-            "select count(*) from tasks where parent_id = $1 and workflow = $2"
-        };
-        return sqlx::query_scalar(query)
+        let query = format!(
+            "select id from tasks where parent_id = $1 and workflow = $2{}",
+            filter.state_clause()
+        );
+        let stored: Vec<Uuid> = sqlx::query_scalar(&query)
             .bind(context.task_id)
             .bind(workflow)
-            .fetch_one(&mut *conn)
+            .fetch_all(&mut *conn)
             .await
-            .map_err(|error| RuntimeError::Internal(error.to_string()));
+            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+        // A child this mutation created is in the aggregate, not in the table: counting
+        // rows alone answered with the number from before the create, so a definition that
+        // creates children and then branches on the count took the branch for "no child
+        // yet" while the children were already there. The snapshot is the stored children
+        // plus the created ones, so the union of ids counts each child once.
+        let mut ids: BTreeSet<Uuid> = stored.into_iter().collect();
+        ids.extend(
+            context
+                .children
+                .iter()
+                .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child.state))
+                .map(|child| child.task_id),
+        );
+        return Ok(ids.len() as i64);
     }
     Ok(context
         .children
         .iter()
-        .filter(|child| {
-            child.workflow.as_str() == workflow
-                && (!active_only
-                    || matches!(child.state, TaskState::Pending | TaskState::InProgress))
-        })
+        .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child.state))
         .count() as i64)
 }
 

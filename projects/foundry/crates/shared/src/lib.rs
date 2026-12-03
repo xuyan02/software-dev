@@ -238,6 +238,8 @@ impl Config {
         Ok(())
     }
 
+    /// Resolve a configuration file that carries its own database URL.
+    #[cfg(test)]
     fn resolve(file: ConfigFile, config_file: Option<PathBuf>) -> Result<Self, ConfigError> {
         Self::resolve_with_database_url(file, config_file, None)
     }

@@ -20,18 +20,16 @@ pub fn migrate_source_branch_to_main(path: &Path) -> Result<bool, String> {
     if let Some(main) = repo
         .ref_hash("refs/heads/main")
         .map_err(|error| format!("read main branch: {error}"))?
+        && main != source
+        && !repo
+            .is_ancestor(main, source)
+            .map_err(|error| format!("compare source and main: {error}"))?
     {
-        if main != source
-            && !repo
-                .is_ancestor(main, source)
-                .map_err(|error| format!("compare source and main: {error}"))?
-        {
-            tracing::warn!(
-                path = %path.display(),
-                "main and source have diverged; keeping main and leaving source untouched"
-            );
-            return Ok(false);
-        }
+        tracing::warn!(
+            path = %path.display(),
+            "main and source have diverged; keeping main and leaving source untouched"
+        );
+        return Ok(false);
     }
     repo.set_ref("refs/heads/main", source)
         .map_err(|error| format!("move main to source: {error}"))?;

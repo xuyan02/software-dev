@@ -188,10 +188,14 @@ impl TriggerSchedule {
                 // both made the schedule arithmetic a place a caller's text could abort
                 // the request instead of being refused.
                 let minutes = i64::try_from(*minutes).map_err(|_| {
-                    TriggerError(vec![format!("interval of {minutes} minutes is out of range")])
+                    TriggerError(vec![format!(
+                        "interval of {minutes} minutes is out of range"
+                    )])
                 })?;
                 let seconds = minutes.checked_mul(60).ok_or_else(|| {
-                    TriggerError(vec![format!("interval of {minutes} minutes is out of range")])
+                    TriggerError(vec![format!(
+                        "interval of {minutes} minutes is out of range"
+                    )])
                 })?;
                 let duration = time::Duration::seconds(seconds);
                 Some(now.checked_add(duration).ok_or_else(|| {

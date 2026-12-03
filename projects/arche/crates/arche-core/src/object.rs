@@ -593,6 +593,12 @@ impl InteractionElementKind {
         }
     }
 
+    /// Look a kind up by the name it is written under.
+    ///
+    /// Not [`std::str::FromStr`]: the parse is not total, and every caller here already
+    /// holds an optional name (`InteractionElement` stores `kind` as a string), so `None`
+    /// is the answer they handle.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|kind| kind.as_str() == text)
     }

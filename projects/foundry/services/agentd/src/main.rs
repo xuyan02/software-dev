@@ -1597,18 +1597,13 @@ fn build_runtime(
             model,
             Arc::new(tools),
         ))
-    } else if definition.role == "interaction_design:designer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is an interaction designer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_interaction_design(
-            model,
-            Arc::new(tools),
-            shell,
-        ))
+    // The interaction designer and its definition/content/style reviewers used to be built
+    // here, after the quality stage above already claimed `interaction_design:designer`:
+    // the second `else if` could never be reached, and no workflow or platform template
+    // produces the three reviewer roles (`interaction_design.json` declares designer,
+    // l2..l5_reviewer, finalizer and merge_request_creator only). The quality path above is
+    // the one that runs; the old layer's branch is gone so the route table says what is
+    // reachable.
     } else if definition.role == "interaction_design:definition_reviewer" {
         let shell = shell.ok_or_else(|| {
             anyhow::anyhow!(

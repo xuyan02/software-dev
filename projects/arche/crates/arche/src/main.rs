@@ -3503,48 +3503,95 @@ fn interaction_element_kind(kind: &str) -> Option<&'static str> {
 
 /// Returns whether a data field belongs to a concrete interaction type.
 fn interaction_field_allowed(kind: &str, field: &str) -> bool {
-    match (kind, field) {
-        ("button" | "link" | "badge", "text") => true,
-        ("text", "content") => true,
-        ("progress", "label" | "value_description") => true,
-        ("chart", "chart_type" | "data_description" | "axes_description") => true,
-        ("divider", "orientation") => true,
-        ("text-input", "label" | "placeholder" | "required" | "default" | "validation") => true,
-        (
-            "number-input",
-            "label" | "placeholder" | "required" | "default" | "min" | "max" | "step"
-            | "validation",
-        ) => true,
-        ("password-input", "label" | "placeholder" | "required" | "validation") => true,
-        ("textarea", "label" | "placeholder" | "required" | "default" | "rows" | "validation") => {
-            true
-        }
-        (
-            "select" | "combobox",
-            "label" | "options_description" | "multiple" | "required" | "default" | "placeholder",
-        ) => true,
-        ("checkbox", "label" | "default" | "required") => true,
-        ("radio-group", "label" | "options_description" | "required" | "default") => true,
-        ("switch", "label" | "default") => true,
-        ("date-picker", "label" | "placeholder" | "format" | "required" | "validation") => true,
-        ("date-range-picker", "label" | "format" | "required" | "validation") => true,
-        ("time-picker", "label" | "placeholder" | "format" | "required" | "validation") => true,
-        ("slider", "label" | "min" | "max" | "step" | "default") => true,
-        ("file-upload", "label" | "accept" | "max_size" | "multiple" | "required") => true,
-        ("rich-text-editor", "label" | "placeholder" | "required" | "toolbar" | "validation") => {
-            true
-        }
-        ("code-editor", "label" | "language" | "required" | "validation") => true,
-        ("table", "columns" | "data_description" | "selection") => true,
-        ("list", "data_description" | "item_description" | "selection") => true,
-        ("tree", "data_description" | "node_description" | "selection") => true,
-        ("pagination", "page_size") => true,
-        ("dialog", "modal") => true,
-        ("tooltip", "anchor") => true,
-        ("command", "parameters") => true,
-        ("mode", "prompt_text" | "commands") => true,
-        _ => false,
-    }
+    // One table: a kind/field pair is allowed exactly when it is listed here.
+    matches!(
+        (kind, field),
+        ("button" | "link" | "badge", "text")
+            | ("text", "content")
+            | ("progress", "label" | "value_description")
+            | (
+                "chart",
+                "chart_type" | "data_description" | "axes_description"
+            )
+            | ("divider", "orientation")
+            | (
+                "text-input",
+                "label" | "placeholder" | "required" | "default" | "validation"
+            )
+            | (
+                "number-input",
+                "label"
+                    | "placeholder"
+                    | "required"
+                    | "default"
+                    | "min"
+                    | "max"
+                    | "step"
+                    | "validation"
+            )
+            | (
+                "password-input",
+                "label" | "placeholder" | "required" | "validation"
+            )
+            | (
+                "textarea",
+                "label" | "placeholder" | "required" | "default" | "rows" | "validation"
+            )
+            | (
+                "select" | "combobox",
+                "label"
+                    | "options_description"
+                    | "multiple"
+                    | "required"
+                    | "default"
+                    | "placeholder"
+            )
+            | ("checkbox", "label" | "default" | "required")
+            | (
+                "radio-group",
+                "label" | "options_description" | "required" | "default"
+            )
+            | ("switch", "label" | "default")
+            | (
+                "date-picker",
+                "label" | "placeholder" | "format" | "required" | "validation"
+            )
+            | (
+                "date-range-picker",
+                "label" | "format" | "required" | "validation"
+            )
+            | (
+                "time-picker",
+                "label" | "placeholder" | "format" | "required" | "validation"
+            )
+            | ("slider", "label" | "min" | "max" | "step" | "default")
+            | (
+                "file-upload",
+                "label" | "accept" | "max_size" | "multiple" | "required"
+            )
+            | (
+                "rich-text-editor",
+                "label" | "placeholder" | "required" | "toolbar" | "validation"
+            )
+            | (
+                "code-editor",
+                "label" | "language" | "required" | "validation"
+            )
+            | ("table", "columns" | "data_description" | "selection")
+            | (
+                "list",
+                "data_description" | "item_description" | "selection"
+            )
+            | (
+                "tree",
+                "data_description" | "node_description" | "selection"
+            )
+            | ("pagination", "page_size")
+            | ("dialog", "modal")
+            | ("tooltip", "anchor")
+            | ("command", "parameters")
+            | ("mode", "prompt_text" | "commands")
+    )
 }
 
 fn interaction_data_flags_present(fields: &ObjectFieldArgs) -> bool {

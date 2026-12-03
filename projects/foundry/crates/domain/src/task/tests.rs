@@ -2430,6 +2430,81 @@ fn daily_check_runs_every_audit_in_parallel_then_synthesizes() {
 }
 
 #[test]
+fn daily_check_waits_for_a_failed_audit_to_be_disposed_of() {
+    // A child in the platform failure state is not terminal, so the round cannot complete
+    // while it exists. Leaving the stage on `count_active_children == 0` sent the round to
+    // synthesis, where every `synthesized` answered `ChildrenNotCompleted` and the failure
+    // was never reported.
+    let workflow = builtin("daily_check");
+    let daily = task("daily_check", TaskState::Pending, None);
+    let task_id = daily.id;
+    let synthesizer = Uuid::now_v7();
+    let state = aggregate(
+        daily,
+        vec![actor(task_id, "synthesizer", synthesizer, true)],
+        vec![],
+        vec![],
+    );
+    let created = apply(&workflow, state, TaskEvent::Created, now()).unwrap();
+    let mut state = absorb(
+        aggregate(
+            task("daily_check", TaskState::Pending, Some("audits")),
+            vec![actor(task_id, "synthesizer", synthesizer, true)],
+            vec![],
+            vec![],
+        ),
+        created,
+    );
+    let children = state
+        .children
+        .iter()
+        .map(|child| (child.task_id, child.workflow.to_string()))
+        .collect::<Vec<_>>();
+    let (failed_id, failed_workflow) = children[0].clone();
+    for (child_id, child_workflow) in &children[1..] {
+        let (next, mutation) =
+            child_changed(&workflow, state, *child_id, child_workflow, "completed");
+        state = absorb(next, mutation);
+    }
+    if let Some(child) = state
+        .children
+        .iter_mut()
+        .find(|child| child.task_id == failed_id)
+    {
+        child.state = TaskState::Failed;
+    }
+    let mutation = apply(
+        &workflow,
+        state.clone(),
+        TaskEvent::ChildStateChanged {
+            child_id: failed_id,
+            child_workflow: WorkflowId::new(&failed_workflow),
+            child_state: TaskState::Failed,
+            result: None,
+        },
+        now(),
+    )
+    .unwrap();
+    state = absorb(state, mutation);
+    assert_eq!(
+        state.task.stage.as_deref(),
+        Some("audits"),
+        "the round left audits while an audit was still in the failure state"
+    );
+
+    let (next, mutation) =
+        child_changed(&workflow, state, failed_id, &failed_workflow, "abandoned");
+    state = absorb(next, mutation);
+    assert_eq!(state.task.stage.as_deref(), Some("synthesis"));
+    let synthesized = operation(&workflow, state, "synthesis:synthesized", synthesizer);
+    assert_eq!(synthesized.task.state, TaskState::Completed);
+    assert_eq!(
+        synthesized.task.result.as_ref().map(TaskResult::as_str),
+        Some("failed")
+    );
+}
+
+#[test]
 fn daily_check_fails_when_an_audit_is_abandoned() {
     let workflow = builtin("daily_check");
     let daily = task("daily_check", TaskState::Pending, None);

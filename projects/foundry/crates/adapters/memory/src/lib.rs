@@ -541,6 +541,9 @@ impl QualityRepository for InMemoryStore {
 }
 
 impl InMemoryStore {
+    // The grade, its source and the evidence are one write; the flag says whether a
+    // lower grade may replace a higher one, as in the Postgres adapter.
+    #[allow(clippy::too_many_arguments)]
     fn apply_quality(
         &self,
         project_id: Uuid,

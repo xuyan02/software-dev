@@ -869,10 +869,10 @@ fn attribute_value(
     value: String,
     elements: &[Element],
 ) -> String {
-    if name == "priority" {
-        if let Ok(priority) = value.parse::<u8>() {
-            return priority_display(priority);
-        }
+    if name == "priority"
+        && let Ok(priority) = value.parse::<u8>()
+    {
+        return priority_display(priority);
     }
     if name == "type"
         && matches!(object, Object::RequirementFunction(_))

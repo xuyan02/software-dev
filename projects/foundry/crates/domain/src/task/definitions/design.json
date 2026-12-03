@@ -121,7 +121,7 @@
         {"name": "cleaned", "display_name": "清理完成", "description": "design 临时分支已删除。", "roles": ["design_reviewer"], "action": "cleaned = true"}
       ],
       "transitions": [
-        {"on": "cleaned", "action": "result = 'approved'", "to": "ended"}
+        {"on": "cleaned", "action": "result = 'completed'", "to": "ended"}
       ]
     }
   ]

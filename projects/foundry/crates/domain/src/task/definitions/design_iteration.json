@@ -16,10 +16,6 @@
     "no_work": {
       "type": "bool",
       "display_name": "No work"
-    },
-    "outcome": {
-      "type": "string",
-      "display_name": "Outcome"
     }
   },
   "initial_stage": "dispatch",
@@ -87,6 +83,9 @@
     {
       "name": "verify",
       "active_roles": ["verifier"],
+      "vars": {
+        "outcome": {"type": "string", "display_name": "Outcome"}
+      },
       "operations": [
         {
           "name": "ready",

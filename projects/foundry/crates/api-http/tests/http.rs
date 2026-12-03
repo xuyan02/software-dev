@@ -3536,13 +3536,13 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
                 "sequential": true,
                 "tasks": [
                     {
-                        "workflow": "code_summary_group",
+                        "workflow": "cohesion_inspection",
                         "title": "Group 1",
                         "description": "处理 src/a.rs 的设计总结，目标为集成分支 design-consistency/root。",
                         "input": { "files": ["src/a.rs"], "target_branch": "design-consistency/root" }
                     },
                     {
-                        "workflow": "code_summary_group",
+                        "workflow": "cohesion_inspection",
                         "title": "Group 2",
                         "description": "处理 src/b.rs 的设计总结，目标为集成分支 design-consistency/root。",
                         "input": { "files": ["src/b.rs"], "target_branch": "design-consistency/root" }
@@ -3559,15 +3559,9 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
     assert_eq!(children[1]["dependencies"][0]["task_id"], children[0]["id"]);
     let child_id = children[0]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
 
-    // Process creation and bind the test administrator to the summarizer role.
+    // Process creation and bind the test administrator to the inspector role.
     harness.dispatcher.process(child_id, None).await.unwrap();
-    for role in [
-        "summarizer",
-        "style_reviewer",
-        "content_reviewer",
-        "merger",
-        "conflict_resolver",
-    ] {
+    for role in ["cohesion_inspector"] {
         harness
             .dispatcher
             .process(
@@ -3589,7 +3583,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
             &format!("/api/v1/tasks/{child_id}/operations"),
             Some(&harness.admin_token),
             None,
-            json!({ "operation": "summary:failed", "idempotency_key": "fail-1" }),
+            json!({ "operation": "inspect:failed", "idempotency_key": "fail-1" }),
         ),
     )
     .await;
@@ -3630,7 +3624,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
         ),
     )
     .await;
-    assert_eq!(retried["stage"], "summary");
+    assert_eq!(retried["stage"], "inspect");
     assert_eq!(retried["state"], "in_progress");
     assert_eq!(retried["input"]["files"][0], "src/a.rs");
 }
@@ -3659,7 +3653,7 @@ async fn abandons_a_failed_task() {
             None,
             json!({
                 "tasks": [{
-                    "workflow": "code_summary_group",
+                    "workflow": "cohesion_inspection",
                     "title": "Group",
                     "description": "处理 src/a.rs 的设计总结。",
                     "input": { "files": ["src/a.rs"] }
@@ -3670,13 +3664,7 @@ async fn abandons_a_failed_task() {
     .await;
     let child_id = children[0]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     harness.dispatcher.process(child_id, None).await.unwrap();
-    for role in [
-        "summarizer",
-        "style_reviewer",
-        "content_reviewer",
-        "merger",
-        "conflict_resolver",
-    ] {
+    for role in ["cohesion_inspector"] {
         harness
             .dispatcher
             .process(
@@ -3697,7 +3685,7 @@ async fn abandons_a_failed_task() {
             &format!("/api/v1/tasks/{child_id}/operations"),
             Some(&harness.admin_token),
             None,
-            json!({ "operation": "summary:failed", "idempotency_key": "fail-abandon" }),
+            json!({ "operation": "inspect:failed", "idempotency_key": "fail-abandon" }),
         ),
     )
     .await;

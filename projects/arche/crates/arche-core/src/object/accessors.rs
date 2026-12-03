@@ -866,6 +866,9 @@ impl Root {
     pub fn concept(&self) -> ObjectRef {
         ObjectRef(self.concept)
     }
+    pub fn interaction(&self) -> ObjectRef {
+        ObjectRef(self.interaction)
+    }
 }
 
 impl ProjectRoot {
