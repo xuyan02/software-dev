@@ -413,6 +413,58 @@ pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+/// Hold the lock on `path` for shared use, unless somebody holds it alone right now.
+///
+/// The counterpart of [`lock_file_shared`] for a caller that cannot wait: a lock that is held alone
+/// is a directory a removal is emptying, and a caller that queued behind it would be handed a
+/// directory that is no longer there.
+///
+/// Nothing is created and what is there is opened the way a reader opens it, because the callers
+/// take this lock on something they do not own and must not make: the directory a repository is in
+/// is the case it exists for (`crate::lifecycle::UseOfADirectory`), which a read-only checkout -
+/// the source of a local clone, a shared mirror - hands over unchanged. A path that is not there is
+/// nobody's, so there is nothing to hold either.
+pub(crate) fn try_lock_file_shared(path: &Path) -> Result<Option<FileLock>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open {}", path.display()));
+        }
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(FileLock { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {} for shared use", path.display()))
+        }
+    }
+}
+
+/// The exclusive side of [`try_lock_file_shared`]: the lock on `path`, unless anybody holds it.
+///
+/// What a removal takes over the directory it empties, so that every command using the directory
+/// is either done with it or never started: the shared side is what such a command holds
+/// ([`try_lock_file_shared`]), and no shared take is given while this one is held.
+pub(crate) fn try_lock_file_alone(path: &Path) -> Result<Option<FileLock>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open {}", path.display()));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+}
+
 /// A name published by its holder, and the lock that says the holder is still there.
 ///
 /// Every lease in this crate is one of these: the staging area of a transfer
@@ -431,6 +483,10 @@ pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
 #[derive(Debug)]
 pub struct Lease {
     path: PathBuf,
+    /// Whether the name at `path` is still this holder's to give back when it goes. False once
+    /// the directory the name is in was removed, where the name went with it and what is at that
+    /// path afterwards is somebody else's ([`Self::name_went_with_the_directory`]).
+    name_is_here: bool,
     /// The lock the name stands for. Dropped after the name, so no reader is handed a name
     /// whose lock has just been released.
     _lock: FileLock,
@@ -490,8 +546,22 @@ impl Lease {
     fn published(path: &Path, lock: FileLock) -> Self {
         Self {
             path: path.to_path_buf(),
+            name_is_here: true,
             _lock: lock,
         }
+    }
+
+    /// Give the lock up without removing the name: the name went with the directory it was in.
+    ///
+    /// A removal of the directory a name lives in takes the name with it, and what is at the same
+    /// path afterwards is a different name - one a build that made the directory again published,
+    /// with its own lock on it. Unlinking that path when this holder goes would take the new
+    /// holder's name away while it still holds it, and a name that is not there is a name nobody
+    /// publishes: the next taker would fill the directory the build is filling. So a holder whose
+    /// directory was removed gives up the lock alone, which is all it still has
+    /// (`crate::lifecycle::CloneLeftover::take_back`, `crate::lifecycle::Initialisation::drop`).
+    pub(crate) fn name_went_with_the_directory(mut self) {
+        self.name_is_here = false;
     }
 
     /// What the name at `path` says about the holder that published it, without keeping
@@ -566,8 +636,12 @@ impl Drop for Lease {
         // The name goes while the lock is still held - the field after this one - so no
         // reader is handed a name whose lock is being released. No taker can be publishing
         // the same name here: one only takes over a name whose holder is gone, and this
-        // holder is still there until after this removal.
-        let _ = fs::remove_file(&self.path);
+        // holder is still there until after this removal. A name that went with the directory it
+        // was in is not unlinked again: the path names somebody else's name now
+        // ([`Lease::name_went_with_the_directory`]).
+        if self.name_is_here {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

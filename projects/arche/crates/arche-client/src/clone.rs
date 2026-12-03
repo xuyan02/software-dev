@@ -36,6 +36,13 @@ use arche_core::repo::ARCHE_DIR;
 /// cannot be written - is taken back by that call's own claim, so there is nothing here
 /// to record for it: this guard only holds what a *finished* build left behind when a
 /// later step of the clone failed.
+///
+/// A finished build is a repository, so a command can be working in it by the time the
+/// clone fails - an `arche fetch`, an `arche status`, a rerun that read it as somebody's
+/// repository. The removal is taken under the directory's use alone
+/// ([`arche_core::take_back_a_build_nobody_is_using`]): what such a command is writing into
+/// is not this clone's to delete, and the directory is left for the rerun, which takes it
+/// back once the command is done.
 pub(crate) struct CloneCleanup {
     /// The `.arche` directory, once this clone is the one that made it.
     dir: Option<PathBuf>,
@@ -101,8 +108,12 @@ impl Drop for CloneCleanup {
         // in is left alone.
         if let Some(dir) = self.dir.take() {
             // The clone's own error is the one the caller reads: a directory that cannot
-            // be removed leaves what a failed clone left before this guard existed.
-            let _ = fs::remove_dir_all(&dir);
+            // be removed leaves what a failed clone left before this guard existed. The removal is
+            // taken under the directory's use ([`arche_core::take_back_a_build_nobody_is_using`]):
+            // a command that opened the repository this clone published works in it, and what it is
+            // writing into is not this failed clone's to delete - the directory stays, and the rerun
+            // the caller is told to make takes it back once that command is done.
+            let _ = arche_core::take_back_a_build_nobody_is_using(&dir);
         }
         if let Some(root) = self.root.take() {
             let _ = fs::remove_dir(&root);

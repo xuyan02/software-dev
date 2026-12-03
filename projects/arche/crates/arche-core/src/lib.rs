@@ -38,7 +38,7 @@ pub use function_type::{
 };
 pub use hash::{CommitHash, GitCommit, Hash32, ObjectHash, SymbolHash};
 pub use io::ObjectCodec;
-pub use lifecycle::{CloneLease, is_unfinished_initialisation};
+pub use lifecycle::{CloneLease, is_unfinished_initialisation, take_back_a_build_nobody_is_using};
 pub use object::{
     Concept, ConceptDirectory, DocumentCode, DocumentHtml, DocumentImage, DocumentList,
     DocumentMermaid, DocumentParagraphList, DocumentText, DocumentTopic, Object, ObjectKind,

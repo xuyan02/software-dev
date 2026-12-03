@@ -326,6 +326,15 @@ pub struct Repository {
     /// with `n` objects cost quadratic I/O and decoding. The cache lives in
     /// [`crate::snapshot`], next to the file format it validates against.
     snapshots: SnapshotCache,
+    /// The use of the `.arche` this value works in, held until the last clone of this value is
+    /// dropped.
+    ///
+    /// A command that opens a repository is a somebody in the evidence a clone's rerun reads before
+    /// it takes a directory back, and the two leases do not say so: this is what keeps a rerun from
+    /// emptying the directory a running command is working in
+    /// ([`crate::lifecycle::UseOfADirectory`]). Nothing a build makes has one - an initialisation
+    /// and a clone hold their own leases for as long as they build - so it is `None` there.
+    _use_of_the_directory: Option<Arc<crate::lifecycle::UseOfADirectory>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1160,6 +1169,7 @@ impl Repository {
             tmp,
             source_url: source_url.map(str::to_owned),
             remote_url: None,
+            _use_of_the_directory: None,
         })
     }
 
@@ -1268,6 +1278,12 @@ impl Repository {
     /// `init.lock`, so an initialisation that starts in this directory in between is refused that
     /// claim (`already exists`) instead of filling a `.arche` that is being emptied, and one that
     /// is filling it right now is answered `Ok(None)` here instead of losing what it built.
+    ///
+    /// The command using the repository is the third holder that answer has to cover, and it is one
+    /// no lease speaks for ([`crate::lifecycle::UseOfADirectory`]): a directory some command has
+    /// open is answered `Ok(None)` here as well - and so is one that a command opens while this
+    /// call is about to empty it, which is told to run again - because the repository a running
+    /// `arche fetch` is writing into is somebody's even though nobody is building it.
     pub fn clone_claiming(
         path: impl AsRef<Path>,
         source_url: Option<&str>,
@@ -1318,6 +1334,23 @@ impl Repository {
         if !dir.is_dir() {
             bail!("{} is not an Arche repository", root.display());
         }
+        // A command that opens a repository is a somebody, and the two leases say nothing about it:
+        // the claim is an initialisation's and the marker is a clone's, so without this the
+        // repository a running command is working in reads as a directory nobody has, and a rerun
+        // of a killed clone's `arche clone` takes it back - emptying the `.arche` under every
+        // command that had it open, both sides reporting success. The use is taken before anything
+        // is read and held for as long as this value lives (`lifecycle::UseOfADirectory`).
+        let Some(use_of_the_directory) = crate::lifecycle::UseOfADirectory::take(&dir)
+            .with_context(|| format!("use {}", dir.display()))?
+        else {
+            // A removal holds the directory at this moment: either it is a killed clone's leftover
+            // and is being emptied, or it is a directory one of those runs took back. Either way
+            // what is there now is not a repository this command may read.
+            bail!(
+                "{} is being taken back as the leftover of a clone that was killed; run the command again",
+                root.display()
+            );
+        };
         // An initialisation that was killed leaves the `.arche` it claimed but never
         // filled, and opening that as a repository reports a head that was never
         // written from every command - or reads the tables it never published as
@@ -1359,6 +1392,7 @@ impl Repository {
             tmp,
             source_url,
             remote_url,
+            _use_of_the_directory: Some(Arc::new(use_of_the_directory)),
         };
         repo.migrate_source_cache()?;
         repo.recover_ref_transaction()?;

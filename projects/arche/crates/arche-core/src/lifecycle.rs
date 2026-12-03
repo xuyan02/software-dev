@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::object::repo::{ARCHE_DIR, Repository};
-use crate::util::{FileLock, Lease, Take, take_lock_file};
+use crate::util::{
+    FileLock, Lease, Take, take_lock_file, try_lock_file_alone, try_lock_file_shared,
+};
 
 /// Name of the lease an initialisation holds on the `.arche` directory it claimed.
 ///
@@ -313,8 +315,14 @@ impl Drop for Initialisation {
         // initialisation takes over the directory while it is being taken back. A
         // claim the process is killed under never reaches this point at all: the
         // kernel releases the lease, and `claim` fills the directory again.
-        if !self.finished {
-            let _ = fs::remove_dir_all(&self.dir);
+        if !self.finished && fs::remove_dir_all(&self.dir).is_ok() {
+            // The claim's name went with the directory. Giving the lease up is releasing the
+            // lock, not unlinking the path again: a build that made the directory in the meantime
+            // published a claim of its own there, and unlinking the path would take that name away
+            // from a holder that still holds it ([`Lease::name_went_with_the_directory`]).
+            if let Some(lease) = self.lease.take() {
+                lease.name_went_with_the_directory();
+            }
         }
         // The lease is given up last, once the directory it protects is gone.
         self.lease = None;
@@ -436,6 +444,51 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
     lease.finish();
 }
 
+/// The use a command holds on a `.arche` directory while it works in it.
+///
+/// A command that opens a repository works in its `.arche` for as long as it runs, and neither of
+/// the two leases says so: the claim is an initialisation's and the marker is a clone's, so the
+/// repository a command is reading and writing is, in the evidence a rerun takes a directory back
+/// on ([`clone_leftover`]), a directory nobody has - and the removal that evidence is for deleted
+/// the `.arche` a running `arche fetch` was working in, with both sides reporting success. The user
+/// of a repository is a somebody, so the use is a lock, and it is the kind many holders share: two
+/// commands work in one repository at the same time.
+///
+/// It is a lock on the directory itself and not on a name inside it. A name would be published and
+/// collected like every other lease, in a directory whose whole subject here is its removal, and
+/// publishing one writes into a repository that a read-only checkout must still open - opening a
+/// repository reads `.arche` and writes nothing, which is the "shared mirror" the sweeps are best
+/// effort for. The directory's inode needs neither: taking it writes nothing, and the removal takes
+/// it with the directory, so a directory a build makes again is a different one that nobody uses
+/// yet.
+///
+/// Held shared by [`Repository::open`] for as long as the value that opened it lives, and alone for
+/// the length of a removal ([`CloneLeftover::take_back`]).
+#[derive(Debug)]
+pub(crate) struct UseOfADirectory {
+    /// The lock on the directory's own inode, held until this value is dropped.
+    _lock: FileLock,
+}
+
+impl UseOfADirectory {
+    /// Take the use of `dir` as one of its commands: shared, so every command that opens the
+    /// repository takes one and none of them keeps another out.
+    ///
+    /// `Ok(None)` is a removal holding the directory at this moment: the caller is told that the
+    /// directory it opened is going away instead of reading a repository that is being deleted
+    /// underneath it.
+    pub(crate) fn take(dir: &Path) -> Result<Option<Self>> {
+        Ok(try_lock_file_shared(dir)?.map(|lock| Self { _lock: lock }))
+    }
+
+    /// Take the use of `dir` away from every command for the length of a removal, unless one is
+    /// using it right now: the exclusive side, which no shared take is given while it is held.
+    /// `Ok(None)` is a directory a command is working in, and so one no removal may empty.
+    pub(crate) fn take_alone(dir: &Path) -> Result<Option<Self>> {
+        Ok(try_lock_file_alone(dir)?.map(|lock| Self { _lock: lock }))
+    }
+}
+
 /// The two names a directory a killed clone left carries, taken as one claim on that directory.
 ///
 /// The marker alone is not a claim on a directory: it says a clone was there, and it is free from
@@ -451,23 +504,44 @@ pub(crate) struct CloneLeftover {
     claim: Lease,
     /// The clone's marker, from the take that answered "no clone is filling this directory".
     marker: CloneLease,
+    /// The use of the directory, taken alone: a command that opened the repository in it is working
+    /// in it right now, and it is emptied under nobody ([`UseOfADirectory`]).
+    use_of_the_directory: UseOfADirectory,
 }
 
 impl CloneLeftover {
-    /// Take the directory back: the removal a caller asks [`clone_leftover`] for, with both names
+    /// Take the directory back: the removal a caller asks [`clone_leftover`] for, with all three
     /// held for as long as it takes.
     ///
-    /// The names go when this value is dropped, which is after the removal returns, so the
-    /// directory is nobody's for the whole of it: an initialisation or a clone that starts there
-    /// while it runs is refused by the take of a name this value holds ([`Take`]) instead of
-    /// filling, or emptying, a directory somebody is taking back.
+    /// Nothing is given back before the removal has returned, so the directory is nobody's for the
+    /// whole of it: an initialisation or a clone that starts there while it runs is refused by the
+    /// take of a name this value holds ([`Take`]) instead of filling, or emptying, a directory
+    /// somebody is taking back, and a command that opens the repository is refused the use of a
+    /// directory that is going away.
     pub(crate) fn take_back(self, dir: &Path) -> Result<()> {
-        let removed = fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()));
-        // Given back only once the removal has returned, and the marker before the claim: the
-        // directory is nobody's for the whole of it, and the name a new build of the directory is
-        // taken with is the last one to go.
-        drop((self.marker, self.claim));
-        removed
+        let Self {
+            claim,
+            marker,
+            use_of_the_directory,
+        } = self;
+        match fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display())) {
+            Ok(()) => {
+                // The names went with the directory, so what is at those paths now is what a build
+                // that made the directory again published there: unlinking one would take that
+                // name away from the holder that has it. The marker gives nothing back of its own
+                // when it is dropped, the claim is given up as a lock alone
+                // ([`Lease::name_went_with_the_directory`]), and the use is given up last - once
+                // there is nothing left that a command opening the directory a build makes next
+                // could be held out of.
+                claim.name_went_with_the_directory();
+                drop(marker);
+                drop(use_of_the_directory);
+                Ok(())
+            }
+            // Nothing was removed, so the directory the names are in is still there and they are
+            // given back the way every lease is: by dropping them.
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -475,8 +549,9 @@ impl CloneLeftover {
 ///
 /// `Ok(None)` is every other answer there is: no `.arche`, a directory nobody is cloning (no
 /// lease to take, and nothing written to find that out), a lease a clone is still holding, a
-/// marker that could not be asked about, a directory an initialisation is filling right now, and
-/// the lease of a clone that finished - which is a clone, not something a rerun may take back.
+/// marker that could not be asked about, a directory an initialisation is filling right now, a
+/// repository a command is working in ([`UseOfADirectory`]), and the lease of a clone that
+/// finished - which is a clone, not something a rerun may take back.
 ///
 /// The answer is about a clone, so it only holds while the marker does: a directory that
 /// was adopted after the kill - an `arche init` that filled it, a command that opened it
@@ -490,6 +565,12 @@ impl CloneLeftover {
 /// both are taken - and the second is the one an initialisation takes a directory with. A directory
 /// that `arche init` took over from a killed clone carries a free marker for as long as that build
 /// runs, which is why the marker on its own is not the answer this call hands over.
+///
+/// The directory's use is taken with them ([`UseOfADirectory`]): a command that opened the
+/// repository in it is a somebody the two names say nothing about, and it is exactly the caller
+/// whose `.arche` this removal would empty. Everything this call takes is taken only when it can
+/// all be taken: a name it took and could not keep is given back before it answers `Ok(None)`, so
+/// asking about a directory leaves the directory with what it had.
 pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     let marker_name = dir.join(CLONE_LEASE);
     if !dir.is_dir() || !marker_name.is_file() {
@@ -501,7 +582,15 @@ pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     if says_finished(&marker_name) {
         return Ok(None);
     }
-    // The marker first, because it is the take that can be given up: a marker taken and dropped is
+    // The directory's use, alone and first: a command that opened the repository in it is working
+    // in it right now, and a rerun that answered "leftover" about it would empty the repository
+    // that command is writing into ([`UseOfADirectory`]). Taken before any name is published, so
+    // an ask about a directory a command is using writes nothing into it - and held, with the two
+    // names, until the removal it is asked for has returned.
+    let Some(use_of_the_directory) = UseOfADirectory::take_alone(dir)? else {
+        return Ok(None);
+    };
+    // The marker next, because it is the take that can be given up: a marker taken and dropped is
     // the free marker this call found, while a claim taken and dropped takes its name with it - and
     // a directory a build was killed in before it published its tables is a claim only while that
     // name is there ([`occupancy`]).
@@ -520,14 +609,55 @@ pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
         // An initialisation is filling the directory right now - it took this clone's directory
         // over, marker and all - and a claim that could not be asked about is not a directory this
         // call may take back either.
-        Take::HeldByAnotherHolder | Take::CouldNotAsk => return Ok(None),
+        Take::HeldByAnotherHolder | Take::CouldNotAsk => {
+            // The marker was this call's and the directory is somebody else's, so it is given back
+            // the way the marker of a clone that ended is: an ask about a directory leaves nothing
+            // of its own in it. A marker left here would be a free marker in a directory a build is
+            // filling, which is the state the next rerun hands to a removal as a killed clone's
+            // leftover ([`forget_clone_leftover`] is the same going-back, done by the build).
+            marker.finish();
+            return Ok(None);
+        }
     };
-    Ok(Some(CloneLeftover { claim, marker }))
+    Ok(Some(CloneLeftover {
+        claim,
+        marker,
+        use_of_the_directory,
+    }))
 }
 
 /// Whether the marker at `path` names a clone that finished.
 fn says_finished(path: &Path) -> bool {
     fs::read(path).is_ok_and(|content| content == CLONE_FINISHED)
+}
+
+/// Take back the `.arche` a build made, unless a command is working in it.
+///
+/// What a clone that fails *after* its build succeeded removes: the repository it published is not
+/// the clone the caller asked for, and every error of the steps that follow the build asks the
+/// caller to run the clone again - which only works in a directory that holds no repository
+/// (`arche-client`'s `CloneCleanup`).
+///
+/// The removal is the directory's use alone ([`UseOfADirectory`]): a command that opened the
+/// repository this build published - an `arche fetch`, an `arche status`, a rerun reading it as
+/// somebody's repository - is working in it, and the repository it is writing into is not the
+/// failed build's to delete. `Ok(false)` is that answer: nothing was removed, the directory stays
+/// what it is, and the rerun that follows takes it back when the command is done
+/// ([`clone_leftover`]).
+///
+/// What a build that fails *inside* its own build leaves is not this call's: the claim it holds
+/// removes it ([`Initialisation::drop`]).
+pub fn take_back_a_build_nobody_is_using(dir: &Path) -> Result<bool> {
+    if !dir.is_dir() {
+        // Nothing to take back: the build never published a directory, or a removal that got there
+        // first took it.
+        return Ok(true);
+    }
+    let Some(_use_of_the_directory) = UseOfADirectory::take_alone(dir)? else {
+        return Ok(false);
+    };
+    fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -627,6 +757,10 @@ mod tests {
     /// directory is nobody else's while it is emptied: an initialisation that starts there in
     /// between is answered [`ClaimOfADirectory::HeldByAnotherInitialisation`], which is the answer
     /// the build filling it gives as well.
+    ///
+    /// An ask that is answered `Ok(None)` leaves nothing of its own in the directory: the marker it
+    /// took is given back, because a free marker left in a directory a build is filling is the
+    /// evidence the next rerun removes that build on.
     #[test]
     fn a_directory_an_initialisation_is_filling_is_not_a_leftover() {
         let temp = TempDir::new().unwrap();
@@ -644,14 +778,15 @@ mod tests {
             "the directory an initialisation is filling was handed to a clone as its leftover"
         );
         assert!(
-            marker.is_file(),
-            "the marker of a directory this call may not take back was taken away"
+            !marker.exists(),
+            "the marker an ask took was left in a directory this call may not take back"
         );
 
         // The claim goes the way a kill leaves it - free, with its name still there - and the
-        // marker says what it said before: the leftover the next clone asks about.
+        // marker is the one the kill left: the leftover the next clone asks about.
         drop(filling);
         fs::write(dir.join(INITIALISATION_LEASE), b"").unwrap();
+        fs::write(&marker, b"").unwrap();
         let leftover = clone_leftover(&dir)
             .unwrap()
             .expect("the leftover of a killed clone was not handed over");
@@ -683,6 +818,176 @@ mod tests {
                 ClaimOfADirectory::Taken(_)
             ),
             "the directory was not fillable once the leftover was given back"
+        );
+    }
+
+    /// The removal a takeover does takes the directory with the names it held, and what it gives up
+    /// afterwards is the lock alone: the paths it named are gone, and the directory a build makes
+    /// next is one it fills with a claim of its own - a `Lease` that unlinked its path when it went
+    /// would take that name away from the build that has it, and a claim nobody holds is a
+    /// directory the next taker fills next to that build.
+    #[test]
+    fn a_name_that_went_with_the_directory_is_not_unlinked_again() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(ARCHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let name = dir.join(INITIALISATION_LEASE);
+        let claim = Lease::take(&name, &dir.join("tmp"))
+            .unwrap()
+            .expect("the claim of a fresh directory was held");
+
+        // The removal this holder takes with it, and the build that made the directory again and
+        // published its own claim under the same name.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let made_again = Lease::take(&name, &dir.join("tmp"))
+            .unwrap()
+            .expect("the claim of the directory a build made again was held");
+
+        claim.name_went_with_the_directory();
+        assert!(
+            name.is_file(),
+            "the claim of a build that made the directory again was unlinked by the holder before it"
+        );
+        assert_eq!(
+            Lease::state(&name),
+            LeaseState::Held,
+            "the claim of the build that made the directory again was read as nobody's"
+        );
+        drop(made_again);
+        assert!(
+            !name.exists(),
+            "the claim of the build that made the directory again outlived it"
+        );
+    }
+
+    /// Taking a leftover back empties the directory - the repository a killed clone published, its
+    /// marker and the claim the takeover held - and leaves nothing behind that a build of the same
+    /// directory would be refused by: the very next initialisation fills it.
+    ///
+    /// The three names a takeover holds are given back only when the removal has returned, and the
+    /// case a removal *does* return is this one - the one the earlier tests did not walk, because
+    /// they drop the takeover instead of asking it to take the directory back.
+    #[test]
+    fn a_leftover_taken_back_removes_the_directory_and_leaves_nothing_holding_it() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let dir = root.join(ARCHE_DIR);
+        fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+
+        let leftover = clone_leftover(&dir)
+            .unwrap()
+            .expect("the leftover of a killed clone was not handed over");
+        leftover
+            .take_back(&dir)
+            .expect("the directory of a killed clone was not taken back");
+        assert!(
+            !dir.exists(),
+            "the `.arche` of a killed clone outlived the removal that took it back"
+        );
+        assert!(
+            matches!(
+                Initialisation::claim(root).unwrap(),
+                ClaimOfADirectory::Taken(_)
+            ),
+            "the directory a takeover removed was not fillable by the next initialisation"
+        );
+    }
+
+    /// A command working in a repository is a somebody: the marker a killed clone left says no
+    /// clone is filling the directory, and it is true - the directory is a repository a command
+    /// has open, and a rerun that took it back would empty the `.arche` that command is writing
+    /// into, with both sides reporting success.
+    #[test]
+    fn a_repository_a_command_is_using_is_never_taken_back() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let made = Repository::init(root).unwrap();
+        let head = made.head_commit().unwrap();
+        drop(made);
+        // The command: it takes the use of the directory for as long as it lives.
+        let using = Repository::open(root).unwrap();
+        let dir = root.join(ARCHE_DIR);
+        // The marker a kill left, standing for one the command's own adoption of the directory did
+        // not take down (that removal is best effort): what a rerun reads while the command works.
+        fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+
+        assert!(
+            clone_leftover(&dir).unwrap().is_none(),
+            "the repository a command is working in was handed to a rerun as its leftover"
+        );
+        assert!(
+            Repository::clone_claiming(root, None).unwrap().is_none(),
+            "a rerun took back the repository a command was working in"
+        );
+        assert_eq!(
+            using.head_commit().unwrap(),
+            head,
+            "the repository of a running command was emptied under it"
+        );
+    }
+
+    /// The other side of the same rule: a directory a takeover holds is not one a command may open.
+    /// It is being emptied, so a command that opened it would read a repository that is about to be
+    /// gone - and the answer says so instead of handing over what is left of it.
+    #[test]
+    fn a_directory_a_takeover_holds_is_not_opened_by_a_command() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let dir = root.join(ARCHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CLONE_LEASE), b"").unwrap();
+        let leftover = clone_leftover(&dir)
+            .unwrap()
+            .expect("the leftover of a killed clone was not handed over");
+
+        let error = Repository::open(root).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("being taken back"),
+            "a directory a takeover holds was opened, or refused for another reason: {error:#}"
+        );
+        assert!(
+            dir.join(CLONE_LEASE).is_file(),
+            "the refusal took the marker of the leftover it refused to open"
+        );
+        drop(leftover);
+    }
+
+    /// A build a command is working in is not taken back either: a clone that fails after its build
+    /// succeeded removes what it made ([`take_back_a_build_nobody_is_using`]), and the repository a
+    /// command has open is not the failed clone's to delete. `Ok(false)` is that answer - nothing is
+    /// removed, and the rerun the caller is told to make takes the directory back once the command is
+    /// done.
+    #[test]
+    fn a_build_a_command_is_using_is_not_taken_back() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let made = Repository::init(root).unwrap();
+        let head = made.head_commit().unwrap();
+        drop(made);
+        let using = Repository::open(root).unwrap();
+        let dir = root.join(ARCHE_DIR);
+
+        assert!(
+            !take_back_a_build_nobody_is_using(&dir).unwrap(),
+            "the repository of a running command was taken back by a failed build's cleanup"
+        );
+        assert_eq!(
+            using.head_commit().unwrap(),
+            head,
+            "the repository of a running command was emptied under it"
+        );
+
+        drop(using);
+        assert!(
+            take_back_a_build_nobody_is_using(&dir).unwrap(),
+            "a build no command is using was not taken back"
+        );
+        assert!(
+            !dir.exists(),
+            "the `.arche` of a failed clone outlived the removal that took it back"
         );
     }
 
@@ -1421,6 +1726,13 @@ mod tests {
     /// takeover one competitor reads is dropped with the observation that read it, so "the claim was
     /// held" and "the directory was handed over as a leftover" are two observations of one round
     /// ([`a_clone_reading_the_directory_as_its_leftover`]).
+    ///
+    /// A takeover takes the directory's use and the clone's marker before the claim
+    /// ([`clone_leftover`]), so one competitor can be refused by another before either of them asks
+    /// the claim. That answer is the one a held claim earns - nothing is handed over, and the claim
+    /// was held as this ask read it - which is why the ask reads the claim beside the answer: the
+    /// round's hold is what the reading is about, and the removal a broken rule would do is what the
+    /// answer would show.
     #[test]
     fn a_directory_being_filled_is_never_read_as_a_leftover() {
         let temp = TempDir::new().unwrap();
