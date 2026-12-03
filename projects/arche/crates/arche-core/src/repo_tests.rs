@@ -2499,6 +2499,41 @@ fn a_record_that_cannot_be_served_is_repaired_by_the_copy_a_transfer_brings() {
     drop(lease);
 }
 
+/// A pack is what this repository answers "held" and "served" out of by index alone, so a
+/// loose record whose content its name does not describe never enters one: the pass that
+/// writes the pack refuses the file, publishes nothing, and leaves the file where it is -
+/// "not served" is what makes a transfer carry it again, and the checked copy that arrives
+/// is what repairs it ([`Repository::serves_record`]).
+#[test]
+fn a_loose_record_its_name_does_not_describe_is_not_published_into_a_pack() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let hash = repo.find_by_qname("technical").unwrap();
+    let relative = relative_record("objects", hash.0);
+    // A killed writer, an interrupted copy or an older version leaves bytes on the name
+    // that are not the record there.
+    fs::write(repo.dir().join(&relative), b"DSO2\x01\x01 truncat").unwrap();
+    assert!(!repo.serves_record(PackKind::Object, hash.0).unwrap());
+
+    let error = repo.repack().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is not the record"),
+        "{error:#}"
+    );
+    assert!(
+        repo.dir().join(&relative).is_file(),
+        "the refused loose file was removed instead of left for a repair"
+    );
+    assert_eq!(
+        fs::read_dir(repo.dir().join("packs"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "a pack was published holding a record its name does not describe"
+    );
+    assert!(!repo.serves_record(PackKind::Object, hash.0).unwrap());
+}
+
 /// The record a client already has is carried by every push, and a transfer
 /// that brings the same bytes must not write them again - nor replace them.
 #[test]
@@ -2924,13 +2959,28 @@ fn publishing_an_arrived_set_does_not_replace_the_set_stored_under_its_name() {
     let repo = Repository::init(temp.path()).unwrap();
     let packs = repo.dir().join("packs");
     fs::create_dir_all(&packs).unwrap();
-    let record = |payload: &[u8]| PackRecord {
-        kind: PackKind::Object,
-        hash: Hash32::sha256(payload),
-        payload: payload.to_vec(),
+    // An object record is the magic, the version, the kind and the fields, and its name is
+    // the hash of the version, the kind and the fields - the payload a pack entry holds,
+    // without the magic. A loose file is published into a pack only under the name its
+    // content earns, so the sets this test moves in are records of the tree they stand in.
+    let loose_record = |fields: &[u8]| {
+        let mut loose = b"DSO2".to_vec();
+        loose.push(1);
+        loose.push(ObjectKind::TechnicalSystem.tag());
+        loose.extend_from_slice(fields);
+        loose
     };
-    let arriving = vec![record(b"arriving-set")];
-    let standing = vec![record(b"set-on-the-arriving-name")];
+    let record = |loose: &[u8]| PackRecord {
+        kind: PackKind::Object,
+        hash: crate::store::object_record_name(loose).unwrap().0,
+        payload: loose[4..].to_vec(),
+    };
+    let arriving_loose = vec![loose_record(b"arriving-set")];
+    let arriving = arriving_loose
+        .iter()
+        .map(|loose| record(loose))
+        .collect::<Vec<_>>();
+    let standing = vec![record(&loose_record(b"set-on-the-arriving-name"))];
     let arriving_name = crate::pack::record_set_name(&arriving);
     let standing_name = crate::pack::record_set_name(&standing);
     assert_ne!(arriving_name, standing_name);
@@ -2944,12 +2994,12 @@ fn publishing_an_arrived_set_does_not_replace_the_set_stored_under_its_name() {
     // The records a transfer moved in: loose object files, which is the shape every push,
     // fetch and clone leaves them in. Publishing them is what `pack_arrivals` does - the set
     // that arrived is written as a pack of its own, without reading the packs already here.
-    for record in &arriving {
+    for (record, loose) in arriving.iter().zip(&arriving_loose) {
         let path = repo
             .dir()
             .join(crate::listing::relative_record("objects", record.hash));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, [b"DSO2".as_slice(), &record.payload].concat()).unwrap();
+        fs::write(&path, loose).unwrap();
     }
     repo.pack_arrivals().unwrap();
 

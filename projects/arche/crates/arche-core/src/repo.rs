@@ -298,7 +298,15 @@ struct InteractionSkeleton {
 type RecordPlaces = HashMap<(PackKind, Hash32), crate::pack::RecordPlace>;
 
 pub const ARCHE_DIR: &str = ".arche";
-const MAIN_REF: &str = "refs/heads/main";
+
+/// The branch a repository is bootstrapped on: `refs/heads/{DEFAULT_BRANCH}` is what
+/// [`Repository::init`] points `HEAD` at, and what the server protects by default.
+///
+/// It is named here as well because it is the answer to a question that is asked outside
+/// this crate: a clone that is not told which branch to build around builds around this one
+/// when the other end has it.
+pub const DEFAULT_BRANCH: &str = "main";
+
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -7349,7 +7357,8 @@ impl Repository {
         }
         write_atomic(&self.dir.join("config"), config.as_bytes(), &self.tmp)
             .with_context(|| "write Arche config")?;
-        write_head_file(&self.dir, &format!("ref: {MAIN_REF}\n")).with_context(|| "write HEAD")?;
+        write_head_file(&self.dir, &format!("ref: refs/heads/{DEFAULT_BRANCH}\n"))
+            .with_context(|| "write HEAD")?;
 
         let technical_name = self.intern("technical")?;
         let requirements_name = self.intern("requirement")?;

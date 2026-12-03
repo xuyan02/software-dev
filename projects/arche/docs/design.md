@@ -1480,6 +1480,15 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
   「`(kind, hash)` → 这条记录的字节在哪里」（`pack::RecordPlace`），重写时按那个位置逐条抄进新 pack
   （`pack::PackWriter`，与 `pack::write_in_format` 同一条思路），可达集与垃圾集只用 `(kind, hash)`
   计算、从不碰 payload。一次合并或回收占用的内存因此是「记录集的索引 + 一条记录」，与仓库规模无关；
+- 「pack 里的记录都是它名字所说的那份记录」这条不变量由**写 pack 的那一步**负责，而不是由读端在
+  每次回答「有」时重新校验：`PackWriter::copy` 从 loose 文件抄一条记录时按名字校验内容
+  （`store::check_record_content`，校验的正是写进 pack 的那些字节），不一致就整次 pass 失败并把这个
+  文件原样留在 loose 里——它读不出来（`store::serves_the_record` 答「不提供」），所以下一次传输会
+  带上已校验的拷贝把它修好，这与 `adopt_record` / `publish_incoming` 的判据是同一个。否则
+  (`store::serves_the_record` / `store::holds_the_record` 的 pack 分支只凭索引回答，`pack::check_file`
+  只看容器形状）一条名字与内容不符的 loose 记录会被搬进 pack、原文件随之删除，此后被答成「本仓库能
+  提供」：fetch 跳过对端那份正确副本、本地写的修复路径永远走不到、而 `gc` 以 commits 为根不会收它，
+  坏字节就这样留在 pack 里；
 - 一个仓库最多保留 `MAX_PACKS`（32）个 pack：每次合并都要重写整份记录集，所以每 32 次传输才做一次，
   一次 push 平摊下来的写代价约是它自己的差量，查找也只多几次索引二分；
 - push、clone、fetch 成功后自动把新到的 records 发布成 pack（`pack_arrivals`）；失败只记录日志，
@@ -1623,8 +1632,20 @@ PUT  /<repo>/refs
 GET  /<repo>/files
 GET  /<repo>/files/<relative>
 PUT  /<repo>/files/<relative>
+POST /<repo>/push-session
 POST /<repo>/push
 ```
+
+逐条上传的 push（`PUT /<repo>/files/<relative>?push=<id>`）先把记录放进一个 staging 区，
+再由 `PUT /<repo>/refs?push=<id>` 发布。这个 id 是**服务端命名**的：`POST /<repo>/push-session`
+开一个会话，它的区域按 `incoming/` 的名字与租约规则由服务端取（`PushSession`，前缀 `push-`），
+应答体就是这个名字，此后同一上传的每个请求都带着它。客户端自选名字不行——没有任何东西能区分
+「两个客户端选了同一个名字」和「一个客户端发了两次」，两者会落进同一个会话：一个区域装着两个
+上传的记录，先到的 `PUT refs` 会把另一个还在写的记录一起发布，而它剩下那些记录随后落到一个已被
+那次发布放弃的区域里，`arche push` 于是以「commit 不在本仓库」失败，原因在错误里看不出来。所以
+`PUT files?push=<服务端没开过的名字>` 与 `PUT refs?push=<同一个名字>` 都回 `400`（`no push
+session`），而不是按请求带来的名字新开一个会话。会话名与区域名是同一个名字，两者都只由服务端给出，
+客户端只把它原样带回来。
 
 `/<repo>` 这一段是仓库名，`POST /repos?name=` 写下的名字与请求路径里的名字按同一条规则判
 （`validate_repository_name`）：路径段先按 `decode_query_value` 解码再判，所以带空格、`?`、`#` 或
@@ -1851,6 +1872,14 @@ clone 的认领、任何命令 `open` 仓库都会清掉一个没人持有的 `c
 的分支，与传输分支同一条规则），否则同一个 clone 的两种传输会对「远端有哪些分支」给出不同答案：
 一个远端确实有的分支在本地 clone 里既没有本地分支也没有 remote-tracking ref，`arche checkout` 会
 说它不存在，而准备阶段正是靠这条 ref 判断远端有没有该分支。
+不带 `--branch` 的 clone 建在远端的 `main` 上：传输的 ref 清单只是一个名字集合，没有「远端当前
+在哪个分支」这一项，所以「清单里的第一个」就是「字典序最小的名字」，而 `code/<task-id>` 排在
+`main` 前面——一份全新的 Foundry 仓库（`main` 加每个任务一条分支）会被切到某个任务的分支上，
+`arche status` 报的是它，随后的 `arche push` 推的也是它（push 只推当前分支），本该进 `main`
+的提交因此移动了别人的任务分支。`main` 是 `arche init` 建仓用的分支（`DEFAULT_BRANCH`）、也是
+服务端默认保护的集合，所以远端有它时就是答案；远端分支全都不叫 `main` 时仍可 clone，退化成清单
+给出的第一个名字。本地路径的分支直接读远端仓库的 `HEAD`（`Repository::current_branch`），它和
+远端仓库自己的答案一致。
 
 留在原处的每一条 ref 都由「拿它做决定」的调用方在决定之前补齐，而不是留给后来读它的人：
 `arche fetch` 承诺的就是它读到的那份 ref 清单——`agent-runtime` 的准备阶段正是靠

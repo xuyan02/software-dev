@@ -5,10 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use arche_core::CommitHash;
 use arche_core::Repository;
 use arche_core::pack::PackKind;
 use arche_core::protocol::{read_ref_file, validate_branch_name};
-use arche_core::repo::ARCHE_DIR;
+use arche_core::repo::{ARCHE_DIR, DEFAULT_BRANCH};
 
 /// The directory a clone creates, while the clone may still fail.
 ///
@@ -177,7 +178,7 @@ pub fn clone_from(
         let branches = repo.remote_branches()?;
         let wanted = match branch {
             Some(branch) => branches.iter().find(|(name, _)| name == branch),
-            None => branches.first(),
+            None => branch_to_build_around(&branches),
         };
         let Some((branch, hash)) = wanted.map(|(name, hash)| (name.clone(), *hash)) else {
             match branch {
@@ -258,7 +259,7 @@ pub fn clone_from(
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
     repo.import_comments(&remote.export_comments()?, true)?;
-    if branch != "main" {
+    if branch != DEFAULT_BRANCH {
         repo.set_head(&branch)?;
     }
     repo.adopt_commit(remote_head)?;
@@ -278,3 +279,22 @@ use crate::transport::http::http_fetch;
 use crate::transport::is_http;
 use crate::transport::is_ssh;
 use crate::transport::ssh::ssh_fetch;
+
+/// The branch a clone that was not told one is built around.
+///
+/// A transport names the branches the remote has and nothing about which of them the remote
+/// itself is on: a ref listing is a set of names, so "the first branch" is "the first name",
+/// and `code/<task-id>` sorts before `main`. A fresh clone of a repository shaped that way -
+/// `main` and one branch per task - would then land on a task's branch, and the `arche push`
+/// after it pushes the branch a workspace is on ([`crate::push`]), so the commit a user meant
+/// for `main` would move somebody else's branch. [`DEFAULT_BRANCH`] is the branch `arche
+/// init` bootstraps and the one a server protects by default, so it is the answer whenever
+/// the remote has it; a remote whose branches are all named otherwise is still clonable, and
+/// the fallback is the first name its listing gives. A remote on a path is read directly
+/// instead: its `HEAD` says which branch it is on ([`Repository::current_branch`]).
+fn branch_to_build_around(branches: &[(String, CommitHash)]) -> Option<&(String, CommitHash)> {
+    branches
+        .iter()
+        .find(|(name, _)| name == DEFAULT_BRANCH)
+        .or_else(|| branches.first())
+}

@@ -353,12 +353,31 @@ impl<W: Write> PackWriter<W> {
 
     /// Write the record `kind`/`hash`, read from `place`.
     ///
-    /// What the place names is checked as it is copied: a pack entry's header has to be the
-    /// record the set holds there, or the pack would store one record under another's name.
+    /// What the place names is checked as it is copied, and the check is what a pack is
+    /// trusted on: every reader answers "this repository holds that name" out of the pack's
+    /// index alone ([`contains`], which is what `store::serves_the_record` and its
+    /// "the bytes are already in hand" form `store::holds_the_record` ask), so a pack may
+    /// store a record only under the name its content earns. A packed record is
+    /// checked against the index entry that names it, and a loose one against its own
+    /// content - the bytes written into the pack are the bytes that were checked.
+    ///
+    /// A loose file is the case this matters for: it is written under its final name, so a
+    /// writer killed halfway, a copy interrupted and a file an older version wrote all leave
+    /// bytes on a name that are not the record there. Such a file is refused here rather
+    /// than published into a pack, and the refusal leaves it where it is: answering "not
+    /// served" is what makes a transfer carry it again, and the checked copy a transfer
+    /// brings is what repairs it.
     pub fn copy(&mut self, kind: PackKind, hash: Hash32, place: &RecordPlace) -> Result<()> {
         match place {
             RecordPlace::Loose { path, skip } => {
                 let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                crate::store::check_record_content(kind, hash, &bytes).with_context(|| {
+                    format!(
+                        "{} is not the record {} stands for, so it is not published into a pack",
+                        path.display(),
+                        hash.to_hex()
+                    )
+                })?;
                 let payload = bytes.get(*skip..).with_context(|| {
                     format!("{} does not hold a record payload", path.display())
                 })?;

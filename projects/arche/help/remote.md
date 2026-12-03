@@ -6,6 +6,8 @@
   arche clone <url> <dir> --branch <name>
   arche clone <url> <dir> --source <git-url>   # 覆盖远程记录的源码地址
   clone 自动继承远程仓库记录的 source 地址；一般不需要 --source。
+  不带 --branch 时 clone 建在远端的 main 上（远端没有 main 时用其分支清单里的第一个名字，
+  所以分支名不叫 main 的远端仍可 clone）；本地路径远端读的是它自己的 HEAD。
   arche push
   arche push --force
   arche fetch

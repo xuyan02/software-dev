@@ -113,6 +113,16 @@ fn request_with(
         .unwrap_or(0)
 }
 
+/// Open a push session the way a client does: the server names the session, and every later
+/// request of that upload carries the name it answered. A client cannot bring the name
+/// itself, because two uploads that picked the same one would stage into one area and
+/// publish each other's records, so the id comes back here and is used from then on.
+fn push_session(address: SocketAddr) -> String {
+    let (status, body) = request_with_body(address, "POST", "/project/push-session", b"");
+    assert_eq!(status, 200, "the server did not open a push session");
+    String::from_utf8(body).expect("a session name is text")
+}
+
 /// A ref update that moves a protected branch is refused unless the request carries the
 /// admin token - and the refusal is the same rule a stdio session is judged by, because
 /// both transports reach it through the shared push commit.
@@ -189,6 +199,51 @@ fn refuses_a_record_written_outside_a_push_session() {
     );
 }
 
+/// A session belongs to one upload, and the server names it: a request that brings a name of
+/// its own has no area here. Two clients that picked one name would otherwise be one session -
+/// one staging area holding both their records, and the first `PUT refs` publishing what the
+/// other was still writing while its remaining records went to an area that request had
+/// already given up.
+#[test]
+fn a_push_session_is_named_by_the_server_and_not_by_the_request() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    Repository::init(&server_repo).unwrap();
+    let address = serve(&root);
+
+    let text = "a symbol";
+    let hash = SymbolHash::of(text).to_hex();
+    let relative = format!("symbols/{}/{}/{}", &hash[..2], &hash[2..4], hash);
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/files/{relative}?push=session-1"),
+        text.as_bytes(),
+    );
+    assert_eq!(
+        status, 400,
+        "a session the server never opened was staged into"
+    );
+
+    // The refs request is refused the same way: nothing of that name staged anything, so
+    // there is nothing to publish.
+    let status = request(address, "PUT", "/project/refs?push=session-1", b"");
+    assert_eq!(
+        status, 400,
+        "a name the server never answered was published"
+    );
+
+    let after = Repository::open(&server_repo).unwrap();
+    assert!(
+        !after.dir().join(&relative).exists(),
+        "a record a refused request staged landed in the record tree"
+    );
+    let left = fs::read_dir(after.dir().join("incoming"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "a refused request left a staging area behind");
+}
+
 /// The per-file half of a push: the records wait in the session's staging area
 /// until the refs request publishes them, so nothing is in the record trees that
 /// a collection pass could collect while the client is still uploading.
@@ -224,11 +279,12 @@ fn a_push_session_publishes_its_records_with_the_refs() {
         .collect::<Vec<_>>();
     assert!(!records.is_empty());
 
+    let session = push_session(address);
     for (relative, bytes) in &records {
         let status = request(
             address,
             "PUT",
-            &format!("/project/files/{relative}?push=session-1"),
+            &format!("/project/files/{relative}?push={session}"),
             bytes,
         );
         assert_eq!(status, 200, "{relative}");
@@ -246,7 +302,7 @@ fn a_push_session_publishes_its_records_with_the_refs() {
     let status = request(
         address,
         "PUT",
-        "/project/refs?push=session-1",
+        &format!("/project/refs?push={session}"),
         body.as_bytes(),
     );
     assert_eq!(status, 200, "the refs request failed");
@@ -262,6 +318,45 @@ fn a_push_session_publishes_its_records_with_the_refs() {
         pushed.read(*object).unwrap();
     }
     assert_eq!(pushed.head_commit().unwrap(), head);
+}
+
+/// A clone that is not told a branch is built around the remote's `main`, and not around the
+/// first name the remote's ref listing gives: `code/<task-id>` sorts before `main`, and a
+/// repository shaped that way - `main` plus one branch per task - is exactly what a Foundry
+/// project repository is. A clone that landed on a task's branch would report it in `arche
+/// status`, and the `arche push` that follows pushes the branch a workspace is on, so a
+/// commit meant for `main` would move that task's branch instead.
+#[test]
+fn a_clone_without_a_branch_is_built_around_the_remotes_main() {
+    let root = TempDir::new().unwrap();
+    let server_repo = root.path().join("project");
+    let repo = Repository::init(&server_repo).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("init", true).unwrap();
+    let main = repo.ref_hash("refs/heads/main").unwrap().unwrap();
+    // A branch of one task, whose name is the one a ref listing sorts first.
+    repo.set_ref("refs/heads/code/task", main).unwrap();
+    drop(repo);
+    let address = serve(&root);
+    let url = format!("http://{address}/project");
+
+    let cloned = TempDir::new().unwrap();
+    let clone = arche_client::clone_from(&url, cloned.path(), None).unwrap();
+    assert_eq!(
+        clone.current_branch().unwrap(),
+        "main",
+        "the clone was built around a branch the remote sorts first, not around its main"
+    );
+    assert_eq!(clone.head_commit().unwrap(), main);
+    assert!(
+        clone
+            .remote_branches()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "code/task"),
+        "the clone does not name the remote's other branch"
+    );
 }
 
 /// A push publishes a branch and says so here: `refs/remotes/origin/<branch>` is what
@@ -334,13 +429,14 @@ fn a_ref_naming_an_upload_that_never_arrived_is_refused() {
     // A symbol is stored under the hash of its text, so the uploaded record is
     // named after the bytes it carries: the push publishes it, and the ref that
     // follows is what this test is about.
+    let session = push_session(address);
     let text = "a symbol";
     let hash = SymbolHash::of(text).to_hex();
     let relative = format!("symbols/{}/{}/{}", &hash[..2], &hash[2..4], hash);
     let status = request(
         address,
         "PUT",
-        &format!("/project/files/{relative}?push=session-1"),
+        &format!("/project/files/{relative}?push={session}"),
         text.as_bytes(),
     );
     assert_eq!(status, 200);
@@ -351,7 +447,7 @@ fn a_ref_naming_an_upload_that_never_arrived_is_refused() {
     let status = request(
         address,
         "PUT",
-        "/project/refs?push=session-1",
+        &format!("/project/refs?push={session}"),
         body.as_bytes(),
     );
     assert_eq!(status, 409, "the server moved a ref to a missing commit");
@@ -383,16 +479,22 @@ fn a_pushed_record_whose_content_its_name_does_not_describe_is_refused() {
     let relative = format!("objects/{}/{}/{}", &hex[..2], &hex[2..4], hex);
     let good = server.record_bytes(&relative).unwrap().unwrap();
 
+    let session = push_session(address);
     let status = request(
         address,
         "PUT",
-        &format!("/project/files/{relative}?push=session-1"),
+        &format!("/project/files/{relative}?push={session}"),
         b"DSO2\x01\x00 not this object",
     );
     assert_eq!(status, 200);
 
     // An empty refs request publishes what the session staged.
-    let status = request(address, "PUT", "/project/refs?push=session-1", b"");
+    let status = request(
+        address,
+        "PUT",
+        &format!("/project/refs?push={session}"),
+        b"",
+    );
     assert_eq!(
         status, 409,
         "a record that is not what its name says was published"

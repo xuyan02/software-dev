@@ -614,10 +614,13 @@ pub(crate) fn route(
                     // The session is taken out of the registry before anything is
                     // decided about the request, so the area it staged into is
                     // given up whether this request publishes it or refuses it. A
-                    // refusal below drops the session with the same effect.
+                    // refusal below drops the session with the same effect - and a
+                    // name this server did not open is refused here, before any of
+                    // the refs are judged: the records it staged are not in an area
+                    // this server holds, so there would be nothing to publish.
                     let session = match push_id(&request.path) {
                         Some(name) => match context.sessions.take(&repo, &name) {
-                            Ok(session) => session,
+                            Ok(session) => Some(session),
                             Err(error) => {
                                 return Ok(("400 Bad Request", format!("{error:#}").into_bytes()));
                             }
@@ -649,6 +652,21 @@ pub(crate) fn route(
                         Push::new(session, updates, "HTTP ref push", context.policy(admin))
                             .commit(&repo),
                     ))
+                }
+                ("POST", "push-session") => {
+                    // The records of a push that arrives one at a time wait in a staging
+                    // area until the refs request publishes them, and that area belongs to
+                    // one upload: two clients that stage into one area publish each other's
+                    // records, and one of them loses the records it is still sending. A name
+                    // a client picks cannot keep them apart, because nothing tells two
+                    // clients that picked the same name from one client sending twice - so
+                    // the session is opened here, its area is named and leased by the
+                    // server, and this answer carries the name every later request of that
+                    // upload is addressed by.
+                    match context.sessions.open(&repo) {
+                        Ok(name) => Ok(("200 OK", name.into_bytes())),
+                        Err(error) => Ok(("400 Bad Request", format!("{error:#}").into_bytes())),
+                    }
                 }
                 ("POST", "push") => {
                     let bundle = match decode_bundle(request.body.as_bytes()) {
@@ -759,10 +777,10 @@ pub(crate) fn route(
                                     b"record writes require a push session (?push=)".to_vec(),
                                 ));
                             };
-                            // The area is the session's, not the client's: a name
-                            // two uploads share must not put them in the same
-                            // directory, or one would publish what the other is
-                            // still writing.
+                            // The area is the session's, not the client's: the request names a
+                            // session the server opened (`POST /<repo>/push-session`) and
+                            // answers no other, so two uploads cannot be put in one directory
+                            // - which would publish what one of them is still writing.
                             let area = match context.sessions.area(&repo, &name) {
                                 Ok(area) => area,
                                 Err(error) => {
@@ -791,8 +809,11 @@ pub(crate) fn route(
     }
 }
 
-/// The `?push=` session name of a request, decoded: it is the client's text and it
-/// only names a session, never a path.
+/// The `?push=` session name of a request, decoded.
+///
+/// It is the name the server answered when it opened the session ([`PushSessions::open`]),
+/// carried back by the client, so reading it here is only ever comparing it with the names
+/// the registry holds - it is never a path.
 pub(crate) fn push_id(path: &str) -> Option<String> {
     let query = path.split_once('?')?.1;
     for pair in query.split('&') {

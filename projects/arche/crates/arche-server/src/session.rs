@@ -15,12 +15,13 @@ use arche_core::util::Lease;
 /// One push session: the staging area a client uploads records into before it
 /// sends the refs that make them reachable.
 ///
-/// The area is named here, never after the name the client used, and it is leased
-/// for as long as the session lives. Both follow from what the area is: it is the
-/// place where the records of one upload wait, so two uploads that happen to use
-/// the same client-side name must not read or publish each other's files, and
-/// [`Repository::sweep_incoming`] has to be able to tell an area whose owner is
-/// gone from one that is still being written.
+/// The area is named here, and it is leased for as long as the session lives. Both
+/// follow from what the area is: it is the place where the records of one upload wait,
+/// so two uploads must not read or publish each other's files, and
+/// [`Repository::sweep_incoming`] has to be able to tell an area whose owner is gone
+/// from one that is still being written. The name is therefore also the session's own
+/// ([`PushSessions::open`]): a client brings it back instead of choosing one, so no two
+/// uploads can be given the same area to stage into.
 pub(crate) struct PushSession {
     repo: Repository,
     /// Name of the staging area under `.arche/incoming`.
@@ -48,12 +49,15 @@ impl PushSession {
         })
     }
 
-    /// Put one record into the area this session publishes.
     /// The staging area this session publishes, as the name it is leased under.
+    ///
+    /// It is the session's name as well: the request that opened the session was answered
+    /// with it, and every later request of that upload carries it.
     pub(crate) fn area(&self) -> &str {
         &self.area
     }
 
+    /// Put one record into the area this session publishes.
     pub(crate) fn stage(&self, relative: &str, bytes: &[u8]) -> Result<()> {
         self.repo.stage_incoming(&self.area, relative, bytes)
     }
@@ -90,18 +94,27 @@ pub(crate) const PUSH_SESSION_IDLE: Duration = Duration::from_secs(600);
 /// so a session is never served after its deadline.
 pub(crate) const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Longest name a client may give a push session.
+/// Longest name a request may carry for a push session.
+///
+/// The name is the server's ([`PushSessions::open`]) and a request only carries it back, so
+/// this bounds what a request can say rather than what a client may choose: a name longer
+/// than this is not one this server answered.
 pub(crate) const MAX_SESSION_NAME: usize = 200;
 
-/// The push sessions of one server process, by the name the client addresses one
-/// with.
+/// The push sessions of one server process, by the name the server gave each of them.
 ///
 /// An HTTP push spans requests, so the lease that keeps a sweep off an area has to
 /// outlive the request that opened it: the session lives here until the refs
-/// request publishes it, a later upload with the same name replaces it, or it has
-/// been idle for [`PUSH_SESSION_IDLE`]. The last of those is kept by this type on
-/// its own: the map is shared with a reaper thread, so an area a client abandoned
-/// is given up after its deadline whether or not another request ever arrives.
+/// request publishes it or it has been idle for [`PUSH_SESSION_IDLE`]. The last of
+/// those is kept by this type on its own: the map is shared with a reaper thread, so
+/// an area a client abandoned is given up after its deadline whether or not another
+/// request ever arrives.
+///
+/// A session has one name, and it is the server's: [`Self::open`] names it, and every
+/// later request of that upload is answered only when it carries that name. A name a
+/// client chose cannot do this work - two uploads that picked the same name would be
+/// one entry here, one area on disk, and one publish of both their records - so no
+/// request ever brings a name in ([`Self::area`], [`Self::take`]).
 pub(crate) struct PushSessions {
     sessions: SharedSessions,
     /// How long a session may go unaddressed.
@@ -129,7 +142,8 @@ pub(crate) fn sessions_guard(
 pub(crate) struct SessionKey {
     /// The repository of the root the session stages for.
     repo: PathBuf,
-    /// The name the client chose for its upload; only a key, never a path.
+    /// The name the server gave the session - the one its area is leased under; a key,
+    /// never a path a request may build.
     name: String,
 }
 
@@ -143,6 +157,20 @@ impl SessionKey {
             name: name.to_owned(),
         })
     }
+}
+
+/// The error a request that names a session this server did not open is answered with.
+///
+/// The session exists only if the server opened it and answered its name: a client that made
+/// a name up, and one whose session was given up after [`PUSH_SESSION_IDLE`], have no area
+/// here, and a push that went on would publish nothing and move refs to records it never
+/// sent.
+fn no_such_session(key: &SessionKey) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no push session {:?}: a session is opened by the server, and the name it answers is \
+         the one to send",
+        key.name
+    )
 }
 
 impl Default for PushSessions {
@@ -188,16 +216,20 @@ impl PushSessions {
         });
     }
 
-    /// The area of the session `name` stages into, opened when this is its first
-    /// request.
+    /// Open a session for one upload and answer the name it is addressed by.
+    ///
+    /// The name is the server's, and this is the one place it is handed out: the session
+    /// names and leases its own staging area ([`PushSession::open`]), and the area's name is
+    /// what every later request of this upload carries. A name a client chose would make two
+    /// uploads that picked the same one a single session here - one area holding both their
+    /// records and one publish of them - which is the state [`PushSession`] rules out.
     ///
     /// Sessions past their deadline are given up here too, and the areas they hold are
     /// removed after the registry's lock is released ([`Self::expire`]).
-    pub(crate) fn area(&self, repo: &Repository, name: &str) -> Result<String> {
-        let key = SessionKey::new(repo, name)?;
+    pub(crate) fn open(&self, repo: &Repository) -> Result<String> {
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
-        let answer = Self::area_of(&mut sessions, repo, key);
+        let answer = Self::open_into(&mut sessions, repo);
         // Dropping a session deletes the whole staging area it holds, so the sessions given
         // up above go after the lock, not under it.
         drop(sessions);
@@ -205,27 +237,55 @@ impl PushSessions {
         answer
     }
 
-    /// The area of `key`, opened when this is its first request.
+    /// The area of the session `name`, for a request that names one this server opened.
+    ///
+    /// A name it did not open is refused: the answer is the session the request named, and
+    /// there is none - a client that made one up, or one whose session was given up after
+    /// [`PUSH_SESSION_IDLE`], has no area to stage into. Opening one under the name a request
+    /// brought would be exactly the client-named session [`Self::open`] rules out.
+    ///
+    /// Sessions past their deadline are given up here too, and the areas they hold are
+    /// removed after the registry's lock is released ([`Self::expire`]).
+    pub(crate) fn area(&self, repo: &Repository, name: &str) -> Result<String> {
+        let key = SessionKey::new(repo, name)?;
+        let mut sessions = self.lock();
+        let expired = Self::expire(&mut sessions, self.idle);
+        let answer = Self::area_of(&mut sessions, &key);
+        drop(sessions);
+        drop(expired);
+        answer
+    }
+
+    /// The area of `key`.
     ///
     /// The caller holds the registry's lock and has already given up the expired sessions:
-    /// this neither expires nor drops one, so what it does stays inside the lock for as
-    /// long as a look and an insert take.
+    /// this neither expires nor drops one, so what it does stays inside the lock for as long
+    /// as a look takes.
     fn area_of(
         sessions: &mut HashMap<SessionKey, PushSession>,
-        repo: &Repository,
-        key: SessionKey,
+        key: &SessionKey,
     ) -> Result<String> {
-        if let Some(session) = sessions.get_mut(&key) {
-            session.touched = Instant::now();
-            return Ok(session.area.clone());
-        }
+        let Some(session) = sessions.get_mut(key) else {
+            return Err(no_such_session(key));
+        };
+        session.touched = Instant::now();
+        Ok(session.area.clone())
+    }
+
+    /// Open a session and register it under the name it gave its own area.
+    ///
+    /// The caller holds the registry's lock, as in [`Self::area_of`].
+    fn open_into(
+        sessions: &mut HashMap<SessionKey, PushSession>,
+        repo: &Repository,
+    ) -> Result<String> {
         if sessions.len() >= MAX_PUSH_SESSIONS {
             bail!("too many push sessions");
         }
         let session = PushSession::open(repo)?;
-        let area = session.area.clone();
-        sessions.insert(key, session);
-        Ok(area)
+        let name = session.area.clone();
+        sessions.insert(SessionKey::new(repo, &name)?, session);
+        Ok(name)
     }
 
     /// Take the session `name` out, so the caller can publish what it staged.
@@ -236,7 +296,11 @@ impl PushSessions {
     /// are given up here too, so a request that only carries the refs of an
     /// abandoned upload still collects it instead of publishing it - and their areas
     /// are removed after this registry's lock is released ([`Self::expire`]).
-    pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<Option<PushSession>> {
+    ///
+    /// A name this server did not open is refused, as in [`Self::area`]: the records of the
+    /// upload it names are not in an area this server holds, so there is nothing to publish
+    /// and a push that went on would move refs to records it never received.
+    pub(crate) fn take(&self, repo: &Repository, name: &str) -> Result<PushSession> {
         let key = SessionKey::new(repo, name)?;
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
@@ -245,7 +309,7 @@ impl PushSessions {
         // [`Self::area`].
         drop(sessions);
         drop(expired);
-        Ok(taken)
+        taken.ok_or_else(|| no_such_session(&key))
     }
 
     /// Give up the sessions that have not been addressed for `idle`, for the caller to
@@ -301,11 +365,11 @@ mod tests {
         let repo = Repository::init(temp.path()).unwrap();
         // A reaper that stays out of the test: the deadline is passed by hand.
         let sessions = PushSessions::with_idle(Duration::from_secs(3600));
-        let area = sessions.area(&repo, "abandoned").unwrap();
+        let area = sessions.open(&repo).unwrap();
         repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
             .unwrap();
         let path = repo.incoming_path(&area).unwrap();
-        let key = SessionKey::new(&repo, "abandoned").unwrap();
+        let key = SessionKey::new(&repo, &area).unwrap();
 
         let mut guard = sessions.lock();
         guard.get_mut(&key).unwrap().touched = Instant::now() - Duration::from_secs(1);

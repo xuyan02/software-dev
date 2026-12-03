@@ -24,7 +24,7 @@ fn a_session_past_its_deadline_is_given_up_without_another_request() {
     let repo = Repository::init(temp.path()).unwrap();
     let sessions = PushSessions::with_idle(Duration::from_millis(50));
 
-    let area = sessions.area(&repo, "abandoned").unwrap();
+    let area = sessions.open(&repo).unwrap();
     repo.stage_incoming(&area, "symbols/aa/bb/cc", b"symbol")
         .unwrap();
     let path = repo.incoming_path(&area).unwrap();
@@ -166,12 +166,53 @@ fn a_session_that_is_still_addressed_keeps_its_area() {
     let repo = Repository::init(temp.path()).unwrap();
     let sessions = PushSessions::with_idle(Duration::from_millis(50));
 
-    let area = sessions.area(&repo, "running").unwrap();
+    let name = sessions.open(&repo).unwrap();
+    let area = sessions.area(&repo, &name).unwrap();
     for _ in 0..10 {
         thread::sleep(Duration::from_millis(20));
-        assert_eq!(sessions.area(&repo, "running").unwrap(), area);
+        assert_eq!(sessions.area(&repo, &name).unwrap(), area);
     }
     assert_eq!(sessions.lock().len(), 1);
+}
+
+/// Two uploads never share a staging area, and the server is what keeps them apart: every
+/// session is opened by [`PushSessions::open`], its area is named and leased there, and a
+/// request can only address a name it was answered. A name a client sent would make the two
+/// one session - one area holding both their records, one `PUT refs` publishing what the
+/// other upload was still writing - which is what the rule "the area is the session's, not
+/// the client's" forbids.
+#[test]
+fn two_uploads_do_not_share_a_staging_area() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+
+    let first = sessions.open(&repo).unwrap();
+    let second = sessions.open(&repo).unwrap();
+    assert_ne!(
+        first, second,
+        "two uploads were given one name, so one area"
+    );
+    let first_area = sessions.area(&repo, &first).unwrap();
+    let second_area = sessions.area(&repo, &second).unwrap();
+    assert_ne!(
+        first_area, second_area,
+        "two uploads stage into one directory"
+    );
+    assert_eq!(sessions.lock().len(), 2);
+
+    // A name this server never answered is not a session, and it is not opened here: a
+    // request cannot bring in the name of the area it stages into.
+    let error = sessions.area(&repo, "session-1").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no push session"),
+        "{error:#}"
+    );
+    assert!(
+        sessions.take(&repo, "session-1").is_err(),
+        "a name this server never answered was taken as a session"
+    );
+    assert_eq!(sessions.lock().len(), 2);
 }
 
 /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
