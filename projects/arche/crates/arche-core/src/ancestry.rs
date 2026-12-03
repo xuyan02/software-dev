@@ -76,7 +76,8 @@ pub struct Ancestry<'a> {
     next: Option<CommitHash>,
     /// The commits the walk ends before reading, when the caller already knows them
     /// as this repository's own past: the value a ref update was based on, or the
-    /// commits its refs already serve.
+    /// commits this repository's branches already serve - their tips and every commit
+    /// under them.
     stops: HashSet<CommitHash>,
     /// How many commits the walk may read, when the caller asked for the first
     /// few rather than for the whole chain.
@@ -119,9 +120,9 @@ impl<'a> Ancestry<'a> {
     ///
     /// One value is not always enough to say where what a request brought ends: a
     /// new branch has no value it was based on, but the history it points at is the
-    /// history this repository already serves whenever a ref names a commit in it -
-    /// a branch created from the tip of another one is the normal case, and the
-    /// commits under that tip were checked when the ref that names it reached it.
+    /// history this repository already serves whenever a branch serves a commit in it -
+    /// a branch created on a commit another branch serves, at its tip or under it, is
+    /// the normal case, and those commits were checked when a branch first reached them.
     pub fn until_any(mut self, stops: impl IntoIterator<Item = CommitHash>) -> Self {
         self.stops.extend(stops);
         self

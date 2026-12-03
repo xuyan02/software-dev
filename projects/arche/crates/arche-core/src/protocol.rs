@@ -399,6 +399,46 @@ pub fn local_refs(base: &Path) -> Result<Vec<(String, CommitHash)>> {
     refs_under(base, "refs/heads")
 }
 
+/// The tips of the branches this repository serves, leaving out the refs it cannot read.
+///
+/// The tree is the one [`local_refs`] reads, and what differs is what a file it cannot
+/// read means. A listing answers for every branch and has to be one answer, so a ref file
+/// that does not name a commit refuses it ([`refs_under`]). The set of commits a
+/// repository already serves
+/// ([`crate::object::repo::Repository::served_commits`]) only *ends* a walk: a branch left
+/// out of it makes that walk read more of this repository's history and never less. A
+/// leftover in that tree - an older version wrote a ref in place, and a writer killed
+/// inside that write leaves a file that names no commit - must therefore not become the
+/// reason no branch can be created here again, which is what reading the whole `refs` tree
+/// strictly did.
+pub fn served_branch_tips(base: &Path) -> Vec<CommitHash> {
+    let mut tips = Vec::new();
+    collect_tips(&base.join("refs/heads"), &mut tips);
+    tips
+}
+
+/// Every commit a ref under `dir` names, skipping whatever cannot be read as a ref.
+fn collect_tips(dir: &Path, tips: &mut Vec<CommitHash>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_tips(&path, tips);
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Ok(hash) = CommitHash::from_hex(text.trim())
+        {
+            tips.push(hash);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

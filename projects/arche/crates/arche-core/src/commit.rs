@@ -18,6 +18,34 @@ pub struct Commit {
 }
 
 impl Commit {
+    /// How much of a record has to be read to know where the commit goes: the magic, the
+    /// version, and the parent - the three fields [`Self::encode`] writes first.
+    pub const PARENT_PREFIX: usize = 4 + 1 + 32;
+
+    /// The parent a commit record names, read from its [`Self::PARENT_PREFIX`] bytes.
+    ///
+    /// A walk that follows a chain needs where each commit goes and not what it holds, and
+    /// a commit record repeats its whole snapshot after these bytes. Reading only the
+    /// prefix is what keeps such a walk the size of the history in commits rather than in
+    /// the objects of every snapshot it passes
+    /// ([`crate::object::repo::Repository::served_commits`] is the walk that needs it).
+    ///
+    /// `prefix` is the start of a commit record and may be longer than
+    /// [`Self::PARENT_PREFIX`]; anything shorter is not a commit record this build can
+    /// read, and the answer is an error rather than a guess.
+    pub fn parent_of(prefix: &[u8]) -> Result<Option<CommitHash>> {
+        let mut reader = Reader::new(prefix);
+        if reader.bytes(4)? != COMMIT_MAGIC {
+            bail!("invalid commit magic");
+        }
+        let version = reader.u8()?;
+        if version != COMMIT_VERSION {
+            bail!("unsupported commit version {version}");
+        }
+        let parent = reader.hash()?;
+        Ok((!parent.is_zero()).then_some(CommitHash(parent)))
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         writer.raw(COMMIT_MAGIC);
@@ -89,5 +117,35 @@ mod tests {
             objects: vec![(SymbolHash::of("root"), ObjectHash(Hash32::sha256(b"root")))],
         };
         assert_eq!(Commit::decode(&commit.encode()).unwrap(), commit);
+    }
+
+    /// Where a commit goes is in the first bytes of its record, so a walk down a history
+    /// reads that much of each commit and not the snapshot it repeats: the answer is the
+    /// same as the one the whole record gives, and a prefix that stops inside the parent
+    /// is an error rather than a commit with no parent.
+    #[test]
+    fn the_parent_of_a_commit_is_read_from_the_start_of_its_record() {
+        let parent = CommitHash(Hash32::sha256(b"before"));
+        let commit = Commit {
+            parent: Some(parent),
+            root: ObjectHash(Hash32::sha256(b"root")),
+            message: "a message long enough that the snapshot behind it is the rest".into(),
+            author: "arche".into(),
+            timestamp: 2,
+            objects: vec![(SymbolHash::of("root"), ObjectHash(Hash32::sha256(b"root")))],
+        };
+        let record = commit.encode();
+        assert_eq!(Commit::parent_of(&record).unwrap(), Some(parent));
+        assert_eq!(
+            Commit::parent_of(&record[..Commit::PARENT_PREFIX]).unwrap(),
+            Some(parent)
+        );
+        assert!(Commit::parent_of(&record[..Commit::PARENT_PREFIX - 1]).is_err());
+
+        let first = Commit {
+            parent: None,
+            ..commit
+        };
+        assert_eq!(Commit::parent_of(&first.encode()).unwrap(), None);
     }
 }

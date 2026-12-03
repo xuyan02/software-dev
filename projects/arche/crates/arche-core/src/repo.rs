@@ -3481,14 +3481,15 @@ impl Repository {
     ///
     /// A ref with no value has no such `since`, and the rule that says where the
     /// check ends is not "the value it had" but "what this repository does not
-    /// already serve": the walk then stops at the commits its refs name
-    /// ([`Self::served_commits`]). Creating a branch from the tip of another one -
-    /// what a push of a new branch is - therefore checks the commits it adds and no
-    /// more, instead of reading the whole history down to the root commit on every
-    /// new branch and refusing the update as soon as that history is deeper than one
-    /// walk may read ([`MAX_ANCESTRY_DEPTH`]); a repository's own past, including the
-    /// records an older version wrote and this one never checked, says nothing about
-    /// what a new branch brings.
+    /// already serve": the walk then stops at the commits its branches serve - their tips
+    /// and every commit under them ([`Self::served_commits`]). Creating a branch - from
+    /// the tip of another one, from a commit several commits behind a tip, or from the
+    /// base a fork last saw - therefore checks the commits the branch adds and no more,
+    /// instead of reading the whole history down to the root commit on every new branch
+    /// and refusing the update as soon as that history is deeper than one walk may read
+    /// ([`MAX_ANCESTRY_DEPTH`]); a repository's own past, including the records an older
+    /// version wrote and this one never checked, says nothing about what a new branch
+    /// brings.
     ///
     /// Every commit in that stretch is checked in full, not just `new`: the
     /// commits after `since` (or after the last commit a ref already serves) are what
@@ -3525,11 +3526,11 @@ impl Repository {
             return Ok(());
         }
         // Where what this update brought ends: the value the ref had, or - for a ref
-        // with no value - the commits this repository's refs already serve. A `new`
-        // that one of them names is a commit whose history is served as it is, so
-        // there is nothing below it to check either. The read is kept in `served`
-        // across the updates of one request: a transaction that moves many refs reads
-        // the ref tree once, not once per ref.
+        // with no value - the commits this repository already serves. A `new` that one of
+        // them names is a commit whose history is served as it is, so there is nothing
+        // below it to check either. The read is kept in `served` across the updates of one
+        // request: a transaction that moves many refs reads the served history once, not
+        // once per ref.
         let mut from_the_ref = HashSet::new();
         let stops: &HashSet<CommitHash> = if let Some(since) = since {
             from_the_ref.insert(since);
@@ -3537,7 +3538,7 @@ impl Repository {
         } else {
             match served {
                 Some(served) => served,
-                None => served.insert(self.served_commits()?),
+                None => served.insert(self.served_commits()),
             }
         };
         if stops.contains(&new) {
@@ -3573,25 +3574,70 @@ impl Repository {
         Ok(())
     }
 
-    /// The commits this repository already serves: those its refs name.
+    /// The commits this repository already serves: the tip of each of its branches, and
+    /// every commit under one of them.
     ///
     /// A ref is only allowed to move onto records this repository can serve
-    /// ([`Self::check_ref_target`]), so a commit a ref names has been checked - with
-    /// the commits that update brought and, by the same rule, the whole history under
-    /// it. A walk that reaches one of them has reached this repository's own past and
-    /// has nothing left to check, which is what makes creating a branch from a tip
-    /// this repository serves a check of the commits the branch adds and not of the
-    /// history they are built on.
+    /// ([`Self::check_ref_target`]), so a commit a branch names has been checked - with
+    /// the commits that update brought - and every commit under it was checked when some
+    /// branch first reached it. A walk that reaches one of them has reached this
+    /// repository's own past and has nothing left to check, which is what makes creating a
+    /// branch a check of the commits the branch adds and not of the history they are built
+    /// on: from the tip of another branch, from a commit several commits behind one - the
+    /// base a fork last saw, or the tip of a branch another task has moved since - or from
+    /// the value a clone was made at.
     ///
-    /// It reads the ref tree once, so its cost is the number of refs and not the
-    /// length of any history. A ref file this process cannot read is an error rather
-    /// than a silently shorter answer: the alternative is a walk that goes on below a
-    /// commit the repository serves, which is the cost this exists to remove.
-    fn served_commits(&self) -> Result<HashSet<CommitHash>> {
-        Ok(crate::protocol::refs_under(&self.dir, "refs")?
-            .into_iter()
-            .map(|(_, hash)| hash)
-            .collect())
+    /// Only `refs/heads` is read - the branches this repository serves - and only the
+    /// parent of each commit on the way down ([`Self::commit_parent`]). The cost is one
+    /// fixed-length prefix read per served commit, no snapshot, object or symbol is read,
+    /// and it is computed once per ref update that has no value to stop at: a transaction
+    /// that creates several branches reads it once, not once per branch
+    /// ([`Self::update_refs_transaction`]).
+    ///
+    /// Two things are left out rather than reported: a branch ref this process cannot read
+    /// ([`crate::protocol::served_branch_tips`]), and a commit a served chain names whose
+    /// record cannot be read. Both make the set smaller than it could be, so the walk that
+    /// uses it reads a little more of this repository's history - never less. Refusing
+    /// instead would let a leftover in `refs/remotes`, or one record an older version wrote
+    /// somewhere in the past, refuse every branch creation for good, which is the cost this
+    /// exists to remove.
+    fn served_commits(&self) -> HashSet<CommitHash> {
+        let mut served = HashSet::new();
+        for tip in crate::protocol::served_branch_tips(&self.dir) {
+            let mut cursor = Some(tip);
+            while let Some(hash) = cursor {
+                // A hash this walk already read ends it: the branches share their history,
+                // and a record whose name does not match what it holds can make a chain
+                // loop back - both are the same answer here, "this part is served".
+                if hash.is_zero() || !served.insert(hash) {
+                    break;
+                }
+                // A commit whose record cannot be read ends the chain it is on and not the
+                // set: everything above it is served all the same.
+                cursor = self.commit_parent(hash).ok().flatten();
+            }
+        }
+        served
+    }
+
+    /// The commit `hash` names as its parent, read from the start of its record.
+    ///
+    /// The parent is one of the first fields of a commit record, so this reads
+    /// [`Commit::PARENT_PREFIX`] bytes of it - loose or inside a pack - and stops there: a
+    /// walk that follows a chain needs where a commit goes, and a commit record repeats its
+    /// whole snapshot after those bytes, so reading the record would make
+    /// [`Self::served_commits`] cost the objects of every snapshot in the history.
+    fn commit_parent(&self, hash: CommitHash) -> Result<Option<CommitHash>> {
+        let mut prefix = Vec::with_capacity(Commit::PARENT_PREFIX);
+        let here = self.read_record(&relative_record("commits", hash.0), &mut |piece| {
+            let take = (Commit::PARENT_PREFIX - prefix.len()).min(piece.len());
+            prefix.extend_from_slice(&piece[..take]);
+            Ok(prefix.len() < Commit::PARENT_PREFIX)
+        })?;
+        if !here || prefix.len() < Commit::PARENT_PREFIX {
+            bail!("commit {} is not in this repository", hash.to_hex());
+        }
+        Commit::parent_of(&prefix)
     }
 
     /// Check that this repository can serve `hash` and the snapshot it records.

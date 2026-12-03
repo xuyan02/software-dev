@@ -3769,6 +3769,109 @@ fn a_ref_update_stops_at_a_commit_a_ref_already_serves() {
     assert_eq!(repo.ref_hash("refs/heads/orphan").unwrap(), None);
 }
 
+/// The commits a branch serves are its tip *and the history under it*, and a branch is
+/// created from those as often as from the tip itself: the base a fork last saw, the tip of
+/// a branch another task has moved since, the value a clone was made at. A stop set of tips
+/// alone left every one of those reading the whole history down to the root commit again:
+/// the base is a commit this repository serves, so its history was checked when that branch
+/// first reached it.
+///
+/// The records of the served commits below the tip are removed here, which is what makes
+/// the difference visible: an update that read under the base it was built on fails on them.
+#[test]
+fn a_ref_update_stops_at_a_commit_a_ref_serves_under_its_tip() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+
+    let behind = write_commit(&repo, base_commit.clone(), base, "the base a fork last saw");
+    let tip = write_commit(&repo, base_commit.clone(), behind, "the tip of main");
+    repo.update_ref_checked("refs/heads/main", Some(base), tip, false)
+        .unwrap();
+
+    // `behind` is under the tip of `main`, so this repository serves it - and no ref names
+    // it, which is exactly what a stop set of tips did not cover.
+    fs::remove_file(fanout_path(&repo.dir().join("commits"), base.0)).unwrap();
+    fs::remove_file(fanout_path(&repo.dir().join("commits"), behind.0)).unwrap();
+
+    let added = write_commit(&repo, base_commit, behind, "the branch's first commit");
+    repo.update_ref_checked("refs/heads/next", None, added, false)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(added));
+    assert!(repo.served_commits().contains(&behind));
+}
+
+/// A ref file this repository cannot read is a leftover a branch creation must not pay for.
+/// The set a walk stops at is only ever used to *end* that walk - a branch left out of it
+/// makes the walk read more of this repository's history and never less - so a file that
+/// names no commit is left out of it instead of turning every new branch into a failure.
+/// That is what a kill inside an older version's in-place ref write leaves behind, in
+/// `refs/heads` as well as in `refs/remotes`.
+///
+/// Only `refs/heads` is read at all: a remote-tracking ref names another repository's
+/// branch, and this repository's own history is what a walk may stop at.
+#[test]
+fn a_ref_a_branch_creation_cannot_read_does_not_refuse_it() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+    let tip = write_commit(&repo, base_commit.clone(), base, "the tip of main");
+    repo.update_ref_checked("refs/heads/main", Some(base), tip, false)
+        .unwrap();
+
+    // A remote-tracking ref and a branch ref that name no commit.
+    let stale = repo.dir().join("refs/remotes/origin/main");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, b"").unwrap();
+    fs::write(repo.dir().join("refs/heads/half-written"), b"0123456789").unwrap();
+
+    // The listing this repository answers with is still strict - a branch ref that names
+    // no commit is a listing this repository cannot give - and the set a walk stops at is
+    // the one place that has to survive it.
+    assert!(crate::protocol::local_refs(repo.dir()).is_err());
+    assert_eq!(repo.served_commits(), HashSet::from([tip, base]));
+
+    // A record under the served tip is removed, so a walk that read it would fail: the
+    // update stops at the tip, and the leftovers did not refuse it.
+    fs::remove_file(fanout_path(&repo.dir().join("commits"), base.0)).unwrap();
+    let added = write_commit(&repo, base_commit, tip, "one commit on top");
+    repo.update_ref_checked("refs/heads/next", None, added, false)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(added));
+}
+
+/// Where a served chain goes is read from the start of each commit record, so the set a walk
+/// stops at is read the same way whatever holds those records: after a push or a collection
+/// pass has moved them into a pack, the tip and the commits under it are still what a branch
+/// creation stops at.
+#[test]
+fn a_served_chain_is_read_through_a_pack() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    let base = repo.head_commit().unwrap();
+    let base_commit = repo.read_commit(base).unwrap();
+    let behind = write_commit(&repo, base_commit.clone(), base, "under the tip");
+    let tip = write_commit(&repo, base_commit.clone(), behind, "the tip of main");
+    repo.update_ref_checked("refs/heads/main", Some(base), tip, false)
+        .unwrap();
+
+    // What a transfer leaves behind: the records of this repository are in a pack and the
+    // loose commit files are gone.
+    repo.pack_arrivals().unwrap();
+    assert!(
+        !fanout_path(&repo.dir().join("commits"), tip.0).exists(),
+        "the commits were not packed"
+    );
+
+    assert_eq!(repo.served_commits(), HashSet::from([tip, behind, base]));
+    let added = write_commit(&repo, base_commit, behind, "the branch's first commit");
+    repo.update_ref_checked("refs/heads/next", None, added, false)
+        .unwrap();
+    assert_eq!(repo.ref_hash("refs/heads/next").unwrap(), Some(added));
+}
+
 #[test]
 fn a_ref_update_walks_no_further_than_the_value_it_expected() {
     let temp = TempDir::new().unwrap();
