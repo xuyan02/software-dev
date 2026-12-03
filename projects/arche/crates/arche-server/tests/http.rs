@@ -1,9 +1,10 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arche_core::protocol::record_files;
 use arche_core::{CommentFilter, Repository, SymbolHash};
@@ -1225,6 +1226,73 @@ fn a_request_that_trickles_past_the_deadline_is_given_up() {
     assert!(
         body.contains("took longer than"),
         "the answer does not say the request ran out of time: {body:?}"
+    );
+}
+
+/// An answer is part of the request's time, so a peer that reads it slowly cannot hold a
+/// connection slot for as long as it likes: `MAX_CONNECTIONS` bounds how many peers are
+/// served at once and says nothing about for how long, and a peer that reads a few bytes
+/// inside each write window never trips the per-write timeout. What it does hold is the
+/// answer for as long as the request had left, and then the slot goes to the next peer -
+/// which is the difference between a slow peer and a server that has no room for anybody.
+#[test]
+fn an_answer_that_is_read_too_slowly_gives_its_connection_back() {
+    // One record larger than the socket buffers: past them the answer waits on the peer,
+    // which is where a reader that is too slow is seen.
+    const RECORD: usize = 32 * 1024 * 1024;
+
+    let root = TempDir::new().unwrap();
+    let repo = Repository::init(root.path().join("project")).unwrap();
+    fs::create_dir_all(repo.dir().join("packs")).unwrap();
+    fs::write(repo.dir().join("packs").join("big.pack"), vec![0u8; RECORD]).unwrap();
+    let address = serve_with(
+        ServerOptions::new(root.path())
+            .protected(Vec::new())
+            // One write may wait far longer than the whole request may take, so what ends
+            // the answer is its deadline and not a stalled write.
+            .io_timeout(Duration::from_secs(30))
+            .request_timeout(Duration::from_millis(300))
+            .max_connections(1),
+    );
+
+    let mut slow = TcpStream::connect(address).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    slow.write_all(b"GET /project/files/packs/big.pack HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    // The peer reads a little of the answer inside each write window, so every write the
+    // server makes fits its own timeout and nothing but the answer's time ends it.
+    let reading = Arc::new(AtomicBool::new(true));
+    let mut reader_stream = slow.try_clone().unwrap();
+    let peer_still_reading = Arc::clone(&reading);
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 64];
+        while peer_still_reading.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+            match reader_stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    // There is one slot, and it is held by that answer, so a second request is served only
+    // once the answer has been given up.
+    let started = Instant::now();
+    let mut served = false;
+    while started.elapsed() < Duration::from_secs(5) {
+        if request(address, "GET", "/repos", b"") == 200 {
+            served = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = slow.shutdown(Shutdown::Both);
+    reading.store(false, Ordering::Relaxed);
+    reader.join().unwrap();
+    assert!(
+        served,
+        "an answer that was read slowly kept the only connection slot there was"
     );
 }
 

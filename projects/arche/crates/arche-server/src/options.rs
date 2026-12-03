@@ -26,7 +26,8 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 /// holds a thread and a buffer for ever without exceeding either. The timeout is per
 /// operation, so a slow but moving transfer is not cut; a peer that stops moving gives
 /// its thread back. The body of a push arrives in one request, so what one read waits
-/// for is one chunk of it.
+/// for is one chunk of it. It is the connection's own bound and the one an answer gets
+/// when the request it answers has already used up its time ([`REQUEST_TIMEOUT`]).
 pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one request may take, by default, counted from its first byte to its last.
@@ -35,8 +36,11 @@ pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// each window keeps a thread - and the share of the process's body budget its request
 /// counts - for as long as it likes, which is how two peers turn "no room right now"
 /// into "no room for the next peer, ever". The bound that ends such a request is the
-/// whole of it: the head and the body of one request have this long together, and what
-/// is left of it also caps each read.
+/// whole of it: the head, the body and the answer to it have this long together, and what
+/// is left of it also caps each read and each write. The answer is part of that bound and
+/// not a thing of its own size: a peer that reads a few bytes inside each window would
+/// otherwise decide how long serving it takes, and with `MAX_CONNECTIONS` peers doing so
+/// the server would be out of slots for ever without a single request exceeding a limit.
 ///
 /// The default is generous on purpose: it is the time a push of the largest bundle a
 /// request may declare (`MAX_BUNDLE_BODY`, 128 MiB) needs over a slow link - about
@@ -64,8 +68,8 @@ pub struct ServerOptions {
     /// How long one read or write on a connection may wait before the server gives the
     /// connection up (`CONNECTION_TIMEOUT`).
     pub io_timeout: Duration,
-    /// How long one whole request may take - its head and its body together - before the
-    /// server gives the connection up (`REQUEST_TIMEOUT`).
+    /// How long one whole request may take - its head and its body, and the answer it is
+    /// given - before the server gives the connection up (`REQUEST_TIMEOUT`).
     pub request_timeout: Duration,
 }
 
@@ -115,7 +119,8 @@ impl ServerOptions {
         self
     }
 
-    /// Set how long one whole request may take.
+    /// Set how long one whole request may take - its head and its body, and the answer it
+    /// is given.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self

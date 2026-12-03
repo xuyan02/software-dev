@@ -1,4 +1,5 @@
 use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
 use arche_core::{CommitHash, Repository};
 
 use crate::answers::{ListingAnswer, ListingRequest, listing_with};
+use crate::http::{Deadline, write_response};
 use crate::options::ServerOptions;
 use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
 use crate::session::PushSessions;
@@ -304,4 +306,44 @@ fn a_protected_branch_rule_is_validated_and_named() {
     let nothing = ServerOptions::new("root").protected(Vec::new());
     nothing.validate().unwrap();
     assert_eq!(nothing.protected_line(), "none");
+}
+
+/// An answer is bounded by the time of the request it answers, like the request itself:
+/// a peer that reads a byte inside every write window never trips the per-write timeout,
+/// so without that bound a `GET` of one large record would take as long as the peer chose
+/// to take over it - one thread, one connection slot and the bytes the answer is being
+/// written out of, for as long as it liked. What ends such an answer is its own deadline,
+/// and the line the server logs names the answer nobody read instead of leaving the slot
+/// looking like one that leaked.
+#[test]
+fn an_answer_is_given_up_when_the_peer_does_not_read_it() {
+    // Larger than the socket buffers, so writing it has to wait on the peer past them.
+    const BODY: usize = 32 * 1024 * 1024;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // One write may wait far longer than the answer may take, so what ends the answer is
+    // its deadline and not a stalled write.
+    let deadline = Deadline::new(Duration::from_secs(60), Duration::from_millis(300));
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        write_response(&mut stream, deadline, "200 OK", &vec![0u8; BODY])
+    });
+
+    // The peer connects and reads nothing at all.
+    let peer = TcpStream::connect(address).unwrap();
+    let started = Instant::now();
+    let written = server.join().unwrap();
+    let waited = started.elapsed();
+
+    let error = format!("{:#}", written.unwrap_err());
+    assert!(
+        error.contains("the answer was not read within"),
+        "the answer was given up without saying why: {error}"
+    );
+    assert!(
+        waited < Duration::from_secs(10),
+        "the answer waited {waited:?} on a peer that read none of it"
+    );
+    drop(peer);
 }

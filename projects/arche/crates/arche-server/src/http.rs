@@ -1,7 +1,7 @@
 //! The HTTP transport: connections, requests, routes, and the answers they carry.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,18 +95,16 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
         // Counted before anything is read from it: what the limit bounds is what a peer
         // has opened, not what it has sent.
         let Some(connection) = connections.enter() else {
-            refuse_connection(stream);
+            refuse_connection(
+                stream,
+                Deadline::new(options.io_timeout, options.request_timeout),
+            );
             continue;
         };
-        // The timeout is per read and per write, not per request: a slow transfer that
-        // keeps moving is not cut, and a peer that stops moving gives its thread back.
-        if let Err(error) = stream
-            .set_read_timeout(Some(options.io_timeout))
-            .and_then(|()| stream.set_write_timeout(Some(options.io_timeout)))
-        {
-            eprintln!("arche-server: cannot set connection timeouts: {error}");
-            continue;
-        }
+        // No wait is set on the connection here: every read and every write of it is made
+        // under the deadline of the request it belongs to ([`Deadline`]), which is the one
+        // place that decides how long an operation may wait - a connection-wide default
+        // would be a second bound, and the one that says nothing about the request.
         let context = Arc::clone(&context);
         thread::spawn(move || {
             // The guard of the connection is this thread: the count goes back down when
@@ -173,10 +171,14 @@ impl Drop for ConnectionGuard {
 ///
 /// The answer is the transport's own (nothing was read from it, so it is not an HTTP
 /// request that failed); saying so is what lets a client tell "busy, try again" from a
-/// connection that was dropped for another reason.
-pub(crate) fn refuse_connection(mut stream: TcpStream) {
+/// connection that was dropped for another reason. It is written under a deadline of its
+/// own ([`Deadline::new`] from the server's timeouts) because a refused peer reads it,
+/// and a peer that does not read the refusal must not keep the answer - and the thread
+/// writing it - alive any longer than one request may take.
+pub(crate) fn refuse_connection(mut stream: TcpStream, deadline: Deadline) {
     let _ = write_response(
         &mut stream,
+        deadline,
         "503 Service Unavailable",
         b"too many connections",
     );
@@ -196,8 +198,9 @@ pub(crate) struct ServeContext {
     protected: Arc<[String]>,
     sessions: Arc<PushSessions>,
     bodies: Arc<BodyBudget>,
-    /// How long one read on a connection may wait, and how long one whole request may
-    /// take; the deadline of each request is made from both.
+    /// How long one read or write on a connection may wait, and how long one whole
+    /// request - its head, its body and the answer to it - may take; the deadline of each
+    /// request is made from both, and it is what sets the wait of every operation.
     io_timeout: Duration,
     request_timeout: Duration,
 }
@@ -229,10 +232,11 @@ impl ServeContext {
 }
 
 pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
-    // The head and the body of one request are one piece of work, and the time it may
-    // take is counted from here: the timeouts on the connection bound one read, and a
-    // peer that moves one byte inside each window would otherwise hold this thread - and
-    // the share of the body budget its request counts - for as long as it liked.
+    // The head, the body and the answer to one request are one piece of work, and the
+    // time it may take is counted from here: the timeouts on the connection bound one
+    // read or write, and a peer that moves one byte inside each window would otherwise
+    // hold this thread - and the share of the body budget its request counts, and its
+    // share of the connection limit - for as long as it liked, sending or reading.
     let deadline = Deadline::new(context.io_timeout, context.request_timeout);
     // The head comes first, and the token is judged on it: a peer that is not allowed to
     // ask must not make this process hold the body it declared. The body is bounded per
@@ -247,6 +251,7 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
             // answer can only name the request itself.
             return write_response(
                 &mut stream,
+                deadline.answer(),
                 "400 Bad Request",
                 format!("{error:#}").as_bytes(),
             );
@@ -255,7 +260,12 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
     let authorization = head.authorization.as_deref();
     let admin = context.admin(authorization);
     if !context.permitted(authorization, admin) {
-        write_response(&mut stream, "401 Unauthorized", b"unauthorized")?;
+        write_response(
+            &mut stream,
+            deadline.answer(),
+            "401 Unauthorized",
+            b"unauthorized",
+        )?;
         return Ok(());
     }
     // The body is counted against the process's budget as it arrives, so what a request
@@ -268,6 +278,7 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
         Err(BodyError::Busy) => {
             write_response(
                 &mut stream,
+                deadline.answer(),
                 "503 Service Unavailable",
                 format!("more than {MAX_IN_FLIGHT_BODIES} bytes of request body in flight")
                     .as_bytes(),
@@ -277,6 +288,7 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
         Err(BodyError::Failed(error)) => {
             return write_response(
                 &mut stream,
+                deadline.answer(),
                 "400 Bad Request",
                 format!("{error:#}").as_bytes(),
             );
@@ -284,28 +296,31 @@ pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()
     };
     let response = route(context, &request, admin);
     match response {
-        Ok((status, body)) => write_response(&mut stream, status, &body),
+        Ok((status, body)) => write_response(&mut stream, deadline.answer(), status, &body),
         Err(error) => write_response(
             &mut stream,
+            deadline.answer(),
             "500 Internal Server Error",
             format!("{error:#}").as_bytes(),
         ),
     }
 }
 
-/// How long one request has left, and what one read of it may wait.
+/// How long one request has left, and what one read or write of it may wait.
 ///
-/// Every read on a connection is bounded by [`ServeContext::io_timeout`], which is per
-/// operation: a peer that sends one byte inside each window keeps a thread - and the
-/// share of the process's body budget its request has counted - for as long as it likes,
-/// without ever exceeding a body limit or the connection limit. The whole of one request
-/// is therefore bounded as well, by [`ServeContext::request_timeout`] counted from its
-/// first byte, and what is left of that is what caps each read as well.
+/// Every read and write on a connection is bounded by [`ServeContext::io_timeout`],
+/// which is per operation: a peer that moves one byte inside each window keeps a thread -
+/// and the share of the process's body budget its request has counted, and one of the
+/// connection slots - for as long as it likes, without ever exceeding a body limit or the
+/// connection limit. The whole of one request is therefore bounded as well, by
+/// [`ServeContext::request_timeout`] counted from its first byte, and what is left of
+/// that is what caps each read and each write of it: the answer is part of the request's
+/// work, not something whose length the peer's reading speed decides.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Deadline {
     /// How long the whole request may take.
     timeout: Duration,
-    /// The connection's own per-read wait, which no read may exceed.
+    /// The connection's own per-operation wait, which no read or write may exceed.
     io_timeout: Duration,
     /// When the request runs out of time.
     at: Instant,
@@ -313,8 +328,8 @@ pub(crate) struct Deadline {
 
 impl Deadline {
     /// The furthest a deadline is put: a request configured with more time than this is
-    /// bounded by the wait on each of its reads, which is a bound all the same, and the
-    /// clock cannot be asked for a moment it does not hold.
+    /// bounded by the wait on each of its reads or writes, which is a bound all the same,
+    /// and the clock cannot be asked for a moment it does not hold.
     const FAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
     /// The time one request that starts now has.
@@ -326,24 +341,77 @@ impl Deadline {
         }
     }
 
+    /// What is left of the request, or `None` when it has run out.
+    fn left(&self) -> Option<Duration> {
+        self.at
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
     /// Read one chunk, waiting at most what the request has left.
     ///
     /// A request with no time left is refused here rather than read with what is left
     /// of a zero wait: a zero timeout is not "give up now" at the socket, and reading
     /// without one is exactly the unbounded wait this exists to rule out.
     fn read(&self, stream: &mut TcpStream, chunk: &mut [u8]) -> Result<usize> {
-        let left = self
-            .at
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .with_context(|| {
-                format!(
-                    "the request took longer than the {:?} one request may take",
-                    self.timeout
-                )
-            })?;
+        let left = self.left().with_context(|| {
+            format!(
+                "the request took longer than the {:?} one request may take",
+                self.timeout
+            )
+        })?;
         stream.set_read_timeout(Some(left.min(self.io_timeout)))?;
         Ok(stream.read(chunk)?)
+    }
+
+    /// Write one chunk of the answer, waiting at most what the answer has left.
+    ///
+    /// Writing is bounded the way reading is, and for the same reason in the other
+    /// direction: a peer that reads a byte inside each window never trips the per-write
+    /// timeout, so without this a `GET` of a large record would take as long as the peer
+    /// chooses to take over it - holding the thread, the connection slot and the memory
+    /// the answer is being written from. A wait that ends the write says so: the one line
+    /// the server logs about a request it gave up has to name the answer that was not read,
+    /// or the slot it was holding looks like one that leaked.
+    fn write(&self, stream: &mut TcpStream, chunk: &[u8]) -> Result<usize> {
+        let left = self.left().with_context(|| self.unread())?;
+        stream.set_write_timeout(Some(left.min(self.io_timeout)))?;
+        match stream.write(chunk) {
+            Ok(count) => Ok(count),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                bail!("{}: {error}", self.unread())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// What the server says about an answer it gave up: the line the log of a dropped
+    /// request carries, and the reason the slot it held came back instead of leaking.
+    fn unread(&self) -> String {
+        format!(
+            "the answer was not read within the {:?} it had",
+            self.timeout
+        )
+    }
+
+    /// The deadline the answer to this request is written under.
+    ///
+    /// An answer is the last part of the request's work, so what is left of the request
+    /// is what the answer has - a peer cannot make it longer than the request it is an
+    /// answer to. A request that has used its time up still gets one connection-wide
+    /// window instead of nothing, because the answer that says "this request ran out of
+    /// time" is the only way a peer learns why it is being dropped; the window is the
+    /// connection's own bound, and not the peer's reading speed either.
+    fn answer(&self) -> Self {
+        let timeout = match self.left() {
+            Some(left) => left,
+            None => self.io_timeout,
+        };
+        Self {
+            timeout,
+            io_timeout: self.io_timeout,
+            at: Instant::now() + timeout.min(Self::FAR),
+        }
     }
 }
 
@@ -840,12 +908,41 @@ fn staging_answer(error: &anyhow::Error) -> (&'static str, Vec<u8>) {
     (status, format!("{error:#}").into_bytes())
 }
 
-pub(crate) fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
-    write!(
-        stream,
+/// Write one answer, under the time the answer has.
+///
+/// The answer goes out in pieces and each piece waits at most what the deadline has left
+/// ([`Deadline::write`]): a peer that reads a few bytes inside each window cannot make
+/// writing the answer take longer than the answer's time, which is what keeps one
+/// connection from holding its thread, its slot and the bytes it is answering with for as
+/// long as the peer likes. A peer that stops reading mid-answer ends the connection
+/// instead of being waited on.
+pub(crate) fn write_response(
+    stream: &mut TcpStream,
+    deadline: Deadline,
+    status: &str,
+    body: &[u8],
+) -> Result<()> {
+    let head = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
+    );
+    write_under(stream, &deadline, head.as_bytes())?;
+    write_under(stream, &deadline, body)
+}
+
+/// Write `bytes` in full, waiting on the peer under `deadline`.
+///
+/// `write_all` is not used here because it retries the remainder with whatever timeout
+/// the socket happens to carry: the wait has to be the deadline's on every piece, so the
+/// time the whole answer may take stays the answer's and not the peer's.
+fn write_under(stream: &mut TcpStream, deadline: &Deadline, bytes: &[u8]) -> Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = deadline.write(stream, &bytes[written..])?;
+        if count == 0 {
+            bail!("the peer stopped reading the answer");
+        }
+        written += count;
+    }
     Ok(())
 }
