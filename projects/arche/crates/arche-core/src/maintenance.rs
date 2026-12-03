@@ -191,12 +191,16 @@ pub(crate) fn try_lease(dir: &Path, id: &str) -> Result<Option<Lease>> {
 /// server push session) and leases it ([`lease_session`]), so an area of that kind
 /// whose lease is free has no owner left and is garbage.
 ///
-/// Both the area and its lease are collected, as one step: a lease's name appears
-/// only while its holder is there ([`crate::util::Lease`]), so an area whose lease
-/// nobody holds has no owner left, and [`crate::util::Lease::collect`] removes the
-/// area and the name together. Collecting is best effort, like every collection of
-/// a leftover - what cannot be removed is left for the next sweep, and that is not
-/// a failure of the pass that looked - and the answer is what this pass collected.
+/// Both the area and its lease are collected: a lease's name appears only while its holder is
+/// there ([`crate::util::Lease`]), so an area whose lease nobody holds has no owner left, and
+/// [`crate::util::Lease::collect`] removes the name first and then the area, outside the lock
+/// that serialises the names (see its documentation - a sweep deletes a whole staged area,
+/// and holding the names lock for that would stop every publisher of a lease of this
+/// repository). A kill between the two leaves an area with no lease, which is the same answer
+/// as a lease nobody holds, and is what the next pass collects. Collecting is best effort,
+/// like every collection of a leftover - what cannot be removed is left for the next sweep,
+/// and that is not a failure of the pass that looked - and the answer is what this pass
+/// collected.
 pub(crate) fn sweep(dir: &Path) -> usize {
     let root = dir.join("incoming");
     if !root.is_dir() {
@@ -246,11 +250,11 @@ pub(crate) fn sweep(dir: &Path) -> usize {
         let Ok(lease) = incoming_lease_path(dir, id) else {
             continue;
         };
-        // A free lease means the process that took it is gone; the area and the
-        // name go together, and a second sweep cannot meet either of them halfway.
+        // A free lease means the process that took it is gone; the name goes first, and this
+        // removes what is left of the session's area after it.
         let collected = Lease::collect(&lease, &dir.join("tmp"), || {
-            // An area is given up by its transfer only after it has released the
-            // lease, so one that disappears from here was already being removed.
+            // An area is given up by its transfer together with its lease, so what is still
+            // here belongs to the session that is gone.
             let _ = fs::remove_dir_all(&area);
         });
         if collected {

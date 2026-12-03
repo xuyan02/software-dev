@@ -11,6 +11,13 @@ use crate::hash::Hash32;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The prefix of every file this crate builds under `tmp/` and renames onto a name.
+///
+/// [`sweep_temporary`] collects the files under `tmp/` that carry it, so this is the one
+/// stem a creator may use for a file it has not published yet: a file built under any other
+/// name would be one no sweep ever removes.
+pub(crate) const TEMPORARY_PREFIX: &str = "write";
+
 pub fn unique_tmp_path(tmp_dir: &Path, prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,6 +128,30 @@ fn sweep_lock_path(tmp_dir: &Path) -> PathBuf {
     tmp_dir.join("sweep.lock")
 }
 
+/// Build a file under `tmp_dir`, created and locked there, with [`TEMPORARY_PREFIX`] as its
+/// stem.
+///
+/// This is the one place a temporary file under `tmp/` is created: [`write_temporary`] fills
+/// what it returns and [`Lease::take`] renames it onto the name of a lease, so both are named
+/// the way [`sweep_temporary`] looks for. A creator killed before it publishes - a writer
+/// inside `fill`, a taker between this file and its name - therefore leaves a file the sweep
+/// collects, instead of one that stays for the life of the repository.
+fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
+    fs::create_dir_all(tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
+    let path = unique_tmp_path(tmp_dir, TEMPORARY_PREFIX);
+    // Held only while the name is created and locked, so a sweep never sees an
+    // unlocked temporary file that someone is about to take. The lock itself is what
+    // says a file has a creator, so it is enough from here on.
+    let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
+    let file = fs::File::create(&path)
+        .with_context(|| format!("create temporary file {}", path.display()))?;
+    if let Err(error) = file.lock() {
+        let _ = fs::remove_file(&path);
+        return Err(error).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok((path, file))
+}
+
 /// Build a file under `tmp_dir`, held by the returned guard until it is published.
 ///
 /// The caller publishes it under the name its content earns - a pack is named
@@ -130,20 +161,7 @@ pub fn write_temporary<F>(tmp_dir: &Path, fill: F) -> Result<Temporary>
 where
     F: FnOnce(&mut fs::File) -> Result<()>,
 {
-    fs::create_dir_all(tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
-    let path = unique_tmp_path(tmp_dir, "write");
-    let file = {
-        // Held only while the name is created and locked, so a sweep never sees an
-        // unlocked temporary file that someone is about to write.
-        let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
-        let file = fs::File::create(&path)
-            .with_context(|| format!("create temporary file {}", path.display()))?;
-        if let Err(error) = file.lock() {
-            let _ = fs::remove_file(&path);
-            return Err(error).with_context(|| format!("lock {}", path.display()));
-        }
-        file
-    };
+    let (path, file) = lock_temporary(tmp_dir)?;
     let mut temporary = Temporary {
         path,
         file: Some(file),
@@ -164,11 +182,12 @@ where
 ///
 /// Every whole-file publish stages its content under `tmp/` and renames it onto
 /// its name, and a writer that is killed before the rename - the pack a repack
-/// publishes, a pack a transfer staged, a record, a ref - leaves that file there.
-/// Nothing else looks inside `tmp/`, so without this the largest file one operation
-/// writes stays for the life of the repository.
+/// publishes, a pack a transfer staged, a record, a ref, the file a lease's name is
+/// published from - leaves that file there. Nothing else looks inside `tmp/`, so
+/// without this the largest file one operation writes stays for the life of the
+/// repository.
 ///
-/// A temporary file is held by its writer ([`write_temporary`]) for as long as it
+/// A temporary file is held by its creator ([`lock_temporary`]) for as long as it
 /// exists, so a file under `tmp/` whose lock is free has no writer left and is
 /// garbage. The sweep runs under the exclusive side of [`sweep_lock_path`], which
 /// is what a creator holds while it makes the name and takes the lock: no file is
@@ -188,7 +207,13 @@ pub fn sweep_temporary(tmp_dir: &Path) -> Result<usize> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with("write-") || !name.ends_with(".tmp") {
+        // A file this crate built under `tmp/` is named
+        // `<TEMPORARY_PREFIX>-<pid>-<nanos>-<counter>.tmp` ([`lock_temporary`]); every
+        // other name there is somebody else's.
+        let Some(stem) = name.strip_prefix(TEMPORARY_PREFIX) else {
+            continue;
+        };
+        if !stem.starts_with('-') || !stem.ends_with(".tmp") {
             continue;
         }
         let path = entry.path();
@@ -346,9 +371,11 @@ impl Lease {
     /// for as long as a holder lives, so a caller that takes leases while holding a lock of
     /// its own (the push session registry does) waits for another publication, not for
     /// another session.
+    ///
+    /// The file it builds is the file every other temporary file is ([`lock_temporary`]), so
+    /// a taker killed between building it and publishing the name leaves one
+    /// [`sweep_temporary`] collects instead of one that stays for the life of the repository.
     pub fn take(path: &Path, tmp_dir: &Path) -> Result<Option<Lease>> {
-        fs::create_dir_all(tmp_dir)
-            .with_context(|| format!("create directory {}", tmp_dir.display()))?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create directory {}", parent.display()))?;
@@ -358,19 +385,9 @@ impl Lease {
             LeaseState::Free => {}
             LeaseState::Held | LeaseState::Unknown => return Ok(None),
         }
-        let temporary = unique_tmp_path(tmp_dir, "lease");
-        let file = {
-            // Held only while the name is created and locked, so a sweep of `tmp_dir`
-            // never meets an unlocked temporary file someone is about to take.
-            let _sweep = lock_file_shared(&sweep_lock_path(tmp_dir))?;
-            let file = fs::File::create(&temporary)
-                .with_context(|| format!("create temporary file {}", temporary.display()))?;
-            if let Err(error) = file.lock() {
-                let _ = fs::remove_file(&temporary);
-                return Err(error).with_context(|| format!("lock {}", temporary.display()));
-            }
-            file
-        };
+        // Built and locked under `tmp_dir`, where a sweep looks for it, and only then renamed
+        // onto its name.
+        let (temporary, file) = lock_temporary(tmp_dir)?;
         // The rename publishes the name together with the lock. What it replaces is the name
         // of a holder that is gone, or nothing at all - the only states a name may be in
         // here, because the ones it may not be in were answered above.
@@ -415,26 +432,38 @@ impl Lease {
 
     /// Remove the name at `path` if its holder is gone, and what that holder left behind.
     ///
-    /// `leftovers` runs while the name is known to have no holder and no other holder of a
-    /// lease of the same repository can publish or collect a name, so the name of a lease and
-    /// the thing it protects are collected as one step - never one without the other, and
-    /// never out from under a holder that published its name in between.
+    /// The name is looked at and removed under [`lease_names_lock`], and those are the two
+    /// steps that lock is held for: no collector removes the name a holder published after
+    /// its look, and no holder takes over a name a collector is removing.
+    ///
+    /// `leftovers` runs after the name is gone and outside that lock, because the lock
+    /// serialises the *names* of a repository's leases while what one name protects can be as
+    /// large as a whole staged transfer: holding it for the collection would make every
+    /// publisher of a lease - every record-set change and every push session, including the
+    /// ones a caller takes under a lock of its own - wait for another session's area to be
+    /// deleted. A collector killed before `leftovers` finished leaves what it was removing
+    /// without its name, and that is a state the next pass collects: an area nobody leases is
+    /// what [`crate::maintenance::sweep`] collects, and no holder takes the name over in
+    /// between - a name is one holder's own ([`unique_session_id`]), and a holder that starts
+    /// later publishes a name of its own instead of the one of a holder that is gone.
     ///
     /// Best effort, like every collection of a leftover: a directory or a name that cannot be
     /// asked about or removed is left for the next pass, and nothing is reported - a leftover
     /// that was not collected is not a failure of the operation that looked. The answer is
     /// whether this call found the holder gone.
     pub fn collect(path: &Path, tmp_dir: &Path, leftovers: impl FnOnce()) -> bool {
-        let Ok(_names) = lock_file(&lease_names_lock(tmp_dir)) else {
-            return false;
-        };
-        if !matches!(Self::state(path), LeaseState::Free) {
-            return false;
+        {
+            let Ok(_names) = lock_file(&lease_names_lock(tmp_dir)) else {
+                return false;
+            };
+            if !matches!(Self::state(path), LeaseState::Free) {
+                return false;
+            }
+            // A name that cannot be removed is one the next pass collects; what it protected
+            // goes after this, and that is what this call was for.
+            let _ = fs::remove_file(path);
         }
         leftovers();
-        // A name that cannot be removed is one the next pass collects; what it protected is
-        // already gone, and that is what this call was for.
-        let _ = fs::remove_file(path);
         true
     }
 }
@@ -630,6 +659,55 @@ mod tests {
         assert!(!leftovers.exists(), "the leftovers outlived their lease");
     }
 
+    /// Removing what a lease protected does not keep the repository's other leases shut: what
+    /// a sweep deletes is a whole staged area, and every record-set change and every push
+    /// session of the same repository publishes a lease while it runs.
+    #[test]
+    fn the_leftovers_of_a_holder_that_is_gone_are_removed_without_the_names_lock() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("leases").join("pass-1");
+        let other = temp.path().join("leases").join("pass-2");
+        let tmp = temp.path().join("tmp");
+
+        let held = Lease::take(&path, &tmp)
+            .unwrap()
+            .expect("the name was free");
+        drop(held);
+
+        let collected = Lease::collect(&path, &tmp, || {
+            assert!(
+                try_lock_file(&lease_names_lock(&tmp)).unwrap().is_some(),
+                "the names of the repository were held while the leftovers were removed"
+            );
+            // A lease of another name is published, and held, meanwhile.
+            let published = Lease::take(&other, &tmp)
+                .unwrap()
+                .expect("the name was free");
+            assert_eq!(Lease::state(&other), LeaseState::Held);
+            drop(published);
+        });
+        assert!(
+            collected,
+            "the name of a holder that is gone was not collected"
+        );
+        assert!(!path.exists());
+    }
+
+    /// A lease is published from the file every other temporary file is built as
+    /// ([`lock_temporary`]): a taker killed between building its file and giving it its name
+    /// leaves one the sweep collects, not one that stays for the life of the repository.
+    #[test]
+    fn the_temporary_file_of_a_lease_is_swept_when_its_taker_was_killed() {
+        let temp = TempDir::new().unwrap();
+        let tmp = temp.path().join("tmp");
+        let (leftover, file) = lock_temporary(&tmp).unwrap();
+        // The taker is gone: the kernel gave the lock back with its process.
+        drop(file);
+
+        assert_eq!(sweep_temporary(&tmp).unwrap(), 1);
+        assert!(!leftover.exists(), "the file of a killed taker was kept");
+    }
+
     /// Two locks taken through separate handles exclude each other, so handles
     /// that share one process serialise just like handles in different ones.
     #[test]
@@ -714,7 +792,7 @@ mod tests {
         .unwrap();
         // What a writer killed inside `fill` leaves: the name, with nobody holding
         // it.
-        let leftover = unique_tmp_path(&tmp, "write");
+        let leftover = unique_tmp_path(&tmp, TEMPORARY_PREFIX);
         fs::write(&leftover, b"half a pack").unwrap();
 
         assert_eq!(sweep_temporary(&tmp).unwrap(), 1);

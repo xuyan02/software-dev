@@ -2297,7 +2297,7 @@ fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
     fs::create_dir_all(&tmp).unwrap();
     // What a writer killed between creating the name and publishing it leaves:
     // the file, with nobody holding it.
-    let leftover = crate::util::unique_tmp_path(&tmp, "write");
+    let leftover = crate::util::unique_tmp_path(&tmp, crate::util::TEMPORARY_PREFIX);
     fs::write(&leftover, b"a pack that was never published").unwrap();
     // A write that is still running keeps its file.
     let running = crate::util::write_temporary(&tmp, |file| {
@@ -2324,7 +2324,7 @@ fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
 
     // Opening a repository is the other recovery point, for one no `gc` has run
     // on since the write was killed.
-    let leftover = crate::util::unique_tmp_path(&tmp, "write");
+    let leftover = crate::util::unique_tmp_path(&tmp, crate::util::TEMPORARY_PREFIX);
     fs::write(&leftover, b"another pack that was never published").unwrap();
     drop(repo);
     let repo = Repository::open(temp.path()).unwrap();
