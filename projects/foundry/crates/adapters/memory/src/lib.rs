@@ -23,7 +23,7 @@ use foundry_domain::{
     TaskLinkRelation, TransitionEvidence,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{RwLock, Weak};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -78,7 +78,12 @@ pub struct InMemoryStore {
     /// cloned out of the store instead, which let both read the same cursor and apply the
     /// same events: the child tasks of one event were created twice, the events appended
     /// twice, and the cursor moved backwards.
-    pub(crate) partition_locks: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    ///
+    /// Entries are held weakly so they can be dropped once no caller holds the lock: the map
+    /// is keyed by task id and task ids are never reused (`Uuid::now_v7`), so a map that only
+    /// ever grew would keep one `Arc<Mutex<()>>` per task this process ever dispatched, long
+    /// after `delete_project` removed the task from the store.
+    pub(crate) partition_locks: std::sync::Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl InMemoryStore {

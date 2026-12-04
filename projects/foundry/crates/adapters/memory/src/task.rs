@@ -17,7 +17,7 @@ use foundry_domain::{
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -802,17 +802,28 @@ impl InMemoryStore {
 
     /// Take the lock one task's partition is applied under.
     ///
-    /// The entry is created on first use and left in the map: the number of tasks a
-    /// process dispatches is bounded by the tasks it sees, and removing an entry while a
-    /// second caller is waiting on it would hand that caller a different lock.
+    /// Two callers of one task must get the same lock, so an entry may only disappear while
+    /// nobody holds it. The map therefore stores `Weak` handles: the strong count is at least
+    /// one for as long as a caller is waiting on or holding the lock, and the entry can be
+    /// dropped once the last caller releases it. Dead entries are swept here rather than in
+    /// `delete_project`, because "no strong handles" - not "the task is gone" - is what makes
+    /// removal safe.
     async fn task_partition_lock(&self, task_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = self
-            .partition_locks
-            .lock()
-            .expect("lock poisoned")
-            .entry(task_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = {
+            let mut locks = self.partition_locks.lock().expect("lock poisoned");
+            let recycled = locks.get(&task_id).and_then(Weak::upgrade);
+            match recycled {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    // A task id is never reused, so a dead entry for one id will not be asked
+                    // for again: sweep them in one pass instead of growing without bound.
+                    locks.retain(|_, entry| entry.strong_count() > 0);
+                    locks.insert(task_id, Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
         lock.lock_owned().await
     }
 

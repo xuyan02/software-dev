@@ -1,5 +1,6 @@
 //! Deterministic finalization of the integration-test workflow.
 
+use crate::tool_shell;
 use crate::{AgentRunRequest, RunError, RunResult, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
 
@@ -13,7 +14,7 @@ pub async fn run_finalize(
         task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     };
-    let task = tool_json(
+    let task = tool_shell::tool_json(
         tools,
         &context,
         "task_get",
@@ -21,7 +22,7 @@ pub async fn run_finalize(
     )
     .await?;
     let (level, failed) = product_level(&task);
-    let quality = tool_json(
+    let quality = tool_shell::tool_json(
         tools,
         &context,
         "project",
@@ -43,7 +44,7 @@ pub async fn run_finalize(
         None
     } else {
         Some(
-            tool_json(
+            tool_shell::tool_json(
                 tools,
                 &context,
                 "issue_create",
@@ -61,7 +62,7 @@ pub async fn run_finalize(
         )
     };
     let operation = "finalize:done";
-    tool_json(
+    tool_shell::tool_json(
         tools,
         &context,
         "task_operation",
@@ -125,26 +126,6 @@ fn find_string(value: &Value, prefix: &str) -> Option<String> {
         Value::Object(map) => map.values().find_map(|item| find_string(item, prefix)),
         _ => None,
     }
-}
-
-async fn tool_json(
-    tools: &ToolRegistry,
-    context: &ToolContext,
-    name: &str,
-    arguments: Value,
-) -> Result<Value, RunError> {
-    let output = tools
-        .call(name, arguments, context)
-        .await
-        .map_err(|error| RunError::Graph(format!("{name} failed: {error}")))?;
-    if output.is_error {
-        return Err(RunError::Graph(format!(
-            "{name} failed: {}",
-            output.content
-        )));
-    }
-    serde_json::from_str(&output.content)
-        .map_err(|error| RunError::Graph(format!("{name} returned invalid JSON: {error}")))
 }
 
 #[cfg(test)]

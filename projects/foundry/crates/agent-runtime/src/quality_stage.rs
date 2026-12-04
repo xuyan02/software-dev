@@ -242,7 +242,7 @@ pub async fn run_finalize(
             // and use the platform-level `failed` operation so it becomes
             // visible and retryable.
             let RunError::Graph(reason) = &error;
-            let _ = tool_json(
+            let _ = crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "task_comment",
@@ -252,7 +252,7 @@ pub async fn run_finalize(
                 }),
             )
             .await;
-            let _ = tool_json(
+            let _ = crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "task_operation",
@@ -273,14 +273,14 @@ async fn run_finalize_steps(
     request: AgentRunRequest,
     context: graph_agent::ToolContext,
 ) -> Result<RunResult, RunError> {
-    let task = tool_json(
+    let task = crate::tool_shell::tool_json(
         &tools,
         &context,
         "task_get",
         json!({ "task_id": request.task_id }),
     )
     .await?;
-    let current = tool_json(
+    let current = crate::tool_shell::tool_json(
         &tools,
         &context,
         "project",
@@ -308,7 +308,7 @@ async fn run_finalize_steps(
         gate.review(level, reviewed);
     }
     let candidate = gate.candidate_level();
-    let quality = tool_json(
+    let quality = crate::tool_shell::tool_json(
         &tools,
         &context,
         "project",
@@ -323,7 +323,7 @@ async fn run_finalize_steps(
     .await?;
     let downstream = match spec.next_pool {
         Some(pool) => Some(
-            tool_json(
+            crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "issue_create",
@@ -340,7 +340,7 @@ async fn run_finalize_steps(
     };
     let comment_issue = if has_comments {
         Some(
-            tool_json(
+            crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "issue_create",
@@ -368,7 +368,7 @@ async fn run_finalize_steps(
         None
     };
     let operation = "finalize:done";
-    tool_json(
+    crate::tool_shell::tool_json(
         &tools,
         &context,
         "task_operation",
@@ -940,14 +940,14 @@ async fn report_unrunnable(
         project_id: request.project_id.clone(),
     };
     let task_id = request.task_id.clone();
-    let _ = tool_json(
+    let _ = crate::tool_shell::tool_json(
         tools,
         &tool_context,
         "task_comment",
         json!({ "task_id": task_id, "body": format!("本轮无法完成：{reason}") }),
     )
     .await;
-    let _ = tool_json(
+    let _ = crate::tool_shell::tool_json(
         tools,
         &tool_context,
         "task_operation",
@@ -982,26 +982,6 @@ impl SkillRegistry for NoSkills {
     fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
         Ok(None)
     }
-}
-
-pub(crate) async fn tool_json(
-    tools: &ToolRegistry,
-    context: &graph_agent::ToolContext,
-    name: &str,
-    arguments: Value,
-) -> Result<Value, RunError> {
-    let output = tools
-        .call(name, arguments, context)
-        .await
-        .map_err(|error| RunError::Graph(format!("{name} failed: {error}")))?;
-    if output.is_error {
-        return Err(RunError::Graph(format!(
-            "{name} failed: {}",
-            output.content
-        )));
-    }
-    serde_json::from_str(&output.content)
-        .map_err(|error| RunError::Graph(format!("{name} returned invalid JSON: {error}")))
 }
 
 #[cfg(test)]

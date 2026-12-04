@@ -122,7 +122,7 @@ pub async fn run_review(
         Ok(result) => Ok(result),
         Err(error) => {
             let RunError::Graph(reason) = &error;
-            let _ = crate::quality_stage::tool_json(
+            let _ = crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "task_comment",
@@ -132,7 +132,7 @@ pub async fn run_review(
                 }),
             )
             .await;
-            let _ = crate::quality_stage::tool_json(
+            let _ = crate::tool_shell::tool_json(
                 &tools,
                 &context,
                 "task_operation",

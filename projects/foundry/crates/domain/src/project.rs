@@ -287,6 +287,10 @@ impl Project {
             member.revoked_identities.sort();
             member.revoked_identities.dedup();
         }
+        // Who may act as a human role is a member change like the others: without the version
+        // bump the optimistic-concurrency check in `save` always matches, so two switches
+        // interleaved with another member write silently overwrite each other.
+        self.touch();
         Ok(())
     }
 
@@ -541,6 +545,21 @@ mod tests {
             assert_eq!(profile.as_str().parse::<CapsuleProfile>(), Ok(profile));
         }
         assert!("browser".parse::<CapsuleProfile>().is_err());
+    }
+
+    #[test]
+    fn revoking_an_identity_bumps_the_version() {
+        // An identity switch decides who may act as a human role, so it has to take part in the
+        // aggregate's optimistic concurrency like every other member write.
+        let mut project = project();
+        let creator = project.creator_id().expect("creator");
+        let version = project.version;
+        let updated_at = project.updated_at;
+        project
+            .set_member_identity(creator, "arche_reviewer", false)
+            .unwrap();
+        assert_eq!(project.version, version + 1);
+        assert!(project.updated_at > updated_at);
     }
 
     #[test]

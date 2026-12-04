@@ -1,5 +1,6 @@
 //! Deterministic merge-request creation for arche quality stages.
 
+use crate::tool_shell;
 use crate::{AgentRunRequest, RunError, RunResult, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
 
@@ -15,7 +16,7 @@ pub async fn run(
         task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     };
-    let task = tool_json(
+    let task = tool_shell::tool_json(
         tools,
         &context,
         "task_get",
@@ -32,7 +33,8 @@ pub async fn run(
         .and_then(Value::as_str)
         .filter(|title| !title.is_empty())
         .unwrap_or("Design");
-    let project = tool_json(tools, &context, "project", json!({ "action": "get" })).await?;
+    let project =
+        tool_shell::tool_json(tools, &context, "project", json!({ "action": "get" })).await?;
     let target_branch = project
         .get("arche_branch")
         .and_then(Value::as_str)
@@ -56,7 +58,7 @@ pub async fn run(
     // The merge request is created only after the operation is known to be allowed: creating it
     // first left a merge request attached to the task on platforms where the stage does not
     // declare `created`, and the error path had no way to take it back.
-    let merge_request = tool_json(
+    let merge_request = tool_shell::tool_json(
         tools,
         &context,
         "merge_request",
@@ -71,7 +73,7 @@ pub async fn run(
     )
     .await?;
 
-    tool_json(
+    tool_shell::tool_json(
         tools,
         &context,
         "task_operation",
@@ -90,24 +92,4 @@ pub async fn run(
             .to_string(),
         ),
     })
-}
-
-async fn tool_json(
-    tools: &ToolRegistry,
-    context: &ToolContext,
-    name: &str,
-    arguments: Value,
-) -> Result<Value, RunError> {
-    let output = tools
-        .call(name, arguments, context)
-        .await
-        .map_err(|error| RunError::Graph(format!("{name} failed: {error}")))?;
-    if output.is_error {
-        return Err(RunError::Graph(format!(
-            "{name} failed: {}",
-            output.content
-        )));
-    }
-    serde_json::from_str(&output.content)
-        .map_err(|error| RunError::Graph(format!("{name} returned invalid JSON: {error}")))
 }

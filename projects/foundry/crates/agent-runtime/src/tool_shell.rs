@@ -78,6 +78,31 @@ pub fn command_error(command: &str, output: &ShellResult) -> String {
     text
 }
 
+/// Call a tool and parse its answer as JSON.
+///
+/// A failed tool call answers with `is_error` and a message rather than a payload, so every
+/// deterministic node has to treat that as a failure before parsing. Four nodes kept their own
+/// copy of this helper; the rule lives here so a change reaches all of them.
+pub async fn tool_json(
+    tools: &graph_agent::ToolRegistry,
+    context: &graph_agent::ToolContext,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, crate::RunError> {
+    let output = tools
+        .call(name, arguments, context)
+        .await
+        .map_err(|error| crate::RunError::Graph(format!("{name} failed: {error}")))?;
+    if output.is_error {
+        return Err(crate::RunError::Graph(format!(
+            "{name} failed: {}",
+            output.content
+        )));
+    }
+    serde_json::from_str(&output.content)
+        .map_err(|error| crate::RunError::Graph(format!("{name} returned invalid JSON: {error}")))
+}
+
 pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }

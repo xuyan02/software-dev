@@ -10,4 +10,3 @@ Planned files:
 - `requirement.schema.json`
 - `design-doc.schema.json`
 - `adr.schema.json`
-- `decision.schema.json`

@@ -44,10 +44,7 @@ impl StyleReviewAgent {
             )
             .llm_node(REVIEW_NODE, StyleReviewNode { system, user })
             .node(UPLOAD_NODE, ArcheUploadNode::new()?)
-            .node(
-                DECIDE_NODE,
-                RequirementReviewDecisionNode::new(Arc::clone(&shell)),
-            )
+            .node(DECIDE_NODE, RequirementReviewDecisionNode::new())
             .edge(PREPARE_NODE, 0, REVIEW_NODE)
             .edge(PREPARE_NODE, 1, FAILED_EXIT)
             .edge(REVIEW_NODE, 0, UPLOAD_NODE)

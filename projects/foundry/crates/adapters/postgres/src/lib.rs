@@ -686,15 +686,10 @@ impl ProjectRepository for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
-        // `project_briefs` predates the cascade rules and is never dropped: its
-        // `project_id` is a plain foreign key, so a row left behind by the early
-        // clarification flow made the final `delete from projects` fail with a
-        // foreign key violation and rolled the whole delete back.
-        sqlx::query("delete from project_briefs where project_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+        // Every table that referenced a project has been dropped (project_briefs by 0029,
+        // links and decisions by 0075, the anchor/requirements/project document tables by
+        // 0067) or cascades, so `projects` is the last row to go. Deleting from a table that
+        // no longer exists would abort the whole transaction with `undefined_table`.
         sqlx::query("delete from projects where id = $1")
             .bind(id)
             .execute(&mut *tx)

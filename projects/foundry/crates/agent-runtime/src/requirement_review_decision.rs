@@ -3,22 +3,27 @@
 //! After a reviewer uploads comments, decide `approved` or `rejected` from the
 //! presence of open comments and send the current stage's operation.
 
-use crate::{Shell, ShellOutput};
+use crate::tool_shell;
 use async_trait::async_trait;
 use graph_agent::{Context, Node, NodeError, TransitionIndex};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(300);
-
-pub struct RequirementReviewDecisionNode {
-    shell: Arc<dyn Shell>,
-}
+/// Decides a requirement review stage from the open comments of the requirement space.
+///
+/// The node reads what it needs through the `shell` tool, like every other deterministic
+/// node: holding an `Arc<dyn Shell>` here gave this one stage its own quoting, its own error
+/// text and its own 300 s timeout instead of the shared `tool_shell` helpers.
+pub struct RequirementReviewDecisionNode;
 
 impl RequirementReviewDecisionNode {
-    pub fn new(shell: Arc<dyn Shell>) -> Self {
-        Self { shell }
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for RequirementReviewDecisionNode {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -27,18 +32,17 @@ impl Node for RequirementReviewDecisionNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let task_id = ctx.var::<String>("task_id")?;
         let registry = ctx.tool_registry()?.clone();
-        let comments = match run_arche(
-            &self.shell,
-            &workspace(ctx)?,
-            "comment list requirement --subtree --open",
-        )
-        .await
-        {
+        let workspace = workspace(ctx)?;
+        let command = format!(
+            "cd {} && arche comment list requirement --subtree --open",
+            tool_shell::quote(&workspace)
+        );
+        let comments = match tool_shell::call_shell(ctx, &command).await {
             Ok(output) if output.exit_code == Some(0) => output.stdout,
             Ok(output) => {
                 return Ok(json!({
                     "ok": false,
-                    "error": command_error("arche comment list", &output),
+                    "error": tool_shell::command_error("arche comment list", &output),
                 }));
             }
             Err(error) => return Ok(json!({"ok": false, "error": error})),
@@ -152,35 +156,6 @@ fn workspace(ctx: &Context) -> Result<String, NodeError> {
             .var::<String>("workspace")
             .unwrap_or_else(|_| "/home/project".to_owned())),
     }
-}
-
-async fn run_arche(
-    shell: &Arc<dyn Shell>,
-    workspace: &str,
-    args: &str,
-) -> Result<ShellOutput, String> {
-    let command = format!("cd '{}' && arche {}", workspace, args);
-    match tokio::time::timeout(TIMEOUT, shell.exec(&command)).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err(format!("shell command timed out: {command}")),
-    }
-}
-
-fn command_error(command: &str, output: &ShellOutput) -> String {
-    let mut text = format!("{command} failed");
-    if let Some(code) = output.exit_code {
-        text.push_str(&format!(" (exit {code})"));
-    }
-    if !output.stdout.trim().is_empty() {
-        text.push('\n');
-        text.push_str(output.stdout.trim());
-    }
-    if !output.stderr.trim().is_empty() {
-        text.push('\n');
-        text.push_str(output.stderr.trim());
-    }
-    text
 }
 
 #[cfg(test)]
