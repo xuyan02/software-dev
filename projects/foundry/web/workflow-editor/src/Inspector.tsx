@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { TitleEditor } from './TitleEditor';
 import {
+  ASSIGNMENT_HINT,
   ENDED_STAGE,
   EVENT_KINDS,
   ROLE_KIND_LABELS,
@@ -53,23 +54,72 @@ export type BodyUpdate = ((
 
 const SET_STATES: TaskState[] = ['pending', 'in_progress', 'failed'];
 
+/**
+ * One entry of the "可用" list under a script field: the label on the button and, when they
+ * differ, the text inserted at the caret.
+ */
+interface ScriptToken {
+  label: string;
+  insert?: string;
+  title?: string;
+}
+
+/** The two modes of a script field: `on` is an expression, every `action` is a program. */
+type ScriptMode = 'program' | 'expression';
+
+/**
+ * The builtin functions that count a workflow's children. The compiler accepts all four in any
+ * expression (crates/domain/src/task/script.rs), so every one of them is offered with each
+ * visible workflow id.
+ */
+const SCRIPT_COUNT_FUNCTIONS = [
+  'count_children',
+  'count_active_children',
+  'count_failed_children',
+  'count_abandoned_children',
+];
+
+/**
+ * `create_issue(...)` is a statement, so only a program field (`action`) can hold it, and it
+ * takes named arguments: without a skeleton here its seven argument names would have to be
+ * recalled from the RFC.
+ */
+const CREATE_ISSUE_TOKEN: ScriptToken = {
+  label: 'create_issue(...)',
+  insert: "create_issue(kind = 'bug', title = '标题')",
+  title:
+    '创建 issue：kind（feedback/bug/question/idea/task_request/incident）和 title 必填，可选 description、relation、pool、task_workflow、task_title。',
+};
+
+/** Variables, fields and builtins a script field of this scope and mode can name (§13.11). */
 function scriptScope(
   body: WorkflowBody,
   stage: WorkflowStage,
   eventFields: string[],
   workflowIds: string[],
-): string[] {
-  const tokens = [
+  mode: ScriptMode,
+): ScriptToken[] {
+  const labels = [
     ...Object.keys(body.vars),
     ...Object.keys(stage.vars),
     'result',
     'task.state',
     'task.title',
     ...body.roles.map((role) => `active_actors('${role.name}')`),
-    ...workflowIds.map((id) => `count_children('${id}')`),
+    ...workflowIds.flatMap((id) =>
+      SCRIPT_COUNT_FUNCTIONS.map((name) => `${name}('${id}')`),
+    ),
     ...eventFields,
   ];
-  return [...new Set(tokens)];
+  const tokens: ScriptToken[] = [];
+  const seen = new Set<string>();
+  for (const label of labels) {
+    if (seen.has(label)) continue;
+    seen.add(label);
+    tokens.push({ label });
+  }
+  if (mode === 'program') tokens.push(CREATE_ISSUE_TOKEN);
+  return tokens;
 }
 
 function eventFields(event: EventSpec): string[] {
@@ -111,7 +161,7 @@ function ScriptInput({
   label: string;
   rows?: number;
   field?: string;
-  tokens?: string[];
+  tokens?: ScriptToken[];
   hint?: string;
   autoFocus?: boolean;
 }) {
@@ -126,19 +176,19 @@ function ScriptInput({
     );
   }
 
-  const insert = (token: string) => {
+  const insertAtCaret = (text: string) => {
     const element = ref.current;
     if (!element) {
-      onChange(value + token);
+      onChange(value + text);
       return;
     }
     const start = element.selectionStart ?? value.length;
     const end = element.selectionEnd ?? value.length;
-    const next = value.slice(0, start) + token + value.slice(end);
+    const next = value.slice(0, start) + text + value.slice(end);
     onChange(next);
     requestAnimationFrame(() => {
       element.focus();
-      const position = start + token.length;
+      const position = start + text.length;
       element.setSelectionRange(position, position);
     });
   };
@@ -162,17 +212,20 @@ function ScriptInput({
       {tokens.length > 0 && (
         <div className="script-tokens" aria-label="可用变量和函数">
           <span className="hint">可用：</span>
-          {tokens.map((token) => (
-            <button
-              type="button"
-              key={token}
-              className="token"
-              onClick={() => insert(token)}
-              title={`插入 ${token}`}
-            >
-              {token}
-            </button>
-          ))}
+          {tokens.map((token) => {
+            const insert = token.insert ?? token.label;
+            return (
+              <button
+                type="button"
+                key={token.label}
+                className="token"
+                onClick={() => insertAtCaret(insert)}
+                title={token.title ?? `插入 ${insert}`}
+              >
+                {token.label}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
@@ -283,6 +336,7 @@ function OperationInspector({
     stage,
     operationEventFields(),
     workflowIds,
+    'program',
   );
   const [nameError, setNameError] = useState<string | null>(null);
   const rename = (next: string): boolean => {
@@ -540,7 +594,13 @@ function EventInspector({
       (current) => updateEvent(current, stage.name, index, change),
       options,
     );
-  const tokens = scriptScope(body, stage, eventFields(event), workflowIds);
+  const tokens = scriptScope(
+    body,
+    stage,
+    eventFields(event),
+    workflowIds,
+    'program',
+  );
 
   if (readOnly) {
     return (
@@ -903,7 +963,9 @@ function TransitionInspector({
       options,
     );
   const pattern = approvalPattern(stage, transition);
-  const tokens = scriptScope(body, stage, [], workflowIds);
+  // `on` is an expression, so it gets neither `create_issue` nor a statement skeleton.
+  const onTokens = scriptScope(body, stage, [], workflowIds, 'expression');
+  const actionTokens = scriptScope(body, stage, [], workflowIds, 'program');
   const parallel = stage.transitions.filter(
     (item) => item.to === transition.to,
   ).length;
@@ -950,8 +1012,8 @@ function TransitionInspector({
         rows={4}
         field="on"
         value={transition.on}
-        tokens={tokens}
-        hint="必须是返回 boolean 的表达式；on 中不能使用任何 event.* 字段。"
+        tokens={onTokens}
+        hint="必须是返回 boolean 的表达式；on 中不能使用任何 event.* 字段，也不能写 create_issue 这类语句（只在 action 里可用）。"
         autoFocus={transition.on === 'false'}
         onChange={(on) =>
           mutate((value) => (value.on = on), {
@@ -966,7 +1028,7 @@ function TransitionInspector({
         rows={4}
         field="transition-action"
         value={transition.action}
-        tokens={tokens}
+        tokens={actionTokens}
         hint="同样不能使用 event.*。目标是 ended 时可在这里写入 result。"
         onChange={(action) =>
           mutate((value) => (value.action = action), {
@@ -1764,12 +1826,30 @@ function RoleInspector({
   onSelect(selection: Selection | null): void;
 }) {
   const references = roleReferenceTargets(body, role.name);
+  const [assignmentError, setAssignmentError] = useState<string | null>(null);
+  // A draft written through the API or copied from an older definition can already carry an
+  // assignment publish refuses; the field has to show that too, not only a rejected edit.
+  const storedProblem = isKey(role.assignment) ? null : ASSIGNMENT_HINT;
   const set = (mutate: (value: RoleSpec) => void, options?: EditOptions) =>
     onChange((current) => {
       const roles = current.roles.map((item) => ({ ...item }));
       mutate(roles[index]);
       return { ...current, roles };
     }, options);
+  // The create path (`panels.tsx` `add()`) refuses an assignment that does not match
+  // `[a-z][a-z0-9_]*`, and publish does too (`missing_assignment` / `invalid_assignment`). The
+  // edit path has to reject the same values instead of writing them into the draft.
+  const rename = (next: string): boolean => {
+    if (!isKey(next)) {
+      setAssignmentError(ASSIGNMENT_HINT);
+      return false;
+    }
+    setAssignmentError(null);
+    set((value) => (value.assignment = next), {
+      label: `修改角色 ${role.name} assignment`,
+    });
+    return true;
+  };
 
   if (readOnly) {
     return (
@@ -1808,21 +1888,19 @@ function RoleInspector({
           ))}
         </select>
       </label>
-      <label className="field">
-        assignment
-        <input
-          value={role.assignment}
-          onChange={(event) =>
-            set((value) => (value.assignment = event.target.value), {
-              coalesce: true,
-              label: `修改角色 ${role.name} assignment`,
-            })
-          }
-        />
-        <span className="hint">
-          智能体角色填 workflow，人类角色填身份。
-        </span>
-      </label>
+      <KeyInput
+        key={role.name}
+        value={role.assignment}
+        label="assignment"
+        readOnly={false}
+        field="role-assignment"
+        invalid={storedProblem !== null}
+        onCommit={rename}
+      />
+      {(assignmentError ?? storedProblem) && (
+        <p className="error-text">{assignmentError ?? storedProblem}</p>
+      )}
+      <p className="hint">智能体角色填 workflow，人类角色填身份；不能为空。</p>
       <div className="row-actions">
         <button
           type="button"

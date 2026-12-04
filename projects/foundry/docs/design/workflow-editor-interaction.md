@@ -691,6 +691,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - `name`：只读，创建后不可改（原因见 12.6）。
 - 类型：人类/智能体。
 - `assignment`：智能体角色填 workflow，人类角色填身份；不能为空。
+- `assignment` 按与新增角色相同的规则校验（`[a-z][a-z0-9_]*`）：不匹配时不写入草稿，字段下方显示错误、输入框 `aria-invalid`；草稿里已有的非法值同样就地提示。校验错误 `roles[i].assignment` 定位到该字段。
 - 删除：被 `active_roles`、operation.roles 或 `active_actors('<name>')` 脚本引用时禁用，列出引用（可点击定位）。删除不可用时不弹确认。
 - 脚本引用按 token 判断：`active_actors` 与参数之间可有任意空白和 `//` 注释（RFC 0007 §2.1），`active_actors ( 'owner' )`、跨行写法同样算引用；注释或其它字符串字面量里出现的同名文本不算。
 - 只读：文档式展示。
@@ -702,6 +703,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 不列出 `result`；在面板说明“`result` 是内置任务级 string 变量，在脚本和完成路径中使用”。
 - 名称不能与任何 stage 变量重名；添加/改名时立即检查并提示冲突的 stage。
 - 删除前扫描所有 stage 的 action/on；列出受影响的字段并确认。
+- 引用按 token 判断，与服务端编译结果一致：注释、字符串字面量和路径段（`task.state`）里的同名文本不算引用变量 `state`；赋值和读取都算引用。
 - 只读：文档式列表，显示 display_name 为主、name 和类型为次。
 
 ### 13.9 stage 变量
@@ -710,7 +712,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 每次进入 stage（包括自转移）按声明重新初始化，离开后丢弃；面板要写明这一点。
 - 名称不能与任务变量重名；不能是 `result`。跨 stage 同名合法（RFC 0006 §3.1），所以这里不检查其它
   stage 的变量名，也不把同名当成需要处理的冲突；发布校验同样只拦 `variable_shadows_task_variable`。
-- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。
+- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。引用判定同 13.8（按 token，注释、字面量与路径段不算）。
 - 只读：文档式列表。
 
 ### 13.10 标题模板
@@ -738,6 +740,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 - 等宽字体、关闭拼写检查、保留换行。
 - 字段上方或下方显示“可用变量”清单，按当前上下文列出 task 变量、stage 变量、`result` 和内置函数；点击名称插入到光标处。
+- 清单随模式变化：`action`（program）额外给出 `create_issue(...)` 骨架，`on`（expression）只给表达式，不提示语句型能力。内置函数按脚本语言实际提供的四条给出：`count_children`、`count_active_children`、`count_failed_children`、`count_abandoned_children`。
 - 显示当前事件的字段表（见下）。
 - 校验错误通过路径定位到字段；如果错误消息包含行列，显示行列。
 - 不劫持 Tab；Tab 仍然移动焦点。缩进用两个空格，用户自己输入。
@@ -746,7 +749,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 | 上下文 | 可读 |
 |---|---|
-| 所有 action / `on` | task 变量、当前 stage 变量、`result`、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、字面量 |
+| 所有 action / `on` | task 变量、当前 stage 变量、`result`、`task.state`、`task.title`、`active_actors('role')`、`count_children('workflow')`、`count_active_children('workflow')`、`count_failed_children('workflow')`、`count_abandoned_children('workflow')`、字面量 |
 | operation action | 额外：`event.actor` |
 | `task.created` action | 无额外字段 |
 | `task.state_changed` action | 额外：`event.state` |
@@ -754,6 +757,8 @@ RFC 0007 §11 规定的目标编辑器：
 | `child.state_changed` action | 额外：`event.child.id`、`event.child.workflow`、`event.child.state`、`event.child.result` |
 | transition action | 无 `event.*` |
 | transition `on` | 无 `event.*`；必须返回 boolean |
+
+`create_issue(...)` 是语句，只在 `action`（program）中合法，`on` 里写它会被发布校验拒绝。
 
 `result` 只在脚本和完成路径中出现，不在任务变量面板中列出。
 

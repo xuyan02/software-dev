@@ -54,15 +54,18 @@ export function KeyInput({
   label,
   readOnly,
   field,
+  invalid: storedInvalid = false,
 }: {
   value: string;
   onCommit(value: string): boolean;
   label: string;
   readOnly: boolean;
   field?: string;
+  /** Whether the committed `value` already fails the caller's check, e.g. an old draft. */
+  invalid?: boolean;
 }) {
   const [draft, setDraft] = useState(value);
-  const [invalid, setInvalid] = useState(false);
+  const [rejected, setRejected] = useState(false);
   // Escape has to *cancel*, and it cannot do that by setting the draft back to `value`: the
   // `setState` above only schedules a render, while the `blur()` right after it dispatches
   // `focusout` synchronously - so `onBlur` still sees this render's closure, where `draft` is
@@ -74,7 +77,7 @@ export function KeyInput({
   const cancelled = useRef(false);
   useEffect(() => {
     setDraft(value);
-    setInvalid(false);
+    setRejected(false);
   }, [value]);
   return (
     <label className="field">
@@ -83,11 +86,11 @@ export function KeyInput({
         value={draft}
         readOnly={readOnly}
         data-field={field}
-        aria-invalid={invalid || undefined}
+        aria-invalid={storedInvalid || rejected || undefined}
         onChange={(event) => {
           cancelled.current = false;
           setDraft(event.target.value);
-          setInvalid(false);
+          setRejected(false);
         }}
         onBlur={() => {
           if (cancelled.current) {
@@ -96,14 +99,14 @@ export function KeyInput({
           }
           if (draft.trim() === value) return;
           const ok = onCommit(draft.trim());
-          setInvalid(!ok);
+          setRejected(!ok);
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter') event.currentTarget.blur();
           if (event.key === 'Escape') {
             cancelled.current = true;
             setDraft(value);
-            setInvalid(false);
+            setRejected(false);
             event.currentTarget.blur();
           }
         }}

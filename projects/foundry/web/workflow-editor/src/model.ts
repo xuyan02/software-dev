@@ -100,6 +100,14 @@ export function isKey(value: string): boolean {
   return /^[a-z][a-z0-9_]*$/.test(value);
 }
 
+/**
+ * Error text for a role `assignment`, which is the rule publish enforces
+ * (`missing_assignment` / `invalid_assignment`). The role panel's create and edit paths both
+ * refuse the same values, so they show the same sentence.
+ */
+export const ASSIGNMENT_HINT =
+  'assignment 不能为空，必须以小写字母开头，只能包含小写字母、数字和下划线。';
+
 export function findStage(
   body: WorkflowBody,
   name: string,
@@ -481,12 +489,100 @@ export function stageVarNames(body: WorkflowBody): string[] {
   return [...names];
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Any whitespace, which may separate two script tokens (RFC 0007 §2.1). */
+const SCRIPT_WHITESPACE = /\s/;
+
+function isScriptIdentStart(ch: string): boolean {
+  return ch >= 'a' && ch <= 'z';
 }
 
-function mentions(source: string, name: string): boolean {
-  return new RegExp(`\\b${escapeRegExp(name)}\\b`).test(source);
+function isScriptIdentPart(ch: string): boolean {
+  return isScriptIdentStart(ch) || (ch >= '0' && ch <= '9') || ch === '_';
+}
+
+/** Index after the whitespace and `//` comments at `index`. */
+function skipScriptTrivia(source: string, index: number): number {
+  let cursor = index;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    if (character === '/' && source[cursor + 1] === '/') {
+      while (cursor < source.length && source[cursor] !== '\n') cursor += 1;
+      continue;
+    }
+    if (!SCRIPT_WHITESPACE.test(character)) break;
+    cursor += 1;
+  }
+  return cursor;
+}
+
+/** Index after the string literal starting at `index`. */
+function skipScriptString(source: string, index: number): number {
+  let cursor = index + 1;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    // A newline closes a literal the lexer would reject; keep scanning past it.
+    if (character === '\n') return cursor;
+    if (character === '\\') {
+      cursor += 2;
+      continue;
+    }
+    if (character === "'") return cursor + 1;
+    cursor += 1;
+  }
+  return cursor;
+}
+
+/**
+ * Scans the identifiers of a script, stopping as soon as `visit` returns true.
+ *
+ * The script lexer skips whitespace, `//` comments and string literals, so a reference is an
+ * identifier token, not an occurrence of the text: a name inside a comment or another literal
+ * is not one. `member` reports that the identifier directly follows a `.`, which makes it a path
+ * segment (`task.state`) instead of a variable; `end` is the index just past the identifier.
+ */
+function scanScriptIdents(
+  source: string,
+  visit: (name: string, end: number, member: boolean) => boolean,
+): boolean {
+  let index = 0;
+  let member = false;
+  while (index < source.length) {
+    index = skipScriptTrivia(source, index);
+    if (index >= source.length) break;
+    const character = source[index];
+    if (character === "'") {
+      index = skipScriptString(source, index);
+      member = false;
+      continue;
+    }
+    if (isScriptIdentStart(character)) {
+      const start = index;
+      while (index < source.length && isScriptIdentPart(source[index])) {
+        index += 1;
+      }
+      if (visit(source.slice(start, index), index, member)) return true;
+      member = false;
+      continue;
+    }
+    member = character === '.';
+    index += 1;
+  }
+  return false;
+}
+
+/**
+ * Whether a script uses a variable, by reading it or by assigning it.
+ *
+ * Whole identifiers only, and not path segments: for a variable called `state`, `task.state` is
+ * not a use. This is the rule the server compiles the same scripts with (`reads` / `writes` in
+ * crates/domain/src/task/script.rs), so the delete confirmation and the rename hint list exactly
+ * the fields that would break, instead of any field that happens to contain the name.
+ */
+function scriptUsesVariable(source: string, name: string): boolean {
+  return scanScriptIdents(
+    source,
+    (ident, _end, member) => !member && ident === name,
+  );
 }
 
 /**
@@ -502,24 +598,24 @@ export function variableReferences(
   for (const stage of body.stages) {
     if (stageName !== undefined && stage.name !== stageName) continue;
     stage.operations.forEach((operation, index) => {
-      if (mentions(operation.action, name)) {
+      if (scriptUsesVariable(operation.action, name)) {
         references.push(
           `${stage.name} 的操作 ${operation.name || index + 1} 的 action`,
         );
       }
     });
     stage.events.forEach((event, index) => {
-      if (mentions(event.action, name)) {
+      if (scriptUsesVariable(event.action, name)) {
         references.push(
           `${stage.name} 的事件 ${event.event}（第 ${index + 1} 个）的 action`,
         );
       }
     });
     stage.transitions.forEach((transition, index) => {
-      if (mentions(transition.on, name)) {
+      if (scriptUsesVariable(transition.on, name)) {
         references.push(`${stage.name} 的转移 ${index + 1} 的 on`);
       }
-      if (mentions(transition.action, name)) {
+      if (scriptUsesVariable(transition.action, name)) {
         references.push(`${stage.name} 的转移 ${index + 1} 的 action`);
       }
     });
@@ -577,54 +673,6 @@ export function stageIncomingReferences(
   return references;
 }
 
-function isScriptIdentStart(ch: string): boolean {
-  return ch >= 'a' && ch <= 'z';
-}
-
-function isScriptIdentPart(ch: string): boolean {
-  return isScriptIdentStart(ch) || (ch >= '0' && ch <= '9') || ch === '_';
-}
-
-/** Skips whitespace and `//` comments, which may sit between any two tokens. */
-function skipScriptTrivia(source: string, index: number): number {
-  let cursor = index;
-  while (cursor < source.length) {
-    const character = source[cursor];
-    if (character === '/' && source[cursor + 1] === '/') {
-      while (cursor < source.length && source[cursor] !== '\n') cursor += 1;
-      continue;
-    }
-    if (
-      character === ' ' ||
-      character === '\n' ||
-      character === '\r' ||
-      character === '\t'
-    ) {
-      cursor += 1;
-      continue;
-    }
-    break;
-  }
-  return cursor;
-}
-
-/** Index after the closing quote of the string literal starting at `index`. */
-function skipScriptString(source: string, index: number): number {
-  let cursor = index + 1;
-  while (cursor < source.length) {
-    const character = source[cursor];
-    // A newline closes a literal the lexer would reject; keep scanning past it.
-    if (character === '\n') return cursor;
-    if (character === '\\') {
-      cursor += 2;
-      continue;
-    }
-    if (character === "'") return cursor + 1;
-    cursor += 1;
-  }
-  return cursor;
-}
-
 /** Whether `active_actors('<name>')` starts at `index`. */
 function readsRoleAt(source: string, index: number, name: string): boolean {
   let cursor = skipScriptTrivia(source, index);
@@ -647,31 +695,11 @@ function readsRoleAt(source: string, index: number, name: string): boolean {
  * lines count, while the same text inside a comment or another string literal does not.
  */
 function scriptReadsRole(source: string, name: string): boolean {
-  let index = 0;
-  while (index < source.length) {
-    index = skipScriptTrivia(source, index);
-    if (index >= source.length) break;
-    const character = source[index];
-    if (character === "'") {
-      index = skipScriptString(source, index);
-      continue;
-    }
-    if (!isScriptIdentStart(character)) {
-      index += 1;
-      continue;
-    }
-    const start = index;
-    while (index < source.length && isScriptIdentPart(source[index])) {
-      index += 1;
-    }
-    if (
-      source.slice(start, index) === 'active_actors' &&
-      readsRoleAt(source, index, name)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return scanScriptIdents(
+    source,
+    (ident, end, member) =>
+      !member && ident === 'active_actors' && readsRoleAt(source, end, name),
+  );
 }
 
 /**

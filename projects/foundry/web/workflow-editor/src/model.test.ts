@@ -12,6 +12,7 @@ import {
   stageIncomingReferences,
   uniqueOperationName,
   updateStage,
+  variableReferences,
 } from './model';
 import type { WorkflowBody } from './types';
 
@@ -253,6 +254,43 @@ describe('AST edits', () => {
       });
     });
     expect(roleReferenceTargets(untouched, 'qa')).toEqual([]);
+  });
+
+  it('reports the fields that read or assign a variable', () => {
+    expect(variableReferences(body(), 'done')).toEqual([
+      'start 的操作 finish 的 action',
+      'start 的事件 child.state_changed（第 1 个）的 action',
+      'start 的转移 1 的 on',
+    ]);
+    expect(variableReferences(body(), 'attempts')).toEqual([]);
+  });
+
+  it('ignores a variable name in a comment, a literal or a path segment', () => {
+    const withState = body();
+    withState.vars.state = { type: 'string', display_name: '状态' };
+    const lookalikes = updateStage(withState, 'review', (stage) => {
+      stage.operations.push({
+        name: 'note',
+        display_name: '说明',
+        description: '',
+        roles: [],
+        action: "// state 已停用\nnull",
+      });
+      stage.transitions.push({
+        // `task.state` is a path, and the literal is not code.
+        on: "task.state == 'state'",
+        action: '',
+        to: 'ended',
+      });
+    });
+    expect(variableReferences(lookalikes, 'state')).toEqual([]);
+
+    const realRead = updateStage(lookalikes, 'review', (stage) => {
+      stage.transitions[0].on = "task.state == 'state' and state != 'x'";
+    });
+    expect(variableReferences(realRead, 'state')).toEqual([
+      'review 的转移 1 的 on',
+    ]);
   });
 
   it('keeps row order when moving transitions', () => {

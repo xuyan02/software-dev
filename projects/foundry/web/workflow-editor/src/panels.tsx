@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  ASSIGNMENT_HINT,
   ROLE_KIND_LABELS,
   ROLE_KINDS,
   isKey,
@@ -86,7 +87,7 @@ export function RolesPanel({
     }
     const target = assignment.trim();
     if (!isKey(target)) {
-      setError('assignment 必须以小写字母开头，只能包含小写字母、数字和下划线。');
+      setError(ASSIGNMENT_HINT);
       return;
     }
     setError(null);

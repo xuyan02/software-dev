@@ -613,7 +613,7 @@ export function Editor({ workflow }: { workflow: string }) {
       return;
     }
 
-    const role = /^roles\[(\d+)\]/.exec(path);
+    const role = /^roles\[(\d+)\](?:\.(.+))?$/.exec(path);
     if (role) {
       const index = Number(role[1]);
       if (!current.roles[index]) {
@@ -621,6 +621,10 @@ export function Editor({ workflow }: { workflow: string }) {
         return;
       }
       setSelection({ kind: 'role', index });
+      // `assignment` is the only editable field of a role, and publish reports
+      // `roles[i].assignment` (`missing_assignment` / `invalid_assignment`); the name is shown
+      // as read-only text, so an error on it only has to select the role.
+      if (role[2] === 'assignment') focusField('role-assignment');
       return;
     }
 
