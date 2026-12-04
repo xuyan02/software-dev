@@ -578,8 +578,8 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 
 **现状（已实现）。**
 
-- 入口：stage 检查器“进入效果”区域下方的 `添加全员确认` 开关，stage 没有 active roles 时禁用（`web/workflow-editor/src/Inspector.tsx` 的 `StageInspector`）。表单内联展开，不弹大向导。
-- 参数表单：角色（当前 stage 的 active role 单选；stage 的 active roles 在表单打开期间被改掉时回退到剩余的第一个，而不是让 `<select>` 显示空白再用一个已不存在的角色去生成）、operation 名称、目标（任意已声明 stage 或 `结束（ended）`）。
+- 入口：stage 检查器“进入效果”区域下方的 `添加全员确认` 开关，stage 没有 active roles 且表单未展开时禁用（`web/workflow-editor/src/Inspector.tsx` 的 `StageInspector`）。表单内联展开，不弹大向导；开关是收起表单的唯一控件，所以已展开时始终可点，即使最后一个 active role 刚被取消勾选。
+- 参数表单：角色（当前 stage 的 active role 单选；stage 的 active roles 在表单打开期间被改掉时回退到剩余的第一个，而不是让 `<select>` 显示空白再用一个已不存在的角色去生成）、operation 名称、目标（任意已声明 stage 或 `结束（ended）`；表单打开期间目标因撤销改名等变化而不再声明时回退到 `ended`，而不是让 `<select>` 显示空白再用一个已不存在的目标生成）。与角色同口径，`model.ts::applyApprovalTemplate` 本身也拒绝未声明的目标（`unknown_transition_stage` 会让发布失败、`deriveEdges` 也不画这条边），是给所有调用方的守卫。
 - operation 名称：默认 `review_approved`，可改；形状与保留名同 §12.2（小写字母开头、只含小写字母/数字/下划线，不能用 `start` / `accept` / `reject` / `retry` / `abandon`）。不合法时输入框就地标红（`aria-invalid`）并在字段下方说明原因，`生成` 禁用——这条创建路径同样写入 `operation.name`，所以与改名路径共用 `operationNameProblem`；与已有 operation 重名时仍自动追加后缀。
 - 生成：`web/workflow-editor/src/model.ts::applyApprovalTemplate` 一次写入三项（stage 变量 `approved: actor_set` + display_name“已批准”；operation；转移）。与本 stage 变量或 task 变量冲突时变量名和显示名一起加后缀（其它 stage 的同名变量不算冲突）。一次生成 = 一条撤销记录，撤销移除三项。
 - 生成后的呈现：三项都是普通 AST 对象，可以分别编辑、移动、删除，不存在“模板对象”。转移列表用 `model.ts::approvalPattern` 的识别结果加“模板”小标记和语义标签“所有 {role} 确认后 → {target}”；选中该转移时顶部的 `ApprovalBanner` 显示同样的标签，并提供“查看 operation”“查看变量”的跳转；任何一项被改动到不再匹配时自动回退为普通表达式显示。
@@ -605,7 +605,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 ### 13.1 检查器外壳
 
 - 顶部：面包屑、对象类型和名称；行对象显示父 stage。
-- 没有选中：显示“选择一个对象开始编辑”+ stage 导航列表。列表项包含 name、初始标记、错误/警告数量；超过 12 个 stage 时显示筛选框。点击选中并居中 stage。
+- 没有选中：显示“选择一个对象开始编辑”+ stage 导航列表。列表项包含 name、初始标记、错误/警告数量；超过 12 个 stage 时显示筛选框。筛选框是清除筛选值的唯一入口，所以筛选值非空时始终保留它（即使 `body.stages` 被撤销到 12 个及以下），列表也只在筛选框存在时应用筛选：否则空状态会提示“清空筛选框”，而输入框已经不在，剩余 stage 全部不可见。点击选中并居中 stage。
 - 切换选中：滚动到顶部。
 - 定位：滚动到字段并聚焦，字段短暂高亮 1.5 秒。
 - 只读：文档式呈现。值用定义列表，脚本用 `<pre>`，角色/变量用列表；不渲染禁用的输入框和按钮。理由：禁用的表单看起来像权限故障，占空间，且不利于阅读和复制。
@@ -616,7 +616,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 
 **字段。**
 
-- `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。
+- `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
 - 改名会同步更新 `initial_stage` 和所有 `transition.to`；图形位置保持不变（迁移布局 key，不重新自动布局）。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
@@ -624,7 +624,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
 - 检查器里的面板级状态（“添加全员确认”表单的 role / operation / target 与它的错误、变量面板的草稿行与重命名提示）属于当前 stage：`StageInspector` 以 `key={stage.name}` 挂载，切换 stage 时整体重挂载，`approvalRole` 取新 stage 的首个 active role。否则 React 复用同一实例，上一个 stage 的表单会留在新 stage 面板里（`<select>` 的值不在候选里显示空白，“生成”用错角色），上一个 stage 的错误/提示也会显示到当前对象上。
-- 同一份表单状态在同一个 stage 的两次表单会话之间也不共享：`添加全员确认` 每次收起/展开都把 role / operation 名称 / 目标复位成默认值（首个 active role、`review_approved`、`ended`）并清空上一次的错误，否则重新打开的表单会带着上一次被拒的名称和不再对应当前输入的失败提示；表单打开期间 stage 的 active roles 被改掉时，角色回退到剩余的第一个，而不是显示空白并用一个已不存在的角色去生成。
+- 同一份表单状态在同一个 stage 的两次表单会话之间也不共享：`添加全员确认` 每次收起/展开都把 role / operation 名称 / 目标复位成默认值（首个 active role、`review_approved`、`ended`）并清空上一次的错误，否则重新打开的表单会带着上一次被拒的名称和不再对应当前输入的失败提示；表单打开期间 stage 的 active roles 被改掉时，角色回退到剩余的第一个、目标回退到 `ended`，而不是显示空白并用一个已不存在的值去生成；最后一个 active role 被取消勾选后开关仍可点，表单不会变成一个打不开也收不起的状态。
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。

@@ -18,6 +18,7 @@ import {
   roleReferenceTargets,
   serializeTitle,
   stageIncomingReferences,
+  stageNameProblem,
   uniqueOperationName,
   updateStage,
   variableNameProblem,
@@ -466,6 +467,45 @@ describe('operation names', () => {
     });
     expect(result?.operation).toBe('review_approved');
     expect(result?.body.stages[1].operations[0].name).toBe('review_approved');
+  });
+});
+
+describe('stage names', () => {
+  it('marks a stored name publish refuses, and a duplicate only where it is one', () => {
+    const draft = body();
+    expect(stageNameProblem(draft, 'start', 'start')).toBeNull();
+    // `validate.rs` (`invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`):
+    // a draft written through the API can already carry one of these, and the inspector has to
+    // show it under the field that publish focuses.
+    expect(stageNameProblem(draft, 'Review', 'Review')).toContain('小写字母');
+    expect(stageNameProblem(draft, 'ended', 'ended')).toContain('保留');
+    // The stored value of a stage that is declared twice is the duplicate; a rename candidate
+    // only has to be free, because no stage carries it yet.
+    draft.stages.push({ ...draft.stages[0] });
+    expect(stageNameProblem(draft, 'start', 'start')).toContain('已存在');
+    expect(stageNameProblem(draft, 'review', 'start')).toContain('已存在');
+  });
+
+  it('refuses a template target no stage declares', () => {
+    const withRole = updateStage(body(), 'review', (stage) => {
+      stage.active_roles.push('owner');
+    });
+    // The form keeps its select on a declared target, but every other caller is held to the rule
+    // here: a `to` naming an unknown stage is `unknown_transition_stage`, and `deriveEdges` draws
+    // no edge for it, so the author would only see an orphan "→ gone" row.
+    expect(() =>
+      applyApprovalTemplate(withRole, 'review', {
+        role: 'owner',
+        operation: '',
+        target: 'gone',
+      }),
+    ).toThrow('不是已声明的 stage');
+    const result = applyApprovalTemplate(withRole, 'review', {
+      role: 'owner',
+      operation: '',
+      target: 'start',
+    });
+    expect(result?.body.stages[1].transitions[0].to).toBe('start');
   });
 });
 

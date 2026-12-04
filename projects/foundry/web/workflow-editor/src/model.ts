@@ -246,6 +246,35 @@ export function findStage(
   return body.stages.find((stage) => stage.name === name);
 }
 
+/**
+ * The name rules a stage must satisfy: the ones publish enforces through `invalid_stage_name`,
+ * `reserved_stage_name` and `duplicate_stage_name`.
+ *
+ * The rename path and the stored value both use this, so a draft written through the API with a
+ * name publish refuses cannot stay unmarked in the inspector - the same rule every other field of
+ * the panel already follows (`operationNameProblem`, `storedProblem` for a role assignment).
+ * `current` is the name the panel's own stage carries: when `candidate` is that stored name a
+ * second copy is the duplicate (`validate.rs` reports the second declaration), while a rename
+ * candidate that no stage carries yet is already a duplicate as soon as one does.
+ */
+export function stageNameProblem(
+  body: WorkflowBody,
+  candidate: string,
+  current?: string,
+): string | null {
+  if (!isKey(candidate)) {
+    return 'stage name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
+  }
+  if (candidate === ENDED_STAGE) {
+    return `${ENDED_STAGE} 是保留的虚拟 stage，不能用作 stage name。`;
+  }
+  const carriers = body.stages.filter((stage) => stage.name === candidate).length;
+  if (carriers > (candidate === current ? 1 : 0)) {
+    return `stage ${candidate} 已存在。`;
+  }
+  return null;
+}
+
 export function updateStage(
   body: WorkflowBody,
   name: string,
@@ -1022,6 +1051,13 @@ export function applyApprovalTemplate(
   if (!stage) return null;
   if (!stage.active_roles.includes(input.role)) {
     throw new Error('所选角色不在该 stage 的 active roles 中。');
+  }
+  // The target is written straight into `transition.to`, and a `to` naming an undeclared stage is
+  // a publish error (`unknown_transition_stage`) that `deriveEdges` does not even draw (`model.ts`
+  // returns before creating the edge). The form keeps the select on a valid target, but the guard
+  // for every caller belongs here, next to the same rule for the role.
+  if (input.target !== ENDED_STAGE && !findStage(body, input.target)) {
+    throw new Error(`目标 ${input.target} 不是已声明的 stage。`);
   }
   // The generated variable is a stage variable, so only the names it can collide with count:
   // task variables (a stage variable may not shadow one) and this stage's own variables. Two

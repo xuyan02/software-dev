@@ -26,6 +26,7 @@ import {
   selectionAfterRowDelete,
   selectionAfterRowMove,
   stageIncomingReferences,
+  stageNameProblem,
   taskStateLabel,
   updateEvent,
   updateOperation,
@@ -1289,6 +1290,16 @@ function StageInspector({
   const approvalRoleValue = stage.active_roles.includes(approvalRole)
     ? approvalRole
     : (stage.active_roles[0] ?? '');
+  // Same rule for the target, which the panel cannot keep alive either: undoing a stage rename
+  // while the form is open puts the old name back, so `approvalTarget` can name a stage the
+  // select no longer offers (a controlled select then renders blank) and the generated
+  // transition would point at a stage nobody declared (`unknown_transition_stage`, and
+  // `deriveEdges` draws no edge for it). Fall back to `ended`, which is always a valid target;
+  // `applyApprovalTemplate` refuses an undeclared target for every other caller.
+  const approvalTargetValue =
+    approvalTarget === ENDED_STAGE || findStage(body, approvalTarget)
+      ? approvalTarget
+      : ENDED_STAGE;
   // Every field of the form and its refusal are one piece of state for one form session. Opening
   // the form starts from §12.8's defaults, so a name the form refused (`批准`, `retry`) and the
   // failure of an earlier attempt are not shown under a form that has just been opened - the
@@ -1302,17 +1313,15 @@ function StageInspector({
 
   const isInitial = body.initial_stage === stage.name;
   const incoming = stageIncomingReferences(body, stage.name);
+  // A draft written through the API / CLI can already carry a name publish refuses
+  // (`invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`); the field has to
+  // show that, not only a rejected rename - the validation panel focuses `stage-name` but the
+  // input used to look perfectly normal. Same rule as `OperationInspector`'s name.
+  const nameProblem = stageNameProblem(body, stage.name, stage.name);
   const rename = (next: string): string | null => {
     if (next === stage.name) return null;
-    if (!isKey(next)) {
-      return 'stage name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
-    }
-    if (next === ENDED_STAGE) {
-      return `${ENDED_STAGE} 是保留的虚拟 stage，不能用作 stage name。`;
-    }
-    if (findStage(body, next)) {
-      return `stage ${next} 已存在。`;
-    }
+    const problem = stageNameProblem(body, next, stage.name);
+    if (problem) return problem;
     onChange((current) => renameStage(current, stage.name, next), {
       label: `重命名 stage ${stage.name}`,
     });
@@ -1353,7 +1362,7 @@ function StageInspector({
       const result = applyApprovalTemplate(body, stage.name, {
         role: approvalRoleValue,
         operation: approvalOperation,
-        target: approvalTarget,
+        target: approvalTargetValue,
       });
       if (!result) throw new Error('stage 已不存在。');
       onChange(() => result.body, { label: '添加全员确认模板' });
@@ -1449,6 +1458,7 @@ function StageInspector({
         label="name"
         readOnly={false}
         field="stage-name"
+        invalid={nameProblem}
         onCommit={rename}
       />
       <label className="checkbox">
@@ -1701,6 +1711,15 @@ function StageInspector({
       )}
 
       <div className="template-block">
+        {/*
+          The switch is the only control that collapses the open form, so its disabled rule has to
+          tell the two states apart. A stage with no active role cannot open a form that needs one
+          (nothing to pick, nothing to generate), but an already-open form must stay closable: the
+          panel lets the last active role be unchecked while the form is open (`referenced === 0`
+          removes it without a confirm), which used to leave a disabled switch above a form with no
+          option and a disabled 生成 - the only way out being to change the selection, which loses
+          the stage too.
+        */}
         <button
           type="button"
           className="link template-toggle"
@@ -1708,9 +1727,9 @@ function StageInspector({
             resetApprovalForm();
             setApprovalOpen((open) => !open);
           }}
-          disabled={stage.active_roles.length === 0}
+          disabled={!approvalOpen && stage.active_roles.length === 0}
           title={
-            stage.active_roles.length === 0
+            !approvalOpen && stage.active_roles.length === 0
               ? '先为 stage 选择 active roles'
               : undefined
           }
@@ -1755,7 +1774,7 @@ function StageInspector({
             <label className="field">
               目标
               <select
-                value={approvalTarget}
+                value={approvalTargetValue}
                 onChange={(event) => {
                   setApprovalTarget(event.target.value);
                   setApprovalError(null);
@@ -2066,7 +2085,14 @@ function StageNav({
   onFocusStage(stage: string): void;
 }) {
   const [filter, setFilter] = useState('');
-  const needle = filter.trim().toLowerCase();
+  // The input below is the only place `filter` can be cleared, and the empty state tells the
+  // author to clear it. "More than 12 stages" cannot be the only condition for showing it:
+  // `body.stages` can shrink under a mounted `StageNav` (undoing a new stage in `Editor`), which
+  // used to take the box away while `filter` stayed - leaving an empty list, a message pointing at
+  // a box that was gone, and every remaining stage unreachable. A non-empty filter therefore keeps
+  // the box on screen, and the list is filtered exactly when the box is shown.
+  const filterShown = body.stages.length > 12 || filter !== '';
+  const needle = filterShown ? filter.trim().toLowerCase() : '';
   const stages = body.stages.filter((stage) =>
     stage.name.toLowerCase().includes(needle),
   );
@@ -2091,7 +2117,7 @@ function StageNav({
           ? '选择一个 stage 或对象查看详情。'
           : '选择一个对象开始编辑。拖动卡片调整布局，从右侧手柄拉出转移。'}
       </p>
-      {body.stages.length > 12 && (
+      {filterShown && (
         <input
           value={filter}
           placeholder="筛选 stage"
