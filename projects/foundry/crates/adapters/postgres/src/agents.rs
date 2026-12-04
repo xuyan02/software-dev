@@ -5,6 +5,7 @@ use foundry_domain::{
     CreateAgentDefinition, ReadyTaskRoleView, ReadyTaskView, RoleKind, WorkflowBody,
 };
 use sqlx::PgConnection;
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -518,13 +519,15 @@ impl PostgresStore {
             String,
             String,
             String,
+            i32,
             Option<String>,
             String,
             serde_json::Value,
             serde_json::Value,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "select t.id, t.project_id, p.name, t.title, t.description, t.workflow, t.stage, t.state, t.input, v.body \
+            "select t.id, t.project_id, p.name, t.title, t.description, t.workflow, \
+                    t.workflow_version, t.stage, t.state, t.input, v.body \
              from tasks t \
              join projects p on p.id = t.project_id \
              join workflow_versions v \
@@ -543,7 +546,28 @@ impl PostgresStore {
         .await
         .map_err(backend)?;
 
-        let mut ready = Vec::new();
+        // The view is read by the dispatcher every time it wakes up, and its cost used to be one
+        // query per task for the assignments, one for the actors and one for the project's owner.
+        // Whatever this call returns is bounded by the ready set, so the three lookups are made
+        // for the whole set instead: the filtered rows are collected first, and then each table is
+        // asked once with `task_id = any(..)` / `project_id = any(..)`.
+        struct Ready {
+            task_id: Uuid,
+            project_id: Uuid,
+            project_name: String,
+            title: String,
+            description: String,
+            workflow: String,
+            stage: String,
+            state: String,
+            input: serde_json::Value,
+            body: std::sync::Arc<WorkflowBody>,
+        }
+
+        // One parse per (workflow, version): a ready set usually holds several tasks of the same
+        // pinned definition, and the body of that definition is identical for all of them.
+        let mut parsed: HashMap<(String, i32), std::sync::Arc<WorkflowBody>> = HashMap::new();
+        let mut candidates: Vec<Ready> = Vec::new();
         for (
             task_id,
             project_id,
@@ -551,6 +575,7 @@ impl PostgresStore {
             title,
             description,
             workflow,
+            workflow_version,
             stage,
             state,
             input,
@@ -560,38 +585,93 @@ impl PostgresStore {
             let Some(stage_name) = stage else {
                 continue;
             };
-            let body: WorkflowBody = serde_json::from_value(body)
-                .map_err(|error| RepoError::Backend(error.to_string()))?;
+            let key = (workflow.clone(), workflow_version);
+            let body = match parsed.get(&key) {
+                Some(body) => std::sync::Arc::clone(body),
+                None => {
+                    let body = std::sync::Arc::new(
+                        serde_json::from_value(body)
+                            .map_err(|error| RepoError::Backend(error.to_string()))?,
+                    );
+                    parsed.insert(key, std::sync::Arc::clone(&body));
+                    body
+                }
+            };
             if !body.stages.iter().any(|stage| stage.name == stage_name) {
                 continue;
             }
-            let assignments: Vec<(String, Uuid, String, bool)> = sqlx::query_as(
-                "select a.role, a.agent_definition_id, d.name, d.enabled \
-                 from task_agent_assignments a \
-                 join agent_definitions d on d.id = a.agent_definition_id \
-                 where a.task_id = $1",
-            )
-            .bind(task_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(backend)?;
-            let actors: Vec<(String, Uuid)> =
-                sqlx::query_as("select role_key, account_id from task_actors where task_id = $1")
-                    .bind(task_id)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(backend)?;
-            let creator: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-                "select pm.account_id, pm.revoked_identities \
-                 from project_members pm \
-                 join accounts a on a.id = pm.account_id \
-                 where pm.project_id = $1 and pm.role = 'owner' and a.kind = 'human' \
-                 order by pm.added_at limit 1",
-            )
-            .bind(project_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(backend)?;
+            candidates.push(Ready {
+                task_id,
+                project_id,
+                project_name,
+                title,
+                description,
+                workflow,
+                stage: stage_name,
+                state,
+                input,
+                body,
+            });
+        }
+
+        let task_ids: Vec<Uuid> = candidates.iter().map(|task| task.task_id).collect();
+        let project_ids: Vec<Uuid> = {
+            let mut ids: Vec<Uuid> = candidates.iter().map(|task| task.project_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+
+        let assignments: Vec<(Uuid, String, Uuid, String, bool)> = sqlx::query_as(
+            "select a.task_id, a.role, a.agent_definition_id, d.name, d.enabled \
+             from task_agent_assignments a \
+             join agent_definitions d on d.id = a.agent_definition_id \
+             where a.task_id = any($1)",
+        )
+        .bind(&task_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        let actors: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+            "select task_id, role_key, account_id from task_actors where task_id = any($1)",
+        )
+        .bind(&task_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        // One owner per project: the oldest human owner still wins, so the ordering has to be in
+        // the query and the first row per project is the answer.
+        let owners: Vec<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
+            "select pm.project_id, pm.account_id, pm.revoked_identities \
+             from project_members pm \
+             join accounts a on a.id = pm.account_id \
+             where pm.project_id = any($1) and pm.role = 'owner' and a.kind = 'human' \
+             order by pm.added_at, pm.account_id",
+        )
+        .bind(&project_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        let mut owner_of: HashMap<Uuid, (Uuid, Vec<String>)> = HashMap::new();
+        for (project_id, account_id, revoked_identities) in owners {
+            owner_of
+                .entry(project_id)
+                .or_insert((account_id, revoked_identities));
+        }
+
+        let mut ready = Vec::new();
+        for task in candidates {
+            let assignments: Vec<&(Uuid, String, Uuid, String, bool)> = assignments
+                .iter()
+                .filter(|(task_id, ..)| *task_id == task.task_id)
+                .collect();
+            let actors: Vec<&(Uuid, String, Uuid)> = actors
+                .iter()
+                .filter(|(task_id, ..)| *task_id == task.task_id)
+                .collect();
+            let creator: Option<&(Uuid, Vec<String>)> = owner_of.get(&task.project_id);
+            let body = &task.body;
+            let workflow = &task.workflow;
 
             let mut roles = Vec::new();
             for role in &body.roles {
@@ -607,9 +687,9 @@ impl PostgresStore {
                     RoleKind::Agent => {
                         let agent = assignments
                             .iter()
-                            .find(|(assigned_role, ..)| assigned_role == &role_key)
+                            .find(|(_, assigned_role, ..)| assigned_role == &role_key)
                             .map(
-                                |(_, agent_definition_id, name, enabled)| AssignedAgentView {
+                                |(_, _, agent_definition_id, name, enabled)| AssignedAgentView {
                                     agent_definition_id: *agent_definition_id,
                                     name: name.clone(),
                                     enabled: *enabled,
@@ -620,13 +700,14 @@ impl PostgresStore {
                     RoleKind::Human => {
                         let actor = actors
                             .iter()
-                            .find(|(role_key, _)| role_key == &role.name)
-                            .map(|(_, account_id)| *account_id);
-                        let candidates = creator
-                            .iter()
-                            .filter(|(_, revoked)| !revoked.contains(&role.assignment))
-                            .map(|(account_id, _)| *account_id)
-                            .collect::<Vec<_>>();
+                            .find(|(_, role_key, _)| role_key == &role.name)
+                            .map(|(_, _, account_id)| *account_id);
+                        let candidates = match creator {
+                            Some((account_id, revoked)) if !revoked.contains(&role.assignment) => {
+                                vec![*account_id]
+                            }
+                            _ => Vec::new(),
+                        };
                         (None, actor, candidates)
                     }
                 };
@@ -644,18 +725,18 @@ impl PostgresStore {
                 RoleKind::Agent => role.agent.as_ref().is_none_or(|agent| !agent.enabled),
                 RoleKind::Human => role.actor.is_none(),
             });
-            if state == "in_progress" && (roles.is_empty() || !unbound) {
+            if task.state == "in_progress" && (roles.is_empty() || !unbound) {
                 continue;
             }
             ready.push(ReadyTaskView {
-                project_id,
-                project_name: project_name.clone(),
-                task_id,
-                title: title.clone(),
-                description,
-                workflow,
-                stage: stage_name,
-                input,
+                project_id: task.project_id,
+                project_name: task.project_name,
+                task_id: task.task_id,
+                title: task.title,
+                description: task.description,
+                workflow: task.workflow,
+                stage: task.stage,
+                input: task.input,
                 roles,
             });
         }
