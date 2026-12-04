@@ -9,6 +9,7 @@ import {
   STAGE_HEIGHT,
   STAGE_WIDTH,
   autoLayout,
+  layoutAfterRename,
   mergePositions,
 } from './layout';
 import {
@@ -18,6 +19,7 @@ import {
   addCreated,
   addOperation,
   addTransition,
+  declaredStages,
   findStage,
   roleReferenceTargets,
   selectionAfterRoleDelete,
@@ -361,20 +363,18 @@ export function Editor({ workflow }: { workflow: string }) {
   /**
    * Moves the layout key of the stage a rename addressed (`onStageRenamed`).
    *
-   * The key is the stage name, and a name is not a unique key: `renameStage` renames only the
-   * declaration the name addresses, so a second copy can still carry `from`. That copy is drawn
-   * at `positions[from]` - the canvas falls back to (0, 0) and would put it on top of the markers -
-   * and the saved layout would lose it. The old key is therefore dropped only when no stage
-   * carries the name any more, the same condition `renameStage` uses to rewrite the references.
+   * The rule - the renamed stage keeps its point, the key is dropped only when no stage carries
+   * the old name any more, and a copy that still does gets a place of its own instead of sharing
+   * the point - is `layout.ts::layoutAfterRename`, next to the other layout rules.
    */
   function moveLayoutKey(from: string, to: string): void {
-    const current = positionsRef.current;
-    const point = current[from];
-    if (!point) return;
-    const next: Record<string, StagePoint> = { ...current, [to]: point };
-    if (!bodyRef.current.stages.some((stage) => stage.name === from)) {
-      delete next[from];
-    }
+    const next = layoutAfterRename(
+      bodyRef.current,
+      positionsRef.current,
+      from,
+      to,
+    );
+    if (next === null) return;
     positionsRef.current = next;
     setPositions(next);
     scheduleLayoutSave();
@@ -677,9 +677,32 @@ export function Editor({ workflow }: { workflow: string }) {
       }
       return;
     }
-    const stage = current.stages[Number(stageMatch[1])];
+    const raw = current.stages[Number(stageMatch[1])];
+    if (!raw) {
+      missing();
+      return;
+    }
+    // `stages[i]` indexes the raw declarations, while the inspector (and every write path) only
+    // shows the declaration a name addresses (`model.ts::declaredStages` / `stageIndex`). A field
+    // of a copy nothing addresses has no panel to focus: the item would select the same name and
+    // land on a different object - or on a row that does not exist - so it is located at the
+    // notice that clears the copies instead (`data-field="stage-copies"`).
+    const stage = findStage(current, raw.name);
     if (!stage) {
       missing();
+      return;
+    }
+    if (stage !== raw) {
+      const declaration =
+        current.stages.filter((item) => item.name === raw.name).indexOf(raw) +
+        1;
+      setSelection({ kind: 'stage', stage: stage.name });
+      centerStage(stage.name);
+      focusField('stage-copies', stage.name);
+      setMessage({
+        kind: 'error',
+        text: `${path} 在同名 stage ${raw.name} 的第 ${declaration} 份声明里：检查器只编辑第一份，发布也会被 duplicate_stage_name 拒绝。用这里列出的「同名声明」清除多余的声明。`,
+      });
       return;
     }
     const rest = path.slice(stageMatch[0].length);
@@ -1051,7 +1074,14 @@ export function Editor({ workflow }: { workflow: string }) {
       behavior: reducedMotion() ? 'auto' : 'smooth',
     });
     target.classList.add('field-flash');
-    const focusable = target.matches('input, textarea, select, button')
+    // The field is either a control itself or a group that holds one. A group whose only
+    // controls are `×` buttons (`data-field="active-roles"`) is neither: it carries
+    // `tabIndex={-1}`, so the focus lands on the group the error is about instead of being
+    // dropped - the fallback query still prefers an input, so a checkbox group keeps focusing
+    // its first box.
+    const focusable = target.matches(
+      'input, textarea, select, button, [tabindex]',
+    )
       ? target
       : target.querySelector<HTMLElement>('input, textarea, select');
     if (focusable) {
@@ -1758,7 +1788,7 @@ export function Editor({ workflow }: { workflow: string }) {
                 autoFocus
                 onChange={(event) => setPickerTarget(event.target.value)}
               >
-                {body.stages.map((stage) => (
+                {declaredStages(body).map((stage) => (
                   <option key={stage.name} value={stage.name}>
                     {stage.name}
                   </option>

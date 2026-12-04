@@ -6,6 +6,7 @@ import {
   EVENT_KINDS,
   ROLE_KIND_LABELS,
   ROLE_KINDS,
+  activeRoleNames,
   activeRoleProblems,
   addCreated,
   addEvent,
@@ -967,7 +968,10 @@ function TransitionInspector({
   onSelect(selection: Selection | null): void;
   onFocusField?(field: string, stage?: string): void;
 }) {
-  const stages = body.stages.map((item) => item.name);
+  // One entry per name, like the canvas, the edges and the stage nav (`declaredStages`): a
+  // duplicate declaration rendered two `<option key="review">` with the same `value` - one choice
+  // shown twice, and two children with the same key.
+  const stages = declaredStages(body).map((item) => item.name);
   const targets = [...stages, ENDED_STAGE];
   const mutate = (
     change: (value: TransitionSpec) => void,
@@ -1354,6 +1358,16 @@ function StageInspector({
   // unknown and repeated, but a field has one removal per name, so two chips for `["ghost",
   // "ghost"]` (same React key, same label, same effect) would only duplicate the entry point.
   const roleProblems = activeRoleProblems(stage, body.roles);
+  // The candidate lists of the stage's own reference fields (`reject_to`, `retry_to`, the
+  // template target) hold one entry per name, the same projection as the canvas, the edges, the
+  // stage nav and the transition's `to`. Enumerating `body.stages` offered a draft that declares
+  // one name twice two identical options (same `value`, same React key) - including two copies of
+  // the "（本 stage：…）" suffix, so nothing told the author which one was the declaration the
+  // panel edits.
+  const declaredStageNames = declaredStages(body).map((item) => item.name);
+  // `active_roles` may list a name twice (`duplicate_active_role`), and the template form
+  // generates from a name: one option per name (`model.ts::activeRoleNames`).
+  const approvalRoles = activeRoleNames(stage);
 
   const addEffect = (effect: CreatedEffect) => {
     const index = stage.created.length;
@@ -1491,8 +1505,16 @@ function StageInspector({
         // address the first declaration, so a second copy is content nobody can reach; the delete
         // button below removes one declaration at a time, so it is not a way to clear them either.
         // Renaming the addressed stage is enough to make the name unique again (the copies keep
-        // the old one); this clears them instead.
-        <div className="invalid-roles" data-field="stage-copies">
+        // the old one); this clears them instead. A validation item that points into a copy
+        // (`Editor.locate`) lands here, because the field it names is not editable anywhere:
+        // the group is the focus target (`tabIndex={-1}`, not in the tab order).
+        <div
+          className="invalid-roles"
+          data-field="stage-copies"
+          tabIndex={-1}
+          role="group"
+          aria-label="同名 stage 声明"
+        >
           <span className="invalid-role">
             同名声明 ×{duplicateCopies + 1}
             <button
@@ -1556,7 +1578,7 @@ function StageInspector({
         unknownCode="unknown_reject_stage"
         value={stage.reject_to}
         currentStage={stage.name}
-        stageNames={body.stages.map((item) => item.name)}
+        stageNames={declaredStageNames}
         onChange={(target) =>
           onChange(
             (current) =>
@@ -1573,7 +1595,7 @@ function StageInspector({
         unknownCode="unknown_retry_stage"
         value={stage.retry_to}
         currentStage={stage.name}
-        stageNames={body.stages.map((item) => item.name)}
+        stageNames={declaredStageNames}
         onChange={(target) =>
           onChange(
             (current) =>
@@ -1635,8 +1657,17 @@ function StageInspector({
       </div>
       {roleProblems.length > 0 && (
         // `data-field` is what `Editor.locate` maps `stages[i].active_roles[k]` to; one chip per
-        // name, so the removal below is the only entry point for that name.
-        <div className="invalid-roles" data-field="active-roles">
+        // name, so the removal below is the only entry point for that name. The chips hold no
+        // input - only `×` buttons - so the group itself is the focus target (`tabIndex={-1}`,
+        // not in the tab order, with a name for screen readers) instead of a removal button that
+        // Enter would fire.
+        <div
+          className="invalid-roles"
+          data-field="active-roles"
+          tabIndex={-1}
+          role="group"
+          aria-label="无法发布的 active roles"
+        >
           {roleProblems.map((problem) => {
             const reason = problem.unknown
               ? problem.repeated
@@ -1853,7 +1884,7 @@ function StageInspector({
                   setApprovalError(null);
                 }}
               >
-                {stage.active_roles.map((role) => (
+                {approvalRoles.map((role) => (
                   <option key={role} value={role}>
                     {role}
                   </option>
@@ -1883,9 +1914,9 @@ function StageInspector({
                   setApprovalError(null);
                 }}
               >
-                {body.stages.map((item) => (
-                  <option key={item.name} value={item.name}>
-                    {item.name}
+                {declaredStageNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
                   </option>
                 ))}
                 <option value={ENDED_STAGE}>结束（ended）</option>

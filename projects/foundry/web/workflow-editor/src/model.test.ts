@@ -7,6 +7,7 @@ import {
   RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
+  activeRoleNames,
   activeRoleProblems,
   addOperation,
   applyApprovalTemplate,
@@ -652,6 +653,36 @@ describe('a draft that declares one stage name twice', () => {
     ]);
   });
 
+  it('does not let the copy lock another stage or role behind an unreachable row', () => {
+    // The copy carries `transition.to = 'start'`, an `active_roles` entry and an operation with
+    // that role. `Selection` and the whole inspector address the first `review`, whose
+    // transitions and operations do not have those rows: the guard used to list the copy's
+    // references, so `start` / `owner` could only be deleted after clearing the copy - and the
+    // listed item opened the first declaration (another object, or nothing).
+    const draft = doubled();
+    draft.stages[2].active_roles = ['owner'];
+    draft.stages[2].operations[0].roles = ['owner'];
+    expect(stageIncomingReferences(draft, 'start')).toEqual([]);
+    expect(roleReferenceTargets(draft, 'owner')).toEqual([
+      {
+        label: 'start 的 active_roles',
+        selection: { kind: 'stage', stage: 'start' },
+      },
+      {
+        label: 'start 的操作 finish',
+        selection: { kind: 'operation', stage: 'start', index: 0 },
+      },
+    ]);
+    // The addressed declaration's own references are still listed.
+    draft.stages[1].transitions.push({ on: 'again', action: '', to: 'start' });
+    expect(stageIncomingReferences(draft, 'start')).toEqual([
+      {
+        label: 'review 的转移 1',
+        selection: { kind: 'transition', stage: 'review', index: 0 },
+      },
+    ]);
+  });
+
   it('draws the transitions of the declaration the canvas shows, once per name', () => {
     const draft = doubled();
     // The addressed copy gets two transitions, so the copy's single `to: start` would collide on
@@ -674,6 +705,13 @@ describe('a draft that declares one stage name twice', () => {
 });
 
 describe('the active roles a draft carries', () => {
+  it('offers each name once, so no select shows one choice twice', () => {
+    // The template form generates from a name, and `duplicate_active_role` is exactly the state
+    // the panel marks - two options with the same `value` and the same React key are one choice.
+    const stage = { ...body().stages[1], active_roles: ['owner', 'ghost', 'owner'] };
+    expect(activeRoleNames(stage)).toEqual(['owner', 'ghost']);
+  });
+
   it('lists each name once with what publish refuses about it', () => {
     const draft = body();
     const stage = draft.stages[1];

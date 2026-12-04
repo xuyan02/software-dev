@@ -407,6 +407,18 @@ export function activeRoleProblems(
 }
 
 /**
+ * The names of a stage's `active_roles`, each once, in the order the draft lists them.
+ *
+ * `active_roles` may list one name twice (`duplicate_active_role`): the panel shows one removal
+ * per name (`activeRoleProblems`) because the field has one entry point per name, and its selects
+ * offer names, not positions - a repeated name would be two options with the same `value` and the
+ * same React key, i.e. one choice shown twice.
+ */
+export function activeRoleNames(stage: WorkflowStage): string[] {
+  return [...new Set(stage.active_roles)];
+}
+
+/**
  * Applies an edit to the one stage a name addresses (`stageIndex`).
  *
  * It used to map over every stage carrying the name, so in a draft that declares the name twice
@@ -1039,13 +1051,20 @@ export interface ReferenceTarget {
  * `retry_to`), so each field is listed under its own name instead of a shared "recovery" label.
  * A selection carries no field, so a `reject_to` / `retry_to` link selects the owning stage,
  * whose panel holds the reference (and the publish error focuses it there).
+ *
+ * One stage per name (`declaredStages`): a `Selection` and the whole inspector address the first
+ * declaration of a name, so a reference held by a copy nothing addresses cannot be listed - its
+ * item would select the addressed declaration (a different object, or a row that does not exist)
+ * and only make the stage "undeletable by something the panel cannot show". The copy is cleared
+ * where it is visible (`removeStageCopies`, §13.2), and the draft cannot publish while it exists
+ * (`duplicate_stage_name`), so no reference of it can outlive the guard.
  */
 export function stageIncomingReferences(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
-  for (const stage of body.stages) {
+  for (const stage of declaredStages(body)) {
     if (stage.name === name) continue;
     if (stage.reject_to === name) {
       references.push({
@@ -1106,13 +1125,18 @@ function scriptReadsRole(source: string, name: string): boolean {
  * action, an event action, or a transition's `on` / `action`). This is the only enumeration of
  * role references - `RoleInspector` disables the delete button and lists them, `Editor`'s
  * Delete key refuses on the same list - so a script reference cannot be missed by one of them.
+ *
+ * One stage per name (`declaredStages`), for the reason `stageIncomingReferences` states: the
+ * item selects a stage by name and an operation / event / transition by its index there, so a
+ * reference held by a copy nothing addresses would select another object (or nothing) and lock
+ * the role behind a repair entry the panel cannot reach.
  */
 export function roleReferenceTargets(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
-  for (const stage of body.stages) {
+  for (const stage of declaredStages(body)) {
     if (stage.active_roles.includes(name)) {
       references.push({
         label: `${stage.name} 的 active_roles`,

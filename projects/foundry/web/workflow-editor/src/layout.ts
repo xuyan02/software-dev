@@ -12,6 +12,73 @@ interface Point {
   y: number;
 }
 
+/** Whether two nodes drawn at these points would cover each other. */
+function overlaps(one: Point, other: Point): boolean {
+  return (
+    Math.abs(one.x - other.x) < STAGE_WIDTH &&
+    Math.abs(one.y - other.y) < STAGE_HEIGHT
+  );
+}
+
+/**
+ * The first point at or below `preferred` that no other layout key already holds.
+ *
+ * Two keys holding the same point draw two cards exactly on top of each other - the later one
+ * covers the earlier, and neither can be grabbed (a click always hits the top card). Every node
+ * has to have a place of its own, so a point that is taken is stepped down by one row.
+ */
+function clearOf(
+  positions: Record<string, Point>,
+  name: string,
+  preferred: Point,
+): Point {
+  const taken = Object.entries(positions)
+    .filter(([key]) => key !== name)
+    .map(([, point]) => point);
+  const point = { ...preferred };
+  while (taken.some((other) => overlaps(other, point))) {
+    point.y += STAGE_HEIGHT + 24;
+  }
+  return point;
+}
+
+/**
+ * The layout after the stage a name addresses was renamed from `from` to `to`, or `null` when the
+ * layout holds no point for `from` (nothing to move).
+ *
+ * A rename does not move the graph (doc §13.2), so the renamed stage keeps the point the old key
+ * held: `from`'s point becomes `to`'s, and `from` is dropped once no stage carries the name any
+ * more - that is the condition `renameStage` uses to rewrite the references, so the key follows
+ * the name exactly when the name did.
+ *
+ * A name is not a unique key. When a second declaration still carries `from`, `renameStage` keeps
+ * the name and this layout has to keep the key too - a stage without a point is drawn at (0, 0),
+ * on top of the Start/End markers - but the copy cannot also keep the point: it would be drawn
+ * exactly on the renamed card. The renamed card is the one the author is looking at, so the copy
+ * is the one that moves, to the point the layout computes for it (a node the layout does not know
+ * yet is laid out, doc §11.4) or to the next free row when that point is taken.
+ */
+export function layoutAfterRename(
+  body: WorkflowBody,
+  positions: Record<string, Point>,
+  from: string,
+  to: string,
+): Record<string, Point> | null {
+  const point = positions[from];
+  if (!point) return null;
+  const next: Record<string, Point> = { ...positions, [to]: point };
+  if (!body.stages.some((stage) => stage.name === from)) {
+    delete next[from];
+    return next;
+  }
+  const computed = autoLayout(body)[from] ?? {
+    x: point.x,
+    y: point.y + STAGE_HEIGHT + 24,
+  };
+  next[from] = clearOf(next, from, computed);
+  return next;
+}
+
 /**
  * Runs dagre left-to-right over the derived graph and returns positions for
  * every canvas node, including the Start and End markers.
