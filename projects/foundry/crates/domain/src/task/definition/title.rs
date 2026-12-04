@@ -33,9 +33,12 @@ enum Segment {
 pub struct TitleContext<'a> {
     pub task_id: Uuid,
     pub task_title: &'a str,
-    /// Used only when no database connection is available. Runtime rendering
-    /// with a connection counts the `tasks` table instead.
-    pub children: &'a [ChildState],
+    /// The children storage already held. A count from the `tasks` table takes their rows, not
+    /// these states; only a render without a connection falls back to them.
+    pub stored_children: &'a [ChildState],
+    /// The children this mutation created. The `tasks` table does not hold them yet, so a
+    /// count from the table adds exactly these back.
+    pub created_children: &'a [ChildState],
 }
 
 impl TitleTemplate {
@@ -95,8 +98,9 @@ impl TitleTemplate {
     /// database and by editor tests.
     pub fn render(&self, ctx: &TitleContext<'_>) -> Result<String, TaskError> {
         self.build(ctx.task_title, |workflow| {
-            ctx.children
+            ctx.stored_children
                 .iter()
+                .chain(ctx.created_children)
                 .filter(|child| child.workflow.as_str() == workflow)
                 .count() as i64
         })
@@ -129,20 +133,24 @@ impl TitleTemplate {
                 // Titles are rendered for the children one stage creates, and those rows
                 // are not in the table yet (`create_child` only adds them to the
                 // aggregate). Counting rows alone gave two children of one stage the same
-                // number, so `count_children('x') + 1` did not count. The in-memory
-                // children are the stored ones plus the ones this mutation created, so the
-                // union of ids is the exact number: an id is in one side or the other.
+                // number, so `count_children('x') + 1` did not count.
+                //
+                // Only the created ones are added back, never the stored snapshot: the
+                // snapshot was read before the events this run is applying, and its answer is
+                // not the table's - a child that was persisted (or changed state) in between
+                // would be counted twice or with its previous state.
                 let mut ids: std::collections::BTreeSet<Uuid> = stored.into_iter().collect();
                 ids.extend(
-                    ctx.children
+                    ctx.created_children
                         .iter()
                         .filter(|child| child.workflow.as_str() == workflow)
                         .map(|child| child.task_id),
                 );
                 ids.len() as i64
             } else {
-                ctx.children
+                ctx.stored_children
                     .iter()
+                    .chain(ctx.created_children)
                     .filter(|child| child.workflow.as_str() == workflow)
                     .count() as i64
             };

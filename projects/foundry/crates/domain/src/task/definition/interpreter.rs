@@ -298,7 +298,8 @@ async fn run_script(
             task_state: ctx.task().state.as_str(),
             task_title: &ctx.task().title,
             active_actors: &active,
-            children: ctx.children(),
+            stored_children: ctx.stored_children(),
+            created_children: ctx.created_children(),
             conn: reborrow(&mut conn),
             event,
         };
@@ -340,7 +341,8 @@ async fn evaluate_transitions(
             task_state: ctx.task().state.as_str(),
             task_title: &ctx.task().title,
             active_actors: &active,
-            children: ctx.children(),
+            stored_children: ctx.stored_children(),
+            created_children: ctx.created_children(),
             conn: reborrow(&mut conn),
             event: None,
         };

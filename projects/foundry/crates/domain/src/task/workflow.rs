@@ -151,7 +151,14 @@ pub struct WorkflowContext<'a> {
     task: TaskDAO,
     actors: Vec<TaskActorDAO>,
     dependencies: Vec<DependencyState>,
+    /// Every child of this task: the ones storage already held, followed by the ones this
+    /// mutation created (`create_child` appends).
     children: Vec<ChildState>,
+    /// How many of `children` storage held when this mutation read them.
+    ///
+    /// The boundary is what tells a count which children the `tasks` table can answer for: the
+    /// stored ones are the table's, the rest are this mutation's and are not in it yet.
+    stored_children: usize,
     created_children: Vec<TaskChild>,
     created_issues: Vec<crate::TaskIssueCreate>,
     events: Vec<DomainEvent>,
@@ -167,12 +174,14 @@ impl<'a> WorkflowContext<'a> {
         children: Vec<ChildState>,
         now: OffsetDateTime,
     ) -> Self {
+        let stored_children = children.len();
         Self {
             workflow,
             task,
             actors,
             dependencies,
             children,
+            stored_children,
             created_children: Vec::new(),
             created_issues: Vec::new(),
             events: Vec::new(),
@@ -196,8 +205,28 @@ impl<'a> WorkflowContext<'a> {
         &self.dependencies
     }
 
+    /// Every child of this task: the stored ones followed by the ones this mutation created.
+    ///
+    /// This is what the completion gate reads (a child in flight keeps the parent open, whether
+    /// the table already holds it or not). A count is a different question: it takes the stored
+    /// half from the table and only `created_children` from here (`script::child_count`).
     pub fn children(&self) -> &[ChildState] {
         &self.children
+    }
+
+    /// The children storage already held when this mutation read them.
+    ///
+    /// Their rows in the `tasks` table are newer than these states: the events this mutation
+    /// applies are read after the children snapshot, so a child that changed state in between
+    /// is counted here as it was before. A count that has a connection therefore asks the table
+    /// for them and never falls back to this slice (see `script::child_count`).
+    pub fn stored_children(&self) -> &[ChildState] {
+        &self.children[..self.stored_children]
+    }
+
+    /// The children this mutation created; the `tasks` table does not hold them yet.
+    pub fn created_children(&self) -> &[ChildState] {
+        &self.children[self.stored_children..]
     }
 
     pub fn active_actors(&self, role: &str) -> BTreeSet<Uuid> {
@@ -419,7 +448,8 @@ impl<'a> WorkflowContext<'a> {
                     let context = TitleContext {
                         task_id: self.task.id,
                         task_title: &self.task.title,
-                        children: &self.children,
+                        stored_children: self.stored_children(),
+                        created_children: self.created_children(),
                     };
                     let title = spec
                         .title

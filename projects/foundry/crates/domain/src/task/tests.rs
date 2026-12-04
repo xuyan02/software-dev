@@ -1710,17 +1710,46 @@ fn title_template_renders_fields_and_iteration_numbers() {
         .render(&crate::TitleContext {
             task_id: Uuid::now_v7(),
             task_title: "Root",
-            children: &children,
+            stored_children: &children,
+            created_children: &[],
         })
         .unwrap();
     assert_eq!(title, "Iteration 3");
+
+    // The children this mutation created are numbered too, and they are the ones no table holds
+    // yet: a stage whose titles count counts the child it created a moment ago.
+    let created = [ChildState {
+        task_id: Uuid::now_v7(),
+        workflow: WorkflowId::new("iteration"),
+        state: TaskState::Pending,
+        result: None,
+    }];
+    let title = template
+        .render(&crate::TitleContext {
+            task_id: Uuid::now_v7(),
+            task_title: "Root",
+            stored_children: &children[..1],
+            created_children: &created,
+        })
+        .unwrap();
+    assert_eq!(title, "Iteration 3");
+    let title = template
+        .render(&crate::TitleContext {
+            task_id: Uuid::now_v7(),
+            task_title: "Root",
+            stored_children: &[],
+            created_children: &created,
+        })
+        .unwrap();
+    assert_eq!(title, "Iteration 2");
 
     let template = crate::TitleTemplate::parse("{{literal}} {task.title}").unwrap();
     let title = template
         .render(&crate::TitleContext {
             task_id: Uuid::now_v7(),
             task_title: "Root",
-            children: &[],
+            stored_children: &[],
+            created_children: &[],
         })
         .unwrap();
     assert_eq!(title, "{literal} Root");

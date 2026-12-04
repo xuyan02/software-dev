@@ -1824,7 +1824,14 @@ pub struct RuntimeContext<'a> {
     pub task_state: &'a str,
     pub task_title: &'a str,
     pub active_actors: &'a (dyn Fn(&str) -> BTreeSet<Uuid> + Sync),
-    pub children: &'a [ChildState],
+    /// The children storage already held when this mutation read them.
+    ///
+    /// A count with a connection asks the `tasks` table for these instead: the snapshot is
+    /// read before the events this run applies, so a child that changed state in between is
+    /// still in here with its previous one.
+    pub stored_children: &'a [ChildState],
+    /// The children this mutation created; the `tasks` table does not hold them yet.
+    pub created_children: &'a [ChildState],
     pub conn: Option<&'a mut sqlx::PgConnection>,
     pub event: Option<EventData<'a>>,
 }
@@ -1927,7 +1934,8 @@ async fn run_statement(
             let title_context = TitleContext {
                 task_id: context.task_id,
                 task_title: context.task_title,
-                children: context.children,
+                stored_children: context.stored_children,
+                created_children: context.created_children,
             };
             let title = title
                 .render_async(&title_context, context.conn.as_deref_mut())
@@ -2165,46 +2173,71 @@ impl ChildFilter {
 
 /// Count the task's direct children of `workflow` that `filter` accepts.
 ///
-/// A database connection is authoritative: the count comes from the `tasks`
-/// table inside the caller's transaction and never from the aggregate snapshot.
-/// Only adapters without a database (the in-memory adapter and unit tests) fall
-/// back to the snapshot they pass in.
+/// A database connection is authoritative for the children that are in the table: the count
+/// comes from `tasks` inside the caller's transaction and never from the aggregate snapshot.
+/// Only adapters without a database (the in-memory adapter and unit tests) fall back to the
+/// snapshot they pass in.
+///
+/// Either way the children this mutation created are added on top: `create_child` only appends
+/// them to the aggregate, so the table cannot answer for them, and a definition that creates
+/// children and then branches on the count used to take the branch for "no child yet".
 async fn child_count(
     context: &mut RuntimeContext<'_>,
     workflow: &str,
     filter: ChildFilter,
 ) -> Result<i64, RuntimeError> {
-    if let Some(conn) = context.conn.as_deref_mut() {
-        let query = format!(
-            "select id from tasks where parent_id = $1 and workflow = $2{}",
-            filter.state_clause()
-        );
-        let stored: Vec<Uuid> = sqlx::query_scalar(&query)
-            .bind(context.task_id)
-            .bind(workflow)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
-        // A child this mutation created is in the aggregate, not in the table: counting
-        // rows alone answered with the number from before the create, so a definition that
-        // creates children and then branches on the count took the branch for "no child
-        // yet" while the children were already there. The snapshot is the stored children
-        // plus the created ones, so the union of ids counts each child once.
-        let mut ids: BTreeSet<Uuid> = stored.into_iter().collect();
-        ids.extend(
-            context
-                .children
-                .iter()
-                .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
-                .map(|child| child.task_id),
-        );
-        return Ok(ids.len() as i64);
-    }
-    Ok(context
-        .children
-        .iter()
-        .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
-        .count() as i64)
+    let stored: Vec<Uuid> = match context.conn.as_deref_mut() {
+        Some(conn) => {
+            let query = format!(
+                "select id from tasks where parent_id = $1 and workflow = $2{}",
+                filter.state_clause()
+            );
+            sqlx::query_scalar(&query)
+                .bind(context.task_id)
+                .bind(workflow)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|error| RuntimeError::Internal(error.to_string()))?
+        }
+        // The snapshot is the stored children as they were before the events this run applies
+        // (`WorkflowContext::stored_children`), i.e. the same set the table holds; it is only
+        // read as a set, never as the answer for a child the table already knows.
+        None => context
+            .stored_children
+            .iter()
+            .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
+            .map(|child| child.task_id)
+            .collect(),
+    };
+    Ok(counted_children(
+        stored,
+        context.created_children,
+        workflow,
+        filter,
+    ))
+}
+
+/// The number of distinct children `stored` and the created ones cover, counting each id once.
+///
+/// `stored` is what answered for the children that are not this mutation's, already narrowed by
+/// `workflow` and `filter`: the `tasks` rows with a connection, the snapshot without. `created`
+/// are the children no table holds yet, so they are narrowed here. Only the second half may
+/// come from the aggregate: a stored child's state in the snapshot is older than the row the
+/// same transaction can read, so counting it here would count it by a state it no longer has.
+fn counted_children(
+    stored: impl IntoIterator<Item = Uuid>,
+    created: &[ChildState],
+    workflow: &str,
+    filter: ChildFilter,
+) -> i64 {
+    let mut ids: BTreeSet<Uuid> = stored.into_iter().collect();
+    ids.extend(
+        created
+            .iter()
+            .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
+            .map(|child| child.task_id),
+    );
+    ids.len() as i64
 }
 
 fn event_value(path: &str, context: &RuntimeContext<'_>) -> Result<Value, RuntimeError> {
@@ -2303,4 +2336,81 @@ fn values_equal(left: &Value, right: &Value) -> Result<bool, RuntimeError> {
             ));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildFilter, counted_children};
+    use crate::{ChildState, TaskResult, TaskState, WorkflowId};
+    use uuid::Uuid;
+
+    fn child(workflow: &str, state: TaskState, result: Option<&str>) -> ChildState {
+        ChildState {
+            task_id: Uuid::now_v7(),
+            workflow: WorkflowId::new(workflow),
+            state,
+            result: result.map(TaskResult::new),
+        }
+    }
+
+    #[test]
+    fn a_count_adds_the_children_of_this_mutation_and_not_what_the_snapshot_says() {
+        // The child the stored answer already covers: the `tasks` table says it is running, and
+        // this is the id it answered with for the filters that select it.
+        let stored = child("group", TaskState::InProgress, None);
+        // What this mutation created so far: two running children, one failed, and one of a
+        // workflow the count does not ask about.
+        let created = [
+            child("group", TaskState::Pending, None),
+            child("group", TaskState::InProgress, None),
+            child("group", TaskState::Failed, None),
+            child("other", TaskState::Pending, None),
+        ];
+
+        // The stored child plus the two created ones that are still running.
+        assert_eq!(
+            counted_children([stored.task_id], &created, "group", ChildFilter::Active),
+            3
+        );
+        // Everything the two halves hold, counted once per id.
+        assert_eq!(
+            counted_children([stored.task_id], &created, "group", ChildFilter::All),
+            4
+        );
+        assert_eq!(
+            counted_children(
+                [stored.task_id, created[0].task_id],
+                &created,
+                "group",
+                ChildFilter::All
+            ),
+            4
+        );
+        // The stored child is running, so nothing answered for it here: only the created failed
+        // child counts.
+        assert_eq!(
+            counted_children(Vec::new(), &created, "group", ChildFilter::Failed),
+            1
+        );
+        // A created child of another workflow is not part of this count.
+        assert_eq!(
+            counted_children(Vec::new(), &created, "other", ChildFilter::All),
+            1
+        );
+    }
+
+    #[test]
+    fn abandoned_children_are_counted_as_what_they_are() {
+        let abandoned = child("group", TaskState::Completed, Some("abandoned"));
+        let merged = child("group", TaskState::Completed, Some("merged"));
+        assert_eq!(
+            counted_children(
+                Vec::new(),
+                &[abandoned, merged],
+                "group",
+                ChildFilter::Abandoned
+            ),
+            1
+        );
+    }
 }
