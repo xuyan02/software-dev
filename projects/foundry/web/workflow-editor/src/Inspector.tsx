@@ -1199,7 +1199,7 @@ function StageTargetField({
         >
           <option value="">未设置</option>
           {blank && (
-            <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串）`}</option>
+            <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串或纯空白）`}</option>
           )}
           {options.map((name) => (
             <option key={name} value={name}>
@@ -1218,7 +1218,7 @@ function StageTargetField({
       <p className="hint">{hint}</p>
       {blank && (
         <p className="hint">
-          当前值是空字符串 "": 它不是已声明的 stage，发布校验会以 {unknownCode} 定位它，运行时会拿空名去进入
+          当前值是 {JSON.stringify(carried)}（空字符串或纯空白）: 它不是已声明的 stage，发布校验会以 {unknownCode} 定位它，运行时会拿这个空名去进入
           stage。选中新的目标或「未设置」即可清除。
         </p>
       )}
@@ -1245,7 +1245,7 @@ function StageTargetField({
 function stageTargetDisplay(target: string | null | undefined): string {
   if (target === undefined || target === null) return '未设置';
   if (target.trim() === '') {
-    return `${JSON.stringify(target)}（空字符串，不是已声明的 stage）`;
+    return `${JSON.stringify(target)}（空字符串或纯空白，不是已声明的 stage）`;
   }
   return target;
 }
@@ -1283,6 +1283,22 @@ function StageInspector({
   const approvalOperationName =
     approvalOperation.trim() === '' ? 'review_approved' : approvalOperation.trim();
   const approvalOperationProblem = operationNameProblem(approvalOperationName);
+  // The panel lets an active role be removed while the form is open, so a role that is gone is no
+  // longer a choice: the select falls back to the first remaining role instead of rendering blank
+  // (the value is not among the options) and letting 生成 fail on a value that no longer exists.
+  const approvalRoleValue = stage.active_roles.includes(approvalRole)
+    ? approvalRole
+    : (stage.active_roles[0] ?? '');
+  // Every field of the form and its refusal are one piece of state for one form session. Opening
+  // the form starts from §12.8's defaults, so a name the form refused (`批准`, `retry`) and the
+  // failure of an earlier attempt are not shown under a form that has just been opened - the
+  // error would describe inputs that no longer exist.
+  const resetApprovalForm = () => {
+    setApprovalRole(stage.active_roles[0] ?? '');
+    setApprovalOperation('review_approved');
+    setApprovalTarget(ENDED_STAGE);
+    setApprovalError(null);
+  };
 
   const isInitial = body.initial_stage === stage.name;
   const incoming = stageIncomingReferences(body, stage.name);
@@ -1335,7 +1351,7 @@ function StageInspector({
   const applyApproval = () => {
     try {
       const result = applyApprovalTemplate(body, stage.name, {
-        role: approvalRole,
+        role: approvalRoleValue,
         operation: approvalOperation,
         target: approvalTarget,
       });
@@ -1689,9 +1705,8 @@ function StageInspector({
           type="button"
           className="link template-toggle"
           onClick={() => {
+            resetApprovalForm();
             setApprovalOpen((open) => !open);
-            setApprovalRole(stage.active_roles[0] ?? '');
-            setApprovalTarget(ENDED_STAGE);
           }}
           disabled={stage.active_roles.length === 0}
           title={
@@ -1710,8 +1725,11 @@ function StageInspector({
             <label className="field">
               角色
               <select
-                value={approvalRole}
-                onChange={(event) => setApprovalRole(event.target.value)}
+                value={approvalRoleValue}
+                onChange={(event) => {
+                  setApprovalRole(event.target.value);
+                  setApprovalError(null);
+                }}
               >
                 {stage.active_roles.map((role) => (
                   <option key={role} value={role}>
@@ -1725,7 +1743,10 @@ function StageInspector({
               <input
                 value={approvalOperation}
                 aria-invalid={approvalOperationProblem !== null || undefined}
-                onChange={(event) => setApprovalOperation(event.target.value)}
+                onChange={(event) => {
+                  setApprovalOperation(event.target.value);
+                  setApprovalError(null);
+                }}
               />
             </label>
             {approvalOperationProblem !== null && (
@@ -1735,7 +1756,10 @@ function StageInspector({
               目标
               <select
                 value={approvalTarget}
-                onChange={(event) => setApprovalTarget(event.target.value)}
+                onChange={(event) => {
+                  setApprovalTarget(event.target.value);
+                  setApprovalError(null);
+                }}
               >
                 {body.stages.map((item) => (
                   <option key={item.name} value={item.name}>
@@ -1753,8 +1777,15 @@ function StageInspector({
               type="button"
               className="primary"
               onClick={applyApproval}
-              disabled={approvalOperationProblem !== null}
-              title={approvalOperationProblem ?? undefined}
+              disabled={
+                approvalOperationProblem !== null || approvalRoleValue === ''
+              }
+              title={
+                approvalOperationProblem ??
+                (approvalRoleValue === ''
+                  ? '先为 stage 选择 active roles'
+                  : undefined)
+              }
             >
               生成
             </button>
@@ -2100,7 +2131,15 @@ function StageNav({
           );
         })}
       </ul>
-      {stages.length === 0 && <p className="hint">还没有 stage。</p>}
+      {stages.length === 0 &&
+        (body.stages.length === 0 ? (
+          <p className="hint">还没有 stage。</p>
+        ) : (
+          <p className="hint">
+            没有匹配的 stage：没有 name 包含 {JSON.stringify(filter.trim())}。
+            清空筛选框即可看到全部 {body.stages.length} 个 stage。
+          </p>
+        ))}
     </div>
   );
 }

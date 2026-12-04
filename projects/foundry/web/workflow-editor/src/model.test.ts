@@ -334,6 +334,23 @@ describe('AST edits', () => {
     expect(variableReferences(compared, 'title')).toEqual([
       'review 的转移 1 的 on',
     ]);
+
+    // The compiler eats `)` before reading the next key, so a trailing comma is a valid list:
+    // `create_issue(kind = 'bug', title = '标题',)` has to skip the same way.
+    const trailingComma = updateStage(createOnly, 'review', (stage) => {
+      stage.operations[0].action = "create_issue(kind = 'bug', title = '标题',)";
+    });
+    expect(variableReferences(trailingComma, 'title')).toEqual([]);
+    expect(variableReferences(trailingComma, 'kind')).toEqual([]);
+
+    // Same list with a real write behind it: the cursor resumes after `)`.
+    const trailingCommaThenWrite = updateStage(createOnly, 'review', (stage) => {
+      stage.operations[0].action =
+        "create_issue(kind = 'bug', title = '标题',)\ntitle = '实际使用'";
+    });
+    expect(variableReferences(trailingCommaThenWrite, 'title')).toEqual([
+      'review 的操作 file 的 action',
+    ]);
   });
 
   it('keeps row order when moving transitions', () => {

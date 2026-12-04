@@ -671,9 +671,12 @@ function skipScriptString(source: string, index: number): number {
  * identifier token for the key (`crates/domain/src/task/script.rs::create_issue_statement`), so
  * those keys are never in `reads` / `writes`: `create_issue(kind = 'bug', title = '标题')` uses
  * no variable called `title`, and a variable may be named `title` (`variableNameProblem` only
- * refuses the reserved words). `null` keeps the caller on the plain scan whenever the text is
- * not exactly that shape - `==` instead of `=`, a non-literal value, an unclosed list - so an
- * unusual or broken script is scanned the old way instead of hiding a reference.
+ * refuses the reserved words). The same loop eats `)` before reading a key, so the list may also
+ * be empty or end with a comma - `create_issue(kind = 'bug', title = '标题',)` is a valid script
+ * and has to skip the same way, otherwise its argument names stayed references. `null` keeps the
+ * caller on the plain scan whenever the text is not exactly that shape - `==` instead of `=`, a
+ * non-literal value, an unclosed list - so an unusual or broken script is scanned the old way
+ * instead of hiding a reference.
  */
 function skipCreateIssueArguments(source: string, index: number): number | null {
   let cursor = skipScriptTrivia(source, index);
@@ -693,6 +696,8 @@ function skipCreateIssueArguments(source: string, index: number): number | null 
     cursor = skipScriptTrivia(source, cursor);
     if (source[cursor] === ',') {
       cursor = skipScriptTrivia(source, cursor + 1);
+      // A trailing comma is valid: the compiler's loop eats `)` before the next key.
+      if (source[cursor] === ')') return cursor + 1;
       continue;
     }
     return source[cursor] === ')' ? cursor + 1 : null;

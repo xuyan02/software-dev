@@ -445,7 +445,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 左侧的 grip 只在可编辑模式显示；它和 `grab` 光标一起表达“可拖动”。
 - **operation 不进入图形。** 每个 operation 在画布上用 stage 顶边上方的标签表示（见 11.10）。允许发送它的角色不画在画布上，只在检查器显示。
 - 事件、进入效果和转移都在右侧检查器中查看和编辑（见 12.3–12.5）。点击 stage 图形打开 stage 检查器，里面按“事件 → 进入效果 → 转移”列出对象；点击列表项进入对应编辑器。
-- 校验问题不再显示在图形上；通过校验面板定位。stage 检查器和校验面板仍显示全部错误和警告。
+- 校验问题不再显示在图形上；通过校验面板定位，stage 导航列表按 stage 汇总错误/警告数量。stage 检查器只就地标出有字段归属的问题（stage name、`display_name` / `description`、roles、stage 变量行，见 §13.1 与 §12.7）；`unreachable_stage` 这类 stage 级问题没有检查器内的位置，只能在校验面板和导航角标里看到，是 §21 记录的差距。
 - 不要在图形里加 `+ 事件`、`+ 操作` 或 `+ 转移`，也不要恢复任何行列表。
 
 ### 11.10 对象工具栏与 operation 标签
@@ -572,34 +572,24 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 变量改名不自动改脚本；改名后如果脚本仍引用旧名，显示一次非阻塞提示“N 处脚本仍使用旧名称，校验会定位”，由作者手动修改。不要用文本替换冒充重命名。
 - 添加后保持焦点在 name 输入框，便于连续添加；新行出现在列表中。
 
-### 12.8 全员确认模板（RFC 缺口）
+### 12.8 全员确认模板
 
-RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前编辑器没有实现。目标交互：
+RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节按第 7 行的约定分成「现状」（已实现，标出代码位置）与「目标」（仍未实现）。
 
-**入口。** stage 检查器的“进入效果”区域下方，作为一个独立的 `添加全员确认` 链接。stage 没有 active roles 时禁用，提示“先为 stage 选择 active roles”。
+**现状（已实现）。**
 
-**参数表单（内联，不弹大向导）。**
+- 入口：stage 检查器“进入效果”区域下方的 `添加全员确认` 开关，stage 没有 active roles 时禁用（`web/workflow-editor/src/Inspector.tsx` 的 `StageInspector`）。表单内联展开，不弹大向导。
+- 参数表单：角色（当前 stage 的 active role 单选；stage 的 active roles 在表单打开期间被改掉时回退到剩余的第一个，而不是让 `<select>` 显示空白再用一个已不存在的角色去生成）、operation 名称、目标（任意已声明 stage 或 `结束（ended）`）。
+- operation 名称：默认 `review_approved`，可改；形状与保留名同 §12.2（小写字母开头、只含小写字母/数字/下划线，不能用 `start` / `accept` / `reject` / `retry` / `abandon`）。不合法时输入框就地标红（`aria-invalid`）并在字段下方说明原因，`生成` 禁用——这条创建路径同样写入 `operation.name`，所以与改名路径共用 `operationNameProblem`；与已有 operation 重名时仍自动追加后缀。
+- 生成：`web/workflow-editor/src/model.ts::applyApprovalTemplate` 一次写入三项（stage 变量 `approved: actor_set` + display_name“已批准”；operation；转移）。与本 stage 变量或 task 变量冲突时变量名和显示名一起加后缀（其它 stage 的同名变量不算冲突）。一次生成 = 一条撤销记录，撤销移除三项。
+- 生成后的呈现：三项都是普通 AST 对象，可以分别编辑、移动、删除，不存在“模板对象”。转移列表用 `model.ts::approvalPattern` 的识别结果加“模板”小标记和语义标签“所有 {role} 确认后 → {target}”；选中该转移时顶部的 `ApprovalBanner` 显示同样的标签，并提供“查看 operation”“查看变量”的跳转；任何一项被改动到不再匹配时自动回退为普通表达式显示。
+- 目标是 `ended` 时，转移检查器提示在 action 中写入 `result`；这条提示属于转移本身，不限于模板生成的转移。
+- 表单状态属于当前 stage：`StageInspector` 以 `key={stage.name}` 挂载，开关每次切换都复位 role / operation 名称 / 目标并清空上一次的错误（见 §13.2）。
 
-- 角色：当前 stage 的 active role 单选。
-- operation 名称：默认 `review_approved`，可改；必须在本 stage 内唯一，形状与保留名同 §12.2（小写字母开头、只含小写字母/数字/下划线，不能用 `start` / `accept` / `reject` / `retry` / `abandon`）。不合法时输入框就地标红（`aria-invalid`）并在字段下方说明原因，`生成` 禁用——这条创建路径同样写入 `operation.name`，所以与改名路径共用 `operationNameProblem`；与已有 operation 重名时仍自动追加后缀。
-- 目标：任意已声明 stage 或 `结束（ended）`。
+**目标（仍未实现）。**
 
-**生成预览。** 创建前显示将要生成的三项：
-
-1. stage 变量 `approved: actor_set`，display_name“已批准”；与本 stage 已有变量或 task 变量冲突时变量名和显示名一起加后缀（其它 stage 的同名变量不算冲突）。
-2. operation：name 为参数值，display_name“批准”，description 由模板填写，roles 只包含所选角色，action 为 `add event.actor to approved`。
-3. 转移：`on` 为 `approved ⊇ active_actors('<role>')`，`to` 为所选目标；没有 action。
-
-**生成后的呈现。**
-
-- 三项都是普通 AST 对象，可以分别编辑、移动、删除；不存在“模板对象”。
-- 一次生成 = 一条撤销记录，撤销移除三项。
-- stage 检查器的转移列表中，这条转移显示语义标签“所有 {role} 确认后 → {target}”，并带一个“模板”小标记；生成的 operation 仍以画布上的标签显示。
-- 检查器选中该转移时，顶部显示“这是全员确认模板生成的转移”，并提供“查看 operation”“查看变量”的跳转；下面是原始的 `on`/`action`，高级用户可以继续改。
-- 语义标签是识别结果，不是存储字段。任何一项被改动到不再匹配时，自动回退为普通表达式显示；不要阻止用户编辑。
-- 目标是 `ended` 时，提示作者在 transition action 中写入 `result`。
-- 转移按顺序求值；如果 stage 已有其他转移，提示“新转移追加在末尾，如需优先判断请上移”。
-- 如果 stage 还有其他 active role，提示“模板只允许所选角色发送此 operation；其他角色需要手动加入 roles 和 on”。
+- **生成预览。** 创建前显示将要生成的三项实际值：stage 变量名与 display_name（冲突时是 `approved_2` / `已批准 2`）、operation 的 name（冲突时是 `review_approved_2`）、转移的 `on` 与 `to`。当前表单只有一句固定文本“变量 approved（actor_set），operation 的 roles 只包含所选角色，转移追加到末尾。名称冲突时会自动追加后缀。”，既不显示这次实际会写入的名称，也不显示将要写入的 `on` / `to`。
+- 生成后的两条提示：stage 已有其他转移时提示“新转移追加在末尾，如需优先判断请上移”；stage 还有其他 active role 时提示“模板只允许所选角色发送此 operation；其他角色需要手动加入 roles 和 on”。
 
 ### 12.9 创建后的校验预期
 
@@ -634,6 +624,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
 - 检查器里的面板级状态（“添加全员确认”表单的 role / operation / target 与它的错误、变量面板的草稿行与重命名提示）属于当前 stage：`StageInspector` 以 `key={stage.name}` 挂载，切换 stage 时整体重挂载，`approvalRole` 取新 stage 的首个 active role。否则 React 复用同一实例，上一个 stage 的表单会留在新 stage 面板里（`<select>` 的值不在候选里显示空白，“生成”用错角色），上一个 stage 的错误/提示也会显示到当前对象上。
+- 同一份表单状态在同一个 stage 的两次表单会话之间也不共享：`添加全员确认` 每次收起/展开都把 role / operation 名称 / 目标复位成默认值（首个 active role、`review_approved`、`ended`）并清空上一次的错误，否则重新打开的表单会带着上一次被拒的名称和不再对应当前输入的失败提示；表单打开期间 stage 的 active roles 被改掉时，角色回退到剩余的第一个，而不是显示空白并用一个已不存在的角色去生成。
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
@@ -1122,6 +1113,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 恢复备份 | 直接替换当前内容 | 确认对话框，显示 revision 对比 | P0 |
 | 保存失败标签 | 非重试错误也显示“重试中” | 区分“保存失败”和“保存失败，重试中” | P1 |
 | 校验新鲜度 | 修改后仍显示旧结果，无标记 | 标记“基于已保存版本” | P1 |
+| stage 级校验 | stage 导航角标与校验面板有数量/条目；stage 检查器没有该 stage 的错误/警告区，`unreachable_stage` 等只在上面两处可见 | stage 检查器就地列出该 stage 的 stage 级问题（字段级问题仍显示在字段下方，不重复） | P2 |
 | 定位 | 只选中，不居中、不聚焦字段 | 居中、闪烁、滚动并聚焦具体字段 | P1 |
 | 重排选中 | 选中停在索引，移动后编辑到另一个对象 | 选中跟随对象 | P1 |
 | 删除后选中 | 一律回到 stage | 下一个 → 上一个 → stage | P1 |
@@ -1141,7 +1133,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 键盘 | 只有保存/撤销/重做 | 方向键微调、Delete、Esc、`C` 连接、跳转链接 | P2 |
 | 双击空白 | 无 | 在点击处创建 stage | P2 |
 | 脚本编辑 | 纯 textarea | RFC 0007 §11 的高亮/补全/诊断/片段；过渡期提供作用域清单 | P2 |
-| 全员确认模板 | 无 | RFC 0006 §7.5 的生成器和语义标签 | P2 |
+| 全员确认模板 | 入口、表单、`applyApprovalTemplate` 生成、“模板”标记与语义标签都已实现 | §12.8「目标」：生成预览的三项实际值，以及生成后的两条提示（追加到末尾需上移、其它 active role 需手动加入 roles 和 on） | P2 |
 | 并行边 | 同 source/target 的边完全重叠 | 垂直偏移；点击各自选中 | P2 |
 | 边标签 | 完整表达式，可能很长 | 截断 + 悬停全文 | P2 |
 | Start 边点击 | 无反应 | 选中初始 stage | P2 |
