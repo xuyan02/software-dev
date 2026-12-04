@@ -39,8 +39,13 @@ impl MergeRequestRepository for InMemoryStore {
             }
         }
         {
+            let projects = self.projects.read().expect("lock poisoned");
             let mut tasks = self.tasks.write().expect("lock poisoned");
-            tasks.insert(task, &[], events)?;
+            // The task of a merge request is a task row like any other: its project and the
+            // tasks it depends on have to be there (`tasks.project_id references projects
+            // (id)`), and it is written in the `projects` -> `tasks` order
+            // `ProjectRepository::delete` takes the same two locks in.
+            Self::write_task(&projects, &mut tasks, task, &[], events)?;
             tasks.insert_actors(actors)?;
         }
         let mut requests = self.merge_requests.write().expect("lock poisoned");

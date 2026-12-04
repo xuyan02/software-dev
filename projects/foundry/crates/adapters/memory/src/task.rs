@@ -12,8 +12,8 @@ use foundry_app::{
 };
 use foundry_domain::{
     Account, AccountKind, Actor, ChildState, DependencyState, DomainEvent, DomainEventKind,
-    TaskActorDAO, TaskAggregate, TaskCommentDAO, TaskDAO, TaskEvent, TaskMutation, TaskOperation,
-    TaskState,
+    Project, TaskActorDAO, TaskAggregate, TaskCommentDAO, TaskDAO, TaskEvent, TaskMutation,
+    TaskOperation, TaskState,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +49,11 @@ struct PartitionWrite<'a> {
 }
 
 impl MemoryTasks {
+    /// Store a task, its dependencies and its events as one row set.
+    ///
+    /// The rows it points at are not checked here: the project rows live beside the tasks, so
+    /// `InMemoryStore::write_task` checks them under the same locks that store this task. The
+    /// Postgres adapter gets the same from the `tasks`/`task_dependencies` foreign keys.
     pub(crate) fn insert(
         &mut self,
         task: &TaskDAO,
@@ -374,10 +379,7 @@ impl TaskRepository for InMemoryStore {
         dependencies: &[Uuid],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
-        self.tasks
-            .write()
-            .expect("lock poisoned")
-            .insert(task, dependencies, events)
+        self.insert_task(task, dependencies, events)
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<TaskDAO>, RepoError> {
@@ -579,11 +581,17 @@ impl TaskRepository for InMemoryStore {
     }
 
     async fn add_comment(&self, comment: &TaskCommentDAO) -> Result<(), RepoError> {
-        self.tasks
-            .write()
-            .expect("lock poisoned")
-            .comments
-            .push(comment.clone());
+        let mut state = self.tasks.write().expect("lock poisoned");
+        // The comment points at a task, and `task_comments.task_id references tasks (id) on
+        // delete cascade` in Postgres: `TaskService::add_comment` loads the task and then
+        // writes the comment, so a `DELETE /projects/{id}` landing in between used to leave a
+        // comment under a task that no longer exists. `comments()` selects by task id and
+        // `MemoryTasks.comments` is a `Vec` that only grows, so nothing could read or remove
+        // it again. Checking under the write lock the comment is stored with closes the window.
+        if !state.tasks.contains_key(&comment.task_id) {
+            return Err(RepoError::NotFound);
+        }
+        state.comments.push(comment.clone());
         Ok(())
     }
 }
@@ -732,6 +740,59 @@ impl InMemoryTaskDispatcher {
 }
 
 impl InMemoryStore {
+    /// Write a task the way the Postgres adapter's foreign keys would: the project row and
+    /// every task row this one points at have to be in the store, re-checked under the write
+    /// that stores it.
+    ///
+    /// `migrations/0006_tasks.sql` makes them foreign keys there - `tasks.project_id
+    /// references projects (id) on delete cascade`, `tasks.parent_id references tasks (id)` and
+    /// `task_dependencies.depends_on_task_id references tasks (id)` - so a `DELETE
+    /// /projects/{id}` landing between the caller's `ensure_project_writable` and this write
+    /// is an error there and stores nothing. Written without the check, the task and its
+    /// `TaskCreated`/`ChildCreated` events stayed under a project row that no longer existed,
+    /// and nothing could reach them again: there is no single-task delete, `list` takes a
+    /// project id, and `delete_project` only removes the rows it could see. `dispatch_ready`
+    /// meanwhile kept waking the orphan and `process_partition` kept advancing it.
+    ///
+    /// The locks are taken `projects` then `tasks`, the order `ProjectRepository::delete`
+    /// takes them, so a delete and an insert of the same project cannot interleave: whichever
+    /// reaches `projects` first sees the other's rows, and the other sees that it did.
+    pub(crate) fn insert_task(
+        &self,
+        task: &TaskDAO,
+        dependencies: &[Uuid],
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
+        let projects = self.projects.read().expect("lock poisoned");
+        let mut tasks = self.tasks.write().expect("lock poisoned");
+        Self::write_task(&projects, &mut tasks, task, dependencies, events)
+    }
+
+    /// `insert_task` for a caller that already holds the two locks: project creation stores the
+    /// project row and its root task together (`ProjectRepository::insert_with_root`), and a
+    /// merge request stores its task together with its actors
+    /// (`MergeRequestRepository::insert_with_task`). Same checks, same lock order.
+    pub(crate) fn write_task(
+        projects: &HashMap<Uuid, Project>,
+        tasks: &mut MemoryTasks,
+        task: &TaskDAO,
+        dependencies: &[Uuid],
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
+        if !projects.contains_key(&task.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if let Some(parent_id) = task.parent_id
+            && !tasks.tasks.contains_key(&parent_id)
+        {
+            return Err(RepoError::NotFound);
+        }
+        if dependencies.iter().any(|id| !tasks.tasks.contains_key(id)) {
+            return Err(RepoError::NotFound);
+        }
+        tasks.insert(task, dependencies, events)
+    }
+
     /// Take the lock one task's partition is applied under.
     ///
     /// The entry is created on first use and left in the map: the number of tasks a
@@ -1051,6 +1112,32 @@ fn task_error(error: foundry_domain::TaskError) -> TaskDispatchError {
 mod tests {
     use super::*;
     use foundry_domain::{StageKey, WorkflowId};
+
+    fn project() -> Project {
+        Project::new(
+            "Foundry",
+            None,
+            "git@example.com:test/repo.git",
+            Uuid::now_v7(),
+        )
+        .unwrap()
+    }
+
+    async fn store_with_project() -> (Arc<InMemoryStore>, Project) {
+        let store = Arc::new(InMemoryStore::new());
+        let project = project();
+        foundry_app::ProjectRepository::insert(&*store, &project)
+            .await
+            .unwrap();
+        (store, project)
+    }
+
+    /// `DELETE /projects/{id}` - the call that used to interleave with the write paths.
+    async fn delete_project(store: &InMemoryStore, project: &Project) {
+        foundry_app::ProjectRepository::delete(store, project.id, project.version)
+            .await
+            .expect("the project is deleted");
+    }
 
     fn running_task(
         project_id: Uuid,
@@ -1483,9 +1570,12 @@ mod tests {
     /// overflowed at the top of the domain) nor a slice with `start > end` is ever built.
     #[tokio::test]
     async fn a_page_of_comments_is_named_by_any_pair_of_numbers() {
-        let store = Arc::new(InMemoryStore::new());
-        let project_id = Uuid::now_v7();
-        let task = running_task(project_id, None, "code_develop", "work");
+        let (store, project) = store_with_project().await;
+        let task = running_task(project.id, None, "code_develop", "work");
+        store
+            .insert(&task, &[], &[])
+            .await
+            .expect("the task the comments belong to is inserted");
         let author = Uuid::now_v7();
         let task_id = task.id;
         let start = OffsetDateTime::now_utc();
@@ -1535,7 +1625,7 @@ mod tests {
         assert_eq!(page(2, -1).await, ["comment 1", "comment 2"]);
 
         // A task without comments keeps answering the same way.
-        let empty = running_task(project_id, None, "code_develop", "work");
+        let empty = running_task(project.id, None, "code_develop", "work");
         store
             .insert(&empty, &[], &[])
             .await
@@ -1548,5 +1638,206 @@ mod tests {
                 .is_empty()
         );
         assert!(store.comments(empty.id, 50, 0).await.unwrap().is_empty());
+    }
+
+    /// A task is not written into a project that is no longer there.
+    ///
+    /// `TaskService::create_task` (`create_task_with_dependencies`, `spawn_children` alike)
+    /// checks the project, reads the parent and *then* writes, so a `DELETE /projects/{id}`
+    /// landing in between used to store the task and its `TaskCreated`/`ChildCreated` events
+    /// under a project row that was already gone. Nothing could reach that task again - there
+    /// is no single-task delete here, `list` takes a project id and `delete_project` only
+    /// removes the rows it can see - while `dispatch_ready` kept waking it and
+    /// `process_partition` kept advancing it. Postgres refuses the same write on
+    /// `tasks.project_id references projects (id)`.
+    #[tokio::test]
+    async fn a_task_is_not_written_into_a_project_that_is_gone() {
+        let (store, project) = store_with_project().await;
+        let task = running_task(project.id, None, "code_develop", "work");
+        let event = DomainEvent::new(
+            DomainEventKind::TaskCreated,
+            task.id,
+            Actor::System,
+            json!({ "title": task.title }),
+        );
+
+        delete_project(&store, &project).await;
+
+        assert!(matches!(
+            store.insert(&task, &[], std::slice::from_ref(&event)).await,
+            Err(RepoError::NotFound)
+        ));
+        let state = store.tasks.read().expect("lock poisoned");
+        assert!(
+            !state.tasks.contains_key(&task.id),
+            "the task of a deleted project was stored"
+        );
+        assert!(
+            !state.events.iter().any(|(_, stored)| stored.id == event.id),
+            "the event of a task that was refused was stored"
+        );
+    }
+
+    /// A task is not written against a parent or a dependency that is not there.
+    ///
+    /// The other two references `migrations/0006_tasks.sql` makes foreign keys -
+    /// `tasks.parent_id references tasks (id)` and `task_dependencies.depends_on_task_id
+    /// references tasks (id)`. A parent task deleted between the caller's read and the write
+    /// used to leave a child that `list(project_id)` returned and `is_ready` waited for
+    /// forever.
+    #[tokio::test]
+    async fn a_task_is_not_written_against_a_task_that_is_gone() {
+        let (store, project) = store_with_project().await;
+        let missing = Uuid::now_v7();
+
+        let orphan = running_task(project.id, Some(missing), "code_develop", "work");
+        assert!(matches!(
+            store.insert(&orphan, &[], &[]).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            !store
+                .tasks
+                .read()
+                .expect("lock poisoned")
+                .tasks
+                .contains_key(&orphan.id),
+            "the child of a parent that is not there was stored"
+        );
+
+        let sequenced = running_task(project.id, None, "code_develop", "work");
+        assert!(matches!(
+            store.insert(&sequenced, &[missing], &[]).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            !store
+                .tasks
+                .read()
+                .expect("lock poisoned")
+                .tasks
+                .contains_key(&sequenced.id),
+            "the task that depends on a task that is not there was stored"
+        );
+
+        // A parent and a dependency that are there are still written.
+        let parent = running_task(project.id, None, "development_iteration", "working");
+        store.insert(&parent, &[], &[]).await.unwrap();
+        let child = running_task(project.id, Some(parent.id), "code_develop", "work");
+        store.insert(&child, &[parent.id], &[]).await.unwrap();
+        assert!(
+            store
+                .tasks
+                .read()
+                .expect("lock poisoned")
+                .tasks
+                .contains_key(&child.id)
+        );
+    }
+
+    /// A comment is not written for a task that is no longer there.
+    ///
+    /// `TaskService::add_comment` loads the task and then writes the comment, so a `DELETE
+    /// /projects/{id}` landing in between left a comment in `MemoryTasks.comments` whose
+    /// `task_id` no longer existed: `comments()` selects by task id, so it could never be read
+    /// again, and the `Vec` only grows. Postgres refuses it on `task_comments.task_id
+    /// references tasks (id)`.
+    #[tokio::test]
+    async fn a_comment_is_not_written_for_a_task_that_is_gone() {
+        let (store, project) = store_with_project().await;
+        let task = running_task(project.id, None, "code_develop", "work");
+        store.insert(&task, &[], &[]).await.unwrap();
+        let at = OffsetDateTime::now_utc();
+        let comment = |id: Uuid, body: &str| TaskCommentDAO {
+            id,
+            task_id: task.id,
+            author_account_id: Uuid::now_v7(),
+            body: body.to_string(),
+            created_at: at,
+        };
+        store
+            .add_comment(&comment(Uuid::now_v7(), "sent"))
+            .await
+            .unwrap();
+
+        delete_project(&store, &project).await;
+
+        assert!(matches!(
+            store.add_comment(&comment(Uuid::now_v7(), "late")).await,
+            Err(RepoError::NotFound)
+        ));
+        let state = store.tasks.read().expect("lock poisoned");
+        assert_eq!(
+            state.comments.len(),
+            0,
+            "the comment of a deleted task was stored"
+        );
+    }
+
+    /// Whatever the interleaving of a write and a `delete_project` of the same project, no
+    /// task row is left pointing at a project that is not there.
+    ///
+    /// The two take their locks in the same order (`projects` then `tasks`), so whichever
+    /// reaches `projects` first decides: the other sees the rows it left. Before the write
+    /// path took the `projects` lock at all, the insert only needed `tasks` and slipped in
+    /// after `delete_project` had already picked the rows it would remove.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_and_a_write_of_one_project_leave_no_orphan() {
+        for _ in 0..16 {
+            let (store, project) = store_with_project().await;
+            let mut writers = Vec::new();
+            for _ in 0..4 {
+                let store = store.clone();
+                let task = running_task(project.id, None, "code_develop", "work");
+                writers.push(tokio::spawn(async move {
+                    let event = DomainEvent::new(
+                        DomainEventKind::TaskCreated,
+                        task.id,
+                        Actor::System,
+                        json!({ "title": task.title }),
+                    );
+                    store
+                        .insert(&task, &[], std::slice::from_ref(&event))
+                        .await
+                        .map(|()| task.id)
+                }));
+            }
+            let deletion = {
+                let store = store.clone();
+                let (id, version) = (project.id, project.version);
+                tokio::spawn(async move {
+                    foundry_app::ProjectRepository::delete(&*store, id, version).await
+                })
+            };
+            for writer in writers {
+                let stored = writer.await.expect("the writer does not panic");
+                // A refused write is the answer once the project is gone.
+                if let Err(error) = &stored {
+                    assert!(
+                        matches!(error, RepoError::NotFound),
+                        "a write of a deleted project failed for another reason: {error}"
+                    );
+                }
+            }
+            deletion
+                .await
+                .expect("the deleting thread does not panic")
+                .expect("the project is deleted");
+
+            let state = store.tasks.read().expect("lock poisoned");
+            let projects = store.projects.read().expect("lock poisoned");
+            for task in state.tasks.values() {
+                assert!(
+                    projects.contains_key(&task.project_id),
+                    "a task written while its project was deleted stayed behind"
+                );
+            }
+            for (_, event) in &state.events {
+                assert!(
+                    state.tasks.contains_key(&event.aggregate_id),
+                    "the event of a task that did not stay behind was left in the log"
+                );
+            }
+        }
     }
 }

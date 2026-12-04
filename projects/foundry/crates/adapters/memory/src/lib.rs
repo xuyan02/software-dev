@@ -399,8 +399,17 @@ impl ProjectRepository for InMemoryStore {
             return Err(RepoError::Duplicate(format!("project id {}", project.id)));
         }
         let mut tasks = self.tasks.write().expect("lock poisoned");
-        tasks.insert(root, &[], events)?;
+        // The project row and its root task are stored together, as the Postgres adapter does
+        // in one transaction (`insert_with_root`). The project is the one row the root task
+        // points at that is not in `projects` yet - this call is what stores it - so it goes in
+        // first, under the same `projects` write lock, and comes back out when the task is
+        // refused: no reader can see either half on its own, and a refused call leaves the
+        // store as it found it.
         projects.insert(project.id, project.clone());
+        if let Err(error) = Self::write_task(&projects, &mut tasks, root, &[], events) {
+            projects.remove(&project.id);
+            return Err(error);
+        }
         Ok(())
     }
 
