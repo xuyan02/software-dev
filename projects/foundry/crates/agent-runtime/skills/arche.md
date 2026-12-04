@@ -54,9 +54,15 @@ arche help requirement-function
 
 ## 评论
 
-评论不属于对象提交，不需要 `arche add` 或 `arche commit`。**不要执行 `arche push`**：设计类 agent 的
-阶段提示词明确禁止 `arche add` / `arche commit` / `arche push`，上传（含 `pull --rebase` 与冲突处理）
-由运行时的 `ArcheUploadNode` 统一负责。评论写到本地工作区即可，运行时会把它们一起推上去。
+评论不属于对象提交，不需要 `arche add` 或 `arche commit`。推送时机由阶段决定，不要一律执行也不要一律禁止：
+
+- 设计类阶段（设计、需求、交互、视觉、架构、详细设计的设计者/评审者）：阶段提示词禁止
+  `arche add` / `arche commit` / `arche push`，上传（含 `pull --rebase` 与冲突处理）由运行时的
+  `ArcheUploadNode` 统一负责，评论写到本地工作区即可；
+- 评审类阶段（`design_baseline:*`、`requirement-*reviewer`、`code_summary_group`、
+  `design_consistency:*`）：阶段提示词要求在有新评论时 `arche add -A` + `arche commit` + `arche push`，
+  否则修改阶段读不到评论；
+- 阶段提示词没有说明时不要推送，以阶段提示词为准。
 
 ```bash
 arche comment add <qname> '<问题>'

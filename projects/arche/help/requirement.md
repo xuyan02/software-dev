@@ -15,6 +15,7 @@
   arche help requirement-system        系统：名称、定位、应用形态、用户
   arche help requirement-module        模块：名称、定位、功能
   arche help requirement-function      功能：类型、定位、条件、输入输出、作用
+  arche help concept                   概念：概念目录与概念对象的创建（规则 4/11 要用）
 
 每类需求对象都有独立帮助，包含定位、创建命令、全部字段和写法。本页只放所有
 需求对象共用的设计方法和原则，不重复下级帮助中的字段和命令。

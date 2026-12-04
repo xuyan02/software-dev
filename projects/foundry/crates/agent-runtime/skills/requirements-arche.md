@@ -70,10 +70,10 @@ arche status
 
 修改只在 `requirements/<task-id>` 分支进行，不直接写 `main`。
 
-提交：
+提交（结构检查是提交门禁，必须按退出码判断：`arche check` 发现问题时逐条打印并以非零退出，非零即先修好再提交）：
 
 ```bash
-arche check
+arche check || { echo '结构检查未通过：修好后再提交' >&2; exit 1; }
 arche add -A
 arche commit -m "Requirements for issue <issue-id>"
 arche push

@@ -146,8 +146,25 @@
   - 交互对象不设 source、alt、style、color、size、icon、action、target、operation、
     visible_when、enabled_when、busy_when。
   - 图片的替代文本写在 `--note`；运行时数据、实际选项、实际表格数据不写。
+  - 任何自由文本字段（`--label`、`--placeholder`、`--validation`、`--note`、`--text`、
+    `--value-description` 等）都不写口令、密钥、令牌或真实凭据；输入框的 `--default`
+    同样不写真实值。设计记录会进入提交历史与共享远端，`arche check interaction`
+    不校验取值。
 
-本页放交互空间共用的设计方法、公共字段和公共写法；具体类型字段和命令见下级帮助。
+检查范围：
+
+  `arche check interaction` 只校验结构，不校验字段取值：
+
+  - 校验：交互元素的必填字段（`display_name`、`position` 与类型自身的必填项）、
+    `display_name` 的写法、tooltip 的 anchor、children 的宿主关系、system 与
+    RequirementSystem 的一一对应、flow 与用户可见功能的对应；
+  - 不校验：类型字段的取值（数值区间倒置、`--step 0`、默认值落在区间外、口令样式的
+    文本）、同一容器内元素的层级是否合理。
+
+  取值规则由 `arche help interaction-<kind>` 的「字段」「写法」给出，写的时候自己保证；
+  类型页不再各写一份检查范围说明。
+
+本页放交互空间共用的设计方法、公共字段、公共写法与检查范围；具体类型字段和命令见下级帮助。
 
 设计要求：
 

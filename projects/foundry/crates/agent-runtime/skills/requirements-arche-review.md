@@ -86,9 +86,9 @@ arche comment list requirement --open --subtree > /tmp/requirements-comments.md
    ```bash
    arche check
    ```
-   `arche check` 把问题打到 stdout，**有输出即失败**（退出码恒为 0；同名检查在运行时里也是按
-   `empty_output` 判定的，见 `crates/agent-runtime/src/architecture_quality.rs` 的 `CheckSpec`）。
-   有输出时逐条修复后重跑，仍有输出即打回。
+   `arche check` 逐条打印问题，发现问题时以**非零**退出；非零即有阻塞问题，逐条修复后重跑，
+   仍有问题即打回。（运行时里的同名检查按 `empty_output` 判定，见
+   `crates/agent-runtime/src/architecture_quality.rs` 的 `CheckSpec`。）
 
 ## 意见
 
@@ -115,4 +115,6 @@ arche comment list requirement --open --subtree > /tmp/requirements-comments.md
 
 - 写评论后发送 `rejected`。
 - 没有评论才发送 `approved`。
-- 可行性审查通过时，用 `merge_request` 工具创建/刷新到 `arche_branch` 的 MR，再发送 `approved`；MR 失败不要发送 `approved`。
+- 本技能不创建 MR：`requirements/<task-id>` 的 MR 由可行性评审阶段按自己的阶段提示词创建并刷新
+  （源分支 `requirements/<task-id>`、目标分支 `arche_branch`）；需求空间评审者没有 `merge_request`
+  工具，不要尝试调用。

@@ -15,10 +15,19 @@
 1. `task_links_list` 找到当前任务的 Issue。
 2. `issue_get` 读取 Issue 正文和全部评论。
 3. 用 `project` 工具读取项目信息（git_repository、git_branch、arche_url、arche_branch）。
-4. 用 `shell` 在 Arche 工作区执行 `arche pull`，用 `arche show` / `arche search --kind requirement-*` 读取需求；用 `arche ls` / `arche show` 读取技术设计对象。
-5. 读取 Issue 和任务评论中的测试计划、开发记录、测试报告和已有评审意见。
-6. `task_allowed_operations` 确认当前允许的操作。
-7. 用 `shell` 在 Arche 工作区核对代码与产物：`git show <commit>` / `git diff <base> <head>` 读改动，
+4. 用 `shell` 把代码取到工作区。运行时不会替你检出代码：`/home/project` 一开始是空的，或留着
+   上一个任务的检出。
+   - 没有仓库：`git clone <git_repository> /home/project`；
+   - 已有仓库：`git -C /home/project fetch --all --prune` 后
+     `git -C /home/project checkout --force <报告里的 commit>`；
+   - 报告里的 commit 必须能在 `/home/project` 里查到（`git -C /home/project cat-file -e <commit>`）。
+     取不到这个提交就是「无法复核」，按阻塞问题写评论，不要凭旧工作区下结论。
+5. Arche 工作区按 `arche help` 取：已有则 `arche pull`，没有则 `arche clone <arche_url> /home/project`；
+   用 `arche show` / `arche search --kind requirement-*` 读取需求，用 `arche ls` / `arche show`
+   读取技术设计对象。
+6. 读取 Issue 和任务评论中的测试计划、开发记录、测试报告和已有评审意见。
+7. `task_allowed_operations` 确认当前允许的操作。
+8. 用 `shell` 在工作区核对代码与产物：`git show <commit>` / `git diff <base> <head>` 读改动，
    `ls` / `cat` 读报告与日志，按测试计划里的命令重跑关键用例（`cargo test`、`npm test`、脚本等）。
    报告里的 commit、命令、退出码和输出都要能在工作区里复核。
 

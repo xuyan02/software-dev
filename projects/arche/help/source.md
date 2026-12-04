@@ -29,11 +29,4 @@ Arche 不解析源码 AST。
     technical-method
     technical-part
 
-  add --file 会按以下关系级联暂存：
-    TechnicalFile
-    TechnicalClass / TechnicalStruct / TechnicalEnum / TechnicalInterface /
-    TechnicalFunction / TechnicalMixin 的 file 字段
-    对象的 source 路径
-    parent 链
-    ObjectList / DocumentList / DocumentParagraphList
-    文档字段对象
+  add --file 的级联暂存规则属于暂存语义，写在 `arche help staging`，本页不重复。

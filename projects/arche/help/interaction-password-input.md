@@ -17,7 +17,8 @@ interaction-password-input
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
-    - 不写 default；不写实际密码或掩码字符。
+    - 不写 default；不写实际密码或掩码字符；口令、密钥、令牌不写进任何字段，见
+      `arche help interaction` 的公共写法。
 
   创建：
     arche create interaction-password-input --parent <宿主> --name <name> \

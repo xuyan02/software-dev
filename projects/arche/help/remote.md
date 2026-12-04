@@ -167,7 +167,8 @@ pack：
   写进接收仓库已有的格式，而不是按字节复制（否则一次 push 就能让准备好的仓库多出一个
   它服务的对端读不了的 pack，而 push 照常报成功）；
   一个仓库最多保留 32 个 pack，超过时合并成一个（去重后删除旧 pack，格式沿用已有 pack）；
-  `arche repack` 主动把 loose records 和所有 pack 合并成一个；
+  `arche repack` 主动把 loose records 和所有 pack 合并成一个（减少 inode；已经只有一个
+  pack 且没有 loose records 时不重写）；
   `arche repack --legacy` 写出旧版 v1 pack，供无法读取 v2 的服务端使用。
   格式只由这两条命令改变。
 

@@ -18,9 +18,10 @@
 
 Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在设计空间，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
 
-如果工作区根同时有 `.arche/` 和 `.git`（Arche source worktree），Git 提交前必须确保 `.arche/` 在 `.gitignore` 中并被忽略：
+如果工作区根同时有 `.arche/` 和 `.git`（Arche source worktree），Git 提交前必须确保 `.arche/` 在 `.gitignore` 中并被忽略。这条守卫只有这一份实现，所有阶段的提交都用它（不要在别处重写）：
 
 ```bash
+cd /home/project
 ROOT=$(git rev-parse --show-toplevel)
 grep -qxF '.arche/' "$ROOT/.gitignore" 2>/dev/null || printf '.arche/\n' >> "$ROOT/.gitignore"
 git check-ignore -q .arche || printf '\n.arche/\n' >> "$ROOT/.git/info/exclude"
@@ -32,9 +33,13 @@ git diff --cached --name-only | grep -q '^\.arche/' && { echo 'refusing to commi
 代码仓库和设计空间路径：
 
 ```text
-/home/project
-/home/project
+源码仓库（git）：      /home/project
+设计空间（`.arche/`）：/home/project/.arche
 ```
+
+两者共用 `/home/project` 这一个工作区，不是两个目录：`arche` 在 `/home/project/.arche`
+里维护设计空间，git 在同一个目录里管理源码。源码分支与设计分支在同一个工作区里切换，
+所以提交源码前必须保证 `.arche/` 被忽略（见上）。
 
 ## 关闭责任
 
@@ -230,13 +235,8 @@ fi
 如果本地有未提交改动，先处理，不要丢失当前工作。
 3. 实现修复，补测试；只改本 Issue 范围。
 4. 本地运行构建/测试，记录命令和结果。
-5. 提交并推送（提交前确保 `.arche/` 在 `.gitignore` 中且不在暂存区）：
+5. 提交并推送。提交前先执行「1. 共同规则」里那份 `.arche/` 守卫（唯一一份实现，不要在这里重写），再：
 ```bash
-if [ -d /home/project/.arche ]; then
-  grep -qxF '.arche/' /home/project/.gitignore 2>/dev/null \
-    || printf '.arche/\n' >> /home/project/.gitignore
-fi
-git -C /home/project check-ignore -q .arche || printf '\n.arche/\n' >> /home/project/.git/info/exclude
 git -C /home/project add -A
 if git -C /home/project diff --cached --name-only | grep -q '^\.arche/'; then
   echo 'refusing to commit .arche' >&2

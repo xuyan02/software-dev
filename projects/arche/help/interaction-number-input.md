@@ -13,12 +13,13 @@ interaction-number-input
     --max            数值上限
     --step           数值步长；省略表示「未确定」（记录里是 null，实现方自己决定步长）
     --validation     整数/小数规则和错误提示
-
-    --min/--max/--step/--default/--validation 只被原样写进 properties，`arche check
-    interaction` 不校验它们：倒置区间（`--min 10 --max 0`）、`--step 0`、非数字默认值都会
-    被静默接受。写的时候自己保证 min <= max、step > 0、default 落在区间内且是数字。
     --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
+
+    `arche check interaction` 只校验必填字段与结构，不校验取值：--min/--max/--step/--default/
+    --validation 只被原样写进 properties，倒置区间（`--min 10 --max 0`）、`--step 0`、非数字
+    默认值都会被静默接受。写的时候自己保证 min <= max、step > 0、default 落在区间内且是数字。
+    检查范围见 `arche help interaction` 的「检查范围」。
 
   宿主：
     page、panel、dialog 或 menu。

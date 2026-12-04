@@ -35,11 +35,17 @@
   checkout 有未提交修改时拒绝；丢弃本地改动用 `arche pull --discard` 或
   `arche reset --hard`；
   rm 默认拒绝删除有子对象或仍被引用的对象。
+  add --file 按以下关系级联暂存（唯一一份说明，source 页只保留指针）：
+    TechnicalFile
+    TechnicalClass / TechnicalStruct / TechnicalEnum / TechnicalInterface /
+    TechnicalFunction / TechnicalMixin 的 file 字段
+    对象的 source 路径
+    parent 链
+    ObjectList / DocumentList / DocumentParagraphList
+    文档字段对象
 
 Pack：
 
-  push、clone、fetch 成功后把新到的 loose records 发布成一个独立的 pack，
-  已有 pack 不重写（一次 push 的写代价是它带的差量，不是仓库规模）；
-  一个仓库最多保留 32 个 pack，超过时合并成一个；
-  arche repack 主动把 loose records 和所有 pack 合并成一个 pack，减少 inode；
-  已经只有一个 pack 且没有 loose records 时不重写。
+  pack 的发布与格式由传输路径决定，规则写在 `arche help remote`（唯一一份说明）；
+  本页只说明它对暂存的含义：pack 发布发生在 push/clone/fetch 成功之后，
+  与 index/HEAD 无关，`arche commit` 不会改变 pack 的组成。
