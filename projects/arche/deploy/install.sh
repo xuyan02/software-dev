@@ -21,6 +21,13 @@
 
 set -eu
 
+# The sshd questions at the end of this script ("which files name the key
+# command", "which AuthorizedKeysCommand sshd uses") are the same ones
+# install-sshd.sh refuses to install over, so they live in one file and are
+# answered the same way for both scripts.
+deploy_dir=$(dirname "$0")
+. "$deploy_dir/sshd-report.sh"
+
 arche_bin=${1:-}
 repos_root=${2:-/srv/arche}
 service_user=foundry-arche
@@ -231,11 +238,7 @@ fi
 # that name the command mean one of the two key sources is dead while looking
 # configured - which is why this reports what is installed instead of telling
 # every host to use the same one.
-named_configs=$(for candidate in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
-    if [ -r "$candidate" ] && grep -Eq '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys' "$candidate" 2>/dev/null; then
-        printf '%s\n' "$candidate"
-    fi
-done)
+named_configs=$(sshd_named_configs /etc/ssh/sshd_config /etc/ssh/sshd_config.d)
 named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
 
 # A file that names the command is not the same thing as a file sshd reads: a
@@ -245,13 +248,9 @@ named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
 # reads - and cannot stay silent when sshd has no AuthorizedKeysCommand at all.
 effective_command=
 effective_checked=no
-if effective_dump=$(sshd -T -C "user=foundry-arche,host=localhost,addr=127.0.0.1" 2>/dev/null); then
+if effective_command=$(sshd_effective_command "$service_user"); then
     effective_checked=yes
-    effective_command=$(printf '%s\n' "$effective_dump" | sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
 fi
-case "$effective_command" in
-    none) effective_command= ;;
-esac
 
 cat <<EOF
 Installed Arche SSH service.
@@ -307,32 +306,7 @@ if [ -n "$named_configs" ]; then
     echo
     echo 'sshd configuration naming foundry-arche-authorized-keys:'
     printf '%s\n' "$named_configs" | while IFS= read -r candidate; do
-        # What the file serves is decided by the arguments after the command
-        # path, and the key script has three shapes of them: %u %t %k (mapping
-        # file), %u %t %k <file> (ready-made authorized_keys), and the old
-        # %u %k <file> upgrade form, which cats that file directly. Reading only
-        # for "%t" would report the old form as serving $config_dir/keys - the
-        # opposite of what it does - and a line that is none of the three has no
-        # known source at all.
-        line=$(grep -E '^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys' "$candidate" | head -n 1)
-        arguments=$(printf '%s\n' "$line" | sed -e 's/^[[:space:]]*AuthorizedKeysCommand[[:space:]]*//' -e 's/^[^[:space:]]*[[:space:]]*//')
-        case "$arguments" in
-            '%u %t %k')
-                echo "  $candidate: %u %t %k - serves $config_dir/keys (the mapping file)"
-                ;;
-            '%u %t %k '*)
-                echo "  $candidate: %u %t %k <authorized_keys> - serves the ready-made file ${arguments#%u %t %k }; $config_dir/keys is not read"
-                ;;
-            '%u %k '*)
-                echo "  $candidate: old form %u %k <file> - the key script cats ${arguments#%u %k } directly; $config_dir/keys is not read. Rewrite it as %u %t %k"
-                ;;
-            '%u %k')
-                echo "  $candidate: old form %u %k with no file - the key script refuses this call (no key blob, no file), so it serves no key at all; rewrite it as %u %t %k"
-                ;;
-            *)
-                echo "  $candidate: '$arguments' is not an argument list the key script reads - it is not known to serve $config_dir/keys or any file; it should be %u %t %k"
-                ;;
-        esac
+        echo "  $candidate: $(sshd_serves "$candidate" "$config_dir")"
     done
     if [ "$named_count" -gt 1 ]; then
         echo 'warning: they all name the command, and sshd uses only the first AuthorizedKeysCommand'

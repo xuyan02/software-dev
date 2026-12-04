@@ -373,7 +373,7 @@ async fn code_tester(
             RunError::Graph("code test input has neither code_branch nor issue_ids".to_string())
         })?;
     if !valid_branch(&work_branch) {
-        let evidence = evidence("代码验证", &format!("非法分支名 {work_branch}"));
+        let evidence = evidence(TEST_EVIDENCE_TITLE, &format!("非法分支名 {work_branch}"));
         comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "test:failed").await?;
         return Ok(evidence);
@@ -382,7 +382,7 @@ async fn code_tester(
     let prepared = prepare_checkout(shell, &repo, url, branch).await?;
     if prepared.exit_code != Some(0) {
         let evidence = evidence(
-            "代码验证",
+            TEST_EVIDENCE_TITLE,
             &format!("无法准备代码仓库\n{}", shell_evidence(&prepared)),
         );
         comment(tools, context, task_id, &evidence).await?;
@@ -402,7 +402,7 @@ async fn code_tester(
         .map_err(shell_error)?;
     if checkout.exit_code != Some(0) {
         let evidence = evidence(
-            "代码验证",
+            TEST_EVIDENCE_TITLE,
             &format!("无法检出分支 {work_branch}\n{}", shell_evidence(&checkout)),
         );
         comment(tools, context, task_id, &evidence).await?;
@@ -419,7 +419,7 @@ async fn code_tester(
     let (command, verified) = run_verification(shell, &repo).await?;
     let passed = verified.exit_code == Some(0);
     let evidence = evidence(
-        "代码验证",
+        TEST_EVIDENCE_TITLE,
         &format!(
             "branch={}\nhead={}\ncommand={}\nexit_code={}\n{}",
             work_branch,
@@ -2397,13 +2397,45 @@ fn branch_from_input(request: &AgentRunRequest) -> Result<String, RunError> {
         })
 }
 
+/// The heading the test stage prefixes its evidence with (`evidence(TEST_EVIDENCE_TITLE, ...)`).
+const TEST_EVIDENCE_TITLE: &str = "代码验证";
+
+/// The account that ran the test stage and reported the commit it verified.
+///
+/// The commit between `test:passed` and the merge is what the merge gate has to hold still:
+/// `origin/<branch>` moving after verification means the merge would land code nobody tested.
+/// The head was read from "the last `head=` line in any comment", which made the record and the
+/// thing it records live in the same writable place - a comment is something any agent on the
+/// task can write, including the developer whose commit is being checked, so a push made after
+/// the test could add a comment naming the new commit and the equality check below would accept
+/// it. The head is now read only from the evidence the account that sent `test:passed` wrote.
+fn test_stage_actor(task: &Value) -> Option<&str> {
+    task.get("operations")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|operation| {
+            let payload = operation.get("payload")?;
+            if payload.get("operation")?.as_str()? != "test:passed" {
+                return None;
+            }
+            payload.get("actor_id")?.as_str()
+        })
+}
+
 fn recorded_head(task: &Value) -> Option<String> {
+    let tester = test_stage_actor(task)?;
+    let heading = format!("## {TEST_EVIDENCE_TITLE}");
     let comments = task.get("comments")?.as_array()?;
     comments.iter().rev().find_map(|comment| {
-        comment
-            .get("body")
-            .and_then(Value::as_str)?
-            .lines()
+        if comment.get("author_account_id")?.as_str()? != tester {
+            return None;
+        }
+        let body = comment.get("body")?.as_str()?;
+        if !body.starts_with(&heading) {
+            return None;
+        }
+        body.lines()
             .find_map(|line| line.trim().strip_prefix("head="))
             .map(str::trim)
             .filter(|head| head.len() >= 7)
@@ -3134,13 +3166,52 @@ mod tests {
     #[test]
     fn recorded_head_uses_the_latest_verification_comment() {
         let task = json!({
+            "operations": [
+                { "kind": "operation_received", "payload": { "operation": "test:passed", "actor_id": "tester" } }
+            ],
             "comments": [
-                { "body": "## 代码验证\nbranch=code/1\nhead=aaaaaaa" },
-                { "body": "human review looks good" },
-                { "body": "## 代码验证\nbranch=code/1\nhead=bbbbbbb" }
+                { "author_account_id": "tester", "body": "## 代码验证\nbranch=code/1\nhead=aaaaaaa" },
+                { "author_account_id": "tester", "body": "human review looks good" },
+                { "author_account_id": "tester", "body": "## 代码验证\nbranch=code/1\nhead=bbbbbbb" }
             ]
         });
         assert_eq!(recorded_head(&task).as_deref(), Some("bbbbbbb"));
         assert_eq!(recorded_head(&json!({ "comments": [] })), None);
+    }
+
+    #[test]
+    fn a_head_claimed_by_another_account_is_not_a_verification() {
+        // The developer whose commit is being checked can comment on the same task. A `head=`
+        // line it writes is a claim about what somebody else tested, so the merge gate reads
+        // only the account that sent `test:passed` - otherwise a push after the test would be
+        // merged by simply describing it as verified.
+        let task = json!({
+            "operations": [
+                { "kind": "operation_received", "payload": { "operation": "test:passed", "actor_id": "tester" } },
+                { "kind": "operation_received", "payload": { "operation": "implementation:done", "actor_id": "developer" } }
+            ],
+            "comments": [
+                { "author_account_id": "tester", "body": "## 代码验证\nbranch=code/1\nhead=verifiedcommit" },
+                { "author_account_id": "developer", "body": "## 代码验证\nbranch=code/1\nhead=pushedafterwards" }
+            ]
+        });
+        assert_eq!(
+            recorded_head(&task).as_deref(),
+            Some("verifiedcommit"),
+            "only the tester's evidence names the verified commit"
+        );
+    }
+
+    #[test]
+    fn a_task_with_no_passing_test_has_no_verified_head() {
+        let task = json!({
+            "operations": [
+                { "kind": "operation_received", "payload": { "operation": "test:failed", "actor_id": "tester" } }
+            ],
+            "comments": [
+                { "author_account_id": "tester", "body": "## 代码验证\nbranch=code/1\nhead=aaaaaaa" }
+            ]
+        });
+        assert_eq!(recorded_head(&task), None);
     }
 }
