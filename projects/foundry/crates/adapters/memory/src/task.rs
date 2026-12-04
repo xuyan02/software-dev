@@ -684,6 +684,10 @@ impl InMemoryStore {
                         ))
                     })?;
                 let trigger = TaskEvent::from_domain(&event).map_err(task_error)?;
+                // `apply` takes the aggregate by value and `mutation.children` carries only
+                // the children the mutation created, so the ones the task already had are
+                // kept here and put back by `absorb` below.
+                let carried_children = aggregate.children.clone();
                 let mut mutation = foundry_domain::apply(
                     &*workflow,
                     aggregate,
@@ -714,7 +718,7 @@ impl InMemoryStore {
                         &mutation.issues,
                     )?);
                 }
-                aggregate = aggregate_of(mutation);
+                aggregate = absorb(carried_children, mutation);
                 last_seq = seq;
             }
         }
@@ -878,21 +882,28 @@ fn account_actor(account: &Account) -> Actor {
     }
 }
 
-fn aggregate_of(mutation: TaskMutation) -> TaskAggregate {
+/// Apply a mutation on top of the aggregate it was computed from.
+///
+/// `TaskMutation::children` holds only the children the mutation created, never the ones the
+/// task already had. Replacing the aggregate's children with that slice dropped every child
+/// storage already held, so from the second event of one batch on the aggregate said the task
+/// had no children: `count_active_children(...)` answered 0 while a child was still running,
+/// `working` left for `verify`, and the `complete` gate accepted the parent. Postgres appends
+/// these rows the same way (`crates/adapters/postgres/src/task.rs`), and that is what keeps the
+/// two adapters equal.
+fn absorb(carried: Vec<ChildState>, mutation: TaskMutation) -> TaskAggregate {
+    let mut children = carried;
+    children.extend(mutation.children.iter().map(|child| ChildState {
+        task_id: child.task.id,
+        workflow: child.task.workflow.clone(),
+        state: child.task.state,
+        result: child.task.result.clone(),
+    }));
     TaskAggregate {
         task: mutation.task,
         actors: mutation.actors,
         dependencies: mutation.dependencies,
-        children: mutation
-            .children
-            .into_iter()
-            .map(|child| ChildState {
-                task_id: child.task.id,
-                workflow: child.task.workflow,
-                state: child.task.state,
-                result: child.task.result,
-            })
-            .collect(),
+        children,
     }
 }
 
@@ -900,5 +911,81 @@ fn task_error(error: foundry_domain::TaskError) -> TaskDispatchError {
     match error {
         foundry_domain::TaskError::Unauthorized(message) => TaskDispatchError::Forbidden(message),
         other => TaskDispatchError::Rejected(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foundry_domain::{StageKey, WorkflowId};
+
+    fn running_task(
+        project_id: Uuid,
+        parent_id: Option<Uuid>,
+        workflow: &str,
+        stage: &str,
+    ) -> TaskDAO {
+        let mut task = TaskDAO::new(
+            project_id,
+            parent_id,
+            WorkflowId::new(workflow),
+            1,
+            format!("{workflow} task"),
+            OffsetDateTime::now_utc(),
+        );
+        task.state = TaskState::InProgress;
+        task.stage = Some(StageKey::new(stage));
+        task
+    }
+
+    fn child_state_changed(parent: Uuid, child: &TaskDAO, state: TaskState) -> DomainEvent {
+        DomainEvent::new(
+            DomainEventKind::ChildStateChanged,
+            parent,
+            Actor::System,
+            json!({
+                "child_id": child.id,
+                "child_workflow": child.workflow.as_str(),
+                "child_state": state,
+                "result": null,
+            }),
+        )
+    }
+
+    /// Every event of one batch counts the children the task already has.
+    ///
+    /// `development_iteration` leaves `working` on `count_active_children('code_develop') == 0`,
+    /// so two `child.state_changed` events of one batch with a child still in progress must keep
+    /// it in `working`. `TaskMutation::children` only carries the children of that one event, so
+    /// an aggregate rebuilt from it alone loses the child after the first event and the second
+    /// one counts 0 and leaves the stage while the child is still running.
+    #[tokio::test]
+    async fn a_batch_of_child_events_keeps_the_children_stored_before_it() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let parent = running_task(project_id, None, "development_iteration", "working");
+        let child = running_task(project_id, Some(parent.id), "code_develop", "work");
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&parent, &[], &[]).unwrap();
+            state.insert(&child, &[], &[]).unwrap();
+            state.append(&[
+                child_state_changed(parent.id, &child, TaskState::InProgress),
+                child_state_changed(parent.id, &child, TaskState::InProgress),
+            ]);
+        }
+
+        let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+        dispatcher.process_pending(100).await.unwrap();
+
+        let state = store.tasks.read().expect("lock poisoned");
+        let parent = state.tasks.get(&parent.id).unwrap();
+        assert_eq!(
+            parent.stage.as_deref(),
+            Some("working"),
+            "the second event counted no active child and left working while code_develop was \
+             still in progress"
+        );
     }
 }

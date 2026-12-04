@@ -426,6 +426,12 @@ pub struct TaskMutation {
     pub task: TaskDAO,
     pub actors: Vec<TaskActorDAO>,
     pub dependencies: Vec<DependencyState>,
+    /// The children this mutation created; never the ones the task already had.
+    ///
+    /// The aggregate the trigger was applied to already holds every earlier child
+    /// (`WorkflowContext::children`), so a consumer that keeps a running aggregate appends
+    /// these instead of replacing its children with them, and storage writes exactly these
+    /// rows.
     pub children: Vec<TaskChild>,
     /// Issues created by `create_issue` statements in this mutation.
     pub issues: Vec<TaskIssueCreate>,

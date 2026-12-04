@@ -17,8 +17,11 @@ pub struct TaskAggregate {
 
 /// Apply one trigger event to a Task aggregate.
 ///
-/// The caller persists the returned mutation, the child tasks it contains and
-/// the appended events in one transaction. `pool` is available to workflow
+/// The caller persists the returned mutation, the child tasks it created and
+/// the appended events in one transaction. `mutation.children` holds only the
+/// children this event created; the aggregate's own children stay the caller's,
+/// so a caller that keeps the aggregate across a batch of events appends them
+/// (`TaskMutation::children`). `pool` is available to workflow
 /// functions that need live database state. Pass the connection that holds the
 /// caller's transaction so workflow queries observe uncommitted rows.
 pub async fn apply(
