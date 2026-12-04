@@ -36,21 +36,9 @@ pub async fn run(tools: &ToolRegistry, request: AgentRunRequest) -> Result<RunRe
             RunError::Graph("project has no arche branch for requirements MR".to_owned())
         })?;
     let source_branch = format!("requirements/{}", request.task_id);
-    let merge_request = tool_json(
-        tools,
-        &context,
-        "merge_request",
-        json!({
-            "action": "create_for_task",
-            "task_id": request.task_id,
-            "source_branch": source_branch,
-            "target_branch": target_branch,
-            "title": format!("需求：{title}"),
-            "description": "需求分析已通过定义审查、内容审查和文风审查，等待审批合入。",
-        }),
-    )
-    .await?;
-
+    // The operation is validated before the request is created: `create_for_task` writes a
+    // row on the platform, and a stage that does not allow `{stage}:created` left that row
+    // behind with no task state to go with it and no way to collect it.
     let operation = format!("{stage}:created");
     let allowed = task
         .get("allowed_operations")
@@ -67,6 +55,20 @@ pub async fn run(tools: &ToolRegistry, request: AgentRunRequest) -> Result<RunRe
             "stage {stage} does not allow operation {operation}"
         )));
     }
+    let merge_request = tool_json(
+        tools,
+        &context,
+        "merge_request",
+        json!({
+            "action": "create_for_task",
+            "task_id": request.task_id,
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+            "title": format!("需求：{title}"),
+            "description": "需求分析已通过定义审查、内容审查和文风审查，等待审批合入。",
+        }),
+    )
+    .await?;
     tool_json(
         tools,
         &context,

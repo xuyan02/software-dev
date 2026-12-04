@@ -38,11 +38,22 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        fuse-overlayfs \
         git \
         openssh-client \
         podman \
+        slirp4netns \
+        uidmap \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --create-home foundry
+# Rootless podman needs more than the binary: `uidmap` provides newuidmap/newgidmap,
+# `slirp4netns` the rootless network, `fuse-overlayfs` the rootless storage driver
+# (`linux-capsule/install.sh` installs the same three on a host), and it cannot create
+# a user namespace without a subordinate id range - `useradd` does not add one, while
+# `install.sh` writes exactly these two lines. Without them every `podman run` inside
+# this container fails with "cannot create user namespace" or "cannot find newuidmap".
+RUN printf 'foundry:100000:65536\n' >> /etc/subuid \
+    && printf 'foundry:100000:65536\n' >> /etc/subgid
 COPY --from=builder /src/target/release/foundry-control-plane /usr/local/bin/foundry-control-plane
 COPY --from=builder /src/target/release/foundry-agentd /usr/local/bin/foundry-agentd
 COPY --from=editor /src/web/workflow-editor/dist /usr/local/share/foundry-editor

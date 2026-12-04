@@ -492,31 +492,19 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
         })
         .collect();
     let index = children(&repo, &commit)?;
-    let mut sections = Vec::new();
-    for (name, _) in repo
-        .object_attributes(&object)
-        .map_err(|error| error.to_string())?
-    {
-        if matches!(object, Object::InteractionFlow(_)) && name == "description" {
-            // Rendered as the flow description below.
-            continue;
-        }
-        sections.push(ArcheSection {
-            qname: format!("{}/{}", found.qname, name),
-            title: attribute_label(&object, &name),
-            children: Vec::new(),
-        });
-    }
-    for (field, value) in arche_core::repo::doc_fields(&object) {
-        if value.is_empty() {
-            continue;
-        }
-        sections.push(ArcheSection {
+    // The listed sections are the blocks the design text renders, in the same order and
+    // from the same values: they used to be derived from the attribute list alone, so a
+    // `RequirementUser` attribute the text skips (`age` / `occupation` / `priority` left
+    // empty or "未标定") was listed as a section that `section` then answered "章节不存在"
+    // for, and the flow description was rendered but never listed.
+    let sections = rendered_sections(&repo, &object, &elements)?
+        .into_iter()
+        .map(|(field, title)| ArcheSection {
             qname: format!("{}/{}", found.qname, field),
-            title: doc_field_label(&object, field),
+            title,
             children: Vec::new(),
-        });
-    }
+        })
+        .collect();
     let members = if matches!(object, Object::RequirementSystem(_)) {
         // Modules stay in the tree, not in the system detail pane.
         Vec::new()
@@ -577,40 +565,157 @@ pub(super) fn section(
     if field.is_empty() {
         return Ok(markdown);
     }
-    // One section is one rendered `##` block; the qname carries the field name
-    // and the heading carries its label.
-    let label = section_label(&repo, &object, field)?;
-    let heading = format!("## {label}");
-    let mut out = String::new();
-    let mut inside = false;
-    for line in markdown.lines() {
-        if line.trim_end() == heading {
-            inside = true;
-        } else if inside && line.starts_with("## ") {
-            break;
-        }
-        if inside {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if out.trim().is_empty() {
-        return Err(format!("章节不存在: {qname}"));
-    }
-    Ok(out.trim_end().to_string())
+    // The section is rendered from its own value instead of being found by re-parsing the
+    // rendered markdown: the two answers - what `sections` lists and what `section` can
+    // return - drifted apart, and a paragraph whose own text began with "## " silently
+    // truncated the section at that line.
+    let body = render_section(&repo, &object, field, &elements)?
+        .ok_or_else(|| format!("章节不存在: {qname}"))?;
+    Ok(body.trim_end().to_string())
 }
 
-/// Label used for one section of an object: attributes and document fields
-/// share the qname space (`<object qname>/<field>`), so both are looked up.
-fn section_label(repo: &Repository, object: &Object, field: &str) -> Result<String, String> {
+/// The sections the design text renders, in the order it renders them.
+fn rendered_sections(
+    repo: &Repository,
+    object: &Object,
+    elements: &[Element],
+) -> Result<Vec<(String, String)>, String> {
     let attributes = repo
         .object_attributes(object)
         .map_err(|error| error.to_string())?;
-    Ok(if attributes.iter().any(|(name, _)| name == field) {
-        attribute_label(object, field)
+    let mut sections = Vec::new();
+    if matches!(object, Object::RequirementUser(_)) {
+        let attributes = attributes.iter().cloned().collect::<BTreeMap<_, _>>();
+        for (name, label) in [
+            ("display_name", "姓名"),
+            ("age", "年龄"),
+            ("occupation", "职业"),
+            ("priority", "优先级"),
+        ] {
+            let Some(value) = attributes.get(name) else {
+                continue;
+            };
+            if !section_has_value(repo, object, name, value.clone(), elements) {
+                continue;
+            }
+            sections.push((name.to_string(), label.to_string()));
+        }
     } else {
-        doc_field_label(object, field)
-    })
+        for (name, _) in attributes {
+            if matches!(object, Object::InteractionFlow(_)) && name == "description" {
+                continue;
+            }
+            sections.push((name.clone(), attribute_label(object, &name)));
+        }
+    }
+    if let Object::InteractionFlow(flow) = object
+        && !flow.description().trim().is_empty()
+    {
+        sections.push(("description".to_string(), "流程说明".to_string()));
+    }
+    for (field, value) in arche_core::repo::doc_fields(object) {
+        if value.is_empty() {
+            continue;
+        }
+        sections.push((field.to_string(), doc_field_label(object, field)));
+    }
+    Ok(sections)
+}
+
+/// Whether a section's value renders as text at all. The design text skips an
+/// unset `RequirementUser` attribute (`""` or the priority default "未标定"), and a
+/// section that renders nothing must not be listed.
+fn section_has_value(
+    repo: &Repository,
+    object: &Object,
+    name: &str,
+    value: String,
+    elements: &[Element],
+) -> bool {
+    let value = attribute_value(repo, object, name, value, elements);
+    !(value.trim().is_empty() || value == "未标定")
+}
+
+/// Render one section of the design text from the field's own value.
+fn render_section(
+    repo: &Repository,
+    object: &Object,
+    field: &str,
+    elements: &[Element],
+) -> Result<Option<String>, String> {
+    if let Object::InteractionFlow(flow) = object
+        && field == "description"
+    {
+        if flow.description().trim().is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(format!("## 流程说明\n\n{}\n", flow.description())));
+    }
+    let attributes = repo
+        .object_attributes(object)
+        .map_err(|error| error.to_string())?;
+    if let Some((_, value)) = attributes.iter().find(|(name, _)| name == field) {
+        let value = value.clone();
+        if matches!(object, Object::RequirementUser(_))
+            && !section_has_value(repo, object, field, value.clone(), elements)
+        {
+            return Ok(None);
+        }
+        let (is_list, items) = attribute_items(repo, object, field, value, elements);
+        let mut out = format!("## {}\n\n", attribute_label(object, field));
+        if is_list {
+            for item in items {
+                out.push_str(&format!("- {item}\n"));
+            }
+        } else if let Some(item) = items.into_iter().next() {
+            out.push_str(&item);
+            out.push('\n');
+        }
+        return Ok(Some(out));
+    }
+    for (name, value) in arche_core::repo::doc_fields(object) {
+        use arche_core::repo::DocFieldValue;
+        if name != field {
+            continue;
+        }
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let mut out = format!("## {}\n\n", doc_field_label(object, field));
+        match value {
+            DocFieldValue::Ref(hash) => {
+                let field_object = repo.read(hash).map_err(|error| error.to_string())?;
+                render_block(repo, &field_object, 3, &mut out)?;
+            }
+            DocFieldValue::Texts(values) => {
+                for value in values {
+                    out.push_str(&format!("- {value}\n"));
+                }
+            }
+            DocFieldValue::Paragraphs(values) => {
+                for value in values.items() {
+                    out.push_str(&format!("{value}\n\n"));
+                }
+            }
+            DocFieldValue::Topics(values) => {
+                for topic in values.items() {
+                    out.push_str(&format!("### {}\n\n", topic.title()));
+                    for value in topic.body().items() {
+                        out.push_str(&format!("{value}\n\n"));
+                    }
+                    if let Some(image) = topic.image() {
+                        out.push_str(&format!(
+                            "![{}](arche://{})\n\n",
+                            topic.title(),
+                            image.to_hex()
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
 }
 
 pub(super) fn source(

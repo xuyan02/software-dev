@@ -208,9 +208,9 @@ async fn call_tool(
             serde_json::to_value(issue).map_err(|error| error.to_string())
         }
         "transition_issue" => {
-            require_dispose(caller)?;
             let args: IssueTransitionArgs =
                 serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+            require_transition(caller, args.to)?;
             let issue = issues
                 .transition(TransitionIssue {
                     project_id: caller.project_id,
@@ -320,12 +320,29 @@ fn require_contribute(caller: &Caller<'_>) -> Result<(), String> {
     }
 }
 
-fn require_dispose(caller: &Caller<'_>) -> Result<(), String> {
+/// Who may move an issue over MCP.
+///
+/// The HTTP endpoint (`POST /api/v1/issues/{id}/triage`, and the transition
+/// route) admits `admin || can_dispose() || (account is an agent and a project
+/// member)` and the policy layer allows an agent every transition except the
+/// terminal dispositions. This connection used to require `can_dispose` alone,
+/// so an agent - always a non-disposing project member - could not move an
+/// issue at all, although its tool description says only closing and rejecting
+/// are reserved. `Caller` carries the two permission bits instead of the account
+/// kind, and they collapse to the same rule: a contributor may transition,
+/// `closed` and `rejected` stay with a disposing role.
+fn require_transition(caller: &Caller<'_>, to: IssueStatus) -> Result<(), String> {
     if caller.can_dispose {
-        Ok(())
-    } else {
-        Err("project role does not allow dispositions".to_string())
+        return Ok(());
     }
+    require_contribute(caller)?;
+    if matches!(to, IssueStatus::Closed | IssueStatus::Rejected) {
+        return Err(
+            "only a project maintainer, administrator or owner can close or reject an issue"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn tool_definitions() -> Value {

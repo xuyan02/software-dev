@@ -350,9 +350,14 @@ AgentRun 队列、lease、checkpoint 和运行历史已移除；Agent 执行只�
 
 ### 项目工作区
 
-- 每个项目的工作区是 `$FOUNDRY_SANDBOX_ROOT/<project_id>`；未设置时默认 `~/.foundry/workspaces/<project_id>`。
-- 工作区为空时，Implementer 可以用 `workspace_run` 执行 `git init` 从零开始；已有代码库由管理员提前放到该目录。
-- Implementer 使用 `workspace_list` / `workspace_read` / `workspace_write` / `workspace_run` / `workspace_diff` 编辑代码、运行构建和测试；Reviewer 和 Test Executor 只读和运行测试。
+- 每个**智能体**一份常驻 home：`~/.foundry/workspaces/<agent-definition-id>`，由 agentd 挂进
+  胶囊的 `/home`（`foundry_shared::default_agent_workspace_dir`）。项目代码在 `/home/project`，
+  由智能体自己用 `git clone <git_repository> /home/project`（可重复写法见
+  `crates/agent-runtime/skills/test-execution.md`）或 `arche source clone/fetch` 取到；
+  项目删除时 `PurgeCleanup` 删掉整个 agent home。
+- Implementer 用 `shell` / `read_file` / `write_file` / `edit_file` 改代码、用 `shell` 跑构建和测试；
+  Reviewer 和 Test Executor 只读和运行测试。运行时**没有** `workspace_*` 工具注册给智能体，
+  也没有 `$FOUNDRY_SANDBOX_ROOT` 这个环境变量（它只属于 dev CLI `foundry-agent`）。
 - 工作区是本地开发目录，不是安全边界；生产部署应把它放进容器或 VM。
 
 ### 通过 API 验收

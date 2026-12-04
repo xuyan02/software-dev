@@ -5,9 +5,8 @@
     {"name": "verifier", "kind": "agent", "assignment": "test_iteration"}
   ],
   "vars": {
-    "done": {"type": "int", "display_name": "Completed test tasks"},
-    "failed": {"type": "int", "display_name": "Failed test tasks"},
-    "no_work": {"type": "bool", "display_name": "No work"}
+    "no_work": {"type": "bool", "display_name": "No work"},
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified"}
   },
   "initial_stage": "dispatch",
   "stages": [
@@ -23,7 +22,7 @@
           "display_name": "测试任务已创建",
           "description": "已从测试池选批，并创建测试执行任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
+          "action": "no_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -62,10 +61,13 @@
     {
       "name": "working",
       "active_roles": [],
+      "vars": {
+        "children_changed": {"type": "bool", "display_name": "Children changed"}
+      },
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'integration_test' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'integration_test' and event.child.state == 'failed' { failed = failed + 1 }"
+          "action": "children_changed = true"
         }
       ],
       "transitions": [
@@ -84,20 +86,26 @@
           "display_name": "本轮测试验收通过",
           "description": "测试报告已更新、审批并合入。",
           "roles": ["verifier"],
-          "action": "outcome = 'ready'"
+          "action": "outcome = 'ready'\nblocked_rounds = 0"
         },
         {
           "name": "blocked",
           "display_name": "本轮存在无法完成项",
           "description": "测试未能完成，相关议题退回测试池。",
           "roles": ["verifier"],
-          "action": "outcome = 'blocked'"
+          "action": "outcome = 'blocked'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "outcome == 'blocked' and blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'ready'", "to": "dispatch"},
         {"on": "outcome == 'blocked'", "to": "waiting"}
       ]
+    },
+    {
+      "name": "failed",
+      "active_roles": [],
+      "retry_to": "dispatch"
     }
   ]
 }

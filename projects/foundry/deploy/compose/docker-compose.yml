@@ -1,4 +1,19 @@
 services:
+  # What this deployment is responsible for: the API, the console, the workflow
+  # editor and the control plane, plus Postgres. Agents and capsules run *inside*
+  # this container through rootless podman (`services/agentd` starts a capsule per
+  # agent), so the container needs `/dev/fuse` and unprivileged user namespaces
+  # from the host, and the two capsule images have to exist in the podman storage
+  # the container uses:
+  #
+  #   podman build -t localhost/foundry-shell:1      projects/foundry/deploy/shell
+  #   podman build -t localhost/linux-capsule:1      projects/foundry/capsules/linux-capsule/images/linux-capsule
+  #   podman network create linux-capsule
+  #
+  # `linux-capsule/install.sh` and `deploy/shell/install.sh` do exactly this (plus
+  # the subuid/subgid ranges, which the image already carries) on a host. With a
+  # non-default `FOUNDRY_SHELL_IMAGE`/`FOUNDRY_DESKTOP_IMAGE` name your images the
+  # same way, or agent tasks fail with "image ... is missing".
   control-plane:
     build:
       context: ../../../..

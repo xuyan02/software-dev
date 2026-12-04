@@ -20,6 +20,10 @@ mod repo;
 
 const SOURCE_CONTEXT: u32 = 18;
 const SOURCE_MAX_LINES: u32 = 600;
+/// Largest blob the source viewer reads. The response is cut to
+/// `SOURCE_MAX_LINES`, so anything much larger than that window is refused
+/// before it is read rather than after (see `read_blob`).
+const SOURCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Repository collection root plus the source-clone cache.
 #[derive(Clone)]
@@ -582,6 +586,25 @@ fn has_commit(dir: &Path, commit: &str) -> bool {
 
 fn read_blob(dir: &Path, commit: &str, path: &str) -> Result<String, String> {
     let spec = format!("{commit}:{path}");
+    // The bound belongs on the reading side, not on the response: `git cat-file blob`
+    // hands the whole object over, and `source_lines` then indexes every line before the
+    // 600-line window is cut out of it. A large generated file (or a vendored bundle) that
+    // an element points at therefore allocated its full size in the control plane, which
+    // serves every project from this process: a few of those in parallel was enough to
+    // abort the whole host. Read the size first and refuse what the window cannot use.
+    let size = git(Some(dir), &["cat-file", "-s", &spec])?;
+    if !size.status.success() {
+        return Err(git_error(&format!("无法读取 {path} 的源码大小"), &size));
+    }
+    let size: u64 = String::from_utf8_lossy(&size.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| format!("无法解析 {path} 的源码大小"))?;
+    if size > SOURCE_MAX_BYTES {
+        return Err(format!(
+            "{path} 有 {size} 字节，超过源码查看上限 {SOURCE_MAX_BYTES} 字节"
+        ));
+    }
     let output = git(Some(dir), &["cat-file", "blob", &spec])?;
     if !output.status.success() {
         return Err(git_error(&format!("无法读取 {} 的源码", path), &output));
