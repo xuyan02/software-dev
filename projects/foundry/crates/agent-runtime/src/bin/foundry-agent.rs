@@ -112,6 +112,31 @@ async fn demo() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Adds every tool that works through a Foundry connection to `tools`.
+///
+/// Both subcommands that talk to Foundry went through their own copy of this list, so a
+/// tool added to one of them was missing from the other. They share this now, and the
+/// list is "what one Foundry session is made of" in one place.
+fn register_foundry_tools(tools: &mut ToolRegistry, client: &Arc<FoundryClient>) {
+    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
+}
+
+/// Adds the local file tools when the caller named a sandbox root.
+fn register_sandbox(
+    tools: &mut ToolRegistry,
+    root: Option<&String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(root) = root {
+        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
+    }
+    Ok(())
+}
+
 async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model = Arc::new(OpenAiCompatibleModel::new(OpenAiCompatibleConfig::new(
         args.base_url,
@@ -138,16 +163,9 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     if let Some(client) = &client {
-        let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
+        register_foundry_tools(&mut tools, client);
     }
-    if let Some(root) = &args.sandbox_root {
-        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
-    }
+    register_sandbox(&mut tools, args.sandbox_root.as_ref())?;
 
     let runtime = AgentRuntime::new(model, Arc::new(tools));
 
@@ -175,17 +193,8 @@ async fn clarify(args: ClarifyArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(EchoTool));
-    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(
-        &client,
-    ))));
-    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(&client))));
-    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(&client))));
-    let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(&client))));
-    let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(&client))));
-    let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(&client))));
-    if let Some(root) = &args.sandbox_root {
-        let _ = tools.register(Arc::new(LocalSandbox::new(root)?));
-    }
+    register_foundry_tools(&mut tools, &client);
+    register_sandbox(&mut tools, args.sandbox_root.as_ref())?;
 
     let mut context = ContextBundle::default();
     context.push(
@@ -202,6 +211,9 @@ async fn clarify(args: ClarifyArgs) -> Result<(), Box<dyn std::error::Error>> {
         CLARIFY_SYSTEM_PROMPT,
         args.message,
     );
+    // The tools read the project scope from `ToolContext.project_id`, which only this
+    // carries; without it the clarifier's tools fell back to whatever the client held.
+    request = request.with_project_id(args.project_id.clone());
     request.context = context;
 
     let result = runtime.run(request).await?;

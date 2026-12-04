@@ -416,11 +416,13 @@ impl TaskService {
             spec.description,
             input,
         );
-        let events = task_created_events(&task, parent.id, None);
-        self.repository.insert(&task, &[], &events).await?;
-        if let Err(error) = self.dispatcher.process(task.id, None).await {
-            tracing::warn!(task_id = %task.id, error = %error, "task created but initialization failed");
-        }
+        self.write_new_task(
+            &task,
+            parent.id,
+            None,
+            "task created but initialization failed",
+        )
+        .await?;
         self.get(project_id, task.id, TaskViewer::member(actor_id))
             .await
     }
@@ -453,17 +455,13 @@ impl TaskService {
             spec.description,
             input,
         );
-        let events = task_created_events(&task, spec.parent_id, Some(&dependencies));
-        self.repository
-            .insert(&task, &dependencies, &events)
-            .await?;
-        if let Err(error) = self.dispatcher.process(task.id, None).await {
-            tracing::warn!(
-                task_id = %task.id,
-                error = %error,
-                "dependent task created but initialization failed"
-            );
-        }
+        self.write_new_task(
+            &task,
+            spec.parent_id,
+            Some(&dependencies),
+            "dependent task created but initialization failed",
+        )
+        .await?;
         let viewer = TaskViewer::member(actor_id);
         self.get(project_id, task.id, viewer).await
     }
@@ -538,17 +536,13 @@ impl TaskService {
             }
             dependencies.sort_unstable();
             dependencies.dedup();
-            let events = task_created_events(&task, parent.id, Some(&dependencies));
-            self.repository
-                .insert(&task, &dependencies, &events)
-                .await?;
-            if let Err(error) = self.dispatcher.process(task.id, None).await {
-                tracing::warn!(
-                    task_id = %task.id,
-                    error = %error,
-                    "child task spawned but initialization failed"
-                );
-            }
+            self.write_new_task(
+                &task,
+                parent.id,
+                Some(&dependencies),
+                "child task spawned but initialization failed",
+            )
+            .await?;
             if index == 0 {
                 tracing::info!(parent = %parent.id, child = %task.id, "child task spawned");
             }
@@ -573,6 +567,30 @@ impl TaskService {
         // HTTP request. Dropping the call also stops a full scan's cost and failure from being
         // hidden behind `let _ =` on the request's tail latency.
         Ok(views)
+    }
+
+    /// Writes one resolved task and lets the dispatcher initialize it.
+    ///
+    /// The three creation entries differ in what they do with the result, not in this
+    /// order: insert the row together with its two events, then `process` - whose failure
+    /// is only a warning, because the row is already durable and the scheduler retries it.
+    /// Stating the order once is what keeps a new creation rule (an event field, a check)
+    /// from landing in one entry and missing the others.
+    async fn write_new_task(
+        &self,
+        task: &TaskDAO,
+        parent_id: Uuid,
+        dependencies: Option<&[Uuid]>,
+        failure: &str,
+    ) -> Result<(), ServiceError> {
+        let events = task_created_events(task, parent_id, dependencies);
+        self.repository
+            .insert(task, dependencies.unwrap_or(&[]), &events)
+            .await?;
+        if let Err(error) = self.dispatcher.process(task.id, None).await {
+            tracing::warn!(task_id = %task.id, error = %error, "{}", failure);
+        }
+        Ok(())
     }
 
     /// The checks and lookups every creation entry shares: a title and a description are

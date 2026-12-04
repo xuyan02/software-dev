@@ -344,250 +344,112 @@ impl Tool for IssueTriageBatchTool {
     }
 }
 
-pub struct DesignPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl DesignPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for DesignPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "design_pool_batch".to_string(),
-            description: "Return every Issue waiting in the design pool. \
-                          Call this once when planning a design iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+/// Declares one of the "list the Issues waiting in pool X" tools.
+///
+/// The eight pools differ only in the pool name they filter on and the sentence a model
+/// reads, so each is one declaration instead of a copy of the same `Tool` impl: the
+/// definition, the empty input schema and the call all come from here. Adding a pool is
+/// one line below plus the matching `IssuePool` variant.
+macro_rules! pool_batch_tool {
+    ($tool:ident, $name:literal, $pool:literal, $description:literal) => {
+        pub struct $tool {
+            client: Arc<FoundryClient>,
         }
-    }
 
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "design").await
-    }
-}
-
-pub struct ArchitectureDesignPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl ArchitectureDesignPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for ArchitectureDesignPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "architecture_design_pool_batch".to_string(),
-            description: "Return every Issue waiting in the architecture design pool. \
-                          Call this once when planning an architecture design iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+        impl $tool {
+            pub fn new(client: Arc<FoundryClient>) -> Self {
+                Self { client }
+            }
         }
-    }
 
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "architecture_design").await
-    }
-}
+        #[async_trait]
+        impl Tool for $tool {
+            fn definition(&self) -> ToolSpec {
+                ToolSpec {
+                    name: $name.to_string(),
+                    description: $description.to_string(),
+                    input_schema: json!({ "type": "object", "properties": {} }),
+                }
+            }
 
-pub struct DetailedDesignPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl DetailedDesignPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for DetailedDesignPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "detailed_design_pool_batch".to_string(),
-            description: "Return every Issue waiting in the detailed design pool. \
-                          Call this once when planning a detailed design iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            async fn call(
+                &self,
+                _arguments: Value,
+                _context: &ToolContext,
+            ) -> Result<ToolOutput, ToolError> {
+                pooled_issues(&self.client, $pool).await
+            }
         }
-    }
-
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "detailed_design").await
-    }
+    };
 }
 
-pub struct InteractionPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
+pool_batch_tool!(
+    DesignPoolBatchTool,
+    "design_pool_batch",
+    "design",
+    "Return every Issue waiting in the design pool. \
+     Call this once when planning a design iteration."
+);
 
-impl InteractionPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
+pool_batch_tool!(
+    ArchitectureDesignPoolBatchTool,
+    "architecture_design_pool_batch",
+    "architecture_design",
+    "Return every Issue waiting in the architecture design pool. \
+     Call this once when planning an architecture design iteration."
+);
 
-#[async_trait]
-impl Tool for InteractionPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "interaction_pool_batch".to_string(),
-            description: "Return every Issue waiting in the interaction pool. \
-                          Call this once when planning an interaction design iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        }
-    }
+pool_batch_tool!(
+    DetailedDesignPoolBatchTool,
+    "detailed_design_pool_batch",
+    "detailed_design",
+    "Return every Issue waiting in the detailed design pool. \
+     Call this once when planning a detailed design iteration."
+);
 
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "interaction").await
-    }
-}
+pool_batch_tool!(
+    InteractionPoolBatchTool,
+    "interaction_pool_batch",
+    "interaction",
+    "Return every Issue waiting in the interaction pool. \
+     Call this once when planning an interaction design iteration."
+);
 
-pub struct VisualPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
+pool_batch_tool!(
+    VisualPoolBatchTool,
+    "visual_pool_batch",
+    "visual",
+    "Return every Issue waiting in the visual design pool. \
+     Call this once when planning a visual design iteration."
+);
 
-impl VisualPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
+pool_batch_tool!(
+    DevelopmentPoolBatchTool,
+    "development_pool_batch",
+    "development",
+    "Return every Issue waiting in the development pool. \
+     Call this once when planning a development iteration."
+);
 
-#[async_trait]
-impl Tool for VisualPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "visual_pool_batch".to_string(),
-            description: "Return every Issue waiting in the visual design pool. \
-                          Call this once when planning a visual design iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        }
-    }
+pool_batch_tool!(
+    RequirementsPoolBatchTool,
+    "requirements_pool_batch",
+    "requirements",
+    "Return every Issue waiting in the requirements pool."
+);
 
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "visual").await
-    }
-}
+pool_batch_tool!(
+    TestsPoolBatchTool,
+    "tests_pool_batch",
+    "tests",
+    "Return every Issue waiting in the tests pool."
+);
 
-pub struct DevelopmentPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl DevelopmentPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for DevelopmentPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "development_pool_batch".to_string(),
-            description: "Return every Issue waiting in the development pool. \
-                          Call this once when planning a development iteration."
-                .to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        }
-    }
-
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "development").await
-    }
-}
-
-pub struct RequirementsPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl RequirementsPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for RequirementsPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "requirements_pool_batch".to_string(),
-            description: "Return every Issue waiting in the requirements pool.".to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        }
-    }
-
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "requirements").await
-    }
-}
-
-pub struct TestsPoolBatchTool {
-    client: Arc<FoundryClient>,
-}
-
-impl TestsPoolBatchTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for TestsPoolBatchTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "tests_pool_batch".to_string(),
-            description: "Return every Issue waiting in the tests pool.".to_string(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        }
-    }
-
-    async fn call(
-        &self,
-        _arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        pooled_issues(&self.client, "tests").await
-    }
-}
-
+/// Answers one pool tool: the Issues in `pool` that are still waiting to be picked up.
+///
+/// The server's issue list is the only query the client has, so the pool filter happens
+/// here; when the list grows a `pool`/`status` filter on the server, this is the one place
+/// to move it to.
 async fn pooled_issues(client: &FoundryClient, pool: &str) -> Result<ToolOutput, ToolError> {
     let issues = client
         .list_issues()
