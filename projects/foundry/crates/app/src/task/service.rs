@@ -200,6 +200,41 @@ impl TaskService {
         Ok(tasks)
     }
 
+    /// Send an operation on behalf of one of the stage's roles.
+    ///
+    /// The reserved operations belong to their own endpoints, and each of those checks who
+    /// may use it (`start` an administrator, `retry`/`abandon` a maintainer, `accept`/`reject`
+    /// the acceptor). `runtime::apply` runs them before workflow role authorization, so
+    /// accepting them here let any contributing member complete a task in `human_review`:
+    /// the web form handler posts whatever operation the form carries, and it did not repeat
+    /// the check the JSON handler makes. Every entry point that sends a *stage* operation
+    /// goes through this method, so the rule has one definition.
+    pub async fn send_stage_operation(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        actor_id: Uuid,
+        operation: OperationName,
+        idempotency_key: String,
+    ) -> Result<(), ServiceError> {
+        let name = operation
+            .as_str()
+            .rsplit_once(':')
+            .map(|(_, name)| name)
+            .unwrap_or(operation.as_str());
+        if foundry_domain::is_reserved_operation(name) {
+            return Err(ServiceError::Validation(
+                "use the dedicated task endpoint for this operation".to_string(),
+            ));
+        }
+        self.send_operation(project_id, id, actor_id, operation, idempotency_key)
+            .await
+    }
+
+    /// Send an operation as it is.
+    ///
+    /// Callers are the dedicated endpoints of the reserved operations and the workflow's own
+    /// role operations; use [`Self::send_stage_operation`] for the latter.
     pub async fn send_operation(
         &self,
         project_id: Uuid,
@@ -949,6 +984,16 @@ pub trait TaskUseCases: Send + Sync {
         idempotency_key: String,
     ) -> Result<(), ServiceError>;
 
+    /// Send a stage operation; the reserved operations are refused.
+    async fn send_stage_operation(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        actor_id: Uuid,
+        operation: OperationName,
+        idempotency_key: String,
+    ) -> Result<(), ServiceError>;
+
     async fn add_comment(
         &self,
         project_id: Uuid,
@@ -1046,6 +1091,18 @@ impl TaskUseCases for TaskService {
         idempotency_key: String,
     ) -> Result<(), ServiceError> {
         self.send_operation(project_id, id, actor_id, operation, idempotency_key)
+            .await
+    }
+
+    async fn send_stage_operation(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        actor_id: Uuid,
+        operation: OperationName,
+        idempotency_key: String,
+    ) -> Result<(), ServiceError> {
+        self.send_stage_operation(project_id, id, actor_id, operation, idempotency_key)
             .await
     }
 

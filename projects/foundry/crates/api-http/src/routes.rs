@@ -349,7 +349,7 @@ pub async fn setup_login_submit(
     }
 
     let Some(ticket) = state.setup.issue_ticket() else {
-        return auth::web_internal("setup is not configured".to_string());
+        return auth::web_internal_notice("setup is not configured");
     };
     tracing::info!("first-run setup authorized with the configured initial identity");
     with_cookie(
@@ -3247,7 +3247,7 @@ pub async fn send_task_operation_form(
         });
     if let Err(error) = state
         .tasks
-        .send_operation(
+        .send_stage_operation(
             session.project.id,
             id,
             session.account.id,
@@ -3717,15 +3717,7 @@ pub async fn send_task_operation(
         .rsplit_once(':')
         .map(|(_, name)| name)
         .unwrap_or(body.operation.as_str());
-    if [
-        foundry_domain::START_OPERATION,
-        foundry_domain::ACCEPT_OPERATION,
-        foundry_domain::REJECT_OPERATION,
-        foundry_domain::RETRY_OPERATION,
-        foundry_domain::ABANDON_OPERATION,
-    ]
-    .contains(&operation_name)
-    {
+    if foundry_domain::is_reserved_operation(operation_name) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "reserved_operation",
@@ -3812,7 +3804,7 @@ pub async fn send_task_operation(
     }
     state
         .tasks
-        .send_operation(
+        .send_stage_operation(
             session.project.id,
             id,
             session.account.id,

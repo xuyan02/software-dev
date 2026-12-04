@@ -115,6 +115,28 @@ pub const FAILED_OPERATION: &str = "failed";
 /// completes the task with result `abandoned`.
 pub const ABANDON_OPERATION: &str = "abandon";
 
+/// The operations the platform answers itself, on endpoints of their own.
+///
+/// `runtime::apply` handles these before workflow role authorization, so they are not "a stage
+/// operation a role sends": each has a dedicated endpoint that checks who may use it
+/// (`start` an administrator; `retry`/`abandon` a maintainer; `accept`/`reject` the acceptor),
+/// and the results are platform-level (`approved`, `abandoned`, a retry of the same stage).
+/// They must therefore not travel through the generic "send an operation" path - a second
+/// entry point that did let any contributing member pass `accept` completed a task in
+/// `human_review` without the acceptor. Every entry point asks this one list.
+pub const RESERVED_OPERATIONS: [&str; 5] = [
+    START_OPERATION,
+    ACCEPT_OPERATION,
+    REJECT_OPERATION,
+    RETRY_OPERATION,
+    ABANDON_OPERATION,
+];
+
+/// Whether `name` is one of [`RESERVED_OPERATIONS`].
+pub fn is_reserved_operation(name: &str) -> bool {
+    RESERVED_OPERATIONS.contains(&name)
+}
+
 impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {

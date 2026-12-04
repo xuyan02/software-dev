@@ -27,11 +27,19 @@ impl ApiError {
         self
     }
 
+    /// A failure the caller cannot act on.
+    ///
+    /// The text is logged, not returned: the mapped errors carry the storage backend's own
+    /// message (`RepoError::Backend`/`ServiceError::Internal` wrap `sqlx` text, which names
+    /// tables, constraints and sometimes SQL), and an API client - or an agent that copies a
+    /// tool result into a task comment - has no use for it. The response keeps the stable
+    /// `internal_error` code and a fixed summary so callers can rely on it.
     pub fn internal(error: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %error, "internal error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            error.to_string(),
+            "internal error",
         )
     }
 }
@@ -142,6 +150,13 @@ impl From<ServiceError> for ApiError {
             ServiceError::Repository(RepoError::Duplicate(_)) => {
                 Self::new(StatusCode::CONFLICT, "duplicate", error.to_string())
             }
+            // `Invalid` is about the value the caller sent, so it stays readable and answers
+            // 422; only the arms that carry a backend's own text go through `internal`.
+            ServiceError::Repository(RepoError::Invalid(message)) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                message,
+            ),
             other => Self::internal(other),
         }
     }

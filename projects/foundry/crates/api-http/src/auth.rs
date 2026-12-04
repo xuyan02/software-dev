@@ -292,8 +292,25 @@ pub fn web_forbidden(message: &str) -> Response {
     (StatusCode::FORBIDDEN, message.to_string()).into_response()
 }
 
+/// A failure the browser cannot act on.
+///
+/// The text is logged rather than rendered: most call sites pass
+/// `ServiceError`/`RepoError`/io text, which carries the storage backend's own message
+/// (`sqlx` errors name tables, constraints and sometimes SQL) or a host path. The page gets a
+/// fixed summary and the console entry keeps the detail.
 pub fn web_internal(message: String) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+    tracing::error!(%message, "internal error");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "服务器内部错误，请稍后重试。",
+    )
+        .into_response()
+}
+
+/// A 500 whose text is written by this crate rather than by a failing subsystem - for
+/// deployment state the operator has to see, such as an unconfigured first-run setup.
+pub fn web_internal_notice(message: &str) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, message.to_string()).into_response()
 }
 
 pub fn web_error(error: ServiceError) -> Response {

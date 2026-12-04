@@ -3,8 +3,7 @@
 
 use async_trait::async_trait;
 use foundry_domain::{
-    AccountKind, AccountStatus, Actor, ProjectRole, Trigger, TriggerRun, TriggerRunReason,
-    TriggerSchedule,
+    AccountStatus, Actor, ProjectRole, Trigger, TriggerRun, TriggerRunReason, TriggerSchedule,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -192,9 +191,10 @@ where
         if account.is_admin() {
             return Ok(());
         }
-        if account.kind == AccountKind::Agent && project.member(account.id).is_some() {
-            return Ok(());
-        }
+        // An agent account is judged by the role it was given, exactly like a person. The
+        // early return here used to accept any agent that was merely a member, so a Viewer
+        // agent could create, change, delete and run project triggers - `minimum` is the only
+        // authorization this service performs, and a role the owner lowered had no effect.
         let role = project
             .role_of(account.id)
             .ok_or_else(|| ServiceError::Forbidden("not a project member".to_string()))?;
