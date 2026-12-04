@@ -1088,6 +1088,113 @@ fn create_system_updates_worktree_then_commits() {
     assert_eq!(log[0].1.message, "add app");
 }
 
+/// A published worktree table points at the current version of every object it
+/// names, and one edit has to move a chain of them: the module, the list that
+/// holds it, the system that holds the list. The rewrite therefore cannot stop
+/// at the objects it rewrote first - what points at those has to be revisited
+/// as well, however deep the chain runs.
+#[test]
+fn an_edit_moves_every_reference_that_points_at_what_it_changed() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.create_technical_module("technical/app", "core")
+        .unwrap();
+    repo.set_strings(
+        "technical/app/core",
+        "responsibilities",
+        &["run the loop".to_string()],
+    )
+    .unwrap();
+
+    let table = repo.worktree_snapshot().unwrap();
+    let mut checked = 0;
+    for (_, hash) in table.entries() {
+        let object = repo.read(*hash).unwrap();
+        for value in object.references() {
+            let target = repo.read(value).unwrap();
+            assert_eq!(
+                table.get(target.qname()),
+                Some(value),
+                "{} points at an old version of {}",
+                repo.resolve(object.qname()).unwrap(),
+                repo.resolve(target.qname()).unwrap(),
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the table holds no references to check");
+}
+
+/// Adding one source file stages what the file is, what it owns and what names
+/// it: the file object, the design objects whose source is that path (a class
+/// is named after itself, so only reading it can tell), and every list and
+/// directory object on the way up. Nothing outside that set is staged - the
+/// list of files, the directory of this file and the branch root are enough to
+/// carry it.
+#[test]
+fn adding_a_file_stages_what_the_file_is_and_what_names_it() {
+    let source = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(source.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Tester"]);
+    fs::create_dir_all(source.path().join("src")).unwrap();
+    fs::write(source.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(source.path().join("src/other.rs"), "fn other() {}\n").unwrap();
+    git(&["add", "src"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let workspace = TempDir::new().unwrap();
+    let repo = Repository::init(workspace.path()).unwrap();
+    repo.set_source_url(source.path().to_str().unwrap())
+        .unwrap();
+    drop(repo);
+    let repo = Repository::open(workspace.path()).unwrap();
+    repo.source_fetch().unwrap();
+    repo.source_sync().unwrap();
+
+    let (namespace, _) = repo.create_technical_namespace("technical", "app").unwrap();
+    let namespace = repo.resolve(namespace).unwrap();
+    let (class, _) = repo
+        .create_technical_class(None, Some(&namespace), "Runner")
+        .unwrap();
+    let class = repo.resolve(class).unwrap();
+    repo.set_string_ref(&class, "file", "technical/file/src/main.rs")
+        .unwrap();
+    repo.set_source(&class, "src/main.rs:1-1").unwrap();
+    repo.add_file("src/main.rs").unwrap();
+
+    let index = repo.index_snapshot().unwrap();
+    for qname in [
+        "technical",
+        "technical/file",
+        "technical/file/src/main.rs",
+        "technical/directory",
+        "technical/directory/src",
+        class.as_str(),
+    ] {
+        assert!(
+            index.get(SymbolHash::of(qname)).is_some(),
+            "{qname} was not staged"
+        );
+    }
+    assert!(
+        index
+            .get(SymbolHash::of("technical/file/src/other.rs"))
+            .is_none(),
+        "a file this path does not name was staged"
+    );
+}
+
 /// A request that asks for the first commits of a history is asking for a part
 /// that does not depend on how long the rest is, so the walk stops there: what
 /// lies below the last commit it printed is not read - and a history that loops

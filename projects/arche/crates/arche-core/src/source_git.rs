@@ -865,76 +865,92 @@ impl Repository {
         Ok(renames)
     }
 
+    /// Stage a source file: the file object, the documents and topics it owns,
+    /// the design objects that name it as their source, and the lists and
+    /// directory objects that name any of those on the way up.
+    ///
+    /// One pass over the table both finds those seeds and records what the walk
+    /// needs - each object's parent, the documents it holds and the objects that
+    /// reference it - so the walk that follows is answered from memory and no
+    /// object is decoded twice. The previous shape re-read and re-decoded every
+    /// entry of the table on each of up to 64 rounds.
     pub fn add_file(&self, path: &str) -> Result<()> {
         let snapshot = self.worktree_snapshot()?;
         let file_qname = self.intern(&format!("technical/file/{path}"))?;
         let source_path = self.intern(path)?;
-        let mut selected = BTreeSet::new();
-        selected.insert(file_qname);
-        for (qname, hash) in snapshot.entries() {
+        let prefix = format!("{}/", self.resolve(file_qname)?);
+        let entries = snapshot.entries();
+        let mut held: Vec<Vec<ObjectHash>> = Vec::with_capacity(entries.len());
+        let mut parents: Vec<SymbolHash> = Vec::with_capacity(entries.len());
+        let mut lists: Vec<bool> = Vec::with_capacity(entries.len());
+        let mut referrers: HashMap<ObjectHash, Vec<usize>> = HashMap::new();
+        let mut by_hash: HashMap<ObjectHash, usize> = HashMap::with_capacity(entries.len());
+        let mut by_qname: HashMap<SymbolHash, usize> = HashMap::with_capacity(entries.len());
+        let mut selected: Vec<usize> = Vec::new();
+        let mut picked: HashSet<usize> = HashSet::new();
+        for (index, (qname, hash)) in entries.iter().enumerate() {
+            by_hash.insert(*hash, index);
+            by_qname.insert(*qname, index);
             let object = self.read(*hash)?;
-            if object_file(&object) == Some(file_qname)
+            for value in object.references() {
+                referrers.entry(value).or_default().push(index);
+            }
+            lists.push(matches!(
+                object,
+                Object::ObjectList(_) | Object::DocumentList(_) | Object::DocumentParagraphList(_)
+            ));
+            parents.push(object.parent());
+            held.push(
+                doc_fields(&object)
+                    .into_iter()
+                    .filter_map(|(_, value)| match value {
+                        DocFieldValue::Ref(hash) if !hash.is_zero() => Some(hash),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+            // What the path names: its own object and what hangs below its
+            // qname, plus the design objects whose source is this file. The
+            // latter cannot be found by name - a class or a function is named
+            // after itself, not after its file - which is why this pass reads
+            // every object once.
+            if (*qname == file_qname
+                || object_file(&object) == Some(file_qname)
                 || object_source_path(&object) == Some(source_path)
+                || self.resolve(*qname)?.starts_with(&prefix))
+                && picked.insert(index)
             {
-                selected.insert(*qname);
+                selected.push(index);
             }
         }
-        for _ in 0..64 {
-            let mut changed = false;
-            let hashes = selected
-                .iter()
-                .filter_map(|qname| snapshot.get(*qname))
-                .collect::<HashSet<_>>();
-            for qname in selected.clone() {
-                if let Some(hash) = snapshot.get(qname) {
-                    let object = self.read(hash)?;
-                    let parent = object.parent();
-                    if !parent.is_zero()
-                        && snapshot.get(parent).is_some()
-                        && selected.insert(parent)
-                    {
-                        changed = true;
-                    }
-                    for (_, value) in doc_fields(&object) {
-                        let DocFieldValue::Ref(value) = value else {
-                            continue;
-                        };
-                        if value.is_zero() {
-                            continue;
-                        }
-                        let doc = self.read(value)?;
-                        if selected.insert(doc.qname()) {
-                            changed = true;
-                        }
-                    }
-                }
+        // The walk: a selected object takes its parent and the documents it
+        // holds, and every list that names it takes it.
+        while let Some(index) = selected.pop() {
+            let parent = parents[index];
+            if !parent.is_zero()
+                && let Some(&parent_index) = by_qname.get(&parent)
+                && picked.insert(parent_index)
+            {
+                selected.push(parent_index);
             }
-            for (qname, hash) in snapshot.entries() {
-                if selected.contains(qname) {
-                    continue;
-                }
-                let object = self.read(*hash)?;
-                if matches!(
-                    object,
-                    Object::ObjectList(_)
-                        | Object::DocumentList(_)
-                        | Object::DocumentParagraphList(_)
-                ) && object
-                    .references()
-                    .iter()
-                    .any(|reference| hashes.contains(reference))
-                    && selected.insert(*qname)
+            for value in &held[index] {
+                if let Some(&document) = by_hash.get(value)
+                    && picked.insert(document)
                 {
-                    changed = true;
+                    selected.push(document);
                 }
             }
-            if !changed {
-                break;
+            if let Some(indices) = referrers.get(&entries[index].1) {
+                for &referrer in indices {
+                    if lists[referrer] && picked.insert(referrer) {
+                        selected.push(referrer);
+                    }
+                }
             }
         }
-        let mut qnames = selected
+        let mut qnames = picked
             .iter()
-            .map(|qname| self.resolve(*qname))
+            .map(|index| self.resolve(entries[*index].0))
             .collect::<Result<Vec<_>>>()?;
         qnames.push("technical/file".to_owned());
         qnames.push("technical/directory".to_owned());

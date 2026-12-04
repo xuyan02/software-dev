@@ -2154,44 +2154,96 @@ impl Repository {
         }
     }
 
+    /// The worktree table with every reference naming the current version of
+    /// its object.
+    ///
+    /// Each entry is decoded once and its references are kept, so the rewrite
+    /// that follows is a walk over those recorded hashes. Only the entries that
+    /// referenced a version this publish replaced are decoded again: the
+    /// referrer index built during the first pass is what says which they are,
+    /// instead of re-reading the whole table round after round. For a repo whose
+    /// edits touch one object, the cost is one pass over the table plus the
+    /// handful of objects that actually move - not 64 passes over every entry
+    /// and every reference it points at.
     fn normalize_snapshot(&self, snapshot: &Snapshot) -> Result<Snapshot> {
+        let entries = snapshot.entries();
         let mut result = snapshot.clone();
-        let mut replaced = HashMap::new();
-        for _ in 0..64 {
-            let mut changed = false;
-            for (qname, hash) in result.entries().to_vec() {
-                let Ok(mut object) = self.read(hash) else {
-                    continue;
+        let mut replaced: HashMap<ObjectHash, ObjectHash> = HashMap::new();
+        // The hashes the table currently names. A reference that is already one
+        // of them names the current version and needs no lookup at all.
+        let mut current: HashSet<ObjectHash> = entries.iter().map(|(_, hash)| *hash).collect();
+        // qname of a hash that is *not* in the table any more, decoded once per
+        // hash for the whole rewrite.
+        let mut stale: HashMap<ObjectHash, Option<SymbolHash>> = HashMap::new();
+        let mut references: Vec<Vec<ObjectHash>> = Vec::with_capacity(entries.len());
+        let mut referrers: HashMap<ObjectHash, Vec<usize>> = HashMap::new();
+        for (index, (_, hash)) in entries.iter().enumerate() {
+            let refs = match self.read(*hash) {
+                Ok(object) => object.references(),
+                Err(_) => Vec::new(),
+            };
+            for value in &refs {
+                referrers.entry(*value).or_default().push(index);
+            }
+            references.push(refs);
+        }
+
+        let mut pending: Vec<usize> = (0..entries.len()).collect();
+        let mut queued: HashSet<usize> = pending.iter().copied().collect();
+        let mut budget = entries.len().saturating_mul(8).max(64);
+        while let Some(index) = pending.pop() {
+            queued.remove(&index);
+            if budget == 0 {
+                bail!("worktree references did not converge");
+            }
+            budget -= 1;
+            let (qname, hash) = entries[index];
+            let mut resolved = Vec::with_capacity(references[index].len());
+            for value in &references[index] {
+                let target = match replaced.get(value) {
+                    Some(current) => Some(*current),
+                    None if current.contains(value) => Some(*value),
+                    None => match stale.get(value) {
+                        Some(target) => *target,
+                        None => {
+                            let target = self.read(*value).ok().map(|object| object.qname());
+                            stale.insert(*value, target);
+                            target
+                        }
+                    }
+                    .and_then(|qname| result.get(qname)),
                 };
-                let mut object_changed = false;
-                object.for_each_reference_mut(|value| {
-                    if let Some(current) = replaced.get(value) {
-                        *value = *current;
-                        object_changed = true;
-                        return;
+                resolved.push(target.unwrap_or(*value));
+            }
+            if resolved == references[index] {
+                continue;
+            }
+            let Ok(mut object) = self.read(hash) else {
+                continue;
+            };
+            let mut next = resolved.into_iter();
+            object.for_each_reference_mut(|value| {
+                if let Some(replacement) = next.next() {
+                    *value = replacement;
+                }
+            });
+            let new_hash = self.save_object(&object)?;
+            result.insert(qname, new_hash);
+            replaced.insert(hash, new_hash);
+            current.remove(&hash);
+            current.insert(new_hash);
+            references[index] = object.references();
+            // Whatever pointed at the version this entry just replaced has to be
+            // looked at again; nothing else can have changed.
+            if let Some(indices) = referrers.get(&hash) {
+                for referrer in indices {
+                    if queued.insert(*referrer) {
+                        pending.push(*referrer);
                     }
-                    let Ok(target) = self.read(*value) else {
-                        return;
-                    };
-                    if let Some(current) = result.get(target.qname())
-                        && current != *value
-                    {
-                        *value = current;
-                        object_changed = true;
-                    }
-                });
-                if object_changed {
-                    let new_hash = self.save_object(&object)?;
-                    result.insert(qname, new_hash);
-                    replaced.insert(hash, new_hash);
-                    changed = true;
                 }
             }
-            if !changed {
-                return Ok(result);
-            }
         }
-        bail!("worktree references did not converge")
+        Ok(result)
     }
 
     pub fn current_branch(&self) -> Result<String> {
