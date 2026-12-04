@@ -262,22 +262,6 @@ export function uniqueRoleName(body: WorkflowBody): string {
   }
 }
 
-/** Places a role is used, for safe deletion. */
-export function roleReferences(body: WorkflowBody, name: string): string[] {
-  const references: string[] = [];
-  for (const stage of body.stages) {
-    if (stage.active_roles.includes(name)) {
-      references.push(`${stage.name} 的 active_roles`);
-    }
-    for (const operation of stage.operations) {
-      if (operation.roles.includes(name)) {
-        references.push(`${stage.name} 的操作 ${operation.name}`);
-      }
-    }
-  }
-  return references;
-}
-
 export function moveItem<T>(items: T[], index: number, delta: number): void {
   const target = index + delta;
   if (target < 0 || target >= items.length) return;
@@ -599,7 +583,13 @@ export function stageIncomingReferences(
   return references;
 }
 
-/** Clickable places a role is used. Scripts count as references too. */
+/**
+ * Clickable references that block deleting a role: a stage's `active_roles`, an operation's
+ * `roles`, and scripts that ask for the role by name (`active_actors('<name>')` in an operation
+ * action, an event action, or a transition's `on` / `action`). This is the only enumeration of
+ * role references - `RoleInspector` disables the delete button and lists them, `Editor`'s
+ * Delete key refuses on the same list - so a script reference cannot be missed by one of them.
+ */
 export function roleReferenceTargets(
   body: WorkflowBody,
   name: string,

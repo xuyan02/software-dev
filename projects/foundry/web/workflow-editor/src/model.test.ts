@@ -7,7 +7,7 @@ import {
   moveItem,
   parseTitle,
   renameStage,
-  roleReferences,
+  roleReferenceTargets,
   serializeTitle,
   stageIncomingReferences,
   uniqueOperationName,
@@ -131,19 +131,70 @@ describe('AST edits', () => {
   });
 
   it('does not block a delete on the references the stage holds itself', () => {
-    const draft = updateStage(body(), 'review', (stage) => {
+    // `start` is not the target of any other stage, so its own fields are the only candidates:
+    // they live in the stage being deleted and go away with it, so nothing is left dangling.
+    const heldByItself = updateStage(body(), 'start', (stage) => {
+      stage.reject_to = 'start';
+      stage.retry_to = 'start';
+      stage.transitions.push({ on: 'true', action: '', to: 'start' });
+    });
+    expect(stageIncomingReferences(heldByItself, 'start')).toEqual([]);
+
+    // A stage another stage does point at keeps that reference and gains nothing from its own
+    // fields - `start`'s transition 1 still targets `review` and would dangle.
+    const alsoReferenced = updateStage(body(), 'review', (stage) => {
       stage.reject_to = 'review';
       stage.retry_to = 'review';
       stage.transitions.push({ on: 'true', action: '', to: 'review' });
     });
-    // They disappear with the stage, so nothing is left dangling.
-    expect(stageIncomingReferences(draft, 'review')).toEqual([]);
+    expect(stageIncomingReferences(alsoReferenced, 'review')).toEqual([
+      {
+        label: 'start 的转移 1',
+        selection: { kind: 'transition', stage: 'start', index: 0 },
+      },
+    ]);
   });
 
-  it('reports the stages and operations that use a role', () => {
-    expect(roleReferences(body(), 'owner')).toEqual([
-      'start 的 active_roles',
-      'start 的操作 finish',
+  it('reports the stages, operations and scripts that use a role', () => {
+    const draft = updateStage(body(), 'review', (stage) => {
+      stage.operations.push({
+        name: 'check',
+        display_name: '检查',
+        description: '',
+        roles: [],
+        action: "reviewer = active_actors('owner')",
+      });
+      stage.events.push({
+        event: 'child.state_changed',
+        action: "notify(active_actors('owner'))",
+      });
+      stage.transitions.push({
+        on: "size(active_actors('owner')) > 0",
+        action: '',
+        to: 'ended',
+      });
+    });
+    expect(roleReferenceTargets(draft, 'owner')).toEqual([
+      {
+        label: 'start 的 active_roles',
+        selection: { kind: 'stage', stage: 'start' },
+      },
+      {
+        label: 'start 的操作 finish',
+        selection: { kind: 'operation', stage: 'start', index: 0 },
+      },
+      {
+        label: 'review 的操作 check 的 action',
+        selection: { kind: 'operation', stage: 'review', index: 0 },
+      },
+      {
+        label: 'review 的事件 child.state_changed 的 action',
+        selection: { kind: 'event', stage: 'review', index: 0 },
+      },
+      {
+        label: 'review 的转移 1',
+        selection: { kind: 'transition', stage: 'review', index: 0 },
+      },
     ]);
   });
 
