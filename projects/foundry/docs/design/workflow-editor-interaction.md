@@ -498,7 +498,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 | 对象 | 入口 | 默认值 | 创建后选中 | 焦点 |
 |---|---|---|---|---|
 | stage | 对象工具栏「阶段」/ 双击空白 | `stage_N`，无角色、无内容 | 新 stage | name 全选 |
-| operation | 对象工具栏「操作」拖到 stage | `operation_N`，display_name 回退 name，description 说明所在 stage，roles 空，action 空 | 新 operation | 角色复选框 |
+| operation | 对象工具栏「操作」拖到 stage | `operation_N`，display_name 回退 name，description 说明所在 stage，roles 空，action 空 | 新 operation | 角色复选框（没有角色时 description） |
 | 子任务 | 对象工具栏「子任务」拖到 stage | `create_child`，默认子流程，title“子 Task” | 新进入效果 | 子流程输入 |
 | event | stage 检查器 `+ 事件` | 第一个未使用的事件类型，action 空 | 新 event | action |
 | 进入效果 | 检查器 `+ set_state` / `+ create_child` | `set_state: in_progress` 或默认子流程 | 新效果 | 对应字段 |
@@ -510,7 +510,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 
 - 入口是对象工具栏的「操作」：拖到 stage 图形或 operation 标签新建。stage 图形里没有 `+ 操作`、`+ 事件` 或 `+ 转移`。
 - 新建时名称自动生成 `operation_N`，保证同一 stage 内唯一；`roles` 初始为空，检查器聚焦角色复选框。勾选角色后角色同时加入 `active_roles`。
-- 没有声明任何角色时，检查器提示先去右侧「角色」面板添加角色；此时 operation 保持无角色并显示校验错误。
+- 没有声明任何角色时，检查器提示先去右侧「角色」面板添加角色；此时 operation 保持无角色并显示校验错误。这一态没有角色复选框可聚焦，焦点落到说明（description）字段并全选，键入即覆盖默认说明。
 - `display_name` 与 `description` 都是发布必填（`invalid_display_name` / `invalid_description`，均为 `trim()` 非空；display_name 上限 100 字符，description 上限 1000 字符，与 `MAX_DISPLAY_NAME_LEN` / `MAX_DESCRIPTION_LEN` 同口径）。因此创建路径直接给出能通过校验的默认值（display_name 回退 name，description 写“在 stage X 中发送 Y”），而不是留空等作者发现；已有空值或超长值在字段下方标红并 `aria-invalid`，不再用“建议填写”的轻提示。画布上的 operation 标签显示 display_name（为空时回退 name）。
 - 名称在失焦/Enter 时提交；非法、重复或是平台命令保留名（`start` / `accept` / `reject` / `retry` / `abandon`，`reserved_operation`）时保留输入内容，输入框标红（`aria-invalid`）并在字段下方显示具体原因，按 Escape 恢复原值；草稿里已有的保留名同样就地提示。形状与保留名共用一份判断（`model.ts::operationNameProblem`）。
 - 删除 operation 不询问；可撤销。删除后选中下一个 operation，没有则上一个，再没有则 stage。
@@ -581,7 +581,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 **参数表单（内联，不弹大向导）。**
 
 - 角色：当前 stage 的 active role 单选。
-- operation 名称：默认 `review_approved`，可改；必须在本 stage 内唯一。
+- operation 名称：默认 `review_approved`，可改；必须在本 stage 内唯一，形状与保留名同 §12.2（小写字母开头、只含小写字母/数字/下划线，不能用 `start` / `accept` / `reject` / `retry` / `abandon`）。不合法时输入框就地标红（`aria-invalid`）并在字段下方说明原因，`生成` 禁用——这条创建路径同样写入 `operation.name`，所以与改名路径共用 `operationNameProblem`；与已有 operation 重名时仍自动追加后缀。
 - 目标：任意已声明 stage 或 `结束（ended）`。
 
 **生成预览。** 创建前显示将要生成的三项：
@@ -706,7 +706,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 不列出 `result`；在面板说明“`result` 是内置任务级 string 变量，在脚本和完成路径中使用”。
 - 名称不能与任何 stage 变量重名；添加/改名时立即检查并提示冲突的 stage。
 - 删除前扫描所有 stage 的 action/on；列出受影响的字段并确认。
-- 引用按 token 判断，与服务端编译结果一致：注释、字符串字面量和路径段（`task.state`）里的同名文本不算引用变量 `state`；赋值和读取都算引用。
+- 引用按 token 判断，与服务端编译结果一致：注释、字符串字面量和路径段（`task.state`）里的同名文本不算引用变量 `state`；`create_issue` 的具名参数名（`create_issue(kind = 'bug', title = '标题')` 里的 `title`）是参数键，也不算引用变量 `title`；赋值和读取都算引用。
 - 只读：文档式列表，显示 display_name 为主、name 和类型为次。
 
 ### 13.9 stage 变量
@@ -715,7 +715,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 每次进入 stage（包括自转移）按声明重新初始化，离开后丢弃；面板要写明这一点。
 - 名称不能与任务变量重名；不能是 `result`。跨 stage 同名合法（RFC 0006 §3.1），所以这里不检查其它
   stage 的变量名，也不把同名当成需要处理的冲突；发布校验同样只拦 `variable_shadows_task_variable`。
-- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。引用判定同 13.8（按 token，注释、字面量与路径段不算）。
+- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。引用判定同 13.8（按 token，注释、字面量、路径段与 `create_issue` 的参数名都不算）。
 - 只读：文档式列表。
 
 ### 13.10 标题模板
@@ -1228,7 +1228,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 1. 对象工具栏显示「阶段」「操作」「子任务」。把「阶段」拖到画布空白处：新 stage 在松手位置创建，画布居中，name 全选。单击「阶段」：在默认位置（选中 stage 右侧或最右 stage 右侧）创建。
 2. 双击空白：stage 在双击位置创建。
-3. 把「操作」拖到 stage：新 operation 选中，display_name 聚焦；`roles` 为空，检查器列出全部角色并聚焦第一个角色复选框；画布上没有角色线。勾选角色后 `operation.roles` 和该 stage 的 `active_roles` 都包含该角色；撤销同时恢复两处修改。
+3. 把「操作」拖到 stage：新 operation 选中；name 为 `operation_N`，display_name 回退 name，description 自动写“在 stage X 中发送 Y”，两者已是能发布的值，不再聚焦 display_name。`roles` 为空，检查器列出全部角色并聚焦第一个角色复选框；stage 还没有任何角色时没有复选框可聚焦，焦点落到说明（description）字段并全选，首次键入即覆盖默认说明。画布上没有角色线。勾选角色后 `operation.roles` 和该 stage 的 `active_roles` 都包含该角色；撤销同时恢复两处修改。
 4. 单击「操作」进入放置模式，再点击 stage（或聚焦 stage 后按 Enter/Space）：效果与拖拽相同；`Esc` 取消放置模式。
 5. 把「子任务」拖到 stage：新增 `create_child` 进入效果并选中，workflow 字段聚焦。单击「子任务」再点 stage 同样有效。
 6. 在 stage 检查器点 `+ 事件` 直到四种事件用尽：按钮禁用，选项禁用。

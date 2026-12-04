@@ -1276,6 +1276,13 @@ function StageInspector({
   const [approvalOperation, setApprovalOperation] = useState('review_approved');
   const [approvalTarget, setApprovalTarget] = useState(ENDED_STAGE);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  // The template form writes `operation.name` straight into the AST, so it is held to the same
+  // rule as the rename path (`operationNameProblem`) - otherwise the form could produce an
+  // operation publish refuses (`invalid_operation` / `reserved_operation`) with nothing marking
+  // the field. An empty name keeps the documented default.
+  const approvalOperationName =
+    approvalOperation.trim() === '' ? 'review_approved' : approvalOperation.trim();
+  const approvalOperationProblem = operationNameProblem(approvalOperationName);
 
   const isInitial = body.initial_stage === stage.name;
   const incoming = stageIncomingReferences(body, stage.name);
@@ -1717,9 +1724,13 @@ function StageInspector({
               operation 名称
               <input
                 value={approvalOperation}
+                aria-invalid={approvalOperationProblem !== null || undefined}
                 onChange={(event) => setApprovalOperation(event.target.value)}
               />
             </label>
+            {approvalOperationProblem !== null && (
+              <p className="error-text">{approvalOperationProblem}</p>
+            )}
             <label className="field">
               目标
               <select
@@ -1738,7 +1749,13 @@ function StageInspector({
               变量 approved（actor_set），operation 的 roles 只包含所选角色，
               转移追加到末尾。名称冲突时会自动追加后缀。
             </p>
-            <button type="button" className="primary" onClick={applyApproval}>
+            <button
+              type="button"
+              className="primary"
+              onClick={applyApproval}
+              disabled={approvalOperationProblem !== null}
+              title={approvalOperationProblem ?? undefined}
+            >
               生成
             </button>
             {approvalError && (

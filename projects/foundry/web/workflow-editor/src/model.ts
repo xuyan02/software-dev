@@ -664,12 +664,50 @@ function skipScriptString(source: string, index: number): number {
 }
 
 /**
+ * Index after a `create_issue(...)` argument list starting at `index` (which has to sit on the
+ * `(`), or `null` when the text does not have that shape.
+ *
+ * The compiler reads `create_issue` arguments as `key = 'value'` pairs and requires an
+ * identifier token for the key (`crates/domain/src/task/script.rs::create_issue_statement`), so
+ * those keys are never in `reads` / `writes`: `create_issue(kind = 'bug', title = '标题')` uses
+ * no variable called `title`, and a variable may be named `title` (`variableNameProblem` only
+ * refuses the reserved words). `null` keeps the caller on the plain scan whenever the text is
+ * not exactly that shape - `==` instead of `=`, a non-literal value, an unclosed list - so an
+ * unusual or broken script is scanned the old way instead of hiding a reference.
+ */
+function skipCreateIssueArguments(source: string, index: number): number | null {
+  let cursor = skipScriptTrivia(source, index);
+  if (source[cursor] !== '(') return null;
+  cursor = skipScriptTrivia(source, cursor + 1);
+  if (source[cursor] === ')') return cursor + 1;
+  for (;;) {
+    if (!isScriptIdentStart(source[cursor])) return null;
+    while (cursor < source.length && isScriptIdentPart(source[cursor])) cursor += 1;
+    cursor = skipScriptTrivia(source, cursor);
+    if (source[cursor] !== '=') return null;
+    cursor = skipScriptTrivia(source, cursor + 1);
+    if (source[cursor] !== "'") return null;
+    cursor = skipScriptString(source, cursor);
+    // A literal the lexer would reject (an unclosed one) is not the shape above.
+    if (source[cursor - 1] !== "'") return null;
+    cursor = skipScriptTrivia(source, cursor);
+    if (source[cursor] === ',') {
+      cursor = skipScriptTrivia(source, cursor + 1);
+      continue;
+    }
+    return source[cursor] === ')' ? cursor + 1 : null;
+  }
+}
+
+/**
  * Scans the identifiers of a script, stopping as soon as `visit` returns true.
  *
  * The script lexer skips whitespace, `//` comments and string literals, so a reference is an
  * identifier token, not an occurrence of the text: a name inside a comment or another literal
  * is not one. `member` reports that the identifier directly follows a `.`, which makes it a path
  * segment (`task.state`) instead of a variable; `end` is the index just past the identifier.
+ * The argument names of `create_issue` are skipped for the same reason: they are keys, not
+ * variables (see `skipCreateIssueArguments`).
  */
 function scanScriptIdents(
   source: string,
@@ -691,7 +729,13 @@ function scanScriptIdents(
       while (index < source.length && isScriptIdentPart(source[index])) {
         index += 1;
       }
-      if (visit(source.slice(start, index), index, member)) return true;
+      const ident = source.slice(start, index);
+      const matched = visit(ident, index, member);
+      if (!member && ident === 'create_issue') {
+        const afterArguments = skipCreateIssueArguments(source, index);
+        if (afterArguments !== null) index = afterArguments;
+      }
+      if (matched) return true;
       member = false;
       continue;
     }
@@ -705,7 +749,9 @@ function scanScriptIdents(
  * Whether a script uses a variable, by reading it or by assigning it.
  *
  * Whole identifiers only, and not path segments: for a variable called `state`, `task.state` is
- * not a use. This is the rule the server compiles the same scripts with (`reads` / `writes` in
+ * not a use. `create_issue`'s argument names are not uses either - they are keys, so a variable
+ * called `title` is not referenced by `create_issue(kind = 'bug', title = '标题')`. This is the
+ * rule the server compiles the same scripts with (`reads` / `writes` in
  * crates/domain/src/task/script.rs), so the delete confirmation and the rename hint list exactly
  * the fields that would break, instead of any field that happens to contain the name.
  */
@@ -987,10 +1033,16 @@ export function applyApprovalTemplate(
   );
   const variableDisplayName = uniqueDisplayName(displayUsed, '已批准');
   const operationUsed = new Set(stage.operations.map((item) => item.name));
-  const operation = uniqueName(
-    operationUsed,
-    input.operation.trim() === '' ? 'review_approved' : input.operation.trim(),
-  );
+  // The name is what the author typed in the template form, so this create path is held to the
+  // same rule as the rename path: a Chinese label or a platform command name (`retry`,
+  // `abandon`, ...) would otherwise be written into the AST here and only be reported at publish
+  // (`invalid_operation` / `reserved_operation`), with the new transition selected and no field
+  // showing why. The form checks it too, so this is the guard for every caller.
+  const requestedOperation =
+    input.operation.trim() === '' ? 'review_approved' : input.operation.trim();
+  const operationProblem = operationNameProblem(requestedOperation);
+  if (operationProblem) throw new Error(operationProblem);
+  const operation = uniqueName(operationUsed, requestedOperation);
   const transition = stage.transitions.length;
 
   const next = updateStage(body, stageName, (value) => {

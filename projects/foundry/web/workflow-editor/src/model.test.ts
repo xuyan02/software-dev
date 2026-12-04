@@ -7,6 +7,7 @@ import {
   RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
+  applyApprovalTemplate,
   deriveEdges,
   descriptionProblem,
   displayNameProblem,
@@ -301,6 +302,40 @@ describe('AST edits', () => {
     ]);
   });
 
+  it('does not count create_issue argument names as variable references', () => {
+    const withTitle = body();
+    withTitle.vars.title = { type: 'string', display_name: '标题' };
+    const createOnly = updateStage(withTitle, 'review', (stage) => {
+      stage.operations.push({
+        name: 'file',
+        display_name: '提 issue',
+        description: '',
+        roles: [],
+        action: "create_issue(kind = 'bug', title = '标题')",
+      });
+    });
+    // `title` there is the argument name the compiler reads as a key (`create_issue_statement`
+    // requires an `Ident`), and `reads` / `writes` do not contain it either.
+    expect(variableReferences(createOnly, 'title')).toEqual([]);
+
+    // The scan resumes after the argument list, so a real use right after it still counts.
+    const realWrite = updateStage(createOnly, 'review', (stage) => {
+      stage.operations[0].action =
+        "create_issue(kind = 'bug', title = '标题')\ntitle = '实际使用'";
+    });
+    expect(variableReferences(realWrite, 'title')).toEqual([
+      'review 的操作 file 的 action',
+    ]);
+
+    // `==` is not a named argument: the plain scan still sees the variable after it.
+    const compared = updateStage(createOnly, 'review', (stage) => {
+      stage.transitions.push({ on: "'a' == title", action: '', to: 'ended' });
+    });
+    expect(variableReferences(compared, 'title')).toEqual([
+      'review 的转移 1 的 on',
+    ]);
+  });
+
   it('keeps row order when moving transitions', () => {
     const updated = updateStage(body(), 'start', (stage) => {
       stage.transitions.push({ on: 'true', action: '', to: 'review' });
@@ -386,6 +421,34 @@ describe('operation names', () => {
     expect(operationNameProblem('operation_1')).toBeNull();
     expect(operationNameProblem('Start')).not.toBeNull();
     expect(operationNameProblem('')).not.toBeNull();
+  });
+  it('holds the template operation name to the same rule as the rename path', () => {
+    const withRole = updateStage(body(), 'review', (stage) => {
+      stage.active_roles.push('owner');
+    });
+    // The form writes the typed name straight into `operation.name`, so a Chinese label or a
+    // platform command name would otherwise land in the AST and only be refused at publish.
+    expect(() =>
+      applyApprovalTemplate(withRole, 'review', {
+        role: 'owner',
+        operation: '批准',
+        target: 'ended',
+      }),
+    ).toThrow('小写字母');
+    expect(() =>
+      applyApprovalTemplate(withRole, 'review', {
+        role: 'owner',
+        operation: 'retry',
+        target: 'ended',
+      }),
+    ).toThrow('reserved_operation');
+    const result = applyApprovalTemplate(withRole, 'review', {
+      role: 'owner',
+      operation: '',
+      target: 'ended',
+    });
+    expect(result?.operation).toBe('review_approved');
+    expect(result?.body.stages[1].operations[0].name).toBe('review_approved');
   });
 });
 
