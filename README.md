@@ -12,7 +12,7 @@
 - [arche](projects/arche/)：设计空间仓库（对象、loose store/pack、分支与远端同步）
 - [graph-agent](projects/graph-agent/)：节点图与 LLM 工具循环
 - [data-core](projects/data-core/)、[template-core](projects/template-core/)：根 workspace 上的值与模板库
-- [code-reader-agent](projects/code-reader-agent/)：设计文档
+- [code-reader-agent](projects/code-reader-agent/)：已归档的设计草案（能力由 Foundry 的 code summary 实现）
 
 ## 构建
 

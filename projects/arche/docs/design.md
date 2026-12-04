@@ -2501,8 +2501,8 @@ arche concept list
 ### 17.7 评论
 
 ```bash
-arche comment add <target> <text>
-arche comment resolve <id> --conclusion <text> --agent <agent>
+arche comment add <target> <text|->
+arche comment resolve <id> --conclusion <text|-> --agent <agent>
 arche comment list [<target>] [--subtree] [--open] [--cleared]
 arche comment clear [<target>] [--agent <agent>]
 arche comment restore <id> [--agent <agent>]
@@ -2510,6 +2510,9 @@ arche comment restore <id> [--agent <agent>]
 
 - 每行输出 `{id}\t{state}\t{target}\t{body}`，`id` 是评论存储的自增 `u64`（不是 UUID），
   `resolve`/`restore` 接受的就是这个数字；
+- `add` 的正文与 `resolve` 的结论可以写成 `-` 从 stdin 读：正文来自源码、议题或别的评论时
+  常含 `'`，拼进单引号参数会在第一个引号处截断命令，剩下的文字被 shell 当成语法执行。
+  用带引号的 heredoc：`arche comment add <qname> - <<'EOF'` + 正文 + `EOF`；
 - `comment list` 没有 `--format`：它只有一种文本输出（`CommentCommand::List`）；
 - 以下命令**尚未实现**：`arche comment check`（没有入口能列出 `target` 已不在对象图里的
   孤儿评论，§11.2 与 §22.5 的「孤儿评论可报告」因此还缺一个入口）、`arche verify`。

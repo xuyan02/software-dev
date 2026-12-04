@@ -119,20 +119,25 @@ async fn main() -> android_capsule::Result<()> {
 
 ## 固定默认值
 
-| 项 | 固定值 |
-|---|---|
-| 镜像 | `localhost/android-capsule:1` |
-| Android API | 34 |
-| System image | `system-images;android-34;google_apis;x86_64` |
-| AVD | `capsule`（`avdmanager create avd -n capsule -d pixel`；`entrypoint.sh` 可用 `ANDROID_AVD` 覆盖） |
-| Emulator 内存 | 2048 MB |
-| ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` |
-| 网络 | Podman 默认 rootless 网络 |
-| 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids |
+下表是**默认值**，不是不变式：构建期可改的项在「来源」一列写明，运行期由库决定的项标 `-`。
 
-最小 API 不暴露 API、AVD、分辨率、资源等配置；镜像可以通过
-`AndroidCapsule::create_with_image(tag)` 指定（`install.sh --image` / `IMAGE=` 构建的就是这个 tag），
-`create()` 使用默认标签 `localhost/android-capsule:1`。
+| 项 | 默认值 | 来源 |
+|---|---|---|
+| 镜像 | `localhost/android-capsule:1` | `install.sh --image` / `IMAGE=`；`create_with_image(tag)` 用同一个 tag |
+| Android API | 34 | 构建期 `ANDROID_API=`（经 build-arg 传给 `Containerfile`） |
+| System image | `system-images;android-34;google_apis;x86_64` | 构建期 `ANDROID_IMAGE=`（同上） |
+| AVD | `capsule`（`avdmanager create avd -n capsule -d pixel`） | 构建期；`entrypoint.sh` 可用 `ANDROID_AVD` 覆盖 |
+| Emulator 内存 | 2048 MB | `Containerfile` 写进 AVD 的 `config.ini`（唯一来源） |
+| ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` | `-`（由 podman 分配后读回） |
+| 网络 | Podman 默认 rootless 网络 | `-` |
+| 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids | `src/lib.rs` 的 `build_create_args` |
+
+也就是说 `ANDROID_API=35 ANDROID_IMAGE='system-images;android-35;google_apis;x86_64' ./install.sh`
+会构建一个 AVD 跑 API 35 的镜像，与本表的默认值不同——按 API 版本排障时先确认构建时用的是哪个值
+（`install.sh` 会把非默认的输入打进日志）。
+
+库侧只暴露两件事：镜像 tag（`create_with_image(tag)`，默认 `localhost/android-capsule:1`）与
+`ANDROID_AVD`（容器内 entrypoint 环境变量）。AVD 名、分辨率、资源等其余配置不作为库 API 暴露。
 
 ## 限制
 

@@ -9,7 +9,17 @@ fn gone_or_ok(output: std::process::Output, what: &str, name: &str) -> Result<()
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    if stderr.contains("no such container") || stderr.contains("no such object") {
+    // Same table as `android-capsule`'s `check_cleanup::ALREADY_GONE`: the phrasings podman
+    // uses across versions and backends, matched case-insensitively. The capsules share no
+    // crate, so a phrase added on one side has to be added here too, otherwise the same
+    // podman answer is cleanup success in one capsule and a failure in the other.
+    const ALREADY_GONE: &[&str] = &[
+        "no such container",
+        "no such object",
+        "no container with name or id",
+        "does not exist",
+    ];
+    if ALREADY_GONE.iter().any(|phrase| stderr.contains(phrase)) {
         return Ok(());
     }
     Err(Error::Backend(format!(

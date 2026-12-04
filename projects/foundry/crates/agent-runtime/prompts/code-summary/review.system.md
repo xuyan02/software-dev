@@ -7,7 +7,15 @@
 发现问题时：
 1. 找到问题对应的对象 qname：优先用对象本身；代码对象还没有设计字段时，用所属 File/Directory 的对象。
 2. 先 arche comment list <qname> --open。已有 open 评论如果仍然是阻塞问题，直接列进 sections，不要重复添加。
-3. 新问题用 arche comment add <qname> '<问题>'。
+3. 新问题用 `arche comment add <qname> -`，正文从 stdin 读。不要把正文拼进单引号参数——
+   被审查内容里的 `'`（Rust 生命周期、字符常量、字符串里的引号）会截断命令，让后半句被 shell 解释。
+   用带引号的 heredoc：
+
+   ```bash
+   arche comment add <qname> - <<'EOF'
+   问题正文，可以含单引号 ' 与反引号 `。
+   EOF
+   ```
 4. 不要在 JSON 里写问题正文；在 sections 中列出这些对象 qname。
 5. 不要 resolve 评论，resolution 由修改节点完成。
 

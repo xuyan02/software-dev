@@ -13,7 +13,7 @@
 | graph-agent | `projects/graph-agent` | Rust | 根 workspace | TBD | 节点图、LLM 工具循环与 OpenAI 兼容 provider 已实现，见 `docs/tool-runtime.md` |
 | data-core | `projects/data-core` | Rust | 根 workspace | TBD | 值/路径/JSON 基础类型库，带 `tests/value.rs`；随根 `cargo test --workspace` 一起跑 |
 | template-core | `projects/template-core` | Rust | 根 workspace | TBD | 模板渲染库（`{{ }}` 表达式），带 `tests/template.rs`；同上 |
-| code-reader-agent | `projects/code-reader-agent` | 文档 | — | TBD | 只有 `docs/design.md`（设计稿，未实现） |
+| code-reader-agent | `projects/code-reader-agent` | 文档 | — | TBD | 只有 `docs/design.md`（已归档草案，能力由 Foundry 的 code summary 实现） |
 
 新增工程后在 `scripts/new-project.sh` 创建，并在这里登记。「构建单元」列说明该工程是否属于根
 workspace：默认是「根 workspace」，随 `cargo test --workspace` 一起被门禁覆盖。只有确实不能并进

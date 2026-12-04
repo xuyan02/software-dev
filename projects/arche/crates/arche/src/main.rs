@@ -618,7 +618,7 @@ enum CommentCommand {
     Add {
         /// Target object qname.
         target: String,
-        /// Comment text.
+        /// Comment text; `-` reads it from stdin.
         text: String,
     },
     /// List comments.
@@ -640,7 +640,7 @@ enum CommentCommand {
     Resolve {
         /// Comment id.
         id: u64,
-        /// Conclusion written when resolving.
+        /// Conclusion written when resolving; `-` reads it from stdin.
         #[arg(long)]
         conclusion: String,
         /// Agent that wrote the conclusion.
@@ -1108,6 +1108,7 @@ fn main() -> Result<()> {
             let repo = Repository::open(".")?;
             match command {
                 CommentCommand::Add { target, text } => {
+                    let text = read_text_argument(&text)?;
                     let comment = repo.comment_add(&target, &text)?;
                     println!("comment {}", comment.id);
                 }
@@ -1161,6 +1162,7 @@ fn main() -> Result<()> {
                     conclusion,
                     agent,
                 } => {
+                    let conclusion = read_text_argument(&conclusion)?;
                     repo.comment_resolve(id, &conclusion, &agent)?;
                 }
                 CommentCommand::Clear { target, agent } => {
@@ -2959,6 +2961,23 @@ fn object_source_path(repo: &Repository, object: &Object) -> Result<String> {
     } else {
         repo.resolve(path)
     }
+}
+
+/// The text of a free-form argument: `-` reads it from stdin, anything else is
+/// the text itself.
+///
+/// A comment body or a resolve conclusion comes from what the writer read -
+/// source lines, issue text, other comments - so it can contain `'`. Passing it
+/// as a shell-quoted argument breaks at the first quote and lets the rest of the
+/// text be read as shell syntax. Reading it from stdin (`arche comment add <qname> -`
+/// with a quoted heredoc) keeps the text out of the command line altogether.
+fn read_text_argument(text: &str) -> Result<String> {
+    if text != "-" {
+        return Ok(text.to_owned());
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[allow(clippy::too_many_arguments)]

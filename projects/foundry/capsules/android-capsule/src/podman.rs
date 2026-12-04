@@ -113,18 +113,33 @@ impl Podman {
         Self::check_cleanup(&["rm", "-f", name], &output)
     }
 
+    /// Whether podman's complaint amounts to "there is nothing left to clean up".
+    ///
+    /// The phrasings are the ones podman uses across versions and backends, and they are
+    /// matched case-insensitively. `browser-capsule` has the same table (`gone_or_ok`);
+    /// the two capsules have no shared crate, so the lists must be kept in step by hand:
+    /// a message one of them accepts and the other does not makes the same podman answer
+    /// read as cleanup success in one capsule and as a failure in the other.
+    const ALREADY_GONE: &[&str] = &[
+        "no such container",
+        "no such object",
+        "no container with name or id",
+        "does not exist",
+    ];
+
     fn check_cleanup(args: &[&str], output: &std::process::Output) -> Result<()> {
         if output.status.success() {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
-        let missing = stderr.contains("no such container")
-            || stderr.contains("no container with name or ID")
-            || stderr.contains("does not exist");
+        let lowered = stderr.to_lowercase();
+        let missing = Self::ALREADY_GONE
+            .iter()
+            .any(|phrase| lowered.contains(phrase));
         if missing {
             return Ok(());
         }
+        let stderr = stderr.trim();
         Err(Error::Backend(format!(
             "podman {}: {stderr}",
             args.join(" ")
