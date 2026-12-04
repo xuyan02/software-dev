@@ -868,7 +868,11 @@ function CanvasInner({
         top: number;
         bottom: number;
       }[] = [];
-      for (const stage of body.stages) {
+      // One label per name (`declaredStages`): the node is looked up by `data-id` = stage name and
+      // the label's React key is `operation:<stage>:<index>`, so a second declaration of the same
+      // name landed its operations on the addressed stage's node with the same key - and
+      // `findStage` addressed the first copy only. Same rule as the canvas nodes and `deriveEdges`.
+      for (const stage of declaredStages(body)) {
         if (stage.operations.length === 0) continue;
         const node = container.querySelector<HTMLElement>(
           `.react-flow__node[data-id="${CSS.escape(stage.name)}"]`,

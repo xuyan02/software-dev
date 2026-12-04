@@ -6,6 +6,7 @@ import {
   EVENT_KINDS,
   ROLE_KIND_LABELS,
   ROLE_KINDS,
+  activeRoleProblems,
   addCreated,
   addEvent,
   applyApprovalTemplate,
@@ -1346,17 +1347,13 @@ function StageInspector({
         }),
       { label: `修改 ${stage.name} active roles` },
     );
-  const declaredRoles = new Set(body.roles.map((role) => role.name));
-  const unknownActiveRoles = stage.active_roles.filter(
-    (name) => !declaredRoles.has(name),
-  );
-  const repeatedActiveRoles = [
-    ...new Set(
-      stage.active_roles.filter(
-        (name, index) => stage.active_roles.indexOf(name) !== index,
-      ),
-    ),
-  ];
+  // `validate.rs` refuses these (`unknown_role` / `duplicate_active_role`), and the checkbox list
+  // above cannot show either: it iterates `body.roles`, so a name nothing declares has no row at
+  // all, and a name listed twice renders as one checked box. The list is one entry per name
+  // (`model.ts::activeRoleProblems`) - the validator reports per occurrence and a name can be both
+  // unknown and repeated, but a field has one removal per name, so two chips for `["ghost",
+  // "ghost"]` (same React key, same label, same effect) would only duplicate the entry point.
+  const roleProblems = activeRoleProblems(stage, body.roles);
 
   const addEffect = (effect: CreatedEffect) => {
     const index = stage.created.length;
@@ -1636,56 +1633,51 @@ function StageInspector({
           </label>
         ))}
       </div>
-      {(unknownActiveRoles.length > 0 || repeatedActiveRoles.length > 0) && (
-        // `validate.rs` refuses these two (`unknown_role` / `duplicate_active_role`), and the
-        // checkbox list above cannot show either: it iterates `body.roles`, so a name nothing
-        // declares has no row at all, and a name listed twice renders as one checked box. The
-        // field therefore lists what the AST actually carries, with a removal per entry, the same
-        // treatment `OperationInspector` already gives `operation.roles`. `data-field` is what
-        // `Editor.locate` maps `stages[i].active_roles[k]` to.
+      {roleProblems.length > 0 && (
+        // `data-field` is what `Editor.locate` maps `stages[i].active_roles[k]` to; one chip per
+        // name, so the removal below is the only entry point for that name.
         <div className="invalid-roles" data-field="active-roles">
-          {unknownActiveRoles.map((name) => (
-            <span className="invalid-role" key={`unknown-${name}`}>
-              {name}
-              <button
-                type="button"
-                className="icon"
-                title="未声明的角色（unknown_role），发布会被拒绝"
-                aria-label={`移除未声明的 active role ${name}`}
-                onClick={() =>
-                  setActiveRoles((roles) =>
-                    roles.filter((item) => item !== name),
-                  )
-                }
+          {roleProblems.map((problem) => {
+            const reason = problem.unknown
+              ? problem.repeated
+                ? '角色未声明（unknown_role），并且重复声明（duplicate_active_role），发布会被拒绝'
+                : '未声明的角色（unknown_role），发布会被拒绝'
+              : '重复声明（duplicate_active_role），只保留一项';
+            return (
+              <span
+                className="invalid-role"
+                key={`active-role-${problem.name}`}
               >
-                ×
-              </button>
-            </span>
-          ))}
-          {repeatedActiveRoles.map((name) => (
-            <span className="invalid-role" key={`repeated-${name}`}>
-              {name} ×{stage.active_roles.filter((item) => item === name).length}
-              <button
-                type="button"
-                className="icon"
-                title="重复声明（duplicate_active_role），只保留一项"
-                aria-label={`移除重复的 active role ${name}`}
-                onClick={() =>
-                  setActiveRoles((roles) =>
-                    roles.filter(
-                      (item, index) =>
-                        item !== name || roles.indexOf(name) === index,
-                    ),
-                  )
-                }
-              >
-                ×
-              </button>
-            </span>
-          ))}
+                {problem.name}
+                {problem.count > 1 ? ` ×${problem.count}` : ''}
+                <button
+                  type="button"
+                  className="icon"
+                  title={reason}
+                  aria-label={`移除${
+                    problem.unknown ? '未声明' : '重复'
+                  }的 active role ${problem.name}`}
+                  onClick={() =>
+                    setActiveRoles((roles) =>
+                      // An unknown name is cleared entirely; a declared one keeps its first entry.
+                      problem.unknown
+                        ? roles.filter((item) => item !== problem.name)
+                        : roles.filter(
+                            (item, index) =>
+                              item !== problem.name ||
+                              index === roles.indexOf(problem.name),
+                          ),
+                    )
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
           <span className="hint">
             未声明的名字发布时会被 unknown_role 拒绝，重复的名字会被
-            duplicate_active_role 拒绝；复选框只能增减已声明的角色，所以它们在这里列出。
+            duplicate_active_role 拒绝；复选框只能增减已声明的角色，所以它们在这里列出（每个名字一条）。
           </span>
         </div>
       )}

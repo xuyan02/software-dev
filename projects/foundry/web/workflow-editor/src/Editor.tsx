@@ -358,6 +358,28 @@ export function Editor({ workflow }: { workflow: string }) {
     scheduleLayoutSave();
   }
 
+  /**
+   * Moves the layout key of the stage a rename addressed (`onStageRenamed`).
+   *
+   * The key is the stage name, and a name is not a unique key: `renameStage` renames only the
+   * declaration the name addresses, so a second copy can still carry `from`. That copy is drawn
+   * at `positions[from]` - the canvas falls back to (0, 0) and would put it on top of the markers -
+   * and the saved layout would lose it. The old key is therefore dropped only when no stage
+   * carries the name any more, the same condition `renameStage` uses to rewrite the references.
+   */
+  function moveLayoutKey(from: string, to: string): void {
+    const current = positionsRef.current;
+    const point = current[from];
+    if (!point) return;
+    const next: Record<string, StagePoint> = { ...current, [to]: point };
+    if (!bodyRef.current.stages.some((stage) => stage.name === from)) {
+      delete next[from];
+    }
+    positionsRef.current = next;
+    setPositions(next);
+    scheduleLayoutSave();
+  }
+
   function beginDrag(node: string): void {
     if (readOnly) return;
     record(
@@ -1646,16 +1668,7 @@ export function Editor({ workflow }: { workflow: string }) {
             onSelect={setSelection}
             onFocusStage={focusStage}
             onFocusField={focusField}
-            onStageRenamed={(from, to) => {
-              const current = positionsRef.current;
-              const point = current[from];
-              if (!point) return;
-              const next = { ...current, [to]: point };
-              delete next[from];
-              positionsRef.current = next;
-              setPositions(next);
-              scheduleLayoutSave();
-            }}
+            onStageRenamed={moveLayoutKey}
           />
           <TaskVarsPanel
             body={body}

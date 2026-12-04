@@ -357,6 +357,55 @@ export function stageNameProblem(
   return null;
 }
 
+/** One name in a stage's `active_roles` that publish refuses (`activeRoleProblems`). */
+export interface ActiveRoleProblem {
+  name: string;
+  /** How many entries of `active_roles` carry the name. */
+  count: number;
+  /** No role declares the name (`unknown_role`). */
+  unknown: boolean;
+  /** The name is listed more than once (`duplicate_active_role`). */
+  repeated: boolean;
+}
+
+/**
+ * What `validate.rs` refuses about a stage's `active_roles`, one entry per name.
+ *
+ * The validator reports per occurrence: a name no role declares (`unknown_role`) is reported
+ * once per position, and a name listed twice gets `duplicate_active_role` for the repeating
+ * entry - so one name can carry both codes. The stage panel lists names, not positions: it
+ * renders one chip with one removal per name, so the occurrences are grouped here. Rendering the
+ * raw list produced two chips with the same React key for `["ghost", "ghost"]`, both labelled
+ * "unknown role", whose `×` removed every occurrence - one field, two entries, the same action.
+ *
+ * `count` is how many entries the name occupies; a chip for an unknown name clears all of them,
+ * which is why `duplicate_active_role` does not need a second chip of its own.
+ */
+export function activeRoleProblems(
+  stage: WorkflowStage,
+  roles: RoleSpec[],
+): ActiveRoleProblem[] {
+  const declared = new Set(roles.map((role) => role.name));
+  const problems = new Map<string, ActiveRoleProblem>();
+  for (const name of stage.active_roles) {
+    const problem = problems.get(name);
+    if (problem) {
+      problem.count += 1;
+      problem.repeated = true;
+      continue;
+    }
+    problems.set(name, {
+      name,
+      count: 1,
+      unknown: !declared.has(name),
+      repeated: false,
+    });
+  }
+  return [...problems.values()].filter(
+    (problem) => problem.unknown || problem.repeated,
+  );
+}
+
 /**
  * Applies an edit to the one stage a name addresses (`stageIndex`).
  *
@@ -639,15 +688,20 @@ export function deriveEdges(body: WorkflowBody): FlowEdge[] {
       parallelCount: 1,
     });
   }
+  // One edge per name, not per declaration: a draft can declare a name twice, and an edge, a
+  // node and a `Selection` all address a stage by its name - `id: 't:<stage>:<index>'` and
+  // `{kind:'transition', stage, index}` would collide with the copy's edge, while the canvas
+  // only draws the declaration the name addresses (`declaredStages`).
+  const declared = declaredStages(body);
   const groups = new Map<string, number>();
-  for (const stage of body.stages) {
+  for (const stage of declared) {
     stage.transitions.forEach((transition) => {
       const key = `${stage.name}\u0000${transition.to}`;
       groups.set(key, (groups.get(key) ?? 0) + 1);
     });
   }
   const seen = new Map<string, number>();
-  for (const stage of body.stages) {
+  for (const stage of declared) {
     stage.transitions.forEach((transition, index) => {
       const target =
         transition.to === ENDED_STAGE ? END_NODE : transition.to;

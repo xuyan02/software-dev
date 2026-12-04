@@ -7,6 +7,7 @@ import {
   RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
+  activeRoleProblems,
   addOperation,
   applyApprovalTemplate,
   declaredStages,
@@ -649,6 +650,53 @@ describe('a draft that declares one stage name twice', () => {
       'start',
       'review',
     ]);
+  });
+
+  it('draws the transitions of the declaration the canvas shows, once per name', () => {
+    const draft = doubled();
+    // The addressed copy gets two transitions, so the copy's single `to: start` would collide on
+    // `t:review:0` - React Flow keys edges by id - and a second label would sit on the one node
+    // named `review` with the key of the first copy's row.
+    draft.stages[1].transitions.push(
+      { on: 'approved', action: '', to: 'ended' },
+      { on: 'again', action: '', to: 'start' },
+    );
+    const edges = deriveEdges(draft);
+    expect(
+      edges.filter((edge) => edge.source === 'review').map((edge) => edge.target),
+    ).toEqual([END_NODE, 'start']);
+    expect(new Set(edges.map((edge) => edge.id)).size).toBe(edges.length);
+    // The copy alone draws nothing: `review`'s addressed declaration has no transition.
+    expect(
+      deriveEdges(doubled()).filter((edge) => edge.source === 'review'),
+    ).toEqual([]);
+  });
+});
+
+describe('the active roles a draft carries', () => {
+  it('lists each name once with what publish refuses about it', () => {
+    const draft = body();
+    const stage = draft.stages[1];
+    // `validate.rs` reports `unknown_role` per occurrence (positions 0 and 1) plus
+    // `duplicate_active_role` for the repeating entry, and `duplicate_active_role` for the
+    // repeated `owner` - but the panel has one removal per name.
+    expect(
+      activeRoleProblems(
+        { ...stage, active_roles: ['ghost', 'ghost', 'owner', 'owner'] },
+        draft.roles,
+      ),
+    ).toEqual([
+      { name: 'ghost', count: 2, unknown: true, repeated: true },
+      { name: 'owner', count: 2, unknown: false, repeated: true },
+    ]);
+    expect(
+      activeRoleProblems({ ...stage, active_roles: ['ghost'] }, draft.roles),
+    ).toEqual([
+      { name: 'ghost', count: 1, unknown: true, repeated: false },
+    ]);
+    expect(
+      activeRoleProblems({ ...stage, active_roles: ['owner'] }, draft.roles),
+    ).toEqual([]);
   });
 });
 

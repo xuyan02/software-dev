@@ -617,12 +617,12 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 **字段。**
 
 - `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
-- name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）。
+- name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）：节点、节点上的 operation 标签（`canvas.tsx` 的 `measure`）和转移边（`model.ts::deriveEdges`）都按 `declaredStages(body)` 枚举，所以同名第二份的 operation 不会画在第一份节点上、也不会产生重复的 `operation:<stage>:<index>` key 或撞同一个 `t:<stage>:<index>` 边 id。
 - 同名声明多于一份时，name 字段下方列出“同名声明 ×N”和原因（面板只作用于第一份，其余不可编辑，发布会被 `duplicate_stage_name` 拒绝），并提供“只保留这一份”的确认删除（`removeStageCopies`）；删除按钮本身一次只删一份（`removeStage`），确认里统计的就是那一份的操作/事件/进入效果/转移。
-- 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局）。
+- 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局）；旧 name 仍被另一份声明时保留旧 key（那一份还在画布上，删掉它会把节点丢到原点），与重写引用的条件同一口径（`Editor.tsx::moveLayoutKey`）。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
-- `active_roles` 里“没有对应已声明角色”的名字（`unknown_role`）和重复声明的名字（`duplicate_active_role`）在复选框下面列成红色标签，各带 `×`：复选框只遍历 `body.roles`，前者因此没有任何行、后者只渲染成一个勾选框，两种发布阻塞错误既看不见也删不掉。整组标签带 `data-field="active-roles"`，`stages[i].active_roles[k]` 的校验项定位到这里（见 14.3）。这和 §13.3 对 `operation.roles` 中无效角色的处理是同一条规则。
+- `active_roles` 里“没有对应已声明角色”的名字（`unknown_role`）和重复声明的名字（`duplicate_active_role`）在复选框下面列成红色标签，每个名字一条、各带一个 `×`（`model.ts::activeRoleProblems`：校验是按出现位置逐项报错的，同名出现两次会同时拿到两种错误，但字段只有一个移除入口）：复选框只遍历 `body.roles`，前者因此没有任何行、后者只渲染成一个勾选框，两种发布阻塞错误既看不见也删不掉。整组标签带 `data-field="active-roles"`，`stages[i].active_roles[k]` 的校验项定位到这里（见 14.3）。这和 §13.3 对 `operation.roles` 中无效角色的处理是同一条规则。
 - 移除一个被 operation 引用的 active role 时，先确认并列出受影响的 operation；确认后 operation 的 roles 中保留该名称并显示为无效标签，由用户逐个移除或重新加回角色。
 - `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
