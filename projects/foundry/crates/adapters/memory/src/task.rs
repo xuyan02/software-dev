@@ -342,6 +342,16 @@ impl MemoryTasks {
     }
 }
 
+/// A `limit`/`offset` as a count, closed over the whole `i64` domain a caller can hand in.
+///
+/// A negative value counts as 0 - neither adapter gives a page for it. A value too large for
+/// `usize` can only appear where `usize` is narrower than `i64`; it counts as "all of what is
+/// left" for a limit and "past the end" for an offset, which is what a caller asking for a number
+/// that large means, and is what Postgres answers for the same pair.
+fn as_count(value: i64) -> usize {
+    usize::try_from(value.max(0)).unwrap_or(usize::MAX)
+}
+
 fn is_trigger(kind: DomainEventKind) -> bool {
     matches!(
         kind,
@@ -511,10 +521,17 @@ impl TaskRepository for InMemoryStore {
             .filter(|comment| comment.task_id == task_id)
             .collect();
         comments.sort_by_key(|comment| (comment.created_at, comment.id));
-        let start = comments
-            .len()
-            .saturating_sub((offset + limit).max(0) as usize);
-        let end = comments.len().saturating_sub(offset.max(0) as usize);
+        // The page is the window `limit` long that ends `offset` comments before the newest
+        // one, which is the tail `order by created_at desc, id desc limit $2 offset $3` selects
+        // in Postgres. Both ends are taken from the length, so the walk is closed over the whole
+        // parameter domain: any `(limit, offset)` - including a `limit` of 0, a negative one and
+        // an `offset` past the end - names a window instead of a panic. Nothing here adds the two
+        // together: `offset + limit` overflows `i64` at the top of the domain, and the wrapped
+        // result used to place `start` after `end`.
+        let skip = as_count(offset);
+        let take = as_count(limit);
+        let end = comments.len().saturating_sub(skip);
+        let start = end.saturating_sub(take);
         Ok(comments[start..end]
             .iter()
             .map(|comment| TaskCommentRow {
@@ -549,8 +566,8 @@ impl TaskRepository for InMemoryStore {
         events.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
         Ok(events
             .into_iter()
-            .skip(offset.max(0) as usize)
-            .take(limit.max(0) as usize)
+            .skip(as_count(offset))
+            .take(as_count(limit))
             .map(|(_, event)| TaskOperation {
                 id: event.id,
                 kind: event.kind,
@@ -1455,5 +1472,81 @@ mod tests {
             state.tasks.contains_key(&child.id),
             "the child this partition created has to be written"
         );
+    }
+
+    /// Every `(limit, offset)` a caller can hand in names a page of an existing list.
+    ///
+    /// The page is the tail window `order by created_at desc, id desc limit $2 offset $3`
+    /// selects in Postgres, so the two adapters answer the same request the same way. The
+    /// arithmetic is closed over the whole `i64` domain: an offset past the end is an empty page,
+    /// a limit of 0 or a negative one is an empty page, and neither `offset + limit` (which
+    /// overflowed at the top of the domain) nor a slice with `start > end` is ever built.
+    #[tokio::test]
+    async fn a_page_of_comments_is_named_by_any_pair_of_numbers() {
+        let store = Arc::new(InMemoryStore::new());
+        let project_id = Uuid::now_v7();
+        let task = running_task(project_id, None, "code_develop", "work");
+        let author = Uuid::now_v7();
+        let task_id = task.id;
+        let start = OffsetDateTime::now_utc();
+        for index in 0..3_i64 {
+            store
+                .add_comment(&TaskCommentDAO {
+                    id: Uuid::now_v7(),
+                    task_id,
+                    author_account_id: author,
+                    body: format!("comment {index}"),
+                    created_at: start + time::Duration::seconds(index),
+                })
+                .await
+                .unwrap();
+        }
+
+        let page = |limit: i64, offset: i64| {
+            let store = store.clone();
+            async move {
+                store
+                    .comments(task_id, limit, offset)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.body)
+                    .collect::<Vec<String>>()
+            }
+        };
+
+        // The newest page first, then the one before it, then nothing.
+        assert_eq!(page(2, 0).await, ["comment 1", "comment 2"]);
+        assert_eq!(page(2, 2).await, ["comment 0"]);
+        assert!(page(2, 3).await.is_empty());
+        // An offset at the top of the domain is a page past the end, not a panic. `offset +
+        // limit` used to overflow there (debug) or wrap to a negative (release), placing the
+        // start of the window after its end.
+        assert!(page(50, i64::MAX).await.is_empty());
+        assert!(page(1, i64::MAX - 1).await.is_empty());
+        assert_eq!(
+            page(i64::MAX, 0).await,
+            ["comment 0", "comment 1", "comment 2"]
+        );
+        // A limit of 0 or below gives no page; a negative offset counts as 0, as in the query
+        // the Postgres adapter runs.
+        assert!(page(0, 0).await.is_empty());
+        assert!(page(-1, 0).await.is_empty());
+        assert_eq!(page(2, -1).await, ["comment 1", "comment 2"]);
+
+        // A task without comments keeps answering the same way.
+        let empty = running_task(project_id, None, "code_develop", "work");
+        store
+            .insert(&empty, &[], &[])
+            .await
+            .expect("the empty task is inserted");
+        assert!(
+            store
+                .comments(empty.id, 50, i64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.comments(empty.id, 50, 0).await.unwrap().is_empty());
     }
 }
