@@ -198,6 +198,63 @@ describe('AST edits', () => {
     ]);
   });
 
+  it('reads a script role reference whatever the layout around it', () => {
+    const withQa = body();
+    withQa.roles.push({ name: 'qa', kind: 'agent', assignment: 'workflow' });
+    const spaced = updateStage(withQa, 'review', (stage) => {
+      stage.operations.push({
+        name: 'spaced',
+        display_name: '带空格的调用',
+        description: '',
+        roles: [],
+        action: "reviewer = active_actors ( 'qa' )",
+      });
+      stage.events.push({
+        event: 'child.state_changed',
+        action: "approved = active_actors(\n  'qa')",
+      });
+      stage.transitions.push({
+        on: "size(active_actors('qa' // 角色\n ) ) > 0",
+        action: '',
+        to: 'ended',
+      });
+    });
+    expect(roleReferenceTargets(spaced, 'qa')).toEqual([
+      {
+        label: 'review 的操作 spaced 的 action',
+        selection: { kind: 'operation', stage: 'review', index: 0 },
+      },
+      {
+        label: 'review 的事件 child.state_changed 的 action',
+        selection: { kind: 'event', stage: 'review', index: 0 },
+      },
+      {
+        label: 'review 的转移 1',
+        selection: { kind: 'transition', stage: 'review', index: 0 },
+      },
+    ]);
+  });
+
+  it('ignores a role name in a comment or inside a string literal', () => {
+    const withQa = body();
+    withQa.roles.push({ name: 'qa', kind: 'agent', assignment: 'workflow' });
+    const untouched = updateStage(withQa, 'review', (stage) => {
+      stage.operations.push({
+        name: 'commented',
+        display_name: '注释掉的调用',
+        description: '',
+        roles: [],
+        action: "// active_actors('qa') 已停用\ntrue",
+      });
+      stage.transitions.push({
+        on: "task.title == 'active_actors(\\'qa\\')'",
+        action: '',
+        to: 'ended',
+      });
+    });
+    expect(roleReferenceTargets(untouched, 'qa')).toEqual([]);
+  });
+
   it('keeps row order when moving transitions', () => {
     const updated = updateStage(body(), 'start', (stage) => {
       stage.transitions.push({ on: 'true', action: '', to: 'review' });

@@ -255,13 +255,6 @@ export function uniqueStageName(body: WorkflowBody): string {
   }
 }
 
-export function uniqueRoleName(body: WorkflowBody): string {
-  for (let index = 1; ; index += 1) {
-    const name = `role_${index}`;
-    if (!body.roles.some((role) => role.name === name)) return name;
-  }
-}
-
 export function moveItem<T>(items: T[], index: number, delta: number): void {
   const target = index + delta;
   if (target < 0 || target >= items.length) return;
@@ -455,6 +448,7 @@ export function serializeTitle(segments: TitleSegment[]): string {
     .join('');
 }
 
+/** The role kinds a role may take; the only list the two kind selects render from. */
 export const ROLE_KINDS: RoleKind[] = ['human', 'agent'];
 
 /** Machine summary used by diffs and tests. */
@@ -583,6 +577,103 @@ export function stageIncomingReferences(
   return references;
 }
 
+function isScriptIdentStart(ch: string): boolean {
+  return ch >= 'a' && ch <= 'z';
+}
+
+function isScriptIdentPart(ch: string): boolean {
+  return isScriptIdentStart(ch) || (ch >= '0' && ch <= '9') || ch === '_';
+}
+
+/** Skips whitespace and `//` comments, which may sit between any two tokens. */
+function skipScriptTrivia(source: string, index: number): number {
+  let cursor = index;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    if (character === '/' && source[cursor + 1] === '/') {
+      while (cursor < source.length && source[cursor] !== '\n') cursor += 1;
+      continue;
+    }
+    if (
+      character === ' ' ||
+      character === '\n' ||
+      character === '\r' ||
+      character === '\t'
+    ) {
+      cursor += 1;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
+/** Index after the closing quote of the string literal starting at `index`. */
+function skipScriptString(source: string, index: number): number {
+  let cursor = index + 1;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    // A newline closes a literal the lexer would reject; keep scanning past it.
+    if (character === '\n') return cursor;
+    if (character === '\\') {
+      cursor += 2;
+      continue;
+    }
+    if (character === "'") return cursor + 1;
+    cursor += 1;
+  }
+  return cursor;
+}
+
+/** Whether `active_actors('<name>')` starts at `index`. */
+function readsRoleAt(source: string, index: number, name: string): boolean {
+  let cursor = skipScriptTrivia(source, index);
+  if (source[cursor] !== '(') return false;
+  cursor = skipScriptTrivia(source, cursor + 1);
+  if (source[cursor] !== "'") return false;
+  const end = skipScriptString(source, cursor);
+  if (source[end - 1] !== "'") return false;
+  // Role names are plain identifiers, so a literal naming one needs no escapes.
+  if (source.slice(cursor + 1, end - 1) !== name) return false;
+  cursor = skipScriptTrivia(source, end);
+  return source[cursor] === ')';
+}
+
+/**
+ * Whether a script asks for a role by name, `active_actors('<name>')`.
+ *
+ * Whitespace and `//` comments may sit between any two tokens (RFC 0007 §2.1), so this scans
+ * tokens instead of matching one spelling: `active_actors ( 'owner' )` and a call split across
+ * lines count, while the same text inside a comment or another string literal does not.
+ */
+function scriptReadsRole(source: string, name: string): boolean {
+  let index = 0;
+  while (index < source.length) {
+    index = skipScriptTrivia(source, index);
+    if (index >= source.length) break;
+    const character = source[index];
+    if (character === "'") {
+      index = skipScriptString(source, index);
+      continue;
+    }
+    if (!isScriptIdentStart(character)) {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    while (index < source.length && isScriptIdentPart(source[index])) {
+      index += 1;
+    }
+    if (
+      source.slice(start, index) === 'active_actors' &&
+      readsRoleAt(source, index, name)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Clickable references that block deleting a role: a stage's `active_roles`, an operation's
  * `roles`, and scripts that ask for the role by name (`active_actors('<name>')` in an operation
@@ -595,7 +686,6 @@ export function roleReferenceTargets(
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
-  const script = `active_actors('${name}')`;
   for (const stage of body.stages) {
     if (stage.active_roles.includes(name)) {
       references.push({
@@ -610,7 +700,7 @@ export function roleReferenceTargets(
           selection: { kind: 'operation', stage: stage.name, index },
         });
       }
-      if (operation.action.includes(script)) {
+      if (scriptReadsRole(operation.action, name)) {
         references.push({
           label: `${stage.name} 的操作 ${operation.name} 的 action`,
           selection: { kind: 'operation', stage: stage.name, index },
@@ -618,7 +708,7 @@ export function roleReferenceTargets(
       }
     });
     stage.events.forEach((event, index) => {
-      if (event.action.includes(script)) {
+      if (scriptReadsRole(event.action, name)) {
         references.push({
           label: `${stage.name} 的事件 ${event.event} 的 action`,
           selection: { kind: 'event', stage: stage.name, index },
@@ -627,8 +717,8 @@ export function roleReferenceTargets(
     });
     stage.transitions.forEach((transition, index) => {
       if (
-        transition.on.includes(script) ||
-        transition.action.includes(script)
+        scriptReadsRole(transition.on, name) ||
+        scriptReadsRole(transition.action, name)
       ) {
         references.push({
           label: `${stage.name} 的转移 ${index + 1}`,

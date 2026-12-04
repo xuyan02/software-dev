@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  ROLE_KIND_LABELS,
+  ROLE_KINDS,
   isKey,
   roleSummaryLabel,
   stageVarNames,
@@ -153,8 +155,11 @@ export function RolesPanel({
             aria-label="新角色类型"
             onChange={(event) => setKind(event.target.value as RoleKind)}
           >
-            <option value="human">人类</option>
-            <option value="agent">智能体</option>
+            {ROLE_KINDS.map((kind) => (
+              <option key={kind} value={kind}>
+                {ROLE_KIND_LABELS[kind]}
+              </option>
+            ))}
           </select>
           <button type="button" className="secondary" onClick={add}>
             添加

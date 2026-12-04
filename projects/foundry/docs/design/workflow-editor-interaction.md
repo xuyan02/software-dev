@@ -692,6 +692,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 类型：人类/智能体。
 - `assignment`：智能体角色填 workflow，人类角色填身份；不能为空。
 - 删除：被 `active_roles`、operation.roles 或 `active_actors('<name>')` 脚本引用时禁用，列出引用（可点击定位）。删除不可用时不弹确认。
+- 脚本引用按 token 判断：`active_actors` 与参数之间可有任意空白和 `//` 注释（RFC 0007 §2.1），`active_actors ( 'owner' )`、跨行写法同样算引用；注释或其它字符串字面量里出现的同名文本不算。
 - 只读：文档式展示。
 
 ### 13.8 任务变量

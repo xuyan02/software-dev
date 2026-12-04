@@ -4,6 +4,7 @@ import {
   ENDED_STAGE,
   EVENT_KINDS,
   ROLE_KIND_LABELS,
+  ROLE_KINDS,
   addCreated,
   addEvent,
   applyApprovalTemplate,
@@ -1800,7 +1801,7 @@ function RoleInspector({
             })
           }
         >
-          {(['human', 'agent'] as RoleKind[]).map((kind) => (
+          {ROLE_KINDS.map((kind) => (
             <option key={kind} value={kind}>
               {ROLE_KIND_LABELS[kind]}
             </option>
