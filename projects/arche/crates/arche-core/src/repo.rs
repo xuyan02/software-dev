@@ -7246,7 +7246,7 @@ impl Repository {
                     if self.resolve(value.parent())? != "interaction" {
                         errors.push(format!("{qname}.parent: expected interaction"));
                     }
-                    for hash in value.systems().as_slice() {
+                    for hash in value.systems() {
                         match self.read(*hash) {
                             Ok(Object::InteractionSystem(_)) => {}
                             Ok(_) => errors.push(format!("{qname}.systems: non-system member")),
@@ -7258,12 +7258,12 @@ impl Repository {
                     if self.resolve(value.parent())? != "interaction" {
                         errors.push(format!("{qname}.parent: expected interaction"));
                     }
-                    for hash in value.directories().as_slice() {
+                    for hash in value.directories() {
                         if !matches!(self.read(*hash), Ok(Object::InteractionFlowDirectory(_))) {
                             errors.push(format!("{qname}.directories: non-directory member"));
                         }
                     }
-                    for hash in value.flows().as_slice() {
+                    for hash in value.flows() {
                         if !matches!(self.read(*hash), Ok(Object::InteractionFlow(_))) {
                             errors.push(format!("{qname}.flows: non-flow member"));
                         }
@@ -7286,12 +7286,12 @@ impl Repository {
                     if !parent_ok {
                         errors.push(format!("{qname}.parent: invalid flow container"));
                     }
-                    for hash in value.directories().as_slice() {
+                    for hash in value.directories() {
                         if !matches!(self.read(*hash), Ok(Object::InteractionFlowDirectory(_))) {
                             errors.push(format!("{qname}.directories: non-directory member"));
                         }
                     }
-                    for hash in value.flows().as_slice() {
+                    for hash in value.flows() {
                         if !matches!(self.read(*hash), Ok(Object::InteractionFlow(_))) {
                             errors.push(format!("{qname}.flows: non-flow member"));
                         }
@@ -7326,7 +7326,7 @@ impl Repository {
                             ));
                         }
                     }
-                    for hash in value.top_level().as_slice() {
+                    for hash in value.top_level() {
                         match self.read(*hash) {
                             Ok(Object::InteractionElement(element)) => {
                                 let kind = element.kind();
@@ -7475,14 +7475,14 @@ impl Repository {
                     );
                     self.check_interaction_children(
                         &qname,
-                        value.children().as_slice(),
+                        value.children(),
                         allow_panel,
                         &mut errors,
                     );
                     if value.display_name().trim().is_empty() {
                         errors.push(format!("{qname}.display_name: must not be empty"));
                     }
-                    if !kind.is_container() && !value.children().as_slice().is_empty() {
+                    if !kind.is_container() && !value.children().is_empty() {
                         errors.push(format!(
                             "{qname}.children: non-container kind must not have children"
                         ));
@@ -7516,7 +7516,7 @@ impl Repository {
                             if matches!(self.read(hash), Ok(Object::RequirementFunction(_))) => {}
                         _ => errors.push(format!("{qname}.function: not a RequirementFunction")),
                     }
-                    if value.elements().as_slice().is_empty() {
+                    if value.elements().is_empty() {
                         errors.push(format!("{qname}.elements: must not be empty"));
                     }
                     if value.description().trim().is_empty() {
@@ -7531,7 +7531,7 @@ impl Repository {
                     let flow_system = requirement_system_of(&function)
                         .and_then(|system| systems_by_requirement.get(&system).cloned());
                     let mut element_systems: Vec<String> = Vec::new();
-                    for hash in value.elements().as_slice() {
+                    for hash in value.elements() {
                         match self.read(*hash) {
                             Ok(Object::InteractionElement(element)) => {
                                 // The Flow and the elements it names are one design: an

@@ -1,5 +1,6 @@
 use crate::hash::GitCommit;
-use crate::refs::{ObjectRef, ObjectRefList, StringRef, StringRefList};
+use crate::hash::{ObjectHash, SymbolHash};
+use crate::refs::{ObjectRef, StringRef};
 use crate::source::{SourcePath, SourceSpan};
 
 use super::*;
@@ -140,8 +141,8 @@ impl TechnicalModule {
     pub fn members(&self) -> ObjectRef {
         ObjectRef(self.members)
     }
-    pub fn dependencies(&self) -> StringRefList {
-        StringRefList(self.dependencies.clone())
+    pub fn dependencies(&self) -> &[SymbolHash] {
+        &self.dependencies
     }
     pub fn constants(&self) -> ObjectRef {
         ObjectRef(self.constants)
@@ -194,8 +195,8 @@ impl TechnicalLayer {
     pub fn members(&self) -> ObjectRef {
         ObjectRef(self.members)
     }
-    pub fn dependencies(&self) -> StringRefList {
-        StringRefList(self.dependencies.clone())
+    pub fn dependencies(&self) -> &[SymbolHash] {
+        &self.dependencies
     }
     pub fn position(&self) -> ObjectRef {
         ObjectRef(self.position)
@@ -296,17 +297,17 @@ impl TechnicalClass {
     pub fn superclass(&self) -> StringRef {
         StringRef(self.superclass)
     }
-    pub fn interfaces(&self) -> StringRefList {
-        StringRefList(self.interfaces.clone())
+    pub fn interfaces(&self) -> &[SymbolHash] {
+        &self.interfaces
     }
-    pub fn mixins(&self) -> StringRefList {
-        StringRefList(self.mixins.clone())
+    pub fn mixins(&self) -> &[SymbolHash] {
+        &self.mixins
     }
-    pub fn explicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.explicit_dependencies.clone())
+    pub fn explicit_dependencies(&self) -> &[SymbolHash] {
+        &self.explicit_dependencies
     }
-    pub fn implicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.implicit_dependencies.clone())
+    pub fn implicit_dependencies(&self) -> &[SymbolHash] {
+        &self.implicit_dependencies
     }
     pub fn method(&self) -> ObjectRef {
         ObjectRef(self.method)
@@ -380,8 +381,8 @@ impl TechnicalStruct {
     pub fn source(&self) -> SourceSpan {
         self.source
     }
-    pub fn dependencies(&self) -> StringRefList {
-        StringRefList(self.dependencies.clone())
+    pub fn dependencies(&self) -> &[SymbolHash] {
+        &self.dependencies
     }
     pub fn method(&self) -> ObjectRef {
         ObjectRef(self.method)
@@ -425,8 +426,8 @@ impl TechnicalEnum {
     pub fn source(&self) -> SourceSpan {
         self.source
     }
-    pub fn dependencies(&self) -> StringRefList {
-        StringRefList(self.dependencies.clone())
+    pub fn dependencies(&self) -> &[SymbolHash] {
+        &self.dependencies
     }
     pub fn values(&self) -> ObjectRef {
         ObjectRef(self.values)
@@ -461,8 +462,8 @@ impl TechnicalInterface {
     pub fn extends(&self) -> StringRef {
         StringRef(self.extends)
     }
-    pub fn dependencies(&self) -> StringRefList {
-        StringRefList(self.dependencies.clone())
+    pub fn dependencies(&self) -> &[SymbolHash] {
+        &self.dependencies
     }
     pub fn methods(&self) -> ObjectRef {
         ObjectRef(self.methods)
@@ -521,11 +522,11 @@ impl TechnicalMethod {
     pub fn overrides(&self) -> StringRef {
         StringRef(self.overrides)
     }
-    pub fn explicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.explicit_dependencies.clone())
+    pub fn explicit_dependencies(&self) -> &[SymbolHash] {
+        &self.explicit_dependencies
     }
-    pub fn implicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.implicit_dependencies.clone())
+    pub fn implicit_dependencies(&self) -> &[SymbolHash] {
+        &self.implicit_dependencies
     }
     pub fn position(&self) -> ObjectRef {
         ObjectRef(self.position)
@@ -569,11 +570,11 @@ impl TechnicalFunction {
     pub fn is_async(&self) -> bool {
         self.is_async
     }
-    pub fn explicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.explicit_dependencies.clone())
+    pub fn explicit_dependencies(&self) -> &[SymbolHash] {
+        &self.explicit_dependencies
     }
-    pub fn implicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.implicit_dependencies.clone())
+    pub fn implicit_dependencies(&self) -> &[SymbolHash] {
+        &self.implicit_dependencies
     }
     pub fn position(&self) -> ObjectRef {
         ObjectRef(self.position)
@@ -614,23 +615,23 @@ impl TechnicalMixin {
     pub fn source(&self) -> SourceSpan {
         self.source
     }
-    pub fn on(&self) -> StringRefList {
-        StringRefList(self.on.clone())
+    pub fn on(&self) -> &[SymbolHash] {
+        &self.on
     }
     pub fn superclass(&self) -> StringRef {
         StringRef(self.superclass)
     }
-    pub fn interfaces(&self) -> StringRefList {
-        StringRefList(self.interfaces.clone())
+    pub fn interfaces(&self) -> &[SymbolHash] {
+        &self.interfaces
     }
-    pub fn mixins(&self) -> StringRefList {
-        StringRefList(self.mixins.clone())
+    pub fn mixins(&self) -> &[SymbolHash] {
+        &self.mixins
     }
-    pub fn explicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.explicit_dependencies.clone())
+    pub fn explicit_dependencies(&self) -> &[SymbolHash] {
+        &self.explicit_dependencies
     }
-    pub fn implicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.implicit_dependencies.clone())
+    pub fn implicit_dependencies(&self) -> &[SymbolHash] {
+        &self.implicit_dependencies
     }
     pub fn methods(&self) -> ObjectRef {
         ObjectRef(self.methods)
@@ -677,11 +678,11 @@ impl TechnicalPart {
     pub fn source(&self) -> SourceSpan {
         self.source
     }
-    pub fn explicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.explicit_dependencies.clone())
+    pub fn explicit_dependencies(&self) -> &[SymbolHash] {
+        &self.explicit_dependencies
     }
-    pub fn implicit_dependencies(&self) -> StringRefList {
-        StringRefList(self.implicit_dependencies.clone())
+    pub fn implicit_dependencies(&self) -> &[SymbolHash] {
+        &self.implicit_dependencies
     }
     pub fn members(&self) -> ObjectRef {
         ObjectRef(self.members)
@@ -911,8 +912,8 @@ impl ObjectList {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn items(&self) -> ObjectRefList {
-        ObjectRefList(self.items.clone())
+    pub fn items(&self) -> &[ObjectHash] {
+        &self.items
     }
 }
 
@@ -941,8 +942,8 @@ impl DocumentList {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn items(&self) -> ObjectRefList {
-        ObjectRefList(self.items.clone())
+    pub fn items(&self) -> &[ObjectHash] {
+        &self.items
     }
 }
 
@@ -956,8 +957,8 @@ impl DocumentParagraphList {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn items(&self) -> ObjectRefList {
-        ObjectRefList(self.items.clone())
+    pub fn items(&self) -> &[ObjectHash] {
+        &self.items
     }
 }
 
@@ -1094,8 +1095,8 @@ impl RequirementUser {
     pub fn priority(&self) -> u8 {
         self.priority
     }
-    pub fn stories(&self) -> StringRefList {
-        StringRefList(self.stories.clone())
+    pub fn stories(&self) -> &[SymbolHash] {
+        &self.stories
     }
 }
 
@@ -1115,8 +1116,8 @@ impl RequirementStory {
     pub fn protagonist(&self) -> StringRef {
         StringRef(self.protagonist)
     }
-    pub fn supporters(&self) -> StringRefList {
-        StringRefList(self.supporters.clone())
+    pub fn supporters(&self) -> &[SymbolHash] {
+        &self.supporters
     }
     pub fn preconditions(&self) -> &[String] {
         &self.preconditions
@@ -1127,8 +1128,8 @@ impl RequirementStory {
     pub fn narrative(&self) -> ObjectRef {
         ObjectRef(self.narrative)
     }
-    pub fn functions(&self) -> StringRefList {
-        StringRefList(self.functions.clone())
+    pub fn functions(&self) -> &[SymbolHash] {
+        &self.functions
     }
     pub fn requirement(&self) -> &[String] {
         &self.requirement
@@ -1157,8 +1158,8 @@ impl RequirementSystem {
     pub fn app_form(&self) -> ObjectRef {
         ObjectRef(self.app_form)
     }
-    pub fn users(&self) -> StringRefList {
-        StringRefList(self.users.clone())
+    pub fn users(&self) -> &[SymbolHash] {
+        &self.users
     }
 }
 
@@ -1244,8 +1245,8 @@ impl InteractionSystemRoot {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn systems(&self) -> ObjectRefList {
-        ObjectRefList(self.systems.clone())
+    pub fn systems(&self) -> &[ObjectHash] {
+        &self.systems
     }
 }
 
@@ -1259,11 +1260,11 @@ impl InteractionFlowRoot {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn directories(&self) -> ObjectRefList {
-        ObjectRefList(self.directories.clone())
+    pub fn directories(&self) -> &[ObjectHash] {
+        &self.directories
     }
-    pub fn flows(&self) -> ObjectRefList {
-        ObjectRefList(self.flows.clone())
+    pub fn flows(&self) -> &[ObjectHash] {
+        &self.flows
     }
 }
 
@@ -1277,11 +1278,11 @@ impl InteractionFlowDirectory {
     pub fn parent(&self) -> StringRef {
         StringRef(self.parent)
     }
-    pub fn directories(&self) -> ObjectRefList {
-        ObjectRefList(self.directories.clone())
+    pub fn directories(&self) -> &[ObjectHash] {
+        &self.directories
     }
-    pub fn flows(&self) -> ObjectRefList {
-        ObjectRefList(self.flows.clone())
+    pub fn flows(&self) -> &[ObjectHash] {
+        &self.flows
     }
 }
 
@@ -1301,8 +1302,8 @@ impl InteractionSystem {
     pub fn medium(&self) -> u8 {
         self.medium
     }
-    pub fn top_level(&self) -> ObjectRefList {
-        ObjectRefList(self.top_level.clone())
+    pub fn top_level(&self) -> &[ObjectHash] {
+        &self.top_level
     }
     pub fn entry(&self) -> StringRef {
         StringRef(self.entry)
@@ -1334,8 +1335,8 @@ impl InteractionElement {
     pub fn notes(&self) -> &[String] {
         &self.common.notes
     }
-    pub fn children(&self) -> ObjectRefList {
-        ObjectRefList(self.common.children.clone())
+    pub fn children(&self) -> &[ObjectHash] {
+        &self.common.children
     }
     pub fn ui_mockups(&self) -> &TopicList {
         &self.common.ui_mockups
@@ -1361,8 +1362,8 @@ impl InteractionFlow {
     pub fn function(&self) -> StringRef {
         StringRef(self.function)
     }
-    pub fn elements(&self) -> ObjectRefList {
-        ObjectRefList(self.elements.clone())
+    pub fn elements(&self) -> &[ObjectHash] {
+        &self.elements
     }
     pub fn description(&self) -> &str {
         &self.description

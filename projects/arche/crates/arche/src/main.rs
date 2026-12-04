@@ -1599,7 +1599,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::TechnicalModule(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("members: {}", optional_symbol(repo, value.members())?);
-            print_symbol_list(repo, "dependencies", &value.dependencies())?;
+            print_symbol_list(repo, "dependencies", value.dependencies())?;
             println!("constants: {}", optional_symbol(repo, value.constants())?);
             println!("variables: {}", optional_symbol(repo, value.variables())?);
             print_design_fields(
@@ -1677,7 +1677,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::TechnicalLayer(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("members: {}", optional_symbol(repo, value.members())?);
-            print_symbol_list(repo, "dependencies", &value.dependencies())?;
+            print_symbol_list(repo, "dependencies", value.dependencies())?;
             print_design_fields(
                 repo,
                 &[(
@@ -1707,18 +1707,10 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("superclass: {}", optional_symbol(repo, value.superclass())?);
-            print_symbol_list(repo, "interfaces", &value.interfaces())?;
-            print_symbol_list(repo, "mixins", &value.mixins())?;
-            print_symbol_list(
-                repo,
-                "explicit_dependencies",
-                &value.explicit_dependencies(),
-            )?;
-            print_symbol_list(
-                repo,
-                "implicit_dependencies",
-                &value.implicit_dependencies(),
-            )?;
+            print_symbol_list(repo, "interfaces", value.interfaces())?;
+            print_symbol_list(repo, "mixins", value.mixins())?;
+            print_symbol_list(repo, "explicit_dependencies", value.explicit_dependencies())?;
+            print_symbol_list(repo, "implicit_dependencies", value.implicit_dependencies())?;
             println!("method: {}", optional_symbol(repo, value.method())?);
             println!("types: {}", optional_symbol(repo, value.types())?);
             println!("parts: {}", optional_symbol(repo, value.parts())?);
@@ -1779,7 +1771,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("file: {}", optional_symbol(repo, value.file())?);
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
-            print_symbol_list(repo, "dependencies", &value.dependencies())?;
+            print_symbol_list(repo, "dependencies", value.dependencies())?;
             println!("method: {}", optional_symbol(repo, value.method())?);
             println!("types: {}", optional_symbol(repo, value.types())?);
             println!("constants: {}", optional_symbol(repo, value.constants())?);
@@ -1804,7 +1796,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("file: {}", optional_symbol(repo, value.file())?);
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
-            print_symbol_list(repo, "dependencies", &value.dependencies())?;
+            print_symbol_list(repo, "dependencies", value.dependencies())?;
             println!("values: {}", optional_symbol(repo, value.values())?);
             print_design_fields(
                 repo,
@@ -1821,7 +1813,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("extends: {}", optional_symbol(repo, value.extends())?);
-            print_symbol_list(repo, "dependencies", &value.dependencies())?;
+            print_symbol_list(repo, "dependencies", value.dependencies())?;
             println!("methods: {}", optional_symbol(repo, value.methods())?);
             print_design_fields(
                 repo,
@@ -1871,16 +1863,8 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("is_abstract: {}", value.is_abstract());
             println!("is_const: {}", value.is_const());
             println!("overrides: {}", optional_symbol(repo, value.overrides())?);
-            print_symbol_list(
-                repo,
-                "explicit_dependencies",
-                &value.explicit_dependencies(),
-            )?;
-            print_symbol_list(
-                repo,
-                "implicit_dependencies",
-                &value.implicit_dependencies(),
-            )?;
+            print_symbol_list(repo, "explicit_dependencies", value.explicit_dependencies())?;
+            print_symbol_list(repo, "implicit_dependencies", value.implicit_dependencies())?;
             println!("arguments: {}", optional_symbol(repo, value.arguments())?);
             println!(
                 "return_value: {}",
@@ -1910,16 +1894,8 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
             println!("is_async: {}", value.is_async());
-            print_symbol_list(
-                repo,
-                "explicit_dependencies",
-                &value.explicit_dependencies(),
-            )?;
-            print_symbol_list(
-                repo,
-                "implicit_dependencies",
-                &value.implicit_dependencies(),
-            )?;
+            print_symbol_list(repo, "explicit_dependencies", value.explicit_dependencies())?;
+            print_symbol_list(repo, "implicit_dependencies", value.implicit_dependencies())?;
             println!("arguments: {}", optional_symbol(repo, value.arguments())?);
             println!(
                 "return_value: {}",
@@ -1949,20 +1925,12 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("file: {}", optional_symbol(repo, value.file())?);
             println!("module: {}", optional_symbol(repo, value.module())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
-            print_symbol_list(repo, "on", &value.on())?;
+            print_symbol_list(repo, "on", value.on())?;
             println!("superclass: {}", optional_symbol(repo, value.superclass())?);
-            print_symbol_list(repo, "interfaces", &value.interfaces())?;
-            print_symbol_list(repo, "mixins", &value.mixins())?;
-            print_symbol_list(
-                repo,
-                "explicit_dependencies",
-                &value.explicit_dependencies(),
-            )?;
-            print_symbol_list(
-                repo,
-                "implicit_dependencies",
-                &value.implicit_dependencies(),
-            )?;
+            print_symbol_list(repo, "interfaces", value.interfaces())?;
+            print_symbol_list(repo, "mixins", value.mixins())?;
+            print_symbol_list(repo, "explicit_dependencies", value.explicit_dependencies())?;
+            print_symbol_list(repo, "implicit_dependencies", value.implicit_dependencies())?;
             println!("methods: {}", optional_symbol(repo, value.methods())?);
             println!("types: {}", optional_symbol(repo, value.types())?);
             print_design_fields(
@@ -2008,16 +1976,8 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::TechnicalPart(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("source: {}", optional_symbol(repo, value.source())?);
-            print_symbol_list(
-                repo,
-                "explicit_dependencies",
-                &value.explicit_dependencies(),
-            )?;
-            print_symbol_list(
-                repo,
-                "implicit_dependencies",
-                &value.implicit_dependencies(),
-            )?;
+            print_symbol_list(repo, "explicit_dependencies", value.explicit_dependencies())?;
+            print_symbol_list(repo, "implicit_dependencies", value.implicit_dependencies())?;
             println!("members: {}", optional_symbol(repo, value.members())?);
             println!("methods: {}", optional_symbol(repo, value.methods())?);
             println!("types: {}", optional_symbol(repo, value.types())?);
@@ -2044,7 +2004,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 ],
             )?;
             println!("priority: {}", priority_display(value.priority()));
-            print_symbol_list(repo, "stories", &value.stories())?;
+            print_symbol_list(repo, "stories", value.stories())?;
         }
         Object::RequirementStory(value) => {
             println!("display_name: {}", value.display_name());
@@ -2052,7 +2012,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 "protagonist: {}",
                 optional_symbol(repo, value.protagonist())?
             );
-            print_symbol_list(repo, "supporters", &value.supporters())?;
+            print_symbol_list(repo, "supporters", value.supporters())?;
             print_design_fields(
                 repo,
                 &[(
@@ -2068,7 +2028,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                     arche_core::repo::DocFieldValue::Ref(value.narrative().get()),
                 )],
             )?;
-            print_symbol_list(repo, "functions", &value.functions())?;
+            print_symbol_list(repo, "functions", value.functions())?;
             print_design_fields(
                 repo,
                 &[(
@@ -2080,7 +2040,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::RequirementSystem(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("display_name: {}", value.display_name());
-            print_symbol_list(repo, "users", &value.users())?;
+            print_symbol_list(repo, "users", value.users())?;
             print_design_fields(
                 repo,
                 &[
@@ -2141,7 +2101,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         Object::ObjectList(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("items: {}", value.items().len());
-            for item in &value.items() {
+            for item in value.items() {
                 println!("  - {}", repo.resolve(repo.read(*item)?.qname())?);
             }
         }
@@ -2291,17 +2251,17 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
         }
         Object::InteractionSystemRoot(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            print_object_list(repo, "systems", &value.systems())?;
+            print_object_list(repo, "systems", value.systems())?;
         }
         Object::InteractionFlowRoot(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            print_object_list(repo, "directories", &value.directories())?;
-            print_object_list(repo, "flows", &value.flows())?;
+            print_object_list(repo, "directories", value.directories())?;
+            print_object_list(repo, "flows", value.flows())?;
         }
         Object::InteractionFlowDirectory(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
-            print_object_list(repo, "directories", &value.directories())?;
-            print_object_list(repo, "flows", &value.flows())?;
+            print_object_list(repo, "directories", value.directories())?;
+            print_object_list(repo, "flows", value.flows())?;
         }
         Object::InteractionSystem(value) => {
             println!("parent: {}", repo.resolve(value.parent())?);
@@ -2310,7 +2270,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 repo.resolve(value.requirement_system())?
             );
             println!("medium: {}", value.medium());
-            print_object_list(repo, "top_level", &value.top_level())?;
+            print_object_list(repo, "top_level", value.top_level())?;
             println!("entry: {}", optional_symbol(repo, value.entry())?);
         }
         Object::InteractionElement(value) => {
@@ -2318,7 +2278,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("display_name: {}", value.display_name());
             println!("position: {}", value.position());
             print_strings("notes", value.notes());
-            print_object_list(repo, "children", &value.children())?;
+            print_object_list(repo, "children", value.children())?;
             for (index, topic) in value.ui_mockups().items().iter().enumerate() {
                 let image = topic
                     .image()
@@ -2335,7 +2295,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             }
             println!("parent: {}", repo.resolve(value.parent())?);
             println!("function: {}", repo.resolve(value.function())?);
-            print_object_list(repo, "elements", &value.elements())?;
+            print_object_list(repo, "elements", value.elements())?;
             println!("description: {}", value.description());
         }
         _ => {}
@@ -4946,10 +4906,9 @@ fn optional_symbol<T: PrintableRef>(repo: &Repository, value: T) -> Result<Strin
 fn print_symbol_list(
     repo: &Repository,
     label: &str,
-    values: &arche_core::StringRefList,
+    values: &[arche_core::SymbolHash],
 ) -> Result<()> {
     let values = values
-        .as_slice()
         .iter()
         .map(|value| repo.resolve(*value))
         .collect::<Result<Vec<_>>>()?
@@ -4961,10 +4920,9 @@ fn print_symbol_list(
 fn print_object_list(
     repo: &Repository,
     label: &str,
-    values: &arche_core::ObjectRefList,
+    values: &[arche_core::ObjectHash],
 ) -> Result<()> {
     let values = values
-        .as_slice()
         .iter()
         .map(|value| repo.resolve(repo.read(*value)?.qname()))
         .collect::<Result<Vec<_>>>()?

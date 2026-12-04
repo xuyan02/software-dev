@@ -842,6 +842,73 @@ pub fn single_pack_remote(name: String, pack: Vec<u8>) -> SocketAddr {
     address
 }
 
+/// A remote whose record listing is answered one page at a time: `page` is asked for
+/// the body of the page that starts after the cursor the request named (`""` for the
+/// first page), and `records` maps a name a page lists to the bytes served for it.
+///
+/// The paging decision a fetch makes - which page it reads next, and whether it ever
+/// stops - is the subject of the tests that use this, so the page bodies are theirs
+/// while reading a request and writing an answer stay here.
+pub fn paged_remote<F>(records: BTreeMap<String, Vec<u8>>, page: F) -> SocketAddr
+where
+    F: Fn(&str) -> String + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let page = Arc::new(page);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let records = records.clone();
+            let page = Arc::clone(&page);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                // A listing request carries the page cursor in its query, so
+                // the route is what is matched and the query what is read.
+                let route = path.split('?').next().unwrap_or_default();
+                let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+                let cursor = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("after="))
+                    .unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/files") {
+                    ("200 OK", page(cursor).into_bytes())
+                } else if let Some((_, name)) = route.split_once("/files/") {
+                    match records.get(name) {
+                        Some(served) => ("200 OK", served.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else if route.ends_with("/refs") {
+                    ("200 OK", Vec::new())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    address
+}
+
 /// A remote that answers one listing, serves `served` for every record it is asked
 /// for, and counts the records it was asked for.
 pub fn counting_remote(listing: String, served: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {

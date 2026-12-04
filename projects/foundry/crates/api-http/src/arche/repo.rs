@@ -344,7 +344,7 @@ fn children(repo: &Repository, commit: &Commit) -> Result<ChildIndex, String> {
         let Object::ObjectList(list) = object else {
             continue;
         };
-        for item in &list.items() {
+        for item in list.items() {
             if let Some(item_qname) = by_hash.get(item)
                 && by_qname.contains(item_qname)
             {
@@ -1271,7 +1271,7 @@ fn render_block(
             out.push_str("\n\n");
         }
         Object::DocumentList(value) => {
-            for hash in value.items().as_slice() {
+            for hash in value.items() {
                 let item = repo.read(*hash).map_err(|error| error.to_string())?;
                 match item {
                     Object::DocumentText(text) => {
@@ -1289,7 +1289,7 @@ fn render_block(
             out.push('\n');
         }
         Object::DocumentParagraphList(value) => {
-            for hash in value.items().as_slice() {
+            for hash in value.items() {
                 let item = repo.read(*hash).map_err(|error| error.to_string())?;
                 render_block(repo, &item, level + 1, out)?;
             }

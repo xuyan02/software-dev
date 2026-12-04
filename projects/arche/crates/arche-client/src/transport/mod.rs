@@ -447,3 +447,106 @@ pub(crate) fn is_http(url: &str) -> bool {
 pub(crate) fn is_ssh(url: &str) -> bool {
     url.starts_with("ssh://")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A branch name is a query value, and `&`, `=`, `#` and `%` are legal in one
+    /// while meaning something else in a URL: concatenated into the request, `a&b`
+    /// asks about the branch `a`, `feat#x` sends `branch=feat` and drops `after=`,
+    /// and `100%` is not even a valid encoding. The name therefore crosses the wire
+    /// encoded, and the cursor - a record name the remote itself listed - as it
+    /// came.
+    #[test]
+    fn a_branch_name_that_holds_a_query_character_crosses_the_wire_encoded() {
+        assert_eq!(
+            listing_path("http://host/project", Some("a&b"), Some("objects/aa/bb/cc")),
+            "http://host/project/files?branch=a%26b&after=objects/aa/bb/cc",
+            "a branch name was concatenated into the query"
+        );
+        assert_eq!(
+            listing_path("http://host/project", Some("feat#x"), None),
+            "http://host/project/files?branch=feat%23x&after=",
+            "a branch name was sent as a fragment"
+        );
+        assert_eq!(
+            listing_path("http://host/project", None, None),
+            "http://host/project/files?after="
+        );
+    }
+
+    /// The remote names where a page ends, so the transfer checks that the place
+    /// actually moved: a page whose cursor does not go past the one it was asked
+    /// with would ask for itself again, for ever.
+    #[test]
+    fn a_listing_cursor_that_does_not_move_is_refused() {
+        let first = "objects/ab/cd/one".to_owned();
+        assert_eq!(
+            next_listing_cursor(None, Some(first.clone())).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            next_listing_cursor(
+                Some("objects/ab/cd/one"),
+                Some("objects/ab/cd/two".to_owned())
+            )
+            .unwrap(),
+            Some("objects/ab/cd/two".to_owned())
+        );
+        assert_eq!(
+            next_listing_cursor(Some("objects/ab/cd/one"), None).unwrap(),
+            None
+        );
+
+        let error = next_listing_cursor(Some("objects/ab/cd/one"), Some(first))
+            .expect_err("a cursor that did not move was followed");
+        assert!(format!("{error:#}").contains("not past"), "{error:#}");
+        let error = next_listing_cursor(
+            Some("objects/ab/cd/two"),
+            Some("objects/ab/cd/one".to_owned()),
+        )
+        .expect_err("a cursor that moved backwards was followed");
+        assert!(format!("{error:#}").contains("not past"), "{error:#}");
+    }
+
+    /// A peer that keeps answering "there is more" must not decide how long the
+    /// transfer runs: the pages of one listing have a budget, and running out of it
+    /// fails the transfer instead of ending it early.
+    #[test]
+    fn a_listing_that_does_not_end_runs_out_of_pages() {
+        let mut pages = 0;
+        for _ in 0..MAX_LISTING_PAGES {
+            count_listing_page(&mut pages).unwrap();
+        }
+        let error = count_listing_page(&mut pages).expect_err("a listing that never ended");
+        assert!(format!("{error:#}").contains("did not end"), "{error:#}");
+    }
+
+    /// A page names the names after the cursor it was asked with, so a name at or
+    /// before that cursor is one the transfer has already passed - fetched, or
+    /// found it has - and a page that lists such names again cannot make it fetch
+    /// them a second time.
+    #[test]
+    fn a_name_the_transfer_has_passed_is_not_queued_again() {
+        let mut pending = VecDeque::new();
+        let mut seen = HashSet::new();
+        extend_pending(
+            &mut pending,
+            &mut seen,
+            [
+                "objects/aa/one",
+                "objects/bb/two",
+                "objects/cc/three",
+                "objects/cc/three",
+            ],
+            Some("objects/bb/two"),
+        )
+        .unwrap();
+        assert_eq!(
+            pending.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["objects/cc/three"],
+            "a name the transfer had passed was queued, or a name of the page twice"
+        );
+    }
+}

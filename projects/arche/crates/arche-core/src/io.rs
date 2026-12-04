@@ -192,12 +192,12 @@ fn collect_legacy_texts(
     match Object::load(store, hash)? {
         Object::DocumentText(value) => values.push(value.content().to_owned()),
         Object::DocumentList(value) => {
-            for item in value.items().as_slice() {
+            for item in value.items() {
                 collect_legacy_texts(store, *item, values, depth + 1)?;
             }
         }
         Object::DocumentParagraphList(value) => {
-            for item in value.items().as_slice() {
+            for item in value.items() {
                 collect_legacy_texts(store, *item, values, depth + 1)?;
             }
         }
@@ -246,7 +246,7 @@ fn legacy_topic_body(
     let mut image = None;
     if !hash.is_zero() {
         if let Object::DocumentParagraphList(value) = Object::load(store, hash)? {
-            for item in value.items().as_slice() {
+            for item in value.items() {
                 match Object::load(store, *item)? {
                     Object::DocumentImage(_) if image.is_none() => image = Some(*item),
                     Object::DocumentImage(_) => {}
@@ -271,7 +271,7 @@ fn collect_legacy_topics(
     }
     match Object::load(store, hash)? {
         Object::DocumentParagraphList(value) => {
-            for item in value.items().as_slice() {
+            for item in value.items() {
                 collect_legacy_topics(store, *item, topics, depth + 1)?;
             }
         }
@@ -292,7 +292,7 @@ fn collect_legacy_topics(
             hash,
         )),
         Object::DocumentList(value) => {
-            for item in value.items().as_slice() {
+            for item in value.items() {
                 collect_legacy_topics(store, *item, topics, depth + 1)?;
             }
         }
@@ -3389,13 +3389,6 @@ fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
     Ok(values)
 }
 
-fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
-    object.u32(crate::codec::record_count(values.len()));
-    for value in values {
-        object.text(value);
-    }
-}
-
 impl ObjectCodec for InteractionElement {
     fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         match input.version() {
@@ -3449,7 +3442,7 @@ impl InteractionElement {
         object.symbol(self.common.parent);
         object.text(&self.common.display_name);
         object.text(&self.common.position);
-        hash_texts(&mut object, &self.common.notes);
+        object.texts(&self.common.notes);
         object.objects(&self.common.children);
         if version >= 3 {
             object.topics(&self.common.ui_mockups);

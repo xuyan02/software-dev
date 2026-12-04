@@ -1255,3 +1255,154 @@ use crate::transport::listed_tip;
 use crate::transport::next_listing_cursor;
 use crate::transport::retry_while_busy;
 use crate::transport::ssh::ssh_fetch;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arche_core::Hash32;
+
+    /// What a pull decides before it reads a listing is only whether the remote has
+    /// the branch at all; everything else - which of its records are here - is
+    /// answered by walking that branch's listing (`Repository::branch_record_listing`
+    /// names every commit of the chain and every object of their snapshots), one stat
+    /// per name, asking only for what is missing. A judgement taken before the
+    /// listing cannot answer for that set: walking the history instead decodes every
+    /// commit and looks up every entry of every snapshot, entries repeated across
+    /// commits included, on every pull.
+    #[test]
+    fn a_branch_the_remote_does_not_name_has_nothing_to_carry() {
+        let head = CommitHash(Hash32::sha256(b"a tip the remote lists"));
+        let refs = vec![("main".to_owned(), head)];
+        assert!(branch_named_by_the_remote(Some("main"), &refs));
+        assert!(
+            !branch_named_by_the_remote(Some("feature"), &refs),
+            "a branch the remote does not name was given a listing to read"
+        );
+        assert!(
+            branch_named_by_the_remote(None, &refs),
+            "a transfer that asked for every record was told there is nothing to carry"
+        );
+    }
+
+    /// A branch-scoped listing is one listing only while the branch it is computed
+    /// from stays put, and a ref is pointed only at a tip the listing it was read
+    /// against names. The first is a branch's own tip and never another branch's; the
+    /// second is what keeps a branch that moved under a walk - or a walk of every
+    /// record, which is computed from the record trees and not from the refs - from
+    /// being pointed at a tip whose records may have been listed by no page.
+    #[test]
+    fn a_listing_is_the_one_it_was_computed_from() {
+        let first = CommitHash(Hash32::sha256(b"the tip the pages started from"));
+        let second = CommitHash(Hash32::sha256(b"the tip the branch was rewritten to"));
+        let before = vec![("main".to_owned(), first), ("other".to_owned(), first)];
+        assert!(!listing_branch_moved("main", &before, &before));
+        assert_eq!(listed_tip(&before, "main"), Some(first));
+
+        let mut tip_moved = before.clone();
+        tip_moved[0].1 = second;
+        assert!(
+            listing_branch_moved("main", &before, &tip_moved),
+            "a branch listing whose tip moved was read as the same listing"
+        );
+        assert!(
+            listed_tip(&tip_moved, "main") != Some(first),
+            "a tip that moved was read as the tip the pages were computed under"
+        );
+
+        let mut other_moved = before.clone();
+        other_moved[1].1 = second;
+        assert!(
+            !listing_branch_moved("main", &before, &other_moved),
+            "a branch-scoped walk was restarted because another branch moved"
+        );
+        assert_eq!(
+            listed_tip(&other_moved, "main"),
+            Some(first),
+            "a branch whose own tip stayed put was not pointed because another moved"
+        );
+
+        let branch_gone = vec![("main".to_owned(), first)];
+        assert!(
+            listing_branch_moved("other", &before, &branch_gone),
+            "a branch the listing no longer names was read as unchanged"
+        );
+        assert_eq!(
+            listed_tip(&branch_gone, "other"),
+            None,
+            "a branch the listing does not name was pointed from another branch's tip"
+        );
+    }
+
+    /// A listing taken again after a collection pass names the records the earlier
+    /// walk already staged. Which ones is read from the staging area itself, one stat
+    /// per name: holding their names would make the transfer hold every name it
+    /// carried - the whole repository for a `clone` - which is what the paged listing
+    /// exists to avoid.
+    #[test]
+    fn a_record_this_transfer_staged_is_not_asked_for_again() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let staging = FetchStaging::new(&repo).unwrap();
+        let relative = format!("symbols/ab/{}", "ab".repeat(32));
+        assert!(!staging.holds(&relative).unwrap(), "nothing was staged yet");
+        staging.stage(&relative, b"a staged record").unwrap();
+        assert!(
+            staging.holds(&relative).unwrap(),
+            "a record this transfer staged was asked for again"
+        );
+        assert!(!staging.holds("symbols/cd/cd").unwrap());
+        assert!(
+            !staging.holds("../config").unwrap(),
+            "a name outside the record trees was answered as staged"
+        );
+    }
+
+    /// A branch the remote deleted - Foundry deletes one after every merge - used to
+    /// leave `refs/remotes/origin/<branch>` behind, and that ref is the value a push
+    /// sends as the one the remote branch must still have: every later push of the
+    /// branch failed with "ref changed", and the `arche pull` that error asks for
+    /// touched nothing, because a pull only moves the refs its listing names. What the
+    /// listing no longer names goes with the branch.
+    #[test]
+    fn a_branch_the_remote_no_longer_lists_loses_its_remote_tracking_ref() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        repo.set_ref("refs/remotes/origin/merged", head).unwrap();
+        repo.set_ref("refs/remotes/origin/main", head).unwrap();
+
+        let staging = FetchStaging::new(&repo).unwrap();
+        // The listing is applied under the lock it is read under; a test takes it the
+        // same way the transfer does.
+        let remotes = repo.lock_remote_refs().unwrap();
+        let stale = staging
+            .publish_and_point_at(
+                &remotes,
+                &[("main".to_owned(), head)],
+                &[("main".to_owned(), head)],
+                None,
+                true,
+            )
+            .unwrap();
+        drop(staging);
+
+        assert!(
+            stale.is_empty(),
+            "a branch whose listing was read against its own tip was left behind: {stale:?}"
+        );
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/merged").unwrap(),
+            None,
+            "a branch the remote no longer has kept its remote-tracking ref"
+        );
+        assert_eq!(
+            repo.ref_hash("refs/remotes/origin/main").unwrap(),
+            Some(head),
+            "a branch the remote still lists lost its remote-tracking ref"
+        );
+    }
+}

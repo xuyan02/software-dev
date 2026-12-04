@@ -1370,12 +1370,7 @@ fn requirement_story_v2_links_supporters_functions_and_protagonist() {
         panic!("not a story");
     };
     assert_eq!(story.supporters().len(), 1);
-    assert!(
-        !story
-            .supporters()
-            .as_slice()
-            .contains(&story.protagonist().get())
-    );
+    assert!(!story.supporters().contains(&story.protagonist().get()));
     assert_eq!(story.functions().len(), 1);
     assert!(!story.protagonist().is_zero());
     assert!(story.narrative().get() != ObjectHash::ZERO);

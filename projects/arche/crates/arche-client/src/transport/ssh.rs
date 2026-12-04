@@ -534,7 +534,8 @@ fn read_ssh_line(stdout: &mut impl BufRead, limit: usize, what: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ssh_url;
+    use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn an_ssh_url_names_a_host_and_a_path() {
@@ -580,5 +581,130 @@ mod tests {
                 .to_string();
             assert!(error.contains("port"), "{url}: {error}");
         }
+    }
+
+    #[test]
+    fn reads_the_whole_file_list_before_getting_files() {
+        let mut text = String::new();
+        for index in 0..500 {
+            text.push_str(&format!("objects/{index:04}/record\n"));
+        }
+        text.push_str("END\n");
+        let mut reader = Cursor::new(text.into_bytes());
+        let listing = read_ssh_file_list(&mut reader).unwrap();
+        let files = listing.lines().collect::<Vec<_>>();
+        assert_eq!(files.len(), 500);
+        assert_eq!(files.last().unwrap(), &"objects/0499/record");
+    }
+
+    /// A listing line is read through the buffer, so a peer that never sends a
+    /// newline - or names a record with a line of any length - cannot decide how
+    /// much this process allocates for it.
+    #[test]
+    fn a_listing_line_beyond_the_limit_is_refused() {
+        let mut reader = Cursor::new(format!("{}\n", "a".repeat(MAX_LISTED_NAME + 1)).into_bytes());
+        let error = read_ssh_file_list(&mut reader).expect_err("an unbounded line was accepted");
+        assert!(format!("{error:#}").contains("longer than"), "{error:#}");
+    }
+
+    #[test]
+    fn rejects_a_file_list_that_ends_without_end() {
+        let mut reader = Cursor::new(b"objects/0001/record\n".to_vec());
+        assert!(read_ssh_file_list(&mut reader).is_err());
+    }
+
+    /// The line bound and the name count are two limits whose product the other
+    /// end still decides, and the HTTP side bounds the same names by the body that
+    /// brings them. A listing of many short names is refused here for the same
+    /// reason: what is read is held as one listing, then queued, then checked
+    /// against the names already seen.
+    #[test]
+    fn a_listing_beyond_the_byte_budget_is_refused() {
+        let name = format!("objects/ab/cd/{}\n", "ab".repeat(32));
+        let mut text = String::new();
+        while text.len() <= 1024 {
+            text.push_str(&name);
+        }
+        text.push_str("END\n");
+        let mut reader = Cursor::new(text.into_bytes());
+        let error = read_ssh_listing(&mut reader, None, 1024, "ssh fetch file list")
+            .expect_err("a listing larger than its budget was accepted");
+        assert!(format!("{error:#}").contains("larger than"), "{error:#}");
+    }
+
+    /// A listing that fits the budget is read whole, including the first line when
+    /// the caller has already read it.
+    #[test]
+    fn a_listing_within_the_budget_is_read_whole() {
+        let text = "objects/ab/cd/first\nsymbols/ab/cd/second\nEND\n";
+        let mut reader = Cursor::new(text.as_bytes());
+        let mut already = Cursor::new(text.as_bytes());
+        let mut first = String::new();
+        already.read_line(&mut first).unwrap();
+        let listing =
+            read_ssh_listing(&mut reader, None, MAX_LISTING_BODY, "ssh fetch file list").unwrap();
+        assert_eq!(listing.lines().count(), 2);
+        let listing = read_ssh_listing(
+            &mut already,
+            Some(first.trim_end()),
+            MAX_LISTING_BODY,
+            "ssh fetch file list",
+        )
+        .unwrap();
+        assert_eq!(
+            listing, "objects/ab/cd/first\nsymbols/ab/cd/second\n",
+            "the first line the caller read was not part of the listing"
+        );
+    }
+
+    /// A listing command that cannot answer gives one `ERR ...` line and no `END`, and the
+    /// session goes on with the next command: the line is the answer, not a name. A reader
+    /// that took it as a name and went on waiting for `END` would wait for a line the other
+    /// end never sends while that end waits for a command this one still holds the session
+    /// open for - both blocked, with nothing to end either.
+    #[test]
+    fn a_listing_refused_by_the_remote_ends_the_read() {
+        /// An answer that is one refusal line and then nothing more: the other end has not
+        /// closed its side, so the only thing a reader can do wrong here is ask again.
+        struct RefusalThenTheNextCommand(Option<&'static [u8]>);
+
+        impl std::io::Read for RefusalThenTheNextCommand {
+            fn read(&mut self, _bytes: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the reader waited for END after the remote refused the listing")
+            }
+        }
+
+        impl std::io::BufRead for RefusalThenTheNextCommand {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                match self.0 {
+                    Some(line) => Ok(line),
+                    None => {
+                        panic!("the reader waited for END after the remote refused the listing")
+                    }
+                }
+            }
+
+            fn consume(&mut self, amount: usize) {
+                let line = self.0.expect("a consumed line was there to consume");
+                let rest = &line[amount..];
+                self.0 = (!rest.is_empty()).then_some(rest);
+            }
+        }
+
+        let refusal = "ERR the refs of this repository cannot be read\n";
+        let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
+        let error = read_ssh_listing(&mut reader, None, MAX_LISTING_BODY, "ssh fetch refs")
+            .expect_err("a refusal was read as a listing");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot be read"),
+            "the words of the refusal were not reported: {message}"
+        );
+
+        // The same rule for the whole-listing shape the same read serves, and for a page
+        // whose first line the caller had already read.
+        let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
+        let error = read_ssh_file_list(&mut reader).expect_err("a refusal was read as a listing");
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
     }
 }
