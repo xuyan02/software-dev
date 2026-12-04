@@ -71,6 +71,36 @@ impl WorkflowStage {
             .map(|(name, spec)| (name.clone(), spec.var_type))
             .collect()
     }
+
+    /// A stage that declares `retry_to` and offers nothing to do is a workflow's failure
+    /// stage: no role to activate, no operation to send, no transition to evaluate. Entering
+    /// it is what sets the task to [`TaskState::Failed`](crate::TaskState), and the only exits
+    /// from it are the platform commands `retry` and `abandon`.
+    ///
+    /// The shape is the definition's, not the runtime's: `enter_stage` decides "this entry is
+    /// a failure" with it, and the publish check refuses a `retry_to` that points at such a
+    /// stage (retrying into a stage that cannot be advanced would park the task).
+    pub fn is_failure_stage(&self) -> bool {
+        self.retry_to.is_some()
+            && self.operations.is_empty()
+            && self.active_roles.is_empty()
+            && self.transitions.is_empty()
+    }
+
+    /// Whether entering this stage is what puts the task into [`TaskState::Failed`]
+    /// ([`TaskState`]: crate::TaskState): it is a failure stage, or one of its entry effects
+    /// sets the state to `failed`.
+    ///
+    /// `retry` needs this answer before it enters the stage: it runs after a task is already
+    /// `Failed`, so the state after the entry cannot tell "this entry decided the failure"
+    /// apart from "the state it came in with".
+    pub fn fails_on_entry(&self) -> bool {
+        self.is_failure_stage()
+            || self
+                .created
+                .iter()
+                .any(|effect| matches!(effect, CreatedEffect::SetState(TaskState::Failed)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

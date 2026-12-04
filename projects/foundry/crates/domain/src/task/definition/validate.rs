@@ -219,6 +219,33 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
                 format!("retry_to {target:?} is not a declared stage"),
             );
         }
+        // The target of a retry has to be a stage the retried round can advance. A failure
+        // stage is entered *as* the failure (`WorkflowStage::is_failure_stage` → `enter_stage`
+        // sets `TaskState::Failed`), and it has no role, no operation and no transition, so
+        // retrying into it leaves the task `Failed` inside that stage: `retry` then answers
+        // "only a failed task can be retried" nowhere new, no operation can be sent, no event
+        // wakes it, and the round can only be abandoned. `retry` would also have cleared the
+        // `result` of the attempt it just left, and the failure entry already notified the
+        // parent, so the definition cannot be honoured either way. A self-reference
+        // (`{"name": "failed", "active_roles": [], "retry_to": "failed"}`) is the same case.
+        if let Some(target) = &stage.retry_to
+            && let Some(target_stage) = body
+                .stages
+                .iter()
+                .find(|candidate| candidate.name == *target)
+            && target_stage.is_failure_stage()
+        {
+            validation.error(
+                format!("{stage_path}.retry_to"),
+                "retry_to_failure_stage",
+                format!(
+                    "retry_to {target:?} is a failure stage: it declares retry_to and offers \
+                     no operation, active role or transition, so a retry into it would leave \
+                     the task failed in a stage it cannot advance; retry it into the stage the \
+                     failed attempt has to redo"
+                ),
+            );
+        }
         let scripts = validate_stage(
             stage,
             &stage_path,
@@ -704,10 +731,24 @@ fn report_script_issues(issues: Vec<ScriptIssue>, path: String, validation: &mut
 }
 
 fn add_warnings(body: &WorkflowBody, initial: Option<&str>, validation: &mut Validation) {
+    // A stage is entered from three places, and all three are stage references the definition
+    // declares: a transition's `to`, a stage's `reject_to` (a human rejection re-enters it) and
+    // a stage's `retry_to` (a retry re-enters it, `runtime` calls `enter_stage` for both).
+    // Counting only `transitions[].to` reported a stage that is reachable *only* through a
+    // retry or a rejection - the usual shape of a rework stage - as `unreachable_stage`, and
+    // the publish warnings are the only feedback an author gets about a stage being wired up.
     let mut incoming: HashSet<&str> = HashSet::new();
     for stage in &body.stages {
         for transition in &stage.transitions {
             incoming.insert(transition.to.as_str());
+        }
+        for target in [stage.reject_to.as_deref(), stage.retry_to.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if target != ENDED_STAGE {
+                incoming.insert(target);
+            }
         }
     }
 

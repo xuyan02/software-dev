@@ -6,16 +6,21 @@
 
 实现见 `crates/domain/src/issue.rs` 的 `IssueStatus`（7 个状态）与 `IssueStatus::allowed_transitions`。
 
+主路径（只示意最常见的走向，完整边以下面的表与 `allowed_transitions` 为准）：
+
 ```
 Open ──► Pooled ──► InProgress ──► Resolved ──► Closed
-  │         │  ▲         │  │           │
-  │         │  └─────────┘  │           │
-  │         ▼               ▼           │
-  │      Rejected ◄─────────┘           │
-  │         │                           │
-  └──────► Duplicate                    │
-             │                          │
-             └────► Open ◄──── Closed ──┘
+```
+
+主路径之外的边同样存在，重开与退回都在其中（`Rejected`、`Duplicate`、`Closed` 都能重开，
+`Resolved` 能退回 `InProgress`，`Pooled` 能换池或退回 `Open`）：
+
+```
+Open      ──► InProgress / Resolved / Rejected / Duplicate
+Pooled    ──► Pooled（换池）/ Open / Resolved / Rejected / Duplicate
+InProgress──► Pooled / Rejected
+Resolved  ──► InProgress
+Closed / Rejected / Duplicate ──► Open
 ```
 
 | From | To |
@@ -53,6 +58,10 @@ workflow 中的字符串，两者刻意分开：
 | `in_progress` | 当前 stage 正在推进 | 阶段动作发操作；`failed` 进入可重试失败；`abandon`（以 `abandoned` 完成） |
 | `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result`、把声明了 `reset_on_retry` 的进度计数置回初始值，并立刻求值一次 transition）/ `abandon`（以 `abandoned` 完成） |
 | `completed` | 终态；`result` 说明结果（`completed` / `approved` / `abandoned` 等） | — |
+
+`retry` 只对 `failed` 的任务有效，重入的目标必须是一个能推进的 stage：`retry_to` 指向失败 stage（旧版本
+发布的定义可能如此）时，进入的那一次已经判定失败，任务保持 `failed`，不会变成「停在空 stage 的
+`in_progress`」；新定义在发布时就被 `retry_to_failure_stage` 拒绝。
 
 `abandon`（`POST /tasks/{id}/abandon`，控制台「放弃任务」）是卡住的活跃任务的人工出口，所以
 `in_progress` 也能用它离开。完成前仍然要求没有「在跑」的子任务：`pending` / `in_progress` 的子任务

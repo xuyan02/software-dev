@@ -2,7 +2,12 @@
 
 export type RoleKind = 'human' | 'agent';
 
-export type TaskState = 'pending' | 'in_progress' | 'completed';
+/**
+ * Task states. `set_state` in an entry effect accepts everything but `completed` (the server
+ * refuses that one with `set_state_completed`): `failed` marks the entry as this round's
+ * failure, which a maintainer can then `retry` or `abandon`.
+ */
+export type TaskState = 'pending' | 'in_progress' | 'failed' | 'completed';
 
 export type VarType = 'bool' | 'string' | 'int' | 'actor_set';
 

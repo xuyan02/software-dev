@@ -386,10 +386,7 @@ impl<'a> WorkflowContext<'a> {
         // retried" (its `retry_to` was unreachable), the platform-level `failed` operation
         // answered `Unauthorized` (no active actor), and `TaskDispatchState` still said
         // Running - a task stuck between failed and running, visible only as an empty stage.
-        let failure_stage = stage.retry_to.is_some()
-            && stage.operations.is_empty()
-            && stage.active_roles.is_empty()
-            && stage.transitions.is_empty();
+        let failure_stage = stage.is_failure_stage();
         let created = stage.created.clone();
         for effect in created {
             match effect {

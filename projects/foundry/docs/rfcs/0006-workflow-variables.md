@@ -85,7 +85,7 @@ trigger (operation | event)
 
 核心决定：
 
-1. **变量有两个作用域**。task 变量在 workflow 上声明，跨 stage 保留；stage 变量在 stage 上声明，进入 stage 时按声明（含 `initial`）重置，离开时丢弃。
+1. **变量有两个作用域**。task 变量在 workflow 上声明，跨 stage 保留（声明了 `reset_on_retry` 的在 `retry` 开始新一轮时回到初始值）；stage 变量在 stage 上声明，进入 stage 时按声明（含 `initial`）重置，离开时丢弃。
 2. **变量类型为 `bool`、`string`、`int`、`actor_set`**。没有集合字面量、对象或数组。
 3. **触发器执行 action，action 是修改变量的唯一方式**。operation 和 event 都携带 `action`；不再有独立的 `updates` 结构。
 4. **action 与 `on` 使用同一套脚本语言**，但 `on` 只能是表达式（无副作用），action 是语句脚本。transition 的可选 `action` 也是语句脚本。语法见 [RFC 0007](0007-workflow-script-syntax.md)。
@@ -201,6 +201,14 @@ trigger (operation | event)
 
 - 两处 `vars` 省略时都是空对象。
 - task 变量在 task 创建时初始化，跨 stage 保留；stage 变量在每次进入 stage 时初始化，离开时丢弃。
+- 例外是 `retry`：它开始新一轮，声明了 `reset_on_retry` 的 task 变量在那一刻回到声明的 `initial`（省略
+  `initial` 时为类型默认值）。内置 `result` 同时在那一刻被清空——失败那一次的答案不是新一轮的答案，
+  否则读 `result` 的出口会在重入后立刻再触发一次。这两个重置是 `retry` 的一部分，早于重入 stage，所以
+  平台 `failed` 操作保留 stage 的那条路（没有 `retry_to`）同样从干净的一轮开始。
+  为什么需要它：失败出口读的是一轮内的进度预算（`blocked_rounds`、`resubmit_rounds`），而这些计数只在
+  成功路径上归零（`verify:ready`、`summary:submitted`）。它们不能改成 stage 变量——stage 变量每次进入都
+  会重置，跨 stage 重新进入就无法累积到 3；不重置则重试的一轮在第一次失败时回到同一个失败出口。
+  声明在 stage 变量上是发布错误（`reset_on_retry_on_stage_variable`），因为 stage 变量本来就会重新初始化。
 - 变量名使用与 role/stage 相同的命名规则：`[a-z][a-z0-9_]*`，在同一作用域内唯一。
 - 不同 stage 可以有同名变量，互不影响；stage 变量不能与 task 变量同名，否则脚本无法区分作用域，发布校验拒绝。
 - map 的 key 是机器名，只用于 `on` 和 action 中的引用；`display_name` 是必填的展示名，非空、trim 后非空、最多 100 个字符。
@@ -379,9 +387,11 @@ trigger (operation | event)
 
 - `created` 在每次进入该 stage 时执行，包括初始进入、`to` 进入和自转移。
 - `created` 的 effects 只能是：
-  - `{ "set_state": "pending" | "in_progress" }`；
+  - `{ "set_state": "pending" | "in_progress" | "failed" }`；
   - `{ "create_child": { "workflow": "<workflow id>", "title": "<title template>" } }`。
-- `set_state` 不能设置为 `completed`；完成只能通过 `to = "ended"`。
+- `set_state` 不能设置为 `completed`；完成只能通过 `to = "ended"`。`failed` 把这次进入变成失败
+  （任务进入可重试的 `Failed`，维护者用 `retry` 或 `abandon` 离开），与「声明了 `retry_to`、没有
+  operation / active role / transition」的失败 stage 是同一种结果的两种写法。
 - `create_child` 的 title 模板只能使用 `task.title` 和 `count_children`；不再有 `trigger.child.*`。
 - 进入效果按声明顺序执行；`create_child` 在本次进入中创建子任务。
 - 进入效果不能修改变量；变量只能由 action 修改。
@@ -513,6 +523,11 @@ action 执行失败时的错误分类与事务行为按 RFC 0007 和现有 `Task
 - **创建**：task 变量按声明初始化，进入初始 stage（stage 变量按声明初始化），激活 active roles，执行初始 stage 的 `created` effects；然后处理初始 stage 的 `task.created` 事件（如果有）；最后按 4.3 求值一次 transitions。
 - **`to` 进入**：在 4.3 中设置新 stage，stage 变量重置，task 变量保留，激活 active roles，执行目标 stage 的 `created` effects。不再次求值 transitions。
 - **自转移**：`to` 等于当前 stage；按一次新的进入处理，stage 变量重置，task 变量保留，`created` 重新执行。
+- **`retry`**：平台命令，只在任务 `Failed` 时可用。先清空内置 `result` 并把声明了 `reset_on_retry` 的
+  task 变量置回初始值，然后重入当前 stage 的 `retry_to`（没有 `retry_to` 时保留当前 stage），把任务改回
+  `in_progress` 并立刻求值一次 transitions；重入按一次新的进入处理（stage 变量重置、`active_roles` 重新
+  激活、`created` 重新执行）。重入的 stage 本身就是失败 stage（旧版本发布的 `retry_to` 可能如此）时，
+  进入的那一次已经判定失败，任务保持 `Failed`，不会改回 `in_progress`。
 - **完成**：`to = "ended"` 时设置任务完成并写入 `result`；`task.stage` 保持来源 stage；没有后续触发器。
 - **`ActorBound`**：只刷新当前 stage 的 active actors；不改变量，不求值 transition。
 - **`DispatchRequested`**：无操作。
@@ -640,12 +655,15 @@ alter table tasks
 | `set_state_completed` | `created` 的 `set_state` 试图设置 `completed`。 |
 | `unknown_child_workflow` | `create_child` 引用的 workflow 不存在或不可见。 |
 | `reserved_stage_name` | stage 名是保留的 `ended`。 |
+| `unknown_reject_stage` | stage 的 `reject_to` 不是已声明的 stage。 |
+| `unknown_retry_stage` | stage 的 `retry_to` 不是已声明的 stage。 |
+| `retry_to_failure_stage` | `retry_to` 指向失败 stage（含自指）：重试会把任务留在没有任何东西可推进的 stage 里。 |
 
 ### 6.6 警告
 
 | 警告 | 条件 |
 |---|---|
-| `unreachable_stage` | 不是初始 stage，也没有任何 transition 指向它。 |
+| `unreachable_stage` | 不是初始 stage，也没有任何 transition、`reject_to` 或 `retry_to` 指向它。 |
 | `dead_end_stage` | stage 没有任何 transition，也没有指向 `ended` 的完成路径。 |
 | `operations_without_actors` | stage 声明了 operation，但没有 active role 能发送。 |
 | `optional_role_on_operation_stage` | stage 的 active role 不是必选绑定，可能导致无人能发送 operation。 |
@@ -658,7 +676,7 @@ alter table tasks
 
 ### 7.1 类型与 API
 
-- `WorkflowBody` 增加 task 级 `vars`；`WorkflowStage` 增加 `vars`、`operations`、`events`、`transitions`；移除 `inputs`、`child_terminal`、`terminal` 和 `result`。
+- `WorkflowBody` 增加 task 级 `vars`；`WorkflowStage` 增加 `vars`、`operations`、`events`、`transitions`、`reject_to?`、`retry_to?`；移除 `inputs`、`child_terminal`、`terminal` 和 `result`。
 - `VarSpec { type, display_name, initial?, reset_on_retry? }`（`reset_on_retry` 只对 task 变量有效：`retry` 开始新一轮时置回 `initial`）。
 - `OperationSpec { name, display_name, description, roles, action }`。
 - `EventSpec { event, action }`。
@@ -674,13 +692,16 @@ alter table tasks
 
 Task 变量面板：
 
-- 名称、显示名、类型（bool/string/int/actor_set）、初始值；添加、重命名、删除。与 stage 变量共用同一个编辑组件。
+- 名称、显示名、类型（bool/string/int/actor_set）、初始值；添加、重命名、删除。
+- 每个变量还有一个「重试时重置」勾选框，写 `reset_on_retry`：勾上即 `retry` 开始新一轮时把它置回初始值。
+  失败出口读的进度计数（`blocked_rounds`、`resubmit_rounds`）靠它才不会把上一轮花掉的预算带进新一轮；
+  默认不勾。与 stage 变量共用同一个编辑组件，但这个勾选框只在这个面板出现。
 - 初始值按类型编辑：`bool` 用开关，`int`/`string` 用输入框，`actor_set` 不提供初始值。修改类型时清空初始值。
 - `result` 是内置变量，不在面板中列出。
 
 stage 检查器分成五个区：
 
-1. **stage 变量**：名称、显示名、类型、初始值，添加、重命名、删除。名称不能与 task 变量重名。新建时显示名默认填入变量名，可修改。删除被引用的变量时提示受影响的 `on` 表达式和 action。
+1. **stage 变量**：名称、显示名、类型、初始值，添加、重命名、删除。名称不能与 task 变量重名。新建时显示名默认填入变量名，可修改。删除被引用的变量时提示受影响的 `on` 表达式和 action。这里不提供「重试时重置」：stage 变量每次进入都会重新初始化，声明 `reset_on_retry` 是发布错误（`reset_on_retry_on_stage_variable`）。由 API 或 CLI 写入的草稿如果带了这条标志，面板把它显示为一条可取消勾选的提示，取消即清除，作者不必删掉整个变量。
 2. **Operations**：operation 列表；每条编辑 `name`、`display_name`、`description`、`roles`（当前 stage 的 `active_roles` 多选，至少一个）和 `action`。`action` 使用文本编辑器，按 RFC 0007 提供高亮、补全和校验。不再有 update 编辑器。
 3. **Events**：事件列表；每条从事件表选择 `event`，并编辑 `action`。同一个事件只能出现一次；事件表之外的名字不能保存。不再有 child terminal 面板。
 4. **进入效果**：`created` 列表，只能添加 `set_state` 和 `create_child`。所有 stage 都可编辑。`create_child` 选择 workflow 并填写 title 模板。

@@ -56,7 +56,9 @@
   "operations": [],
   "events": [],
   "created": [],
-  "transitions": []
+  "transitions": [],
+  "reject_to": "work",
+  "retry_to": "work"
 }
 ```
 
@@ -69,8 +71,33 @@
 | `events` | 本 stage 监听哪些系统事件 |
 | `created` | 每次进入本 stage 时执行的进入效果 |
 | `transitions` | 触发器处理后按声明顺序求值的转移 |
+| `reject_to` | 可选 stage 引用：平台级 `reject`（人类打回）从本 stage 发出时重入的 stage；缺省回到 `initial_stage`。必须是已声明的 stage |
+| `retry_to` | 可选 stage 引用：`retry` 从本 stage 重入的 stage。失败 stage 用它声明「重试时回到哪一步」，必须是已声明的 stage，且不能指向失败 stage 自己（见下文「失败 stage」） |
+
+除 `transitions[].to` 之外，`reject_to` 和 `retry_to` 也是 stage 引用：运行时用它们 `enter_stage`，
+发布校验对未知目标报 `unknown_reject_stage` / `unknown_retry_stage`，可达性警告也把它们算作入边。
 
 进入 stage 时，`active_roles` 中的所有角色会激活其当前已绑定的 actor。之后绑定新 actor 时，如果该 actor 的角色在当前 stage 的 `active_roles` 中，也会被激活；`ActorBound` 本身只刷新 active actors，不执行 action，也不求值 transition。
+
+### 失败 stage
+
+声明了 `retry_to`、且没有 `operations`、没有 `active_roles`、没有 `transitions` 的 stage 是**失败
+stage**：进去就是这一轮的失败，`enter_stage` 在进入时把任务置为 `Failed`（平台 `failed` 操作、阶段出口
+的失败结果同样走到这里）。它没有角色可激活、没有操作可发送、没有转移可求值，唯一的出口是平台命令
+`retry`（重入本 stage 的 `retry_to`）和 `abandon`：
+
+```json
+{
+  "name": "failed",
+  "retry_to": "dispatch"
+}
+```
+
+- `retry_to` 是失败 stage 的必填语义（虽然字段本身可选）：没有它时 `retry` 只把任务状态改回
+  `in_progress` 并留在原 stage。
+- `retry_to` 不能指向失败 stage（含自指），否则重试会把任务留在「没有任何东西可推进」的 stage 里；
+  发布校验报 `retry_to_failure_stage`。
+- 进入效果里的 `{"set_state": "failed"}` 也能让一次进入成为失败，两者不要混用。
 
 ### 变量
 
@@ -169,7 +196,7 @@
 
 | 效果 | 说明 |
 |---|---|
-| `{ "set_state": "pending" \| "in_progress" }` | 修改 Task state；不能设为 `completed` |
+| `{ "set_state": "pending" \| "in_progress" \| "failed" }` | 修改 Task state；不能设为 `completed`（`set_state_completed`）。`failed` 让这次进入成为失败（可重试，`retry` 或 `abandon` 离开） |
 | `{ "create_child": { "workflow": "...", "title": "..." } }` | 创建子 Task；workflow 必须能在定义所有者作用域内解析 |
 
 - 每次进入 stage 都执行，包括初始进入、`to` 进入和自转移。
@@ -207,6 +234,9 @@
   重入后等事件是不够的：停在失败阶段期间的 `child.state_changed` 已经被丢弃，而既没有 operation 也没有 role
   的 stage（如 `design_consistency_maintenance.waiting`）没有别的事件能唤醒它，任务会永远停在
   `in_progress`。没有 `retry_to` 的失败（平台 `failed` 操作保留 stage）走同一条路径，只是不重入 stage。
+  重入目标决定状态：`retry_to` 指向失败 stage（`retry_to_failure_stage` 是后来才加的校验，旧版本仍可
+  被任务 pin 住）时，进入的那一次已经判定失败，`retry` 保留 `Failed` 而不改回 `in_progress`——否则任务会
+  停在「既不能推进、也不能再重试」的 stage 里。
 - 自转移按一次新的进入处理：stage 变量重置为初始值、task 变量保留、`active_roles` 重新激活、`created` 重新执行。
 - `to` 为 `ended` 时任务完成：若内置 `result` 非空则写入 `task.result`，写入 `completed_at`，清空 active actors；`task.stage` 保持为转移前的 stage。
 - 完成要求依赖与直接子任务都已就位，但两处闸门都带同一组例外：`result` 为 `failed` / `infeasible` /
@@ -339,16 +369,17 @@ Error（阻止发布）包括：
 - 未知 `schema_version`；没有 stage；超过 200 个 stage、50 个角色、500 条 transition 或 1 MiB 序列化大小。
 - 非法或重复的 stage/role name；stage 名为保留的 `ended`；`initial_stage` 缺失或未知。
 - `active_roles` 引用未声明角色或重复；`assignment` 缺失或非法。
-- 变量名非法或为保留字；`display_name` 缺失或超长；stage 变量与 task 变量同名；`initial` 与声明类型不匹配。
+- 变量名非法或为保留字；`display_name` 缺失或超长；stage 变量与 task 变量同名；`initial` 与声明类型不匹配；stage 变量声明 `reset_on_retry`（`reset_on_retry_on_stage_variable`，stage 变量每次进入都会重新初始化）。
 - operation 名称非法、重复；`display_name` / `description` 超长；`roles` 为空或不是 `active_roles` 的子集。
 - 同一 stage 重复声明同一 event。
 - `set_state` 设为 `completed`；`create_child` 的 workflow 无法解析；title 模板非法。
+- `reject_to` / `retry_to` 不是已声明的 stage（`unknown_reject_stage` / `unknown_retry_stage`）；`retry_to` 指向失败 stage（`retry_to_failure_stage`，含自指）。
 - transition 的 `on` 为空或脚本非法；`to` 不是已声明的 stage，也不是 `ended`。
 - operation/event/transition 的 action 和 `on` 的语法、类型、变量、role、workflow 和事件字段错误（`script_*` 错误码）。
 
 Warning（允许发布）包括：
 
-- 不是 `initial_stage`、也没有任何 transition 指向的 stage（`unreachable_stage`）。
+- 不是 `initial_stage`、也没有任何 transition、`reject_to` 或 `retry_to` 指向的 stage（`unreachable_stage`）。
 - 没有声明任何 transition 的 dead-end stage（自转移也算 transition）。
 - 声明了 operation 但没有 `active_roles` 的 stage。
 - 声明但从未激活的角色；声明但从未被读取的变量。

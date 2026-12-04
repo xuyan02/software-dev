@@ -51,6 +51,7 @@ export const EVENT_KIND_LABELS: Record<EventKind, string> = {
 export const TASK_STATE_LABELS: Record<string, string> = {
   pending: 'pending（待处理）',
   in_progress: 'in_progress（进行中）',
+  failed: 'failed（可重试失败）',
 };
 
 export const ROLE_KIND_LABELS = {

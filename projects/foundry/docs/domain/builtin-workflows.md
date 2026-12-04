@@ -97,7 +97,8 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 所有组完成后，模块架构师依次执行 `structure_survey`（盘点系统和元素）和 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个阶段把关。通过后创建集成分支到 DS 主分支的最终 MR，进行集成内容审查和人类审批；合入前清理设计评论，合入后删除集成分支。
 
-组任务失败进入 `failed` 阶段，可由项目维护者重试或放弃；重试复用同一 Task 和同一 MR。
+组任务失败进入 `failed` 阶段（重试回到 `summary`），组分支删除失败进入 `cleanup_failed`（重试只回到
+`cleanup` 重删分支）；两者都可由项目维护者重试或放弃，重试复用同一 Task 和同一 MR。
 
 `waiting` 阶段的判据读组任务**当前状态**，不用事件累加：`count_failed_children('code_summary_group') > 0`
 时本轮进入 `waiting_failed`（失败的组不是终态，串行排在它后面的组因为依赖未满足不会启动，所以没有可等
@@ -125,7 +126,8 @@ Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组�
 | `merge` | merger（agent） | 快进合入集成分支；冲突转冲突解决 |
 | `cleanup` | merger（agent） | 删除组分支 |
 | `conflict_resolution` | conflict_resolver（agent） | 重置组分支并重新生成，复用同一 MR |
-| `failed` | 无 | 人类重试或放弃 |
+| `cleanup_failed` | 无 | 组分支删除失败；人类重试回到 `cleanup`（只重删分支）或放弃 |
+| `failed` | 无 | 人类重试回到 `summary`（重新总结整组）或放弃 |
 
 组 MR 合入集成分支不需要人类审批。
 
@@ -204,7 +206,7 @@ Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组�
 | `requirements_analysis` 完成 | 为每个需求 Issue 创建 `pool = design` 的 `Design: <需求标题>` Issue |
 | `design` / `design_baseline` 完成 | 为每个设计 Issue 创建 `pool = development` 的 `Development: <设计标题>` Issue |
 | `code_develop` 完成 | 为每个开发 Issue 创建 `pool = tests` 的 `Test: <开发标题>` Issue |
-| `test_execution` 完成 | 在测试迭代下创建 `release` 子任务 |
+| `test_iteration` 的 verifier 判定本轮 `integration_test` 全部通过（`verify:ready`） | 在该测试迭代任务下创建 `release` 子任务 |
 
 交接 Issue 使用 `handoff:<next_pool>:<source_issue_id>` 标签去重；同一来源 Issue 已有未关闭的交接时不会重复创建。`issue_create` 的 `pool` 参数让 Issue 直接以 `Pooled` 状态创建，不再经过分诊。
 
@@ -372,4 +374,18 @@ pinned 版本保留。
 
 触发器在创建任务前检查自己上一轮的任务：只要该任务还不是 `Completed`（包括 `Pending`、`InProgress` 和待重试的 `Failed`），本轮就跳过，避免同一触发器重叠运行。
 
-七个迭代不使用触发器。控制平面在 Issue 进入对应池时确保该池只有一个活动迭代任务：不存在就创建，处于 `waiting` 就发送 `waiting:work_arrived` 唤醒；池空时任务保持 InProgress 等待。控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。
+七个迭代不使用触发器。控制平面在 Issue 进入对应池时确保该池只有一个活动迭代任务
+（`ensure_iteration_task` 按 workflow 列出全部历史、取最新一条 `state != Completed` 的任务，所以
+`Failed` 也算活动任务），三种状态各有一支：
+
+- 不存在：创建一条迭代任务；
+- `waiting`：发送 `waiting:work_arrived` 唤醒（唤醒只认这个阶段名）；
+- 失败阶段（`failed`，任务 `state = Failed`）：池不再被分派。verifier 连续 `blocked_rounds >= 3`
+  后进入这个阶段，同时把本批 Issue 退回池（`transition_issue_pool(..., "pooled", ...)`），但控制
+  平面把这条 `Failed` 任务当成活动任务，既不新建迭代任务、也不会唤醒它——整个池（含此后新进的
+  Issue）就停在原地，直到有人处理这条任务。恢复动作是维护者先修掉阻塞原因，再对这条迭代任务
+  `retry`：重试从 `dispatch` 开始新一轮，`blocked_rounds` 因声明了 `reset_on_retry` 而归零，池内
+  Issue 重新分派；不想继续这一轮就对它 `abandon`（池恢复后控制平面会新建一条迭代任务）；
+- 池空：任务保持 InProgress 等待。
+
+控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。

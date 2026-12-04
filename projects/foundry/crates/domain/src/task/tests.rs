@@ -2773,6 +2773,123 @@ fn validator_rejects_reset_on_retry_on_a_stage_variable() {
 }
 
 #[test]
+fn retrying_into_a_failure_stage_leaves_the_task_failed() {
+    // `retry` used to set the task `in_progress` after `enter_stage` no matter what the entry
+    // had decided. A failure stage is entered `Failed` (`enter_stage` sets it), so a `retry_to`
+    // that points at one left the task `in_progress` in a stage with no role, no operation and
+    // no transition and no event that could wake it: `retry` then answered "only a failed task
+    // can be retried", `authorize_operation` had no stage operation to allow, and the only exit
+    // was `abandon` - while the `notify_parent(Failed)` the entry had already written said the
+    // opposite of the state. Publishing such a `retry_to` is now refused, but a definition
+    // published earlier can still be pinned, so the answer the entry gave has to be kept.
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [
+                {"name": "work", "retry_to": "failed"},
+                {"name": "failed", "retry_to": "work"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let workflow = DefinitionWorkflow::new("custom", body);
+    let failed_once = operation(
+        &workflow,
+        aggregate(
+            task("custom", TaskState::Failed, Some("work")),
+            vec![],
+            vec![],
+            vec![],
+        ),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(failed_once.task.stage.as_deref(), Some("failed"));
+    assert_eq!(failed_once.task.state, TaskState::Failed);
+
+    // The task is still `failed`, so the decision the maintainer has to make (`retry` after
+    // the cause is gone, or `abandon`) is still available: the first retry did not consume it.
+    let second = operation(
+        &workflow,
+        aggregate_of(failed_once),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(second.task.stage.as_deref(), Some("work"));
+    assert_eq!(second.task.state, TaskState::Failed);
+}
+
+#[test]
+fn validator_rejects_a_retry_into_a_failure_stage() {
+    // Nothing is gained by publishing this: the retried round would be parked in a stage that
+    // offers nothing, with the task `Failed` instead of continuing where it failed. Both the
+    // `retry_to: failed` and the self-referential `failed.retry_to: failed` shape are refused.
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [
+                {"name": "work", "retry_to": "failed"},
+                {"name": "failed", "retry_to": "failed"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let validation = validate(&body, &|_| true);
+    let paths: Vec<&str> = validation
+        .errors
+        .iter()
+        .filter(|issue| issue.code == "retry_to_failure_stage")
+        .map(|issue| issue.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["stages[0].retry_to", "stages[1].retry_to"]);
+}
+
+#[test]
+fn validator_counts_retry_and_reject_targets_as_reachable() {
+    // A stage is entered from three places and the definition declares all three: a
+    // transition's `to`, a stage's `reject_to` and a stage's `retry_to` (`runtime` calls
+    // `enter_stage` for the last two as well). Counting only `transitions[].to` reported the
+    // rework stages a failure exit sends the task back to as `unreachable_stage`, and the
+    // publish warnings are the only feedback an author gets about a stage being wired up.
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [
+                {
+                    "name": "work",
+                    "reject_to": "rejected",
+                    "transitions": [{"on": "false", "to": "failed"}]
+                },
+                {"name": "failed", "retry_to": "rework"},
+                {"name": "rework"},
+                {"name": "rejected"},
+                {"name": "orphan"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let validation = validate(&body, &|_| true);
+    let unreachable: Vec<&str> = validation
+        .warnings
+        .iter()
+        .filter(|issue| issue.code == "unreachable_stage")
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(
+        unreachable,
+        vec!["stage \"orphan\" is not reachable from initial_stage"],
+        "{:?}",
+        validation.warnings
+    );
+}
+
+#[test]
 fn a_failed_result_still_refuses_a_child_that_is_still_running() {
     // A failing result exempts the child that *already failed* - the exit happens because of
     // it - but not the children that are still on their way: a `pending` child is a group

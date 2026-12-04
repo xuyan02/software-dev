@@ -129,7 +129,27 @@ pub async fn apply(
                 ctx.set_state(TaskState::InProgress)?;
                 return Ok(ctx.into_mutation());
             };
+            // Whether this entry is itself what failed the task is a property of the target
+            // stage, asked before entering it: the task is already `Failed` here, so its state
+            // afterwards cannot tell the two apart.
+            let entry_fails = workflow.body().is_some_and(|body| {
+                body.stages
+                    .iter()
+                    .any(|stage| stage.name == target && stage.fails_on_entry())
+            });
             ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
+            // Entering the stage decides the state as well, and `retry` used to overwrite it
+            // unconditionally. A `retry_to` that points at a failure stage then left the task
+            // `in_progress` in a stage with no role, no operation, no transition and no event
+            // that could wake it - `retry` answered "only a failed task can be retried" (the
+            // state was no longer `Failed`), the only remaining exit was `abandon`, and the
+            // `notify_parent(Failed)` the entry had already written said the opposite of the
+            // state. Publishing such a `retry_to` is refused (`retry_to_failure_stage`), but a
+            // definition published before that check can still be pinned by a task, so the
+            // answer the entry gave is the one kept.
+            if entry_fails {
+                return Ok(ctx.into_mutation());
+            }
             ctx.set_state(TaskState::InProgress)?;
             // Re-entering the stage is not enough on its own. A retried stage whose exit
             // conditions are already decidable from the state it re-enters with - the group

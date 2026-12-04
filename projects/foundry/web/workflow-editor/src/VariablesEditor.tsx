@@ -234,7 +234,10 @@ export function VariablesEditor({
             <dd>
               {VAR_TYPE_LABELS[spec.type]}
               {spec.initial !== undefined && ` · 初始 ${displayValue(spec)}`}
-              {spec.reset_on_retry === true && ' · 重试时重置'}
+              {spec.reset_on_retry === true &&
+                (taskScope
+                  ? ' · 重试时重置'
+                  : ' · 重试时重置（stage 变量不支持，发布会被拒绝）')}
             </dd>
           </div>
         ))}
@@ -313,7 +316,7 @@ export function VariablesEditor({
                 )
               }
             />
-            {taskScope && (
+            {taskScope ? (
               <label
                 className="checkbox"
                 title="retry 开始新一轮时把这个任务变量置回初始值；失败出口读的进度计数需要它，否则重试会带着上一轮花掉的预算进入新一轮"
@@ -337,6 +340,35 @@ export function VariablesEditor({
                 />
                 重试时重置
               </label>
+            ) : (
+              // `reset_on_retry` on a stage variable is a publish error
+              // (`reset_on_retry_on_stage_variable`): a stage variable is rebuilt on every
+              // entry already. A draft written through the API or the CLI can still carry the
+              // flag, and the editor is where its author reads the error, so the flag has to
+              // be removable here - otherwise the only way to clear it is deleting the whole
+              // variable (and every script that mentions it) or editing the JSON by hand.
+              spec.reset_on_retry === true && (
+                <label
+                  className="checkbox"
+                  title="stage 变量每次进入都会按声明重新初始化，reset_on_retry 只对 task 变量有效；发布校验会以 reset_on_retry_on_stage_variable 拒绝它。取消勾选即可清除这条标志。"
+                >
+                  <input
+                    type="checkbox"
+                    checked
+                    aria-label={`${key} 重试时重置（stage 变量不支持，取消勾选清除）`}
+                    onChange={() =>
+                      onChange(
+                        {
+                          ...vars,
+                          [key]: { ...spec, reset_on_retry: undefined },
+                        },
+                        { label: `清除变量 ${key} 的重试时重置` },
+                      )
+                    }
+                  />
+                  重试时重置（stage 变量不支持，取消勾选清除）
+                </label>
+              )
             )}
             <button
               type="button"

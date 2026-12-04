@@ -51,7 +51,7 @@ export type BodyUpdate = ((
   options?: EditOptions,
 ) => void);
 
-const SET_STATES: TaskState[] = ['pending', 'in_progress'];
+const SET_STATES: TaskState[] = ['pending', 'in_progress', 'failed'];
 
 function scriptScope(
   body: WorkflowBody,
@@ -732,7 +732,14 @@ function CreatedInspector({
               )
             }
           >
-            {SET_STATES.map((state) => (
+            {/* A draft can carry a state this editor does not know (written through the API
+                or the CLI, or a value a later version adds). Keeping it as an option means
+                editing this row cannot silently rewrite it to a state the definition never
+                had - the select shows what the definition says. */}
+            {(SET_STATES.includes(effect.set_state)
+              ? SET_STATES
+              : [...SET_STATES, effect.set_state]
+            ).map((state) => (
               <option key={state} value={state}>
                 {taskStateLabel(state)}
               </option>
