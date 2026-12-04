@@ -778,7 +778,12 @@ fn gc_waits_for_an_operation_that_has_not_published_its_objects_yet() {
             hash
         })
     };
-    saved.recv().unwrap();
+    // A worker that panics before its first send would leave this `recv` waiting for a
+    // participant that never arrives: the test would hang instead of failing, and the
+    // binary it lives in would stop running every other case with it.
+    saved
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writing thread did not reach the point where it had saved its object");
 
     let collected = Arc::new(AtomicBool::new(false));
     let collector = {
@@ -835,7 +840,8 @@ fn replacing_the_worktree_table_waits_for_a_collection_pass() {
             release.recv().unwrap();
         })
     };
-    held.recv().unwrap();
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("the collecting thread did not take the collection lock");
 
     let (published_tx, published) = mpsc::channel();
     let publisher = {

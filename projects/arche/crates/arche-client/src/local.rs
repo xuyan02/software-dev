@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use arche_core::pack::PackKind;
 use arche_core::{Hash32, Repository};
 
@@ -54,18 +54,54 @@ pub(crate) fn copy_record_trees(from: &Repository, to: &Repository) -> Result<()
     Ok(())
 }
 
+/// How deep a record tree may be: [`arche_core::util::fanout_path`] puts a record under
+/// `root/<first two hex>/<next two hex>/<hash>`, and nothing else belongs in these trees.
+const RECORD_TREE_DEPTH: u8 = 2;
+
 /// Copy the records of one record tree, taking each one the way a transport takes it.
+///
+/// The trees are the other end's, so what they hold is not this repository's to trust: a
+/// file under a name that is not a record is refused rather than carried over (the record
+/// trees hold records and nothing else), a symbolic link is refused instead of followed (a
+/// link named `objects/leak` would otherwise copy whatever it names into `into`), and the
+/// recursion is bounded by [`RECORD_TREE_DEPTH`] so a deep tree cannot abort the process.
 fn copy_tree(from: &Path, to: &Path, kind: PackKind, into: &Repository) -> Result<()> {
+    copy_tree_at(from, to, kind, into, 0)
+}
+
+fn copy_tree_at(
+    from: &Path,
+    to: &Path,
+    kind: PackKind,
+    into: &Repository,
+    depth: u8,
+) -> Result<()> {
     if !from.exists() {
         return Ok(());
+    }
+    if depth > RECORD_TREE_DEPTH {
+        bail!(
+            "{} is deeper than a record tree ({} levels)",
+            from.display(),
+            RECORD_TREE_DEPTH
+        );
     }
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let source = entry.path();
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&source, &target, kind, into)?;
+        let file_type = entry.file_type()?;
+        // `file_type` does not follow a link, and a record tree has no links in it: one
+        // that arrives with the tree names something outside it.
+        if file_type.is_symlink() {
+            bail!(
+                "{} is a symbolic link, and a record tree holds records",
+                source.display()
+            );
+        }
+        if file_type.is_dir() {
+            copy_tree_at(&source, &target, kind, into, depth + 1)?;
             continue;
         }
         let file_name = entry.file_name();
@@ -73,15 +109,13 @@ fn copy_tree(from: &Path, to: &Path, kind: PackKind, into: &Repository) -> Resul
             .to_str()
             .and_then(|name| Hash32::from_hex(name).ok());
         let Some(hash) = hash else {
-            // A file in a record tree that is not named after a hash is not a record, and
-            // nothing can be said about its content: it is copied as it stands, the way the
-            // trees were copied before a record had a judgement of its own.
-            if !target.exists() {
-                fs::copy(&source, &target).with_context(|| {
-                    format!("copy {} to {}", source.display(), target.display())
-                })?;
-            }
-            continue;
+            // A file in a record tree that is not named after a hash is not a record:
+            // there is nothing this repository could serve it as, so it is refused instead
+            // of being carried into `to` and handed on to the next repository.
+            bail!(
+                "{} is not named after a record hash, and a record tree holds records",
+                source.display()
+            );
         };
         let bytes = fs::read(&source).with_context(|| format!("read {}", source.display()))?;
         into.adopt_record(kind, hash, &bytes)

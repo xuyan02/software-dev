@@ -20,6 +20,14 @@ pub struct LocalSandbox {
     max_output_bytes: usize,
 }
 
+/// The longest one `sandbox_run_command` may run, whatever its `timeout_ms` asks for.
+///
+/// The timeout is a tool argument, so its upper bound cannot come from the model: a call
+/// asking for a day would block this run for a day, and nothing above the tool cuts it
+/// off (`AgentRuntime::run` awaits the call). `max_output_bytes` bounds the output for the
+/// same reason; this bounds the time, and the schema advertises it.
+const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
 impl LocalSandbox {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, ToolError> {
         let root = root.into();
@@ -52,7 +60,11 @@ impl Tool for LocalSandbox {
                     "command": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 1 }
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TIMEOUT_MS
+                    }
                 }
             }),
         }
@@ -85,7 +97,8 @@ impl Tool for LocalSandbox {
         let timeout_ms = arguments
             .get("timeout_ms")
             .and_then(Value::as_u64)
-            .unwrap_or(60_000);
+            .unwrap_or(60_000)
+            .min(MAX_TIMEOUT_MS);
 
         let mut process = Command::new(command);
         process
@@ -120,8 +133,8 @@ impl Tool for LocalSandbox {
                 Ok(ToolOutput::error(format!("failed to run command: {error}")))
             }
             Ok((out, err, Ok(status))) => {
-                let stdout = truncate(&String::from_utf8_lossy(&out.0), self.max_output_bytes);
-                let stderr = truncate(&String::from_utf8_lossy(&err.0), self.max_output_bytes);
+                let stdout = render_stream(&out, self.max_output_bytes);
+                let stderr = render_stream(&err, self.max_output_bytes);
                 let content = format!(
                     "exit: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
                     status.code().unwrap_or(-1)
@@ -134,6 +147,20 @@ impl Tool for LocalSandbox {
                 })
             }
         }
+    }
+}
+
+/// Render one stream for the model, saying how much the child wrote when it was cut.
+///
+/// `read_capped` counts every byte the child wrote so this can tell a long answer from a
+/// short one; without it the only trace of a cut was the marker `truncate` appends, which
+/// says nothing about how much was dropped.
+fn render_stream((kept, total): &(Vec<u8>, u64), max: usize) -> String {
+    let text = truncate(&String::from_utf8_lossy(kept), max);
+    if *total > kept.len() as u64 {
+        format!("{text}\n[{} of {total} bytes shown]", kept.len())
+    } else {
+        text
     }
 }
 

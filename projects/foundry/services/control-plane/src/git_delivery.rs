@@ -9,7 +9,18 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
+
+/// How long one provider call (open / inspect / merge a request) may take.
+///
+/// `deliver` runs inside the control plane's one-second dispatcher loop and awaits these
+/// calls, so a client without a timeout made a hung TLS connection (provider under load, a
+/// half-open socket, a stalled DNS answer) stop `dispatch_ready`, `process_pending` and every
+/// later delivery with it. The GitHub App client already carried these two bounds
+/// (`github_app.rs`), and this is the same provider surface.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct GitDeliveryService {
     root: PathBuf,
@@ -28,7 +39,13 @@ impl GitDeliveryService {
             root,
             github,
             gitlab_token,
-            client: reqwest::Client::new(),
+            // Bounded, so a provider that does not answer becomes a retryable failure
+            // (`MergeRequestAttempts` already backs off) instead of a stalled loop.
+            client: reqwest::Client::builder()
+                .timeout(PROVIDER_TIMEOUT)
+                .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }

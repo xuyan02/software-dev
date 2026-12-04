@@ -595,13 +595,19 @@ async fn prepare_workspace(
     )
     .await;
     arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
+    // Every stage works on this project's source, not on whatever checkout the previous task
+    // left in this agent's workspace (`restore_workspace` says the same, and the fix stage
+    // used to skip it here: a fix whose baseline ran on another project's source was then
+    // committed and pushed as this project's design).
+    arche_source(
+        shell,
+        arche_workspace,
+        format!("checkout {}", q(&project.git_branch)),
+    )
+    .await?;
+    // Only the baseline reads the source tree into design objects; a fix edits what the
+    // baseline recorded.
     if stage == "baseline" {
-        arche_source(
-            shell,
-            arche_workspace,
-            format!("checkout {}", q(&project.git_branch)),
-        )
-        .await?;
         arche_ok(shell, arche_workspace, "source sync".to_owned()).await?;
     }
     Ok(())
@@ -661,9 +667,6 @@ async fn restore_workspace(
     .await?;
     if stage == "baseline" {
         arche_ok(shell, arche_workspace, "source sync".to_owned()).await?;
-    }
-    if stage == "baseline" || stage == "fix" {
-        // Nothing else: the restored snapshot carries the stage-specific state.
     }
     Ok(())
 }

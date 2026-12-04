@@ -49,99 +49,11 @@ impl Tool for TasksReadyListTool {
             .ready_tasks(Some(project_id))
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        tracing::info!(
-            count = tasks.as_array().map(|entries| entries.len()).unwrap_or(0),
-            "ready tasks listed"
-        );
-        if let Some(entries) = tasks.as_array() {
-            for entry in entries {
-                let task_id = entry.get("task_id").and_then(Value::as_str).unwrap_or("");
-                let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
-                let workflow = entry.get("workflow").and_then(Value::as_str).unwrap_or("");
-                let stage = entry.get("stage").and_then(Value::as_str).unwrap_or("");
-                tracing::info!(
-                    task_id = %task_id,
-                    title = %title,
-                    workflow = %workflow,
-                    stage = %stage,
-                    "ready task"
-                );
-                if let Some(roles) = entry.get("roles").and_then(Value::as_array) {
-                    for role in roles {
-                        let name = role.get("name").and_then(Value::as_str).unwrap_or("");
-                        let kind = role.get("kind").and_then(Value::as_str).unwrap_or("");
-                        let assignment =
-                            role.get("assignment").and_then(Value::as_str).unwrap_or("");
-                        let agent = role.get("agent");
-                        let agent_name = agent
-                            .and_then(|agent| agent.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let enabled = agent
-                            .and_then(|agent| agent.get("enabled"))
-                            .and_then(Value::as_bool);
-                        tracing::info!(
-                            task_id = %task_id,
-                            role = %name,
-                            kind = %kind,
-                            assignment = %assignment,
-                            agent = %agent_name,
-                            enabled = ?enabled,
-                            "ready task role"
-                        );
-                    }
-                }
-            }
-        }
-        if tasks
-            .as_array()
-            .map(|entries| entries.is_empty())
-            .unwrap_or(true)
-        {
-            match self.client.list_tasks(None, "").await {
-                Ok(pool) => {
-                    if let Some(entries) = pool.as_array() {
-                        tracing::info!(count = entries.len(), "task pool");
-                        for entry in entries.iter().take(20) {
-                            let task_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
-                            let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
-                            let workflow =
-                                entry.get("workflow").and_then(Value::as_str).unwrap_or("");
-                            let version = entry
-                                .get("workflow_version")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let state = entry.get("state").and_then(Value::as_str).unwrap_or("");
-                            let stage = entry.get("stage").and_then(Value::as_str).unwrap_or("");
-                            let dispatch = entry
-                                .get("dispatch_state")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let parent =
-                                entry.get("parent_id").and_then(Value::as_str).unwrap_or("");
-                            let bound = entry
-                                .get("actors")
-                                .and_then(Value::as_array)
-                                .map(|actors| actors.len())
-                                .unwrap_or(0);
-                            tracing::info!(
-                                task_id = %task_id,
-                                title = %title,
-                                workflow = %workflow,
-                                version = version,
-                                state = %state,
-                                stage = %stage,
-                                dispatch = %dispatch,
-                                parent = %parent,
-                                bound_actors = bound,
-                                "task"
-                            );
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(error = %error, "cannot list task pool"),
-            }
-        }
+        // The tool's answer is the ready list and nothing else. This used to log every ready
+        // task, its roles and - when the list was empty, the common case - the first 20 tasks
+        // of an unfiltered `list_tasks` call: an extra cross-project request on the
+        // "nothing to do" path, and task titles written to the agent's log, which is kept and
+        // read by project members.
         pretty(tasks)
     }
 }

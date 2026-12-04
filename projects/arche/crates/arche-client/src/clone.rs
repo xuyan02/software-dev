@@ -177,52 +177,37 @@ pub fn clone_from(
         // about a branch the remote has, and only another `arche fetch` would correct it.
         // A clone, unlike a fetch, is over at that point.
         complete_every_branch(&repo, "clone", transfer)?;
-        // The branches the refs name now, after the transfers completed them: every one
-        // of them is the remote's tip, which is what the local branches are pointed at.
-        let branches = repo.remote_branches()?;
-        let wanted = match branch {
-            Some(branch) => branches.iter().find(|(name, _)| name == branch),
-            None => branch_to_build_around(&branches),
-        };
-        let Some((branch, hash)) = wanted.map(|(name, hash)| (name.clone(), *hash)) else {
-            match branch {
-                Some(branch) => bail!(
-                    "clone: the remote stopped naming branch {branch} while the clone ran; \
-                     run `arche clone` again"
-                ),
-                None => bail!(
-                    "clone: the remote stopped naming every branch while the clone ran; \
-                     run `arche clone` again"
-                ),
-            }
-        };
-        // Repository::init creates a bootstrap main branch. Point every local
-        // branch at the remote commit so a subsequent push does not send a
-        // stale, non-fast-forward branch.
-        for (name, remote_hash) in &branches {
-            repo.set_ref(&format!("refs/heads/{name}"), *remote_hash)?;
-        }
-        repo.set_ref(&format!("refs/heads/{branch}"), hash)?;
-        // `Repository::init` created a bootstrap `main`, which is part of this
-        // repository's branch set only when the remote names it. Leaving it behind made
-        // the clone claim a branch the remote does not have: `arche branch list` named
-        // it, `arche checkout main` landed on the bootstrap commit (every object gone),
-        // and a `push` from it created `main` on the remote at that commit.
-        if !branches.iter().any(|(name, _)| name == DEFAULT_BRANCH) {
-            repo.delete_ref(&format!("refs/heads/{DEFAULT_BRANCH}"))?;
-        }
-        // `refs/remotes/origin/*` is written under the lock every writer of that
-        // batch takes (`Repository::lock_remote_refs`; see
-        // `FetchStaging::publish_and_point_at`, `point_at_listing` and the push
-        // side's `record_pushed_refs`): the lock covers "read the remote's
-        // listing, then point and prune from it", and a clone writing these refs
-        // outside it can overwrite a tip another command (an `arche fetch` in the
-        // same directory) read before its own write, or have this ref pruned as
-        // if the remote did not have the branch.
-        {
+        // The branches the refs name now, after the transfers completed them, and the
+        // branch this clone is built around: both are read under the remote-ref lock,
+        // because `complete_every_branch` pointed `refs/remotes/origin/*` from the listing
+        // it held - a list read outside that lock is the older snapshot `point_at_listing`
+        // exists to keep from being written back, and this clone already published the
+        // repository when it runs, so another command (`arche fetch` in the same
+        // directory) can be moving those refs at the same time.
+        let (branch, hash) = {
             let _remotes = repo.lock_remote_refs()?;
-            repo.set_ref(&format!("refs/remotes/origin/{branch}"), hash)?;
-        }
+            let branches = repo.remote_branches()?;
+            let wanted = match branch {
+                Some(branch) => branches.iter().find(|(name, _)| name == branch),
+                None => branch_to_build_around(&branches),
+            };
+            let Some((branch, hash)) = wanted.map(|(name, hash)| (name.clone(), *hash)) else {
+                match branch {
+                    Some(branch) => bail!(
+                        "clone: the remote stopped naming branch {branch} while the clone ran; \
+                         run `arche clone` again"
+                    ),
+                    None => bail!(
+                        "clone: the remote stopped naming every branch while the clone ran; \
+                         run `arche clone` again"
+                    ),
+                }
+            };
+            // The lock is already held, so the refs are written through the same rule the
+            // local branch uses rather than a copy of it.
+            point_clone_refs(&repo, &branches, &branch, hash, true)?;
+            (branch, hash)
+        };
         repo.set_head(&branch)?;
         repo.adopt_commit(hash)?;
         progress.set_phase("clone (repack)");
@@ -267,42 +252,20 @@ pub fn clone_from(
     // is taken through `Repository::adopt_record`, which records this operation's change
     // the way a network arrival does, so the guard held above covers one recorded change.
     copy_record_trees(&remote, &repo)?;
-    // Every branch of the remote repository, as the transport branch gets them from a
-    // transfer that carried every name: `copy_tree` carried every record tree, so a branch
-    // left out here is one this repository has the commits of but does not name - no
+    // Every branch of the remote repository, written by the one rule both clone branches
+    // use ([`point_clone_refs`]): `copy_tree` carried every record tree, so a branch left
+    // out here is one this repository has the commits of but does not name - no
     // `refs/heads`, no `refs/remotes/origin/<branch>` - which makes `arche checkout` say
     // "branch <name> does not exist" about a branch the remote has, and makes the
     // `refs/remotes/origin/<branch>` check an agent's preparation makes answer that the
-    // remote does not have it. The one rule for what a ref may name holds here too
-    // ([`point_at_listing`]): a branch is pointed at only when its commit record is here.
-    for (name, hash) in remote.branch_refs()? {
-        if !repo.has_record(PackKind::Commit, hash.0)? {
-            continue;
-        }
-        repo.set_ref(&format!("refs/heads/{name}"), hash)?;
-    }
+    // remote does not have it. The remote's branch set is read once here and the rule that
+    // decides what may be pointed at it is the one `point_at_listing` states: a branch is
+    // pointed at only when its commit record is here. The ref lock ([`lock_remote_refs`])
+    // is already held, so the helper does not take it again.
+    let branches = remote.branch_refs()?;
     // The branch this clone was asked for is read before the copy, so its tip is the one
     // the listing above may have moved past since: it is what the caller asked for.
-    repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
-    // `Repository::init` created a bootstrap `main`; a clone's branch set is the
-    // remote's, so a `main` the remote does not name is removed (see the transport
-    // branch above).
-    if !remote
-        .branch_refs()?
-        .iter()
-        .any(|(name, _)| name == DEFAULT_BRANCH)
-    {
-        repo.delete_ref(&format!("refs/heads/{DEFAULT_BRANCH}"))?;
-    }
-    // Both remote-tracking writes happen under the lock that owns that batch, as in the
-    // transport branch above.
-    for (name, hash) in remote.branch_refs()? {
-        if !repo.has_record(PackKind::Commit, hash.0)? {
-            continue;
-        }
-        repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
-    }
-    repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+    point_clone_refs(&repo, &branches, &branch, remote_head, true)?;
     drop(records);
     drop(held);
     repo.import_comments(&remote.export_comments()?, true)?;
@@ -346,4 +309,55 @@ fn branch_to_build_around(branches: &[(String, CommitHash)]) -> Option<&(String,
         .iter()
         .find(|(name, _)| name == DEFAULT_BRANCH)
         .or_else(|| branches.first())
+}
+
+/// Write the refs a finished clone names: the one rule both of [`clone_from`]'s branches use.
+///
+/// A clone's branch set is the remote's, and this is the only place that decides it: every
+/// branch whose commit record is here gets `refs/heads/<name>` and
+/// `refs/remotes/origin/<name>` ([`point_at_listing`] states the rule - a ref is pointed at
+/// a tip whose commit record this repository can serve, never at a name alone), the branch
+/// the caller asked for is pointed at `tip`, and the bootstrap `main` [`Repository::init`]
+/// created is removed when the remote does not name a `main` (leaving it behind made the
+/// clone claim a branch the remote does not have: `arche branch list` named it,
+/// `arche checkout main` landed on the bootstrap commit with every object gone, and a
+/// `push` from it created `main` on the remote at that commit).
+///
+/// `remotes_locked` says the caller already holds [`Repository::lock_remote_refs`]. That is
+/// the lock every writer of `refs/remotes/origin/*` takes - it covers "read the remote's
+/// listing, then point and prune from it", which is why a clone writing these refs outside
+/// it can overwrite a tip an `arche fetch` in the same directory read before its own write,
+/// or have this ref pruned as if the remote did not have the branch. The local branch of a
+/// clone holds it across the record copy, so it must not be taken a second time.
+fn point_clone_refs(
+    repo: &Repository,
+    branches: &[(String, CommitHash)],
+    branch: &str,
+    tip: CommitHash,
+    remotes_locked: bool,
+) -> Result<()> {
+    for (name, hash) in branches {
+        if !repo.has_record(PackKind::Commit, hash.0)? {
+            continue;
+        }
+        repo.set_ref(&format!("refs/heads/{name}"), *hash)?;
+    }
+    repo.set_ref(&format!("refs/heads/{branch}"), tip)?;
+    if !branches.iter().any(|(name, _)| name == DEFAULT_BRANCH) {
+        repo.delete_ref(&format!("refs/heads/{DEFAULT_BRANCH}"))?;
+    }
+    let held = if remotes_locked {
+        None
+    } else {
+        Some(repo.lock_remote_refs()?)
+    };
+    for (name, hash) in branches {
+        if !repo.has_record(PackKind::Commit, hash.0)? {
+            continue;
+        }
+        repo.set_ref(&format!("refs/remotes/origin/{name}"), *hash)?;
+    }
+    repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)?;
+    drop(held);
+    Ok(())
 }

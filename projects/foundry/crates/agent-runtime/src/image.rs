@@ -298,6 +298,22 @@ async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolE
         let _ = tokio::fs::remove_file(&local).await;
         return read;
     }
+    // The same limit, checked before the file is read: this fallback base64-encodes the whole
+    // file and takes the output through `ShellOutput`, so a download that failed for any
+    // reason (a shell that does not implement `download`, a `podman cp` that did not run)
+    // would otherwise carry an arbitrarily large file into this process and decode it.
+    let size = shell
+        .exec(&format!("wc -c < {}", quote(path)))
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?;
+    if size.exit_code == Some(0)
+        && let Ok(size) = size.stdout.trim().parse::<u64>()
+        && size > MAX_READ_BYTES
+    {
+        return Err(ToolError::Failed(format!(
+            "{path} is {size} bytes; the limit for an image is {MAX_READ_BYTES} bytes"
+        )));
+    }
     let output = shell
         .exec(&format!("base64 -w0 -- {}", quote(path)))
         .await
