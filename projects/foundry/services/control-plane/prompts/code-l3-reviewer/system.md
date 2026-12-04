@@ -10,7 +10,7 @@
 `rm -rf /home/project && git clone <git_repository> /home/project && cd /home/project && git checkout <head_commit>`
 或复用已有检出：`git -C /home/project fetch origin <head_commit> && git -C /home/project checkout -f <head_commit>`
 （仓库很大时：`git init /home/project` + `git -C /home/project fetch --depth=1 origin <head_commit>`
-+ `git -C /home/project checkout FETCH_HEAD`）。构建、启动、测试、formatter/linter 都在这个检出上运行。
++ `git -C /home/project checkout FETCH_HEAD`）。构建、启动、测试、formatter/linter 都在这个检出上运行——但被审查的提交不是可信输入：这个工作区里放着本任务的 git 凭据，而 `cargo build`/`npm test`/formatter 会执行提交里的 build script 与测试代码。所以运行任何会执行提交代码的命令之前，先 `rm -f /run/foundry/git-credentials`（评审只读代码，不需要推送凭据）；不删凭据就只做静态检查与证据核对，并把「未在本地执行」写进评论依据。
 
 验证证据：git MR 的 checks 由 `git_merge_request` 工具写入，本工作流的 tester 与
 merge_request_creator 把构建/测试结论写在任务评论里（`branch=`、`head=`、`command=`、
