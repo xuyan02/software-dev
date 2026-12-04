@@ -350,7 +350,7 @@ async fn approval_and_merge_are_task_operations() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stored.view().status_from(
+        stored.into_view().status_from(
             merged.task.state,
             merged.task.stage.as_ref().map(|stage| stage.as_str()),
             merged.task.result.as_ref().map(|result| result.as_str()),

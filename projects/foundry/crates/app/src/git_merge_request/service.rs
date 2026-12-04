@@ -353,7 +353,7 @@ impl GitMergeRequestService {
             .await?;
         let diff = self.repository.latest_diff(project_id, id).await?;
         Ok(GitMergeRequestDetail {
-            merge_request: merge_request.view(),
+            merge_request: merge_request.into_view(),
             threads,
             checks,
             diff,

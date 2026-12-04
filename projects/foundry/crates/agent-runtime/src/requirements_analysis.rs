@@ -5,10 +5,8 @@
 //! the space only when `arche check` reports no problems and the requirement
 //! subtree has no open review comments.
 
-use crate::tool_shell::quote;
-use crate::{
-    AgentRunRequest, ArchePrepareNode, ArcheUploadNode, RunError, RunResult, Shell, ShellOutput,
-};
+use crate::tool_shell::{ShellResult, call_shell, command_error, quote};
+use crate::{AgentRunRequest, ArchePrepareNode, ArcheUploadNode, RunError, RunResult, Shell};
 use async_trait::async_trait;
 use graph_agent::{
     Context, Graph, GraphError, LlmNode, ModelGateway, Node, NodeError, PromptTemplate,
@@ -16,7 +14,6 @@ use graph_agent::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
 
 const PREPARE_NODE: &str = "arche_prepare";
 const ANALYSIS_NODE: &str = "requirement_analysis";
@@ -50,10 +47,7 @@ impl RequirementAnalysisAgent {
                 ArchePrepareNode::new(Arc::clone(&shell), "requirements/", true),
             )
             .llm_node(ANALYSIS_NODE, RequirementAnalysisNode { system, user })
-            .node(
-                VERIFY_NODE,
-                RequirementAnalysisVerifyNode::new(Arc::clone(&shell)),
-            )
+            .node(VERIFY_NODE, RequirementAnalysisVerifyNode::new())
             .node(UPLOAD_NODE, ArcheUploadNode::new()?)
             .node(COMPLETE_NODE, TaskCompleteNode)
             .edge(PREPARE_NODE, 0, ANALYSIS_NODE)
@@ -253,13 +247,21 @@ fn completion_operation(task: &Value) -> Result<(String, String), String> {
 }
 
 /// Verify the requirements branch after an analysis or rework stage.
-pub struct RequirementAnalysisVerifyNode {
-    shell: Arc<dyn Shell>,
-}
+///
+/// The checks run through the `shell` tool like every other deterministic node: holding an
+/// `Arc<dyn Shell>` here gave this one stage its own quoting, its own 300 s timeout and its own
+/// rule for what a shell-level failure means, instead of the shared `tool_shell` helpers.
+pub struct RequirementAnalysisVerifyNode;
 
 impl RequirementAnalysisVerifyNode {
-    pub fn new(shell: Arc<dyn Shell>) -> Self {
-        Self { shell }
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for RequirementAnalysisVerifyNode {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -267,21 +269,15 @@ impl RequirementAnalysisVerifyNode {
 impl Node for RequirementAnalysisVerifyNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let workspace = workspace(ctx)?;
-        let check = arche(&self.shell, &workspace, "check requirement".to_owned()).await?;
-        let comments = arche(
-            &self.shell,
-            &workspace,
-            "comment list requirement --subtree --open".to_owned(),
-        )
-        .await?;
-
         let mut problems = Vec::new();
-        collect_problem(&mut problems, "arche check requirement", &check);
-        collect_problem(
+        let check = arche(ctx, &workspace, "check requirement", &mut problems).await;
+        let comments = arche(
+            ctx,
+            &workspace,
+            "comment list requirement --subtree --open",
             &mut problems,
-            "arche comment list requirement --subtree --open",
-            &comments,
-        );
+        )
+        .await;
 
         let passed = problems.is_empty();
         Ok(json!({
@@ -307,33 +303,42 @@ impl Node for RequirementAnalysisVerifyNode {
     }
 }
 
+/// Run one `arche` command in the workspace and record every failure of it in `problems`.
+///
+/// A shell-level failure (an unavailable capsule, a lost shell) arrives without an exit code or
+/// a stream of its own; it belongs in the report next to the command failures rather than ending
+/// the whole graph, which is what the shared helper reports it as.
+async fn arche(
+    ctx: &mut Context,
+    workspace: &str,
+    args: &str,
+    problems: &mut Vec<String>,
+) -> ShellResult {
+    let command = format!("cd {} && arche {args}", quote(workspace));
+    let output = match call_shell(ctx, &command).await {
+        Ok(output) => output,
+        Err(error) => ShellResult {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: error,
+        },
+    };
+    if output.exit_code != Some(0)
+        || !output.stdout.trim().is_empty()
+        || !output.stderr.trim().is_empty()
+    {
+        problems.push(command_error(&format!("arche {args}"), &output));
+    }
+    output
+}
+
 fn workspace(ctx: &Context) -> Result<String, NodeError> {
     ctx.var::<String>("arche_workspace")
         .or_else(|_| ctx.var::<String>("workspace"))
         .map_err(Into::into)
 }
 
-fn collect_problem(problems: &mut Vec<String>, command: &str, output: &ShellOutput) {
-    let stdout = output.stdout.trim();
-    let stderr = output.stderr.trim();
-    if output.exit_code == Some(0) && stdout.is_empty() && stderr.is_empty() {
-        return;
-    }
-
-    let mut message = format!("{command} failed");
-    if let Some(code) = output.exit_code {
-        message.push_str(&format!(" (exit {code})"));
-    }
-    if !stdout.is_empty() {
-        message.push_str(&format!("\n{stdout}"));
-    }
-    if !stderr.is_empty() {
-        message.push_str(&format!("\n{stderr}"));
-    }
-    problems.push(message);
-}
-
-fn command_output(output: &ShellOutput) -> Value {
+fn command_output(output: &ShellResult) -> Value {
     json!({
         "exit_code": output.exit_code,
         "stdout": output.stdout,
@@ -341,26 +346,12 @@ fn command_output(output: &ShellOutput) -> Value {
     })
 }
 
-async fn arche(
-    shell: &Arc<dyn Shell>,
-    workspace: &str,
-    args: String,
-) -> Result<ShellOutput, NodeError> {
-    let command = format!("cd {} && arche {}", quote(workspace), args);
-    match tokio::time::timeout(Duration::from_secs(300), shell.exec(&command)).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(NodeError::failed(error.to_string())),
-        Err(_) => Err(NodeError::failed(format!(
-            "shell command timed out: {command}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ToolError;
+    use crate::{ShellOutput, ShellTool, ToolError};
     use async_trait::async_trait;
+    use graph_agent::ToolRegistry;
     use std::sync::Mutex;
 
     struct FakeShell {
@@ -409,6 +400,14 @@ mod tests {
         let mut ctx = Context::new();
         ctx.set_var("arche_workspace", "/home/project".to_owned())
             .unwrap();
+        ctx
+    }
+
+    fn context_with(shell: Arc<FakeShell>) -> Context {
+        let mut ctx = context();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ShellTool::new(shell))).unwrap();
+        ctx.set_tool_registry(Arc::new(registry));
         ctx
     }
 
@@ -467,8 +466,8 @@ mod tests {
     #[tokio::test]
     async fn passes_when_checks_and_comments_are_empty() {
         let shell = FakeShell::new(|_| output(0, "", ""));
-        let node = RequirementAnalysisVerifyNode::new(shell.clone());
-        let mut ctx = context();
+        let node = RequirementAnalysisVerifyNode::new();
+        let mut ctx = context_with(shell.clone());
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -492,8 +491,8 @@ mod tests {
                 output(0, "", "")
             }
         });
-        let node = RequirementAnalysisVerifyNode::new(shell);
-        let mut ctx = context();
+        let node = RequirementAnalysisVerifyNode::new();
+        let mut ctx = context_with(shell);
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -518,8 +517,8 @@ mod tests {
                 output(0, "", "")
             }
         });
-        let node = RequirementAnalysisVerifyNode::new(shell);
-        let mut ctx = context();
+        let node = RequirementAnalysisVerifyNode::new();
+        let mut ctx = context_with(shell);
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -539,8 +538,8 @@ mod tests {
                 output(0, "", "")
             }
         });
-        let node = RequirementAnalysisVerifyNode::new(shell);
-        let mut ctx = context();
+        let node = RequirementAnalysisVerifyNode::new();
+        let mut ctx = context_with(shell);
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 
@@ -552,10 +551,15 @@ mod tests {
     #[tokio::test]
     async fn falls_back_to_the_workspace_variable() {
         let shell = FakeShell::new(|_| output(0, "", ""));
-        let node = RequirementAnalysisVerifyNode::new(shell.clone());
+        let node = RequirementAnalysisVerifyNode::new();
         let mut ctx = Context::new();
         ctx.set_var("workspace", "/home/project".to_owned())
             .unwrap();
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ShellTool::new(shell.clone())))
+            .unwrap();
+        ctx.set_tool_registry(Arc::new(registry));
 
         let result = node.run(Value::Null, &mut ctx).await.unwrap();
 

@@ -4493,7 +4493,10 @@ pub async fn list_git_merge_requests(
         None => state.git_merge_requests.list(project_id).await?,
     };
     Ok(Json(
-        requests.into_iter().map(|request| request.view()).collect(),
+        requests
+            .into_iter()
+            .map(|request| request.into_view())
+            .collect(),
     ))
 }
 
@@ -4531,7 +4534,7 @@ pub async fn create_git_merge_request(
             },
         )
         .await?;
-    Ok(Json(request.view()))
+    Ok(Json(request.into_view()))
 }
 
 pub async fn get_git_merge_request(
@@ -4690,7 +4693,7 @@ pub async fn git_merge_requests_page(
     let requests = match state.git_merge_requests.list(project.id).await {
         Ok(requests) => requests
             .into_iter()
-            .map(|request| request.view())
+            .map(|request| request.into_view())
             .collect::<Vec<_>>(),
         Err(error) => return auth::web_error(error),
     };
@@ -4988,7 +4991,7 @@ pub async fn update_git_merge_request_head(
                 body.head_commit,
             )
             .await?
-            .view(),
+            .into_view(),
     ))
 }
 
@@ -5101,7 +5104,7 @@ pub async fn approve_git_merge_request(
         .approve(project_id, merge_request_id, session.id)
         .await?;
     advance_git_merge_request_task(&state, project_id, &approved, session.id).await?;
-    Ok(Json(approved.view()))
+    Ok(Json(approved.into_view()))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5137,7 +5140,7 @@ pub async fn merge_git_merge_request(
                 .await?
         }
     };
-    Ok(Json(merge_request.view()))
+    Ok(Json(merge_request.into_view()))
 }
 
 pub async fn approve_git_merge_request_form(

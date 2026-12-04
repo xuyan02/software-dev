@@ -98,8 +98,9 @@ pub struct GitMergeRequestDAO {
 }
 
 impl GitMergeRequestDAO {
-    pub fn view(&self) -> GitMergeRequest {
-        GitMergeRequest::from(self.clone())
+    /// Consume the row to answer its read model; see `ArcheMergeRequestDAO::into_view`.
+    pub fn into_view(self) -> GitMergeRequest {
+        self.into()
     }
 
     pub fn validate(&self) -> Result<(), String> {

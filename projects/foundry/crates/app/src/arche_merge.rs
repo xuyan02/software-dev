@@ -11,9 +11,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use foundry_domain::{
-    ARCHE_MERGE_OPERATION, AccountKind, Actor, ArcheMergeRequestDAO, DomainEvent, DomainEventKind,
-    MergeRequestDetail, MergeRequestDiff, MergeRequestReview, OperationName, Project, RoleKey,
-    TaskActorDAO, TaskDAO, TaskState, WorkflowId,
+    ARCHE_MERGE_OPERATION, AccountKind, Actor, ArcheMergeRequest, ArcheMergeRequestDAO,
+    DomainEvent, DomainEventKind, MergeRequestDetail, MergeRequestDiff, MergeRequestReview,
+    OperationName, Project, RoleKey, TaskActorDAO, TaskDAO, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -716,13 +716,14 @@ impl MergeRequestService {
             return Ok(None);
         };
         let task = self.tasks.get(project.id, request.task_id, viewer).await?;
-        let status = request.view().status_from(
+        let merge_request = request.into_view();
+        let status = merge_request.status_from(
             task.state,
             task.stage.as_ref().map(|stage| stage.as_str()),
             task.result.as_ref().map(|result| result.as_str()),
         );
         Ok(Some(MergeRequestReview {
-            merge_request: request.view(),
+            merge_request,
             task,
             status,
         }))
@@ -750,13 +751,14 @@ impl MergeRequestService {
     ) -> Result<MergeRequestReview, ServiceError> {
         let request = self.load(project.id, id).await?;
         let task = self.tasks.get(project.id, request.task_id, viewer).await?;
-        let status = request.view().status_from(
+        let merge_request = request.into_view();
+        let status = merge_request.status_from(
             task.state,
             task.stage.as_ref().map(|stage| stage.as_str()),
             task.result.as_ref().map(|result| result.as_str()),
         );
         Ok(MergeRequestReview {
-            merge_request: request.view(),
+            merge_request,
             task,
             status,
         })
@@ -770,17 +772,19 @@ impl MergeRequestService {
     ) -> Result<MergeRequestDetail, ServiceError> {
         let request = self.load(project.id, id).await?;
         let task = self.tasks.get(project.id, request.task_id, viewer).await?;
-        let status = request.view().status_from(
-            task.state,
-            task.stage.as_ref().map(|stage| stage.as_str()),
-            task.result.as_ref().map(|result| result.as_str()),
-        );
+        // The diff names the two commits, so it is read before the row turns into its view.
         let diff = self
             .arche
             .diff(project, &request.target_commit, &request.source_commit)
             .await?;
+        let merge_request = request.into_view();
+        let status = merge_request.status_from(
+            task.state,
+            task.stage.as_ref().map(|stage| stage.as_str()),
+            task.result.as_ref().map(|result| result.as_str()),
+        );
         Ok(MergeRequestDetail {
-            merge_request: request.view(),
+            merge_request,
             task,
             status,
             changes: diff.changes,
@@ -1083,13 +1087,16 @@ impl MergeRequestService {
         viewer: TaskViewer,
     ) -> Result<MergeRequestReview, ServiceError> {
         let task = self.tasks.get(project.id, request.task_id, viewer).await?;
-        let status = request.view().status_from(
+        // One conversion for both answers: the status is read off the view that is returned,
+        // instead of building the view twice.
+        let merge_request = ArcheMergeRequest::from(request.clone());
+        let status = merge_request.status_from(
             task.state,
             task.stage.as_ref().map(|stage| stage.as_str()),
             task.result.as_ref().map(|result| result.as_str()),
         );
         Ok(MergeRequestReview {
-            merge_request: request.view(),
+            merge_request,
             task,
             status,
         })

@@ -5,7 +5,7 @@
 //! the audit trail. The approved design content digest is stored here because
 //! it binds the human approval to the content, not to comment metadata.
 
-use crate::{Task, TaskDAO, TaskState};
+use crate::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -53,8 +53,13 @@ pub struct ArcheMergeRequestDAO {
 }
 
 impl ArcheMergeRequestDAO {
-    pub fn view(&self) -> ArcheMergeRequest {
-        ArcheMergeRequest::from(self.clone())
+    /// Consume the row to answer its read model.
+    ///
+    /// The view is the row with the same fields, so a borrowed conversion would clone every
+    /// string anyway; a caller that read the row out of the repository owns it. Keeping the
+    /// conversion by value says that, and removes the copy `view(&self)` made before the move.
+    pub fn into_view(self) -> ArcheMergeRequest {
+        self.into()
     }
 }
 
@@ -109,14 +114,6 @@ impl From<ArcheMergeRequestDAO> for ArcheMergeRequest {
 }
 
 impl ArcheMergeRequest {
-    pub fn status(&self, task: &TaskDAO) -> MergeRequestStatus {
-        self.status_from(
-            task.state,
-            task.stage.as_ref().map(|stage| stage.as_str()),
-            task.result.as_ref().map(|result| result.as_str()),
-        )
-    }
-
     pub fn status_from(
         &self,
         state: TaskState,
@@ -216,7 +213,7 @@ pub struct MergeRequestDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{StageKey, TaskResult, WorkflowId};
+    use crate::{StageKey, TaskDAO, TaskResult, WorkflowId};
 
     fn task(state: TaskState, stage: &str, result: Option<&str>) -> TaskDAO {
         let now = OffsetDateTime::now_utc();
@@ -232,6 +229,16 @@ mod tests {
         task.stage = Some(StageKey::new(stage));
         task.result = result.map(TaskResult::new);
         task
+    }
+
+    /// The status of a request reviewed by `task`. `status_from` takes the three values it
+    /// reads, so only this test helper needs the whole row.
+    fn status(request: &ArcheMergeRequest, task: &TaskDAO) -> MergeRequestStatus {
+        request.status_from(
+            task.state,
+            task.stage.as_ref().map(StageKey::as_str),
+            task.result.as_ref().map(TaskResult::as_str),
+        )
     }
 
     fn request() -> ArcheMergeRequest {
@@ -261,24 +268,33 @@ mod tests {
     fn status_follows_the_review_task() {
         let mut request = request();
         assert_eq!(
-            request.status(&task(TaskState::InProgress, "review", None)),
+            status(&request, &task(TaskState::InProgress, "review", None)),
             MergeRequestStatus::Reviewing
         );
         assert_eq!(
-            request.status(&task(TaskState::InProgress, "merge", None)),
+            status(&request, &task(TaskState::InProgress, "merge", None)),
             MergeRequestStatus::Approved
         );
         assert_eq!(
-            request.status(&task(TaskState::Completed, "merge", Some("rejected"))),
+            status(
+                &request,
+                &task(TaskState::Completed, "merge", Some("rejected"))
+            ),
             MergeRequestStatus::Rejected
         );
         assert_eq!(
-            request.status(&task(TaskState::Completed, "merge", Some("merged"))),
+            status(
+                &request,
+                &task(TaskState::Completed, "merge", Some("merged"))
+            ),
             MergeRequestStatus::Merged
         );
         request.merge_commit = Some("cc".to_string());
         assert_eq!(
-            request.status(&task(TaskState::Completed, "merge", Some("closed"))),
+            status(
+                &request,
+                &task(TaskState::Completed, "merge", Some("closed"))
+            ),
             MergeRequestStatus::Merged
         );
     }

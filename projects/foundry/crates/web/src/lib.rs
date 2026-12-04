@@ -7095,11 +7095,14 @@ mod git_merge_request_web_tests {
             merged_at: None,
             delivery_url: None,
         };
+        // The row is consumed by `into_view` below, so what the other fixtures still need from
+        // it is read first.
+        let request_id = request.id;
         let thread = GitReviewThread {
             thread: foundry_domain::GitReviewThreadDAO {
                 id: Uuid::now_v7(),
                 project_id: project.id,
-                merge_request_id: request.id,
+                merge_request_id: request_id,
                 anchor_commit: request.head_commit.clone(),
                 anchor: GitReviewAnchor::FileLine {
                     path: "src/login.rs".to_string(),
@@ -7119,7 +7122,7 @@ mod git_merge_request_web_tests {
             comments: vec![GitReviewCommentDAO {
                 id: Uuid::now_v7(),
                 project_id: project.id,
-                merge_request_id: request.id,
+                merge_request_id: request_id,
                 thread_id: Uuid::now_v7(),
                 author_kind: "human".to_string(),
                 author_id: account.id,
@@ -7127,27 +7130,29 @@ mod git_merge_request_web_tests {
                 created_at: now,
             }],
         };
+        let base_commit = request.base_commit.clone();
+        let head_commit = request.head_commit.clone();
         let detail = GitMergeRequestDetail {
-            merge_request: request.view(),
+            merge_request: request.into_view(),
             threads: vec![thread],
             checks: vec![GitMergeRequestCheckDAO {
                 id: Uuid::now_v7(),
                 project_id: project.id,
-                merge_request_id: request.id,
+                merge_request_id: request_id,
                 kind: "test".to_string(),
                 command: "cargo test".to_string(),
                 exit_code: Some(0),
                 summary: "passed".to_string(),
                 log: "ok".to_string(),
-                commit: request.head_commit.clone(),
+                commit: head_commit.clone(),
                 created_at: now,
             }],
             diff: Some(GitMergeRequestDiffDAO {
                 id: Uuid::now_v7(),
                 project_id: project.id,
-                merge_request_id: request.id,
-                base_commit: request.base_commit.clone(),
-                head_commit: request.head_commit.clone(),
+                merge_request_id: request_id,
+                base_commit,
+                head_commit,
                 // A real `git diff` carries the file's blob pair; the line anchor
                 // must use it (`2222222` here), not the commit id.
                 patch: "diff --git a/src/login.rs b/src/login.rs\nindex 1111111..2222222 100644\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1 @@\n-old\n+fixed\n".to_string(),
