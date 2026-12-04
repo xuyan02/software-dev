@@ -69,11 +69,23 @@ cargo test --workspace
 ```
 
 或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、`scripts/check-deny-coverage.sh`
-（每一层是否为每个 member 作出取舍）与 `cargo deny check`（license/advisory/依赖方向策略，见
-`deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
+（每一层是否为每个 member 作出取舍）、`cargo deny check`（license/advisory/依赖方向策略，见
+`deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
+`docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
 workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
 命令的 `standalone` 作业），因此「加一条门禁」或「提升一个 workspace」只改脚本一处。另一处例外是
 workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，由 CI 的 `editor` 作业跑
 `npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分），脚本结束时也会打印
 同样三条命令。
+
+### 数据库迁移
+
+`projects/foundry/migrations/*.sql` 里已经应用过的文件**不可修改**：`sqlx::migrate!` 在编译期嵌入每个
+文件并记录校验和，`store.migrate()` 在控制面启动路径上比对它，文件一变就是「线上服务无法启动」，而
+`cargo test` 用的是全新库、校验和永远匹配，看不到这个问题。要修数据就新写一个迁移（`0079` 就是这么
+来的），不要改旧文件。
+
+这条规则由 `scripts/check-migrations.sh` 执行：`projects/foundry/migrations.checksums.txt` 记录每个
+迁移文件的 sha256，内容与记录不符即失败。新增迁移后用 `scripts/check-migrations.sh --add` 记录它
+——该模式只追加未记录的文件，绝不重写已有的记录，所以改过的旧迁移不会因为重跑脚本而「合法化」。

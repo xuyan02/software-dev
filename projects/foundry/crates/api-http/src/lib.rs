@@ -2,7 +2,11 @@ pub mod arche;
 pub mod auth;
 pub mod dto;
 pub mod error;
-#[allow(dead_code)]
+// `routes` is private and its handlers are reached through the router: `dead_code` stays on
+// for the module, because a handler that is implemented but never registered - or a helper
+// whose last caller went away - is exactly what the router cannot check and a blanket
+// `#[allow(dead_code)]` would hide. Only the four types the crate re-exports below are its
+// public surface.
 mod routes;
 
 pub use arche::ArcheAccess;

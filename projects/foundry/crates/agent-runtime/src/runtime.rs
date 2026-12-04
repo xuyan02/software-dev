@@ -82,7 +82,7 @@ enum RuntimeMode {
     CodeQualityReview(u8),
     CodeQualityFinalize,
     IntegrationTestFinalize,
-    CodeSummary,
+    CodeSummary(codesummary::Round),
     RequirementAnalysis,
     RequirementDefinitionReview,
     RequirementContentReview,
@@ -168,16 +168,18 @@ impl AgentRuntime {
         }
     }
 
+    /// A CodeSummary agent, for the round its caller runs it as ([`codesummary::Round`]).
     pub fn new_codesummary(
         model: Arc<dyn ModelGateway>,
         tools: Arc<ToolRegistry>,
         shell: Arc<dyn Shell>,
+        round: codesummary::Round,
     ) -> Self {
         Self {
             model,
             tools,
             shell: Some(shell),
-            mode: RuntimeMode::CodeSummary,
+            mode: RuntimeMode::CodeSummary(round),
         }
     }
 
@@ -544,7 +546,7 @@ impl AgentRuntime {
                 integration_test::run_finalize(&self.tools, request).await
             }
             RuntimeMode::Generic => self.run_generic(request).await,
-            RuntimeMode::CodeSummary => self.run_codesummary(request).await,
+            RuntimeMode::CodeSummary(round) => self.run_codesummary(*round, request).await,
             RuntimeMode::RequirementAnalysis => {
                 requirements_analysis::run(
                     Arc::clone(&self.model),
@@ -719,11 +721,16 @@ impl AgentRuntime {
         }
     }
 
-    async fn run_codesummary(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
+    async fn run_codesummary(
+        &self,
+        round: codesummary::Round,
+        request: AgentRunRequest,
+    ) -> Result<RunResult, RunError> {
         codesummary::run(
             Arc::clone(&self.model),
             Arc::clone(&self.tools),
             self.shell.clone(),
+            round,
             request,
         )
         .await

@@ -24,7 +24,7 @@ use foundry_agent_runtime::{
     TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskLinksListTool,
     TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
     TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool,
-    TriggerListTool, VisualPoolBatchTool, WriteFileTool, compose_system_prompt,
+    TriggerListTool, VisualPoolBatchTool, WriteFileTool, codesummary, compose_system_prompt,
 };
 use foundry_domain::{AgentDefinition, CapsuleProfile};
 use graph_agent::{
@@ -1897,7 +1897,21 @@ fn build_runtime(
                 definition.name
             )
         })?;
-        Ok(AgentRuntime::new_codesummary(model, Arc::new(tools), shell))
+        // Which round this is comes from the role, not from the shape of the task input: the
+        // group round writes to a branch of its own and hands it over as a merge request, the
+        // project round commits to the shared `arche_branch`, so "the input did not look like a
+        // group" may not quietly pick the second one (`codesummary::Round`).
+        let round = if definition.role.starts_with("code_summary_group:") {
+            codesummary::Round::Group
+        } else {
+            codesummary::Round::Project
+        };
+        Ok(AgentRuntime::new_codesummary(
+            model,
+            Arc::new(tools),
+            shell,
+            round,
+        ))
     } else if let Some(mode) = deterministic_mode(&definition.role) {
         Ok(AgentRuntime::new_deterministic(
             model,

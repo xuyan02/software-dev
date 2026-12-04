@@ -93,6 +93,44 @@ fn group_input(ctx: &Context) -> Option<GroupInput> {
         .filter(|input: &GroupInput| !input.files.is_empty())
 }
 
+/// What one run of this graph summarizes, said by the caller instead of inferred from the shape
+/// of the task input.
+///
+/// The two rounds write to opposite places: a group commits to its own
+/// `design-consistency-groups/<task-id>` branch and hands it over as a merge request, while the
+/// project round commits straight to the project's `arche_branch` and creates no merge request at
+/// all. That decision used to be `group_input(ctx).is_some()`, so a group task whose input lost its
+/// `files` field (a renamed field, a dispatcher that sent an empty array) did not fail - it took
+/// the project path, committed a group's work to the shared branch and skipped the merge request,
+/// and nothing downstream could tell the difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Round {
+    /// The project's own `arche_branch`: no group branch, no merge request.
+    Project,
+    /// One design-consistency group: its own branch and its own merge request.
+    Group,
+}
+
+/// The group the round summarizes, for a group round, and `None` for the project round.
+///
+/// A group round whose input names no file fails here instead of falling back to the project
+/// round ([`Round`]): the two write to different branches, so "the mode could not be told" is not
+/// something to decide by default.
+fn round_input(round: Round, ctx: &Context) -> Result<Option<GroupInput>, NodeError> {
+    match round {
+        Round::Group => {
+            let input = group_input(ctx).ok_or_else(|| {
+                NodeError::failed(
+                    "this round summarizes one group, and its input names no file to summarize: \
+                     `files` is missing or empty",
+                )
+            })?;
+            Ok(Some(input))
+        }
+        Round::Project => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ProjectInfo {
     id: String,
@@ -115,11 +153,12 @@ pub async fn run(
     model: Arc<dyn ModelGateway>,
     tools: Arc<ToolRegistry>,
     shell: Option<Arc<dyn Shell>>,
+    round: Round,
     request: AgentRunRequest,
 ) -> Result<RunResult, RunError> {
     let shell =
         shell.ok_or_else(|| RunError::Graph("CodeSummary requires an agent shell".to_owned()))?;
-    let graph = build_graph(Arc::clone(&shell))?;
+    let graph = build_graph(Arc::clone(&shell), round)?;
     let llm = Arc::new(LlmRuntime::new(
         model,
         tools,
@@ -197,7 +236,7 @@ pub async fn run(
     })
 }
 
-fn build_graph(shell: Arc<dyn Shell>) -> Result<Graph, RunError> {
+fn build_graph(shell: Arc<dyn Shell>, round: Round) -> Result<Graph, RunError> {
     let builder = Graph::builder("codesummary")
         .entry("prepare")
         .exit("done")
@@ -206,6 +245,7 @@ fn build_graph(shell: Arc<dyn Shell>) -> Result<Graph, RunError> {
             "prepare",
             PrepareNode {
                 shell: Arc::clone(&shell),
+                round,
             },
         )
         .node(
@@ -237,7 +277,7 @@ fn build_graph(shell: Arc<dyn Shell>) -> Result<Graph, RunError> {
                 shell: Arc::clone(&shell),
             },
         )
-        .node("verify", VerifyNode { shell })
+        .node("verify", VerifyNode { shell, round })
         .edge("prepare", 0, "select_item")
         .edge("select_item", 0, "summarize")
         .edge("select_item", 1, "fix")
@@ -351,6 +391,7 @@ fn no_progress(ctx: &mut Context, signature: String) -> Result<bool, NodeError> 
 
 struct PrepareNode {
     shell: Arc<dyn Shell>,
+    round: Round,
 }
 
 #[async_trait]
@@ -369,7 +410,7 @@ impl Node for PrepareNode {
         .exit_code
             == Some(0);
 
-        let group = group_input(ctx);
+        let group = round_input(self.round, ctx)?;
         let base_branch = group
             .as_ref()
             .map(|group| group.target_branch.trim())
@@ -1080,6 +1121,7 @@ impl Node for ApplyAllNode {
 
 struct VerifyNode {
     shell: Arc<dyn Shell>,
+    round: Round,
 }
 
 #[async_trait]
@@ -1138,7 +1180,7 @@ impl Node for VerifyNode {
         // to `arche push` (a failed push fails the run and retries into this stage with the
         // commit already in the branch). The merge-request record for this task is the one
         // witness of "an earlier round handed this branch over", so it is what decides.
-        let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
+        let group_mode = self.round == Round::Group;
         let submitted_before = if group_mode {
             submitted_merge_request(ctx).await?
         } else {
@@ -1576,7 +1618,27 @@ mod tests {
 
     #[test]
     fn builds_the_codesummary_graph() {
-        let graph = build_graph(Arc::new(NoopShell)).expect("graph");
+        let graph = build_graph(Arc::new(NoopShell), Round::Project).expect("graph");
         assert_eq!(graph.id(), "codesummary");
+    }
+
+    /// The round is the caller's answer, not something the input decides: a group round whose
+    /// input names no file fails, instead of quietly taking the project path - which would commit
+    /// a group's work to the shared `arche_branch` and create no merge request at all.
+    #[test]
+    fn a_group_round_needs_the_files_it_summarizes() {
+        let context = Context::new();
+        let error = round_input(Round::Group, &context)
+            .expect_err("a group round without files was accepted");
+        assert!(
+            error.to_string().contains("names no file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            round_input(Round::Project, &context)
+                .expect("the project round needs no group input")
+                .is_none(),
+            "the project round took a group input"
+        );
     }
 }

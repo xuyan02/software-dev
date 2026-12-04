@@ -3495,18 +3495,6 @@ fn require_contribute(session: &ApiSession) -> Result<(), ApiError> {
     }
 }
 
-fn require_dispose(session: &ApiSession) -> Result<(), ApiError> {
-    if session.can_dispose() {
-        Ok(())
-    } else {
-        Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "project role does not allow dispositions",
-        ))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------

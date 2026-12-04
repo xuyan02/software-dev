@@ -27,6 +27,14 @@ cargo test --workspace
 scripts/check-deny-coverage.sh
 cargo deny check
 
+# An applied migration is immutable, and that rule only holds if something reads
+# it: `sqlx::migrate!` checksums each migration it applied and `store.migrate()`
+# runs on the control plane's startup path, so an edited file is a deployed
+# service that cannot start - while `cargo test` migrates a fresh database and
+# sees nothing. `scripts/check-migrations.sh` compares every file against the
+# recorded checksum; adding one is `scripts/check-migrations.sh --add`.
+scripts/check-migrations.sh
+
 for dir in "${STANDALONE[@]}"; do
   echo "==> $dir"
   (
