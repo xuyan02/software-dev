@@ -33,6 +33,8 @@ mod routes;
 mod session;
 mod stdio;
 
+// Test fixtures shared by more than one module's tests live here; each module keeps its
+// own tests next to the rule they pin.
 #[cfg(test)]
 mod tests;
 

@@ -675,3 +675,190 @@ fn failure_is_io(error: &anyhow::Error) -> bool {
         .chain()
         .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
 }
+
+/// The tests of the rule this module states: they run the module through the same
+/// entry points its callers use, so a change to this rule fails here and nowhere else.
+#[cfg(test)]
+mod tests {
+    use crate::body::{HeldBytes, MAX_IN_FLIGHT_ANSWERS};
+    use crate::routes::{Answer, Ask, Repositories, answer};
+    use crate::session::PushSessions;
+    use crate::stdio::StdioIdentity;
+    use crate::tests::stdio_session;
+    use arche_core::Repository;
+    use arche_core::pack::{PushBundle, encode_bundle};
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// A record write outside a push session is refused with one rule and each transport's own
+    /// way of opening a session: a client of stdio is told to send `PUSH`, not to add a query
+    /// parameter its transport has nowhere to put - a client that did what the other transport's
+    /// sentence said would never succeed.
+    #[test]
+    fn a_record_write_outside_a_session_names_how_this_transport_opens_one() {
+        let temp = TempDir::new().unwrap();
+        Repository::init(temp.path()).unwrap();
+
+        let answer = stdio_session(
+            temp.path(),
+            StdioIdentity::Client,
+            "PUT objects/aa/bb/cc 6\nsymbol\n",
+        );
+        assert!(
+            answer.contains(crate::routes::RECORD_WRITES_NEED_A_SESSION),
+            "the write was not refused with the shared rule: {answer:?}"
+        );
+        assert!(
+            answer.contains("PUSH"),
+            "the answer does not say how a stdio client opens a session: {answer:?}"
+        );
+        assert!(
+            !answer.contains("?push="),
+            "the answer names a request this transport does not have: {answer:?}"
+        );
+    }
+    /// A record this server cannot read is this server's failure, and both transports say so: the
+    /// name has already been checked, so what is left is a loose file or a pack's index this binary
+    /// cannot read - `500` over HTTP, one `ERR` line over stdio. Only a name that is not a record
+    /// path is the request's own answer (`400`), and neither answer ends a stdio session.
+    #[test]
+    fn a_record_this_server_cannot_read_is_its_own_failure() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        // A directory where a loose record belongs: opening it succeeds on Unix and the read does
+        // not, so this is a read failure and not a missing record, on every platform.
+        fs::create_dir_all(repo.dir().join("objects/dd/ee/ff")).unwrap();
+
+        // The route: the read failure is an error (HTTP's `500`, stdio's `ERR`), the name that is
+        // not a record path is a refusal (`400`).
+        let repositories = Repositories::new(
+            root.path().to_path_buf(),
+            Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+            Arc::from([String::from("main")]),
+        );
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let ask = |path: &'static str| Ask {
+            method: "GET",
+            path,
+            body: &[],
+            admin: true,
+            answers: &room,
+        };
+        assert!(
+            answer(&repositories, &ask("/app/files/objects/dd/ee/ff")).is_err(),
+            "a record this server cannot read was answered as the request's mistake"
+        );
+        let refused = answer(&repositories, &ask("/app/files/etc/passwd")).unwrap();
+        assert!(
+            matches!(&refused, Answer::Refused(text) if text == crate::answers::INVALID_RECORD_NAME),
+            "a name that is not a record path was not refused as one"
+        );
+
+        // The session: both failures are answered, and the next command is still served.
+        let answered = stdio_session(
+            &root.path().join("app"),
+            StdioIdentity::Admin,
+            "GET objects/dd/ee/ff\nGET etc/passwd\nSOURCE\n",
+        );
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(lines.len(), 3, "{answered:?}");
+        assert!(
+            lines[0].starts_with("ERR "),
+            "a record this server cannot read had no answer: {answered:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!("ERR {}", crate::answers::INVALID_RECORD_NAME),
+            "a name that is not a record path was answered as something else: {answered:?}"
+        );
+        assert_eq!(
+            lines[2], "OK 0",
+            "the session stopped serving after a failed read: {answered:?}"
+        );
+    }
+    /// A record the staging area will not take is this server's failure and not the request's -
+    /// `500` over HTTP, an `ERR` line over stdio - while only the request's own names are refused
+    /// as its mistake: a session this server never answered, and a bundle record that is not one a
+    /// bundle may carry. Both routes that stage records end in that one answer
+    /// (`staging_answer`), so the split is pinned here by the type of the failure.
+    #[test]
+    fn a_staging_area_this_server_cannot_write_is_its_own_failure() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        let sessions = Arc::new(PushSessions::with_idle(Duration::from_secs(60)));
+        let repositories = Repositories::new(
+            root.path().to_path_buf(),
+            Arc::clone(&sessions),
+            Arc::from([String::from("main")]),
+        );
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let area = sessions.open(&repo).unwrap();
+
+        // A directory where the record belongs: `staged_size` succeeds and the write's rename onto
+        // it does not, which is what a full disk, a `tmp` this process may not write or a mount
+        // that went read-only looks like from `PushSession::stage`.
+        let relative = "objects/aa/bb/cc";
+        fs::create_dir_all(repo.incoming_path(&area).unwrap().join(relative)).unwrap();
+        let path = format!("/app/files/{relative}?push={area}");
+        let failed = answer(
+            &repositories,
+            &Ask {
+                method: "PUT",
+                path: &path,
+                body: b"record",
+                admin: true,
+                answers: &room,
+            },
+        );
+        assert!(
+            failed.is_err(),
+            "a record this server could not stage was answered as the request's mistake"
+        );
+
+        // A session name this server never answered is the request's own answer, on the same
+        // route and through the same decision.
+        let refused = answer(
+            &repositories,
+            &Ask {
+                method: "PUT",
+                path: "/app/files/objects/aa/bb/cc?push=made-up",
+                body: b"record",
+                admin: true,
+                answers: &room,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&refused, Answer::Refused(text) if text.contains("no push session")),
+            "a session the server never opened was not refused as the request's mistake"
+        );
+
+        // A bundle record that is not one a bundle may carry - a zero hash - is the request's
+        // answer too; the area that takes a record it can write is not.
+        let bundle = encode_bundle(&PushBundle {
+            records: vec![arche_core::pack::PackRecord {
+                kind: arche_core::pack::PackKind::Symbol,
+                hash: arche_core::Hash32::ZERO,
+                payload: b"symbol".to_vec(),
+            }],
+            refs: Vec::new(),
+        });
+        let refused = answer(
+            &repositories,
+            &Ask {
+                method: "POST",
+                path: "/app/push",
+                body: &bundle,
+                admin: true,
+                answers: &room,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&refused, Answer::Refused(text) if text.contains("zero hash")),
+            "a bundle record that is not one was not refused as the request's mistake"
+        );
+    }
+}

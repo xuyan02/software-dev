@@ -575,3 +575,173 @@ pub(crate) fn run_stdio(
         }
     }
 }
+
+/// The tests of the rule this module states: they run the module through the same
+/// entry points its callers use, so a change to this rule fails here and nowhere else.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::{HeldBytes, MAX_IN_FLIGHT_ANSWERS};
+    use crate::routes::{Answer, Ask, Repositories, answer};
+    use crate::session::PushSessions;
+    use crate::tests::{a_comment_store_answer, stdio_session, stdio_session_bytes};
+    use arche_core::Repository;
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// The comment store is one answer on both transports: what stdio writes for `COMMENTS` and for
+    /// `COMMENTS <len>` is the table the same rule answers with, framed the way this transport frames
+    /// an answer - not a whole table written out because a session happens to build it in memory
+    /// anyway.
+    #[test]
+    fn a_stdio_session_answers_a_comment_store_the_way_the_rule_does() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.comment_add("technical/app", "a comment the store carries")
+            .unwrap();
+        let table = repo.export_comments().unwrap();
+
+        // `COMMENTS`: this repository's table, after the length that frames it.
+        let answered = stdio_session_bytes(
+            &root.path().join("app"),
+            StdioIdentity::Admin,
+            b"COMMENTS\n",
+        );
+        let (answered_table, declared) = a_comment_store_answer(&answered);
+        assert_eq!(
+            declared,
+            answered_table.len(),
+            "the length line does not say how much followed it"
+        );
+        assert_eq!(
+            answered_table,
+            table.as_slice(),
+            "the session answered something other than the store's own table"
+        );
+
+        // `COMMENTS <len>`: the table the store merged it into, under the same rule and the same
+        // framing - so both commands that answer with a table answer it the same way.
+        // The declared length frames the rest of the stream, so nothing follows the table.
+        let mut script = format!("COMMENTS {}\n", table.len()).into_bytes();
+        script.extend_from_slice(&table);
+        let answered = stdio_session_bytes(&root.path().join("app"), StdioIdentity::Admin, &script);
+        let (answered_table, declared) = a_comment_store_answer(&answered);
+        assert_eq!(
+            declared,
+            answered_table.len(),
+            "the length line does not say how much followed it"
+        );
+        assert_eq!(
+            answered_table,
+            repo.export_comments().unwrap().as_slice(),
+            "the session answered something other than the table it merged into"
+        );
+
+        // The same table over HTTP: `GET <repo>/comments` answers what the session answered, because
+        // the rule is one (`crate::answers::comments_answer`) and both transports reach it - the
+        // framing is the only part that differs.
+        let repositories = Repositories::new(
+            root.path().to_path_buf(),
+            Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+            Arc::from([String::from("main")]),
+        );
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let Answer::Body(body) = answer(
+            &repositories,
+            &Ask {
+                method: "GET",
+                path: "/app/comments",
+                body: &[],
+                admin: true,
+                answers: &room,
+            },
+        )
+        .unwrap() else {
+            panic!("HTTP did not answer the comment store with a body");
+        };
+        assert_eq!(
+            body.as_bytes(),
+            answered_table,
+            "the two transports answered one comment store differently"
+        );
+    }
+    /// The comment store is read and merged in the command that asks for it, so a store this server
+    /// cannot read is that command's answer - one `ERR` line naming the reason, the way HTTP's `500`
+    /// carries it - and not the end of the session with no frame at all.
+    #[test]
+    fn a_stdio_session_answers_a_comment_store_it_cannot_read() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        // A store this build cannot decode: what a truncated or newer `.arche/comments` looks like.
+        fs::write(repo.dir().join("comments"), b"XXXX").unwrap();
+
+        // A table this build cannot read either, declared the way the client declares it: the
+        // length frames the rest of the stream, so the merge is the command's answer.
+        let incoming = b"CMT1\x09\x00\x00\x00\x00";
+        let mut script = format!("COMMENTS\nCOMMENTS {}\n", incoming.len()).into_bytes();
+        script.extend_from_slice(incoming);
+        script.extend_from_slice(b"SOURCE\n");
+
+        let answered = stdio_session_bytes(&root.path().join("app"), StdioIdentity::Admin, &script);
+        let answered = String::from_utf8(answered).unwrap();
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(lines.len(), 3, "{answered:?}");
+        for (index, line) in lines.iter().take(2).enumerate() {
+            assert!(
+                line.starts_with("ERR "),
+                "the store a command asked about had no answer ({index}): {answered:?}"
+            );
+        }
+        assert_eq!(
+            lines[2], "OK 0",
+            "the session stopped serving after a store it could not read: {answered:?}"
+        );
+    }
+    /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
+    /// and that is the transport the server used to leave unjudged, so a client that
+    /// presents no admin identity must not be able to move `main` - while a session the
+    /// process started as the admin moves the same refs, exactly like a request carrying
+    /// the admin token.
+    #[test]
+    fn a_stdio_session_is_judged_by_the_same_branch_rule() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        // A commit on another branch, so the ref update below moves `main` onto a commit
+        // the repository can serve: what refuses it is then the branch rule and nothing
+        // else.
+        repo.branch_create("feature").unwrap();
+        repo.checkout("feature", false).unwrap();
+        repo.create_technical_system("second").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("second", true).unwrap();
+        let tip = repo.ref_hash("refs/heads/feature").unwrap().unwrap();
+        // The value the client last saw `main` at: the expectation a push carries.
+        let base = repo.ref_hash("refs/heads/main").unwrap().unwrap();
+        let refset = format!(
+            "REFSET\nmain\t{}\t{}\t1\nEND\n",
+            base.to_hex(),
+            tip.to_hex()
+        );
+
+        let client = stdio_session(temp.path(), StdioIdentity::Client, &refset);
+        assert!(
+            client.contains("ERR protected branch main may only be moved by the admin"),
+            "a client moved a protected branch over stdio: {client:?}"
+        );
+
+        let admin = stdio_session(temp.path(), StdioIdentity::Admin, &refset);
+        assert_eq!(admin, "OK\n", "the admin was refused: {admin:?}");
+        assert_eq!(
+            repo.ref_hash("refs/heads/main").unwrap(),
+            Some(tip),
+            "the admin's push did not move the branch"
+        );
+    }
+}

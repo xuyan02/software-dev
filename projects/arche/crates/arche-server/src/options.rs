@@ -198,3 +198,120 @@ impl ServerOptions {
         }
     }
 }
+
+/// The tests of the rule this module states: they run the module through the same
+/// entry points its callers use, so a change to this rule fails here and nowhere else.
+#[cfg(test)]
+mod tests {
+    use crate::options::ServerOptions;
+    use std::net::TcpListener;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// The branch rule is a policy that has to be readable back, and one that cannot be
+    /// mistyped into silence: a protected value that is not a branch name matches no
+    /// branch and would protect nothing, so it is refused when the server starts instead
+    /// of being carried along. What did take effect is what the startup line names -
+    /// including the empty set (only a library caller can ask for it), which is a policy
+    /// too and is named as such rather than looking like a default.
+    #[test]
+    fn a_protected_branch_rule_is_validated_and_named() {
+        let default = ServerOptions::new("root");
+        default.validate().unwrap();
+        assert_eq!(default.protected_line(), "main");
+
+        let misspelt = ServerOptions::new("root").protected(vec!["release branch".to_owned()]);
+        let error = format!("{:#}", misspelt.validate().unwrap_err());
+        assert!(
+            error.contains("invalid protected branch name"),
+            "a name that can never match a branch was accepted: {error}"
+        );
+
+        // `--protect release` protects `release` and no longer `main`: the set is the
+        // flags', not the flags plus the default, and this is the value the server says.
+        let replaced = ServerOptions::new("root").protected(vec!["release".to_owned()]);
+        assert_eq!(replaced.protected_line(), "release");
+
+        let nothing = ServerOptions::new("root").protected(Vec::new());
+        nothing.validate().unwrap();
+        assert_eq!(nothing.protected_line(), "none");
+    }
+    /// A zero timeout is not "no limit", it is a server that fails every request: the socket
+    /// refuses a zero wait (`set_read_timeout` / `set_write_timeout` answer `InvalidInput`, so
+    /// the head is never read and even the `400` cannot be written), and a request given no
+    /// time at all runs out before its first byte is read. Neither value can take effect, so
+    /// both are refused where the protected names are refused - when the server starts, with
+    /// an error naming the option, instead of on every request with one blaming the request.
+    #[test]
+    fn a_timeout_that_cannot_take_effect_is_refused() {
+        ServerOptions::new("root").validate().unwrap();
+
+        let no_io_wait = ServerOptions::new("root").io_timeout(Duration::ZERO);
+        let error = format!("{:#}", no_io_wait.validate().unwrap_err());
+        assert!(
+            error.contains("io_timeout"),
+            "a zero wait on a read or a write was accepted: {error}"
+        );
+
+        let no_request_time = ServerOptions::new("root").request_timeout(Duration::ZERO);
+        let error = format!("{:#}", no_request_time.validate().unwrap_err());
+        assert!(
+            error.contains("request_timeout"),
+            "a request given no time at all was accepted: {error}"
+        );
+
+        // The startup path asks the same question, so the refusal happens before the listening
+        // line is printed and before the first `accept`: a server that cannot serve a single
+        // request is not one that starts and then blames each request for it.
+        let temp = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = format!(
+            "{:#}",
+            crate::http::serve_with_listener(
+                &ServerOptions::new(temp.path()).io_timeout(Duration::ZERO),
+                listener,
+            )
+            .unwrap_err()
+        );
+        assert!(
+            error.contains("io_timeout"),
+            "a server with a zero io_timeout started anyway: {error}"
+        );
+    }
+    /// A connection limit of zero is the same kind of value as a zero timeout: it is not a
+    /// policy ("no limit", which some configuration conventions read `0` as) but a server that
+    /// serves nothing. `Connections::enter` refuses every connection at `0`, so the server
+    /// would print its listening line, accept, and answer every peer `503 too many
+    /// connections` - a text that blames the server's load and not the value that was set.
+    /// It is refused where it is configured, naming the option, before the loop starts.
+    #[test]
+    fn a_connection_limit_that_serves_nothing_is_refused() {
+        let no_connections = ServerOptions::new("root").max_connections(0);
+        let error = format!("{:#}", no_connections.validate().unwrap_err());
+        assert!(
+            error.contains("max_connections"),
+            "a limit of zero connections was accepted: {error}"
+        );
+
+        // One is the smallest limit that serves something, and it stays accepted.
+        ServerOptions::new("root")
+            .max_connections(1)
+            .validate()
+            .unwrap();
+
+        let temp = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = format!(
+            "{:#}",
+            crate::http::serve_with_listener(
+                &ServerOptions::new(temp.path()).max_connections(0),
+                listener,
+            )
+            .unwrap_err()
+        );
+        assert!(
+            error.contains("max_connections"),
+            "a server with a connection limit of zero started anyway: {error}"
+        );
+    }
+}

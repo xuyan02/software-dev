@@ -877,4 +877,97 @@ mod tests {
             "the area of the given-up session was kept"
         );
     }
+    use crate::session::PushSessions;
+    use arche_core::Repository;
+
+    /// A session a client stopped addressing has to be given up by the server on
+    /// its own: the client that abandoned it never makes another request, so an
+    /// expiry that only runs when a request arrives keeps the area - and the lease
+    /// that tells a sweep its owner is still there - for the life of the process.
+    #[test]
+    fn a_session_past_its_deadline_is_given_up_without_another_request() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+
+        let area = sessions.open(&repo).unwrap();
+        sessions
+            .stage(&repo, &area, "symbols/aa/bb/cc", b"symbol")
+            .unwrap();
+        let path = repo.incoming_path(&area).unwrap();
+        let lease = path.with_extension("lock");
+        assert!(path.is_dir());
+        assert!(lease.is_file());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (path.exists() || lease.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists(), "the abandoned area was kept");
+        assert!(!lease.exists(), "the abandoned lease was kept");
+        assert!(sessions.lock().is_empty(), "the session was kept");
+    }
+    /// The area a live session stages into is not reaped: the deadline is about
+    /// being unaddressed, not about existing. A record write is what addresses a session
+    /// ([`PushSessions::stage`]), so it is the request that keeps the area - and it is also
+    /// where the record lands, in the same step.
+    #[test]
+    fn a_session_that_is_still_addressed_keeps_its_area() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_millis(50));
+
+        let name = sessions.open(&repo).unwrap();
+        let area = repo.incoming_path(&name).unwrap();
+        let relative = "symbols/aa/bb/cc";
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(20));
+            sessions.stage(&repo, &name, relative, b"symbol").unwrap();
+            assert!(
+                area.join(relative).is_file(),
+                "the area of a session that is being addressed was reaped"
+            );
+        }
+        assert_eq!(sessions.lock().len(), 1);
+    }
+    /// Two uploads never share a staging area, and the server is what keeps them apart: every
+    /// session is opened by [`PushSessions::open`], its area is named and leased there, and a
+    /// request can only address a name it was answered. A name a client sent would make the two
+    /// one session - one area holding both their records, one `PUT refs` publishing what the
+    /// other upload was still writing - which is what the rule "the area is the session's, not
+    /// the client's" forbids.
+    #[test]
+    fn two_uploads_do_not_share_a_staging_area() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let sessions = PushSessions::with_idle(Duration::from_secs(3600));
+
+        let first = sessions.open(&repo).unwrap();
+        let second = sessions.open(&repo).unwrap();
+        assert_ne!(
+            first, second,
+            "two uploads were given one name, so one area"
+        );
+        assert_ne!(
+            repo.incoming_path(&first).unwrap(),
+            repo.incoming_path(&second).unwrap(),
+            "two uploads stage into one directory"
+        );
+        assert_eq!(sessions.lock().len(), 2);
+
+        // A name this server never answered is not a session, and it is not opened here: a
+        // request cannot bring in the name of the area it stages into.
+        let error = sessions
+            .stage(&repo, "session-1", "symbols/aa/bb/cc", b"symbol")
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no push session"),
+            "{error:#}"
+        );
+        assert!(
+            sessions.take(&repo, "session-1").is_err(),
+            "a name this server never answered was taken as a session"
+        );
+        assert_eq!(sessions.lock().len(), 2);
+    }
 }

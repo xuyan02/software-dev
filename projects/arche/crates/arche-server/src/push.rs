@@ -336,3 +336,103 @@ impl RefUpdates {
         }
     }
 }
+
+/// The tests of the rule this module states: they run the module through the same
+/// entry points its callers use, so a change to this rule fails here and nowhere else.
+#[cfg(test)]
+mod tests {
+    use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
+    use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
+    use arche_core::{CommitHash, Repository};
+    use tempfile::TempDir;
+
+    /// A push is committed in one place, and both transports reach it: the HTTP and
+    /// stdio commands differ in what they decode, not in what they do. The test that
+    /// pins the shared step is the value it builds - one ref update per ref the client
+    /// asked for, refused when it names more than a push may carry.
+    #[test]
+    fn a_push_is_as_many_refs_as_the_client_named_and_no_more() {
+        let zero = "0".repeat(64);
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        let mut refs = RefUpdates::default();
+        refs.line(&format!("main\t{zero}\t{first}\t0"));
+        refs.line("not a ref line");
+        // A non-zero expectation is the value the client last saw the ref at.
+        refs.line(&format!("feature/x\t{first}\t{second}\t1"));
+        let updates = refs.finish().unwrap();
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(updates[0].0, "refs/heads/main");
+        assert_eq!(updates[0].1, None, "a zero expectation is no expectation");
+        assert!(updates[1].1.is_some());
+        assert!(updates[1].3, "the force flag was lost");
+
+        let mut too_many = RefUpdates::default();
+        let line = format!("main\t{zero}\t{first}\t0");
+        for _ in 0..=MAX_REF_UPDATES {
+            too_many.line(&line);
+        }
+        assert!(
+            too_many.finish().is_err(),
+            "a push carried more ref updates than one push may"
+        );
+    }
+    /// How many refs one push may move is one answer for both ways a push can arrive, and the bundle
+    /// is held to it twice: where it stops being bytes - so a count the sender chose never becomes an
+    /// allocation here - and where every push is committed, which is the one place all four commands
+    /// reach.
+    #[test]
+    fn a_bundle_is_as_many_refs_as_a_push_may_carry_and_no_more() {
+        let mut bundle = PushBundle {
+            records: Vec::new(),
+            refs: Vec::new(),
+        };
+        for _ in 0..=MAX_REF_UPDATES {
+            bundle.refs.push(RefCommand {
+                branch: "main".to_owned(),
+                expected: CommitHash::ZERO,
+                new: CommitHash::ZERO,
+                force: false,
+            });
+        }
+        let error = decode_bundle(&encode_bundle(&bundle))
+            .expect_err("a bundle carrying more refs than a push may was decoded");
+        assert!(
+            format!("{error:#}").contains(&MAX_REF_UPDATES.to_string()),
+            "the bundle was refused for another reason: {error:#}"
+        );
+
+        // The same count on the path the transports build: a push is committed in one place, and a
+        // count neither framing refused is refused there, before any of it is published.
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let token = bundle.refs.remove(0);
+        let updates = bundle
+            .refs
+            .iter()
+            .chain(std::iter::once(&token))
+            .map(|command| {
+                (
+                    format!("refs/heads/{}", command.branch),
+                    None,
+                    command.new,
+                    command.force,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), MAX_REF_UPDATES + 1);
+        let push = Push::new(
+            None,
+            updates,
+            "test push",
+            PushPolicy::new(Vec::new(), true),
+        );
+        let error = push
+            .commit(&repo)
+            .expect_err("a push with more refs than one push may was committed");
+        assert!(
+            format!("{error:#}").contains(&MAX_REF_UPDATES.to_string()),
+            "the push was refused for another reason: {error:#}"
+        );
+    }
+}
