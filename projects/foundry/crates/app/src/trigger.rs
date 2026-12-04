@@ -75,6 +75,18 @@ pub trait TriggerRepository: Send + Sync {
     async fn list_due(&self, now: OffsetDateTime) -> Result<Vec<Trigger>, RepoError>;
     async fn insert_run(&self, run: &TriggerRun) -> Result<(), RepoError>;
     async fn runs(&self, project_id: Uuid, trigger_id: Uuid) -> Result<Vec<TriggerRun>, RepoError>;
+    /// The newest run of a trigger, or `None` when it never ran.
+    ///
+    /// Separate from [`TriggerRepository::runs`] because the callers that ask "did the last
+    /// round finish productive work" (`continuous_run_is_idle`) must not read the whole
+    /// history: `trigger_runs` is append-only and a continuous trigger re-arms the moment its
+    /// run ends, so `runs` grows with uptime and reading it once per 30 s sweep made the scan
+    /// cost proportional to the trigger's age.
+    async fn latest_run(
+        &self,
+        project_id: Uuid,
+        trigger_id: Uuid,
+    ) -> Result<Option<TriggerRun>, RepoError>;
     async fn has_active_run(&self, trigger_id: Uuid) -> Result<bool, RepoError>;
 }
 
@@ -806,8 +818,11 @@ where
     /// previous run ended without a successful result, wait for the idle
     /// backoff instead of spinning.
     async fn continuous_run_is_idle(&self, trigger: &Trigger) -> Result<bool, ServiceError> {
-        let runs = self.triggers.runs(trigger.project_id, trigger.id).await?;
-        let Some(run) = runs.first() else {
+        let Some(run) = self
+            .triggers
+            .latest_run(trigger.project_id, trigger.id)
+            .await?
+        else {
             return Ok(false);
         };
         let task = self

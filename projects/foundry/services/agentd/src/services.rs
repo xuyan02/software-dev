@@ -19,6 +19,27 @@ use tokio::sync::Mutex;
 const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Which image a service capsule may run.
+///
+/// `service_start`'s `image` argument comes from the model, and the capsule it creates mounts
+/// the agent's workspace, joins the capsule network and runs whatever entrypoint the image
+/// carries. The only image the platform vetted is the one agentd was configured with
+/// (`config.shell_image`), so a name the model supplies is accepted only when it is that one:
+/// anything else would let a prompt injection pull and run an arbitrary image with the
+/// workspace and the network of the project. Compared by normalised name so `podman.io/x:1`
+/// and `localhost/x:1`-style aliasing does not matter more than it has to.
+fn image_is_allowed(requested: &str, configured: &str) -> bool {
+    let requested = requested.trim();
+    if requested == configured.trim() {
+        return true;
+    }
+    // A digest-pinned reference to the configured repository is the same image.
+    match requested.split_once('@') {
+        Some((repository, _)) => repository == configured.split('@').next().unwrap_or(configured),
+        None => false,
+    }
+}
+
 pub struct ServiceCapsules {
     agent_id: String,
     image: String,
@@ -62,7 +83,16 @@ impl ServiceCapsules {
         if self.services.lock().await.contains_key(&handle) {
             return Err(format!("service {handle} already exists"));
         }
-        let image = image.unwrap_or(self.image.as_str()).to_string();
+        let image = match image {
+            Some(requested) if !image_is_allowed(requested, &self.image) => {
+                return Err(format!(
+                    "service image {requested} is not the image this agent may run ({})",
+                    self.image
+                ));
+            }
+            Some(requested) => requested.to_string(),
+            None => self.image.clone(),
+        };
         // Creating the capsule may pull the image; it must not happen under the
         // `services` lock, which `service_stop` needs to reclaim a stuck service.
         let capsule = match tokio::time::timeout(

@@ -1,4 +1,4 @@
-use crate::auth::{hash_token, new_session_token, verify_password};
+use crate::auth::{dummy_password_hash, hash_token, new_session_token, verify_password_off_thread};
 use crate::error::ServiceError;
 use crate::ports::{AccountRepository, SessionRepository};
 use foundry_domain::{Account, AccountKind, Session};
@@ -32,16 +32,22 @@ where
     }
 
     pub async fn login(&self, handle: &str, password: &str) -> Result<LoginResult, ServiceError> {
-        let account = self
-            .accounts
-            .get_by_handle(handle.trim())
-            .await?
-            .ok_or_else(invalid_credentials)?;
-
-        let Some(password_hash) = account.password_hash.as_deref() else {
+        let account = self.accounts.get_by_handle(handle.trim()).await?;
+        let Some(account) = account else {
+            // Same work as a real check, so "no such handle" and "wrong password" take the same
+            // time as well as sending the same message. Returning early here made response time
+            // an oracle for which handles exist.
+            verify_password_off_thread(password.to_string(), dummy_password_hash().to_string())
+                .await;
             return Err(invalid_credentials());
         };
-        if !verify_password(password, password_hash) {
+
+        let Some(password_hash) = account.password_hash.clone() else {
+            verify_password_off_thread(password.to_string(), dummy_password_hash().to_string())
+                .await;
+            return Err(invalid_credentials());
+        };
+        if !verify_password_off_thread(password.to_string(), password_hash).await {
             return Err(invalid_credentials());
         }
         if !account.is_active() {
@@ -80,10 +86,12 @@ where
         // An agent task can run for longer than the initial session TTL. Slide
         // the session forward while the agent keeps using it; throttle writes
         // until the session is within a day of expiring.
+        // The absolute lifetime lives on `Session` itself: this call cannot push the expiry
+        // past it, so a token kept warm by regular use still ends after `MAX_SESSION_LIFETIME`.
         if account.kind == AccountKind::Agent
             && session.expires_at - now < time::Duration::hours(24)
+            && session.extend(now, self.session_ttl_hours)
         {
-            session.expires_at = now + time::Duration::hours(self.session_ttl_hours.max(1));
             self.sessions.save(&session).await?;
         }
         Ok(Some(account))

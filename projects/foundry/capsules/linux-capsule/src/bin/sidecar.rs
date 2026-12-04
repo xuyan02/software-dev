@@ -83,9 +83,20 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // Authentication fails closed. An empty token used to mean "no authentication", and the
+    // default listen address is reachable from every other capsule on the same podman
+    // network, where `/api/input` injects real X events and `/api/screenshot` reads the
+    // screen. Only an explicitly requested debug mode may start without one.
     let token = std::env::var("LINUX_CAPSULE_TOKEN").unwrap_or_default();
+    let allow_anonymous = std::env::var_os("LINUX_CAPSULE_ALLOW_ANONYMOUS").is_some();
     if token.is_empty() {
-        tracing::warn!("LINUX_CAPSULE_TOKEN is empty; the sidecar has no authentication");
+        if !allow_anonymous {
+            anyhow::bail!(
+                "LINUX_CAPSULE_TOKEN is empty: the sidecar refuses to serve its control plane \
+                 without a token (set LINUX_CAPSULE_ALLOW_ANONYMOUS=1 for a local debug run)"
+            );
+        }
+        tracing::warn!("LINUX_CAPSULE_TOKEN is empty and LINUX_CAPSULE_ALLOW_ANONYMOUS is set");
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -147,6 +158,10 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state);
 
+    // The listen address stays the container's own interface: the host publishes
+    // `127.0.0.1:<port>:8099`, and rootless port forwarding reaches this address rather than
+    // the container's loopback. What makes that safe is no longer the binding but the token,
+    // which is now required (see above) and compared in constant time.
     let addr = std::env::var("LINUX_CAPSULE_ADDR").unwrap_or_else(|_| "0.0.0.0:8099".to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -164,15 +179,31 @@ async fn auth(
     if state.token.is_empty() {
         return Ok(next.run(request).await);
     }
-    let expected = format!("Bearer {}", state.token);
-    match request
+    let presented = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-    {
-        Some(value) if value == expected => Ok(next.run(request).await),
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match presented {
+        // The token is the only thing between a peer on the capsule network and X input, so
+        // the comparison is byte-wise constant time rather than an early-exit `==`.
+        Some(value) if constant_time_eq(value.as_bytes(), state.token.as_bytes()) => {
+            Ok(next.run(request).await)
+        }
         _ => Err(StatusCode::UNAUTHORIZED),
     }
+}
+
+/// Compare two byte strings without exiting early on the first difference.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
 }
 
 async fn health() -> Json<serde_json::Value> {

@@ -13,6 +13,10 @@ SKIP_PACKAGES=0
 SKIP_IMAGE=0
 SKIP_SMOKE=0
 ENABLE_LINGER=0
+# Readiness bound for the smoke test. Must not be shorter than the library's own
+# STARTUP_TIMEOUT (30 s, capsules/browser-capsule/src/lib.rs): the smoke test answers
+# "can this capsule work", not "can it work within 15 s".
+SMOKE_READY_SECONDS="${SMOKE_READY_SECONDS:-35}"
 TMP_DIR="$(mktemp -d)"
 SMOKE_CONTAINERS=()
 cleanup() {
@@ -36,15 +40,26 @@ Usage: ./install.sh [options]
   -h, --help          Show this help
 
 Environment:
+  SMOKE_READY_SECONDS=35
+                      Readiness bound for the smoke test; at least the library's
+                      STARTUP_TIMEOUT (30 s)
   BASE_IMAGE=...      Debian base image; use a registry mirror if Docker Hub is unreachable
   DEBIAN_MIRROR=...   Debian apt mirror host (default: deb.debian.org)
   IMAGE=...           Output image tag (default: localhost/browser-capsule:1)
 EOF
 }
 
+require_value() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "option $1 requires a value" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image) IMAGE="$2"; shift 2 ;;
+        --image) require_value "$@"; IMAGE="$2"; shift 2 ;;
         --rebuild) REBUILD=1; shift ;;
         --skip-packages) SKIP_PACKAGES=1; shift ;;
         --skip-image) SKIP_IMAGE=1; shift ;;
@@ -225,8 +240,13 @@ PY
             "$IMAGE")"
         SMOKE_CONTAINERS+=("$CID")
         READY=0
-        for _ in $(seq 1 150); do
-            if curl -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
+        # Same readiness bound as BrowserCapsule::create (STARTUP_TIMEOUT = 30s in
+        # src/lib.rs), not a shorter one: a first boot on a cold host has to create the
+        # Chromium profile, build the font cache and load fonts-noto-cjk under 2 CPUs.
+        # A window shorter than the library's would fail here on hosts where create()
+        # succeeds, and "install.sh failed" would stop meaning "the capsule is unusable".
+        for _ in $(seq 1 "$((SMOKE_READY_SECONDS * 10))"); do
+            if curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
                 READY=1
                 break
             fi

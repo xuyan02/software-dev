@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::{PostgresStore, map_write_error};
 
+/// How many runs one history request returns. `trigger_runs` only grows, so the list needs a
+/// bound that does not depend on how long the trigger has existed.
+const RUN_HISTORY_LIMIT: i64 = 200;
+
 #[derive(Debug, FromRow)]
 struct TriggerRow {
     id: Uuid,
@@ -190,17 +194,42 @@ impl TriggerRepository for PostgresStore {
     }
 
     async fn runs(&self, project_id: Uuid, trigger_id: Uuid) -> Result<Vec<TriggerRun>, RepoError> {
+        // `trigger_runs` is append-only and a scheduled trigger adds a row every period, so an
+        // unbounded `order by created_at desc` turns one history request into a scan of the
+        // trigger's whole life. The list is capped; callers that need "the newest run" ask for
+        // it directly via `latest_run`.
         let rows: Vec<RunRow> = sqlx::query_as(
             "select r.id, r.trigger_id, r.task_id, r.reason, r.triggered_by, r.created_at \
              from trigger_runs r join triggers t on t.id = r.trigger_id \
-             where t.project_id=$1 and r.trigger_id=$2 order by r.created_at desc",
+             where t.project_id=$1 and r.trigger_id=$2 \
+             order by r.created_at desc limit $3",
         )
         .bind(project_id)
         .bind(trigger_id)
+        .bind(RUN_HISTORY_LIMIT)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
         rows.into_iter().map(run_from_row).collect()
+    }
+
+    async fn latest_run(
+        &self,
+        project_id: Uuid,
+        trigger_id: Uuid,
+    ) -> Result<Option<TriggerRun>, RepoError> {
+        let row: Option<RunRow> = sqlx::query_as(
+            "select r.id, r.trigger_id, r.task_id, r.reason, r.triggered_by, r.created_at \
+             from trigger_runs r join triggers t on t.id = r.trigger_id \
+             where t.project_id=$1 and r.trigger_id=$2 \
+             order by r.created_at desc limit 1",
+        )
+        .bind(project_id)
+        .bind(trigger_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(run_from_row).transpose()
     }
 
     async fn has_active_run(&self, trigger_id: Uuid) -> Result<bool, RepoError> {

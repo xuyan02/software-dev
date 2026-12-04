@@ -17,6 +17,7 @@ tracing.workspace = true
 argon2.workspace = true
 sha2.workspace = true
 rand_core.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

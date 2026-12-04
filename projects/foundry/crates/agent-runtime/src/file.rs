@@ -57,8 +57,11 @@ impl Tool for ReadFileTool {
         let path = parse_string(&arguments, "path")?;
         let offset = parse_usize(&arguments, "offset")?;
         let limit = parse_usize(&arguments, "limit")?;
-        let content = read_shell_file(&self.shell, &path).await?;
-        Ok(ToolOutput::success(select_lines(&content, offset, limit)))
+        // The byte limit is applied inside the shell, not after the whole file has crossed the
+        // capsule channel: reading a few hundred MB of build output only to keep 64 KiB of it
+        // sized the peak memory of one tool call (and the channel transfer) by the file.
+        let content = read_shell_window(&self.shell, &path, offset, limit).await?;
+        Ok(ToolOutput::success(content))
     }
 }
 
@@ -245,17 +248,39 @@ async fn write_shell_file(
     result
 }
 
-fn select_lines(content: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    let start = offset.unwrap_or(1).max(1) - 1;
-    let lines = content.split_inclusive('\n').collect::<Vec<_>>();
-    if start >= lines.len() {
-        return String::new();
+/// Read the requested line window of a file, with the byte limit applied by the shell.
+///
+/// `tail`/`head` cut the stream before it crosses the capsule channel, so a `read_file` over a
+/// huge file transfers (at most) one budget instead of the whole file; `head` exiting closes
+/// the pipe, so `tail` and `cat` stop reading rather than being drained first.
+async fn read_shell_window(
+    shell: &Arc<dyn Shell>,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<String, ToolError> {
+    let start = offset.unwrap_or(1).max(1);
+    // The pipeline's exit status is `head`'s, so a missing or unreadable path has to be
+    // reported before the pipe is built; otherwise it looks like an empty file.
+    let quoted_path = shell_quote(path);
+    let mut pipeline = format!(
+        "if [ ! -f {quoted_path} ]; then echo {message} >&2; exit 1; fi; tail -n +{start} -- {quoted_path}",
+        message = shell_quote(&format!("cannot read {path}"))
+    );
+    if let Some(limit) = limit {
+        pipeline.push_str(&format!(" | head -n {limit}"));
     }
-    let end = limit
-        .map(|limit| start.saturating_add(limit))
-        .unwrap_or(usize::MAX)
-        .min(lines.len());
-    truncate_read(lines[start..end].concat())
+    pipeline.push_str(&format!(" | head -c {}", MAX_READ_BYTES + 1));
+    let output = shell.exec(&pipeline).await?;
+    if output.exit_code != Some(0) {
+        let message = output.stderr.trim();
+        return Err(ToolError::Failed(if message.is_empty() {
+            format!("cannot read {path}")
+        } else {
+            format!("cannot read {path}: {message}")
+        }));
+    }
+    Ok(truncate_read(output.stdout))
 }
 
 fn truncate_read(mut text: String) -> String {
@@ -337,9 +362,77 @@ mod tests {
         }
     }
 
+    /// The line/byte window `read_file` asks the shell for:
+    /// `tail -n +<start> -- <path>[ | head -n <limit>] | head -c <bytes>`.
+    ///
+    /// Parsed rather than string-compared because the point of the window is that the byte
+    /// limit is applied by the shell: the fake has to honour it, otherwise the test would pass
+    /// for an implementation that still ships the whole file.
+    fn parse_window(command: &str) -> Option<(String, usize, Option<usize>, usize)> {
+        let pipeline = &command[command.find("tail -n +")?..];
+        let rest = pipeline.strip_prefix("tail -n +")?;
+        let (start, rest) = rest.split_once(" -- ")?;
+        let mut rest = rest;
+        let path = match rest.split_once(" | ") {
+            Some((path, remainder)) => {
+                rest = remainder;
+                unquote(path)
+            }
+            None => {
+                let path = unquote(rest);
+                rest = "";
+                path
+            }
+        };
+        let mut limit = None;
+        if let Some(after) = rest.strip_prefix("head -n ") {
+            let (value, remainder) = after.split_once(" | ").unwrap_or((after, ""));
+            limit = value.parse().ok();
+            rest = remainder;
+        }
+        let bytes = rest.strip_prefix("head -c ")?.parse().ok()?;
+        Some((path, start.parse().ok()?, limit, bytes))
+    }
+
+    fn window_of(content: &str, start: usize, limit: Option<usize>, bytes: usize) -> String {
+        let start = start.max(1) - 1;
+        let lines = content.split_inclusive('\n').collect::<Vec<_>>();
+        if start >= lines.len() {
+            return String::new();
+        }
+        let end = limit
+            .map(|limit| start.saturating_add(limit))
+            .unwrap_or(usize::MAX)
+            .min(lines.len());
+        let mut text = lines[start..end].concat();
+        if text.len() > bytes {
+            let mut end = bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n[read truncated at 64 KiB; use offset/limit]");
+        }
+        text
+    }
+
     #[async_trait]
     impl Shell for MemoryShell {
         async fn exec(&self, command: &str) -> Result<crate::ShellOutput, ToolError> {
+            if let Some((path, start, limit, bytes)) = parse_window(command) {
+                return Ok(match self.files.lock().expect("lock").get(&path) {
+                    Some(content) => crate::ShellOutput {
+                        exit_code: Some(0),
+                        stdout: window_of(content, start, limit, bytes),
+                        stderr: String::new(),
+                    },
+                    None => crate::ShellOutput {
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("cannot read {path}"),
+                    },
+                });
+            }
             if let Some(path) = command.strip_prefix("cat -- ") {
                 let path = unquote(path);
                 return Ok(match self.files.lock().expect("lock").get(&path) {

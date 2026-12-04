@@ -92,6 +92,17 @@ pub enum Error {
     #[error("capsule did not become ready: {0}")]
     NotReady(String),
 
+    /// One call ran past its own deadline. Distinct from [`Error::NotReady`]: the capsule
+    /// may be perfectly usable, but the operation this caller asked for did not answer in
+    /// time, and retrying the same operation is not the same decision as waiting for boot.
+    #[error("capsule timed out: {0}")]
+    Timeout(String),
+
+    /// The host port this capsule asked for was taken between the free-port probe and the
+    /// bind. Its own variant so `create` retries on this and on nothing else.
+    #[error("host port in use: {0}")]
+    PortInUse(String),
+
     #[error("backend error: {0}")]
     Backend(String),
 
@@ -193,7 +204,7 @@ impl AndroidCapsule {
                     // `start`. Anything else on the host can take it in between, and the failure
                     // is podman's "port already in use" - retry with another port instead of
                     // handing that to the caller as a capsule error.
-                    if error.to_string().contains("port") {
+                    if matches!(error, Error::PortInUse(_)) {
                         last_error = Some(error);
                         continue;
                     }
@@ -287,16 +298,14 @@ impl Drop for AndroidCapsule {
             return;
         }
         // The owner token is released *after* the removal ran, and the removal is waited
-        // for: a thread spawned here and never joined is killed when the process exits, and
-        // what it was removing - a running emulator with a host port - stayed behind with no
-        // record. `create()` can also find it through the owner label.
-        let name = self.name.clone();
-        let program = self.podman.program().to_string_lossy().into_owned();
-        let _ = std::process::Command::new(program)
-            .args(["rm", "-f", &name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // for: a thread spawned from `Drop` and never joined is killed when the process
+        // exits, and what it was removing - a running emulator with a host port - stayed
+        // behind with no record. How a container is removed is owned by `Podman` (one
+        // command line, one "already gone is success" table), and the wait is bounded so a
+        // wedged podman cannot park this thread for minutes; after the bound the removal
+        // child is left running detached. `create()` can also find the leftover through the
+        // owner label.
+        let _ = self.podman.force_remove_blocking(&self.name);
         forget_owner(&self.owner);
     }
 }

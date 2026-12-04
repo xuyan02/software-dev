@@ -85,6 +85,11 @@ pub enum Error {
     #[error("capsule did not become ready: {0}")]
     NotReady(String),
 
+    /// The host port this capsule asked for was taken between the free-port probe and the
+    /// bind. Its own variant so `create` retries on this and on nothing else.
+    #[error("host port in use: {0}")]
+    PortInUse(String),
+
     #[error("backend error: {0}")]
     Backend(String),
 
@@ -165,7 +170,7 @@ impl BrowserCapsule {
                     // `start`. Another process can take it in between, and the failure is
                     // podman's "port already in use" - retry with another port instead of
                     // reporting it as a capsule error.
-                    if error.to_string().contains("port") {
+                    if matches!(error, Error::PortInUse(_)) {
                         last_error = Some(error);
                         continue;
                     }
@@ -248,16 +253,13 @@ impl Drop for BrowserCapsule {
         if self.closed {
             return;
         }
-        // Removed here, not on a spawned thread: the thread was never joined, so a process
-        // that exited right after dropping the capsule killed it half-way and left a
-        // running browser container holding a host port. The owner token is released only
-        // after the removal ran, so a leftover stays recognisable to the next `create()`.
-        let program = self.podman.program().to_string_lossy().into_owned();
-        let _ = std::process::Command::new(program)
-            .args(["rm", "-f", &self.name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // Removed here, not on a spawned thread: a thread spawned from `Drop` and never
+        // joined is killed when the process exits, and what it was removing - a running
+        // container with a host port - stayed behind with no record. How a container is
+        // removed is owned by `Podman` (one command line, one "already gone is success"
+        // table), and the wait is bounded so a wedged podman cannot park this thread for
+        // minutes; after the bound the removal child is left running detached.
+        let _ = self.podman.force_remove_blocking(&self.name);
         forget_owner(&self.owner);
     }
 }

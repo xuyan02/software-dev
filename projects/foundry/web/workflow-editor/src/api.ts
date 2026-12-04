@@ -46,6 +46,17 @@ interface RequestOptions {
   keepalive?: boolean;
 }
 
+/**
+ * Upper bound on one request.
+ *
+ * `fetch` settles when the peer answers, and does not settle at all while the connection is
+ * half-open or the backend is stuck. `DraftSaver` keeps `inFlight` true until this promise
+ * settles and skips keepalive writes while it does, so one request that never returns stopped
+ * every autosave, made `flush()`'s promise never settle (`publish()` stayed disabled) and left
+ * "saving" forever. The abort turns that into a retryable failure.
+ */
+const REQUEST_TIMEOUT_MS = 20_000;
+
 async function request<T>(
   method: string,
   path: string,
@@ -55,13 +66,32 @@ async function request<T>(
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   if (options.ifMatch !== undefined) headers['If-Match'] = `"${options.ifMatch}"`;
 
-  const response = await fetch(`${PREFIX}${path}`, {
-    method,
-    headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    credentials: 'same-origin',
-    keepalive: options.keepalive,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(`${PREFIX}${path}`, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      credentials: 'same-origin',
+      keepalive: options.keepalive,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    // `AbortError` is a timeout (or a navigation): report it as a failure the callers can
+    // retry, never as a success with an empty body.
+    throw new ApiError(
+      0,
+      'network_error',
+      error instanceof DOMException && error.name === 'AbortError'
+        ? `request timed out after ${REQUEST_TIMEOUT_MS / 1000}s`
+        : String(error),
+      {},
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await response.text();
   let payload: unknown;
   try {

@@ -176,6 +176,18 @@ pub struct LinuxCapsuleSpec {
     pub labels: Vec<(String, String)>,
 }
 
+/// The container environment this library sets itself. `build_create_args` appends the
+/// caller's `spec.env` *after* these, and podman takes the last `-e` for a repeated key, so
+/// any key in this list would let a caller overwrite what the library relies on: the mode,
+/// the sidecar token the host uses to authenticate, the screen size `Input` coordinates are
+/// derived from, and the X display both the entrypoint and the sidecar read.
+const RESERVED_ENV_KEYS: &[&str] = &[
+    "LINUX_CAPSULE_MODE",
+    "LINUX_CAPSULE_TOKEN",
+    "LINUX_CAPSULE_SCREEN",
+    "DISPLAY",
+];
+
 impl LinuxCapsuleSpec {
     fn validate(&self) -> Result<()> {
         if self.image.trim().is_empty() {
@@ -208,6 +220,23 @@ impl LinuxCapsuleSpec {
         }
         for file in &self.files {
             validate_relative(&file.path)?;
+        }
+        for (key, _) in &self.env {
+            if key.trim().is_empty() {
+                return Err(Error::InvalidRequest("env names must not be empty".into()));
+            }
+            // Refused rather than silently overridden: overwriting the token makes
+            // `wait_ready` answer 401 until `startup_timeout` and report "the capsule did not
+            // become ready", overwriting the screen makes the real resolution differ from
+            // `spec.screen`, which `Input` coordinates are computed from.
+            if let Some(reserved) = RESERVED_ENV_KEYS
+                .iter()
+                .find(|reserved| reserved.eq_ignore_ascii_case(key))
+            {
+                return Err(Error::InvalidRequest(format!(
+                    "env {reserved} is set by the capsule and cannot be overridden"
+                )));
+            }
         }
         Ok(())
     }
@@ -726,15 +755,12 @@ impl Drop for LinuxCapsule {
         if self.closed {
             return;
         }
-        let name = self.name.clone();
-        let program = self.podman.program().to_string_lossy().into_owned();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new(program)
-                .args(["rm", "-f", &name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+        // Bounded and synchronous: a thread spawned from `Drop` and never joined is killed
+        // when the process exits, which leaves a running container (and its published sidecar
+        // port) behind. `Podman::force_remove_blocking` owns the command line and the "already
+        // gone is success" rule, and gives up waiting after its bound instead of parking this
+        // thread behind a wedged podman.
+        let _ = self.podman.force_remove_blocking(&self.name);
         let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 }
@@ -892,6 +918,28 @@ mod tests {
     fn accepts_nested_relative_paths() {
         assert!(validate_relative("conf/app.json").is_ok());
         assert!(validate_relative("a/b/c").is_ok());
+    }
+
+    /// The container environment this library sets must not be overwritable through
+    /// `with_env`: podman takes the last `-e`, so a token the library did not mint made
+    /// `wait_ready` answer 401 until `startup_timeout`, and an overridden screen size made the
+    /// real resolution differ from the `spec.screen` that `Input` coordinates come from.
+    #[test]
+    fn reserved_environment_is_refused() {
+        let error = LinuxCapsuleSpec::default()
+            .with_env("LINUX_CAPSULE_TOKEN", "x")
+            .validate()
+            .expect_err("a reserved env key must be refused");
+        assert!(error.to_string().contains("LINUX_CAPSULE_TOKEN"));
+        let error = LinuxCapsuleSpec::default()
+            .with_env("DISPLAY", ":1")
+            .validate()
+            .expect_err("DISPLAY is set by the capsule");
+        assert!(error.to_string().contains("DISPLAY"));
+        assert!(LinuxCapsuleSpec::default()
+            .with_env("APP_MODE", "test")
+            .validate()
+            .is_ok());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 #[derive(Debug, Parser)]
@@ -35,7 +35,16 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Exchange a handle and password for a session token.
-    Login { handle: String, password: String },
+    ///
+    /// The password is read from stdin when it is not given: a positional password lands in the
+    /// process table (`/proc/<pid>/cmdline`), in shell history and in the logs of whatever
+    /// script called the CLI, none of which is a place a credential should be. `-` reads stdin
+    /// explicitly.
+    Login {
+        handle: String,
+        #[arg(long)]
+        password: Option<String>,
+    },
     /// List projects visible to the current account.
     Projects,
     /// List accounts (admin only).
@@ -149,6 +158,10 @@ async fn main() -> Result<()> {
 
     match command {
         Command::Login { handle, password } => {
+            let password = match password {
+                Some(password) if password != "-" => password,
+                _ => read_password().await?,
+            };
             let body = json!({ "handle": handle, "password": password });
             print_response(
                 &url,
@@ -200,7 +213,14 @@ async fn main() -> Result<()> {
             }
             IssueCommand::Get { id } => {
                 let auth = auth.require()?;
-                print_response(&url, auth, "GET", &format!("/api/v1/issues/{id}"), None).await?;
+                print_response(
+                    &url,
+                    auth,
+                    "GET",
+                    &format!("/api/v1/issues/{}", encode(&id)),
+                    None,
+                )
+                .await?;
             }
             IssueCommand::Create { file } => {
                 let auth = auth.require()?;
@@ -214,7 +234,7 @@ async fn main() -> Result<()> {
                     &url,
                     auth,
                     "POST",
-                    &format!("/api/v1/issues/{id}/comments"),
+                    &format!("/api/v1/issues/{}/comments", encode(&id)),
                     Some(payload.to_string()),
                 )
                 .await?;
@@ -246,7 +266,7 @@ async fn main() -> Result<()> {
                     &url,
                     auth,
                     "POST",
-                    &format!("/api/v1/issues/{id}/transitions"),
+                    &format!("/api/v1/issues/{}/transitions", encode(&id)),
                     Some(payload.to_string()),
                 )
                 .await?;
@@ -260,8 +280,10 @@ async fn main() -> Result<()> {
             WorkflowCommand::Show { id, version } => {
                 let auth = auth.require()?;
                 let path = match version {
-                    Some(version) => format!("/api/v1/workflows/{id}/versions/{version}"),
-                    None => format!("/api/v1/workflows/{id}"),
+                    Some(version) => {
+                        format!("/api/v1/workflows/{}/versions/{}", encode(&id), version)
+                    }
+                    None => format!("/api/v1/workflows/{}", encode(&id)),
                 };
                 print_response(&url, auth, "GET", &path, None).await?;
             }
@@ -272,7 +294,7 @@ async fn main() -> Result<()> {
                     &url,
                     auth,
                     "POST",
-                    &format!("/api/v1/workflows/{id}/publish"),
+                    &format!("/api/v1/workflows/{}/publish", encode(&id)),
                     Some("{}".to_string()),
                     &[("If-Match", if_match.as_str())],
                 )
@@ -309,7 +331,7 @@ async fn main() -> Result<()> {
                 &url,
                 auth,
                 "DELETE",
-                &format!("/api/v1/projects/{id}"),
+                &format!("/api/v1/projects/{}", encode(&id)),
                 None,
             )
             .await?;
@@ -374,9 +396,33 @@ async fn request_with(
     headers: &[(&str, &str)],
 ) -> Result<(u16, String)> {
     let (host, port) = parse_base(base)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("cannot connect to {base}"))?;
+    // Every value below comes from argv or the environment and is written into the request
+    // line or a header. A CR/LF anywhere in it would inject another header - or a second
+    // request - into what the control plane reads, so the values are checked here, at the one
+    // place that builds the request.
+    check_request_line(method, path)?;
+    if let Some(token) = auth.token {
+        check_header_value("token", token)?;
+    }
+    if let Some(project) = auth.project {
+        check_header_value("project", project)?;
+    }
+    for (name, value) in headers {
+        check_header_name(name)?;
+        check_header_value(name, value)?;
+    }
+    let mut stream = match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(connected) => connected.with_context(|| format!("cannot connect to {base}"))?,
+        Err(_) => bail!(
+            "cannot connect to {base}: timed out after {}s",
+            REQUEST_TIMEOUT.as_secs()
+        ),
+    };
 
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n"
@@ -399,9 +445,28 @@ async fn request_with(
         request.push_str(&body);
     }
 
-    stream.write_all(request.as_bytes()).await?;
-    let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).await?;
+    // A server that accepts the connection and then stops answering used to hang the CLI for
+    // ever (no timeout at all); a script or an agent loop then stalls instead of failing.
+    let exchange = async {
+        stream.write_all(request.as_bytes()).await?;
+        let mut buffer = Vec::new();
+        let mut limited = AsyncReadExt::take(&mut stream, (MAX_RESPONSE_BYTES + 1) as u64);
+        limited.read_to_end(&mut buffer).await?;
+        Ok::<Vec<u8>, std::io::Error>(buffer)
+    };
+    let buffer = match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
+        Ok(result) => result?,
+        Err(_) => bail!(
+            "the control plane did not answer within {}s",
+            REQUEST_TIMEOUT.as_secs()
+        ),
+    };
+    if buffer.len() > MAX_RESPONSE_BYTES {
+        bail!(
+            "the control plane answered with more than {} MiB; narrow the query",
+            MAX_RESPONSE_BYTES / (1024 * 1024)
+        );
+    }
     let text = String::from_utf8_lossy(&buffer).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -411,6 +476,62 @@ async fn request_with(
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
     Ok((status, body.to_string()))
+}
+
+/// Upper bound on one CLI request. The CLI is used from scripts and agent loops, so "never
+/// returns" is worse than "returns an error".
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Largest response body the CLI will read. The control plane's list endpoints have no paging
+/// of their own, so a reply can be as large as the project's history; reading it without a
+/// bound made the CLI's memory use - and the extra copy `String::from_utf8_lossy` makes - a
+/// function of the server's data rather than of what the caller asked for.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Read a password from stdin, one line, without echoing it into the log.
+async fn read_password() -> Result<String> {
+    let mut input = String::new();
+    BufReader::new(tokio::io::stdin())
+        .read_line(&mut input)
+        .await?;
+    let password = input.trim_end_matches(['\r', '\n']).to_string();
+    if password.is_empty() {
+        bail!("no password given: pass --password or write one line of it to stdin");
+    }
+    Ok(password)
+}
+
+fn check_request_line(method: &str, path: &str) -> Result<()> {
+    let unsafe_token = |value: &str| {
+        value
+            .chars()
+            .any(|character| character.is_control() || character == ' ')
+    };
+    if unsafe_token(method) || method.is_empty() {
+        bail!("invalid HTTP method {method:?}");
+    }
+    if unsafe_token(path) || !path.starts_with('/') {
+        bail!("invalid request path {path:?}");
+    }
+    Ok(())
+}
+
+fn check_header_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("invalid header name {name:?}");
+    }
+    Ok(())
+}
+
+fn check_header_value(name: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        bail!("header {name} contains a control character");
+    }
+    Ok(())
 }
 
 fn parse_base(base: &str) -> Result<(String, u16)> {
@@ -445,6 +566,20 @@ mod tests {
         assert_eq!(parse_base("http://localhost:8080").unwrap().1, 8080);
         assert_eq!(parse_base("http://localhost").unwrap().1, 80);
         assert!(parse_base("https://localhost").is_err());
+    }
+
+    /// Every value written into the request line or a header comes from argv or the
+    /// environment; a CR/LF would inject another header (or a second request).
+    #[test]
+    fn rejects_values_that_would_break_the_request() {
+        assert!(check_header_value("token", "abc").is_ok());
+        assert!(check_header_value("token", "a\r\nAuthorization: Bearer other").is_err());
+        assert!(check_header_value("project", "id\nX-Foundry-Project: other").is_err());
+        assert!(check_header_name("X-Foundry-Project").is_ok());
+        assert!(check_header_name("X Foundry").is_err());
+        assert!(check_request_line("GET", "/api/v1/issues?limit=1").is_ok());
+        assert!(check_request_line("GET", "/api/v1/issues HTTP/1.1\r\n").is_err());
+        assert!(check_request_line("GET", "api/v1/issues").is_err());
     }
 
     #[test]

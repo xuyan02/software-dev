@@ -1,4 +1,4 @@
-use crate::auth::hash_password;
+use crate::auth::hash_password_off_thread;
 use crate::commands::{CreateAccount, UpdateAccount};
 use crate::error::ServiceError;
 use crate::ports::{AccountFilter, AccountRepository, EventSink};
@@ -26,7 +26,7 @@ where
         command: CreateAccount,
     ) -> Result<Account, ServiceError> {
         let admin = self.require_admin(&actor).await?;
-        let password_hash = hash_password(&command.password)?;
+        let password_hash = hash_password_off_thread(command.password.clone()).await?;
         let account = Account::new(
             command.handle,
             command.display_name,
@@ -77,11 +77,10 @@ where
             }
         }
 
-        let password_hash = command
-            .new_password
-            .as_deref()
-            .map(hash_password)
-            .transpose()?;
+        let password_hash = match command.new_password.clone() {
+            Some(new_password) => Some(hash_password_off_thread(new_password).await?),
+            None => None,
+        };
         let previous_version = account.version;
         account
             .apply_update(
@@ -147,7 +146,7 @@ where
                 "setup is already complete".to_string(),
             ));
         }
-        let password_hash = hash_password(password)?;
+        let password_hash = hash_password_off_thread(password.to_string()).await?;
         let account = Account::new(
             handle,
             display_name,

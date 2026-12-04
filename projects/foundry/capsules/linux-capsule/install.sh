@@ -47,10 +47,29 @@ Usage: ./install.sh [options]
 EOF
 }
 
+require_value() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "option $1 requires a value" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
+# Podman network names end up in a host path (cni/net.d/<name>.conflist), so the value
+# is validated at the entry point instead of being trusted from argv.
+validate_network() {
+    local value="$1"
+    if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        echo "network name '$value' is not a plain podman network name" >&2
+        echo "it must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$ (no '/', no '..')" >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image) IMAGE="$2"; shift 2 ;;
-        --network) NETWORK="$2"; shift 2 ;;
+        --image) require_value "$@"; IMAGE="$2"; shift 2 ;;
+        --network) require_value "$@"; NETWORK="$2"; shift 2 ;;
         --rebuild) REBUILD=1; shift ;;
         --skip-packages) SKIP_PACKAGES=1; shift ;;
         --skip-image) SKIP_IMAGE=1; shift ;;
@@ -65,6 +84,8 @@ if [[ "$(id -u)" -eq 0 ]]; then
     echo "Run install.sh as your normal user, not root. It will use sudo where needed." >&2
     exit 1
 fi
+
+validate_network "$NETWORK"
 
 USER_NAME="$(id -un)"
 SUDO="sudo"

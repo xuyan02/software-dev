@@ -1,7 +1,8 @@
 use crate::{Error, ExecOutput, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
@@ -12,18 +13,30 @@ use tokio::process::Command;
 /// reported success and set `closed = true` (which disables the `Drop` fallback) while
 /// the container, its name and its published sidecar port stayed on the host.
 fn gone_or_ok(output: std::process::Output, what: &str, name: &str) -> Result<()> {
-    if output.status.success() {
+    gone_or_ok_stderr(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+        what,
+        name,
+    )
+}
+
+fn gone_or_ok_stderr(success: bool, stderr: &str, what: &str, name: &str) -> Result<()> {
+    if success {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    if stderr.contains("no such container") || stderr.contains("no such object") {
+    let lowered = stderr.to_lowercase();
+    if lowered.contains("no such container") || lowered.contains("no such object") {
         return Ok(());
     }
     Err(Error::Backend(format!(
         "podman {what} {name}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        stderr.trim()
     )))
 }
+
+/// How long `Drop`'s synchronous removal may hold its thread.
+const REMOVE_WAIT: Duration = Duration::from_secs(5);
 
 /// How many trailing log lines `logs` asks podman for.
 const LOG_TAIL_LINES: &str = "200";
@@ -80,10 +93,6 @@ impl Podman {
         ))
     }
 
-    pub fn program(&self) -> &Path {
-        &self.program
-    }
-
     async fn output(&self, args: &[String]) -> Result<std::process::Output> {
         let output = self.output_allow_failure(args).await?;
         if !output.status.success() {
@@ -130,6 +139,45 @@ impl Podman {
             .output_allow_failure(&["rm".into(), "-f".into(), name.into()])
             .await?;
         gone_or_ok(output, "rm -f", name)
+    }
+
+    /// Synchronous `rm -f`, for `Drop`.
+    ///
+    /// `Drop` cannot `.await`, so this is the one removal path that blocks - but only for a
+    /// bounded time: after [`REMOVE_WAIT`] the `podman rm -f` child is left running detached
+    /// (it still removes the container) and the caller returns. How a container is removed
+    /// stays owned by this module; `Drop` does not build podman invocations of its own, and
+    /// spawning a thread there is not an option - it is killed when the process exits.
+    pub fn force_remove_blocking(&self, name: &str) -> Result<()> {
+        let mut child = std::process::Command::new(&self.program)
+            .args(["rm", "-f", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| Error::Backend(format!("failed to run podman: {error}")))?;
+        let deadline = std::time::Instant::now() + REMOVE_WAIT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+                    }
+                    return gone_or_ok_stderr(status.success(), &stderr, "rm -f", name);
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // Detach: the child keeps running on its own and finishes the removal.
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    return Err(Error::Backend(format!(
+                        "failed to wait for podman: {error}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Tail of a container's log, for failure messages.

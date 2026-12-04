@@ -321,21 +321,23 @@ impl AgentSupervisor {
 
         let binary = agentd_binary();
         let mut command = tokio::process::Command::new(&binary);
+        // The session token, the model key and the database password go through the
+        // environment, not `argv`: `/proc/<pid>/cmdline` is world-readable on Linux, so a flag
+        // published the agent's credentials - and the connection string's password - to every
+        // local account and to every tool that records command lines, for as long as the
+        // process lived. Only the non-secret identity and image names stay on the command line.
         command
-            .arg("--database-url")
-            .arg(&self.database_url)
+            .env("FOUNDRY_AGENTD_DATABASE_URL", &self.database_url)
+            .env("FOUNDRY_AGENTD_FOUNDRY_TOKEN", &token)
+            .env("FOUNDRY_AGENTD_API_KEY", &self.api_key)
             .arg("--foundry-url")
             .arg(&self.foundry_url)
-            .arg("--foundry-token")
-            .arg(&token)
             .arg("--agent-id")
             .arg(id.to_string())
             .arg("--shell-image")
             .arg(&self.shell_image)
             .arg("--desktop-image")
             .arg(&self.desktop_image)
-            .arg("--api-key")
-            .arg(&self.api_key)
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

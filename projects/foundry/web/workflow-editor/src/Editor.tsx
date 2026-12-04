@@ -192,6 +192,17 @@ export function Editor({ workflow }: { workflow: string }) {
   const [pickerStage, setPickerStage] = useState<string | null>(null);
   const [pickerTarget, setPickerTarget] = useState(ENDED_STAGE);
   const [, bumpHistory] = useState(0);
+  // A counter for "which body is in the editor". Comparing bodies by `JSON.stringify` on every
+  // render serialises the whole workflow definition on every keystroke and every mouse move
+  // (the inspector commits per character, the canvas re-renders while dragging), while the only
+  // question being asked is "is this the same body the validation saw". The counter answers it
+  // in O(1) and is bumped exactly where the body changes.
+  const bodyVersionRef = useRef(0);
+  const [bodyVersion, setBodyVersion] = useState(0);
+  const bodyTextCache = useRef<{ version: number; text: string }>({
+    version: -1,
+    text: '',
+  });
 
   const readOnly = definition !== null && !definition.editable;
 
@@ -268,9 +279,23 @@ export function Editor({ workflow }: { workflow: string }) {
     setPositions(merged);
   }
 
+  function bumpBodyVersion(): void {
+    bodyVersionRef.current += 1;
+    setBodyVersion(bodyVersionRef.current);
+  }
+
+  /** The body as JSON, serialised at most once per version rather than once per render. */
+  function bodyText(version: number, current: WorkflowBody): string {
+    if (bodyTextCache.current.version !== version) {
+      bodyTextCache.current = { version, text: JSON.stringify(current) };
+    }
+    return bodyTextCache.current.text;
+  }
+
   function showBody(next: WorkflowBody): void {
     bodyRef.current = next;
     setBody(next);
+    bumpBodyVersion();
     setSelection((current) =>
       current && !selectionExists(next, current) ? null : current,
     );
@@ -299,10 +324,12 @@ export function Editor({ workflow }: { workflow: string }) {
 
   function restore(entry: HistoryEntry): void {
     const bodyChanged = entry.body !== bodyRef.current;
-    const positionsChanged =
-      JSON.stringify(entry.positions) !== JSON.stringify(positionsRef.current);
+    // Every write path builds a new object, so identity is the comparison; serialising both
+    // sides here made an undo cost two full body serialisations.
+    const positionsChanged = entry.positions !== positionsRef.current;
     bodyRef.current = entry.body;
     setBody(entry.body);
+    if (bodyChanged) bumpBodyVersion();
     positionsRef.current = entry.positions;
     setPositions(entry.positions);
     setSelection((current) =>
@@ -958,6 +985,7 @@ export function Editor({ workflow }: { workflow: string }) {
         setCatalog(loadedCatalog);
         setBody(draftBody);
         bodyRef.current = draftBody;
+        bumpBodyVersion();
         setRevision(draftRevision);
         const merged = mergePositions(draftBody, layout);
         positionsRef.current = merged;
@@ -1258,6 +1286,7 @@ export function Editor({ workflow }: { workflow: string }) {
       const draft = await api.openDraft(workflow);
       bodyRef.current = draft.body;
       setBody(draft.body);
+      bumpBodyVersion();
       setRevision(draft.revision);
       const merged = mergePositions(draft.body, {
         positions: positionsRef.current,
@@ -1435,7 +1464,7 @@ export function Editor({ workflow }: { workflow: string }) {
 
   const errorCount = validation?.errors.length ?? 0;
   const warningCount = validation?.warnings.length ?? 0;
-  const currentBody = JSON.stringify(body);
+  const currentBody = bodyText(bodyVersion, body);
   const validationStale =
     validation !== null && validationBody !== currentBody;
   const freshErrors =

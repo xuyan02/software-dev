@@ -47,20 +47,25 @@ use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 struct Cli {
+    /// Postgres connection string. It carries the database password, so the control plane
+    /// hands it over in `FOUNDRY_AGENTD_DATABASE_URL`; the flag stays for manual runs.
     #[arg(long)]
-    database_url: String,
+    database_url: Option<String>,
     #[arg(long)]
     foundry_url: String,
+    /// The agent account's session token. Also readable from
+    /// `FOUNDRY_AGENTD_FOUNDRY_TOKEN` - the form the control plane uses.
     #[arg(long)]
-    foundry_token: String,
+    foundry_token: Option<String>,
     #[arg(long)]
     agent_id: Uuid,
     #[arg(long)]
     shell_image: String,
     #[arg(long)]
     desktop_image: String,
+    /// The platform model key. Also readable from `FOUNDRY_AGENTD_API_KEY`.
     #[arg(long)]
-    api_key: String,
+    api_key: Option<String>,
 }
 
 struct Config {
@@ -73,18 +78,36 @@ struct Config {
     api_key: String,
 }
 
+/// Where a secret comes from: the environment first, the flag as a fallback.
+///
+/// Secrets must not travel in `argv`. On Linux `/proc/<pid>/cmdline` is world-readable, so
+/// every local account - and every tool that records command lines - could read this
+/// process's session token and the platform model key for its whole lifetime, which is
+/// exactly what these two values are not supposed to allow. The control plane therefore
+/// passes them in the environment; the flags remain so an operator can still start agentd
+/// by hand.
+fn secret(cli: Option<String>, variable: &str) -> anyhow::Result<String> {
+    if let Some(value) = cli.filter(|value| !value.is_empty()) {
+        return Ok(value);
+    }
+    match std::env::var(variable) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => anyhow::bail!("{variable} is not set"),
+    }
+}
+
 impl Config {
-    fn from_args() -> Self {
+    fn from_args() -> anyhow::Result<Self> {
         let cli = Cli::parse();
-        Self {
-            database_url: cli.database_url,
+        Ok(Self {
+            database_url: secret(cli.database_url, "FOUNDRY_AGENTD_DATABASE_URL")?,
             foundry_url: cli.foundry_url,
-            foundry_token: cli.foundry_token,
+            foundry_token: secret(cli.foundry_token, "FOUNDRY_AGENTD_FOUNDRY_TOKEN")?,
             agent_id: cli.agent_id,
             shell_image: cli.shell_image,
             desktop_image: cli.desktop_image,
-            api_key: cli.api_key,
-        }
+            api_key: secret(cli.api_key, "FOUNDRY_AGENTD_API_KEY")?,
+        })
     }
 }
 
@@ -105,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    let config = Config::from_args();
+    let config = Config::from_args()?;
     // One process per platform agent; keep each pool small so the whole
     // fleet stays below Postgres max_connections.
     let store =
@@ -252,6 +275,12 @@ async fn install_arche_credential(
         format!("mkdir -p {RUNTIME_DIR} && chmod 700 {RUNTIME_DIR}"),
     )
     .await?;
+    // The key itself, and each of its body lines: `cat` prints it line by line, so the
+    // whole-key redaction alone would miss everything an output line carries.
+    remember_secret(private_key.trim());
+    for line in private_key.lines() {
+        remember_secret(line);
+    }
     upload_text(
         shell,
         ARCHE_KEY_PATH,
@@ -381,7 +410,7 @@ impl Shell for CapsuleShell {
     async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
         tracing::info!(
             target: "foundry_agentd::shell",
-            command = %truncate_log_line(&redact_credentials(command)),
+            command = %redact_log_line(command),
             "shell command started"
         );
         let last_output = Arc::new(AtomicU64::new(now_millis()));
@@ -389,7 +418,7 @@ impl Shell for CapsuleShell {
         let future = self.capsule.exec_streaming(command, move |_stream, line| {
             activity.store(now_millis(), Ordering::Relaxed);
             if !line.is_empty() {
-                tracing::info!(target: "foundry_agentd::shell", "{}", truncate_log_line(line));
+                tracing::info!(target: "foundry_agentd::shell", "{}", redact_log_line(line));
             }
         });
         tokio::pin!(future);
@@ -1291,6 +1320,49 @@ async fn finish_design_baseline_review(
     }
 }
 
+/// Credential values this process puts into the capsule, so they can be redacted out of the
+/// log it writes about itself.
+///
+/// Redacting by shape (the `scheme://user:secret@host` form below) only catches a secret that
+/// is *used* in a command. The same secrets sit in files inside the capsule -
+/// `/run/foundry/git-credentials` and `/run/foundry/arche_key` - where an ordinary `cat`,
+/// `env` or `set -x` prints them verbatim into the output stream, which is logged line by
+/// line and is readable by every member of the project. The values are therefore remembered
+/// when they are installed and removed from every log line, output included.
+fn known_secrets() -> &'static std::sync::Mutex<Vec<String>> {
+    static SECRETS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    SECRETS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Remember a value to redact from logs. Short values are skipped: they would match ordinary
+/// text and turn every log line into `***`.
+fn remember_secret(value: &str) {
+    let value = value.trim();
+    if value.len() < 12 {
+        return;
+    }
+    let mut secrets = known_secrets().lock().expect("lock poisoned");
+    if !secrets.iter().any(|known| known == value) {
+        secrets.push(value.to_owned());
+    }
+}
+
+/// The single place a log line about the shell is produced: every secret this process knows
+/// about is removed, URL credentials are removed, and the line is truncated. Command and
+/// output both go through it.
+fn redact_log_line(text: &str) -> String {
+    let mut text = text.to_owned();
+    {
+        let secrets = known_secrets().lock().expect("lock poisoned");
+        for secret in secrets.iter() {
+            if text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "***");
+            }
+        }
+    }
+    truncate_log_line(&redact_credentials(&text))
+}
+
 fn redact_credentials(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut rest = command;
@@ -1455,6 +1527,8 @@ async fn write_git_credential(shell: &Arc<dyn Shell>, git: &Value) -> anyhow::Re
         .and_then(|rest| rest.split('/').next())
         .filter(|host| !host.is_empty())
         .ok_or_else(|| anyhow::anyhow!("unsupported git URL: {url}"))?;
+    remember_secret(token);
+    remember_secret(&format!("https://{username}:{token}@{host}"));
     upload_text(
         shell,
         GIT_CREDENTIALS_PATH,

@@ -3,31 +3,45 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-/// How long one `adb` invocation may take. `adb` waits for the remote end with no
-/// time limit of its own: when adbd accepts the connection but the guest does not answer
-/// (startup stuck in system_server, guest OOM, KVM contention) the call never returns, so a
-/// deadline that is only checked *between* polls never expires and `create()` keeps the
-/// container and its port mapping for ever.
+/// Bound on a control call: `connect`, `getprop`, `input`, `screencap`, `emu kill`,
+/// `disconnect`. These answer in well under a second; they only take long when the guest is
+/// wedged, and `adb` waits for the remote end with no limit of its own (startup stuck in
+/// system_server, guest OOM, KVM contention), so a deadline checked only *between* polls
+/// never expires and `create()` keeps the container and its port mapping for ever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn run(args: &[&str]) -> Result<std::process::Output> {
+/// Bound on installing an APK. On a software-GPU guest the first install runs dexopt for
+/// tens to hundreds of MB and regularly exceeds [`CALL_TIMEOUT`]: a call bound that is right
+/// for `getprop` is not a bound for `install`, and killing it only stops the host-side `adb`
+/// client while the device keeps installing - the caller is told the install failed and the
+/// app may still appear.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Bound on the calls `close()` and `Drop` make. They have to give the container back
+/// (memory, cpus, pids and the host port) even when the guest does not answer, so they must
+/// not inherit [`CALL_TIMEOUT`].
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn run(args: &[&str], deadline: Duration) -> Result<std::process::Output> {
     // The deadline has to end the process, not only the wait: dropping the future
     // leaves the child running (`kill_on_drop` defaults to false), so every timed-out
     // call would keep an adb client alive against the same serial and the caller would
     // never see the host become quiet again.
     let call = Command::new("adb").args(args).kill_on_drop(true).output();
-    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+    match tokio::time::timeout(deadline, call).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(Error::Unavailable(format!("adb: {error}"))),
-        Err(_) => Err(Error::NotReady(format!(
-            "adb {} did not answer within {CALL_TIMEOUT:?}",
+        // A timeout is its own outcome, not "not ready yet": the caller has to be able to
+        // tell "the guest answered too slowly" from "the capsule is still starting".
+        Err(_) => Err(Error::Timeout(format!(
+            "adb {} did not answer within {deadline:?}",
             args.join(" ")
         ))),
     }
 }
 
 pub async fn connect(serial: &str) -> Result<()> {
-    let output = run(&["connect", serial]).await?;
+    let output = run(&["connect", serial], CALL_TIMEOUT).await?;
     if !output.status.success() {
         return Err(Error::Backend(format!(
             "adb connect: {}",
@@ -52,6 +66,8 @@ pub async fn wait_for_device(serial: &str, timeout: Duration) -> Result<()> {
                 // adb itself is missing or its server cannot start: polling cannot fix that.
                 return Err(Error::Unavailable(error));
             }
+            // `Error::Timeout` is retried: a guest that is still booting may answer the next
+            // connect, and the window is bounded by `timeout`, not by the call bound.
             Err(_) => {}
         }
         if Instant::now() >= deadline {
@@ -66,7 +82,12 @@ pub async fn wait_for_device(serial: &str, timeout: Duration) -> Result<()> {
 pub async fn wait_for_boot(serial: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        match run(&["-s", serial, "shell", "getprop", "sys.boot_completed"]).await {
+        match run(
+            &["-s", serial, "shell", "getprop", "sys.boot_completed"],
+            CALL_TIMEOUT,
+        )
+        .await
+        {
             Ok(output) => {
                 if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1"
                 {
@@ -75,6 +96,9 @@ pub async fn wait_for_boot(serial: &str, timeout: Duration) -> Result<()> {
             }
             // The device or adbd is not ready yet: keep polling.
             Err(Error::NotReady(_)) => {}
+            // A wedged guest may recover inside the boot window; the window itself is the
+            // bound, so a slow `getprop` does not end the poll.
+            Err(Error::Timeout(_)) => {}
             // adb is unavailable - a missing binary or a dead adb server. Retrying for the whole
             // boot window would report "did not finish booting" and throw away the container for
             // an environment problem the emulator has nothing to do with.
@@ -90,7 +114,7 @@ pub async fn wait_for_boot(serial: &str, timeout: Duration) -> Result<()> {
 }
 
 pub async fn screenshot(serial: &str) -> Result<Vec<u8>> {
-    let output = run(&["-s", serial, "exec-out", "screencap", "-p"]).await?;
+    let output = run(&["-s", serial, "exec-out", "screencap", "-p"], CALL_TIMEOUT).await?;
     if !output.status.success() {
         return Err(Error::Backend(format!(
             "screencap: {}",
@@ -136,7 +160,7 @@ pub async fn install_apk(serial: &str, local: &Path) -> Result<()> {
     let path = local
         .to_str()
         .ok_or_else(|| Error::InvalidRequest("APK path is not UTF-8".into()))?;
-    let output = run(&["-s", serial, "install", "-r", path]).await?;
+    let output = run(&["-s", serial, "install", "-r", path], INSTALL_TIMEOUT).await?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -166,17 +190,17 @@ pub async fn launch(serial: &str, package: &str) -> Result<()> {
 }
 
 pub async fn emu_kill(serial: &str) -> Result<()> {
-    let _ = run(&["-s", serial, "emu", "kill"]).await?;
+    let _ = run(&["-s", serial, "emu", "kill"], CLOSE_TIMEOUT).await?;
     Ok(())
 }
 
 pub async fn disconnect(serial: &str) -> Result<()> {
-    let _ = run(&["disconnect", serial]).await?;
+    let _ = run(&["disconnect", serial], CLOSE_TIMEOUT).await?;
     Ok(())
 }
 
 async fn shell(serial: &str, command: &str) -> Result<()> {
-    let output = run(&["-s", serial, "shell", command]).await?;
+    let output = run(&["-s", serial, "shell", command], CALL_TIMEOUT).await?;
     if !output.status.success() {
         return Err(Error::Backend(format!(
             "adb shell {command}: {}",

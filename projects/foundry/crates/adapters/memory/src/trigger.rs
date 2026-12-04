@@ -139,6 +139,15 @@ impl TriggerRepository for InMemoryStore {
         Ok(())
     }
 
+    async fn latest_run(
+        &self,
+        project_id: Uuid,
+        trigger_id: Uuid,
+    ) -> Result<Option<TriggerRun>, RepoError> {
+        let mut runs = self.runs(project_id, trigger_id).await?;
+        Ok(runs.drain(..).next())
+    }
+
     async fn runs(&self, project_id: Uuid, trigger_id: Uuid) -> Result<Vec<TriggerRun>, RepoError> {
         let belongs = self
             .triggers

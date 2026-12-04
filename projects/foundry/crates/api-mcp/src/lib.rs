@@ -22,6 +22,11 @@ use foundry_domain::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Default page size of the list tools.
+const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Largest page a list tool answers with.
+const MAX_LIST_LIMIT: u32 = 200;
+
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub struct Caller<'a> {
@@ -188,7 +193,21 @@ async fn call_tool(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(items).map_err(|error| error.to_string())
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_LIST_LIMIT)
+                .clamp(1, MAX_LIST_LIMIT) as usize;
+            let total = items.len();
+            let truncated = total > limit;
+            let items = items.into_iter().take(limit).collect::<Vec<_>>();
+            // The reply says how much of the list it carries: a silently shortened list makes a
+            // caller believe it has seen every matching issue.
+            serde_json::to_value(serde_json::json!({
+                "issues": items,
+                "total": total,
+                "truncated": truncated,
+            }))
+            .map_err(|error| error.to_string())
         }
         "comment_issue" => {
             require_contribute(caller)?;
@@ -401,10 +420,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_issues",
-            "description": "List issues in the current project, optionally filtered by status, kind, source, assignee or free text.",
+            "description": "List issues in the current project, optionally filtered by status, kind, source, assignee or free text. Returns at most `limit` issues (default 50, max 200) and reports whether the list was truncated.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
                     "status": { "type": "string" },
                     "kind": { "type": "string" },
                     "source": { "type": "string" },
@@ -589,6 +609,12 @@ struct CreateIssueArgs {
 
 #[derive(Debug, Deserialize)]
 struct ListIssuesArgs {
+    /// How many issues to return. Defaults to [`DEFAULT_LIST_LIMIT`] and is capped at
+    /// [`MAX_LIST_LIMIT`]: the tool result is serialised twice into the reply and lands in the
+    /// agent's context, so an unbounded list would make one call produce a reply sized by the
+    /// project's whole history.
+    #[serde(default)]
+    limit: Option<u32>,
     #[serde(default)]
     status: Option<IssueStatus>,
     #[serde(default)]

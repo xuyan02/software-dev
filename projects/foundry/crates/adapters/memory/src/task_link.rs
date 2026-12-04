@@ -208,7 +208,7 @@ impl TaskLinkRepository for InMemoryStore {
                 links
                     .positions_of_target(TaskLinkKind::Issue, target_id)
                     .into_iter()
-                    .filter_map(|position| links.links[position].active.then_some(position))
+                    .filter(|position| links.links[*position].active)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();

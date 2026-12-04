@@ -252,21 +252,53 @@ pub struct Session {
     pub revoked_at: Option<OffsetDateTime>,
 }
 
+/// Longest a session may live from the moment it was issued, however often it is used.
+///
+/// Agent sessions slide their expiry forward so a task that outlives the TTL keeps working
+/// (see `AuthService::authenticate`). Without an absolute bound that slide never stops: a token
+/// used once per `ttl - 24h` lives for ever, so a leaked agent token stays valid as long as
+/// somebody keeps it warm and the only way to end it is a manual logout.
+pub const MAX_SESSION_LIFETIME: time::Duration = time::Duration::days(30);
+
 impl Session {
     pub fn new(account_id: Uuid, token_hash: String, ttl_hours: i64) -> Self {
         let now = OffsetDateTime::now_utc();
+        let requested = now + time::Duration::hours(ttl_hours.max(1));
+        let lifetime = now + MAX_SESSION_LIFETIME;
         Self {
             id: Uuid::now_v7(),
             account_id,
             token_hash,
             created_at: now,
-            expires_at: now + time::Duration::hours(ttl_hours.max(1)),
+            expires_at: if requested < lifetime {
+                requested
+            } else {
+                lifetime
+            },
             revoked_at: None,
         }
     }
 
+    /// The absolute end of this session, when sliding renewal must stop.
+    pub fn absolute_expiry(&self) -> OffsetDateTime {
+        self.created_at + MAX_SESSION_LIFETIME
+    }
+
     pub fn is_valid(&self, now: OffsetDateTime) -> bool {
         self.revoked_at.is_none() && self.expires_at > now
+    }
+
+    /// Slide the expiry forward by `ttl_hours`, never past [`Session::absolute_expiry`].
+    /// Returns whether the expiry changed.
+    pub fn extend(&mut self, now: OffsetDateTime, ttl_hours: i64) -> bool {
+        let limit = self.absolute_expiry();
+        let requested = now + time::Duration::hours(ttl_hours.max(1));
+        let capped = if requested < limit { requested } else { limit };
+        if capped > self.expires_at {
+            self.expires_at = capped;
+            return true;
+        }
+        false
     }
 
     pub fn revoke(&mut self, now: OffsetDateTime) {
@@ -277,6 +309,25 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sliding renewal must stop at the absolute lifetime: a token kept warm by regular use
+    /// used to live for ever, since the only bound was the per-use TTL.
+    #[test]
+    fn sliding_renewal_stops_at_the_absolute_lifetime() {
+        let mut session = Session::new(Uuid::now_v7(), "hash".to_string(), 1);
+        let later = session.created_at + MAX_SESSION_LIFETIME - time::Duration::days(1);
+        assert!(session.extend(later, 24));
+        assert_eq!(session.expires_at, session.absolute_expiry());
+        // No amount of further use pushes it past the absolute end.
+        assert!(!session.extend(later, 24));
+        assert_eq!(session.expires_at, session.absolute_expiry());
+    }
+
+    #[test]
+    fn a_ttl_longer_than_the_absolute_lifetime_is_capped() {
+        let session = Session::new(Uuid::now_v7(), "hash".to_string(), 24 * 365);
+        assert_eq!(session.expires_at, session.absolute_expiry());
+    }
 
     #[test]
     fn human_account_requires_password() {
