@@ -473,7 +473,7 @@ export DATABASE_URL=postgres://foundry:foundry@localhost:5432/foundry
 - `0035_remove_requirements_project_layer.sql`：从需求文档版本和草案中移除项目层字段；项目级内容由项目文档承载。
 - `0036_anchor_documents.sql`：通用锚点文档、草案、版本、操作日志和审批记录（已被 `0067` 删除）。
 - `0037_anchor_document_annotations.sql`：按锚点键和内容哈希记录的标注（已被 `0067` 删除）。
-- `0067_drop_anchor_documents.sql`：删除锚点文档、旧需求文档和旧项目文档表；需求与技术设计改由设计空间 Arche 对象承载。
+- `0067_drop_anchor_documents.sql`：删除锚点文档、旧需求文档和旧项目文档表；需求与技术设计改由设计空间 Arche 对象承载。**这一步丢弃的是内容，而不只是表结构**：这些表里的文档正文、版本、审批记录与标注（`anchor_document_versions` / `anchor_document_approvals` / `anchor_document_annotations` / `project_document_versions` / `requirements_document_versions`）在本迁移里没有被搬到 Arche，也没有导出步骤，`drop` 之后不可恢复；`0041` 只清理了 `schema_version < 2` 的需求文档，`technical_design` 文档与 v2 需求文档在升级库里通常仍有内容。需要保留历史文档内容的部署，必须在升级前先导出（`pg_dump -t` 上述表）或先在 Arche 里重建，再执行迁移。
 - `0068_strip_document_review_links.sql`：从已存储的流程版本和草稿中移除 `document_review_link` 阶段效果，保证旧数据库可以启动。
 - `0038_agent_skills.sql`：智能体定义的技能 ID 列表。
 
