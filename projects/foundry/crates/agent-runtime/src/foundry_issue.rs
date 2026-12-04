@@ -450,28 +450,16 @@ pool_batch_tool!(
 
 /// Answers one pool tool: the Issues in `pool` that are still waiting to be picked up.
 ///
-/// The server's issue list is the only query the client has, so the pool filter happens
-/// here; when the list grows a `pool`/`status` filter on the server, this is the one place
-/// to move it to.
+/// The pool filter is the server's query (`FoundryClient::list_pooled_issues`), so one call
+/// costs one bounded request per pool instead of downloading the project's whole Issue list
+/// and filtering it here. The eight pool tools below stay separate names because a workflow
+/// prompt names the tool it may call; the implementation behind them is this one function.
 async fn pooled_issues(client: &FoundryClient, pool: &str) -> Result<ToolOutput, ToolError> {
     let issues = client
-        .list_issues()
+        .list_pooled_issues(pool)
         .await
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    let pooled = issues
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter(|issue| {
-                    issue.get("status").and_then(Value::as_str) == Some("pooled")
-                        && issue.get("pool").and_then(Value::as_str) == Some(pool)
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    pretty(Value::Array(pooled))
+    pretty(issues)
 }
 
 pub struct IssueListTool {

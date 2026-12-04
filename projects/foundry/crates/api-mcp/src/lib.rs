@@ -188,6 +188,7 @@ async fn call_tool(
                         kind: args.kind,
                         source: args.source,
                         assignee: args.assignee,
+                        pool: None,
                         text: args.text,
                     },
                 )

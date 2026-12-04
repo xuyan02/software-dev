@@ -106,6 +106,7 @@ impl IssueRepository for PostgresStore {
         let status = filter.status.map(|status| status.as_str().to_string());
         let kind = filter.kind.map(|kind| kind.as_str().to_string());
         let source = filter.source.map(|source| source.as_str().to_string());
+        let pool = filter.pool.map(|pool| pool.as_str().to_string());
         let bodies: Vec<Value> = sqlx::query_scalar(
             "select body from issues where project_id = $1 \
              and ($2::text is null or status = $2) \
@@ -113,6 +114,7 @@ impl IssueRepository for PostgresStore {
              and ($4::text is null or source_kind = $4) \
              and ($5::text is null or assignee_id = $5) \
              and ($6::text is null or strpos(lower(title || ' ' || coalesce(body->>'description', '')), lower($6)) > 0) \
+             and ($7::text is null or pool = $7) \
              order by created_at desc",
         )
         .bind(project_id)
@@ -121,6 +123,7 @@ impl IssueRepository for PostgresStore {
         .bind(source)
         .bind(filter.assignee)
         .bind(filter.text)
+        .bind(pool)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;

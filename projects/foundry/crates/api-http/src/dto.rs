@@ -641,6 +641,10 @@ pub struct IssueListQuery {
     pub source: Option<IssueSourceKind>,
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Pool an issue waits in while it is `Pooled`, e.g.
+    /// `?status=pooled&pool=development`.
+    #[serde(default)]
+    pub pool: Option<IssuePool>,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]

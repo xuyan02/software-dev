@@ -138,6 +138,20 @@ impl FoundryClient {
         .await
     }
 
+    /// The Issues waiting in one work pool.
+    ///
+    /// The filter is the server's (`GET /api/v1/issues?status=pooled&pool=…`), so the answer is
+    /// bounded by the pool instead of the project's whole Issue history. `limit` is the server's
+    /// maximum list size: a pool larger than that is one page, the same bound every other list
+    /// path has.
+    pub async fn list_pooled_issues(&self, pool: &str) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/issues?status=pooled&pool={pool}&limit=200",
+            self.base_url.trim_end_matches('/')
+        ))
+        .await
+    }
+
     pub async fn issue_triage_batch(&self) -> Result<Value, FoundryError> {
         self.get(&format!(
             "{}/api/v1/issues/triage-batch",

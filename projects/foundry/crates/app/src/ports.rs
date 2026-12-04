@@ -1,8 +1,8 @@
 use crate::error::{EventError, RepoError, ServiceError};
 use foundry_domain::{
-    Account, AccountKind, AccountStatus, Actor, DomainEvent, Issue, IssueKind, IssueSourceKind,
-    IssueStatus, Project, ProjectQuality, ProjectQualityHistory, ProjectStatus, QualityStage,
-    Session,
+    Account, AccountKind, AccountStatus, Actor, DomainEvent, Issue, IssueKind, IssuePool,
+    IssueSourceKind, IssueStatus, Project, ProjectQuality, ProjectQualityHistory, ProjectStatus,
+    QualityStage, Session,
 };
 use uuid::Uuid;
 
@@ -46,6 +46,9 @@ pub struct IssueFilter {
     pub kind: Option<IssueKind>,
     pub source: Option<IssueSourceKind>,
     pub assignee: Option<String>,
+    /// Pool an issue waits in while it is `Pooled`. Answers the pool tools with one query
+    /// instead of filtering the project's whole issue list in the caller.
+    pub pool: Option<IssuePool>,
     /// Case-insensitive substring match on title and description.
     pub text: Option<String>,
 }

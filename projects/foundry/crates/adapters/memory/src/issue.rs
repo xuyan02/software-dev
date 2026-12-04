@@ -2,7 +2,7 @@
 
 use crate::InMemoryStore;
 use foundry_app::{IssueFilter, IssueRepository, RepoError};
-use foundry_domain::Issue;
+use foundry_domain::{Actor, Issue, IssuePool, IssueStatus, TransitionEvidence};
 use uuid::Uuid;
 
 #[async_trait::async_trait]
@@ -69,6 +69,7 @@ impl IssueRepository for InMemoryStore {
                     && filter
                         .source
                         .is_none_or(|source| issue.source.kind == source)
+                    && filter.pool.is_none_or(|pool| issue.pool == Some(pool))
                     && filter.assignee.as_ref().is_none_or(|assignee| {
                         issue.assignee.as_ref().is_some_and(|a| a.id() == assignee)
                     })
@@ -171,6 +172,52 @@ mod tests {
         .unwrap();
         assert_eq!(bugs.len(), 1);
         assert_eq!(bugs[0].title, "第二条");
+    }
+
+    #[tokio::test]
+    async fn issue_list_filters_by_pool() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let actor = Actor::human("pm");
+        let mut development = issue(project.id, "池里的需求");
+        development
+            .transition_to(
+                IssueStatus::Pooled,
+                &actor,
+                TransitionEvidence {
+                    pool: Some(IssuePool::Development),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut tests = issue(project.id, "池里的测试");
+        tests
+            .transition_to(
+                IssueStatus::Pooled,
+                &actor,
+                TransitionEvidence {
+                    pool: Some(IssuePool::Tests),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        IssueRepository::insert(&store, &development).await.unwrap();
+        IssueRepository::insert(&store, &tests).await.unwrap();
+
+        let pooled = IssueRepository::list(
+            &store,
+            project.id,
+            IssueFilter {
+                status: Some(IssueStatus::Pooled),
+                pool: Some(IssuePool::Development),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pooled.len(), 1);
+        assert_eq!(pooled[0].title, "池里的需求");
     }
 
     #[tokio::test]

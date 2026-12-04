@@ -2834,6 +2834,7 @@ pub async fn issue_triage_batch(
                 kind: None,
                 source: None,
                 assignee: None,
+                pool: None,
                 text: None,
             },
         )
@@ -2896,6 +2897,7 @@ pub async fn list_issues(
                 kind: query.kind,
                 source: query.source,
                 assignee: query.assignee,
+                pool: query.pool,
                 text: query.text,
             },
         )
