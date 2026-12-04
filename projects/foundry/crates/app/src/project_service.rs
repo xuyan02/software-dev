@@ -82,6 +82,21 @@ where
                 "root_workflow_id is required".to_string(),
             ));
         }
+        // The root task does not go through `create_task` (the project and its root are
+        // inserted together, `insert_with_root`), so the rule that only an enabled root
+        // workflow may start a project had no writer enforcing it: the workflow listing
+        // filtered the dropdown with `ENABLED_ROOT_WORKFLOWS`, and `POST /projects` - or the
+        // web form - accepted any published workflow, including the disabled ones
+        // (`release`, `roadmap`, `issue_triage`) and non-root flows like `code_develop`.
+        // The dispatcher then advanced the root task along a workflow that is meant to be
+        // rejected.
+        if !foundry_domain::is_enabled_root_workflow(command.root_workflow_id.as_str()) {
+            return Err(ServiceError::Validation(format!(
+                "workflow {} cannot start a project; use one of {}",
+                command.root_workflow_id.as_str(),
+                foundry_domain::ENABLED_ROOT_WORKFLOWS.join(", ")
+            )));
+        }
         let reference = match self
             .workflows
             .latest_visible(Some(account.id), &command.root_workflow_id)

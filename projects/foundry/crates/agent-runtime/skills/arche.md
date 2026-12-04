@@ -66,5 +66,6 @@ arche comment resolve <id> --conclusion '<结论>' --agent <agent>
 
 `arche comment clear [<qname>]` 不是整理命令：不给 target 时它会把**当前分支上所有**评论写成
 tombstone（`CommentStore::clear` 在 target 为 `None` 时不比较对象），tombstone 随后从所有 `--open`
-列表里消失，只能用 `arche comment list --cleared` 看到 id 再 `arche comment restore` 恢复。工作流里没有
-任何一步需要清空评论；需要关闭自己已处理完的评论时用 `arche comment resolve`。
+列表里消失，只能用 `arche comment list --cleared` 看到 id 再 `arche comment restore` 恢复。整理自己这一轮的
+评论时用 `arche comment resolve`，不要用 `clear`；清理只发生在最终合入之前（`skills/design-consistency.md`
+的 merge 阶段与 `issue-loop.md` 的 conflict_resolution 各自写明，那是唯一需要清空评论的时机）。

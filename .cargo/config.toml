@@ -3,7 +3,8 @@
 # `cargo xtask <command>` is the workspace's task runner
 # (`projects/foundry/xtask`). Without this alias cargo looks for a
 # `cargo-xtask` binary on PATH and stops with `error: no such command: xtask`,
-# which made every `cargo xtask ...` instruction (README, docs/conventions.md,
-# xtask's own module docs) unrunnable on a clean checkout.
+# so the task runner is reachable in a clean checkout (the container build had
+# to COPY this file for the same reason). `xtask check` runs
+# `scripts/check-all.sh`, which is the gate `docs/conventions.md` describes.
 [alias]
 xtask = "run -p xtask --"

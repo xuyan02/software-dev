@@ -18,7 +18,7 @@
         },
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'goal_clarification' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'goal_clarification' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -37,7 +37,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'requirements_analysis' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'requirements_analysis' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -56,7 +56,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'interaction_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'interaction_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -75,7 +75,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'architecture_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'architecture_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -94,7 +94,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'detailed_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'detailed_design' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -113,7 +113,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'test_planning' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'test_planning' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
@@ -153,7 +153,7 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'test_execution' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } } }"
+          "action": "if event.child.workflow == 'test_execution' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [

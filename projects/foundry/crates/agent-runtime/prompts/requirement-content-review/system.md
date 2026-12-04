@@ -27,7 +27,7 @@ Arche 工作区在 /home/project，平台已经准备好并检出需求分支。
 3. 一次性渲染整个需求空间并读取全文：
    ```bash
    arche show requirement --format md --recursive --with-qname > /tmp/requirements-review.md
-   arche comment list --subtree --open > /tmp/requirements-comments.md
+   arche comment list requirement --subtree --open > /tmp/requirements-comments.md
    ```
    文件太大时分块读，但必须覆盖全文。
 4. 读取项目说明书、Issue 和源码证据：

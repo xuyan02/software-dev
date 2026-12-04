@@ -17,7 +17,7 @@ use foundry_domain::{
     TaskLinkRelation, TransitionEvidence,
 };
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -53,6 +53,16 @@ pub struct InMemoryStore {
     pub(crate) trigger_runs: RwLock<Vec<foundry_domain::TriggerRun>>,
     quality: RwLock<HashMap<Uuid, ProjectQuality>>,
     quality_history: RwLock<Vec<ProjectQualityHistory>>,
+    /// One lock per task, taken for the whole "read the aggregate, apply the events, write
+    /// the results back" of `process_partition`.
+    ///
+    /// The Postgres adapter serializes the partitions of one task by locking its cursor row
+    /// (`lock_cursor`), so two consumers - the dispatcher's `process` and the background
+    /// `process_pending` - never apply the same pending event twice. Here the aggregate is
+    /// cloned out of the store instead, which let both read the same cursor and apply the
+    /// same events: the child tasks of one event were created twice, the events appended
+    /// twice, and the cursor moved backwards.
+    pub(crate) partition_locks: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl InMemoryStore {
@@ -496,8 +506,19 @@ impl ProjectRepository for InMemoryStore {
 #[async_trait::async_trait]
 impl QualityRepository for InMemoryStore {
     async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
-        let mut quality = self.quality.write().expect("lock poisoned");
-        Ok(*quality.entry(project_id).or_default())
+        // The same answer the Postgres adapter gives: a project that is not there is
+        // `NotFound` (404), not a default grade that pretends the project has one, and a
+        // read does not create the row it reads.
+        if !self
+            .projects
+            .read()
+            .expect("lock poisoned")
+            .contains_key(&project_id)
+        {
+            return Err(RepoError::NotFound);
+        }
+        let quality = self.quality.read().expect("lock poisoned");
+        Ok(quality.get(&project_id).copied().unwrap_or_default())
     }
 
     async fn project_quality_history(
@@ -559,6 +580,17 @@ impl InMemoryStore {
             return Err(RepoError::Invalid(format!(
                 "quality level {level} is outside 0..=4"
             )));
+        }
+        // The Postgres adapter fails on the foreign key here; both adapters answer the same
+        // way instead (`NotFound`), so a level written for a deleted project is a 404 and not
+        // a row that belongs to no project.
+        if !self
+            .projects
+            .read()
+            .expect("lock poisoned")
+            .contains_key(&project_id)
+        {
+            return Err(RepoError::NotFound);
         }
         let mut quality = self.quality.write().expect("lock poisoned");
         let value = quality.entry(project_id).or_default();

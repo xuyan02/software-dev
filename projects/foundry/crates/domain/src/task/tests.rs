@@ -1335,10 +1335,20 @@ fn autonomous_root_starts_with_human_goal_clarification() {
 fn project_failure_branch_completes_with_failed_result() {
     let workflow = builtin("project");
     let root = task("project", TaskState::InProgress, Some("goal"));
-    let child_id = Uuid::now_v7();
+    let child = ChildState {
+        task_id: Uuid::now_v7(),
+        workflow: WorkflowId::new("goal_clarification"),
+        state: TaskState::Failed,
+        result: None,
+    };
+    let child_id = child.task_id;
+    // The child that failed is still a child of the task, and `TaskState::Failed` is not a
+    // terminal state (`is_terminal` only answers `Completed`). A completion with a failure
+    // result is allowed with such a child - it ends *because* of it (`complete`); without that
+    // the mutation below rolled back and the failure event was replayed forever.
     let (_, mutation) = child_changed(
         &workflow,
-        aggregate(root, vec![], vec![], vec![]),
+        aggregate(root, vec![], vec![], vec![child]),
         child_id,
         "goal_clarification",
         "failed",
@@ -1346,7 +1356,24 @@ fn project_failure_branch_completes_with_failed_result() {
     assert_eq!(mutation.task.stage.as_deref(), Some("goal"));
     assert_eq!(mutation.task.state, TaskState::Completed);
     assert_eq!(mutation.task.result.as_deref(), Some("failed"));
-    assert!(mutation.children.is_empty());
+}
+
+#[test]
+fn project_treats_an_abandoned_child_as_a_failed_stage() {
+    let workflow = builtin("project");
+    let root = task("project", TaskState::InProgress, Some("goal"));
+    // `abandon` completes the child with `result = 'abandoned'`, which is neither "approved"
+    // nor one of the failure results the handlers used to list: `outcome` stayed empty and the
+    // task sat in its stage with no transition left to take.
+    let (_, mutation) = child_changed(
+        &workflow,
+        aggregate(root, vec![], vec![], vec![]),
+        Uuid::now_v7(),
+        "goal_clarification",
+        "abandoned",
+    );
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(mutation.task.result.as_deref(), Some("failed"));
 }
 
 #[test]

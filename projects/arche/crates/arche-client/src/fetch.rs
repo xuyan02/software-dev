@@ -633,10 +633,16 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         ssh_fetch(repo, remote_url, branch)?
     } else {
         let remote = Repository::open(remote_url)?;
+        // One lock order for every transport: the remote-refs lock is taken first and
+        // the record guard second, which is the order the network path uses
+        // (`refs_under_lock` -> `publish_and_point_at`). Taking the guard first here
+        // made a local transfer and a network transfer on the same repository wait for
+        // each other forever - neither lock has a timeout.
+        let held = repo.lock_remote_refs()?;
         // The fetched records are written into this repository tree by tree and
         // the refs that make them reachable move after the last one, so a
         // concurrent collection pass has to wait: see `Repository::write_guard`.
-        let _records = repo.write_guard()?;
+        let records = repo.write_guard()?;
         // The record trees are copied, and a pack is published in this repository's own
         // format rather than copied: see [`copy_record_trees`]. Each record is taken
         // through `Repository::adopt_record`, which records this operation's change the
@@ -666,9 +672,11 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // or `checkout`, which is the state `publish_and_point_at` rules out; such a
         // branch is now left where it is and named in `stale`, so `complete_refs` takes
         // it again or reports it.
-        let held = repo.lock_remote_refs()?;
         let listing = remote.branch_refs()?;
         let stale = point_at_listing(repo, &listing, &listing, None, true)?;
+        // Given back in the reverse order they were taken in, so the order every other
+        // path takes them in is the only one in force.
+        drop(records);
         drop(held);
         // One merge rule for every transport: a comment both sides have keeps the
         // state written last, so a local resolve/clear that has not been pushed yet
@@ -676,7 +684,10 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // carried in here (`Repository::import_comments`).
         repo.import_comments(&remote.export_comments()?, true)?;
         FetchTransfer {
-            source: None,
+            // A local transfer carries the remote's source URL like a network one: an
+            // answer that depends on the transport makes the same repository disagree
+            // with itself depending on how it was reached.
+            source: remote.source_url().map(str::to_owned),
             downloaded: true,
             stale,
             scoped: false,
@@ -1157,6 +1168,16 @@ fn finish(
     // remote's listing, then point and prune from it", which is over by here; closing a pipe
     // is not part of it. Over HTTP the session has nothing to close.
     transport.finish()?;
+    // The remote's source URL is read by every transfer, so every transfer writes it
+    // back: only `clone` consumed it before, which made the request pointless on
+    // `fetch`/`pull` and left an existing workspace reading the URL its remote had when
+    // it was cloned (`arche source set-url` on the remote never reached it). Writing the
+    // same value `clone` writes is what makes the two agree.
+    if let Some(source) = source.as_deref()
+        && repo.source_url() != Some(source)
+    {
+        repo.set_source_url(source)?;
+    }
     if let Some(bytes) = comments {
         repo.import_comments(&bytes, true)?;
     }

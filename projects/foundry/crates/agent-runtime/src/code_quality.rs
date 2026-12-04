@@ -83,7 +83,69 @@ impl CodeReviewAgent {
     }
 }
 
+/// Run one review round, and make a round that could not run visible.
+///
+/// Every failure of the graph - no merge request for the task yet, a thread snapshot that
+/// cannot be read, a quality level the gate cannot fetch - ends as `Err`, and the caller only
+/// logged it (`services/agentd`). Nothing else looked at the task: it stayed `in_progress` in
+/// its `review_lN` stage, no comment was written, no `{stage}:failed` was sent, and the scan
+/// that decides what to run next de-duplicates on stage/state/comments - all unchanged - so
+/// the round was never retried and nobody saw why. The failure is reported on the task and as
+/// the platform-level `failed` operation, the way `quality_stage::run_finalize` and
+/// `requirements_analysis` report theirs.
 pub async fn run_review(
+    level: u8,
+    model: Arc<dyn ModelGateway>,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<RunResult, RunError> {
+    let context = graph_agent::ToolContext {
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
+        project_id: request.project_id.clone(),
+    };
+    match run_review_graph(
+        level,
+        model,
+        Arc::clone(&tools),
+        request,
+        system_prompt,
+        user_prompt,
+    )
+    .await
+    {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            let RunError::Graph(reason) = &error;
+            let _ = crate::quality_stage::tool_json(
+                &tools,
+                &context,
+                "task_comment",
+                json!({
+                    "task_id": context.task_id.clone().unwrap_or_default(),
+                    "body": format!("{} 评审无法执行：{reason}", review_stage(level)),
+                }),
+            )
+            .await;
+            let _ = crate::quality_stage::tool_json(
+                &tools,
+                &context,
+                "task_operation",
+                json!({
+                    "task_id": context.task_id.clone().unwrap_or_default(),
+                    "operation": "failed",
+                }),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+async fn run_review_graph(
     level: u8,
     model: Arc<dyn ModelGateway>,
     tools: Arc<ToolRegistry>,

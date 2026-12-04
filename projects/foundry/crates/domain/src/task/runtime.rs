@@ -100,25 +100,28 @@ pub async fn apply(
             return Ok(ctx.into_mutation());
         }
         TaskEvent::Operation { operation, .. } if operation.as_str() == RETRY_OPERATION => {
-            if task.state == TaskState::Failed {
-                let mut ctx =
-                    WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-                ctx.set_state(TaskState::InProgress)?;
-                return Ok(ctx.into_mutation());
+            // A retry is the answer to a failed task, and `retry_to` is what makes it mean
+            // something: the stage the task goes back to. It used to work the other way round
+            // - a failed task only had its state set back to `in_progress` (and kept the
+            // stage it failed in, so `retry_to` was never read), while a *running* task was
+            // moved straight into `retry_to`, throwing away the progress of the stage it was
+            // in. `retry` is also offered to maintainers on a running task, so the second half
+            // was reachable from the API.
+            if task.state != TaskState::Failed {
+                return Err(TaskError::InvalidOperation(
+                    "only a failed task can be retried".to_string(),
+                ));
             }
-            let target = workflow
-                .body()
-                .and_then(|body| {
-                    body.stages
-                        .iter()
-                        .find(|stage| Some(stage.name.as_str()) == task.stage.as_deref())
-                        .and_then(|stage| stage.retry_to.clone())
-                })
-                .ok_or_else(|| {
-                    TaskError::InvalidOperation("task has no retryable failure stage".to_string())
-                })?;
+            let target = workflow.body().and_then(|body| {
+                body.stages
+                    .iter()
+                    .find(|stage| Some(stage.name.as_str()) == task.stage.as_deref())
+                    .and_then(|stage| stage.retry_to.clone())
+            });
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-            ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
+            if let Some(target) = target {
+                ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
+            }
             ctx.set_state(TaskState::InProgress)?;
             return Ok(ctx.into_mutation());
         }

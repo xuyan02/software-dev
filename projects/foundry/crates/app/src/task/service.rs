@@ -482,12 +482,18 @@ impl TaskService {
                     )));
                 }
             }
-            prepared.push((spec, reference));
+            // `input` is a free-form JSON value on the request, and `task_input` is the only
+            // thing that says whether this runtime can read it. Checking it here keeps the
+            // batch's promise: it used to be checked in the write loop below, so a scalar
+            // `input` on item N left items 1..N-1 created and dispatched while the request
+            // answered 422 with no way to learn what exists.
+            let input = task_input(spec.input.clone())?;
+            prepared.push((spec, reference, input));
         }
 
         let mut created: Vec<Uuid> = Vec::with_capacity(prepared.len());
         let mut previous: Option<Uuid> = None;
-        for (index, (spec, reference)) in prepared.into_iter().enumerate() {
+        for (index, (spec, reference, input)) in prepared.into_iter().enumerate() {
             let mut task = TaskDAO::new(
                 project_id,
                 Some(parent_id),
@@ -501,7 +507,7 @@ impl TaskService {
             // children kept the empty string `TaskDAO::new` starts with and the caller's
             // instruction could never be recovered (there is no update path for it).
             task.description = spec.description;
-            task.input = task_input(spec.input)?;
+            task.input = input;
             let mut dependencies = if sequential {
                 previous.into_iter().collect::<Vec<_>>()
             } else {
@@ -559,10 +565,16 @@ impl TaskService {
         }
         // The parent Task is the dispatcher command partition; append the
         // child-created events there so its workflow sees them.
-        let _ = actor_id;
+        // The answer is the caller's view, not the system view: `create_task` and
+        // `create_task_with_dependencies` answer `TaskViewer::member(actor_id)`, and the system
+        // view (`can_see_all`) returned every other actor's `work` and unredacted operations to
+        // whoever could spawn a child - which only requires being an active actor of the parent.
         let mut views = Vec::with_capacity(created.len());
         for id in created {
-            views.push(self.get(project_id, id, TaskViewer::system()).await?);
+            views.push(
+                self.get(project_id, id, TaskViewer::member(actor_id))
+                    .await?,
+            );
         }
         let _ = self.dispatcher.dispatch_ready().await;
         Ok(views)

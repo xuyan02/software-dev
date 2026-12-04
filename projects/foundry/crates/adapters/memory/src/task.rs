@@ -107,32 +107,62 @@ impl MemoryTasks {
     ///
     /// `process_partition` works on a clone because workflow calls may await, and it used to
     /// assign that clone back (`*store = state`). Every write that landed in the meantime was
-    /// silently rolled back: `add_comment`, `insert_actors` (project and merge-request
-    /// creation), and the `dispatch_requested` event `dispatch_ready` appends. A lost
-    /// `dispatch_requested` was the worst of them - `dispatch_ready` had already recorded the
-    /// task as woken, so it never appended the event again and the task stayed `pending`
-    /// forever.
+    /// silently rolled back, and a lost `dispatch_requested` was the worst of them -
+    /// `dispatch_ready` had already recorded the task as woken, so it never appended the event
+    /// again and the task stayed `pending` forever.
+    ///
+    /// Only what this partition is responsible for is written: the task itself, the child
+    /// tasks it created, its own inputs and cursor, the events it appended, and the actors
+    /// of the task and of those children. Everything else belongs to another partition -
+    /// another task's aggregate, or a write that landed while this one was computing
+    /// (`add_comment`, `insert_actors`, another task's `dispatch_requested`) - and copying
+    /// the snapshot over it either rolled that write back or resurrected a row somebody had
+    /// just deleted.
     fn merge_partition(
         &mut self,
         partition: &MemoryTasks,
         task_id: Uuid,
         appended: &[(u64, DomainEvent)],
     ) {
-        for (id, task) in &partition.tasks {
-            if *id == task_id {
-                self.tasks.insert(*id, task.clone());
-            } else {
-                // Children created by this partition; an id the live store already knows is
-                // left alone.
-                self.tasks.entry(*id).or_insert_with(|| task.clone());
-            }
+        // The ids this partition created: a child that is in the snapshot but not in the
+        // live store. Their actor rows are this partition's to write; every other task's
+        // are not.
+        let created: Vec<Uuid> = partition
+            .tasks
+            .keys()
+            .copied()
+            .filter(|id| *id != task_id && !self.tasks.contains_key(id))
+            .collect();
+
+        if let Some(task) = partition.tasks.get(&task_id) {
+            self.tasks.insert(task_id, task.clone());
+        }
+        if let Some(dependencies) = partition.dependencies.get(&task_id) {
+            self.dependencies.insert(task_id, dependencies.clone());
+        }
+        for id in &created {
+            let task = &partition.tasks[id];
+            self.tasks.insert(*id, task.clone());
             if let Some(dependencies) = partition.dependencies.get(id) {
-                self.dependencies
-                    .entry(*id)
-                    .or_insert_with(|| dependencies.clone());
+                self.dependencies.insert(*id, dependencies.clone());
             }
-            if let Some(actors) = partition.actors.get(id) {
-                self.actors.insert(*id, actors.clone());
+        }
+        // Actors are merged row by row, not replaced: the snapshot this partition worked
+        // from is older than any activation another partition has written since, and
+        // replacing the list with it marked an actor that had just been activated as
+        // inactive again - the account was then no longer allowed to act.
+        for id in std::iter::once(task_id).chain(created.iter().copied()) {
+            let Some(actors) = partition.actors.get(&id) else {
+                continue;
+            };
+            let live = self.actors.entry(id).or_default();
+            for actor in actors {
+                match live.iter_mut().find(|existing| {
+                    existing.role_key == actor.role_key && existing.account_id == actor.account_id
+                }) {
+                    Some(existing) => *existing = actor.clone(),
+                    None => live.push(actor.clone()),
+                }
             }
         }
         for key in partition
@@ -143,7 +173,11 @@ impl MemoryTasks {
             self.inputs.insert(key.clone());
         }
         if let Some(cursor) = partition.cursors.get(&task_id) {
-            self.cursors.insert(task_id, *cursor);
+            // The cursor only moves forward. A partition that started from an older
+            // snapshot could otherwise write back a smaller sequence than one that
+            // finished before it, and the events in between would be applied again.
+            let entry = self.cursors.entry(task_id).or_insert(*cursor);
+            *entry = (*entry).max(*cursor);
         }
         for (_, event) in appended {
             self.seq += 1;
@@ -553,11 +587,33 @@ impl InMemoryTaskDispatcher {
 }
 
 impl InMemoryStore {
+    /// Take the lock one task's partition is applied under.
+    ///
+    /// The entry is created on first use and left in the map: the number of tasks a
+    /// process dispatches is bounded by the tasks it sees, and removing an entry while a
+    /// second caller is waiting on it would hand that caller a different lock.
+    async fn task_partition_lock(&self, task_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .partition_locks
+            .lock()
+            .expect("lock poisoned")
+            .entry(task_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        lock.lock_owned().await
+    }
+
     async fn process_partition(
         &self,
         task_id: Uuid,
         command: Option<TaskCommand>,
     ) -> Result<(), TaskDispatchError> {
+        // One partition of a task at a time, like the cursor row lock of the Postgres
+        // adapter: two consumers that read the same cursor apply the same pending events,
+        // and both write their results back. The lock is taken before the aggregate is
+        // read and given back after the write-back below, so the whole read-apply-write
+        // is one critical section per task and different tasks still run in parallel.
+        let _partition = self.task_partition_lock(task_id).await;
         // Work on a copy so a rejected command or a failing workflow leaves no
         // input row, event or cursor advance behind. Workflow calls may await,
         // so the store lock is released before the event loop runs.

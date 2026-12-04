@@ -693,6 +693,22 @@ impl PostgresStore {
         role: &str,
         agent_definition_id: Uuid,
     ) -> Result<(), RepoError> {
+        // "One agent, one active task" and the two writes that keep it have to be one step.
+        // The busy check used to run on its own connection, so two concurrent assignments -
+        // the dispatcher retrying while a maintainer assigns by hand - both read "not busy"
+        // and both bound the agent: two tasks then share one account, and an agent process
+        // serves only one definition, so the other task's active actor never ran and the
+        // `task_actors` rows of the two writes overwrote each other. The definition row is
+        // locked for the whole step (it exists for every assignable agent) and the check,
+        // the assignment and the actor binding are committed together, so a failure in any
+        // of them leaves no assignment without its actor.
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let _locked: Option<Uuid> =
+            sqlx::query_scalar("select id from agent_definitions where id = $1 for update")
+                .bind(agent_definition_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
         let busy: bool = sqlx::query_scalar(
             "select exists ( \
                  select 1 from task_agent_assignments a \
@@ -704,7 +720,7 @@ impl PostgresStore {
         )
         .bind(agent_definition_id)
         .bind(task_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
         if busy {
@@ -721,7 +737,7 @@ impl PostgresStore {
         .bind(task_id)
         .bind(role)
         .bind(agent_definition_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
         // The assigned agent account becomes a task actor for the role. Only
@@ -746,7 +762,6 @@ impl PostgresStore {
             // `(task_id, role_key, account_id)`, so the insert of a second
             // account hit the unique index and the reassignment failed with a
             // duplicate error while the old actor kept the role.
-            let mut tx = self.pool.begin().await.map_err(backend)?;
             sqlx::query(
                 "delete from task_actors \
                  where task_id = $1 and role_key = $2 and account_id <> $3",
@@ -770,8 +785,8 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_write_error)?;
-            tx.commit().await.map_err(backend)?;
         }
+        tx.commit().await.map_err(backend)?;
         Ok(())
     }
 

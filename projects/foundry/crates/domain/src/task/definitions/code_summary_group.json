@@ -14,7 +14,8 @@
       "active_roles": ["summarizer"],
       "vars": {
         "submitted": {"type": "bool", "display_name": "Submitted"},
-        "failed": {"type": "bool", "display_name": "Failed"}
+        "failed": {"type": "bool", "display_name": "Failed"},
+        "skipped": {"type": "bool", "display_name": "Skipped"}
       },
       "operations": [
         {
@@ -30,10 +31,18 @@
           "description": "本组总结失败，进入可重试状态。",
           "roles": ["summarizer"],
           "action": "failed = true"
+        },
+        {
+          "name": "skipped",
+          "display_name": "本组无需提交",
+          "description": "本组的设计与代码已经一致：没有暂存改动，也没有需要评审的组分支，直接结束。",
+          "roles": ["summarizer"],
+          "action": "skipped = true"
         }
       ],
       "transitions": [
         {"on": "submitted", "to": "style_review"},
+        {"on": "skipped", "action": "result = 'unchanged'", "to": "ended"},
         {"on": "failed", "to": "failed"}
       ]
     },

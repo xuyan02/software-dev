@@ -4,27 +4,15 @@
     {"name": "dispatcher", "kind": "agent", "assignment": "design_iteration"},
     {"name": "verifier", "kind": "agent", "assignment": "design_iteration"}
   ],
-  "vars": {
-    "done": {
-      "type": "int",
-      "display_name": "Completed design tasks"
-    },
-    "failed": {
-      "type": "int",
-      "display_name": "Failed design tasks"
-    },
-    "no_work": {
-      "type": "bool",
-      "display_name": "No work"
-    }
-  },
+  "vars": {},
   "initial_stage": "dispatch",
   "stages": [
     {
       "name": "dispatch",
       "active_roles": ["dispatcher"],
       "vars": {
-        "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
+        "attempted": {"type": "bool", "display_name": "Dispatch attempted"},
+        "no_work": {"type": "bool", "display_name": "No work"}
       },
       "operations": [
         {
@@ -32,7 +20,7 @@
           "display_name": "设计任务已创建",
           "description": "已从设计池选批，并为每个设计工作创建了子任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
+          "action": "no_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -44,7 +32,7 @@
       ],
       "transitions": [
         {"on": "no_work", "to": "waiting"},
-        {"on": "attempted and (count_active_children('design') + count_active_children('design_baseline')) > 0", "to": "working"},
+        {"on": "(count_active_children('design') + count_active_children('design_baseline')) > 0", "to": "working"},
         {"on": "attempted and (count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "waiting"}
       ]
     },
@@ -70,13 +58,17 @@
     {
       "name": "working",
       "active_roles": [],
+      "vars": {
+        "children_changed": {"type": "bool", "display_name": "Children changed"}
+      },
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if (event.child.workflow == 'design' or event.child.workflow == 'design_baseline') and event.child.state == 'completed' { done = done + 1 } if (event.child.workflow == 'design' or event.child.workflow == 'design_baseline') and event.child.state == 'failed' { failed = failed + 1 }"
+          "action": "children_changed = true"
         }
       ],
       "transitions": [
+        {"on": "children_changed and (count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "verify"},
         {"on": "(count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "verify"}
       ]
     },

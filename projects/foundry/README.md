@@ -30,9 +30,9 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 - 架构设计：每个项目一份 `kind = architecture` 的锚点文档，包含架构概览、系统上下文、组件、接口与契约、数据与存储、部署与运行、质量属性、关键决策、技术债和风险；与项目文档和需求文档分别审批。
 - 详细设计：每个项目一份 `kind = design` 的锚点文档，按子系统 → 模块展开职责、接口、数据、错误处理、依赖、配置、测试要点和任务分解；Designer → Reviewer → 人类审批。
 - 开发记录：每个项目一份 `kind = development` 的锚点文档，按迭代记录 ChangeSet、代码引用、构建/测试证据、关联需求和评审发现；Implementer 在项目工作区中实现代码并运行构建/测试，Foundry 记录 commit、diff 和证据。
-- 项目工作区：每个项目一个本地工作区（`$FOUNDRY_SANDBOX_ROOT/<project_id>`，默认 `~/.foundry/workspaces/<project_id>`）；Implementer 用 `workspace_list/read/write/run/diff` 改代码、跑构建和测试；Reviewer/Test Executor 只读和运行测试。
+- 项目工作区：每个智能体一份常驻 home（`~/.foundry/workspaces/<agent-definition-id>` 挂进胶囊的 `/home`，项目代码在 `/home/project`，由 `arche source clone/fetch` 或 `git clone` 取到）；Implementer 用 `shell` / `read_file` / `write_file` / `edit_file` 改代码、跑构建和测试，Reviewer/Test Executor 只读和运行测试。没有 `workspace_*` 工具注册给运行时智能体。
 - 测试计划与测试报告：`kind = test_plan` 记录策略、范围、环境和用例；`kind = test_report` 按 commit/环境记录运行结果、覆盖率、失败和质量门禁结论。
-- Task / DesignDoc / ADR / Contract / Decision / Link 的领域模型与状态机。缺陷不再单独建模，它是 `IssueKind::Bug`。
+- Task / TaskLink / Issue / Workflow / Trigger 的领域模型与状态机（`crates/domain/src/` 的模块就是这份清单：account、agent、arche、event、git_merge_request、issue、project、quality、state_machine、task、task_link、trigger、workflow）。DesignDoc / ADR / Contract 是 RFC 0012 的设计目标，Decision 与通用 Link 聚合已随 0075 删除。缺陷不再单独建模，它是 `IssueKind::Bug`。
 - 用例层与端口：`AccountRepository`、`SessionRepository`、`ProjectRepository`、`IssueRepository`、`EventSink`、`PolicyEngine`。
 - 内存适配器（测试用）与 **Postgres 适配器**（运行时不失数据、乐观并发、事件持久化）。
 - HTTP REST API + 服务端渲染控制台 + MCP JSON-RPC。
@@ -311,7 +311,7 @@ services/* → 组合根
 - `crates/agent-runtime`：Foundry 的 Agent 定义、提示词、工具和业务集成；图执行、模型协议、Provider 和工具循环由 `graph-agent` 提供。
 - `web/workflow-editor`：独立的流程编辑器 SPA（Vite + React + React Flow）；构建产物部署到 `/workflows/editor/`。
 - `services/*`：可执行程序。
-- `migrations/`：Postgres schema（`accounts`、`sessions`、`projects`、`project_members`、`issues`、`events`、`decisions`、`links`、`tasks`、`workflow_definitions`、`workflow_versions`、`workflow_drafts`、`workflow_layouts`）。
+- `migrations/`：Postgres schema（`accounts`、`sessions`、`projects`、`project_members`、`issues`、`events`、`tasks`、`task_links`、`task_agent_assignments`、`agent_definitions`、`agent_bindings`、`triggers`、`trigger_runs`、`project_quality`、`workflow_definitions`、`workflow_versions`、`workflow_drafts`、`workflow_layouts`、`git_merge_requests`、`git_review_threads` 等；`decisions` 与通用 `links` 已在 `0075_drop_decisions_and_links.sql` 删除）。
 
 ## 开发
 

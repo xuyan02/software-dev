@@ -22,22 +22,37 @@ fn main() {
             "warnings",
         ]),
         "test" => run(&["test", "--workspace"]),
-        "check" => {
-            run(&["fmt", "--all", "--check"]);
-            run(&[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ]);
-            run(&["test", "--workspace"]);
-        }
+        // The gate is one command, and it is the repository's script: `check` used to run
+        // only fmt/clippy/test, so a task-runner check answered green while `deny.toml`'s
+        // licence/advisory/dependency rule, the standalone workspaces' gates and the editor
+        // build were never looked at - the README called both "the same gate".
+        "check" => run_script("scripts/check-all.sh"),
         other => {
             eprintln!("unknown task {other:?}; expected fmt, lint, test or check");
             std::process::exit(2);
         }
+    }
+}
+
+/// Run one repository script with the repository root as its working directory.
+fn run_script(relative: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("xtask lives at projects/<project>/xtask")
+        .to_path_buf();
+    let path = root.join(relative);
+    println!("> {}", path.display());
+    let status = Command::new("bash")
+        .arg(&path)
+        .current_dir(&root)
+        .status()
+        .unwrap_or_else(|error| {
+            eprintln!("failed to run {}: {error}", path.display());
+            std::process::exit(1);
+        });
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
     }
 }
 

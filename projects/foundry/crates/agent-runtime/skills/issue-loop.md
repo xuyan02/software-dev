@@ -204,7 +204,7 @@ arche push
 
 ### conflict_resolution（designer）
 
-把 `design-change/<task-id>` rebase 到最新 `main`，解决冲突，清空设计评论（`arche comment clear`，有变化则提交并推送），刷新 MR，发送 `conflict_resolution:resolved`；无法解决发送 `conflict_resolution:failed`。
+把 `design-change/<task-id>` rebase 到最新 `main`，解决冲突，清空设计评论（`arche comment clear`，然后 `arche push`；评论不属于对象提交，只有对象改动才需要 `arche add -A` + `arche commit`），刷新 MR，发送 `conflict_resolution:resolved`；无法解决发送 `conflict_resolution:failed`。
 
 ### cleanup（design_reviewer）
 

@@ -256,6 +256,15 @@ impl Context {
             .split_first()
             .ok_or_else(|| VariableError::InvalidPath(path.to_string()))?;
 
+        // The reserved root is answered by the node input, never by a variable.
+        // A source cannot be inspected by `register_source` (the trait is opaque),
+        // so the reservation is enforced here as well: without this a source that
+        // happens to provide `input` made `resolve("input")` disagree with
+        // `{{input}}` in the same prompt, with no error anywhere.
+        if root == RESERVED_INPUT {
+            return Err(VariableError::Unknown(path.to_string()));
+        }
+
         if let Some(variable) = self.vars.get(root) {
             return traverse(variable, rest, &path.to_string());
         }
@@ -376,6 +385,19 @@ mod tests {
             ctx.set_typed_var("input", VariableType::Int, serde_json::json!(1)),
             Err(ContextError::ReservedVarName(_))
         ));
+    }
+
+    #[test]
+    fn a_source_cannot_answer_for_the_reserved_input_root() {
+        let mut ctx = Context::new();
+        // Sources are opaque to `register_source`, so a source that happens to
+        // carry an `input` key must not become the answer of `resolve("input")`
+        // while `{{input}}` still renders from the node input.
+        ctx.register_source(Arc::new(
+            MapSource::from_json([("input", json!({"title": "from source"}))]).unwrap(),
+        ));
+
+        assert!(ctx.resolve::<String>("input.title").is_err());
     }
 
     #[test]

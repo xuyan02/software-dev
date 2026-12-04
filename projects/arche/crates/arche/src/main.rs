@@ -979,9 +979,10 @@ fn main() -> Result<()> {
                 None
             };
             let function_type = json_function_type.or(fields.function_type.as_deref());
-            if fields.frequency.is_some() && kind != "requirement-story" {
-                bail!("--frequency only applies to requirement-story");
-            }
+            // Every field flag is checked against the kind before the first record is
+            // written: a flag the kind cannot hold used to be accepted, exit 0 and be
+            // dropped, while the same flag on `arche update` was an error.
+            validate_create_flags(&kind, &fields)?;
             let qname = if kind == "requirement-user" {
                 if fields.function_type.is_some() {
                     bail!("--type only applies to requirement-function");
@@ -1021,34 +1022,17 @@ fn main() -> Result<()> {
                 .0
             };
             let qname_text = repo.resolve(qname)?;
-            if let Some(position) = fields.position.as_deref() {
-                repo.set_position(&qname_text, position)?;
-            }
-            if !fields.notes.is_empty() {
-                repo.set_strings(&qname_text, "notes", &fields.notes)?;
-            }
-            if let Some(entry) = fields.entry.as_deref() {
-                repo.set_refs(&qname_text, "entry", &[entry.to_owned()])?;
-            }
-            if !fields.elements.is_empty() {
-                repo.set_object_refs(&qname_text, "elements", &fields.elements)?;
-            }
-            if let Some(properties) = fields.properties.as_deref() {
-                repo.set_scalar(&qname_text, "properties", properties)?;
-            }
-            apply_interaction_data(&repo, &qname_text, &fields)?;
-            if let Some(frequency) = fields.frequency.as_deref() {
-                set_frequency(&repo, &qname_text, frequency)?;
-            }
-            apply_generic_assignments(&repo, &qname_text, &fields)?;
-            if let Some(json) = &json {
-                apply_json_fields(&repo, &qname_text, json)?;
-            }
-            if let Some(anchor) = at.as_deref() {
-                let (_, object) = repo.show_qname(&qname_text)?;
-                let parent_qname = repo.resolve(object.parent())?;
-                repo.place_child(&parent_qname, &qname_text, anchor)?;
-            }
+            // The object is in the worktree at this point, and everything below still
+            // runs against it. A step that fails used to leave the object behind with an
+            // error that said nothing about it: the caller retried the same command and
+            // hit "already exists" for a qname it never saw created. The error now says
+            // the object exists and how to remove it.
+            apply_created_fields(&repo, &qname_text, &fields, json.as_ref(), at.as_deref())
+                .with_context(|| {
+                    format!(
+                        "{qname_text} was created before this error; remove it with `arche rm {qname_text}` if it should not stay"
+                    )
+                })?;
             let hash = repo.find_by_qname(&qname_text)?;
             println!("{qname_text}");
             println!("object {}", hash.to_hex());
@@ -3306,6 +3290,117 @@ fn apply_user_fields(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -
     }
     if !fields.stories.is_empty() {
         repo.set_refs(qname, "stories", &fields.stories)?;
+    }
+    Ok(())
+}
+
+/// Reject field flags the kind cannot hold, before `create` writes anything.
+///
+/// `arche create` writes the object first and applies the remaining fields afterwards,
+/// so a flag validated at that point is a flag that exits non-zero after the object
+/// exists. The same flags are rejected up front by `arche update`
+/// (`update_object`), which made the two entries answer the same argument differently:
+/// `create` exited 0 and dropped the value.
+fn validate_create_flags(kind: &str, fields: &ObjectFieldArgs) -> Result<()> {
+    let is_user = kind == "requirement-user";
+    let is_function = kind == "requirement-function";
+    let is_story = kind == "requirement-story";
+    let is_interaction_system = kind == "interaction-system";
+    let is_dialog = kind == "interaction-dialog";
+    let is_tooltip = kind == "interaction-tooltip";
+    let is_flow = kind == "interaction-flow";
+
+    if fields.function_type.is_some() && !is_function {
+        bail!("--type only applies to requirement-function");
+    }
+    if fields.frequency.is_some() && !is_story {
+        bail!("--frequency only applies to requirement-story");
+    }
+    let user_only = fields.age.is_some()
+        || fields.occupation.is_some()
+        || fields.priority.is_some()
+        || !fields.situations.is_empty()
+        || !fields.hobbies.is_empty()
+        || !fields.needs.is_empty()
+        || !fields.stories.is_empty();
+    if user_only && !is_user {
+        bail!(
+            "--age/--occupation/--priority/--situation/--hobby/--need/--story only apply to requirement-user"
+        );
+    }
+    // `--display-name` is written by `create_object` for interaction elements and for
+    // requirement-{user,story,system,module,function}; every other kind has no field for
+    // it, so accepting it there was a value that never reached the repository.
+    let display_name_applies = interaction_element_kind(kind).is_some()
+        || matches!(
+            kind,
+            "requirement-user"
+                | "requirement-story"
+                | "requirement-system"
+                | "requirement-module"
+                | "requirement-function"
+        );
+    if fields.display_name.is_some() && !display_name_applies {
+        bail!(
+            "--display-name only applies to interaction elements and requirement-{{user,story,system,module,function}}"
+        );
+    }
+    if fields.medium.is_some() && !is_interaction_system {
+        bail!("--medium only applies to interaction-system");
+    }
+    if fields.requirement_system.is_some() && !is_interaction_system {
+        bail!("--requirement-system only applies to interaction-system");
+    }
+    if fields.anchor.is_some() && !is_tooltip {
+        bail!("--anchor only applies to interaction-tooltip");
+    }
+    if fields.modal.is_some() && !is_dialog {
+        bail!("--modal only applies to interaction-dialog");
+    }
+    if fields.description.is_some() && !is_flow {
+        bail!("--description only applies to interaction-flow");
+    }
+    Ok(())
+}
+
+/// Apply every field `create` writes after the object exists.
+///
+/// Kept in one place so the caller can add the "the object is already here" context to
+/// any failure of these steps in one place (`Command::Create`).
+fn apply_created_fields(
+    repo: &Repository,
+    qname_text: &str,
+    fields: &ObjectFieldArgs,
+    json: Option<&serde_json::Value>,
+    at: Option<&str>,
+) -> Result<()> {
+    if let Some(position) = fields.position.as_deref() {
+        repo.set_position(qname_text, position)?;
+    }
+    if !fields.notes.is_empty() {
+        repo.set_strings(qname_text, "notes", &fields.notes)?;
+    }
+    if let Some(entry) = fields.entry.as_deref() {
+        repo.set_refs(qname_text, "entry", &[entry.to_owned()])?;
+    }
+    if !fields.elements.is_empty() {
+        repo.set_object_refs(qname_text, "elements", &fields.elements)?;
+    }
+    if let Some(properties) = fields.properties.as_deref() {
+        repo.set_scalar(qname_text, "properties", properties)?;
+    }
+    apply_interaction_data(repo, qname_text, fields)?;
+    if let Some(frequency) = fields.frequency.as_deref() {
+        set_frequency(repo, qname_text, frequency)?;
+    }
+    apply_generic_assignments(repo, qname_text, fields)?;
+    if let Some(json) = json {
+        apply_json_fields(repo, qname_text, json)?;
+    }
+    if let Some(anchor) = at {
+        let (_, object) = repo.show_qname(qname_text)?;
+        let parent_qname = repo.resolve(object.parent())?;
+        repo.place_child(&parent_qname, qname_text, anchor)?;
     }
     Ok(())
 }

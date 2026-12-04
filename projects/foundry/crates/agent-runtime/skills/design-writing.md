@@ -408,12 +408,16 @@ Method / Function 代表代码中的“可调用行为”：一段带参数和�
 **写什么**
 
 1. 定位
-2. 参数
-3. 返回值
-4. 用法（可省略）
-5. 设计要点（可省略）
+2. 用法（可省略）
+3. 设计要点（可省略）
 
-不写职责、非职责、父类、接口和逐行实现。函数原型不是文档字段：它在创建对象时用 `arche create technical-method --prototype '<签名>'` / `arche create technical-function --prototype '<签名>'` 给出并由对象自身保存，`arche update --json` 不能改写它；参数和返回值分别写在“参数”“返回值”两个块（对象字段 `arguments`、`return_value`），不重复签名和类型。
+不写职责、非职责、父类、接口和逐行实现。函数原型不是文档字段：它在创建对象时用 `arche create technical-method --prototype '<签名>'` / `arche create technical-function --prototype '<签名>'` 给出并由对象自身保存，`arche update --json` 不能改写它。
+
+参数和返回值的含义目前**没有可写位置**：对象上的 `arguments` / `return_value` 是指向 TechnicalArgument /
+TechnicalReturnValue 子对象的引用列表，而这两类子对象没有创建入口（`arche create` 没有对应 kind，
+`arche update --json` 也拒绝结构化字段），`arche show --format md` 只把它们渲染成 qname 列表。所以这两块
+暂时不是必写块；有调用方必须知道的约定时，写在“定位”里的一句话，或写进“设计要点”。等 CLI 有了创建入口，
+再按 §3.6 / §3.7 补成独立 topic。
 
 ### 2.12 Mixin 文档
 
@@ -1120,6 +1124,9 @@ Class 写该类在实现或使用中必须满足的条件，例如线程模型�
 
 用于 Method、Function。参数和返回值是两个独立 topic，不要合并。
 
+**当前不可写**：TechnicalArgument 没有创建入口（见 §2.11），下面的写法在 CLI 支持它之前无法落盘；它是
+目标形状，不要为了满足本节去写一个读不回来的字段。
+
 **写什么**
 
 - 写调用方需要知道的参数契约：每个参数是什么、有什么约束。
@@ -1156,6 +1163,8 @@ Class 写该类在实现或使用中必须满足的条件，例如线程模型�
 ### 3.7 返回值
 
 用于 Method、Function。
+
+**当前不可写**：TechnicalReturnValue 没有创建入口，同 §3.6 的说明。
 
 **写什么**
 

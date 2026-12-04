@@ -6,6 +6,13 @@ use uuid::Uuid;
 pub const MAX_TITLE_TEMPLATE_LEN: usize = 500;
 pub const MAX_GENERATED_TITLE_LEN: usize = 200;
 
+/// Largest offset a `count_children('workflow') + N` expression may carry.
+///
+/// The offset is added to a count of children to number work items, so the useful range is
+/// small and non-negative; anything else is a template mistake that used to render a negative
+/// or wrapped number into a task title.
+pub const MAX_TITLE_COUNT_OFFSET: i64 = 1_000;
+
 /// A title template such as `"Iteration {count_children('iteration') + 1}"`.
 ///
 /// It is serialized as its source string, so the AST stays human-readable and
@@ -153,7 +160,10 @@ impl TitleTemplate {
                 Segment::Text(text) => title.push_str(text),
                 Segment::TaskTitle => title.push_str(task_title),
                 Segment::Count { workflow, offset } => {
-                    title.push_str(&(count(workflow) + offset).to_string());
+                    // `parse_count` keeps the offset in `0..=MAX_TITLE_COUNT_OFFSET`, so the
+                    // addition cannot overflow a count that fits in the table; the saturating
+                    // add is the renderer's own guarantee rather than a parser promise.
+                    title.push_str(&count(workflow).saturating_add(*offset).to_string());
                 }
             }
         }
@@ -251,9 +261,19 @@ fn parse_count(expression: &str) -> Result<Segment, String> {
             .strip_prefix('+')
             .ok_or_else(|| "only integer addition is supported in title expressions".to_string())?
             .trim();
-        number
+        // `+ -5` parses as `-5`, and the offset is added to a count of children: a negative
+        // offset renders `Iteration -4` into a task title (which is how work items are told
+        // apart), and a value near `i64::MAX` overflows that addition. Both are refused here,
+        // where the template is parsed, with the same range the renderer can add in.
+        let offset = number
             .parse::<i64>()
-            .map_err(|_| format!("invalid integer {number:?} in title expression"))?
+            .map_err(|_| format!("invalid integer {number:?} in title expression"))?;
+        if !(0..=MAX_TITLE_COUNT_OFFSET).contains(&offset) {
+            return Err(format!(
+                "count_children offset must be between 0 and {MAX_TITLE_COUNT_OFFSET}, not {offset}"
+            ));
+        }
+        offset
     };
     Ok(Segment::Count {
         workflow: workflow.to_string(),

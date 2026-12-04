@@ -426,7 +426,17 @@ impl<'a> WorkflowContext<'a> {
         {
             return Err(TaskError::DependencyBlocked);
         }
-        if !self.children.iter().all(|child| child.state.is_terminal()) {
+        // A task that ends as a failure ends *because* of what its children are: the stage
+        // that delegated the work and found the child failed completes with
+        // `result = 'failed'`, and `TaskState::Failed` is not terminal (it can be retried), so
+        // requiring every child to be terminal made that exit impossible - the mutation rolled
+        // back and the same failure event was replayed for as long as the task existed. The
+        // requirement stays for every other result: a task may only report success once its
+        // children are done.
+        let failing_result = result
+            .as_ref()
+            .is_some_and(|result| matches!(result.as_str(), "failed" | "infeasible" | "obsolete"));
+        if !failing_result && !self.children.iter().all(|child| child.state.is_terminal()) {
             return Err(TaskError::ChildrenNotCompleted);
         }
 

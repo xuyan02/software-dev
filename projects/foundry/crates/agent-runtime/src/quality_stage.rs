@@ -905,7 +905,7 @@ impl SkillRegistry for NoSkills {
     }
 }
 
-async fn tool_json(
+pub(crate) async fn tool_json(
     tools: &ToolRegistry,
     context: &graph_agent::ToolContext,
     name: &str,

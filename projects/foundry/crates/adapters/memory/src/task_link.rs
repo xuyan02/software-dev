@@ -121,6 +121,13 @@ impl TaskLinkRepository for InMemoryStore {
     }
 
     async fn activate_task_issue_links(&self, task_id: Uuid) -> Result<(), RepoError> {
+        // One issue has at most one active handler - `task_links_issue_active_uidx`
+        // (`0057_task_link_active.sql`) says so in the database, and the Postgres adapter
+        // keeps to it by activating only the newest row of the task for each issue. Marking
+        // every row of the task active did the opposite: a task that links one issue twice
+        // (a second relation on the same target is legal, `0013`) made two rows active, so
+        // `linked_issue_tasks` answered two "current" handlers for one issue and the same
+        // data written through Postgres could not be produced here.
         let mut links = self.task_links.write().expect("lock poisoned");
         let targets = links
             .links
@@ -129,9 +136,22 @@ impl TaskLinkRepository for InMemoryStore {
             .filter_map(|link| link.target_id)
             .collect::<Vec<_>>();
         for target_id in targets {
+            // The row this task keeps for the issue: the newest one it has for it. Ties
+            // (same timestamp) are broken by id, like the Postgres `order by created_at
+            // desc, id desc`.
+            let winner = links
+                .links
+                .iter()
+                .filter(|link| {
+                    link.task_id == task_id
+                        && link.kind == TaskLinkKind::Issue
+                        && link.target_id == Some(target_id)
+                })
+                .max_by_key(|link| (link.created_at, link.id))
+                .map(|link| link.id);
             for link in &mut links.links {
                 if link.kind == TaskLinkKind::Issue && link.target_id == Some(target_id) {
-                    link.active = link.task_id == task_id;
+                    link.active = Some(link.id) == winner;
                 }
             }
         }

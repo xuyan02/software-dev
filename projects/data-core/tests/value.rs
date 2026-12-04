@@ -201,3 +201,32 @@ fn path_can_address_arbitrary_keys() {
     );
     assert!(Path::parse("0").unwrap().segments() == [PathSegment::Index(0)]);
 }
+
+#[test]
+fn integers_above_the_i64_range_are_rejected_instead_of_rounded() {
+    // `u64::MAX` does not fit in `i64`. Rounding it into an `f64` produced a
+    // different number (and a float), so `to_json` could never reproduce the
+    // input; the conversion has to fail instead.
+    let error = Value::from_json(&json!(u64::MAX)).unwrap_err();
+    assert!(matches!(error, data_core::ValueError::IntegerOutOfRange(_)));
+
+    // The largest integer that does fit still round-trips exactly.
+    let value = Value::from_json(&json!(i64::MAX)).unwrap();
+    assert_eq!(value.as_i64(), Some(i64::MAX));
+    assert_eq!(value.to_json().unwrap(), json!(i64::MAX));
+}
+
+#[test]
+fn an_integer_and_a_float_are_equal_only_when_the_conversion_is_exact() {
+    // 2^63 is the first f64 past `i64::MAX`; `i64::MAX as f64` rounds up to it,
+    // so comparing through `as f64` reported two different numbers as equal and
+    // made `Eq` non-transitive.
+    let integer = Value::integer(i64::MAX);
+    let float = Value::number(9_223_372_036_854_775_808.0);
+    assert_ne!(integer, float);
+
+    // Values that do convert exactly stay equal, and still hash alike.
+    let exact = Value::integer(1 << 53);
+    let exact_float = Value::number((1u64 << 53) as f64);
+    assert_eq!(exact, exact_float);
+}

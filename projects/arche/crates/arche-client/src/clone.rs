@@ -203,6 +203,14 @@ pub fn clone_from(
             repo.set_ref(&format!("refs/heads/{name}"), *remote_hash)?;
         }
         repo.set_ref(&format!("refs/heads/{branch}"), hash)?;
+        // `Repository::init` created a bootstrap `main`, which is part of this
+        // repository's branch set only when the remote names it. Leaving it behind made
+        // the clone claim a branch the remote does not have: `arche branch list` named
+        // it, `arche checkout main` landed on the bootstrap commit (every object gone),
+        // and a `push` from it created `main` on the remote at that commit.
+        if !branches.iter().any(|(name, _)| name == DEFAULT_BRANCH) {
+            repo.delete_ref(&format!("refs/heads/{DEFAULT_BRANCH}"))?;
+        }
         // `refs/remotes/origin/*` is written under the lock every writer of that
         // batch takes (`Repository::lock_remote_refs`; see
         // `FetchStaging::publish_and_point_at`, `point_at_listing` and the push
@@ -248,8 +256,12 @@ pub fn clone_from(
     };
     created.claimed(&path);
     // Same window as a fetch: the trees are copied before the refs and the
-    // index/worktree that make the records reachable are published.
-    let _records = repo.write_guard()?;
+    // index/worktree that make the records reachable are published. The ref lock is
+    // taken before the record guard, which is the order `fetch` uses on both of its
+    // transports; the other order let a clone and an `arche fetch` in the same
+    // directory wait for each other forever.
+    let held = repo.lock_remote_refs()?;
+    let records = repo.write_guard()?;
     // The record trees are copied, and the remote's packs are published in this
     // repository's own format rather than copied: see [`copy_record_trees`]. Each record
     // is taken through `Repository::adopt_record`, which records this operation's change
@@ -272,18 +284,27 @@ pub fn clone_from(
     // The branch this clone was asked for is read before the copy, so its tip is the one
     // the listing above may have moved past since: it is what the caller asked for.
     repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
+    // `Repository::init` created a bootstrap `main`; a clone's branch set is the
+    // remote's, so a `main` the remote does not name is removed (see the transport
+    // branch above).
+    if !remote
+        .branch_refs()?
+        .iter()
+        .any(|(name, _)| name == DEFAULT_BRANCH)
+    {
+        repo.delete_ref(&format!("refs/heads/{DEFAULT_BRANCH}"))?;
+    }
     // Both remote-tracking writes happen under the lock that owns that batch, as in the
     // transport branch above.
-    {
-        let _remotes = repo.lock_remote_refs()?;
-        for (name, hash) in remote.branch_refs()? {
-            if !repo.has_record(PackKind::Commit, hash.0)? {
-                continue;
-            }
-            repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
+    for (name, hash) in remote.branch_refs()? {
+        if !repo.has_record(PackKind::Commit, hash.0)? {
+            continue;
         }
-        repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+        repo.set_ref(&format!("refs/remotes/origin/{name}"), hash)?;
     }
+    repo.set_ref(&format!("refs/remotes/origin/{branch}"), remote_head)?;
+    drop(records);
+    drop(held);
     repo.import_comments(&remote.export_comments()?, true)?;
     if branch != DEFAULT_BRANCH {
         repo.set_head(&branch)?;

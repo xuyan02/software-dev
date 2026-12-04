@@ -18,8 +18,11 @@
   - `services/`：可执行服务，作为组合根。
   - `xtask/`：工程任务。
 - `shared/`：跨工程共享的模板、schema、协议定义。不要放业务代码。
-- `infra/compose/`：本地开发共享依赖（Postgres，控制面通过 `database_url` 连它）。
 - `scripts/`：容器级脚本。
+- 本地 Postgres 只有一处定义：`projects/foundry/deploy/compose/docker-compose.yml`（全栈入口，其中定义
+  `postgres`）。只起数据库用
+  `docker compose -f projects/foundry/deploy/compose/docker-compose.yml up -d postgres`；不要另建一份
+  定义，两份定义会争同一个 5432 端口，数据卷却互不相通。
 
 ## Rust 工程
 

@@ -205,8 +205,14 @@ impl PostgresStore {
             .await
             .map_err(backend)?;
             if inserted.is_none() {
+                // The body to compare with is the newest published version, not v1: v1 is
+                // immutable and keeps the definition the database was seeded with, so
+                // comparing against it made every startup see a difference and publish
+                // another copy of the same body - one new version per boot, unbounded, with
+                // `pinned` caching each of them.
                 let stored: Value = sqlx::query_scalar(
-                    "select body from workflow_versions where workflow_id = $1 and version = 1",
+                    "select body from workflow_versions where workflow_id = $1 \
+                     order by version desc limit 1",
                 )
                 .bind(id)
                 .fetch_one(&self.pool)

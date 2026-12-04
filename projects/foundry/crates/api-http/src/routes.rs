@@ -2153,7 +2153,12 @@ pub async fn raise_project_quality(
     Json(body): Json<RaiseQualityRequest>,
 ) -> Result<Json<foundry_domain::ProjectQuality>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
-    let _ = state.projects.detail(session.actor(), id).await?;
+    // Writing a level is a contribution, like every other project write: this endpoint only
+    // checked that the project is visible, so a Viewer - a read-only member - could raise or
+    // (with `allow_decrease`) overwrite any stage level, and the row it wrote became an audit
+    // entry in `project_quality_history`. The web form (`set_project_quality_form`) has always
+    // required a project manager; both entries answer the same rule now.
+    project_for_write(&state, &session, id).await?;
     let stage = foundry_domain::QualityStage::parse(&body.stage).ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

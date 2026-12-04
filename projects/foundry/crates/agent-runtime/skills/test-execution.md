@@ -19,7 +19,15 @@
 
 ## 最终产物测试
 
-工作区固定为 `/home/project`。Git 凭据已经由 agentd 配好。
+工作区固定为 `/home/project`，运行时不会替你检出代码：胶囊里这个目录一开始是空的（或留着上一个任务的
+检出），Git 凭据已经由 agentd 配好。取代码用 `project` 工具读 `git_repository` 与 `git_branch`，然后
+
+```bash
+git clone <git_repository> /home/project      # 目录已存在时改用下面的可重复写法
+git init /home/project && git -C /home/project remote add origin <git_repository>
+git -C /home/project fetch --depth=1 origin <git_branch>
+git -C /home/project checkout FETCH_HEAD
+```
 
 用 `project` 读取 `test_capsule`。不同产物使用不同客户端胶囊；有服务端时，服务端必须运行在独立服务胶囊：
 
@@ -41,7 +49,8 @@
 
 ## 工作流程
 
-1. 用 `shell` 检出目标分支并记录 commit。
+1. 用上面的 clone/fetch 步骤把目标分支（`git_branch`）取到 `/home/project`，用
+   `git -C /home/project rev-parse HEAD` 记录被验收的 commit。
 2. 读取测试计划中的启动命令、端口、健康检查和验收场景。
 3. 按项目清单构建最终产物（例如 `cargo build --release`、`npm run build` 或测试计划给出的命令）。
 4. 按产物类型启动：

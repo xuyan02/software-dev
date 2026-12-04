@@ -136,7 +136,7 @@ cargo run -p foundry-agent-runtime --bin foundry-agent -- clarify \
   工具契约，Foundry 通过 `tool` 模块直接转发。
 - `ContextBundle`：按 kind/source 引用并渲染进用户消息的上下文。
 - `FoundryClient`：需求、项目、Anchor 文档、Issue 等 Foundry HTTP 接口。
-- MCP 客户端、本地沙箱、评测、提示词、技能。
+- 本地沙箱、评测、提示词、技能。
 - `services/agentd`：每个智能体一个常驻进程；执行只写日志，不写运行历史。
 
 ## 测试
@@ -145,4 +145,4 @@ cargo run -p foundry-agent-runtime --bin foundry-agent -- clarify \
 cargo test -p foundry-agent-runtime
 ```
 
-包含工具适配、LLM 工具循环、上下文渲染、工具错误回传、评测、沙箱、MCP 等测试。
+包含工具适配、LLM 工具循环、上下文渲染、工具错误回传、评测、沙箱等测试。

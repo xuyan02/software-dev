@@ -328,7 +328,12 @@ impl Value {
                 if let Some(value) = number.as_u64() {
                     return match i64::try_from(value) {
                         Ok(value) => Ok(Value::integer(value)),
-                        Err(_) => Ok(Value::number(value as f64)),
+                        // Turning it into an `f64` silently rounded the number and
+                        // changed its type, so `to_json` could never reproduce the
+                        // input. `from_json` is the persistence boundary for this
+                        // crate (`template-core`, Arche JSON fields), so an integer
+                        // that does not fit is an error, not another number.
+                        Err(_) => Err(ValueError::IntegerOutOfRange(value)),
                     };
                 }
                 if let Some(value) = number.as_f64() {
@@ -410,7 +415,11 @@ fn numbers_equal(left: KindRef<'_>, right: KindRef<'_>) -> bool {
             if float.is_nan() {
                 return false;
             }
-            f64_to_i64_exact(float) == Some(integer) || float == integer as f64
+            // Only exact conversions make an integer and a float the same number.
+            // A fallback `float == integer as f64` looked equal for integers above
+            // 2^53 (`i64::MAX` and `2^63` compare equal that way), which broke
+            // transitivity of `Eq` and disagreed with `Hash`, so it is not used.
+            f64_to_i64_exact(float) == Some(integer)
         }
         _ => false,
     }

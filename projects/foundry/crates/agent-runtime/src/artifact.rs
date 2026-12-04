@@ -34,7 +34,7 @@ impl Tool for ArtifactStartTool {
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string", "description": "Shell command that starts the artifact" },
-                    "cwd": { "type": "string", "description": "Working directory; defaults to /home/<project>/repo" },
+                    "cwd": { "type": "string", "description": "Working directory; defaults to /home/project" },
                     "name": { "type": "string", "description": "Artifact handle; defaults to artifact" }
                 }
             }),
@@ -54,8 +54,13 @@ impl Tool for ArtifactStartTool {
         // stopping an artifact started by `npm run dev` / `cargo run` / `make serve` killed the
         // wrapper, left the real server on its port and deleted the pid file, so neither
         // `artifact_status` nor a later `artifact_start` could find or clean it up.
+        // `cd` must be able to fail the start: chained with `;` a directory that does not
+        // exist (the capsule's `/home/project` only exists after the agent cloned its
+        // repository) left the artifact running in the capsule's default cwd - which is `/`,
+        // because `podman exec` sets no workdir - and the script still printed
+        // `started pid=...`, so the caller was told the artifact was up in the project.
         let script = format!(
-            "mkdir -p {dir}; cd {cwd}; nohup setsid sh -c {command} > {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
+            "mkdir -p {dir}; cd {cwd} || {{ echo \"artifact directory {cwd} is not there\"; exit 1; }}; nohup setsid sh -c {command} > {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
             dir = ARTIFACT_DIR,
             cwd = quote(&cwd),
             command = quote(command),

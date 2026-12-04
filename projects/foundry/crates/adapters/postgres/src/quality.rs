@@ -9,16 +9,24 @@ use crate::{PostgresStore, backend};
 
 impl PostgresStore {
     pub async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
-        self.ensure_project_quality(project_id).await?;
+        // A read is a read: it must not create the row it is reading (that turned a deleted
+        // project into a foreign-key violation answered as `500`), and a project that is not
+        // there is `NotFound` (404) - the answer `QualityService::get` documents.
+        self.require_project(project_id).await?;
         let row = sqlx::query(
             "select requirement, interaction, visual, architecture, \
                     detail, code, product \
              from project_quality where project_id = $1",
         )
         .bind(project_id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
+        let Some(row) = row else {
+            // A project that has never had a level written has no row; its grade is the
+            // default one, and reading it does not write it.
+            return Ok(ProjectQuality::default());
+        };
         Ok(ProjectQuality {
             requirement: row.get::<i16, _>("requirement") as u8,
             interaction: row.get::<i16, _>("interaction") as u8,
@@ -59,6 +67,23 @@ impl PostgresStore {
             .await
     }
 
+    /// Fail with `NotFound` unless the project exists.
+    ///
+    /// `project_quality.project_id` references `projects (id)`, so writing or reading the
+    /// row of a project that does not exist is a foreign key violation - a backend error,
+    /// answered `500`, while the caller asked about a project that is not there.
+    async fn require_project(&self, project_id: Uuid) -> Result<(), RepoError> {
+        let exists: Option<i32> = sqlx::query_scalar("select 1 from projects where id = $1")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(backend)?;
+        if exists.is_none() {
+            return Err(RepoError::NotFound);
+        }
+        Ok(())
+    }
+
     // The grade, its source and the evidence are one write; the flag says whether a
     // lower grade may replace a higher one. Splitting them into a struct would move the
     // same list to the two call sites.
@@ -78,6 +103,7 @@ impl PostgresStore {
                 "quality level {level} is outside 0..=4"
             )));
         }
+        self.require_project(project_id).await?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
         ensure_row(&mut tx, project_id).await?;
         let column = stage.column();
@@ -152,15 +178,6 @@ impl PostgresStore {
                 })
             })
             .collect()
-    }
-
-    async fn ensure_project_quality(&self, project_id: Uuid) -> Result<(), RepoError> {
-        sqlx::query("insert into project_quality (project_id) values ($1) on conflict do nothing")
-            .bind(project_id)
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
-        Ok(())
     }
 }
 

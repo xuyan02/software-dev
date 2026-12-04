@@ -208,6 +208,11 @@ pub const ENABLED_ROOT_WORKFLOWS: &[&str] = &["software_development"];
 /// existing tasks can resolve their pinned versions, but they are hidden from
 /// workflow listings and reject new task creation.
 pub const DISABLED_WORKFLOWS: &[&str] = &[
+    // Not a root workflow, and its stages create children of `test_planning`,
+    // `iteration` and `release`, which are themselves disabled: an "enabled" workflow whose
+    // child creation is refused cannot run to the end, so it is disabled with them instead
+    // of staying in the catalog as a workflow that always fails.
+    "autonomous_software_development",
     "code_summary_group",
     "design_consistency_maintenance",
     "issue_triage",

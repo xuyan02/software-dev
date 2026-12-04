@@ -413,7 +413,7 @@ fn ref_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) -> Re
     // Committing the push - judging the branch rule, publishing what the session staged and
     // moving the refs - is one implementation, shared with `POST /push` and with both stdio
     // commands that carry a push.
-    Ok(push_answer(
+    push_answer(
         Push::new(
             session,
             updates,
@@ -421,7 +421,7 @@ fn ref_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) -> Re
             repositories.policy(ask.admin),
         )
         .commit(repo),
-    ))
+    )
 }
 
 /// `POST /<repo>/push-session`: an area for a push that arrives one record at a time.
@@ -470,7 +470,7 @@ fn bundle_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) ->
     if let Err(error) = stage_bundle(&session, &bundle) {
         return staging_answer(error);
     }
-    Ok(push_answer(
+    push_answer(
         Push::new(
             Some(session),
             updates,
@@ -478,7 +478,7 @@ fn bundle_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) ->
             repositories.policy(ask.admin),
         )
         .commit(repo),
-    ))
+    )
 }
 
 /// `GET /<repo>/files?branch=&after=`: one page of a record listing, or the whole of it.
@@ -641,15 +641,37 @@ fn staging_answer(error: anyhow::Error) -> Result<Answer> {
 /// The answer to a push that was committed, or refused.
 ///
 /// A branch the identity may not move is [`Answer::Forbidden`] - the rule refused it, and the
-/// client can only ask its admin - and every other refusal is [`Answer::Conflict`]: the refs
-/// this push expected are not the ones the repository has, or the records it names cannot be
-/// published, and the client's next step is a transfer, not a corrected request.
-fn push_answer(result: Result<()>) -> Answer {
+/// client can only ask its admin. A refusal of the request itself - the refs this push
+/// expected are not the ones the repository has, the commit it moves a ref to is not here, a
+/// record it names does not match its name - is [`Answer::Conflict`]: the client's next step
+/// is a transfer, not a corrected request.
+///
+/// What is left is this server failing to write: a full disk, a read-only mount, a lock file
+/// it may not create. `arche pull` does not make any of that better, and answering `409`
+/// told the client to run exactly that while the failure stayed - so it is an error here,
+/// which the transport answers `500` (the same judgement [`staging_answer`] and
+/// [`created_answer`] make). The two are told apart by the cause of the failure, not by its
+/// text: an I/O error anywhere in the chain is the machine's problem.
+fn push_answer(result: Result<()>) -> Result<Answer> {
     match result {
-        Ok(()) => Answer::Body(AnswerBody::bounded(Vec::new())),
+        Ok(()) => Ok(Answer::Body(AnswerBody::bounded(Vec::new()))),
         Err(error) if error.downcast_ref::<ProtectedBranch>().is_some() => {
-            Answer::Forbidden(format!("{error:#}"))
+            Ok(Answer::Forbidden(format!("{error:#}")))
         }
-        Err(error) => Answer::Conflict(format!("{error:#}")),
+        Err(error) if failure_is_io(&error) => Err(error),
+        Err(error) => Ok(Answer::Conflict(format!("{error:#}"))),
     }
+}
+
+/// Whether an I/O failure is the cause of `error`.
+///
+/// The write paths of a push (`Repository::write_guard`, `publish_incoming`,
+/// `update_refs_transaction`) fail either with their own message - a ref that moved, a
+/// commit that is not here - or by wrapping the `std::io::Error` of the write that did not
+/// happen. Only the second kind is the server's own problem, and it is the only kind that
+/// carries an `io::Error` in its chain.
+fn failure_is_io(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
 }

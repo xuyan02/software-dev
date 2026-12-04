@@ -981,9 +981,7 @@ async fn execute_task(
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
     if definition.shell {
         let Some(shell) = shell.as_ref() else {
-            if definition.role.ends_with(":summarizer") {
-                finish_codesummary(&client, task, false).await;
-            }
+            finish_unstartable(&client, task, definition, false, None).await;
             anyhow::bail!("shell agent has no shell");
         };
         match client.agent_credentials(task.task_id).await {
@@ -995,9 +993,14 @@ async fn execute_task(
                         error = %error,
                         "cannot inject task credentials"
                     );
-                    if definition.role.ends_with(":summarizer") {
-                        finish_codesummary(&client, task, false).await;
-                    }
+                    // The same failure as "cannot fetch task credentials" below, and it has
+                    // to be reported the same way: `write_git_credential` refuses an entry
+                    // without a url/token and `shell_ok` fails when the container refuses the
+                    // `mkdir`/`chmod`/`rm`, so a task can reach the run with no usable
+                    // credential. Answering that with a warn left the task in its stage with
+                    // no operation and no comment, while the sibling branch below sent
+                    // `{stage}:failed`.
+                    finish_unstartable(&client, task, definition, false, None).await;
                     return Err(error);
                 }
                 credential_refresh = start_git_credential_refresh(
@@ -1013,14 +1016,7 @@ async fn execute_task(
                     error = %error,
                     "cannot fetch task credentials"
                 );
-                if definition.role.ends_with(":summarizer") {
-                    finish_codesummary(&client, task, false).await;
-                }
-                if definition.role == "design_baseline:architect" {
-                    finish_design_baseline(&client, task, false).await;
-                } else if definition.role.starts_with("design_baseline:") {
-                    finish_design_baseline_review(&client, task, definition, false).await;
-                }
+                finish_unstartable(&client, task, definition, false, None).await;
                 return Err(anyhow::anyhow!("cannot fetch task credentials: {error}"));
             }
         }
@@ -1046,6 +1042,9 @@ async fn execute_task(
         request.context.push("task", task_id.clone(), details);
     }
 
+    // Kept for the finishing step below: a deterministic summary graph answers with its last
+    // node's output, and that answer is what says whether the group had anything to submit.
+    let mut final_message = None;
     let succeeded = match runtime.run(request).await {
         Ok(result) => {
             tracing::info!(
@@ -1053,6 +1052,7 @@ async fn execute_task(
                 final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
                 "agent task completed"
             );
+            final_message = result.final_message;
             true
         }
         Err(error) => {
@@ -1069,7 +1069,7 @@ async fn execute_task(
         && task.workflow.as_str() == "code_summary_group"
         && task.stage.as_deref() == Some("summary")
     {
-        finish_codesummary(&client, task, succeeded).await;
+        finish_codesummary(&client, task, succeeded, final_message.as_deref()).await;
     }
     if definition.role == "design_baseline:architect" {
         finish_design_baseline(&client, task, succeeded).await;
@@ -1079,15 +1079,76 @@ async fn execute_task(
     Ok(())
 }
 
-async fn finish_codesummary(client: &FoundryClient, task: &AssignedTask, succeeded: bool) {
+/// What a group summary run says about the group it summarised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupSummary {
+    /// The group staged design changes, pushed its branch and created its merge request.
+    Submitted,
+    /// The group's design already matched the code: nothing was staged, no branch was
+    /// pushed and no merge request was created.
+    NothingToSubmit,
+    /// The run's answer does not carry the flag (an older runtime, or another workflow).
+    Unknown,
+}
+
+/// Read the summary graph's answer.
+///
+/// `VerifyNode` - the last node of the CodeSummary graph - answers
+/// `{"next":"done","commit":…,"staged":…,"submitted":…}`, and that JSON is what the run
+/// returns. The `submitted` flag had no reader: the finishing step answered `submitted` for
+/// every successful run, so a group with nothing to publish entered the review stages for a
+/// branch that does not exist, and the merge stage then failed with "no merge request" and
+/// retried `summary` for as long as the task existed.
+fn group_summary_outcome(message: Option<&str>) -> GroupSummary {
+    let Some(text) = message else {
+        return GroupSummary::Unknown;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return GroupSummary::Unknown;
+    };
+    match value.get("submitted").and_then(serde_json::Value::as_bool) {
+        Some(true) => GroupSummary::Submitted,
+        Some(false) => GroupSummary::NothingToSubmit,
+        None => GroupSummary::Unknown,
+    }
+}
+
+/// Report a run that never started, for every role whose task has a deterministic finish.
+///
+/// The three failure paths above (no shell, credentials that cannot be fetched, credentials
+/// that cannot be written into the capsule) all mean the same thing to the task: this round
+/// did not run. Only some of them used to be reported, so the same cause left a
+/// `design_baseline` task sitting in `baseline` with one warn line in the agent log.
+async fn finish_unstartable(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    definition: &AgentDefinition,
+    succeeded: bool,
+    final_message: Option<&str>,
+) {
+    if definition.role.ends_with(":summarizer") {
+        finish_codesummary(client, task, false, final_message).await;
+    }
+    if definition.role == "design_baseline:architect" {
+        finish_design_baseline(client, task, false).await;
+    } else if definition.role.starts_with("design_baseline:") {
+        finish_design_baseline_review(client, task, definition, false).await;
+    }
+    let _ = (succeeded, final_message);
+}
+
+async fn finish_codesummary(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    succeeded: bool,
+    final_message: Option<&str>,
+) {
     let operation = match task.workflow.as_str() {
-        "code_summary_group" => {
-            if succeeded {
-                "submitted"
-            } else {
-                "failed"
-            }
-        }
+        "code_summary_group" => match (succeeded, group_summary_outcome(final_message)) {
+            (false, _) => "failed",
+            (true, GroupSummary::Submitted | GroupSummary::Unknown) => "submitted",
+            (true, GroupSummary::NothingToSubmit) => "skipped",
+        },
         _ => return,
     };
     let stage = task.stage.as_deref().unwrap_or("summary");

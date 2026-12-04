@@ -705,9 +705,15 @@ impl PostgresTaskDispatcher {
         let actor_id = match assigned {
             Some(account_id) => account_id,
             None => {
-                // As a fallback, the project owner stands in for the absent
-                // human assignee. The owner chose the skip setting, so the
-                // approval is attributable to them.
+                // As a fallback, the project owner stands in for the absent human
+                // assignee. The owner chose the skip setting, so the approval is
+                // attributable to them - but the operation is only allowed from an actor
+                // of the approval role (`authorize_operation` accepts an `account_id`
+                // that is an `active` actor whose `role_key` the operation lists), so the
+                // owner is bound to that role here. Without this row the operation this
+                // function sends is refused as `Unauthorized`, the whole partition rolls
+                // back - including the stage change that brought the task here - and the
+                // same events are retried for as long as the task exists.
                 let owner: Option<Uuid> = sqlx::query_scalar(
                     "select pm.account_id from project_members pm \
                      join accounts a on a.id = pm.account_id \
@@ -722,6 +728,21 @@ impl PostgresTaskDispatcher {
                 let Some(owner) = owner else {
                     return Ok(false);
                 };
+                let Some(role_key) = approval_roles.first() else {
+                    return Ok(false);
+                };
+                sqlx::query(
+                    "insert into task_actors (task_id, role_key, account_id, active, work) \
+                     values ($1, $2, $3, true, null) \
+                     on conflict (task_id, role_key) do update set \
+                       account_id = excluded.account_id, active = true",
+                )
+                .bind(aggregate.task.id)
+                .bind(role_key)
+                .bind(owner)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
                 owner
             }
         };
