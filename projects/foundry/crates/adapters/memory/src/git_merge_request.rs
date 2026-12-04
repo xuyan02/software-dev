@@ -13,6 +13,24 @@ use uuid::Uuid;
 #[async_trait]
 impl GitMergeRequestRepository for InMemoryStore {
     async fn insert(&self, merge_request: &GitMergeRequestDAO) -> Result<(), RepoError> {
+        // The rows this one points at are re-checked under the same critical section that
+        // stores it, in the `projects` -> `tasks` -> `git_merge_requests` order
+        // `ProjectRepository::delete` takes the same locks in. Postgres makes them foreign
+        // keys (`migrations/0072_git_merge_requests.sql`: `project_id ... references projects
+        // (id) on delete cascade`, `task_id ... references tasks (id)`), so a delete landing
+        // between the service's checks and this write is an error there and stores nothing;
+        // written without the check, the request stayed under a project row that no longer
+        // existed and no query could reach it again (`list`/`get`/`find_for_task` all filter
+        // by `project_id`, and `delete` had already run).
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&merge_request.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if let Some(task_id) = merge_request.task_id
+            && !self.tasks.read().expect("lock poisoned").contains(task_id)
+        {
+            return Err(RepoError::NotFound);
+        }
         let mut requests = self.git_merge_requests.write().expect("lock poisoned");
         if requests.contains_key(&merge_request.id) {
             return Err(RepoError::Duplicate(format!(
@@ -218,6 +236,14 @@ impl GitMergeRequestRepository for InMemoryStore {
                 "review comment does not belong to thread".to_string(),
             ));
         }
+        // `git_review_threads.merge_request_id` is a foreign key in Postgres
+        // (`0072_git_merge_requests.sql`), and it cascades: a merge request row that is gone
+        // takes its threads with it. Checked here under the same critical section that stores
+        // the thread, so a delete of the merge request cannot land in between.
+        let requests = self.git_merge_requests.read().expect("lock poisoned");
+        if !requests.contains_key(&thread.merge_request_id) {
+            return Err(RepoError::NotFound);
+        }
         let mut threads = self.git_review_threads.write().expect("lock poisoned");
         if threads.contains_key(&thread.id) {
             return Err(RepoError::Duplicate(format!(
@@ -226,7 +252,6 @@ impl GitMergeRequestRepository for InMemoryStore {
             )));
         }
         threads.insert(thread.id, thread.clone());
-        drop(threads);
         self.git_review_comments
             .write()
             .expect("lock poisoned")
@@ -235,23 +260,22 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn add_comment(&self, comment: &GitReviewCommentDAO) -> Result<bool, RepoError> {
-        let belongs = self
-            .git_review_threads
-            .read()
-            .expect("lock poisoned")
-            .get(&comment.thread_id)
-            .is_some_and(|thread| {
-                thread.project_id == comment.project_id
-                    && thread.merge_request_id == comment.merge_request_id
-                    && thread.status == GitReviewThreadStatus::Open
-            });
+        // The check and the write are one critical section: as two separate lock acquisitions
+        // a `resolve_thread` (or a merge request delete, which drops the thread) could land
+        // between them and leave a comment whose thread was gone - the foreign key
+        // `git_review_comments.thread_id ... references git_review_threads (id)` rejects that
+        // write in Postgres.
+        let mut comments = self.git_review_comments.write().expect("lock poisoned");
+        let threads = self.git_review_threads.read().expect("lock poisoned");
+        let belongs = threads.get(&comment.thread_id).is_some_and(|thread| {
+            thread.project_id == comment.project_id
+                && thread.merge_request_id == comment.merge_request_id
+                && thread.status == GitReviewThreadStatus::Open
+        });
         if !belongs {
             return Ok(false);
         }
-        self.git_review_comments
-            .write()
-            .expect("lock poisoned")
-            .insert(comment.id, comment.clone());
+        comments.insert(comment.id, comment.clone());
         Ok(true)
     }
 
@@ -335,6 +359,12 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn insert_check(&self, check: &GitMergeRequestCheckDAO) -> Result<(), RepoError> {
+        // `git_merge_request_checks.merge_request_id` is a cascading foreign key in Postgres,
+        // so a check cannot outlive its merge request.
+        let requests = self.git_merge_requests.read().expect("lock poisoned");
+        if !requests.contains_key(&check.merge_request_id) {
+            return Err(RepoError::NotFound);
+        }
         self.git_merge_request_checks
             .write()
             .expect("lock poisoned")
@@ -362,6 +392,11 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn save_diff(&self, diff: &GitMergeRequestDiffDAO) -> Result<(), RepoError> {
+        // Same cascading foreign key as the checks: a diff belongs to a merge request row.
+        let requests = self.git_merge_requests.read().expect("lock poisoned");
+        if !requests.contains_key(&diff.merge_request_id) {
+            return Err(RepoError::NotFound);
+        }
         self.git_merge_request_diffs
             .write()
             .expect("lock poisoned")

@@ -9,20 +9,7 @@ use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::PostgresStore;
-
-fn backend(error: sqlx::Error) -> RepoError {
-    RepoError::Backend(error.to_string())
-}
-
-fn map_write_error(error: sqlx::Error) -> RepoError {
-    match &error {
-        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505") => {
-            RepoError::Duplicate(error.to_string())
-        }
-        _ => RepoError::Backend(error.to_string()),
-    }
-}
+use crate::{PostgresStore, backend, map_write_error};
 
 #[derive(sqlx::FromRow)]
 struct MergeRequestRow {

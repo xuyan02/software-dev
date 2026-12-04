@@ -129,7 +129,13 @@ impl TriggerRepository for InMemoryStore {
     }
 
     async fn has_active_run(&self, trigger_id: Uuid) -> Result<bool, RepoError> {
-        let task_ids = self
+        // Only a run that is still running blocks the next one. `failed` is not terminal - it
+        // waits for a person to retry or abandon it - so counting anything other than
+        // `completed` as active stopped the trigger for good after one failed run:
+        // `next_run_at` had already moved on, every sweep selected the trigger and skipped it,
+        // and nothing was ever recorded. This is the same predicate the Postgres adapter uses
+        // (`crates/adapters/postgres/src/trigger.rs`): `state in ('pending', 'in_progress')`.
+        let mut task_ids = self
             .trigger_runs
             .read()
             .expect("lock poisoned")
@@ -137,9 +143,14 @@ impl TriggerRepository for InMemoryStore {
             .filter(|run| run.trigger_id == trigger_id)
             .map(|run| run.task_id)
             .collect::<Vec<_>>();
+        // A trigger runs many times over its life and every run leaves a task behind, so the
+        // same task can only be asked about once; without this the check made one `get` per
+        // historical run.
+        task_ids.sort_unstable();
+        task_ids.dedup();
         for task_id in task_ids {
             if let Some(task) = TaskRepository::get(self, task_id).await?
-                && task.state != TaskState::Completed
+                && matches!(task.state, TaskState::Pending | TaskState::InProgress)
             {
                 return Ok(true);
             }

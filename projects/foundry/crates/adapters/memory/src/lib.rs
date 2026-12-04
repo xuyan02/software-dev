@@ -44,6 +44,16 @@ pub struct InMemoryStore {
     accounts: RwLock<HashMap<Uuid, Account>>,
     projects: RwLock<HashMap<Uuid, Project>>,
     sessions: RwLock<HashMap<Uuid, Session>>,
+    /// `token_hash -> session id`, the index the Postgres schema maintains
+    /// (`sessions_live_idx on sessions (token_hash, expires_at)`).
+    ///
+    /// `get_by_token_hash` runs on every authenticated request; without the index it scanned
+    /// every session this process had ever inserted, so the cost of authenticating one request
+    /// grew with the process's whole login history. The index also gives memory the uniqueness
+    /// the Postgres column has (`token_hash text not null unique`), which the map keyed by
+    /// session id could not: two sessions could share a token hash and the scan returned
+    /// whichever came first in hash order.
+    session_tokens: RwLock<HashMap<String, Uuid>>,
     pub(crate) tasks: RwLock<MemoryTasks>,
     pub(crate) workflows: RwLock<MemoryWorkflows>,
     pub(crate) task_links: RwLock<MemoryTaskLinks>,
@@ -554,13 +564,14 @@ impl QualityRepository for InMemoryStore {
     async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
         // The same answer the Postgres adapter gives: a project that is not there is
         // `NotFound` (404), not a default grade that pretends the project has one, and a
-        // read does not create the row it reads.
-        if !self
-            .projects
-            .read()
-            .expect("lock poisoned")
-            .contains_key(&project_id)
-        {
+        // read does not create the row it reads. The project guard is bound to a local so it
+        // covers the grade read too: as a temporary in the `if` it was dropped before the
+        // `quality` read, and a `ProjectRepository::delete` landing in between answered a
+        // deleted project with a grade of all zeroes. This is the same guard-then-read the
+        // write path (`apply_quality`) already takes, in the same `projects` -> `quality`
+        // order as `delete`.
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&project_id) {
             return Err(RepoError::NotFound);
         }
         let quality = self.quality.read().expect("lock poisoned");
@@ -668,28 +679,53 @@ impl InMemoryStore {
 #[async_trait::async_trait]
 impl SessionRepository for InMemoryStore {
     async fn insert(&self, session: &Session) -> Result<(), RepoError> {
+        // `sessions` -> `session_tokens` is the order every path here takes them in.
         let mut sessions = self.sessions.write().expect("lock poisoned");
         if sessions.contains_key(&session.id) {
             return Err(RepoError::Duplicate(format!("session id {}", session.id)));
         }
+        let mut tokens = self.session_tokens.write().expect("lock poisoned");
+        if tokens.contains_key(&session.token_hash) {
+            return Err(RepoError::Duplicate(format!(
+                "session token {}",
+                session.token_hash
+            )));
+        }
+        tokens.insert(session.token_hash.clone(), session.id);
         sessions.insert(session.id, session.clone());
         Ok(())
     }
 
     async fn get_by_token_hash(&self, token_hash: &str) -> Result<Option<Session>, RepoError> {
-        Ok(self
-            .sessions
-            .read()
-            .expect("lock poisoned")
-            .values()
-            .find(|session| session.token_hash == token_hash)
-            .cloned())
+        let sessions = self.sessions.read().expect("lock poisoned");
+        let tokens = self.session_tokens.read().expect("lock poisoned");
+        let Some(id) = tokens.get(token_hash) else {
+            return Ok(None);
+        };
+        Ok(sessions.get(id).cloned())
     }
 
     async fn save(&self, session: &Session) -> Result<(), RepoError> {
         let mut sessions = self.sessions.write().expect("lock poisoned");
-        if !sessions.contains_key(&session.id) {
+        let Some(stored) = sessions.get(&session.id) else {
             return Err(RepoError::NotFound);
+        };
+        let previous_token = stored.token_hash.clone();
+        if previous_token != session.token_hash {
+            let mut tokens = self.session_tokens.write().expect("lock poisoned");
+            if tokens
+                .get(&session.token_hash)
+                .is_some_and(|id| *id != session.id)
+            {
+                return Err(RepoError::Duplicate(format!(
+                    "session token {}",
+                    session.token_hash
+                )));
+            }
+            if tokens.get(&previous_token) == Some(&session.id) {
+                tokens.remove(&previous_token);
+            }
+            tokens.insert(session.token_hash.clone(), session.id);
         }
         sessions.insert(session.id, session.clone());
         Ok(())
