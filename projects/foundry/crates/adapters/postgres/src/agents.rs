@@ -1,7 +1,7 @@
 //! Postgres storage for managed agents.
 
 use foundry_domain::{
-    AgentBinding, AgentDefinition, AgentProcess, AssignedAgentView, CreateAgentBinding,
+    Account, AgentBinding, AgentDefinition, AgentProcess, AssignedAgentView, CreateAgentBinding,
     CreateAgentDefinition, ReadyTaskRoleView, ReadyTaskView, RoleKind, WorkflowBody,
 };
 use sqlx::PgConnection;
@@ -324,35 +324,58 @@ impl PostgresStore {
         account_id: Uuid,
         name: &str,
     ) -> Result<AgentDefinition, RepoError> {
-        let id = Uuid::now_v7();
-        let now = OffsetDateTime::now_utc();
-        let tools = serde_json::to_value(&command.tools)
-            .map_err(|error| RepoError::Backend(error.to_string()))?;
-        let skills = serde_json::to_value(&command.skills)
-            .map_err(|error| RepoError::Backend(error.to_string()))?;
-        sqlx::query(
-            "insert into agent_definitions \
-             (id, name, account_id, role, project_id, model_base_url, model_name, api_key_env, system_prompt, \
-              tools, skills, shell, enabled, created_at, updated_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+        let id = insert_definition_row(&self.pool, command, account_id, name).await?;
+        self.agent_definition(id)
+            .await?
+            .ok_or_else(|| RepoError::Backend(format!("agent definition {id} disappeared")))
+    }
+
+    /// Create an agent account, its project membership and its definition in one
+    /// transaction, or return the enabled definition the project already has for that role.
+    ///
+    /// The three rows only make sense together: the account's password is discarded as soon
+    /// as this returns, and nothing but the definition refers to the account, so an account
+    /// written before a failed definition insert is a login nobody can use and no cleanup
+    /// finds. The project row is locked while the "already has one" check runs, so two
+    /// Dispatchers creating the same role cannot both pass it and leave two agents working
+    /// the same role's tasks.
+    pub async fn create_project_agent(
+        &self,
+        account: &Account,
+        project_id: Uuid,
+        command: &CreateAgentDefinition,
+        name: &str,
+    ) -> Result<AgentDefinition, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let locked: Option<Uuid> =
+            sqlx::query_scalar("select id from projects where id = $1 for update")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        if locked.is_none() {
+            return Err(RepoError::NotFound);
+        }
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "select id from agent_definitions \
+             where project_id = $1 and role = $2 and enabled limit 1",
         )
-        .bind(id)
-        .bind(name)
-        .bind(account_id)
+        .bind(project_id)
         .bind(&command.role)
-        .bind(command.project_id)
-        .bind(&command.model_base_url)
-        .bind(&command.model_name)
-        .bind(&command.api_key_env)
-        .bind(&command.system_prompt)
-        .bind(tools)
-        .bind(skills)
-        .bind(command.shell)
-        .bind(command.enabled)
-        .bind(now)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(map_write_error)?;
+        .map_err(backend)?;
+        if let Some(id) = existing {
+            tx.commit().await.map_err(map_write_error)?;
+            return self
+                .agent_definition(id)
+                .await?
+                .ok_or_else(|| RepoError::Backend(format!("agent definition {id} disappeared")));
+        }
+        crate::account::insert_account_row(&mut *tx, account).await?;
+        insert_project_member_row(&mut *tx, project_id, account.id).await?;
+        let id = insert_definition_row(&mut *tx, command, account.id, name).await?;
+        tx.commit().await.map_err(map_write_error)?;
         self.agent_definition(id)
             .await?
             .ok_or_else(|| RepoError::Backend(format!("agent definition {id} disappeared")))
@@ -925,16 +948,7 @@ impl PostgresStore {
         project_id: Uuid,
         account_id: Uuid,
     ) -> Result<(), RepoError> {
-        sqlx::query(
-            "insert into project_members (project_id, account_id, role) \
-             values ($1, $2, 'member') on conflict do nothing",
-        )
-        .bind(project_id)
-        .bind(account_id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_write_error)?;
-        Ok(())
+        insert_project_member_row(&self.pool, project_id, account_id).await
     }
 
     /// Kind of a role in the latest published version of a workflow.
@@ -1162,4 +1176,68 @@ fn definition_from_row(row: DefinitionRow) -> Result<AgentDefinition, RepoError>
         created_at,
         updated_at,
     })
+}
+
+/// Insert one agent definition row through `executor` (the pool, or a transaction that has to
+/// write the account and its membership with it).
+async fn insert_definition_row<'e, E>(
+    executor: E,
+    command: &CreateAgentDefinition,
+    account_id: Uuid,
+    name: &str,
+) -> Result<Uuid, RepoError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let id = Uuid::now_v7();
+    let now = OffsetDateTime::now_utc();
+    let tools = serde_json::to_value(&command.tools)
+        .map_err(|error| RepoError::Backend(error.to_string()))?;
+    let skills = serde_json::to_value(&command.skills)
+        .map_err(|error| RepoError::Backend(error.to_string()))?;
+    sqlx::query(
+        "insert into agent_definitions \
+         (id, name, account_id, role, project_id, model_base_url, model_name, api_key_env, system_prompt, \
+          tools, skills, shell, enabled, created_at, updated_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(account_id)
+    .bind(&command.role)
+    .bind(command.project_id)
+    .bind(&command.model_base_url)
+    .bind(&command.model_name)
+    .bind(&command.api_key_env)
+    .bind(&command.system_prompt)
+    .bind(tools)
+    .bind(skills)
+    .bind(command.shell)
+    .bind(command.enabled)
+    .bind(now)
+    .execute(executor)
+    .await
+    .map_err(map_write_error)?;
+    Ok(id)
+}
+
+/// Make the account a project member, idempotently, through `executor`.
+async fn insert_project_member_row<'e, E>(
+    executor: E,
+    project_id: Uuid,
+    account_id: Uuid,
+) -> Result<(), RepoError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        "insert into project_members (project_id, account_id, role) \
+         values ($1, $2, 'member') on conflict do nothing",
+    )
+    .bind(project_id)
+    .bind(account_id)
+    .execute(executor)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
 }

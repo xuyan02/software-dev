@@ -223,16 +223,6 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
                 template.id, template.role, command.role
             )));
         }
-        if let Some(existing) = self
-            .store
-            .list_project_agent_definitions(project_id)
-            .await?
-            .into_iter()
-            .find(|definition| definition.role == command.role && definition.enabled)
-        {
-            return Ok(existing);
-        }
-
         let short = agent_handle_suffix();
         let handle = format!("agent-{short}");
         let password = new_session_token();
@@ -246,15 +236,17 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
             Some(hash),
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        AccountRepository::insert(self.store.as_ref(), &account).await?;
-        self.store
-            .ensure_project_member(project_id, account.id)
-            .await?;
 
         let name = format!("{} {short}", template.name);
+        // The account, its project membership and its definition are written in one
+        // transaction (and the "this project already has one for the role" check runs inside
+        // it): an account whose definition failed to insert is a login nobody can use, and
+        // the check-then-insert used to let two Dispatchers create two agents for one role.
         let definition = self
             .store
-            .insert_agent_definition(
+            .create_project_agent(
+                &account,
+                project_id,
                 &CreateAgentDefinition {
                     name: name.clone(),
                     account_handle: handle,
@@ -273,7 +265,6 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
                         .collect(),
                     enabled: true,
                 },
-                account.id,
                 &name,
             )
             .await?;
@@ -283,7 +274,7 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
                 workflow = %workflow_id,
                 role = %role_name,
                 error = %error,
-                "created agent but could not start it"
+                "could not start the agent for this role"
             );
         }
         Ok(definition)
