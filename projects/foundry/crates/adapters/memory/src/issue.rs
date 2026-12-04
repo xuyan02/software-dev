@@ -1,0 +1,206 @@
+//! `IssueRepository` for `InMemoryStore`: issue rows and the project row they point at.
+
+use crate::InMemoryStore;
+use foundry_app::{IssueFilter, IssueRepository, RepoError};
+use foundry_domain::Issue;
+use uuid::Uuid;
+
+#[async_trait::async_trait]
+impl IssueRepository for InMemoryStore {
+    async fn insert(&self, issue: &Issue) -> Result<(), RepoError> {
+        // An issue points at its project - `issues.project_id references projects (id)` in
+        // `migrations/0002_issues.sql` - so the project row is re-checked under the write that
+        // stores the issue, in the `projects` -> `issues` order `ProjectRepository::delete`
+        // takes the same two locks in. Without it, `IssueService::create` (which checks the
+        // project and the member role and then writes) let a `DELETE /projects/{id}` land in
+        // between: the issue was stored after `delete` had already run its `issues.retain`, so
+        // the row pointed at a project that no longer existed. `list` needs a live project id
+        // to reach it and `delete` does not run twice, so no entry point could read or clean it
+        // again, while `save`/`transition` kept writing to the orphan they can still find by
+        // id. Postgres answers the same request with a foreign-key error and stores nothing.
+        let projects = self.projects.read().expect("lock poisoned");
+        let mut issues = self.issues.write().expect("lock poisoned");
+        if !projects.contains_key(&issue.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if issues.contains_key(&issue.id) {
+            return Err(RepoError::Backend(format!(
+                "issue {} already exists",
+                issue.id
+            )));
+        }
+        issues.insert(issue.id, issue.clone());
+        Ok(())
+    }
+
+    async fn save(&self, issue: &Issue, expected_version: u32) -> Result<(), RepoError> {
+        // The same re-check as `insert`, under the same locks and in the same order: an update
+        // of an issue whose project row is gone is an update of a row the project delete should
+        // have taken with it (both adapters delete a project's issues), so the issue is
+        // `NotFound` here instead of being written back as an orphan.
+        let projects = self.projects.read().expect("lock poisoned");
+        let mut issues = self.issues.write().expect("lock poisoned");
+        if !projects.contains_key(&issue.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        let stored = issues.get(&issue.id).ok_or(RepoError::NotFound)?;
+        if stored.version != expected_version {
+            return Err(RepoError::Conflict {
+                expected: expected_version,
+                actual: stored.version,
+            });
+        }
+        issues.insert(issue.id, issue.clone());
+        Ok(())
+    }
+
+    async fn get(&self, id: Uuid) -> Result<Option<Issue>, RepoError> {
+        Ok(self.issues.read().expect("lock poisoned").get(&id).cloned())
+    }
+
+    async fn list(&self, project_id: Uuid, filter: IssueFilter) -> Result<Vec<Issue>, RepoError> {
+        let issues = self.issues.read().expect("lock poisoned");
+        let mut result: Vec<Issue> = issues
+            .values()
+            .filter(|issue| issue.project_id == project_id)
+            .filter(|issue| {
+                filter.status.is_none_or(|status| issue.status == status)
+                    && filter.kind.is_none_or(|kind| issue.kind == kind)
+                    && filter
+                        .source
+                        .is_none_or(|source| issue.source.kind == source)
+                    && filter.assignee.as_ref().is_none_or(|assignee| {
+                        issue.assignee.as_ref().is_some_and(|a| a.id() == assignee)
+                    })
+                    && filter.text.as_ref().is_none_or(|text| {
+                        let needle = text.to_lowercase();
+                        issue.title.to_lowercase().contains(&needle)
+                            || issue.description.to_lowercase().contains(&needle)
+                    })
+            })
+            .cloned()
+            .collect();
+        // Newest first: the issue inbox is a queue, not an archive.
+        result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InMemoryStore;
+    use foundry_app::ProjectRepository;
+    use foundry_domain::{
+        Account, AccountKind, AccountRole, Actor, IssueKind, IssueSource, IssueSourceKind, Project,
+    };
+    use uuid::Uuid;
+
+    fn project() -> Project {
+        let owner = Account::new(
+            "alice",
+            "Alice",
+            AccountKind::Human,
+            AccountRole::Admin,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        Project::new("Foundry", None, "git@example.com:test/repo.git", owner.id).unwrap()
+    }
+
+    fn issue(project_id: Uuid, title: &str) -> Issue {
+        Issue::new(
+            project_id,
+            title,
+            "描述",
+            IssueKind::Feedback,
+            IssueSource {
+                kind: IssueSourceKind::Customer,
+                reference: None,
+            },
+            Actor::human("reporter"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+
+    async fn issue_save_rejects_stale_version() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let original = issue(project.id, "退款太慢");
+        IssueRepository::insert(&store, &original).await.unwrap();
+
+        let mut updated = original.clone();
+        updated.title = "退款很慢".to_string();
+        updated.version = 2;
+        IssueRepository::save(&store, &updated, 1).await.unwrap();
+
+        let stale = IssueRepository::save(&store, &updated, 1).await;
+        assert!(matches!(
+            stale,
+            Err(RepoError::Conflict {
+                expected: 1,
+                actual: 2
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn issue_list_filters_and_sorts_newest_first() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let first = issue(project.id, "第一条");
+        let mut second = issue(project.id, "第二条");
+        second.kind = IssueKind::Bug;
+        IssueRepository::insert(&store, &first).await.unwrap();
+        IssueRepository::insert(&store, &second).await.unwrap();
+
+        let bugs = IssueRepository::list(
+            &store,
+            project.id,
+            IssueFilter {
+                kind: Some(IssueKind::Bug),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bugs.len(), 1);
+        assert_eq!(bugs[0].title, "第二条");
+    }
+
+    #[tokio::test]
+    async fn an_issue_is_not_written_into_a_project_that_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let existing = issue(project.id, "退款太慢");
+        IssueRepository::insert(&store, &existing).await.unwrap();
+
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .unwrap();
+
+        let late = issue(project.id, "退款太慢");
+        assert!(matches!(
+            IssueRepository::insert(&store, &late).await,
+            Err(RepoError::NotFound)
+        ));
+        let mut updated = existing.clone();
+        updated.title = "退款很慢".to_string();
+        updated.version = 2;
+        assert!(matches!(
+            IssueRepository::save(&store, &updated, 1).await,
+            Err(RepoError::NotFound)
+        ));
+        assert_eq!(
+            store.issue_count(),
+            0,
+            "an issue of a deleted project was stored"
+        );
+    }
+}

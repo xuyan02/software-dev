@@ -2,10 +2,12 @@
 
 use super::store::{MemoryTasks, PartitionWrite};
 use crate::InMemoryStore;
-use foundry_app::{TaskCommand, TaskDispatchError};
+use foundry_app::{RepoError, TaskCommand, TaskDispatchError};
 use foundry_domain::{
-    Account, AccountKind, Actor, ChildState, DomainEvent, DomainEventKind, TaskActorDAO,
-    TaskAggregate, TaskEvent, TaskMutation, TaskState,
+    Account, AccountKind, Actor, ChildState, DomainEvent, DomainEventKind, Issue, IssueKind,
+    IssuePool, IssueSource, IssueSourceKind, IssueStatus, TaskActorDAO, TaskAggregate, TaskDAO,
+    TaskEvent, TaskIssueCreate, TaskLink, TaskLinkKind, TaskLinkRelation, TaskMutation, TaskState,
+    TransitionEvidence,
 };
 use serde_json::json;
 use std::sync::{Arc, Weak};
@@ -299,6 +301,83 @@ impl InMemoryStore {
     fn task_actor(&self, account_id: Uuid) -> Option<Actor> {
         let accounts = self.accounts.read().expect("lock poisoned");
         accounts.get(&account_id).map(account_actor)
+    }
+}
+
+impl InMemoryStore {
+    /// Build the issues and links a task event asks for **without writing them**.
+    ///
+    /// The caller stores them once the whole partition has been applied. Writing them from
+    /// inside the event loop left issues and `TaskLink` rows behind whenever a later event in
+    /// the same batch was rejected: the task's state, events and cursor were discarded, but the
+    /// issue and its link stayed, pointing at a task that never advanced - and a retry created
+    /// another copy, because the new rows carry new ids so `insert_link`'s duplicate check
+    /// never matched.
+    ///
+    /// `reference` is `<workflow>:<task id>` of the task that ran the mutation, the same value
+    /// `persist_created_issues` writes in the Postgres adapter (`crates/adapters/postgres/src/
+    /// task.rs`). It used to be the link's task id, which is a different task whenever the
+    /// issue comes from a host workflow: `WorkflowContext::create_issue` creates a child task
+    /// and sets `link_task_id` to that child, so the two adapters stored different data for the
+    /// same domain event - `IssueSource.reference` is the only pointer from an issue back to
+    /// the run that produced it, and a test asserting the Postgres value failed here.
+    pub(crate) fn build_task_issues(
+        task: &TaskDAO,
+        issues: &[TaskIssueCreate],
+    ) -> Result<Vec<(Issue, TaskLink)>, RepoError> {
+        let mut built = Vec::with_capacity(issues.len());
+        for spec in issues {
+            let kind = IssueKind::parse(&spec.kind)
+                .ok_or_else(|| RepoError::Invalid(format!("unknown issue kind {:?}", spec.kind)))?;
+            let relation = TaskLinkRelation::parse(&spec.relation).ok_or_else(|| {
+                RepoError::Invalid(format!("unknown link relation {:?}", spec.relation))
+            })?;
+            // The link points at the task the issue was asked for; the source reference always
+            // names the task whose mutation asked for it.
+            let link_task_id = spec.link_task_id.unwrap_or(task.id);
+            let mut issue = Issue::new(
+                task.project_id,
+                spec.title.clone(),
+                spec.description.clone(),
+                kind,
+                IssueSource {
+                    kind: IssueSourceKind::Internal,
+                    reference: Some(format!("{}:{}", task.workflow.as_str(), task.id)),
+                },
+                Actor::System,
+            )
+            .map_err(|error| RepoError::Invalid(error.to_string()))?;
+            if let Some(pool) = &spec.pool {
+                let pool = IssuePool::parse(pool)
+                    .ok_or_else(|| RepoError::Invalid(format!("unknown issue pool {pool:?}")))?;
+                issue
+                    .transition_to(
+                        IssueStatus::Pooled,
+                        &Actor::System,
+                        TransitionEvidence {
+                            resolution: None,
+                            duplicate_of: None,
+                            pool: Some(pool),
+                        },
+                    )
+                    .map_err(|error| RepoError::Invalid(error.to_string()))?;
+            }
+            let link = TaskLink {
+                id: Uuid::now_v7(),
+                task_id: link_task_id,
+                kind: TaskLinkKind::Issue,
+                target_id: Some(issue.id),
+                url: None,
+                title: issue.title.clone(),
+                relation,
+                active: true,
+                created_by: Actor::System,
+                created_at: OffsetDateTime::now_utc(),
+                metadata: serde_json::json!({}),
+            };
+            built.push((issue, link));
+        }
+        Ok(built)
     }
 }
 
