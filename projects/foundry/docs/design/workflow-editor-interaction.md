@@ -619,6 +619,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
 - name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）：节点、节点上的 operation 标签（`canvas.tsx` 的 `measure`）和转移边（`model.ts::deriveEdges`）都按 `declaredStages(body)` 枚举，所以同名第二份的 operation 不会画在第一份节点上、也不会产生重复的 `operation:<stage>:<index>` key 或撞同一个 `t:<stage>:<index>` 边 id。按 name 渲染的候选列表同样每个 name 一条：转移的 `to`、`reject_to` / `retry_to`、模板的目标与角色（否则同名两份渲染出两个 `value` 和 React key 完全相同的选项，作者无法分辨哪一条是第一份）。引用枚举则按 `body.stages` 全量枚举（`model.ts::stageIncomingReferences` / `roleReferenceTargets`），同名第二份持有的引用同样计入删除守卫：第二份的内容不是死内容——被定位的那一份改名（`renameStage` 在旧 name 仍被声明时不重写引用）或删掉（`removeStage` 只删被定位的一份）之后，第二份就是 name 指向的那一份，它的 `transition.to` / `reject_to` / `retry_to`、`active_roles` / `operation.roles` / `active_actors(...)` 随即生效；漏掉它会让作者删掉一个其实已被指向的 stage 或角色，直到发布才报 `unknown_transition_stage` / `unknown_role`。第二份的引用列成警告项（`model.ts::ReferenceTarget` 的 `kind: 'declaration'`，形如“review 的第 2 份同名声明的转移 1”），后面注明在哪个 stage 的“同名声明 ×N”里清除，不做成链接：同名第二份的行在任何 `Selection` 里都不存在，链接只会打开另一份的同名对象。校验项落在第二份的字段上时（`stages[i]…` 的 `i` 是原始下标），定位到“同名声明”那一组而不是另一份的同名行（见 14.3）。
 - 同名声明多于一份时，name 字段下方列出“同名声明 ×N”和原因（面板只作用于第一份，其余不可编辑，发布会被 `duplicate_stage_name` 拒绝），并提供“只保留这一份”的确认删除（`removeStageCopies`）；删除按钮本身一次只删一份（`removeStage`），确认里统计的就是那一份的操作/事件/进入效果/转移。
+- 清除多余声明是唯一会删掉“谁都看不到的内容”的破坏性操作，也是删除守卫指向的修复入口（第二份持有的引用以 `kind: 'declaration'` 计入，见上文），所以它必须说清删的是什么：`model.ts::stageCopySummary` 为每一份多余声明给出内容清单（操作/事件/进入效果/转移/stage 变量/active role 的条数），并列出这些声明持有、正阻止其他 stage / 角色被删除的引用。同一份清单既显示在“同名声明 ×N”那一组里（只读），也写进确认框；口径与“删除 stage”的确认一致，不再只报份数。
 - 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局，只有这一对 key 变化）：被改名的那张卡保留旧坐标，旧 key 仅在没有任何 stage 再声明旧 name 时删除；旧 name 仍被另一份声明时保留旧 key（那一份还在画布上，删掉它会把节点丢到原点），但两份不能共用同一个坐标——重合的一张会被另一张完全盖住、既点不到也拖不动，也照样会被保存下去——所以留在旧 name 上的那一份拿到布局为它算出的位置，必要时再下移一行（`layout.ts::layoutAfterRename`）。删除旧 key 的判据与重写引用的判据是同一个：旧 name 是否还有人声明。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
@@ -699,7 +700,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 每个变量编辑 name、display_name、类型、初始值；添加、删除。
 - 不列出 `result`；在面板说明“`result` 是内置任务级 string 变量，在脚本和完成路径中使用”。
 - 名称不能与任何 stage 变量重名；添加/改名时立即检查并提示冲突的 stage。
-- 删除前扫描所有 stage 的 action/on；列出受影响的字段并确认。
+- 删除前扫描所有 stage 的 action/on；列出受影响的字段并确认。task 变量对每一份声明都可见，所以同名第二份的脚本也算引用；第二份的行在面板里不显示，标签带“第 N 份同名声明”（`model.ts::variableReferences`），不会与第一份的条目同名混同。
 - 引用按 token 判断，与服务端编译结果一致：注释、字符串字面量和路径段（`task.state`）里的同名文本不算引用变量 `state`；`create_issue` 的具名参数名（`create_issue(kind = 'bug', title = '标题')` 里的 `title`）是参数键，也不算引用变量 `title`；赋值和读取都算引用。
 - 只读：文档式列表，显示 display_name 为主、name 和类型为次。
 
@@ -709,7 +710,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 每次进入 stage（包括自转移）按声明重新初始化，离开后丢弃；面板要写明这一点。
 - 名称不能与任务变量重名；不能是 `result`。跨 stage 同名合法（RFC 0006 §3.1），所以这里不检查其它
   stage 的变量名，也不把同名当成需要处理的冲突；发布校验同样只拦 `variable_shadows_task_variable`。
-- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。引用判定同 13.8（按 token，注释、字面量、路径段与 `create_issue` 的参数名都不算）。
+- 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。引用判定同 13.8（按 token，注释、字面量、路径段与 `create_issue` 的参数名都不算）。只扫描 name 定位的那一份声明（`model.ts::stageIndex`）：stage 变量属于声明自身，同名第二份的脚本读的是第二份自己的变量（缺失时它已经报错，或退到同名 task 变量），删掉第一份的 stage 变量不会让它失效；全量枚举会把第二份的行按第一份的标签报一遍，确认框里出现两行一模一样的条目。
 - 只读：文档式列表。
 
 ### 13.10 标题模板
@@ -809,7 +810,7 @@ RFC 0007 §11 规定的目标编辑器：
    - `stages[i].operations[j].name` / `.display_name` / `.description` → 对应的 name / 显示名 / 说明字段（`data-field="operation-name"` / `"operation-display"` / `"operation-description"`）。
    - `stages[i].operations[j].roles` / `.roles[k]` → operation 的角色复选框组（`data-field="operation-roles"`）。
    - `stages[i].active_roles[k]` → active roles 的无效条目列表（未声明 / 重复，`data-field="active-roles"`）。这一组只有 `×` 按钮，所以组本身可聚焦（`tabIndex={-1}`），焦点落在这一组上。
-   - `stages[i]…` 的 `i` 指向同名 stage 的第二份声明时（可选中的只有第一份）→ 选中该 stage 并定位到“同名声明 ×N”那一组（`data-field="stage-copies"`，同样可聚焦），并说明这条错误在检查器里没有可编辑的字段、要用这里清除多余的声明；不要落到第一份的同名行（那里是另一个对象，或根本不存在）。
+   - `stages[i]…` 的 `i` 指向同名 stage 的第二份声明时（可选中的只有第一份）→ 选中该 stage 并定位到“同名声明 ×N”那一组（`data-field="stage-copies"`，同样可聚焦），并说明这条错误在检查器里没有可编辑的字段、要用这里清除多余的声明（那一组里列出了每份多余声明的内容，见 §13.2）；不要落到第一份的同名行（那里是另一个对象，或根本不存在）。
    - `stages[i].transitions[j].on` → 转移的 `on` 输入框。
    - `stages[i].transitions[j].to` → `to` 下拉。
    - `stages[i].reject_to` / `stages[i].retry_to` → 对应的 stage 引用下拉（`data-field="reject_to"` / `"retry_to"`）。

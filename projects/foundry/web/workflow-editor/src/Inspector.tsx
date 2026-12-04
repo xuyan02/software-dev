@@ -31,7 +31,7 @@ import {
   selectionAfterRoleDelete,
   selectionAfterRowDelete,
   selectionAfterRowMove,
-  stageCopies,
+  stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
   taskStateLabel,
@@ -1376,7 +1376,14 @@ function StageInspector({
   // that copy only, and the copies nothing addresses are listed here with a way to clear them.
   // Without that, every stage-level edit landed in both copies and the only repair (renaming one
   // of them) renamed both.
-  const duplicateCopies = stageCopies(body, stage.name) - 1;
+  //
+  // Clearing them is a destructive edit of rows nothing displays: this notice is also the repair
+  // path a delete guard points at when a copy holds the reference (`kind: 'declaration'` item of
+  // `stageIncomingReferences` / `roleReferenceTargets`), so it lists what each copy carries and
+  // which blocked delete the removal clears - and the confirmation repeats that list instead of
+  // only counting declarations (`model.ts::stageCopySummary`).
+  const copies = stageCopySummary(body, stage.name);
+  const duplicateCopies = copies.count - 1;
   const rename = (next: string): string | null => {
     if (next === stage.name) return null;
     const problem = stageNameProblem(body, next, stage.name);
@@ -1562,22 +1569,29 @@ function StageInspector({
           aria-label="同名 stage 声明"
         >
           <span className="invalid-role">
-            同名声明 ×{duplicateCopies + 1}
+            同名声明 ×{copies.count}
             <button
               type="button"
               className="icon"
               title="只保留面板编辑的这一份，删除其余同名 stage"
               aria-label="删除多余的同名 stage"
               onClick={() => {
-                if (
-                  !window.confirm(
-                    `stage ${stage.name} 在草稿里声明了 ${
-                      duplicateCopies + 1
-                    } 份。只保留这一份并删除其余 ${duplicateCopies} 份？`,
-                  )
-                ) {
-                  return;
-                }
+                // The confirmation lists what each extra declaration carries and which blocked
+                // delete removing it clears: this is the only place those rows are shown, and the
+                // guard makes the author come here to remove a reference.
+                const detail = [
+                  `stage ${stage.name} 在草稿里声明了 ${copies.count} 份。只保留这一份并删除其余 ${duplicateCopies} 份？`,
+                  ...(copies.contents.length > 0
+                    ? ['将一起删除：', ...copies.contents]
+                    : []),
+                  ...(copies.references.length > 0
+                    ? [
+                        `其中 ${copies.references.length} 处引用正阻止其他 stage / 角色被删除：`,
+                        ...copies.references,
+                      ]
+                    : []),
+                ].join('\n');
+                if (!window.confirm(detail)) return;
                 onChange((current) => removeStageCopies(current, stage.name), {
                   label: `删除多余的同名 stage ${stage.name}`,
                 });
@@ -1590,6 +1604,17 @@ function StageInspector({
             面板、画布和布局都按 name 定位 stage，只作用于第一份；其余{' '}
             {duplicateCopies} 份不可编辑，发布也会被 duplicate_stage_name 拒绝。
           </span>
+          {copies.contents.length > 0 && (
+            <span className="hint">
+              删除它们会一起丢掉：{copies.contents.join('；')}。
+            </span>
+          )}
+          {copies.references.length > 0 && (
+            <span className="hint">
+              其中 {copies.references.length} 处引用正阻止其他 stage / 角色被删除：
+              {copies.references.join('；')}。
+            </span>
+          )}
         </div>
       )}
       <label className="checkbox">

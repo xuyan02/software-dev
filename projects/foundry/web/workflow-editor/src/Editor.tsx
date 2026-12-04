@@ -701,7 +701,7 @@ export function Editor({ workflow }: { workflow: string }) {
       focusField('stage-copies', stage.name);
       setMessage({
         kind: 'error',
-        text: `${path} 在同名 stage ${raw.name} 的第 ${declaration} 份声明里：检查器只编辑第一份，发布也会被 duplicate_stage_name 拒绝。用这里列出的「同名声明」清除多余的声明。`,
+        text: `${path} 在同名 stage ${raw.name} 的第 ${declaration} 份声明里：检查器只编辑第一份，发布也会被 duplicate_stage_name 拒绝。「同名声明」那一组里列出了每份多余声明的内容，用那里的删除清除它们。`,
       });
       return;
     }

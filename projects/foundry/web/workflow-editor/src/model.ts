@@ -996,8 +996,22 @@ function scriptUsesVariable(source: string, name: string): boolean {
 }
 
 /**
- * Script references to a variable. Stage variables are only visible inside
- * their own stage; task variables are visible everywhere.
+ * Script references to a variable. Stage variables are only visible inside their own stage; task
+ * variables are visible everywhere.
+ *
+ * A stage variable also belongs to the declaration that holds it. A draft can declare one stage
+ * name twice (`duplicate_stage_name`), and the scripts of a copy read that copy's own variable -
+ * where it is missing they already fail on publish, or fall back to a task variable of the same
+ * name - so deleting the addressed declaration's stage variable does not break them. Only the
+ * declaration the name addresses (`stageIndex`) is scanned: enumerating every declaration of the
+ * name reported the copy's fields under the addressed one's label (`review 的转移 1 的 on`), so
+ * `VariablesEditor`'s delete confirmation listed one row twice and named a field the panel does
+ * not show.
+ *
+ * A task variable is visible to every declaration, so the scripts of copies are scanned too -
+ * their reads break when it is deleted. The rows of a copy exist nowhere the panel shows, so
+ * their label carries the declaration ordinal ("review 的第 2 份同名声明的转移 1 的 on"), the
+ * wording `stageIncomingReferences` uses for the same rows.
  */
 export function variableReferences(
   body: WorkflowBody,
@@ -1005,31 +1019,38 @@ export function variableReferences(
   stageName?: string,
 ): string[] {
   const references: string[] = [];
-  for (const stage of body.stages) {
-    if (stageName !== undefined && stage.name !== stageName) continue;
+  body.stages.forEach((stage, at) => {
+    if (stageName !== undefined && at !== stageIndex(body, stageName)) return;
+    // A reference to a row is named after its stage; a copy's rows exist nowhere the panel shows,
+    // so the wording carries the declaration ordinal and reads "第 N 份同名声明的…" (the spacing
+    // rule: Latin text is set off from Chinese, a Chinese phrase follows "的" directly).
+    const owner =
+      at === stageIndex(body, stage.name)
+        ? `${stage.name} 的`
+        : `${stage.name} 的第 ${declarationOrdinal(body, at)} 份同名声明的`;
     stage.operations.forEach((operation, index) => {
       if (scriptUsesVariable(operation.action, name)) {
         references.push(
-          `${stage.name} 的操作 ${operation.name || index + 1} 的 action`,
+          `${owner}操作 ${operation.name || index + 1} 的 action`,
         );
       }
     });
     stage.events.forEach((event, index) => {
       if (scriptUsesVariable(event.action, name)) {
         references.push(
-          `${stage.name} 的事件 ${event.event}（第 ${index + 1} 个）的 action`,
+          `${owner}事件 ${event.event}（第 ${index + 1} 个）的 action`,
         );
       }
     });
     stage.transitions.forEach((transition, index) => {
       if (scriptUsesVariable(transition.on, name)) {
-        references.push(`${stage.name} 的转移 ${index + 1} 的 on`);
+        references.push(`${owner}转移 ${index + 1} 的 on`);
       }
       if (scriptUsesVariable(transition.action, name)) {
-        references.push(`${stage.name} 的转移 ${index + 1} 的 action`);
+        references.push(`${owner}转移 ${index + 1} 的 action`);
       }
     });
-  }
+  });
   return references;
 }
 
@@ -1257,6 +1278,72 @@ export function roleReferenceTargets(
     });
   });
   return references;
+}
+
+/**
+ * What clearing the extra declarations of a stage name deletes, and what those declarations hold.
+ *
+ * `removeStageCopies` is the only repair for `duplicate_stage_name`, and it is also the only way
+ * to remove the references a copy contributes to a delete guard (the `kind: 'declaration'` items
+ * of `stageIncomingReferences` / `roleReferenceTargets`, see `ReferenceTarget`). Nothing else
+ * shows a copy: the canvas, the layout, the stage nav and the whole inspector address the first
+ * declaration (`declaredStages`), so a confirmation that only counted declarations asked the
+ * author to delete operations, events, transitions and stage variables they had never seen - and
+ * the guard that sent them there is exactly about such a reference.
+ *
+ * `contents` is one line per extra declaration with the rows and variables that disappear with
+ * it, `references` are the guard items those declarations hold (so the panel can say which
+ * blocked delete this repair clears), and `count` is `stageCopies`.
+ */
+export interface StageCopySummary {
+  /** How many declarations of the name the draft carries (`stageCopies`). */
+  count: number;
+  /** One line per extra declaration: its ordinal and what removing it deletes. */
+  contents: string[];
+  /** Labels of the references the extra declarations hold, as the delete guards report them. */
+  references: string[];
+}
+
+export function stageCopySummary(
+  body: WorkflowBody,
+  name: string,
+): StageCopySummary {
+  const at = stageIndex(body, name);
+  const count = stageCopies(body, name);
+  if (at < 0) return { count, contents: [], references: [] };
+  const contents: string[] = [];
+  body.stages.forEach((stage, index) => {
+    if (index === at || stage.name !== name) return;
+    const variables = Object.keys(stage.vars).length;
+    const rows = [
+      stage.operations.length > 0 ? `${stage.operations.length} 个操作` : '',
+      stage.events.length > 0 ? `${stage.events.length} 个事件` : '',
+      stage.created.length > 0 ? `${stage.created.length} 个进入效果` : '',
+      stage.transitions.length > 0 ? `${stage.transitions.length} 条转移` : '',
+      variables > 0 ? `${variables} 个 stage 变量` : '',
+      stage.active_roles.length > 0
+        ? `${stage.active_roles.length} 个 active role`
+        : '',
+    ].filter(Boolean);
+    const what = rows.length > 0 ? rows.join('、') : '没有内容';
+    contents.push(`第 ${declarationOrdinal(body, index)} 份同名声明：${what}`);
+  });
+  const references: string[] = [];
+  const collect = (targets: ReferenceTarget[]) => {
+    for (const target of targets) {
+      if (target.kind === 'declaration' && target.stage === name) {
+        references.push(target.label);
+      }
+    }
+  };
+  for (const stage of declaredStages(body)) {
+    if (stage.name === name) continue;
+    collect(stageIncomingReferences(body, stage.name));
+  }
+  for (const role of body.roles) {
+    collect(roleReferenceTargets(body, role.name));
+  }
+  return { count, contents, references };
 }
 
 export interface ApprovalPattern {

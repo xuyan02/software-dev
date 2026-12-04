@@ -24,6 +24,7 @@ import {
   renameStage,
   roleReferenceTargets,
   serializeTitle,
+  stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
   uniqueOperationName,
@@ -371,6 +372,57 @@ describe('AST edits', () => {
     });
     expect(variableReferences(trailingCommaThenWrite, 'title')).toEqual([
       'review 的操作 file 的 action',
+    ]);
+  });
+
+  it('reports a stage variable only for the declaration that owns it', () => {
+    const draft = body();
+    // `review` declares a stage variable and its own transition reads it.
+    draft.stages[1].vars.approved = { type: 'bool', display_name: '已批准' };
+    draft.stages[1].transitions.push({
+      on: 'approved',
+      action: '',
+      to: 'ended',
+    });
+    // A second declaration of the same name (`duplicate_stage_name`) reads its own variable.
+    draft.stages.push({
+      name: 'review',
+      active_roles: [],
+      vars: { approved: { type: 'bool', display_name: '已批准' } },
+      operations: [],
+      events: [],
+      created: [],
+      transitions: [{ on: 'approved', action: '', to: 'ended' }],
+    });
+    // Deleting the addressed declaration's variable does not break the copy - its script reads
+    // the copy's own variable - and the copy's rows are not shown anywhere, so only the addressed
+    // declaration's field is reported (not the same label twice).
+    expect(variableReferences(draft, 'approved', 'review')).toEqual([
+      'review 的转移 1 的 on',
+    ]);
+  });
+
+  it('names the copy a task variable is read in', () => {
+    const draft = body();
+    // A task variable is visible to every declaration, so a copy's script is a reference - and the
+    // copy's row has to be told apart from the addressed declaration's identical one.
+    draft.stages[1].transitions.push({
+      on: 'attempts > 0',
+      action: '',
+      to: 'ended',
+    });
+    draft.stages.push({
+      name: 'review',
+      active_roles: [],
+      vars: {},
+      operations: [],
+      events: [],
+      created: [],
+      transitions: [{ on: 'attempts > 0', action: '', to: 'ended' }],
+    });
+    expect(variableReferences(draft, 'attempts')).toEqual([
+      'review 的转移 1 的 on',
+      'review 的第 2 份同名声明的转移 1 的 on',
     ]);
   });
 
@@ -742,6 +794,31 @@ describe('a draft that declares one stage name twice', () => {
     expect(
       stageIncomingReferences(removeStageCopies(draft, 'review'), 'start'),
     ).toEqual([]);
+  });
+
+  it('lists what the copies carry and the delete guards they hold', () => {
+    const draft = doubled();
+    draft.stages[2].active_roles = ['owner'];
+    draft.stages[2].operations[0].roles = ['owner'];
+    draft.stages[2].vars.approved = { type: 'bool', display_name: '已批准' };
+    // Clearing the copies is the repair path a delete guard points at, so the notice has to say
+    // what disappears with them and which blocked delete it releases - a declaration count alone
+    // asked the author to delete rows nothing displayed.
+    expect(stageCopySummary(draft, 'review')).toEqual({
+      count: 2,
+      contents: [
+        '第 2 份同名声明：1 个操作、1 条转移、1 个 stage 变量、1 个 active role',
+      ],
+      references: [
+        'review 的第 2 份同名声明的转移 1',
+        'review 的第 2 份同名声明的 active_roles',
+        'review 的第 2 份同名声明的操作 approve',
+      ],
+    });
+    // Only the extra declarations are listed, and the guards are released with them.
+    expect(stageCopySummary(removeStageCopies(draft, 'review'), 'review')).toEqual(
+      { count: 1, contents: [], references: [] },
+    );
   });
 
   it('draws the transitions of the declaration the canvas shows, once per name', () => {
