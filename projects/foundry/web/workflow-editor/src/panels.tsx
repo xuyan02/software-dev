@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import {
-  ASSIGNMENT_HINT,
   ROLE_KIND_LABELS,
   ROLE_KINDS,
-  isKey,
+  assignmentProblem,
+  roleNameProblem,
   roleSummaryLabel,
   stageVarNames,
   variableReferences,
@@ -77,17 +77,17 @@ export function RolesPanel({
 
   const add = () => {
     const value = name.trim();
-    if (!isKey(value)) {
-      setError('角色 name 必须以小写字母开头，只能包含小写字母、数字和下划线。');
-      return;
-    }
-    if (body.roles.some((role) => role.name === value)) {
-      setError(`角色 ${value} 已存在。`);
+    // The rule and its sentence live in `model.ts`: the rename path on the selected role uses
+    // the same two helpers, so a change to either rule cannot land on one path only.
+    const nameProblem = roleNameProblem(body, value);
+    if (nameProblem) {
+      setError(nameProblem);
       return;
     }
     const target = assignment.trim();
-    if (!isKey(target)) {
-      setError(ASSIGNMENT_HINT);
+    const targetProblem = assignmentProblem(target);
+    if (targetProblem) {
+      setError(targetProblem);
       return;
     }
     setError(null);

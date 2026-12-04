@@ -1,7 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { TitleEditor } from './TitleEditor';
 import {
-  ASSIGNMENT_HINT,
   ENDED_STAGE,
   EVENT_KINDS,
   ROLE_KIND_LABELS,
@@ -12,6 +11,7 @@ import {
   addEvent,
   applyApprovalTemplate,
   approvalPattern,
+  assignmentProblem,
   compactScript,
   declaredStages,
   descriptionProblem,
@@ -20,7 +20,6 @@ import {
   effectKind,
   eventKindLabel,
   findStage,
-  isKey,
   moveItem,
   operationNameInStageProblem,
   operationNameProblem,
@@ -49,7 +48,8 @@ import {
   type Selection,
   type StageCopyReference,
 } from './model';
-import { KeyInput, VariablesEditor } from './VariablesEditor';
+import { KeyInput } from './KeyInput';
+import { VariablesEditor } from './VariablesEditor';
 import type {
   CreatedEffect,
   EventSpec,
@@ -2181,7 +2181,7 @@ function RoleInspector({
   const references = roleReferenceTargets(body, role.name);
   // A draft written through the API or copied from an older definition can already carry an
   // assignment publish refuses; the field has to show that too, not only a rejected edit.
-  const storedProblem = isKey(role.assignment) ? null : ASSIGNMENT_HINT;
+  const storedProblem = assignmentProblem(role.assignment);
   const set = (mutate: (value: RoleSpec) => void, options?: EditOptions) =>
     onChange((current) => {
       const roles = current.roles.map((item) => ({ ...item }));
@@ -2195,7 +2195,8 @@ function RoleInspector({
   // when the selection moves to another role, so a message kept here described the previous
   // role's value.
   const rename = (next: string): string | null => {
-    if (!isKey(next)) return ASSIGNMENT_HINT;
+    const problem = assignmentProblem(next);
+    if (problem) return problem;
     set((value) => (value.assignment = next), {
       label: `修改角色 ${role.name} assignment`,
     });

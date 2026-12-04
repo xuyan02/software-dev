@@ -1,4 +1,4 @@
-import type { DiffEntry, DiffKind } from './diff';
+import type { DiffCategory, DiffEntry, DiffKind } from './diff';
 import type { Selection } from './model';
 
 const KIND_LABEL: Record<DiffKind, string> = {
@@ -13,35 +13,25 @@ interface Group {
   entries: DiffEntry[];
 }
 
-const GROUP_ORDER: { key: string; label: string; match(scope: string): boolean }[] =
-  [
-    {
-      key: 'stage',
-      label: '阶段',
-      match: (scope) => scope === 'stage' || scope.startsWith('stage '),
-    },
-    {
-      key: 'role',
-      label: '角色',
-      match: (scope) => scope === '角色' || scope.startsWith('角色 '),
-    },
-    { key: 'taskvar', label: '任务变量', match: (scope) => scope === '任务变量' },
-    {
-      key: 'initial',
-      label: '初始 stage',
-      match: (scope) => scope === '初始 stage',
-    },
-    { key: 'schema', label: 'schema', match: (scope) => scope === 'schema' },
-  ];
+/**
+ * Group order and labels. The grouping key is `DiffEntry.category`, which
+ * `diff.ts` attaches when it builds an entry: `scope` is display text, so
+ * rewording it must not move an entry into another group.
+ */
+const GROUP_ORDER: { key: DiffCategory; label: string }[] = [
+  { key: 'stage', label: '阶段' },
+  { key: 'role', label: '角色' },
+  { key: 'taskvar', label: '任务变量' },
+  { key: 'initial', label: '初始 stage' },
+  { key: 'schema', label: 'schema' },
+];
 
 function groupEntries(entries: DiffEntry[]): Group[] {
   const groups: Group[] = [];
   for (const entry of entries) {
-    const definition =
-      GROUP_ORDER.find((group) => group.match(entry.scope)) ?? {
-        key: 'other',
-        label: '其他',
-      };
+    const definition = GROUP_ORDER.find(
+      (group) => group.key === entry.category,
+    ) ?? { key: 'other', label: '其他' };
     let group = groups.find((item) => item.key === definition.key);
     if (!group) {
       group = { key: definition.key, label: definition.label, entries: [] };
@@ -49,7 +39,9 @@ function groupEntries(entries: DiffEntry[]): Group[] {
     }
     group.entries.push(entry);
   }
-  const order = new Map(GROUP_ORDER.map((group, index) => [group.key, index]));
+  const order = new Map<string, number>(
+    GROUP_ORDER.map((group, index) => [group.key, index]),
+  );
   return groups.sort(
     (left, right) =>
       (order.get(left.key) ?? GROUP_ORDER.length) -

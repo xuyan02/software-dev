@@ -1,10 +1,12 @@
 import type {
   CreatedEffect,
   EventKind,
+  InitialValue,
   OperationSpec,
   RoleKind,
   RoleSpec,
   TransitionSpec,
+  VarSpec,
   WorkflowBody,
   WorkflowStage,
 } from './types';
@@ -274,6 +276,41 @@ export function isKey(value: string): boolean {
  */
 export const ASSIGNMENT_HINT =
   'assignment 不能为空，必须以小写字母开头，只能包含小写字母、数字和下划线。';
+
+/** Error text for a role name that is not a `key` (`name` in the draft). */
+export const ROLE_NAME_HINT =
+  '角色 name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
+
+/**
+ * Why a role name cannot be used, or `null` when it can.
+ *
+ * The role panel's create path and the inspector's rename path both call this, so the rule
+ * publish enforces (`duplicate_role_name` and the shape of a `key`) is written once instead of
+ * once per entry point. `current` is the name the row already has: renaming a role to itself is
+ * not a duplicate.
+ */
+export function roleNameProblem(
+  body: WorkflowBody,
+  candidate: string,
+  current?: string,
+): string | null {
+  if (!isKey(candidate)) return ROLE_NAME_HINT;
+  if (candidate === current) return null;
+  if (body.roles.some((role) => role.name === candidate)) {
+    return `角色 ${candidate} 已存在。`;
+  }
+  return null;
+}
+
+/**
+ * Why a role `assignment` cannot be used, or `null` when it can.
+ *
+ * Both the create path and the rename path answer from here; `ASSIGNMENT_HINT` is the sentence
+ * they show, so the text and the rule can no longer drift apart.
+ */
+export function assignmentProblem(value: string): string | null {
+  return isKey(value) ? null : ASSIGNMENT_HINT;
+}
 
 /**
  * The position of the stage a name addresses: its first declaration, or `-1` when no stage
@@ -1839,3 +1876,31 @@ export function applyApprovalTemplate(
   };
 }
 
+
+/** The declared type of an `initial` value as it was written (the AST keeps the JSON literal). */
+function initialKind(initial: InitialValue): string {
+  if (typeof initial === 'boolean') return 'bool';
+  if (typeof initial === 'number') return 'int';
+  return 'string';
+}
+
+/**
+ * Why a declared `initial` cannot be kept, or `null` when it matches the type.
+ *
+ * This mirrors the publish rule `initial_variable_type` (`stages[i].vars.<name>.initial`). It
+ * lives next to the other rule mirrors (`variableNameProblem`, `displayNameProblem`) instead of
+ * in the variable editor: the panel renders the answer, it does not own the rule, and two write
+ * paths (`VariablesEditor` and `StageInspector`'s var rows) ask the same helper.
+ */
+export function initialMismatch(spec: VarSpec): string | null {
+  if (spec.initial === undefined) return null;
+  const kind = initialKind(spec.initial);
+  const value = JSON.stringify(spec.initial);
+  if (spec.type === 'actor_set') {
+    return `actor_set 变量不能声明初始值（initial: ${value}）`;
+  }
+  if (kind !== spec.type) {
+    return `初始值 ${value} 是 ${kind}，与类型 ${spec.type} 不符`;
+  }
+  return null;
+}

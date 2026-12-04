@@ -957,27 +957,35 @@ export function Editor({ workflow }: { workflow: string }) {
 
     async function load() {
       try {
-        const loadedDefinition = await api.definition(workflow);
-        const [loadedVersions, layout, loadedCatalog] = await Promise.all([
-          api.versions(workflow).catch(() => []),
-          api.layout(workflow).catch(() => ({ positions: {} })),
-          api.list().catch(() => []),
-        ]);
-        let draftBody: WorkflowBody;
-        let draftRevision = 0;
-        if (loadedDefinition.editable) {
-          const draft = await api.openDraft(workflow);
-          draftBody = draft.body;
-          draftRevision = draft.revision;
-        } else if (loadedDefinition.latest_version !== null) {
-          const version = await api.version(
-            workflow,
-            loadedDefinition.latest_version,
-          );
-          draftBody = version.body;
-        } else {
-          draftBody = emptyBody();
-        }
+        // The definition decides *which* body to read (draft vs. latest version), so it is
+        // awaited first; everything else depends only on `workflow` and goes out alongside it.
+        // Only the definition is required: versions, layout and the catalog are optional, so
+        // their failures fall back here instead of failing the whole load.
+        const definitionRequest = api.definition(workflow);
+        const versionsRequest = api.versions(workflow).catch(() => []);
+        const layoutRequest = api
+          .layout(workflow)
+          .catch(() => ({ positions: {} }));
+        const catalogRequest = api.list().catch(() => []);
+        const loadedDefinition = await definitionRequest;
+        const bodyRequest: Promise<
+          { body: WorkflowBody; revision: number } | null
+        > = loadedDefinition.editable
+          ? api.openDraft(workflow)
+          : loadedDefinition.latest_version !== null
+            ? api
+                .version(workflow, loadedDefinition.latest_version)
+                .then((version) => ({ body: version.body, revision: 0 }))
+            : Promise.resolve(null);
+        const [loadedVersions, layout, loadedCatalog, loadedBody] =
+          await Promise.all([
+            versionsRequest,
+            layoutRequest,
+            catalogRequest,
+            bodyRequest,
+          ]);
+        const draftBody: WorkflowBody = loadedBody?.body ?? emptyBody();
+        const draftRevision = loadedBody?.revision ?? 0;
         if (cancelled) return;
         setDefinition(loadedDefinition);
         setVersions(loadedVersions);

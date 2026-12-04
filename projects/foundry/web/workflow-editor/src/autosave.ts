@@ -28,6 +28,11 @@ export interface DraftSaverCallbacks {
 }
 
 const DEBOUNCE_MS = 600;
+/**
+ * How often an edit may rewrite the localStorage crash backup. The backup is a recovery aid, so
+ * it can trail the editor by a second; typing must not pay a full serialisation per keystroke.
+ */
+const BACKUP_INTERVAL_MS = 1000;
 const MAX_WAIT_MS = 5000;
 const MAX_RETRY_MS = 30000;
 
@@ -55,6 +60,8 @@ export class DraftSaver {
   private epoch = 0;
   private disposed = false;
   private suspended = false;
+  private lastBackupAt = 0;
+  private backupDue = false;
 
   constructor(
     private readonly workflow: string,
@@ -83,17 +90,43 @@ export class DraftSaver {
   markDirty(body: WorkflowBody): void {
     if (this.disposed) return;
     if (this.state === 'conflict') {
-      writeBackup(this.workflow, this.revision, body, crypto.randomUUID());
+      this.writeBackup(body, crypto.randomUUID(), true);
       return;
     }
     const saveId = crypto.randomUUID();
-    writeBackup(this.workflow, this.revision, body, saveId);
     this.pending = { body: clone(body), saveId };
+    // The backup is a crash-recovery aid, not the save: writing it on every keystroke serialised
+    // the whole draft and hit synchronous `localStorage` from the render thread, so it is
+    // throttled here and forced whenever a save is about to leave (see `writePendingBackup`).
+    this.writeBackup(body, saveId, false);
     this.setState('dirty');
     this.schedule(DEBOUNCE_MS);
     if (this.maxWaitTimer === null) {
       this.maxWaitTimer = setTimeout(() => this.save(), MAX_WAIT_MS);
     }
+  }
+
+  /**
+   * Writes the crash backup, at most once per `BACKUP_INTERVAL_MS` unless `force`d.
+   *
+   * `localStorage.setItem` is synchronous and the value is the whole draft (every script, every
+   * stage), so a write per keystroke made typing cost O(draft bytes) per character. The backup
+   * only has to be newer than the last durable one by a beat; `writePendingBackup`, `saveKeepalive`
+   * and `dispose` force a write so nothing is lost on the paths that matter.
+   */
+  private writeBackup(
+    body: WorkflowBody,
+    saveId: string,
+    force: boolean,
+  ): void {
+    const now = Date.now();
+    if (!force && now - this.lastBackupAt < BACKUP_INTERVAL_MS) {
+      this.backupDue = true;
+      return;
+    }
+    this.lastBackupAt = now;
+    this.backupDue = false;
+    writeBackup(this.workflow, this.revision, body, saveId);
   }
 
   /**
@@ -180,7 +213,7 @@ export class DraftSaver {
     if (this.inFlight || this.state === 'saving') return;
     const body = this.pending?.body ?? this.getBody();
     const saveId = this.pending?.saveId ?? crypto.randomUUID();
-    writeBackup(this.workflow, this.revision, body, saveId);
+    this.writeBackup(body, saveId, true);
     void api
       .saveDraft(this.workflow, body, saveId, this.revision, true)
       .catch(() => {
@@ -189,6 +222,9 @@ export class DraftSaver {
   }
 
   dispose(): void {
+    // A throttled backup may still be owed: write it before the saver goes away, otherwise the
+    // last edits before unmount would have no crash backup at all.
+    if (this.backupDue && this.pending) this.writePendingBackup();
     this.disposed = true;
     this.clearTimers();
     this.resolveWaiters(false);
@@ -277,14 +313,16 @@ export class DraftSaver {
     this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY_MS);
   }
 
+  /**
+   * Forces the crash backup for the pending edits.
+   *
+   * Paths that must not rely on the throttle call this: a save is about to leave (the snapshot
+   * is the body the server will validate, so the backup has to be at least as new), a conflict
+   * overwrite, and disposal.
+   */
   private writePendingBackup(): void {
     if (!this.pending) return;
-    writeBackup(
-      this.workflow,
-      this.revision,
-      this.pending.body,
-      this.pending.saveId,
-    );
+    this.writeBackup(this.pending.body, this.pending.saveId, true);
   }
 
   private setState(state: SaveState): void {

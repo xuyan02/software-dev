@@ -17,8 +17,16 @@ import type {
 
 export type DiffKind = 'added' | 'removed' | 'changed';
 
+/** The part of the body a change belongs to. Panels group by this, never by `scope`. */
+export type DiffCategory = 'stage' | 'role' | 'taskvar' | 'initial' | 'schema';
+
 export interface DiffEntry {
   kind: DiffKind;
+  /**
+   * Which part of the body changed. This is the grouping key; it is not
+   * derived from `scope`, which is display text and may be reworded freely.
+   */
+  category: DiffCategory;
   /** Where the change happened, e.g. `stage review`. */
   scope: string;
   /** What changed, e.g. `新增操作 finish：完成`. */
@@ -203,6 +211,7 @@ function diffRoles(
     const previous = beforeRoles.get(role.name);
     if (!previous) {
       entries.push({
+        category: 'role',
         kind: 'added',
         scope: '角色',
         text: `新增 ${role.name}（${roleSummary(role)}）`,
@@ -213,6 +222,7 @@ function diffRoles(
     const changes = roleChanges(previous, role);
     if (changes.length > 0) {
       entries.push({
+        category: 'role',
         kind: 'changed',
         scope: `角色 ${role.name}`,
         text: changes.join('，'),
@@ -223,6 +233,7 @@ function diffRoles(
   for (const role of before.roles) {
     if (!afterRoles.has(role.name)) {
       entries.push({
+        category: 'role',
         kind: 'removed',
         scope: '角色',
         text: `删除 ${role.name}（${roleSummary(role)}）`,
@@ -242,6 +253,7 @@ function diffVars(
     const previous = before.vars[name];
     if (!previous) {
       entries.push({
+        category: 'stage',
         kind: 'added',
         scope: `stage ${after.name}`,
         text: `新增变量 ${name}（${spec.type} · ${spec.display_name}）`,
@@ -251,6 +263,7 @@ function diffVars(
     }
     if (!sameVar(previous, spec)) {
       entries.push({
+        category: 'stage',
         kind: 'changed',
         scope: `stage ${after.name}`,
         text: `修改变量 ${name}：${varDetail(previous)} → ${varDetail(spec)}`,
@@ -261,6 +274,7 @@ function diffVars(
   for (const name of Object.keys(before.vars)) {
     if (!(name in after.vars)) {
       entries.push({
+        category: 'stage',
         kind: 'removed',
         scope: `stage ${after.name}`,
         text: `删除变量 ${name}`,
@@ -279,6 +293,7 @@ function diffBodyVars(
     const previous = before.vars[name];
     if (!previous) {
       entries.push({
+        category: 'taskvar',
         kind: 'added',
         scope: '任务变量',
         text: `新增变量 ${name}（${varDetail(spec)}）`,
@@ -288,6 +303,7 @@ function diffBodyVars(
     }
     if (!sameVar(previous, spec)) {
       entries.push({
+        category: 'taskvar',
         kind: 'changed',
         scope: '任务变量',
         text: `修改变量 ${name}：${varDetail(previous)} → ${varDetail(spec)}`,
@@ -298,6 +314,7 @@ function diffBodyVars(
   for (const name of Object.keys(before.vars)) {
     if (!(name in after.vars)) {
       entries.push({
+        category: 'taskvar',
         kind: 'removed',
         scope: '任务变量',
         text: `删除变量 ${name}`,
@@ -317,6 +334,7 @@ function diffOperations(
   const operations = diffList(before.operations, after.operations, (item) => item.name);
   if (operations.reordered) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `操作顺序变化：${before.operations
@@ -327,6 +345,7 @@ function diffOperations(
   }
   for (const change of operations.changed) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `修改操作 ${change.after.name}：${operationDetail(change.before)} → ${operationDetail(change.after)}`,
@@ -335,6 +354,7 @@ function diffOperations(
   }
   for (const removal of operations.removed) {
     entries.push({
+      category: 'stage',
       kind: 'removed',
       scope,
       text: `删除操作 ${removal.item.name}：${operationDetail(removal.item)}`,
@@ -343,6 +363,7 @@ function diffOperations(
   }
   for (const addition of operations.added) {
     entries.push({
+      category: 'stage',
       kind: 'added',
       scope,
       text: `新增操作 ${addition.item.name}：${operationDetail(addition.item)}`,
@@ -361,6 +382,7 @@ function diffEvents(
   const events = diffList(before.events, after.events, (item) => item.event);
   for (const change of events.changed) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `修改事件 ${change.after.event}：${eventDetail(change.before)} → ${eventDetail(change.after)}`,
@@ -369,6 +391,7 @@ function diffEvents(
   }
   for (const removal of events.removed) {
     entries.push({
+      category: 'stage',
       kind: 'removed',
       scope,
       text: `删除事件 ${removal.item.event}`,
@@ -377,6 +400,7 @@ function diffEvents(
   }
   for (const addition of events.added) {
     entries.push({
+      category: 'stage',
       kind: 'added',
       scope,
       text: `新增事件 ${addition.item.event}：${eventDetail(addition.item)}`,
@@ -395,6 +419,7 @@ function diffCreated(
   const created = diffList(before.created, after.created, effectKind);
   for (const change of created.changed) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `修改进入动作：${effectLabel(change.before)} → ${effectLabel(change.after)}`,
@@ -403,6 +428,7 @@ function diffCreated(
   }
   for (const removal of created.removed) {
     entries.push({
+      category: 'stage',
       kind: 'removed',
       scope,
       text: `删除进入动作：${effectLabel(removal.item)}`,
@@ -411,6 +437,7 @@ function diffCreated(
   }
   for (const addition of created.added) {
     entries.push({
+      category: 'stage',
       kind: 'added',
       scope,
       text: `新增进入动作：${effectLabel(addition.item)}`,
@@ -433,6 +460,7 @@ function diffTransitions(
   );
   if (transitions.reordered) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `转移顺序变化：${before.transitions
@@ -443,6 +471,7 @@ function diffTransitions(
   }
   for (const change of transitions.changed) {
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `修改转移 → ${change.after.to}：${transitionDetail(change.before)} → ${transitionDetail(change.after)}`,
@@ -451,6 +480,7 @@ function diffTransitions(
   }
   for (const removal of transitions.removed) {
     entries.push({
+      category: 'stage',
       kind: 'removed',
       scope,
       text: `删除转移 → ${removal.item.to}：${transitionDetail(removal.item)}`,
@@ -459,6 +489,7 @@ function diffTransitions(
   }
   for (const addition of transitions.added) {
     entries.push({
+      category: 'stage',
       kind: 'added',
       scope,
       text: `新增转移 → ${addition.item.to}：${transitionDetail(addition.item)}`,
@@ -487,6 +518,7 @@ function diffStage(
       ...removedRoles.map((role) => `-${role}`),
     ];
     entries.push({
+      category: 'stage',
       kind: 'changed',
       scope,
       text: `激活角色 ${parts.join('、')}`,
@@ -502,6 +534,7 @@ function diffStage(
   ] as const) {
     if ((before[field] ?? null) !== (after[field] ?? null)) {
       entries.push({
+        category: 'stage',
         kind: 'changed',
         scope,
         text: `${label}：${before[field] ?? '未设置'} → ${after[field] ?? '未设置'}`,
@@ -524,6 +557,7 @@ export function diffBodies(
   const entries: DiffEntry[] = [];
   if (before.schema_version !== after.schema_version) {
     entries.push({
+      category: 'schema',
       kind: 'changed',
       scope: 'schema',
       text: `${before.schema_version} → ${after.schema_version}`,
@@ -534,6 +568,7 @@ export function diffBodies(
   diffBodyVars(before, after, entries);
   if (before.initial_stage !== after.initial_stage) {
     entries.push({
+      category: 'initial',
       kind: 'changed',
       scope: '初始 stage',
       text: `${before.initial_stage ?? '未设置'} → ${after.initial_stage ?? '未设置'}`,
@@ -549,6 +584,7 @@ export function diffBodies(
     const previous = beforeStages.get(stage.name);
     if (!previous) {
       entries.push({
+        category: 'stage',
         kind: 'added',
         scope: 'stage',
         text: `新增 ${stage.name}`,
@@ -561,6 +597,7 @@ export function diffBodies(
   for (const stage of before.stages) {
     if (!afterStages.has(stage.name)) {
       entries.push({
+        category: 'stage',
         kind: 'removed',
         scope: 'stage',
         text: `删除 ${stage.name}`,

@@ -62,12 +62,14 @@ describe('version diff', () => {
     expect(entries).toEqual([
       {
         kind: 'changed',
+        category: 'role',
         scope: '角色 owner',
         text: 'kind human → agent，assignment acceptor → custom',
         selection: { kind: 'role', index: 0 },
       },
       {
         kind: 'added',
+        category: 'role',
         scope: '角色',
         text: '新增 qa（human · acceptor）',
         selection: { kind: 'role', index: 1 },
@@ -77,6 +79,7 @@ describe('version diff', () => {
     const removed = diffBodies(after, body());
     expect(removed).toContainEqual({
       kind: 'removed',
+      category: 'role',
       scope: '角色',
       text: '删除 qa（human · acceptor）',
       selection: null,
@@ -100,18 +103,21 @@ describe('version diff', () => {
     const entries = diffBodies(body(), after);
     expect(entries).toContainEqual({
       kind: 'changed',
+      category: 'initial',
       scope: '初始 stage',
       text: 'start → qa',
       selection: { kind: 'stage', stage: 'qa' },
     });
     expect(entries).toContainEqual({
       kind: 'added',
+      category: 'stage',
       scope: 'stage',
       text: '新增 qa',
       selection: { kind: 'stage', stage: 'qa' },
     });
     expect(entries).toContainEqual({
       kind: 'removed',
+      category: 'stage',
       scope: 'stage',
       text: '删除 review',
       selection: null,
@@ -124,6 +130,7 @@ describe('version diff', () => {
     expect(diffBodies(body(), after)).toEqual([
       {
         kind: 'changed',
+        category: 'stage',
         scope: 'stage start',
         text: '激活角色 +qa',
         selection: { kind: 'stage', stage: 'start' },
@@ -138,6 +145,7 @@ describe('version diff', () => {
     expect(entries).toEqual([
       {
         kind: 'changed',
+        category: 'stage',
         scope: 'stage start',
         text: '修改操作 finish：完成 · 角色 owner · action done = true → 完成操作 · 角色 owner · action done = true',
         selection: { kind: 'operation', stage: 'start', index: 0 },
@@ -151,6 +159,7 @@ describe('version diff', () => {
     const entries = diffBodies(body(), after);
     expect(entries).toContainEqual({
       kind: 'added',
+      category: 'stage',
       scope: 'stage start',
       text: '新增事件 task.created：（空）',
       selection: { kind: 'event', stage: 'start', index: 0 },
@@ -159,6 +168,7 @@ describe('version diff', () => {
     const removed = diffBodies(after, body());
     expect(removed).toContainEqual({
       kind: 'removed',
+      category: 'stage',
       scope: 'stage start',
       text: '删除事件 task.created',
       selection: { kind: 'stage', stage: 'start' },
@@ -180,6 +190,7 @@ describe('version diff', () => {
     expect(diffBodies(before, after)).toEqual([
       {
         kind: 'changed',
+        category: 'stage',
         scope: 'stage start',
         text: '转移顺序变化：review、start → start、review',
         selection: { kind: 'stage', stage: 'start' },
@@ -193,6 +204,7 @@ describe('version diff', () => {
     expect(diffBodies(body(), after)).toEqual([
       {
         kind: 'changed',
+        category: 'stage',
         scope: 'stage start',
         text: '修改进入动作：状态 → in_progress → 状态 → pending',
         selection: { kind: 'created', stage: 'start', index: 0 },
@@ -206,6 +218,7 @@ describe('version diff', () => {
     expect(diffBodies(body(), after)).toEqual([
       {
         kind: 'changed',
+        category: 'stage',
         scope: 'stage start',
         text: "修改转移 → review：on done → on done，action result = 'done'",
         selection: { kind: 'transition', stage: 'start', index: 0 },
@@ -221,6 +234,7 @@ describe('version diff', () => {
     expect(diffBodies(body(), after)).toEqual([
       {
         kind: 'added',
+        category: 'taskvar',
         scope: '任务变量',
         text: '新增变量 attempts（int · 尝试次数 · 初始 0）',
         selection: { kind: 'taskvar', name: 'attempts' },
