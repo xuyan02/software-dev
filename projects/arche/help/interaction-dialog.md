@@ -5,11 +5,11 @@ interaction-dialog
     也不是页面的一部分。
 
   字段：
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --display-name   对话框控件名称，必填；如“确认删除对话框”
     --position       一句话说明对话框让用户完成什么，必填（`arche check interaction`
                      要求非空）
     --modal          可选：true 模态（缺省），false 非模态
-    --note           特殊状态或边界说明
 
   宿主：
     InteractionSystem，且该系统必须是 medium = ui：ui 系统的 top_level 只允许 page 与
@@ -19,7 +19,6 @@ interaction-dialog
     dialog 是顶层对象，自动进入系统 top_level。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - children 只放 UI 元素或 panel。
     - 用于确认、短表单、集中决策；不要用 dialog 承载完整页面或长流程。
     - 触发 dialog 的元素和打开条件写在 Flow。

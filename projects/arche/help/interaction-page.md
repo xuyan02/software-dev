@@ -5,10 +5,10 @@ interaction-page
     工作上下文，不按数据库表、代码模块或接口划分。
 
   字段：
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --display-name   页面控件名称，必填；如“任务列表页面”
     --position       一句话说明页面让用户完成什么任务，必填（`arche check interaction`
                      要求非空）
-    --note           特殊状态或边界说明
 
   宿主：
     InteractionSystem，且该系统必须是 medium = ui：ui 系统的 top_level 只允许 page 与
@@ -16,7 +16,6 @@ interaction-page
     「与 medium 不匹配」。page 是顶层对象，自动进入系统 top_level。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - children 只放 UI 元素和 panel；不要放 command、mode、menu、notification、tooltip。
     - 不设 route、users、states、layout、operations。
 

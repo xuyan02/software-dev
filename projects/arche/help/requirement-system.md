@@ -49,10 +49,8 @@ JSON 创建和更新：
     ]
   }
 
-`--json` 可以传文件路径、`-`（stdin）或直接传 JSON 对象。JSON 支持
-`display_name`、`position`、`app_form`、`users` 等当前对象的全部字段；同时传
-JSON 和其他参数时，JSON 后应用，优先于其他参数。复杂文档字段也可以用
-`"fields": {"<field>": {"type": ...}}` 传入，格式同 `arche show --format json`。
+`--json` 的输入契约（路径/stdin/对象、JSON 最后应用、`fields` 的形状）见
+`arche help fields`；本页只列上例里的字段。
 
 字段顺序：
 

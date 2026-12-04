@@ -35,8 +35,8 @@ JSON 创建和更新：
     "position": "围绕账户概念，完成账户全生命周期管理"
   }
 
-`--json` 可以传文件路径、`-`（stdin）或直接传 JSON 对象；JSON 最后应用，优先于
-普通参数。
+`--json` 的输入契约（路径/stdin/对象、JSON 最后应用、`fields` 的形状）见
+`arche help fields`。
 
 字段顺序：
 

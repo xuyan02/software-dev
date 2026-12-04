@@ -4,7 +4,7 @@ interaction-number-input
     数字输入。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
@@ -13,8 +13,6 @@ interaction-number-input
     --max            数值上限
     --step           数值步长；省略表示「未确定」（记录里是 null，实现方自己决定步长）
     --validation     整数/小数规则和错误提示
-    --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
-    --note           特殊状态说明
 
     `arche check interaction` 只校验必填字段与结构，不校验取值：--min/--max/--step/--default/
     --validation 只被原样写进 properties，倒置区间（`--min 10 --max 0`）、`--step 0`、非数字
@@ -25,7 +23,6 @@ interaction-number-input
     page、panel、dialog 或 menu。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写实际数值或运行时计算结果；写清单位和合法范围。
 
   创建：

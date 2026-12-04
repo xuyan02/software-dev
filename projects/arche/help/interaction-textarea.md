@@ -4,21 +4,18 @@ interaction-textarea
     多行文本输入。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
     --default        固定设计默认值
     --rows           可见行数；省略时记录里是 `null`（没有默认 3，也没有消费者把 null 当 3）
     --validation     长度限制和错误提示
-    --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
-    --note           特殊状态说明
 
   宿主：
     page、panel、dialog 或 menu。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 长文本、说明、评论用 textarea；短文本用 text-input。
     - 不写实际评论内容。
 

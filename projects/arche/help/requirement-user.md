@@ -65,27 +65,9 @@ JSON 创建和更新：
     "stories": ["requirement/story/receive-goods"]
   }
 
-`--json` 可以传文件路径、`-`（stdin）或直接传 JSON 对象；JSON 在普通参数之后
-应用，优先于普通参数。
-
-批量创建多个用户：
-
-  arche batch --json users.json
-
-  {
-    "objects": [
-      {
-        "kind": "requirement-user",
-        "name": "warehouse-admin",
-        "display_name": "张三",
-        "age": "30",
-        "occupation": "仓管员",
-        "priority": "core",
-        "situations": ["负责仓库日常收货"],
-        "needs": ["希望快速完成收货登记", "希望及时看到库存变化"]
-      }
-    ]
-  }
+`--json` 的输入契约（路径/stdin/对象、JSON 最后应用、`fields` 的形状）与
+`arche batch` 的信封见 `arche help fields`。批量写多个用户时，每个条目带上
+`kind`/`name` 与上面列出的字段即可。
 
 qname 为 `requirement/user/<role-id>`。`name`（`<role-id>`）由智能体按用户角色
 命名，例如 `project-sponsor`、`warehouse-admin`，不能是随机 key；qname 中不写

@@ -4,9 +4,7 @@ interaction-notification
     系统向用户展示的短消息。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
-    --position   一句话说明通知的用途，必填（`arche check interaction` 要求非空）
-    --note       特殊状态或边界说明
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
 
   宿主：
     page、panel 或 dialog；不能是系统级独立对象。

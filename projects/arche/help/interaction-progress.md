@@ -4,17 +4,14 @@ interaction-progress
     进度展示。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --value-description   进度值的含义和范围，必填
     --label               可选，说明进度代表什么
-    --position            一句话说明进度的作用，必填（`arche check interaction` 要求非空）
-    --note                特殊状态说明
 
   宿主：
     page、panel、dialog 或 notification。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写实际百分比、颜色、动画。
 
   创建：

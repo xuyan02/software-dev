@@ -4,15 +4,14 @@ interaction-avatar
     用户或对象头像。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
-    --position   说明显示谁的头像，必填（`arche check interaction` 要求非空）
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
+    --position   说明显示谁的头像，必填
     --note       替代文本和无头像时的回退
 
   宿主：
     page、panel、dialog、menu、notification 或 tooltip。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - 不写 source、URL、alt 字段。
 
   创建：

@@ -5,10 +5,8 @@ interaction-command
     推导。命令可以同时有参数和子命令。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --parameter    位置参数或选项，JSON 对象；可重复
-    --position     一句话说明命令做什么，必填（`arche check interaction` 要求非空）
-    --note         特殊状态说明
 
   宿主：
     InteractionSystem（根命令）或父 command（子命令）。根命令是系统 top_level 成员，
@@ -18,7 +16,6 @@ interaction-command
     medium 再建。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - name 是本级命令词，例如 `issue`、`list`；不写完整路径。
     - 描述文字写完整调用，例如 `issue list`。
     - 子命令列表（properties 里的 subcommands）由创建子 command 时自动追加，不手工写；

@@ -159,7 +159,7 @@ TechnicalSystem
 
 TechnicalModule
   定义
-    Module 是 TechnicalSystem 或父 Module 内部的一个内聚职责边界。
+    Module 是 TechnicalSystem 内部的一个内聚职责边界；模块不能嵌套模块。
     它把共同实现同一能力或领域概念的顶层代码元素组织在一起，对外隐藏内部细节；
     不独立发布，也不独立对外提供价值。
     作用是复杂度分治，不是按文件数、目录或技术角色切分。
@@ -173,7 +173,7 @@ TechnicalModule
       2. 复杂度分治能降低理解成本：
          内部复杂度已经影响整体理解；
          单独成 Module 后父级文档只需描述子 Module 的职责和关系；
-         子 Module 之间不需要大量互引，每个子 Module 不只有一个元素。
+         同一 System 下的 Module 之间不需要大量互引，每个 Module 不只有一个元素。
     不是 System：Module 和 System 的唯一区别是能否独立发布并独立提供价值。
 
   支撑 Module 例外
@@ -207,7 +207,7 @@ TechnicalModule
       问题：只是结构角色，不是能力边界。
 
   创建
-    arche create technical-module --name <name> --parent <system|module>
+    arche create technical-module --name <name> --parent <system>
 
   字段
     position
@@ -282,7 +282,7 @@ TechnicalLayer
     它不承担职责，不是职责边界，也不是可交付单位。
 
   判断
-    所在的 System 或 Module 复杂度极高，不分层就难以理解；
+    所在的 System 复杂度极高，不分层就难以理解；
     分层必须让依赖关系更清楚或明确约束依赖方向；
     只是增加结构、没有降低理解成本时不要分层。
     领域有普遍采用的分层方式（如 MVC）且复杂度值得时，可以优先采用。
@@ -291,7 +291,7 @@ TechnicalLayer
     依赖方是上层，被依赖方是下层。
     上层知道下层；下层不能依赖或知道具体上层。
     只有相邻层可以直接依赖，隔层不能直接依赖。
-    同一容器内的 Layer 不能形成依赖环，也不能互相依赖。
+    同一 System 内的 Layer 不能形成依赖环，也不能互相依赖。
     调整层的上下关系是设计变更，要同步调整受影响的依赖。
 
   对象正例
@@ -305,7 +305,7 @@ TechnicalLayer
       问题：把职责边界当成了层。
 
   创建
-    arche create technical-layer --name <name> --parent <system|module>
+    arche create technical-layer --name <name> --parent <system>
 
   字段
     position

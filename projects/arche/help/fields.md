@@ -141,3 +141,23 @@ TechnicalArgument
 
 TechnicalReturnValue
   source, ty, position
+
+`--json` 输入契约（各对象页共用这一份，页面只列自己的字段）：
+
+  --json 可以传文件路径、`-`（stdin）或直接传 JSON 对象；
+  JSON 最后应用，优先于同一命令上的普通参数；
+  JSON 支持当前对象的全部字段；
+  复杂文档字段用 "fields": {"<field>": ...} 传入，形状与 `arche show --format json`
+  一致，能写什么由上面的“文档字段存储类型”一节决定。
+
+批量写入用 batch 信封（`arche batch --json <file|->`），键是 "objects"，每个条目
+自带 kind/name/parent：
+
+  {
+    "objects": [
+      {"kind": "requirement-function", "name": "create-order",
+       "parent": "requirement/system/...", "display_name": "创建订单"}
+    ]
+  }
+
+它同样按“JSON 最后应用”的规则写到每个对象上。

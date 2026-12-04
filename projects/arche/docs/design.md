@@ -28,7 +28,7 @@ v2 明确不做：
 - 不做字段级暂存；
 - 不做独立文档树；
 - 不做 `InnerClass` / `InnerStruct` / `InnerEnum` / `InnerInterface` 对象；
-- 不做表格、引用块、图片段落；
+- 不做表格、引用块、图片段落（视觉稿不是段落图片，它用 `DocumentImage` 存在 `ui_mockups` 里，见 4.5）；
 - 不做依赖证据和依赖理由字段；
 - 不做文档锚点文件。
 
@@ -116,11 +116,15 @@ technical/.../class/Foo/33445566               DocumentTopic
 technical
 requirement
 concept
+interaction
+project
 ```
 
-- `technical`：技术空间根；
-- `requirement`：需求空间根；
-- `concept`：概念空间根。
+- `technical`：技术空间根（`TechnicalRoot`）；
+- `requirement`：需求空间根（`RequirementRoot`）；
+- `concept`：概念空间根（`ConceptDirectory`）；
+- `interaction`：交互空间根（`InteractionRoot`）；
+- `project`：项目空间根（`ProjectRoot`，项目文档 `project/document` 挂在它下面）。
 
 全局根对象：
 
@@ -128,7 +132,7 @@ concept
 root
 ```
 
-`Root` 不属于技术空间，不加 `Technical` 前缀。
+`Root` 不属于技术空间，不加 `Technical` 前缀。它保存 `technical`、`requirement`、`concept`、`interaction` 四个空间根的对象 hash；`interaction` 是必填字段，缺失时 `arche commit` 以 `missing interaction root` 失败，`arche clone`/`arche open` 会给老仓库补上这个骨架。`project` 根不由 `Root` 引用，按 qname 直接定位。
 
 ## 4. 对象总表
 
@@ -202,9 +206,37 @@ DocumentTopic
 DocumentCode
 DocumentMermaid
 DocumentHtml
+DocumentImage
 ```
 
-对象类型总数：技术 22 种、需求 7 种、概念 2 种、共享 2 种、文档 7 种，共 **40 种**，全部是设计对象。评论不是对象类型，见第 11 节。
+`DocumentImage` 存 `media_type` 与 `data`（base64），只有 `image/png` 被接受。它是 `ui_mockups` 视觉稿的载体：`arche upload <qname> --field ui_mockups --file x.png` 写入，`arche check interaction` 要求每个 `ui_mockups` topic 都带一张 `DocumentImage`，`arche download` 按它取字节。
+
+### 4.6 交互对象
+
+```text
+InteractionRoot
+InteractionSystemRoot
+InteractionSystem
+InteractionElement
+InteractionFlowRoot
+InteractionFlowDirectory
+InteractionFlow
+```
+
+- `interaction` 是 `InteractionRoot`，持有 `system` 与 `flow` 两个列表；
+- `InteractionSystemRoot` 列出各系统；`InteractionSystem` 及其 page/panel/dialog/menu/notification/tooltip 容器与 `InteractionElement` 的 qname 规则见 `arche help objects` 与 `arche help interaction`；
+- 流程图是独立的 `InteractionFlow` 对象（`interaction/flow/<name>`），`InteractionFlowDirectory` 是它的目录。
+
+### 4.7 项目对象
+
+```text
+ProjectRoot
+ProjectDocument
+```
+
+`project` 是 `ProjectRoot`，其 `document` 指向 `project/document`（`ProjectDocument`），项目文档正文是 `project/document/document` 这个 `DocumentParagraphList`。项目文档经 `goal_clarification` 写入、经合并请求合入。
+
+对象类型总数：技术 22 种、需求 6 种、概念 2 种、共享 2 种、文档 8 种、交互 7 种、项目 2 种，共 **49 种**，全部是设计对象，与 `ObjectKind` 的变体一一对应。评论不是对象类型，见第 11 节。
 
 ## 5. 公共字段
 
@@ -256,6 +288,8 @@ pub layers: ObjectHash,   // ObjectList
 - `member`、`module`、`layer` 都是 `ObjectList`；
 - `ObjectList` 自己存 `owner` 和 `items`，不存字段名；
 - 字段名由父对象 schema 决定，qname 为 `<owner>/<field>`。
+
+只有 `TechnicalSystem` 同时具备 `members`、`modules`、`layers` 三个结构列表。`TechnicalModule` 有 `members`、`dependencies`、`constants`、`variables`，没有 `modules`/`layers`；`TechnicalLayer` 有 `members`、`dependencies`、`position`。即模块和层都只能挂在技术系统下，不能互相嵌套。
 
 ### 5.3 ObjectList
 
@@ -321,7 +355,7 @@ pub struct TechnicalSystem {
 pub struct TechnicalModule {
     pub qname: SymbolHash,
     pub name: SymbolHash,
-    pub parent: SymbolHash,             // system/module/layer
+    pub parent: SymbolHash,             // technical/<system>
     pub members: ObjectHash,
     pub dependencies: Vec<SymbolHash>,
     pub constants: ObjectHash,   // ObjectList
@@ -332,16 +366,19 @@ pub struct TechnicalModule {
 pub struct TechnicalLayer {
     pub qname: SymbolHash,
     pub name: SymbolHash,
-    pub parent: SymbolHash,             // system/module
+    pub parent: SymbolHash,             // technical/<system>
     pub members: ObjectHash,
     pub dependencies: Vec<SymbolHash>,
     pub position: ObjectHash,
 }
 ```
 
+- 只有 `TechnicalSystem` 能包含模块与层：`arche create technical-module --parent` 与
+  `arche create technical-layer --parent` 只接受技术系统，其它父对象以
+  `cannot contain a module` / `only a technical system can` 失败；
 - 层不能嵌套层；
 - 层的依赖由 `dependencies` 显式记录；
-- 有层的容器，其代码成员和子模块必须归入层；
+- 有层的系统，其代码成员可以 `arche structure assign` 归入层（被挂上去的成员必须是代码元素，模块不能挂进层）；
 - 层顺序从 1 开始，同级唯一。
 
 ### 6.4 TechnicalDirectory / TechnicalFile / TechnicalNamespace
@@ -629,96 +666,39 @@ pub struct TechnicalReturnValue {
 
 ## 7. 技术文档字段
 
-字段仍然是对象的字段，值是对文档对象的 `ObjectHash` 引用。所有引用按 schema 校验目标类型。
+文档字段有两种存储：多数是**内联数据**，直接存在对象记录里，不是对象、没有 hash、不进快照；少数是指向 `DocumentText` / `DocumentParagraphList` 对象的 `ObjectHash` 引用。`arche update --json`、`arche show --format json` 与 `arche help fields` 描述的都是这一套。
 
 ### 7.1 TechnicalSystem / TechnicalModule
 
-| 字段 | 目标类型 |
+| 字段 | 存储 |
 |---|---|
-| `position` | `DocumentText` |
-| `responsibilities` | `DocumentList` |
-| `non_responsibilities` | `DocumentList` |
-| `features` | `DocumentList` |
-| `non_features` | `DocumentList` |
-| `invariants` | `DocumentList` |
-| `constraints` | `DocumentList` |
-| `design_principles` | `DocumentList` |
-| `usage` | `DocumentParagraphList` |
-| `design_points` | `DocumentParagraphList` |
+| `position` | `DocumentText` 对象 |
+| `responsibilities` / `non_responsibilities` / `features` / `non_features` / `invariants` / `constraints` / `design_principles` | 内联字符串列表（JSON 字符串数组） |
+| `usage` / `design_points` | 内联 topic 列表（`[{"type":"topic","title":…,"body":[…]}]`） |
 
-`TechnicalSystem` 另有 `external_dependencies: DocumentList`；`TechnicalModule` 用 `dependencies: Vec<SymbolHash>` 表示模块依赖。
+`TechnicalSystem` 另有 `external_dependencies`（内联字符串列表）；`TechnicalModule` 用 `dependencies: Vec<SymbolHash>` 表示模块依赖。
 
 ### 7.2 代码类型
 
-TechnicalClass：
+TechnicalClass / TechnicalInterface / TechnicalMixin：
 
-| 字段 | 目标类型 |
+| 字段 | 存储 |
 |---|---|
-| `position` | `DocumentText` |
-| `responsibilities` | `DocumentList` |
-| `non_responsibilities` | `DocumentList` |
-| `features` | `DocumentList` |
-| `non_features` | `DocumentList` |
-| `invariants` | `DocumentList` |
-| `constraints` | `DocumentList` |
-| `design_principles` | `DocumentList` |
-| `usage` | `DocumentParagraphList` |
-| `design_points` | `DocumentParagraphList` |
+| `position` | `DocumentText` 对象 |
+| `responsibilities` / `non_responsibilities` / `features` / `non_features` / `invariants` / `constraints` / `design_principles` | 内联字符串列表 |
+| `usage` / `design_points` | 内联 topic 列表 |
 
-TechnicalStruct：
+TechnicalStruct：`position` 是 `DocumentText` 对象，`invariants` 是内联字符串列表。
 
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
-| `invariants` | `DocumentList` |
+TechnicalEnum / TechnicalEnumValue：只有 `position`（`DocumentText` 对象）。
 
-TechnicalEnum / TechnicalEnumValue：
+TechnicalMethod / TechnicalFunction：`position` 是 `DocumentText` 对象，`usage` / `design_points` 是内联 topic 列表。
 
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
-
-TechnicalInterface：
-
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
-| `responsibilities` | `DocumentList` |
-| `non_responsibilities` | `DocumentList` |
-| `features` | `DocumentList` |
-| `non_features` | `DocumentList` |
-| `invariants` | `DocumentList` |
-| `usage` | `DocumentParagraphList` |
-| `design_points` | `DocumentParagraphList` |
-
-TechnicalMixin：
-
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
-| `responsibilities` | `DocumentList` |
-| `non_responsibilities` | `DocumentList` |
-| `features` | `DocumentList` |
-| `non_features` | `DocumentList` |
-| `invariants` | `DocumentList` |
-| `usage` | `DocumentParagraphList` |
-| `design_points` | `DocumentParagraphList` |
-
-TechnicalMethod / TechnicalFunction：
-
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
-| `usage` | `DocumentParagraphList` |
-| `design_points` | `DocumentParagraphList` |
-
-TechnicalLayer / TechnicalDirectory / TechnicalFile / TechnicalNamespace：
-
-| 字段 | 目标类型 |
-|---|---|
-| `position` | `DocumentText` |
+TechnicalLayer / TechnicalDirectory / TechnicalFile / TechnicalNamespace：只有 `position`（`DocumentText` 对象）。
 
 不记录字段列表。Class、Struct、Enum 的字段信息不进入对象文档字段；字段由 `TechnicalMember`、`TechnicalProperty` 对象表示。
+
+长正文仍是对象化的段落列表：`narrative`、项目文档正文（`project/document/document`）是 `DocumentParagraphList`，其项是第 8 节的文档块对象；`Concept.explanation` 则是内联段落列表（JSON 字符串数组），不是对象。
 
 ## 8. 文档内容模型
 
@@ -803,21 +783,26 @@ pub struct DocumentHtml {
 
 ### 8.7 字段 schema
 
-字段目标类型：
+对象引用的字段目标类型：
 
 ```text
 DocumentText
-DocumentList
 DocumentParagraphList
-DocumentParagraphList
-DocumentParagraphList
-DocumentMermaid
 ObjectList
 ```
 
+此外有三类内联文档字段，它们不是对象、没有 hash、不进快照，也不出现在本节的类型集合里：
+
+```text
+内联字符串列表（StringList）     JSON 字符串数组
+内联 topic 列表（TopicList）     [{"type":"topic","title":…,"body":[…],"image":…}]
+内联段落列表（ParagraphList）    JSON 字符串数组
+```
+
 - 字段类型不携带列表项约束，类型系统里没有泛型参数；
-- 列表项的 kind 在运行时解析和校验：`DocumentList` 的项是 `DocumentText`，普通段落列表的项是 `DocumentTopic`，UI 段落列表的项是 `DocumentHtml`；
-- `ObjectList`：设计对象的结构列表，不是文档内容。
+- 列表项的 kind 在运行时解析和校验：`DocumentParagraphList` 的项是 `DocumentText` / `DocumentList` / `DocumentTopic` / `DocumentCode` / `DocumentMermaid` / `DocumentHtml`，普通段落列表的项是 `DocumentTopic`，UI 段落列表的项是 `DocumentHtml`；
+- `ObjectList`：设计对象的结构列表，不是文档内容；
+- 内联 topic 的 `body` 是内联段落列表，`image` 指向 `DocumentImage`。
 
 ### 8.8 文档投影
 
@@ -837,9 +822,11 @@ Markdown 和 JSON 都是投影，不是存储格式。
 
 ### 8.9 JSON 投影
 
+`arche show --format json` 对文档字段输出的是块结构；内联字段按内联形状输出（`DocumentList` / `DocumentParagraphList` 只是输出里的块标签，不是存储对象）：
+
 ```json
 {
-  "qname": "technical/.../class.Foo",
+  "qname": "technical/.../class/Foo",
   "kind": "TechnicalClass",
   "name": "Foo",
   "fields": {
@@ -850,7 +837,7 @@ Markdown 和 JSON 都是投影，不是存储格式。
     "responsibilities": {
       "type": "DocumentList",
       "items": [
-        {"hash": "<object-hash>"}
+        {"type": "text", "text": "签发和校验会话凭据。"}
       ]
     },
     "design_points": {
@@ -858,8 +845,13 @@ Markdown 和 JSON 都是投影，不是存储格式。
       "items": [
         {
           "type": "topic",
-          "title": [{"type": "text", "text": "状态"}],
-          "body": []
+          "title": "状态",
+          "body": {
+            "type": "DocumentParagraphList",
+            "items": [
+              {"type": "DocumentText", "content": [{"type": "text", "text": "无状态。"}]}
+            ]
+          }
         }
       ]
     }
@@ -867,7 +859,9 @@ Markdown 和 JSON 都是投影，不是存储格式。
 }
 ```
 
-导入时按字段路径和 schema 校验；不能把一个 `DocumentList` 写进 `position`，也不能把一个 `DocumentText` 写进 `usage`。
+`arche update --json` / `arche create --json` 接收的输入形状由 `arche help fields` 给出：内联字符串列表写 `["第一项","第二项"]`，内联 topic 列表写 `[{"type":"topic","title":"标题","body":["第一段"]}]`，`type` 不能省略；内联段落列表写 `["第一段","第二段"]`。对象引用的字段（`position`、`narrative`、`document`）收 `{"type":"DocumentText","content":[{"type":"text","text":"…"}]}` 这类块结构，块里必须有 `text`/`content`，否则以 `document block has no text` 失败；带 `{"hash": …}` 的条目任何入口都不接受。
+
+导入时按字段路径和 schema 校验；不能把一个 `DocumentParagraphList` 写进 `position`，也不能把一个内联字符串数组写进 `narrative`。
 
 ### 8.10 Markdown 投影
 
@@ -2698,7 +2692,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 - 同一名称可在不同父对象、概念目录和空间中出现；
 - 不存在 `Inner*` 对象类型；
 - 不存在 `field_list`；
-- 不存在 Table/Quote/Image 文档对象。
+- 不存在 Table/Quote 文档对象；`DocumentImage` 是正式文档对象，只用于 `ui_mockups` 视觉稿（见 4.5）。
 
 ### 22.2 技术文档
 

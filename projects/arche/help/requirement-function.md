@@ -104,31 +104,8 @@ JSON 创建和更新：
     "effects": ["产生一条新单据", "单据状态变为“待审核”"]
   }
 
-`--json` 可以传文件路径、`-`（stdin）或直接传 JSON 对象。JSON 支持
-`display_name`、`type`、`position`、`preconditions`、`inputs`、`outputs`、
-`effects` 等当前对象的全部字段；JSON 最后应用，优先于普通参数。复杂文档字段也
-可以用 `"fields": {"<field>": {"type": ...}}` 传入，格式同 `arche show --format json`。
-
-JSON 批量创建：
-
-  arche batch --json functions.json
-
-  {
-    "objects": [
-      {
-        "kind": "requirement-function",
-        "name": "create-order",
-        "parent": "requirement/system/warehouse-android/order-management",
-        "display_name": "创建订单",
-        "type": "operation",
-        "position": "创建一个新订单",
-        "preconditions": ["用户已登录"],
-        "inputs": ["订单商品", "订单数量"],
-        "outputs": ["创建订单是否成功", "新订单编号"],
-        "effects": ["产生一条新订单", "订单状态变为“待审核”"]
-      }
-    ]
-  }
+`--json` 的输入契约（路径/stdin/对象、JSON 最后应用、`fields` 的形状）与
+`arche batch` 的信封由 `arche help fields` 定义；本页只列上例里的字段。
 
 字段顺序：
 

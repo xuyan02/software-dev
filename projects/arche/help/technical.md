@@ -22,9 +22,8 @@
 `--parent` 和 `--prototype` 是对象身份的一部分，不能通过 update 修改，需要按新值
 重新创建对象。文档字段用 `arche update <qname> --json <file|->` 写入。
 
-`fields` 中的列表字段是内联数据：普通列表直接写字符串数组，topic 列表写
-`{title, body}` 数组。文档正文仍使用 DocumentText、DocumentParagraphList、
-DocumentCode、DocumentMermaid、DocumentHtml 等对象块。例如：
+文档字段的序列化形状（内联字符串列表、内联 topic 列表、内联段落列表与文档块）
+由 `arche help fields` 定义；本页只给出一个技术对象的写法和示例：
 
   {
     "fields": {
@@ -39,5 +38,4 @@ DocumentCode、DocumentMermaid、DocumentHtml 等对象块。例如：
     }
   }
 
-注意：usage/design_points/ui_mockups 是内联 topic 列表；不要再用
-DocumentParagraphList 包一层。
+各字段用什么形状、`type` 是否可以省略，以 `arche help fields` 为准，本页不再复述。

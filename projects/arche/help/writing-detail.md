@@ -341,56 +341,15 @@ RequirementUser：
 用户字段、`display_name`、`situations` 和 `needs` 的完整写作规则见
 `arche help requirement-user`。
 
-RequirementStory（v4）：
+需求对象的字段清单、必填规则与创建命令各由一个页面维护，本页不再重复：
 
-```text
-display_name         String                用户可见的故事名称
-protagonist          SymbolHash            主角
-supporters     Vec<SymbolHash>       辅助用户，不含主角
-preconditions        字符串列表            前置条件
-frequency            u8                    主角经历故事的频率：always/often/sometimes/rarely
-narrative              DocumentParagraphList 故事详情，完整用户旅程，普通段落
-functions            Vec<SymbolHash>       故事中出现过的 RequirementFunction
-requirement          字符串列表            每项满足主角的什么需求
-```
+- `arche help requirement-story`
+- `arche help requirement-system`
+- `arche help requirement-module`
+- `arche help requirement-function`
 
-故事正文用连续普通段落写完整旅程：主角目标、每一步调用的功能、其他用户如何配合、
-每步结果。每个与系统交互的动作都必须对应一个功能；电话、会议、手工交接等线下活动
-也要写，但不列功能。故事必须涵盖满足需求的全部过程，从触发、正常路径、结果确认到
-异常处理和恢复。`protagonist`、`supporters`、`functions` 分别用
-`--protagonist`、`--supporter`、`--function` 写入。详见
-`arche help requirement-story`。主角和辅助用户按故事判定：同一用户在一段故事里是主角，在另一段
-故事里可以是辅助用户。
-
-RequirementSystem：
-
-```text
-display_name         String
-position             DocumentText
-app_form             DocumentText
-users                Vec<SymbolHash>
-modules              ObjectList<RequirementModule>
-```
-
-RequirementModule：
-
-```text
-display_name         String
-position             DocumentText
-functions            ObjectList<RequirementFunction>
-```
-
-RequirementFunction（v7）：
-
-```text
-display_name         String
-type                 u8                     operation / action / display / notification
-position             DocumentText
-preconditions        字符串列表
-inputs               字符串列表
-outputs              字符串列表
-effects              字符串列表
-```
+本页只保留四类对象的分工（上面「定位」一节）与它们共用的设计方法；要搭一遍完整的
+需求空间，用 `arche help examples` 里的「建立需求设计」。
 
 ### 3.14 Concept
 
@@ -552,23 +511,8 @@ arche commit -m "initial design"
 
 ### 5.2 需求设计
 
-```bash
-arche create requirement-system --name warehouse \
-  --display-name "仓库管理系统" --position "仓库管理平台"
-arche create requirement-module --name inbound \
-  --parent requirement/system/warehouse \
-  --display-name "入库管理" --position "围绕入库概念，完成收货到上架的管理"
-arche create requirement-function --name receive --parent \
-  requirement/system/warehouse/inbound --display-name "收货" --type operation \
-  --position "登记收到的货物"
-arche update requirement/system/warehouse \
-  --app-form "Web 应用" \
-  --user requirement/user/warehouse-admin
-arche create requirement-story --name receive-goods --display-name "收货"
-arche update requirement/story/receive-goods \
-  --protagonist requirement/user/<id> \
-  --function requirement/system/warehouse/inbound/receive
-```
+完整的需求空间搭建脚本见 `arche help examples` 的「建立需求设计」，字段与必填规则见
+`arche help requirement-*`；本页不重复维护这份脚本。
 
 ### 5.3 概念
 

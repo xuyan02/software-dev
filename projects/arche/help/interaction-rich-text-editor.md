@@ -4,21 +4,18 @@ interaction-rich-text-editor
     富文本编辑。
 
   字段：
-    --display-name   控件名称，必填；格式：业务限定+控件类型
+    公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --required       是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
     --toolbar        允许的格式能力；可重复，更新时整表替换（不是追加），要保留的
                      能力必须一起给出
     --validation     长度或内容限制
-    --position       一句话说明编辑什么内容，必填（`arche check interaction` 要求非空）
-    --note           特殊状态说明
 
   宿主：
     page、panel 或 dialog。
 
   写法：
-    - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。
     - toolbar 写能力名，例如 bold、italic、link、list；不写具体按钮布局。
     - 不写 HTML。
 
