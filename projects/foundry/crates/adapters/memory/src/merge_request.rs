@@ -31,8 +31,7 @@ impl MergeRequestRepository for InMemoryStore {
         // row again. Postgres writes task, actors and request in one transaction behind the
         // `project_id`/`task_id` foreign keys of `migrations/0048_design_space_merge_requests.sql`
         // (renamed to `arche_merge_requests` in 0074) and has no such state.
-        let projects = self.projects.read().expect("lock poisoned");
-        let mut tasks = self.tasks.write().expect("lock poisoned");
+        let (projects, mut tasks) = self.lock_project_tasks();
         let mut requests = self.merge_requests.write().expect("lock poisoned");
         if requests.contains_key(&merge_request.id) {
             return Err(RepoError::Duplicate(format!(

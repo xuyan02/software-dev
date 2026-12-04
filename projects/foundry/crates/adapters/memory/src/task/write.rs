@@ -1,0 +1,103 @@
+//! The one place a write that points at a task row takes its locks and re-checks the rows it
+//! points at.
+//!
+//! `migrations/0006_tasks.sql` makes the rows a task names foreign keys: `tasks.project_id
+//! references projects (id) on delete cascade`, `tasks.parent_id references tasks (id)` and
+//! `task_dependencies.depends_on_task_id references tasks (id)`. The in-memory store has no
+//! foreign keys, so every write that stores a task re-checks the same rows under the same
+//! critical section, and the lock order is what makes that section real: `projects` first, then
+//! `tasks` - the order `ProjectRepository::delete` takes them, so a delete and an insert of one
+//! project cannot interleave. Reverse it anywhere and the pair deadlocks instead of reporting an
+//! error, and only under concurrency.
+//!
+//! The callers are `InMemoryStore::insert_task`, `ProjectRepository::insert_with_root` and
+//! `MergeRequestRepository::insert_with_task` (both hold the two locks themselves and go through
+//! `write_task`), and the writers of the tables that point at a task - they take
+//! `lock_project_tasks` or their own `projects` read guard and check the task row inside it.
+
+use super::store::MemoryTasks;
+use crate::InMemoryStore;
+use foundry_app::RepoError;
+use foundry_domain::{DomainEvent, Project, TaskDAO};
+use std::collections::HashMap;
+use std::sync::{RwLockReadGuard, RwLockWriteGuard};
+use uuid::Uuid;
+
+/// The `projects` rows a task write re-checks against.
+pub(crate) type ProjectRows<'a> = RwLockReadGuard<'a, HashMap<Uuid, Project>>;
+/// The same rows, held for writing by a call that stores the project row itself.
+pub(crate) type ProjectWriteRows<'a> = RwLockWriteGuard<'a, HashMap<Uuid, Project>>;
+/// The `tasks` rows a task write stores into.
+pub(crate) type TaskRows<'a> = RwLockWriteGuard<'a, MemoryTasks>;
+
+impl InMemoryStore {
+    /// Take the `projects` -> `tasks` lock pair, the crate's one lock order for a task write.
+    pub(crate) fn lock_project_tasks(&self) -> (ProjectRows<'_>, TaskRows<'_>) {
+        let projects = self.projects.read().expect("lock poisoned");
+        let tasks = self.tasks.write().expect("lock poisoned");
+        (projects, tasks)
+    }
+
+    /// The same pair for a caller that also stores the project row
+    /// (`ProjectRepository::insert_with_root`): the project goes in under its own write lock, and
+    /// the task is re-checked against the rows that lock now holds.
+    pub(crate) fn lock_project_write_tasks(&self) -> (ProjectWriteRows<'_>, TaskRows<'_>) {
+        let projects = self.projects.write().expect("lock poisoned");
+        let tasks = self.tasks.write().expect("lock poisoned");
+        (projects, tasks)
+    }
+}
+
+impl InMemoryStore {
+    /// Write a task the way the Postgres adapter's foreign keys would: the project row and
+    /// every task row this one points at have to be in the store, re-checked under the write
+    /// that stores it.
+    ///
+    /// `migrations/0006_tasks.sql` makes them foreign keys there - `tasks.project_id
+    /// references projects (id) on delete cascade`, `tasks.parent_id references tasks (id)` and
+    /// `task_dependencies.depends_on_task_id references tasks (id)` - so a `DELETE
+    /// /projects/{id}` landing between the caller's `ensure_project_writable` and this write
+    /// is an error there and stores nothing. Written without the check, the task and its
+    /// `TaskCreated`/`ChildCreated` events stayed under a project row that no longer existed,
+    /// and nothing could reach them again: there is no single-task delete, `list` takes a
+    /// project id, and `delete_project` only removes the rows it could see. `dispatch_ready`
+    /// meanwhile kept waking the orphan and `process_partition` kept advancing it.
+    ///
+    /// The locks are taken `projects` then `tasks`, the order `ProjectRepository::delete`
+    /// takes them, so a delete and an insert of the same project cannot interleave: whichever
+    /// reaches `projects` first sees the other's rows, and the other sees that it did.
+    pub(crate) fn insert_task(
+        &self,
+        task: &TaskDAO,
+        dependencies: &[Uuid],
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
+        let (projects, mut tasks) = self.lock_project_tasks();
+        Self::write_task(&projects, &mut tasks, task, dependencies, events)
+    }
+
+    /// `insert_task` for a caller that already holds the two locks: project creation stores the
+    /// project row and its root task together (`ProjectRepository::insert_with_root`), and a
+    /// merge request stores its task together with its actors
+    /// (`MergeRequestRepository::insert_with_task`). Same checks, same lock order.
+    pub(crate) fn write_task(
+        projects: &HashMap<Uuid, Project>,
+        tasks: &mut MemoryTasks,
+        task: &TaskDAO,
+        dependencies: &[Uuid],
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
+        if !projects.contains_key(&task.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if let Some(parent_id) = task.parent_id
+            && !tasks.contains(parent_id)
+        {
+            return Err(RepoError::NotFound);
+        }
+        if dependencies.iter().any(|id| !tasks.contains(*id)) {
+            return Err(RepoError::NotFound);
+        }
+        tasks.insert(task, dependencies, events)
+    }
+}

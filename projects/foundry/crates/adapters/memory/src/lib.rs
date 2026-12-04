@@ -431,11 +431,12 @@ impl ProjectRepository for InMemoryStore {
         root: &TaskDAO,
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
-        let mut projects = self.projects.write().expect("lock poisoned");
+        // The `projects` -> `tasks` lock pair of `task::write`, taken for writing because this
+        // call stores the project row itself.
+        let (mut projects, mut tasks) = self.lock_project_write_tasks();
         if projects.contains_key(&project.id) {
             return Err(RepoError::Duplicate(format!("project id {}", project.id)));
         }
-        let mut tasks = self.tasks.write().expect("lock poisoned");
         // The project row and its root task are stored together, as the Postgres adapter does
         // in one transaction (`insert_with_root`). The project is the one row the root task
         // points at that is not in `projects` yet - this call is what stores it - so it goes in
