@@ -195,6 +195,39 @@ pub struct TriggerService<TR, P, A, T> {
     projects: Arc<P>,
     accounts: Arc<A>,
     tasks: Arc<T>,
+    /// One lock per trigger id, held for the whole of `run_trigger`.
+    ///
+    /// A run reads `has_active_run`, advances `next_run_at`, creates the task and only then
+    /// inserts the run record. Two callers - a manual run and the scheduler, or two sweeps -
+    /// both pass the read before either writes, and each starts a task for the same
+    /// occurrence. The lock makes that read and those writes one step for the process that
+    /// owns the scheduler; a second process would need a uniqueness rule on the run row.
+    run_locks: TriggerRunLocks,
+}
+
+/// The per-trigger locks `run_trigger` holds. See `TriggerService::run_locks`.
+#[derive(Default)]
+struct TriggerRunLocks {
+    locks: tokio::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl TriggerRunLocks {
+    /// The lock every run of `trigger_id` holds.
+    async fn lock(&self, trigger_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().await;
+        locks
+            .entry(trigger_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Drop the entry when the run that just finished was its only user, so the map does
+    /// not keep one lock per trigger the installation has ever run.
+    async fn release(&self, trigger_id: Uuid, lock: &Arc<tokio::sync::Mutex<()>>) {
+        if Arc::strong_count(lock) == 2 {
+            self.locks.lock().await.remove(&trigger_id);
+        }
+    }
 }
 
 impl<TR, P, A, T> TriggerService<TR, P, A, T>
@@ -210,6 +243,7 @@ where
             projects,
             accounts,
             tasks,
+            run_locks: Default::default(),
         }
     }
 
@@ -776,6 +810,23 @@ where
         reason: TriggerRunReason,
         triggered_by: Actor,
     ) -> Result<TriggerRun, ServiceError> {
+        let lock = self.run_locks.lock(id).await;
+        let run = {
+            let _running = lock.lock().await;
+            self.run_trigger_locked(project_id, id, reason, triggered_by)
+                .await
+        };
+        self.run_locks.release(id, &lock).await;
+        run
+    }
+
+    async fn run_trigger_locked(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        reason: TriggerRunReason,
+        triggered_by: Actor,
+    ) -> Result<TriggerRun, ServiceError> {
         let mut trigger = self
             .triggers
             .get(project_id, id)
@@ -983,7 +1034,29 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::continuous_result_is_idle;
+    use super::{TriggerRunLocks, continuous_result_is_idle};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn one_lock_per_trigger_and_it_is_dropped_when_unused() {
+        let locks = TriggerRunLocks::default();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        // Two runs of the same trigger wait on one lock; another trigger gets its own.
+        let held = locks.lock(first).await;
+        assert!(std::sync::Arc::ptr_eq(&held, &locks.lock(first).await));
+        let other = locks.lock(second).await;
+        assert!(!std::sync::Arc::ptr_eq(&held, &other));
+
+        // A run that finishes while nobody waits removes its entry.
+        drop(other);
+        let lone = locks.lock(second).await;
+        locks.release(second, &lone).await;
+        assert!(
+            !std::sync::Arc::ptr_eq(&lone, &locks.lock(second).await),
+            "an unused entry is dropped instead of growing the map forever"
+        );
+    }
 
     #[test]
     fn continuous_trigger_only_rearms_after_a_successful_result() {
