@@ -43,6 +43,38 @@ arche help requirement-function
 - 本技能与 `arche help` 冲突时，以 `arche help` 为准；
 - 不确定对象怎么建、字段怎么写时，先查帮助再操作。
 
+## 工作区与读取纪律
+
+- 工作区固定在 `/home/project`，平台已按阶段检出对应分支；不要 `arche clone`，不要
+  `arche fetch`、`arche checkout`、`arche pull`，不要创建、删除或切换分支。
+- 不要移动、删除或替换 `/home/project` 或 `/home/project/.arche`，不要直接读写 `.arche/`。
+- `shell` 单次只把前 64 KiB 交给模型，超出的部分被静默截断（没有提示）。需要读全文时
+  先落盘、量行数，再按区间读完：
+
+```bash
+arche show <space> --format md --recursive --with-qname > /tmp/space.md
+wc -l /tmp/space.md
+sed -n '1,800p' /tmp/space.md   # 再用下一段继续，直到覆盖 wc -l 给出的全部行
+```
+
+`<space>` 是 `requirement`、`interaction`、`technical`、`project` 之类的空间名。帮助文本
+（`arche help <topic>`）同样不能截断读取。
+
+## 无法读取时的失败出口（评审类阶段）
+
+评审门禁只看「本轮新增的 open 评论」，什么都不写等于这一轮被判通过。所以评审阶段读不到
+工作区、或读不全被审查内容时：
+
+1. 先写一条针对该空间根对象的 open 评论让它可见：
+   `arche comment add <root-qname> "本轮无法审查：<失败的命令与原因>"`；
+2. 再用 `task_comment` 写下失败的命令、退出码与输出，然后停止本轮；不要自行修复工作区。
+3. 第 1 步与被判失败的命令走同一个仓库打开路径，仓库打不开时它同样会失败；那时不要把它
+   当作已完成，改为只写 `task_comment`，并在最终 JSON 里写明「本轮无法审查」与失败的命令、
+   退出码，不要写成本等级通过。
+4. 评审图自身节点（prepare/snapshot/gate）失败时由运行时写任务评论并发送平台级 `failed`；
+   不要自己调用 `task_operation` 或 `task_allowed_operations`，也不存在 `review_lN:failed`
+   这样的操作名。
+
 ## 工作约束
 
 - `.arche/` 是设计空间，不是源码；不要手改 `.arche/` 下的文件。

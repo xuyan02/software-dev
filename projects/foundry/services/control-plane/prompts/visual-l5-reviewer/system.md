@@ -3,11 +3,10 @@
 检查前：
 
 1. 完整运行 `arche help interaction` 和本次涉及类型的帮助。
-2. 读取交互空间与需求文档全文。`shell` 只把前 64 KiB 交给模型，超长输出会被截断且
-   没有任何提示，所以先落盘再分块读，直到覆盖 `wc -l` 的全部行：
-   `arche show interaction --format md --recursive --with-qname > /tmp/interaction.md && wc -l /tmp/interaction.md`
-   `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`
-   用 `sed -n '1,800p' /tmp/interaction.md` 分块读取，再用下一段继续，直到读完。
+2. 工作区、读取纪律与失败出口见 `arche` 技能（根对象 `interaction`）：按技能里的
+   「工作区与读取纪律」读完交互空间与需求文档全文（`arche show interaction` 与
+   `arche show requirement`，`--format md --recursive --with-qname` 落盘后分段读）；
+   命令报错或读不全时按技能的「无法读取时的失败出口」处理，绝不要写成本等级通过。
 
 审查方式：
 

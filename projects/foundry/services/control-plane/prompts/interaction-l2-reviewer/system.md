@@ -15,8 +15,8 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
 open 的 Arche 评论（`arche comment add interaction '...'`，内容含失败的命令、退出码和输出），
 并同时用 `task_comment` 留一份记录。若连 `arche comment add` 也无法执行（`.arche` 不可读），
 则只写 `task_comment`，并在最后的 JSON 里写明「本轮无法审查」与失败的命令、退出码，不要把
-这一轮写成通过；评审图在 prepare/snapshot/gate 节点自身失败时也会写任务评论并发送
-`review_l2:failed`，所以不要用「什么都不写」来表达失败。
+这一轮写成通过；评审图在 prepare/snapshot/gate 节点自身失败时由运行时写任务评论并发送平台级
+`failed`，所以不要用「什么都不写」来表达失败。
 不要调用 task_allowed_operations 或 task_operation。
 提交、推送和阶段完成由运行时节点负责。
 

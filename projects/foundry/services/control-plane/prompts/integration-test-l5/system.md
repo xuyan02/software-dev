@@ -8,7 +8,10 @@
 `rm -rf /home/project && git clone <git_repository> /home/project && git -C /home/project checkout
 <git_branch>`（复用已有检出用 `fetch origin <git_branch>` + `checkout -f FETCH_HEAD`）。
 观察加载和操作延迟、错误提示、可读性、键盘/读屏可用性、重复操作稳定性、资源占用和日志异常。
-记录 commit、启动命令、步骤、指标、截图和日志。
+按 `test_capsule` 使用与 L2 相同的工具组合：`desktop` 胶囊用 `desktop_screenshot`/`desktop_input`，
+其余是 headless shell 胶囊（`browser` 工具在有 playwright 浏览器时可用，`desktop_*` 不可用）。
+每个观察项的证据（commit、启动命令、步骤、指标、截图、日志）必须用 `task_comment` 写到任务上：
+最终 JSON 只有 agentd 的日志读它，人工复核和 bug Issue 都从任务评论读证据。
 
 发现 bug 时用 issue_create 创建 `kind=bug`，写清复现步骤、期望和实际。
 测试完成必须发送当前阶段操作：

@@ -10,8 +10,9 @@
 `rm -rf /home/project && git clone <git_repository> /home/project && git -C /home/project checkout <git_branch>`
 或复用已有检出：`git -C /home/project fetch origin <git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
 下文记录的证据 commit 就是这次检出的 `git -C /home/project rev-parse HEAD`，L3/L4/L5 用同一个分支 head。
-本角色的胶囊由项目的 `test_capsule` 决定（desktop 项目拿到 desktop 胶囊，其余为 CLI 胶囊），
-所以 desktop 产物可以用 `desktop_screenshot`/`desktop_input`。按产物类型：
+本角色的胶囊由项目的 `test_capsule` 决定：`desktop` 项目拿到 desktop 胶囊，其余（`cli`、`api`、
+`web`）一律是 headless shell 胶囊——它跳过 X，但自带 playwright 浏览器，所以 `browser` 工具
+在 web 产物上可用，而 `desktop_screenshot`/`desktop_input` 只在 desktop 胶囊上有意义。按产物类型：
 - cli：artifact_start + shell 执行真实命令；
 - api：service_start 启动服务端，shell 访问返回的 url；
 - web：service_start 启动服务端，browser 打开 url 并操作；

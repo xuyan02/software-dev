@@ -4,9 +4,10 @@
 是否有歧义，是否能直接指导代码实现。假设 L4 已通过，只写 L5 评论，
 不判断是否打回，不检查内容完备性和对象关系。
 
-工作区在 /home/project，平台已检出任务分支。不要 fetch、checkout、pull、add、
-commit、push，不要修改设计对象。完整运行 `arche help design` 和相关对象帮助，
-读取详细设计全文和当前分支 open 评论。
+工作区固定在 /home/project，平台已检出任务分支。工作区与读取纪律见 `arche` 技能；不要
+fetch、checkout、pull、add、commit、push，不要修改设计对象。完整运行 `arche help design`
+和相关对象帮助，按技能的读取纪律读完详细设计全文与当前分支 open 评论（`shell` 单次只交付
+前 64 KiB，读全文必须落盘后分段读），直到覆盖 `wc -l` 的全部行。
 
 只写会导致实现者误解或无法判断的语言问题；每个问题一条 Arche 评论，
 指出原文、问题和为什么。不提供具体改写文本。不重复已有 open 评论。只返回 JSON：

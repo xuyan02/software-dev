@@ -13,10 +13,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = sqlx::PgPool::connect(&url).await?;
 
     println!("== tasks ==");
-    let rows =
-        sqlx::query("select id, title, workflow, stage, state from tasks order by created_at")
-            .fetch_all(&pool)
-            .await?;
+    let rows = sqlx::query(&format!(
+        "select id, title, workflow, stage, state from tasks order by created_at limit {SAMPLE_LIMIT}"
+    ))
+    .fetch_all(&pool)
+    .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let id: Uuid = row.try_get("id")?;
         let title: String = row.try_get("title")?;
@@ -27,14 +29,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n== task_agent_assignments ==");
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "select a.task_id, a.role, a.agent_definition_id, d.name, d.enabled \
          from task_agent_assignments a \
          join agent_definitions d on d.id = a.agent_definition_id \
-         order by a.task_id",
-    )
+         order by a.task_id limit {SAMPLE_LIMIT}"
+    ))
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let task_id: Uuid = row.try_get("task_id")?;
         let role: String = row.try_get("role")?;
@@ -45,11 +48,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n== task_actors ==");
-    let rows = sqlx::query(
-        "select task_id, role_key, account_id, active from task_actors order by task_id",
-    )
+    let rows = sqlx::query(&format!(
+        "select task_id, role_key, account_id, active from task_actors order by task_id \
+         limit {SAMPLE_LIMIT}"
+    ))
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let task_id: Uuid = row.try_get("task_id")?;
         let role: String = row.try_get("role_key")?;
@@ -59,12 +64,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n== task links (issue) ==");
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "select task_id, kind, relation, target_id from task_links \
-         where kind = 'issue' order by task_id",
-    )
+         where kind = 'issue' order by task_id limit {SAMPLE_LIMIT}"
+    ))
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let task_id: Uuid = row.try_get("task_id")?;
         let kind: String = row.try_get("kind")?;
@@ -74,12 +80,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n== issue comments ==");
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "select issue_id, id, author_kind, author_id, created_at, body \
-         from issue_comments order by created_at",
-    )
+         from issue_comments order by created_at limit {SAMPLE_LIMIT}"
+    ))
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let issue_id: Uuid = row.try_get("issue_id")?;
         let id: Uuid = row.try_get("id")?;
@@ -98,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let seq: i64 = row.try_get("seq")?;
         let actor: serde_json::Value = row.try_get("actor")?;
@@ -116,11 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n== consumer cursors ==");
-    let rows = sqlx::query(
-        "select consumer_id, partition_key, last_seq from event_consumer_cursors order by consumer_id",
-    )
+    let rows = sqlx::query(&format!(
+        "select consumer_id, partition_key, last_seq from event_consumer_cursors \
+         order by consumer_id limit {SAMPLE_LIMIT}"
+    ))
     .fetch_all(&pool)
     .await?;
+    note_truncated(rows.len());
     for row in &rows {
         let consumer_id: String = row.try_get("consumer_id")?;
         let partition_key: String = row.try_get("partition_key")?;
@@ -131,24 +141,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Upper bound on the rows one section prints.
+///
+/// This is a diagnostic that runs against a live database, so a section must
+/// never read a growing table in full: `tasks`, `task_actor*`, `task_links` and
+/// `issue_comments` all grow with use, and reading them whole would exhaust
+/// memory before printing anything useful.
+const SAMPLE_LIMIT: usize = 200;
+
+fn note_truncated(rows: usize) {
+    if rows >= SAMPLE_LIMIT {
+        println!("  (first {SAMPLE_LIMIT} rows only; narrow the query if you need more)");
+    }
+}
+
+/// The database URL comes from `foundry_shared::Config`, the same reader the
+/// services use: `DATABASE_URL` first, then `~/.foundry/foundry.toml`. Parsing
+/// the file here by hand produced a second TOML subset that disagreed with the
+/// real one on quoted values, comments and escapes.
 fn database_url() -> Result<String, Box<dyn std::error::Error>> {
-    if let Ok(url) = std::env::var("DATABASE_URL")
-        && !url.trim().is_empty()
-    {
-        return Ok(url);
-    }
-    let home = std::env::var("HOME")?;
-    let text = std::fs::read_to_string(format!("{home}/.foundry/foundry.toml"))?;
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("database_url") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        return Ok(rest.trim().trim_matches('"').to_string());
-    }
-    Err("DATABASE_URL is unset and database_url is missing from ~/.foundry/foundry.toml".into())
+    Ok(foundry_shared::Config::from_file()?.database_url)
 }

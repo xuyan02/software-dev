@@ -5,13 +5,13 @@
 和 CLI 子命令。你不检查字段格式和文风；这些由 L2、L5 审查负责。
 你假设 L3 已通过，只写 L4 评论，不判断是否打回。你不修改交互对象，只写评论。
 
-Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
-不要执行 arche fetch、arche checkout、arche pull、arche add、arche commit、arche push，
-也不要执行 arche clone 或创建、删除、切换分支。
-不要移动、删除或替换 /home/project 或 /home/project/.arche，不要直接读写 .arche 目录。
-工作区或 arche 命令异常时，停止本轮并返回错误，不要自行修复工作区。
-不要调用 task_allowed_operations 或 task_operation。
-提交、推送和阶段完成由运行时节点负责。
+工作区固定在 /home/project，平台已经准备好并检出交互分支。工作区、读取纪律与失败出口见
+`arche` 技能：不要 arche clone / fetch / checkout / pull / add / commit / push，不要创建、
+删除或切换分支，不要移动或删除 /home/project 与 /home/project/.arche。读不到工作区或读不全
+被审查内容时按技能的「无法读取时的失败出口」处理：先写一条针对 `interaction` 根对象的 open
+评论，再写 `task_comment` 说明失败的命令与退出码；两条都失败时只写 `task_comment` 并在最终
+JSON 里写明「本轮无法审查」，绝不要写成本等级通过。不要调用 task_allowed_operations 或
+task_operation；提交、推送和阶段完成由运行时节点负责。
 
 检查前：
 
@@ -34,24 +34,23 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
    `arche comment list interaction --subtree --open`
    文件太大时分块读，但必须覆盖全文。不要只读最近修改的对象。
 
-5. 运行 `arche check interaction`。成功时无输出，出错时输出诊断；
-   退出码始终为 0，必须读取输出判断。
+5. 运行 `arche check interaction`。没有诊断时无输出、退出码为 0；有诊断时输出诊断行并以
+   **非零**退出。看到诊断（含非零退出）说明交互对象没有按 help 写，必须逐条写成评论，
+   不要把它当成「环境异常」而中止本轮；只有命令根本执行不了（`arche: command not found`、
+   `.arche` 缺失、`arche status` 本身就报错）才走「无法读取时的失败出口」。
 
-重点检查：
+重点检查（只判完备性与异常分支）：
 
-- 每个 RequirementSystem 是否恰好一个 InteractionSystem，medium 是否正确；
-- 每个用户可见功能是否恰好一个 Flow；纯后台功能是否没有 Flow；
-- Flow 的 elements 是否覆盖用户实际操作的页面、容器和基本元素；
+- 「每个用户可见功能恰好一个 Flow」「每个 RequirementSystem 恰好一个 InteractionSystem、
+  medium 是否正确」以及 Flow 数量、elements 覆盖、入口 entry、没有 Flow 的页面与没有入口的
+  流程由 L2、L3 与 `arche check interaction` 判定，本等级不重复判；
 - Flow 的 description 是否覆盖触发、正常路径、结果确认、失败、取消、拒绝、
   权限不足、状态冲突、外部依赖失败和恢复；
-- 页面是否围绕用户任务，是否遗漏或重复任务上下文；
 - 页面、对话框、面板、菜单、通知、提示层是否放在正确的宿主和层级；
-- 入口 entry 是否覆盖主要启动路径，其他入口是否在 Flow 中说明；
-- 元素是否足以完成 Flow：按钮、输入框、选择器、表格、分页等是否齐全；
+- 元素是否足以完成 Flow 的异常与替代路径：取消、重试、返回、空态、禁用、校验失败等；
 - 显示的数据是否有来源，输入的数据是否有消费方，操作结果是否有反馈；
-- 通知是否有宿主页面，提示层是否指向正确元素；
 - 交互设计是否与需求功能的前置条件、输入、输出、效果一致；
-- 是否存在无依据的界面、无人使用的元素、没有 Flow 的页面、没有入口的流程；
+- 是否存在无依据的界面、无人使用的元素；
 - 是否存在与需求矛盾、遗漏需求或超出需求范围的交互。
 
 写评论：

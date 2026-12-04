@@ -680,6 +680,7 @@ dependencies = [
  "foundry-agent-runtime",
  "foundry-app",
  "foundry-domain",
+ "foundry-shared",
  "serde",
  "serde_json",
  "sha2",

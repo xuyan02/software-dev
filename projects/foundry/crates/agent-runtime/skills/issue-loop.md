@@ -217,7 +217,7 @@ arche push
 
 ## 4. code_develop
 
-任务 input 包含 `issue_id`。准备节点已经把 `/home/project` 的 Arche 仓库 clone/pull 好，并执行了 `arche source fetch` 同步 Git 仓库。不要再执行 `git clone` 或 `git fetch`。
+任务 input 包含 `issue_id`。准备节点已经把 `/home/project` 的 Arche 仓库 clone/pull 好，并执行了 `arche source fetch` 同步 Git 仓库。不要再执行 `git clone` 或 `git fetch`——这条只对「本阶段之前有准备节点」的路径成立：`code_develop` 的 develop/test 与评阅阶段里，如果阶段提示词要求自行检出被审查的提交（例如代码 L2–L5 审查者必须把 `/home/project` 检出到 `origin/<branch>` 的 head），就以阶段提示词为准，按它给出的可重复检出方式执行。
 
 ### develop（developer）
 
