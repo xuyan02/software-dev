@@ -403,7 +403,7 @@ fn tool_definitions() -> Value {
                     "impact": { "type": "string" },
                     "pool": {
                         "type": "string",
-                        "enum": ["requirements", "design", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
+                        "enum": ["requirements", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
                         "description": "Create the issue directly in this work pool (`status = pooled`)."
                     }
                 }
@@ -464,7 +464,7 @@ fn tool_definitions() -> Value {
                     },
                     "pool": {
                         "type": "string",
-                        "enum": ["requirements", "design", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
+                        "enum": ["requirements", "architecture_design", "detailed_design", "interaction", "visual", "development", "tests"],
                         "description": "Required when `to` is `pooled`; moves the issue between pools."
                     },
                     "resolution": { "type": "string" },

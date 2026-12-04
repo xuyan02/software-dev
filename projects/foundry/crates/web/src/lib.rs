@@ -5760,7 +5760,6 @@ fn issue_pool_label(pool: foundry_domain::IssuePool) -> &'static str {
     match pool {
         Requirements => "需求池",
         ArchitectureDesign => "架构设计池",
-        Design => "设计池",
         DetailedDesign => "详细设计池",
         Interaction => "交互设计池",
         Visual => "视觉设计池",

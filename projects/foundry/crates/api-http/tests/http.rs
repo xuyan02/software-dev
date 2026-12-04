@@ -1126,13 +1126,42 @@ async fn issue_can_be_created_in_a_work_pool() {
                 "title": "Design the login page",
                 "description": "Create the design for the login page.",
                 "kind": "task_request",
-                "pool": "design"
+                "pool": "architecture_design"
             }),
         ),
     )
     .await;
     assert_eq!(issue["status"], "pooled");
-    assert_eq!(issue["pool"], "design");
+    assert_eq!(issue["pool"], "architecture_design");
+}
+
+/// The `design` pool is not a value the API accepts.
+///
+/// 0069 retired the iteration that read the pool and moved the rows that were queued in it, but
+/// the value stayed writable, so an Issue created there had no consumer: `reconcile_iterations`
+/// compares against `ITERATIONS`, which has no `design` entry, and nothing else picks a pooled
+/// Issue up. 0085 moved the remaining rows and the variant is gone, so the write is refused here
+/// instead of producing a queue entry nobody reads.
+#[tokio::test]
+async fn an_issue_cannot_be_created_in_the_retired_design_pool() {
+    let harness = harness().await;
+    let (status, _, body) = send(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({
+                "title": "Design the login page",
+                "description": "Create the design for the login page.",
+                "kind": "task_request",
+                "pool": "design"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
 #[tokio::test]

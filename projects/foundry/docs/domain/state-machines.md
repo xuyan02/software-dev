@@ -38,8 +38,9 @@ Closed / Rejected / Duplicate ──► Open
 - `Resolved` / `Rejected` 必须提供 `resolution` 说明。
 - `Duplicate` 必须提供 `duplicate_of`。
 - 只有 `Resolved` 可以进入 `Closed`。
-- 进入 `Pooled` 必须提供 `pool`（`IssuePool`：architecture_design / design / detailed_design /
-  development / interaction / requirements / tests / visual）；`Pooled → Pooled` 用它换池。
+- 进入 `Pooled` 必须提供 `pool`（`IssuePool`：architecture_design / detailed_design /
+  development / interaction / requirements / tests / visual；`design` 池随 0069 停用迭代、由 0085
+  改写存量行并从枚举里移除，入池会因为无法解析而被拒绝）；`Pooled → Pooled` 用它换池。
   离开 `Pooled` 时 pool 必须为空（数据库约束，见 `migrations/0062_issue_pools.sql`）。
 - Bug 在创建时必须提供 `severity`。
 - 分诊是独立一步，不在创建时完成：`IssueTriage`（`root_cause` / `decision` 必填）通过

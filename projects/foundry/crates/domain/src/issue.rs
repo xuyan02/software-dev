@@ -102,11 +102,18 @@ impl StateMachine for IssueStatus {
     }
 }
 
+/// Pools an issue can wait in.
+///
+/// Every pool listed here has exactly one consumer: the long-lived iteration task
+/// `services/control-plane/src/main.rs` keeps for it (`ITERATIONS`). The `design` pool used to
+/// sit between architecture and detailed design; 0069 retired the iteration that read it and
+/// moved the queued rows, but left the value writable, so an issue queued there had no owner and
+/// was never picked up again. 0085 rewrites the remaining rows and the variant is gone: a value
+/// nobody consumes cannot be set again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssuePool {
     ArchitectureDesign,
-    Design,
     DetailedDesign,
     Development,
     Interaction,
@@ -125,7 +132,6 @@ impl IssuePool {
     pub const ALL: &'static [IssuePool] = &[
         Self::Requirements,
         Self::ArchitectureDesign,
-        Self::Design,
         Self::DetailedDesign,
         Self::Interaction,
         Self::Visual,
@@ -136,7 +142,6 @@ impl IssuePool {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ArchitectureDesign => "architecture_design",
-            Self::Design => "design",
             Self::DetailedDesign => "detailed_design",
             Self::Development => "development",
             Self::Interaction => "interaction",
@@ -149,7 +154,6 @@ impl IssuePool {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "architecture_design" => Some(Self::ArchitectureDesign),
-            "design" => Some(Self::Design),
             "detailed_design" => Some(Self::DetailedDesign),
             "development" => Some(Self::Development),
             "interaction" => Some(Self::Interaction),
@@ -612,7 +616,6 @@ mod tests {
             IssuePool::Interaction,
             IssuePool::ArchitectureDesign,
             IssuePool::DetailedDesign,
-            IssuePool::Design,
             IssuePool::Development,
             IssuePool::Tests,
             IssuePool::Visual,
@@ -645,13 +648,13 @@ mod tests {
                 IssueStatus::Pooled,
                 &Actor::human("triager"),
                 TransitionEvidence {
-                    pool: Some(IssuePool::Design),
+                    pool: Some(IssuePool::Interaction),
                     ..TransitionEvidence::default()
                 },
             )
             .expect("open -> pooled");
         assert_eq!(issue.status, IssueStatus::Pooled);
-        assert_eq!(issue.pool, Some(IssuePool::Design));
+        assert_eq!(issue.pool, Some(IssuePool::Interaction));
 
         issue
             .transition_to(

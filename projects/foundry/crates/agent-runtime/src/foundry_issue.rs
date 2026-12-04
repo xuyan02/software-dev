@@ -184,7 +184,7 @@ impl Tool for IssueCreateTool {
                     "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"] },
                     "area": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
-                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "visual"] },
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "development", "interaction", "requirements", "tests", "visual"] },
                     "environment": { "type": "string" },
                     "affected_versions": { "type": "array", "items": { "type": "string" } },
                     "reproduction": { "type": "string" },
@@ -240,7 +240,7 @@ impl Tool for IssueTransitionTool {
                     "to": { "type": "string", "enum": ["pooled", "in_progress", "resolved", "rejected", "duplicate", "closed", "open"] },
                     "resolution": { "type": "string" },
                     "duplicate_of": { "type": "string", "format": "uuid" },
-                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "design", "development", "interaction", "requirements", "tests", "visual"] }
+                    "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "development", "interaction", "requirements", "tests", "visual"] }
                 }
             }),
         }
@@ -383,6 +383,9 @@ macro_rules! pool_batch_tool {
     };
 }
 
+// `design` is no longer a pool an Issue can wait in: 0069 retired the iteration that read it and
+// 0085 rewrote the rows, so this tool only answers the disabled `design_iteration` path, which is
+// kept for tasks pinned to it. It returns an empty array for every current project.
 pool_batch_tool!(
     DesignPoolBatchTool,
     "design_pool_batch",
