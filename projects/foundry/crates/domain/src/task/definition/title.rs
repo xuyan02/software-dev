@@ -216,6 +216,22 @@ impl TitleTemplate {
         None
     }
 
+    /// The workflow ids this template counts (`{count_children('...')}`), in source order.
+    ///
+    /// `create_child.title` checks them through `validate`, which publish reaches with the
+    /// workflow directory. A `create_issue` `title` / `task_title` is a script string literal
+    /// instead: the same parser reads it at publish, but nothing checked its ids, so an unknown
+    /// id was accepted and rendered as 0 for as long as the workflow lived (`render_async`
+    /// counts rows, it does not resolve the workflow). The script checker holds that same
+    /// directory and applies the same rule to `count_children(...)` expressions, so it needs
+    /// the ids the template carries.
+    pub(crate) fn counted_workflows(&self) -> impl Iterator<Item = &str> {
+        self.segments.iter().filter_map(|segment| match segment {
+            Segment::Count { workflow, .. } => Some(workflow.as_str()),
+            Segment::Text(_) | Segment::TaskTitle => None,
+        })
+    }
+
     pub(crate) fn validate(
         &self,
         is_known: &dyn Fn(&str) -> bool,

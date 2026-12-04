@@ -1458,6 +1458,8 @@ impl<'a> Checker<'a> {
             }
             Statement::CreateIssue {
                 task_workflow,
+                title,
+                task_title,
                 line,
                 column,
                 ..
@@ -1471,6 +1473,29 @@ impl<'a> Checker<'a> {
                         *column,
                         format!("create_issue references unknown workflow {workflow:?}"),
                     ));
+                }
+                // `title` / `task_title` are script string literals, so the body stores them as
+                // text and `TitleTemplate::parse` only reads them at publish: the template's
+                // `count_children` ids are part of this statement and follow the same rule as the
+                // expressions above. An unknown id is not an error at run time - `render_async`
+                // counts rows and finds none - so every Issue and child Task of this statement
+                // would carry the same number for the life of the workflow, with nothing to show
+                // for it. Publish is the last place that still knows the workflow directory.
+                let mut counted: BTreeSet<&str> = BTreeSet::new();
+                for template in [Some(title), task_title.as_ref()].into_iter().flatten() {
+                    counted.extend(template.counted_workflows());
+                }
+                for workflow in counted {
+                    if !(self.scope.known_workflow)(workflow) {
+                        self.issues.push(ScriptIssue::new(
+                            "script_unknown_workflow",
+                            *line,
+                            *column,
+                            format!(
+                                "create_issue title template references unknown workflow {workflow:?}"
+                            ),
+                        ));
+                    }
                 }
             }
             Statement::If {

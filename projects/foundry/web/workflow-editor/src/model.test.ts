@@ -32,6 +32,7 @@ import {
   stageIncomingReferences,
   stageNameProblem,
   titleCountIdProblem,
+  titleCountOffsetProblem,
   titleTemplateProblem,
   titleTextWithinBudget,
   uniqueOperationName,
@@ -151,6 +152,28 @@ describe('title templates', () => {
     expect(titleCountIdProblem(segments, 1, 'a'.repeat(longest + 1))).toContain(
       `${MAX_TITLE_TEMPLATE_LEN}`,
     );
+  });
+
+  it('keeps a count offset to the offsets the parser accepts', () => {
+    const segments = parseTitle("ab{count_children('x') + 1}")!;
+    // `parse_count` reads the offset with `i64::from_str` inside `0..=MAX_TITLE_COUNT_OFFSET`,
+    // and a number input also accepts `1.5`, `-1` and a cleared field: any of those makes the
+    // whole template unparseable, i.e. a 422 at the request boundary with no field named.
+    expect(titleCountOffsetProblem(segments, 1, '0')).toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, '7')).toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, '1e3')).toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, String(MAX_TITLE_COUNT_OFFSET))).toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, '1.5')).not.toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, '')).not.toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, '-1')).not.toBeNull();
+    expect(titleCountOffsetProblem(segments, 1, String(MAX_TITLE_COUNT_OFFSET + 1))).toContain(
+      `${MAX_TITLE_COUNT_OFFSET}`,
+    );
+    // The offset is part of the source too: growing `1` to `10` at the limit costs a character.
+    const tail = "{count_children('x') + 1}";
+    const full = parseTitle('a'.repeat(MAX_TITLE_TEMPLATE_LEN - tail.length) + tail)!;
+    expect(titleCountOffsetProblem(full, 1, '1')).toBeNull();
+    expect(titleCountOffsetProblem(full, 1, '10')).toContain(`${MAX_TITLE_TEMPLATE_LEN}`);
   });
 
   it('keeps the text segment inside the source limit', () => {

@@ -1945,6 +1945,64 @@ fn validator_rejects_an_issue_title_template_that_cannot_render() {
 }
 
 #[test]
+fn validator_rejects_an_issue_title_template_that_counts_an_unknown_workflow() {
+    // A `create_issue` title is a script string literal, so the body keeps it as text and the
+    // template's `count_children` ids are only seen by the script checker - the one publish step
+    // that still knows the workflow directory. An unknown id does not fail at run time
+    // (`render_async` counts rows and finds none), it renders 0 forever, so publish has to
+    // refuse it; the same id inside an expression already is `script_unknown_workflow`.
+    let body = |action: &str| -> WorkflowBody {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "roles": [{"name": "actor", "kind": "agent", "assignment": "custom"}],
+            "initial_stage": "work",
+            "stages": [{
+                "name": "work",
+                "operations": [{
+                    "name": "go",
+                    "display_name": "Go",
+                    "description": "Start working.",
+                    "roles": ["actor"],
+                    "action": action
+                }]
+            }]
+        }))
+        .unwrap()
+    };
+    let known = &|workflow: &str| workflow == "iteration";
+    for action in [
+        // Unknown id in `title`.
+        r"create_issue(kind = 'bug', title = 'Iteration {count_children(\'iteration_x\') + 1}')",
+        // Unknown id in `task_title`, with a known `task_workflow`.
+        r"create_issue(kind = 'bug', title = 'Bug', task_workflow = 'iteration', task_title = 'Iteration {count_children(\'iteration_x\') + 1}')",
+    ] {
+        let validation = validate(&body(action), known);
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|issue| issue.code == "script_unknown_workflow"),
+            "create_issue template counts an unknown workflow: {action}: {:?}",
+            validation.errors
+        );
+    }
+    let validation = validate(
+        &body(
+            r"create_issue(kind = 'bug', title = 'Iteration {count_children(\'iteration\') + 1}', task_workflow = 'iteration', task_title = 'Iteration {count_children(\'iteration\') + 1}')",
+        ),
+        known,
+    );
+    assert!(
+        !validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_unknown_workflow"),
+        "known count ids publish: {:?}",
+        validation.errors
+    );
+}
+
+#[test]
 fn validator_rejects_deeply_nested_expressions() {
     // The parser only counted `{}`/`()` nesting, so operator chains built an
     // arbitrarily deep AST that the checker and evaluator then walked

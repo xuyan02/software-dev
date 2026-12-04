@@ -6,6 +6,7 @@ import {
   parseTitle,
   serializeTitle,
   titleCountIdProblem,
+  titleCountOffsetProblem,
   titleSourceLength,
   titleTemplateProblem,
   titleTextWithinBudget,
@@ -31,14 +32,16 @@ const FIELD_OPTIONS = ['task.title'] as const;
  * parsed while the body is deserialized: an over-long template, an id that is not a key or a
  * bigger offset saves nothing at all (422, no field named). An empty or over-long rendered
  * title, by contrast, is a publish error (`empty_title` / `title_too_long`). So the text field
- * stops at the source budget, the offset field stops at the parser's maximum and the count id
- * field keeps the last id the parser would accept (`titleCountIdProblem`), and whatever problem
- * remains is shown on the template (`titleTemplateProblem`, plus the reason publish gave).
+ * stops at the source budget, the offset field keeps the last whole offset the parser accepts
+ * (`titleCountOffsetProblem`) and the count id field keeps the last id it accepts
+ * (`titleCountIdProblem`), and whatever problem remains is shown on the template
+ * (`titleTemplateProblem`, plus the reason publish gave).
  *
  * `create_issue.title` / `task_title` are script string literals, not this component's field:
  * the body keeps them as text, so their template bounds are not a request-boundary rule -
- * publish reports them as `script_invalid_title`. This editor's closing is about
- * `create_child.title` only.
+ * publish reports them as `script_invalid_title` (syntax / bounds / an unrenderable title) and
+ * `script_unknown_workflow` (a `count_children` id the workflow directory does not know). This
+ * editor's closing is about `create_child.title` only.
  */
 export function TitleEditor({
   value,
@@ -59,15 +62,15 @@ export function TitleEditor({
   /** Why publish refuses the template itself (`empty_title` / `title_too_long`). */
   problem?: string | null;
 }) {
-  // The id the author typed but `TitleTemplate::parse` would refuse: held outside the template so
-  // the segment keeps its storable id, and named here so the field itself can say why. `id` is the
-  // id the segment still carries, so the reason cannot follow the panel to another entry effect
-  // whose segment at this index is a different one.
-  const [refused, setRefused] = useState<{
-    index: number;
-    id: string;
-    reason: string;
-  } | null>(null);
+  // The value the author typed but `TitleTemplate::parse` would refuse: held outside the template
+  // so the segment keeps its storable value, and named here so the field itself can say why.
+  // `kept` is the value the segment still carries, so the reason cannot follow the panel to
+  // another entry effect whose segment at this index is a different one.
+  const [refused, setRefused] = useState<
+    | { field: 'id'; index: number; kept: string; reason: string }
+    | { field: 'offset'; index: number; kept: number; reason: string }
+    | null
+  >(null);
   const segments = parseTitle(value);
   if (!segments) {
     return (
@@ -123,12 +126,20 @@ export function TitleEditor({
     >
       {segments.map((segment, index) => {
         const reason = reasonFor(segment, index);
-        // The id this segment was just given that the parser would refuse; not written into the
-        // template, so the field can say why instead of turning the template unparseable.
-        const refusedHere =
-          refused?.index === index &&
+        // The value this segment was just given that the parser would refuse; not written into
+        // the template, so the field can say why instead of turning the template unparseable.
+        const refusedId =
+          refused?.field === 'id' &&
+          refused.index === index &&
           segment.kind === 'count' &&
-          refused.id === segment.workflow
+          refused.kept === segment.workflow
+            ? refused.reason
+            : null;
+        const refusedOffset =
+          refused?.field === 'offset' &&
+          refused.index === index &&
+          segment.kind === 'count' &&
+          refused.kept === segment.offset
             ? refused.reason
             : null;
         return (
@@ -181,7 +192,7 @@ export function TitleEditor({
                   aria-label="子流程 id"
                   data-field={`created-title-segment:${index}`}
                   aria-invalid={
-                    reason !== null || refusedHere !== null || undefined
+                    reason !== null || refusedId !== null || undefined
                   }
                   onChange={(event) => {
                     const workflow = event.target.value;
@@ -197,8 +208,9 @@ export function TitleEditor({
                     );
                     if (problem !== null) {
                       setRefused({
+                        field: 'id',
                         index,
-                        id: segment.workflow,
+                        kept: segment.workflow,
                         reason: problem,
                       });
                       return;
@@ -209,29 +221,49 @@ export function TitleEditor({
                   }}
                 />
                 <span className="hint">) +</span>
-                {(refusedHere ?? reason) !== null && (
-                  <span className="error-text">{refusedHere ?? reason}</span>
+                {(refusedId ?? reason) !== null && (
+                  <span className="error-text">{refusedId ?? reason}</span>
                 )}
                 <input
                   type="number"
                   min={0}
                   max={MAX_TITLE_COUNT_OFFSET}
+                  step={1}
                   value={segment.offset}
                   aria-label="偏移"
+                  aria-invalid={refusedOffset !== null || undefined}
                   onChange={(event) => {
+                    // `parse_count` reads the offset as an integer in
+                    // `0..=MAX_TITLE_COUNT_OFFSET` while the body is deserialized, and a number
+                    // input also accepts `1.5` / `1e3` / a cleared field: writing one of those
+                    // would leave the author with a template the server cannot store (raw
+                    // fallback here, 422 on save). So the field keeps the last storable offset
+                    // and names the reason, the way the id field above does.
+                    const problem = titleCountOffsetProblem(
+                      segments,
+                      index,
+                      event.target.value,
+                    );
+                    if (problem !== null) {
+                      setRefused({
+                        field: 'offset',
+                        index,
+                        kept: segment.offset,
+                        reason: problem,
+                      });
+                      return;
+                    }
                     const copy = [...segments];
                     copy[index] = {
                       ...segment,
-                      // `parse_count` refuses an offset above `MAX_TITLE_COUNT_OFFSET` while
-                      // deserializing the body, so the field cannot go past it either.
-                      offset: Math.min(
-                        MAX_TITLE_COUNT_OFFSET,
-                        Math.max(0, Number(event.target.value) || 0),
-                      ),
+                      offset: Number(event.target.value),
                     };
                     update(copy);
                   }}
                 />
+                {refusedOffset !== null && (
+                  <span className="error-text">{refusedOffset}</span>
+                )}
               </>
             )}
             <button

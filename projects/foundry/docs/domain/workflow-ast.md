@@ -338,7 +338,8 @@ Issue；需要幂等时，由脚本只在只触发一次的事件或 operation �
 两类模板的上限落在不同位置，不能互相套用：
 
 - `create_child.title` 是 AST 字段（`TitleTemplate` 的自定义 `Deserialize` 直接调 `parse`），所以源码上限与计数偏移上限在**请求反序列化时**强制：超限或 id 非法的 body 直接 422，草稿根本存不下来，发布校验看不到这两种情况，只能由编辑器在写入前收口。
-- `create_issue` 的 `title` / `task_title` 是脚本字符串里的字面量：body 反序列化只把它当普通 `String`，`TitleTemplate::parse` 要到发布校验（以及运行期每次编译）才被调用，所以**草稿可以保存**，超限或 id 非法由发布以 `script_invalid_title` 拒绝，报错位置是那条 `create_issue(...)` 所在的脚本字段（`action` / `on`），不是模板本身。
+- `create_issue` 的 `title` / `task_title` 是脚本字符串里的字面量：body 反序列化只把它当普通 `String`，`TitleTemplate::parse` 要到发布校验（以及运行期每次编译）才被调用，所以**草稿可以保存**，超限或 id 形状非法由发布以 `script_invalid_title` 拒绝，报错位置是那条 `create_issue(...)` 所在的脚本字段（`action` / `on`），不是模板本身。
+- 两类模板的 `count_children` id 都在发布时对 workflow 目录校验：`create_child.title` 报 `unknown_workflow`（`title.validate`），`create_issue` 的模板报 `script_unknown_workflow`（脚本 checker，与同一个 id 写成表达式同一条判据、同一行位置）。未知 id 在运行期不会失败，`render_async` 只按 id 统计 `tasks` 行数，查不到就是 0，所以这条只能在发布时拦。
 
 生成标题的规则里，模板自己能决定的部分（没有任何 `{task.title}` / 计数且文本全空、固定文本本身已超过 200 字符）在发布校验时报错（`create_child.title` 报 `empty_title` / `title_too_long`，`create_issue` 的模板报 `script_invalid_title`），其余部分在运行期渲染时检查。
 

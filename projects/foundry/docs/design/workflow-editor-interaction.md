@@ -724,7 +724,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - `empty_title` / `title_too_long` 指向模板本身（`data-field="created-title"`）：模板没有任何片段时容器自己是聚焦目标（`tabIndex={-1}` + `role="group"` + `aria-label`，与 `active-roles` / `stage-copies` 同样的收口），有片段时容器不进 tab 序，定位仍然落在具体输入框上。
 - 计数片段是发布校验能单独点名的部分（`stages[i].created[j].create_child.title.segments[k]`），所以每个片段的 workflow 输入框都是独立字段（`data-field="created-title-segment:<k>"`，`k` 与校验路径同序号），发布拒绝该片段时输入框标红并就地显示校验给出的原因；原因只在片段仍携带消息里那个 id 时显示，改过之后不会留在新值下面。
 - 限制分两类，落在不同的位置：
-  - 模板源码最多 500 字符（`MAX_TITLE_TEMPLATE_LEN`）、计数偏移最大 1000（`MAX_TITLE_COUNT_OFFSET`）：这两条由 `TitleTemplate::parse` 在**请求边界**强制，超限的 body 直接 422，发布校验根本看不到——但**只对 `create_child.title` 成立**，因为它是有自定义 `Deserialize` 的 AST 字段。`create_issue` 的 `title` / `task_title` 是脚本里的字符串字面量：body 照常反序列化，草稿存得下，超限或 id 非法由发布以 `script_invalid_title` 拒绝（见 `docs/domain/workflow-ast.md` 的 Title 模板一节）；这条路的编辑器边界和报错位置与本节不同，不要按本节实现。所以编辑器自己收口：文本片段的输入按剩余源码预算截断（`model.ts::titleTextWithinBudget`，花括号按 `{{`/`}}` 各算 2 个字符），计数片段的 id 按 key + 剩余预算拒绝（`titleCountIdProblem`），偏移输入钳在 `0..=1000`，源码到顶时三个「+ 文本 / + 字段 / + 计数」按钮禁用并说明原因；存储里已有的越界值仍会在模板下方标红。
+  - 模板源码最多 500 字符（`MAX_TITLE_TEMPLATE_LEN`）、计数偏移最大 1000（`MAX_TITLE_COUNT_OFFSET`）：这两条由 `TitleTemplate::parse` 在**请求边界**强制，超限的 body 直接 422，发布校验根本看不到——但**只对 `create_child.title` 成立**，因为它是有自定义 `Deserialize` 的 AST 字段。`create_issue` 的 `title` / `task_title` 是脚本里的字符串字面量：body 照常反序列化，草稿存得下，超限或 id 形状非法由发布以 `script_invalid_title` 拒绝，`count_children` 引用未知流程由发布以 `script_unknown_workflow` 拒绝（见 `docs/domain/workflow-ast.md` 的 Title 模板一节）；这条路的编辑器边界和报错位置与本节不同，不要按本节实现。所以编辑器自己收口：文本片段的输入按剩余源码预算截断（`model.ts::titleTextWithinBudget`，花括号按 `{{`/`}}` 各算 2 个字符），计数片段的 id 按 key + 剩余预算拒绝（`titleCountIdProblem`），偏移输入只写 `0..=1000` 的整数（`titleCountOffsetProblem`：`<input type="number">` 也接受 `1.5`，而 `parse_count` 用 `i64::from_str` 读这一段，非整数同样让整份 body 反序列化失败——所以和 id 一样保留原值、标红并就地给出原因，而不是静默钳制），源码到顶时三个「+ 文本 / + 字段 / + 计数」按钮禁用并说明原因；存储里已有的越界值仍会在模板下方标红。
   - 生成标题不能为空、最多 200 字符（`MAX_GENERATED_TITLE_LEN`）：模板自己就能决定的部分由发布校验报错——没有任何 `{task.title}` / 计数片段且文本全空是 `empty_title`（`...create_child.title`），固定文本本身就超过 200 字符是 `title_too_long`；`create_issue` 的 `title` / `task_title` 同样在发布时以 `script_invalid_title` 拒绝。含 `{task.title}` 或计数的模板还要按实际值计算，所以上限同时在运行期渲染检查，编辑器在模板下方就地提示（`titleTemplateProblem` + 校验给出的原因）。
 
 ### 13.11 脚本字段（RFC 缺口）
@@ -1188,7 +1188,7 @@ RFC 0007 §11 规定的目标编辑器：
 5. 把「子任务」拖到 stage：新增 `create_child` 进入效果并选中，workflow 字段聚焦。单击「子任务」再点 stage 同样有效。
 6. 在 stage 检查器点 `+ 事件` 直到四种事件用尽：按钮禁用，选项禁用。
 7. `+ set_state` / `+ create_child`：新效果选中，对应字段聚焦；上移/下移可用。
-8. `create_child` 的标题模板：删掉全部片段（或只留空白文本）后保存成功，但模板下方提示「渲染出的标题为空」，发布被 `empty_title` 挡住；把固定文本填到 201 字符时提示 `title_too_long`；文本区在模板源码到 500 字符时停止接受输入，偏移输入不接受大于 1000 的值，`+ 字段` / `+ 计数` 在放不下时禁用——这几种情况草稿仍然能保存。
+8. `create_child` 的标题模板：删掉全部片段（或只留空白文本）后保存成功，但模板下方提示「渲染出的标题为空」，发布被 `empty_title` 挡住；把固定文本填到 201 字符时提示 `title_too_long`；文本区在模板源码到 500 字符时停止接受输入，偏移输入只接受 `0..=1000` 的整数（粘贴 `1.5`、清空或填负数时保留原值并就地给出原因），`+ 字段` / `+ 计数` 在放不下时禁用——这几种情况草稿仍然能保存。
 8. 添加角色/变量：表单保持焦点，可连续添加；新对象出现在列表。
 9. stage 图形内没有任何内部信息，只有 name 和初始标记；每个 operation 在图形上方有一个带图标的标签，不显示 `roles`，也没有角色线。点击标签选中 operation，点击图形其他位置仍选中 stage；只读视图同样如此。
 10. 点击 stage 图形，检查器列出事件、进入效果和转移；点击任一项进入对应编辑器，面包屑可返回 stage。

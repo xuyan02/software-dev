@@ -867,8 +867,9 @@ export function titleTextWithinBudget(
  * breaks either rule does not fail the save with a field named - it makes the template
  * unparseable, i.e. the raw fallback of the editor and a 422 at the request boundary - so the
  * field keeps the id that is still storable and says why the new one is not, the way the offset
- * field holds at `MAX_TITLE_COUNT_OFFSET`. The text segment's budget (`titleTextWithinBudget`)
- * is the same rule applied to the only segment whose value can be cut; a count segment cannot.
+ * field holds the last integer at `MAX_TITLE_COUNT_OFFSET` (`titleCountOffsetProblem`). The text
+ * segment's budget (`titleTextWithinBudget`) is the same rule applied to the only segment whose
+ * value can be cut; a count segment cannot.
  */
 export function titleCountIdProblem(
   segments: TitleSegment[],
@@ -889,6 +890,45 @@ export function titleCountIdProblem(
   const length = titleSourceLength(next);
   if (length > MAX_TITLE_TEMPLATE_LEN) {
     return `流程 id 太长：这一段写成模板是 ${length} 个字符，超过上限 ${MAX_TITLE_TEMPLATE_LEN}，服务端解析器在请求边界会拒绝这份草稿。`;
+  }
+  return null;
+}
+
+/**
+ * Why `raw` cannot be written as the offset of the count segment at `index`, or `null`.
+ *
+ * The offset is the other half of the same `{count_children('...') + N}` source: `parse_count`
+ * reads it with `i64::from_str`, i.e. a run of digits in `0..=MAX_TITLE_COUNT_OFFSET`, and
+ * `serializeTitle` writes the field's value into the template verbatim. An offset the parser
+ * refuses therefore makes the whole body unparseable, which is a 422 at the request boundary
+ * and no field named - `<input type="number">` also accepts `1.5`, `1e3`, `-5` and a cleared
+ * field. So this field holds the last offset the parser accepts and names the reason for the
+ * refused one, the way the count id field does (`titleCountIdProblem`); clamping the range
+ * alone was not enough because a non-integer value is in range and still unparseable.
+ */
+export function titleCountOffsetProblem(
+  segments: TitleSegment[],
+  index: number,
+  raw: string,
+): string | null {
+  const offset = Number(raw);
+  if (raw.trim() === '') {
+    return `计数偏移不能为空：填 0 到 ${MAX_TITLE_COUNT_OFFSET} 的整数（0 表示不加偏移），服务端解析器只接受整数。`;
+  }
+  if (!Number.isInteger(offset)) {
+    return `计数偏移必须是整数：${raw} 写进 {count_children(...) + N} 后服务端解析器（只读整数）会拒绝整份模板，这份草稿无法保存。`;
+  }
+  if (offset < 0 || offset > MAX_TITLE_COUNT_OFFSET) {
+    return `计数偏移必须在 0 到 ${MAX_TITLE_COUNT_OFFSET} 之间：服务端解析器在请求边界拒绝这个值，这份草稿无法保存。`;
+  }
+  const next: TitleSegment[] = segments.map((segment, position) =>
+    position === index && segment.kind === 'count'
+      ? { ...segment, offset }
+      : segment,
+  );
+  const length = titleSourceLength(next);
+  if (length > MAX_TITLE_TEMPLATE_LEN) {
+    return `计数偏移太长：这一段写成模板是 ${length} 个字符，超过上限 ${MAX_TITLE_TEMPLATE_LEN}，服务端解析器在请求边界会拒绝这份草稿。`;
   }
   return null;
 }
