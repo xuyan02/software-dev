@@ -152,13 +152,21 @@ pub async fn run(
     let output = match agent.run(context, Value::Null).await {
         Ok(output) => output,
         Err(error) => {
-            report_failure(&failure_tools, &tool_context, &error.to_string()).await;
+            // A graph error is a machine/assembly failure (shell, clone, timeout),
+            // not a content self-check failure: label it as such on the task.
+            report_failure(
+                &failure_tools,
+                &tool_context,
+                "本轮需求分析无法完成",
+                &error.to_string(),
+            )
+            .await;
             return Err(RunError::Graph(error.to_string()));
         }
     };
     let text = output.output.to_string();
     if output.exit.as_str() == FAILED_EXIT {
-        report_failure(&failure_tools, &tool_context, &text).await;
+        report_failure(&failure_tools, &tool_context, "需求自检未通过", &text).await;
         return Err(RunError::Graph(text));
     }
     Ok(RunResult {
@@ -171,26 +179,41 @@ pub async fn run(
 async fn report_failure(
     tools: &Arc<ToolRegistry>,
     context: &graph_agent::ToolContext,
+    summary: &str,
     reason: &str,
 ) {
     let task_id = context.task_id.clone().unwrap_or_default();
-    let _ = tools
+    if let Err(error) = tools
         .call(
             "task_comment",
             json!({
                 "task_id": task_id,
-                "body": format!("需求自检未通过：{reason}"),
+                "body": format!("{summary}：{reason}"),
             }),
             context,
         )
-        .await;
-    let _ = tools
+        .await
+    {
+        tracing::warn!(
+            task_id = %task_id,
+            error = %error,
+            "requirement analysis could not record the failure comment"
+        );
+    }
+    if let Err(error) = tools
         .call(
             "task_operation",
             json!({ "task_id": task_id, "operation": "failed" }),
             context,
         )
-        .await;
+        .await
+    {
+        tracing::warn!(
+            task_id = %task_id,
+            error = %error,
+            "requirement analysis could not send the failed operation"
+        );
+    }
 }
 
 const ANALYSIS_USER_PROMPT: &str = include_str!("../prompts/requirement-analysis/analysis.user.md");

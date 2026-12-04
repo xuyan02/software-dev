@@ -928,19 +928,17 @@ impl PostgresTaskDispatcher {
                 // `task_actors_one_per_role` (0059) makes the role the conflict
                 // target; `do nothing` would let a concurrent bind win the race
                 // and report success while this account never became the actor.
-                let inserted = sqlx::query(
-                    "insert into task_actors (task_id, role_key, account_id, active, work) \
-                     values ($1, $2, $3, false, null) \
-                     on conflict (task_id, role_key) do update set \
-                       account_id = excluded.account_id, active = excluded.active",
+                let inserted = insert_task_actor(
+                    tx,
+                    aggregate.task.id,
+                    role.as_str(),
+                    account_id,
+                    false,
+                    None,
+                    TaskActorConflict::Update,
                 )
-                .bind(aggregate.task.id)
-                .bind(role.as_str())
-                .bind(account_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_write_error)?;
-                if inserted.rows_affected() == 0 {
+                .await?;
+                if inserted == 0 {
                     return Ok(());
                 }
 
@@ -1240,6 +1238,54 @@ async fn resolve_child_version(
                 child
             ))
         })
+}
+
+/// How a write to `task_actors` reacts when the task already has an actor for
+/// the role (`task_actors_one_per_role`, 0059).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskActorConflict {
+    /// Leave the existing row alone; the write reports 0 rows affected.
+    Reject,
+    /// Replace the bound account and its `active` flag.
+    Update,
+}
+
+/// The single `insert into task_actors` statement.
+///
+/// Three call sites write this table (bind actor, assign agent, create the
+/// actors of a new merge-request task); they keep their own conflict policy but
+/// share the column list and bind order.
+pub(crate) async fn insert_task_actor(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+    role_key: &str,
+    account_id: Uuid,
+    active: bool,
+    work: Option<&str>,
+    conflict: TaskActorConflict,
+) -> Result<u64, RepoError> {
+    let sql = match conflict {
+        TaskActorConflict::Reject => {
+            "insert into task_actors (task_id, role_key, account_id, active, work) \
+             values ($1, $2, $3, $4, $5)"
+        }
+        TaskActorConflict::Update => {
+            "insert into task_actors (task_id, role_key, account_id, active, work) \
+             values ($1, $2, $3, $4, $5) \
+             on conflict (task_id, role_key) do update set \
+               account_id = excluded.account_id, active = excluded.active"
+        }
+    };
+    let result = sqlx::query(sql)
+        .bind(task_id)
+        .bind(role_key)
+        .bind(account_id)
+        .bind(active)
+        .bind(work)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+    Ok(result.rows_affected())
 }
 
 pub(crate) async fn insert_task(

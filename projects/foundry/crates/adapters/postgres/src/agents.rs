@@ -772,19 +772,16 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_write_error)?;
-            sqlx::query(
-                "insert into task_actors (task_id, role_key, account_id, active, work) \
-                 values ($1, $2, $3, $4, null) \
-                 on conflict (task_id, role_key) do update set \
-                   account_id = excluded.account_id, active = excluded.active",
+            crate::task::insert_task_actor(
+                &mut tx,
+                task_id,
+                role_key,
+                account_id,
+                active,
+                None,
+                crate::task::TaskActorConflict::Update,
             )
-            .bind(task_id)
-            .bind(role_key)
-            .bind(account_id)
-            .bind(active)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_write_error)?;
+            .await?;
         }
         tx.commit().await.map_err(backend)?;
         Ok(())

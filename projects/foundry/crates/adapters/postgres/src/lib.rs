@@ -161,6 +161,38 @@ impl PostgresStore {
         Ok(grouped)
     }
 
+    /// The single `insert into projects` statement: `insert` and
+    /// `insert_with_root` only differ in the rows they append afterwards, so the
+    /// column list and bind order have exactly one definition.
+    async fn insert_project_row(
+        tx: &mut Transaction<'_, Postgres>,
+        project: &Project,
+    ) -> Result<(), RepoError> {
+        sqlx::query(
+            "insert into projects \
+             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(project.id)
+        .bind(&project.name)
+        .bind(&project.description)
+        .bind(&project.git_repository)
+        .bind(&project.git_branch)
+        .bind(&project.arche_url)
+        .bind(&project.arche_branch)
+        .bind(project.skip_human_review)
+        .bind(project.test_capsule.as_str())
+        .bind(project.status.as_str())
+        .bind(project.root_task_id)
+        .bind(project.version as i32)
+        .bind(project.created_at)
+        .bind(project.updated_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
     async fn insert_members(
         tx: &mut Transaction<'_, Postgres>,
         project: &Project,
@@ -480,28 +512,7 @@ impl IntoAccount for AccountRow {
 impl ProjectRepository for PostgresStore {
     async fn insert(&self, project: &Project) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        sqlx::query(
-            "insert into projects \
-             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-        )
-        .bind(project.id)
-        .bind(&project.name)
-        .bind(&project.description)
-        .bind(&project.git_repository)
-        .bind(&project.git_branch)
-        .bind(&project.arche_url)
-        .bind(&project.arche_branch)
-        .bind(project.skip_human_review)
-        .bind(project.test_capsule.as_str())
-        .bind(project.status.as_str())
-        .bind(project.root_task_id)
-        .bind(project.version as i32)
-        .bind(project.created_at)
-        .bind(project.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_write_error)?;
+        PostgresStore::insert_project_row(&mut tx, project).await?;
         PostgresStore::insert_members(&mut tx, project).await?;
         tx.commit().await.map_err(backend)?;
         Ok(())
@@ -514,28 +525,7 @@ impl ProjectRepository for PostgresStore {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        sqlx::query(
-            "insert into projects \
-             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-        )
-        .bind(project.id)
-        .bind(&project.name)
-        .bind(&project.description)
-        .bind(&project.git_repository)
-        .bind(&project.git_branch)
-        .bind(&project.arche_url)
-        .bind(&project.arche_branch)
-        .bind(project.skip_human_review)
-        .bind(project.test_capsule.as_str())
-        .bind(project.status.as_str())
-        .bind(project.root_task_id)
-        .bind(project.version as i32)
-        .bind(project.created_at)
-        .bind(project.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_write_error)?;
+        PostgresStore::insert_project_row(&mut tx, project).await?;
         PostgresStore::insert_members(&mut tx, project).await?;
         crate::task::insert_task(&mut tx, root).await?;
         crate::task::append_events(&mut tx, project.id, events).await?;

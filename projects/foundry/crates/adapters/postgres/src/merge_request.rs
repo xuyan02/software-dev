@@ -62,18 +62,16 @@ impl MergeRequestRepository for PostgresStore {
         let mut tx = self.pool().begin().await.map_err(backend)?;
         crate::task::insert_task(&mut tx, task).await?;
         for actor in actors {
-            sqlx::query(
-                "insert into task_actors (task_id, role_key, account_id, active, work) \
-                 values ($1, $2, $3, $4, $5)",
+            crate::task::insert_task_actor(
+                &mut tx,
+                actor.task_id,
+                actor.role_key.as_str(),
+                actor.account_id,
+                actor.active,
+                actor.work.as_deref(),
+                crate::task::TaskActorConflict::Reject,
             )
-            .bind(actor.task_id)
-            .bind(actor.role_key.as_str())
-            .bind(actor.account_id)
-            .bind(actor.active)
-            .bind(&actor.work)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_write_error)?;
+            .await?;
         }
         sqlx::query(
             "insert into arche_merge_requests \

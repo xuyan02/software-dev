@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api } from './api';
 import { FlowCanvas } from './canvas';
 import { DiffPanel } from './DiffPanel';
@@ -57,6 +57,13 @@ export function VersionView({
   const [compareBody, setCompareBody] = useState<WorkflowBody | null>(null);
   const [compareError, setCompareError] = useState('');
   const compareToken = useRef(0);
+
+  // The diff is a full LCS over both bodies; recompute it only when a body
+  // changes, not on every re-render (selecting a row re-renders this view).
+  const compareEntries = useMemo(
+    () => (compareBody && body ? diffBodies(compareBody, body) : null),
+    [compareBody, body],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -279,7 +286,7 @@ export function VersionView({
             <DiffPanel
               base={compareVersion}
               target={loaded.version}
-              entries={compareBody ? diffBodies(compareBody, body) : null}
+              entries={compareEntries}
               error={compareError}
               onSelect={setSelection}
               onClose={() => {
