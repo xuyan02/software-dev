@@ -1,0 +1,428 @@
+//! The bytes of `.arche/comments`, and every version this build still reads.
+//!
+//! A store is read from whatever release wrote it last, so the layout here is a range of
+//! versions rather than one, and a record read from another release is bounded before its
+//! timestamps become a merge judgement ([`MAX_CLOCK_SKEW`]).
+
+use anyhow::{Result, bail};
+
+use crate::codec::{Reader, Writer};
+
+use super::{Comment, now};
+
+const COMMENT_MAGIC: &[u8; 4] = b"CMT1";
+
+/// The record layout [`encode_comments`] writes. Reading is not limited to it: every
+/// version from [`OLDEST_COMMENT_VERSION`] up to this one is read (see
+/// [`decode_comments_at`]), because a workspace's `.arche/comments` was written by
+/// whichever release wrote it last.
+const COMMENT_VERSION: u8 = 6;
+
+/// The oldest record layout [`decode_comments_at`] still understands. Reading is a
+/// range rather than a list of versions so that raising [`COMMENT_VERSION`] cannot
+/// drop a version that was readable before it - a store written by the previous
+/// release must not become unreadable after an upgrade.
+const OLDEST_COMMENT_VERSION: u8 = 3;
+
+/// How far ahead of this machine's clock a comment's timestamps may be.
+///
+/// A comment arrives from another end - a fetch, a push answer, a workspace whose
+/// clock is wrong - and its `updated_at` is what decides which copy of a comment
+/// wins a merge. Taken as it comes, a stamp of `i64::MAX` wins every merge for
+/// ever, and no later write here can repair it. The stamp is therefore read as a
+/// claim about a time, not as a number that decides the future: a time this far
+/// ahead of the local clock is clamped to it, so a peer can win a merge by being
+/// early by minutes, never by writing a time that has not happened.
+pub const MAX_CLOCK_SKEW: i64 = 300;
+
+pub(super) fn encode_comments(comments: &[Comment]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.raw(COMMENT_MAGIC);
+    writer.u8(COMMENT_VERSION);
+    writer.u32(crate::codec::record_count(comments.len()));
+    for comment in comments {
+        writer.u64(comment.id);
+        writer.text(&comment.branch);
+        writer.text(&comment.target);
+        writer.text(&comment.body);
+        writer.text(&comment.conclusion);
+        writer.text(&comment.resolved_by);
+        writer.u8(u8::from(comment.resolved));
+        writer.text(&comment.created_by);
+        writer.u64(comment.created_at as u64);
+        writer.u64(comment.updated_at as u64);
+        writer.u8(u8::from(comment.deleted));
+        writer.text(&comment.updated_by);
+    }
+    writer.finish()
+}
+
+pub(super) fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+    decode_comments_at(bytes, now())
+}
+
+/// [`decode_comments`] with the read clock named, so a test can read the same bytes at
+/// two different moments and see that what it gets back is the same comment
+/// ([`Comment::sanitized`]).
+pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
+    let mut reader = Reader::new(bytes);
+    if reader.bytes(4)? != COMMENT_MAGIC {
+        bail!("invalid comment store magic");
+    }
+    let version = reader.u8()?;
+    if !(OLDEST_COMMENT_VERSION..=COMMENT_VERSION).contains(&version) {
+        bail!(
+            "unsupported comment store version {version} (this build reads \
+             {OLDEST_COMMENT_VERSION} to {COMMENT_VERSION})"
+        );
+    }
+    // Smallest possible encoded comment: the fixed-size fields alone (id,
+    // resolved, both timestamps, deleted). The comment store file is local, but
+    // a damaged file must still fail the read instead of reserving memory for a
+    // count the remaining bytes cannot hold.
+    let count = reader.bounded_count(26)?;
+    let mut comments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = reader.u64()?;
+        let branch = if version >= 4 {
+            reader.text()?
+        } else {
+            String::new()
+        };
+        let target = reader.text()?;
+        let body = reader.text()?;
+        let conclusion = reader.text()?;
+        let resolved_by = reader.text()?;
+        let resolved = reader.u8()? != 0;
+        let created_by = reader.text()?;
+        let created_at = reader.u64()? as i64;
+        let updated_at = reader.u64()? as i64;
+        let deleted = version >= 5 && reader.u8()? != 0;
+        let updated_by = if version >= 6 {
+            reader.text()?
+        } else if deleted {
+            // The tombstone is the change, and a v5 record does not name the agent
+            // that cleared the comment.
+            String::new()
+        } else if resolved && !resolved_by.trim().is_empty() {
+            // A v5 record does not have an `updated_by` field, but a resolution
+            // *does* name its writer in `resolved_by`: a change was written by
+            // someone this record can answer for. Leaving it empty here lost the
+            // attribution for good, because the record is then re-encoded as v6
+            // where an empty `updated_by` means "nobody recorded it".
+            resolved_by.clone()
+        } else if updated_at != created_at {
+            // Some other change: a v5 record does not name its writer.
+            String::new()
+        } else {
+            created_by.clone()
+        };
+        comments.push(Comment {
+            id,
+            branch,
+            target,
+            body,
+            conclusion,
+            resolved_by,
+            resolved,
+            created_by,
+            created_at,
+            updated_at,
+            updated_by,
+            deleted,
+        });
+    }
+    reader.finish()?;
+    Ok(comments
+        .into_iter()
+        .map(|comment| comment.sanitized(read_at))
+        .collect())
+}
+
+/// A timestamp a comment claims, read as a claim about a time.
+///
+/// The value arrives from another end, so it is bounded before it becomes a
+/// judgement: a stamp before the epoch is read as the epoch, and a stamp ahead of this
+/// machine's clock by more than [`MAX_CLOCK_SKEW`] is read as that boundary. What is
+/// left is a time that could have happened - never one that wins every merge for ever
+/// ([`MAX_CLOCK_SKEW`]). Only what decides a merge is read this way (see
+/// [`Comment::sanitized`]).
+fn sane_stamp(stamp: i64, floor: i64, read_at: i64) -> i64 {
+    stamp.clamp(floor, read_at.saturating_add(MAX_CLOCK_SKEW))
+}
+
+impl Comment {
+    /// The record with the timestamp a merge reads bounded by what could have
+    /// happened ([`sane_stamp`]).
+    ///
+    /// `updated_at` is the merge's judgement - which copy of a comment was written
+    /// last - so it is the field that has to be bounded: a copy stamped `i64::MAX`
+    /// would otherwise win every merge for ever. It is floored at the creation, because
+    /// an update that predates the creation of the comment is read as the creation -
+    /// but only while the creation is itself a time that could have happened. A
+    /// creation beyond the ceiling is not, and it cannot be the floor either: flooring
+    /// at it would read every `updated_at` at the ceiling, so the field would stop
+    /// answering "which copy was written last" for that comment - a conclusion, a
+    /// `clear` or a `restore` written elsewhere could never win the merge again, and
+    /// writing the result back would not help, because every later read lifts it to
+    /// that read's ceiling again. The floor a creation beyond the ceiling can claim is
+    /// the epoch, the same floor every stamp has.
+    ///
+    /// `created_at` is *not* bounded by the read clock, because it is part of the
+    /// record's [`CommentIdentity`] - what makes two copies of one comment the same
+    /// comment - and an identity has to be decided by the bytes: clamping it to
+    /// `read_at + MAX_CLOCK_SKEW` gives each read of the same bytes a different value,
+    /// so a copy whose author's clock is ahead no longer pairs with the copy next to
+    /// it, and every merge adds a duplicate. Its epoch floor is kept: it is the same
+    /// answer for the same bytes, and a creation before the epoch is not a time.
+    pub(super) fn sanitized(mut self, read_at: i64) -> Comment {
+        self.created_at = self.created_at.max(0);
+        let ceiling = read_at.saturating_add(MAX_CLOCK_SKEW);
+        let floor = if self.created_at <= ceiling {
+            self.created_at
+        } else {
+            0
+        };
+        self.updated_at = sane_stamp(self.updated_at, floor, read_at);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::codec::Writer;
+    use crate::comment::fixtures::{comment, store};
+    use crate::comment::merge::{merge_comments, same_comment};
+    use crate::comment::now;
+
+    /// One record in the layout of `version`, so a test can read a store written by
+    /// another release.
+    fn encoded_store(version: u8) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.raw(COMMENT_MAGIC);
+        writer.u8(version);
+        writer.u32(1);
+        writer.u64(7);
+        if version >= 4 {
+            writer.text("main");
+        }
+        writer.text("technical/app");
+        writer.text("body");
+        writer.text("");
+        writer.text("");
+        writer.u8(0);
+        writer.text("reviewer");
+        writer.u64(10);
+        writer.u64(10);
+        if version >= 5 {
+            writer.u8(0);
+        }
+        if version >= 6 {
+            writer.text("reviewer");
+        }
+        writer.finish()
+    }
+
+    /// A record in the layout of `version`, resolved by `resolved_by`.
+    fn encoded_resolution(version: u8, resolved_by: &str) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.raw(COMMENT_MAGIC);
+        writer.u8(version);
+        writer.u32(1);
+        writer.u64(9);
+        if version >= 4 {
+            writer.text("main");
+        }
+        writer.text("technical/app");
+        writer.text("body");
+        writer.text("已处理");
+        writer.text(resolved_by);
+        writer.u8(1);
+        writer.text("reviewer");
+        writer.u64(10);
+        // `resolve` stamps the change after the state it replaces.
+        writer.u64(11);
+        if version >= 5 {
+            writer.u8(0);
+        }
+        if version >= 6 {
+            writer.text(resolved_by);
+        }
+        writer.finish()
+    }
+
+    /// A v5 record does not have an `updated_by` field, but a resolution names its
+    /// writer in `resolved_by`. Reading it as "nobody recorded it" lost the
+    /// attribution for good: the record is re-encoded as v6, where an empty
+    /// `updated_by` means exactly that.
+    #[test]
+    fn a_store_written_by_v5_names_the_agent_that_resolved_the_comment() {
+        let comments = decode_comments_at(&encoded_resolution(5, "agent"), 1000).unwrap();
+        assert!(comments[0].resolved);
+        assert_eq!(comments[0].resolved_by, "agent");
+        assert_eq!(comments[0].updated_by, "agent");
+
+        // v3/v4 carry no `deleted` flag and no resolution either; the same record
+        // read from the current layout keeps what it wrote.
+        let comments =
+            decode_comments_at(&encoded_resolution(COMMENT_VERSION, "agent"), 1000).unwrap();
+        assert_eq!(comments[0].updated_by, "agent");
+    }
+
+    /// A workspace, and therefore every clone, holds a store written by whichever
+    /// release wrote it last; reading it is the first thing `push` and `fetch` do.
+    /// The gate is a range from the oldest readable layout to the current one, so
+    /// raising `COMMENT_VERSION` keeps the versions that were readable before it -
+    /// a list of versions ("3 | 4 | COMMENT_VERSION") silently drops the release
+    /// between the last old layout and the new one.
+    #[test]
+    fn a_store_written_by_an_older_release_is_still_read() {
+        for version in OLDEST_COMMENT_VERSION..COMMENT_VERSION {
+            let comments =
+                decode_comments_at(&encoded_store(version), 1000).unwrap_or_else(|err| {
+                    panic!("a v{version} store became unreadable: {err:#}");
+                });
+            assert_eq!(comments.len(), 1, "v{version}");
+            let read = &comments[0];
+            assert_eq!(read.id, 7, "v{version}");
+            assert_eq!(read.branch, if version >= 4 { "main" } else { "" });
+            assert_eq!(read.created_at, 10);
+            assert_eq!(read.updated_at, 10);
+        }
+        // v5 wrote no `updated_by`: a comment nobody changed is read as its author's.
+        let v5 = decode_comments_at(&encoded_store(5), 1000).unwrap();
+        assert_eq!(v5[0].updated_by, "reviewer");
+
+        // The gate still refuses a layout this build does not know, in both
+        // directions, and names the range it reads.
+        for version in [OLDEST_COMMENT_VERSION - 1, COMMENT_VERSION + 1] {
+            let err = decode_comments_at(&encoded_store(version), 1000).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(&format!("version {version}"))
+                    && err.contains(&format!("{OLDEST_COMMENT_VERSION} to {COMMENT_VERSION}")),
+                "unexpected error for v{version}: {err}"
+            );
+        }
+    }
+
+    /// A stamp from another end is a claim about a time, not a number that wins for
+    /// ever: a copy stamped `i64::MAX` - a buggy clock, an old binary, a hand-made
+    /// payload - is read at the local clock plus [`MAX_CLOCK_SKEW`], so a later
+    /// write here can still be the newer one.
+    #[test]
+    fn an_impossible_stamp_cannot_win_every_merge() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(1, "shared", false);
+        store.save(std::slice::from_ref(&local)).unwrap();
+
+        let mut pinned = comment(1, "shared", true);
+        pinned.updated_at = i64::MAX;
+        store.merge(&encode_comments(&[pinned]), true).unwrap();
+        let after_pin = store.load().unwrap();
+        let pinned = after_pin.first().unwrap();
+        assert!(pinned.updated_at <= now() + MAX_CLOCK_SKEW);
+
+        // A write after that is newer, and the merge keeps it.
+        let resolved = store.resolve(1, "已修复", "developer").unwrap();
+        assert!(resolved.updated_at > pinned.updated_at);
+        let mut remote_older = comment(1, "shared", false);
+        remote_older.updated_at = pinned.updated_at;
+        store
+            .merge(&encode_comments(&[remote_older]), true)
+            .unwrap();
+        assert!(
+            store.load().unwrap()[0].resolved,
+            "a newer local write lost to a stamp written before it"
+        );
+    }
+
+    /// The creation stamp is part of what identifies a comment, so it cannot depend on
+    /// when the bytes were read: a copy whose author's clock is ahead would name a
+    /// different comment at every read, and a merge - which reads the two copies at two
+    /// different moments - would add another copy of it instead of pairing it.
+    #[test]
+    fn a_creation_stamp_from_a_clock_ahead_identifies_the_same_comment() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut ahead = comment(1, "shared", false);
+        ahead.created_at = now() + MAX_CLOCK_SKEW * 4;
+        ahead.updated_at = ahead.created_at;
+        let bytes = encode_comments(std::slice::from_ref(&ahead));
+
+        let read_now = decode_comments_at(&bytes, now()).unwrap();
+        let read_later = decode_comments_at(&bytes, now() + 600).unwrap();
+        assert_eq!(
+            read_now[0].created_at, ahead.created_at,
+            "decode rewrote the stamp it identifies the comment by"
+        );
+        assert!(
+            same_comment(&read_now[0], &read_later[0]),
+            "the same bytes named two comments: {:?} vs {:?}",
+            read_now[0],
+            read_later[0]
+        );
+
+        // The copy the later read named merges into the store as the comment it already
+        // holds. It is the creation stamp that pairs them: the copies' `updated_at` are
+        // bounded by what could have happened, which is a different number at each read.
+        store.merge(&bytes, true).unwrap();
+        store.merge(&encode_comments(&read_later), true).unwrap();
+        let comments = store.load().unwrap();
+        assert_eq!(
+            comments.len(),
+            1,
+            "a merge duplicated the comment: {comments:?}"
+        );
+    }
+
+    /// A creation stamp is kept as it came because it is the comment's identity, but it
+    /// cannot floor the state's stamp: a floor at the ceiling reads `updated_at` at
+    /// "now plus the skew" on every read, so the field says nothing about which copy was
+    /// written last and a state written later anywhere - a conclusion, a `clear`, a
+    /// `restore` - never wins a merge again. Reproduced against a real store, a copy
+    /// whose creation is far ahead is merged once (which normalises its `updated_at`),
+    /// and the state written next is the newer one.
+    #[test]
+    fn a_creation_beyond_the_read_clock_cannot_hold_the_state_forever() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let mut ahead = comment(1, "shared", false);
+        ahead.created_at = now() + MAX_CLOCK_SKEW * 100;
+        ahead.updated_at = ahead.created_at;
+        store
+            .merge(&encode_comments(std::slice::from_ref(&ahead)), true)
+            .unwrap();
+        let stored = fs::read(store.path()).unwrap();
+
+        let read_now = decode_comments_at(&stored, now()).unwrap();
+        let read_later = decode_comments_at(&stored, now() + MAX_CLOCK_SKEW).unwrap();
+        assert_eq!(
+            read_now[0].created_at, ahead.created_at,
+            "decode rewrote the stamp it identifies the comment by"
+        );
+        assert_eq!(
+            read_now[0].updated_at, read_later[0].updated_at,
+            "the state's stamp moved with the clock it was read at: {:?} vs {:?}",
+            read_now[0], read_later[0]
+        );
+
+        // A state written later on another end wins, as `next_stamp` makes it.
+        let mut elsewhere = read_later[0].clone();
+        elsewhere.resolved = true;
+        elsewhere.conclusion = "已修复".to_owned();
+        elsewhere.resolved_by = "agent".to_owned();
+        elsewhere.updated_at = read_later[0].updated_at + 1;
+        let (merged, _) = merge_comments(read_later, std::slice::from_ref(&elsewhere), true);
+        assert!(
+            merged[0].resolved,
+            "a state written later lost to a stamp pinned at the ceiling: {merged:?}"
+        );
+    }
+}
