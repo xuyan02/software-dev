@@ -1603,7 +1603,12 @@ impl Repository {
     }
 
     /// Point a ref at a commit. Used by the remote client.
+    ///
+    /// It takes `refs.lock`, so a ref this writes is one no other ref edit can interleave
+    /// with: a clone names the branches it adopted after their commits are here, and a
+    /// rebase moves the branch it rewrote, both through this entry.
     pub fn set_ref(&self, name: &str, hash: CommitHash) -> Result<()> {
+        let _lock = self.lock_refs()?;
         write_ref_file(&self.dir, name, hash)
     }
 
@@ -1619,6 +1624,9 @@ impl Repository {
         if !valid_ref_name(name) {
             bail!("refusing to delete ref {name}: not a ref path");
         }
+        // Under the same lock a ref is written under, so a delete cannot interleave with the
+        // comparison and write of a ref update.
+        let _lock = self.lock_refs()?;
         match fs::remove_file(self.dir.join(name)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -4097,6 +4105,11 @@ impl Repository {
 
     pub fn branch_create(&self, name: &str) -> Result<()> {
         validate_branch_name(name)?;
+        // The "does this branch exist" test and the write that answers it are one step, the
+        // way every other ref edit is ([`Self::update_ref_checked`]): without the lock two
+        // creators both pass the test and the second silently replaces the first, and no
+        // caller ever sees "branch already exists".
+        let _lock = self.lock_refs()?;
         let path = self.dir.join("refs/heads").join(name);
         if path.exists() {
             bail!("branch {name} already exists");
@@ -4114,6 +4127,10 @@ impl Repository {
         if self.current_branch()? == name {
             bail!("cannot delete the current branch");
         }
+        // Deleted under the same lock that writes a ref, so a delete cannot land between a
+        // push's comparison and its write, and a replay of a ref journal
+        // ([`Self::recover_ref_transaction`]) either sees the branch or does not.
+        let _lock = self.lock_refs()?;
         let path = self.dir.join("refs/heads").join(name);
         if !path.exists() {
             // Deleting an already-removed branch is idempotent: merge cleanup
@@ -4146,6 +4163,16 @@ impl Repository {
     /// still failed. `design.md` §13.2 documented `checkout --force` and there was no flag.
     pub fn checkout_with(&self, branch: &str, create: bool, force: bool) -> Result<()> {
         validate_branch_name(branch)?;
+        // A branch this checkout creates is created under `refs.lock`, and the lock is held
+        // until the branch (and the `HEAD` that names it) is written: the existence test and
+        // the write are one step, and a `HEAD` that names a branch nobody has is never
+        // published. A switch writes a branch that already exists, and a create of a branch
+        // that exists is refused by the test below.
+        let create_lock = if create {
+            Some(self.lock_refs()?)
+        } else {
+            None
+        };
         let path = self.dir.join("refs/heads").join(branch);
         let target = if create {
             if path.exists() {
@@ -4170,6 +4197,7 @@ impl Repository {
             // checkout only moves the name HEAD points at.
             write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
             write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))?;
+            drop(create_lock);
             return Ok(());
         }
         let head = self.head_snapshot()?;
@@ -4181,6 +4209,7 @@ impl Repository {
         }
         write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
         write_head_file(&self.dir, &format!("ref: refs/heads/{branch}\n"))?;
+        drop(create_lock);
         let snapshot = Snapshot::from_entries(commit.objects);
         self.write_snapshot(SnapshotName::Index, &snapshot)?;
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
@@ -8768,6 +8797,11 @@ impl Repository {
             objects: objects.entries().to_vec(),
         };
         let hash = self.commits.write(&commit)?;
+        // The branch moves under `refs.lock`, the same lock a push compares `expected` under:
+        // a commit that wrote its ref outside it could land between that comparison and its
+        // write, and the push would then publish the value it computed over the commit,
+        // silently dropping it.
+        let _lock = self.lock_refs()?;
         let branch = self.current_branch()?;
         self.write_ref(&format!("refs/heads/{branch}"), hash)?;
         Ok(hash)

@@ -364,20 +364,39 @@ impl Repository {
     ) -> Result<usize> {
         let technical = self.intern("technical")?;
         let root_list_qname = self.intern("technical/directory")?;
-        let mut positions = HashMap::new();
         let prefix = "technical/directory/";
-        for (qname, hash) in snapshot.entries().to_vec() {
-            let text = self.resolve(qname)?;
+        // Every directory entry is rebuilt below, so the old ones leave the table in one
+        // pass: `positions` is what each path keeps, and the table is rebuilt whole rather
+        // than by one `Snapshot::remove` per entry - each of those moves every entry behind
+        // it, which made dropping D directories cost D times the table.
+        let mut positions = HashMap::new();
+        let mut kept: Vec<(SymbolHash, ObjectHash)> = Vec::with_capacity(snapshot.entries().len());
+        for (qname, hash) in snapshot.entries() {
+            let text = self.resolve(*qname)?;
             if !text.starts_with(prefix) {
+                kept.push((*qname, *hash));
                 continue;
             }
-            if let Object::TechnicalDirectory(value) = self.read(hash)? {
+            if let Object::TechnicalDirectory(value) = self.read(*hash)? {
                 positions.insert(text[prefix.len()..].to_owned(), value.position);
             }
-            snapshot.remove(qname);
+        }
+
+        // Each directory names its own parent, so the children are grouped in one pass over
+        // the directories; asking every directory which of all the others names it as parent
+        // compared each pair, i.e. D`*`D `parent_path` calls for D directories.
+        let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        for path in dir_paths {
+            if let Some(parent) = parent_path(path) {
+                children_of.entry(parent).or_default().push(path.as_str());
+            }
         }
 
         let mut dir_hashes = HashMap::new();
+        // The entries this function publishes, collected and written into the table once: a
+        // `Snapshot::insert` per entry would be an insertion into the middle of the table for
+        // every directory and every child list.
+        let mut added: Vec<(SymbolHash, ObjectHash)> = Vec::with_capacity(dir_paths.len() * 2);
         for path in dir_paths {
             let qname = self.intern(&format!("technical/directory/{path}"))?;
             let parent = match parent_path(path) {
@@ -396,16 +415,20 @@ impl Repository {
                 position,
             });
             let hash = self.save_object(&object)?;
-            snapshot.insert(qname, hash);
+            added.push((qname, hash));
             dir_hashes.insert(path.clone(), (qname, hash));
         }
 
         for path in dir_paths {
-            let children = dir_paths
-                .iter()
-                .filter(|child| parent_path(child) == Some(path.as_str()))
-                .filter_map(|child| dir_hashes.get(child).map(|(_, hash)| *hash))
-                .collect::<Vec<_>>();
+            let children = children_of
+                .get(path.as_str())
+                .map(|children| {
+                    children
+                        .iter()
+                        .filter_map(|child| dir_hashes.get(*child).map(|(_, hash)| *hash))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             if children.is_empty() {
                 continue;
             }
@@ -418,13 +441,13 @@ impl Repository {
                 items: children,
             });
             let list_hash = self.save_object(&list)?;
-            snapshot.insert(list_qname, list_hash);
+            added.push((list_qname, list_hash));
             let mut directory = self.read(dir_hash)?;
             if let Object::TechnicalDirectory(value) = &mut directory {
                 value.children = list_hash;
             }
             let hash = self.save_object(&directory)?;
-            snapshot.insert(dir_qname, hash);
+            added.push((dir_qname, hash));
             dir_hashes.insert(path.clone(), (dir_qname, hash));
         }
 
@@ -440,15 +463,24 @@ impl Repository {
             items: roots,
         });
         let root_list_hash = self.save_object(&root_list)?;
-        snapshot.insert(root_list_qname, root_list_hash);
-        if let Some(root_hash) = snapshot.get(technical) {
+        added.push((root_list_qname, root_list_hash));
+        // The root is read out of the table without its rebuilt directory entries, because
+        // its own entry is replaced by the one added here.
+        if let Some(root_hash) = kept
+            .iter()
+            .find(|(qname, _)| *qname == technical)
+            .map(|(_, hash)| *hash)
+        {
             let mut root = self.read(root_hash)?;
             if let Object::TechnicalRoot(value) = &mut root {
                 value.directory = root_list_hash;
             }
             let hash = self.save_object(&root)?;
-            snapshot.insert(technical, hash);
+            added.push((technical, hash));
         }
+        // What this function rebuilt comes first so that it wins the dedup for a qname an old
+        // entry carries too (`technical` itself).
+        *snapshot = Snapshot::from_entries(added.into_iter().chain(kept).collect());
         Ok(dir_hashes.len())
     }
 
@@ -547,20 +579,45 @@ impl Repository {
         // the new path. Deleting only the file object left the rest behind: `find_by_qname`
         // still answered them, every listing carried them into every transfer, and `gc` keeps
         // them because the worktree snapshot is a root.
+        let renamed_from_paths = renames
+            .values()
+            .map(|old| format!("technical/file/{old}"))
+            .collect::<HashSet<_>>();
         let mut removed_files = Vec::new();
-        for (qname, hash) in snapshot.entries().to_vec() {
-            let Ok(Object::TechnicalFile(file)) = self.read(hash) else {
+        let mut dropped_items: HashSet<ObjectHash> = HashSet::new();
+        // One pass over the table, rebuilt once: a `Snapshot::remove` per removed file moves
+        // every entry behind it, so dropping R files used to cost R times the table.
+        let mut kept: Vec<(SymbolHash, ObjectHash)> = Vec::with_capacity(snapshot.entries().len());
+        for (qname, hash) in snapshot.entries() {
+            let Ok(Object::TechnicalFile(file)) = self.read(*hash) else {
+                kept.push((*qname, *hash));
                 continue;
             };
             let path = self.resolve(file.source.path)?;
-            if !tracked.contains(&path) {
-                file_list.items.retain(|item| *item != hash);
-                snapshot.remove(qname);
-                removed_files.push(self.resolve(file.qname)?);
+            let file_qname = self.resolve(file.qname)?;
+            if tracked.contains(&path) {
+                kept.push((*qname, *hash));
+            } else if renamed_from_paths.contains(&file_qname) {
+                // The path this file was renamed to is synced below and carries the old
+                // file's document entries with it, so the object stays here until that loop
+                // has read its `position` and named the move; deleting it now would make
+                // every rename a deletion of what the old path held.
+                kept.push((*qname, *hash));
+            } else {
+                dropped_items.insert(*hash);
+                removed_files.push(file_qname);
             }
         }
+        *snapshot = Snapshot::from_entries(kept);
+        file_list.items.retain(|item| !dropped_items.contains(item));
 
         let mut renamed_files = Vec::new();
+        // The file list is a set of hashes and `tracked` is a set of paths, so both sides are
+        // one difference: the hashes this sync replaces and the hashes it adds are collected
+        // and applied in one pass, instead of a `retain` and a `contains` over the whole list
+        // per file.
+        let mut replaced_items: HashSet<ObjectHash> = HashSet::new();
+        let mut new_items: Vec<ObjectHash> = Vec::with_capacity(tracked.len());
         let mut count = 0;
         for path in &tracked {
             let qname_text = format!("technical/file/{path}");
@@ -574,14 +631,15 @@ impl Repository {
             if position.is_zero()
                 && let Some(old_path) = renamed_from
             {
-                let old_qname = self.intern(&format!("technical/file/{old_path}"))?;
+                let old_qname_text = format!("technical/file/{old_path}");
+                let old_qname = self.intern(&old_qname_text)?;
                 if let Some(old_hash) = snapshot.get(old_qname)
                     && let Object::TechnicalFile(old) = self.read(old_hash)?
                 {
                     position = old.position;
-                    file_list.items.retain(|item| *item != old_hash);
+                    replaced_items.insert(old_hash);
                     snapshot.remove(old_qname);
-                    renamed_files.push((format!("technical/file/{old_path}"), qname_text.clone()));
+                    renamed_files.push((old_qname_text, qname_text.clone()));
                 }
             }
             let file = Object::TechnicalFile(TechnicalFile {
@@ -593,14 +651,23 @@ impl Repository {
                 position,
             });
             let hash = self.save_object(&file)?;
-            if let Some(old) = snapshot.get(qname) {
-                file_list.items.retain(|item| *item != old);
+            if let Some(old) = snapshot.get(qname)
+                && old != hash
+            {
+                replaced_items.insert(old);
             }
-            if !file_list.items.contains(&hash) {
-                file_list.items.push(hash);
-            }
+            new_items.push(hash);
             snapshot.insert(qname, hash);
             count += 1;
+        }
+        file_list
+            .items
+            .retain(|item| !replaced_items.contains(item));
+        let mut listed: HashSet<ObjectHash> = file_list.items.iter().copied().collect();
+        for hash in new_items {
+            if listed.insert(hash) {
+                file_list.items.push(hash);
+            }
         }
         self.retarget_file_objects(&mut snapshot, &removed_files, &renamed_files)?;
         let files_hash = self.save_object(&Object::ObjectList(file_list))?;
@@ -639,37 +706,60 @@ impl Repository {
         removed: &[String],
         renamed: &[(String, String)],
     ) -> Result<()> {
-        let mut moves = Vec::new();
-        for (qname, hash) in snapshot.entries().to_vec() {
-            let text = self.resolve(qname)?;
+        // Both lists hold whole qnames, and what they cover is what hangs below them
+        // (`<qname>/...`), so a match is always on a `/` boundary of the entry's name: each
+        // name is compared against the boundary prefixes it has, once, instead of against
+        // every removed and renamed file. `{from}/` - the string the old test formatted for
+        // every comparison - is not built at all.
+        let removed_names: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        let renamed_from: HashMap<&str, &str> = renamed
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        let mut moves: Vec<(SymbolHash, Option<String>, ObjectHash)> = Vec::new();
+        let mut kept: Vec<(SymbolHash, ObjectHash)> = Vec::with_capacity(snapshot.entries().len());
+        for (qname, hash) in snapshot.entries() {
+            let text = self.resolve(*qname)?;
             // The file object itself is the caller's: it is removed from the file list, or
             // re-created for the new path, in `source_sync`.
-            if let Some((from, to)) = renamed
-                .iter()
-                .find(|(from, _)| text.strip_prefix(from.as_str()).is_some())
-            {
-                let rest = &text[from.len()..];
-                if rest.is_empty() {
-                    continue;
+            if renamed_from.contains_key(text.as_str()) {
+                kept.push((*qname, *hash));
+                continue;
+            }
+            let mut target: Option<String> = None;
+            let mut removed_here = removed_names.contains(text.as_str());
+            for (index, _) in text.match_indices('/') {
+                let prefix = &text[..index];
+                if target.is_none()
+                    && let Some(to) = renamed_from.get(prefix)
+                {
+                    target = Some(format!("{to}{}", &text[index..]));
                 }
-                moves.push((qname, Some(format!("{to}{rest}")), hash));
-            } else if removed
-                .iter()
-                .any(|from| text == *from || text.starts_with(&format!("{from}/")))
-            {
-                moves.push((qname, None, hash));
+                if !removed_here && removed_names.contains(prefix) {
+                    removed_here = true;
+                }
+            }
+            match target {
+                Some(target) => moves.push((*qname, Some(target), *hash)),
+                None if removed_here => moves.push((*qname, None, *hash)),
+                None => kept.push((*qname, *hash)),
             }
         }
-        for (qname, target, hash) in moves {
-            snapshot.remove(qname);
+        // Applied in one rebuild: the moved entries leave the table once and the objects they
+        // are re-published as are added once, instead of a `Snapshot::remove` and a
+        // `Snapshot::insert` - each a move of the whole table - per moved entry.
+        let mut added: Vec<(SymbolHash, ObjectHash)> = Vec::with_capacity(moves.len());
+        for (_, target, hash) in moves {
             let Some(target) = target else {
                 continue;
             };
             let mut object = self.read(hash)?;
-            object.set_qname(self.intern(&target)?);
+            let qname = self.intern(&target)?;
+            object.set_qname(qname);
             let saved = self.save_object(&object)?;
-            snapshot.insert(self.intern(&target)?, saved);
+            added.push((qname, saved));
         }
+        *snapshot = Snapshot::from_entries(added.into_iter().chain(kept).collect());
         Ok(())
     }
 

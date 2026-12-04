@@ -645,6 +645,11 @@ pub struct IssueListQuery {
     pub text: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
+    /// How many issues to return. Defaults to `DEFAULT_ISSUE_LIST_LIMIT` and is capped at
+    /// `MAX_ISSUE_LIST_LIMIT` (`routes`): an unbounded list is one response sized by the
+    /// project's whole history.
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// HTML form submission for creating an issue from the web console.

@@ -2849,11 +2849,16 @@ pub async fn get_issue(
     Ok(Json(state.issues.get(session.project.id, id).await?))
 }
 
+/// How many issues `GET /api/v1/issues` returns when the caller does not ask for a size.
+pub const DEFAULT_ISSUE_LIST_LIMIT: u32 = 50;
+/// The most issues `GET /api/v1/issues` returns however large a `limit` it is asked for.
+pub const MAX_ISSUE_LIST_LIMIT: u32 = 200;
+
 pub async fn list_issues(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<IssueListQuery>,
-) -> Result<Json<Vec<foundry_domain::Issue>>, ApiError> {
+) -> Result<Response, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
     // `?project=<id>` used to be parsed and then never read: every request answered with
     // the session project's issues, so a caller that asked for another project either got
@@ -2873,7 +2878,7 @@ pub async fn list_issues(
         }
         None => session.project.id,
     };
-    let issues = state
+    let mut issues = state
         .issues
         .list(
             project_id,
@@ -2886,7 +2891,24 @@ pub async fn list_issues(
             },
         )
         .await?;
-    Ok(Json(issues))
+    // The listing is bounded the way the MCP tool's `list_issues` is: the port answers with
+    // every issue the filter matches, so without a bound one request is sized by the project's
+    // whole history. `x-foundry-truncated` says the answer is a prefix, so a caller can tell
+    // "these are all of them" from "there are more" inside the same response shape.
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ISSUE_LIST_LIMIT)
+        .clamp(1, MAX_ISSUE_LIST_LIMIT) as usize;
+    let truncated = issues.len() > limit;
+    issues.truncate(limit);
+    let mut response = Json(issues).into_response();
+    if truncated {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-foundry-truncated"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    Ok(response)
 }
 
 pub async fn comment_issue(
