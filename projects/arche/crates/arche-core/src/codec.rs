@@ -41,7 +41,7 @@ impl Writer {
     }
 
     pub fn hash_list(&mut self, values: &[ObjectHash]) {
-        self.u32(values.len() as u32);
+        self.u32(record_count(values.len()));
         for value in values {
             self.hash(value.0);
         }
@@ -52,12 +52,12 @@ impl Writer {
     }
 
     pub fn text(&mut self, value: &str) {
-        self.u32(value.len() as u32);
+        self.u32(record_count(value.len()));
         self.bytes.extend_from_slice(value.as_bytes());
     }
 
     pub fn symbol_list(&mut self, values: &[SymbolHash]) {
-        self.u32(values.len() as u32);
+        self.u32(record_count(values.len()));
         for value in values {
             self.symbol(*value);
         }
@@ -120,23 +120,11 @@ impl<'a> Reader<'a> {
         Ok(ObjectHash(self.hash()?))
     }
 
-    /// Element count of a list, validated against the bytes that are left.
-    ///
-    /// Record contents reach the repository from other repositories, so a count
-    /// is never trusted as a capacity: `count` elements of `element_len` bytes
-    /// each have to fit in what remains of the record. A corrupted or hostile
-    /// count therefore fails the read instead of reserving memory for elements
-    /// that cannot exist.
+    /// Element count of a list, validated against the bytes that are left by
+    /// [`checked_count`].
     pub fn bounded_count(&mut self, element_len: usize) -> Result<usize> {
-        let count = self.u32()? as usize;
-        let capacity = self.remaining() / element_len.max(1);
-        if count > capacity {
-            bail!(
-                "list length {count} exceeds the {} bytes that are left",
-                self.remaining()
-            );
-        }
-        Ok(count)
+        let count = self.u32()?;
+        checked_count(count, element_len, self.remaining())
     }
 
     pub fn hash_list(&mut self) -> Result<Vec<ObjectHash>> {
@@ -182,6 +170,34 @@ impl<'a> Reader<'a> {
         self.position = end;
         Ok(bytes)
     }
+}
+
+/// The element count a record writes for `len` elements or bytes.
+///
+/// A count is written in 32 bits, and the read side refuses a count larger than the
+/// bytes that are left ([`checked_count`]). A length that does not fit in a count
+/// therefore cannot be written as one: it would store a record whose count says less
+/// than its contents, which no reader can decode, so it fails here instead of being
+/// written as a number that truncates the value.
+pub(crate) fn record_count(len: usize) -> u32 {
+    u32::try_from(len).expect("a record holds fewer than 2^32 elements")
+}
+
+/// Element count of a list, validated against the bytes that are left.
+///
+/// Record contents reach the repository from other repositories, so a count is never
+/// trusted as a capacity: `count` elements of `element_len` bytes each have to fit in
+/// what remains of the record. A corrupted or hostile count therefore fails the read
+/// instead of reserving memory for elements that cannot exist. This is the one answer
+/// both record readers use ([`Reader::bounded_count`] and
+/// [`crate::data::InputObject::bounded_count`]).
+pub(crate) fn checked_count(count: u32, element_len: usize, remaining: usize) -> Result<usize> {
+    let count = count as usize;
+    let capacity = remaining / element_len.max(1);
+    if count > capacity {
+        bail!("list length {count} exceeds the {remaining} bytes that are left");
+    }
+    Ok(count)
 }
 
 #[cfg(test)]

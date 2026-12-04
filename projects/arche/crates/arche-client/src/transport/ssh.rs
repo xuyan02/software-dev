@@ -472,7 +472,7 @@ use crate::transport::MAX_LISTING_BODY;
 use crate::transport::MAX_RESPONSE_BODY;
 use crate::transport::RecordListing;
 use crate::transport::Transport;
-use crate::transport::http::listed_refs;
+use crate::transport::listed_refs;
 /// Read the body declared by an `OK <len>` line.
 ///
 /// `declared` is the other end's number, so it is bounded before it is turned

@@ -1945,7 +1945,6 @@ impl Repository {
     }
 
     fn save_object(&self, object: &Object) -> Result<ObjectHash> {
-        let mut object = object.clone();
         object.save(self)
     }
 

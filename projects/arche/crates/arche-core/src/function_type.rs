@@ -1,6 +1,9 @@
 //! Requirement-function types.
 //!
-//! Storage stays numeric (`u8`); the command line and UI expose names.
+//! Storage stays numeric (`u8`); the command line and UI expose names. The rule that
+//! reads and prints one is [`crate::levels::Levels`], shared with the other tables.
+
+use crate::levels::Levels;
 
 pub const FUNCTION_TYPES: &[(&str, &str, u8)] = &[
     ("operation", "操作", 1),
@@ -9,41 +12,24 @@ pub const FUNCTION_TYPES: &[(&str, &str, u8)] = &[
     ("notification", "通知", 4),
 ];
 
-/// Parse a function type name or the legacy number (`1..=4`).
+/// This table as the shared level rule: the accepted range is the table's, not `1..=4`.
+pub(crate) const FUNCTION_TYPE: Levels = Levels(FUNCTION_TYPES);
+
+/// Parse a function type name or the legacy number, which is accepted only while this
+/// table holds it.
 pub fn parse_function_type(text: &str) -> Option<u8> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    for (slug, label, value) in FUNCTION_TYPES {
-        if text.eq_ignore_ascii_case(slug) || text == *label {
-            return Some(*value);
-        }
-    }
-    text.parse::<u8>()
-        .ok()
-        .filter(|value| (1..=4).contains(value))
+    FUNCTION_TYPE.parse(text)
 }
 
 pub fn function_type_slug(value: u8) -> Option<&'static str> {
-    FUNCTION_TYPES
-        .iter()
-        .find(|(_, _, level)| *level == value)
-        .map(|(slug, _, _)| *slug)
+    FUNCTION_TYPE.slug(value)
 }
 
 pub fn function_type_label(value: u8) -> Option<&'static str> {
-    FUNCTION_TYPES
-        .iter()
-        .find(|(_, _, level)| *level == value)
-        .map(|(_, label, _)| *label)
+    FUNCTION_TYPE.label(value)
 }
 
 /// Human-readable text, for example `操作（operation）`.
 pub fn function_type_display(value: u8) -> String {
-    match (function_type_label(value), function_type_slug(value)) {
-        (Some(label), Some(slug)) => format!("{label}（{slug}）"),
-        _ if value == 0 => "未标定".to_string(),
-        _ => value.to_string(),
-    }
+    FUNCTION_TYPE.display(value)
 }

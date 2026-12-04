@@ -670,7 +670,7 @@ fn encode_comments(comments: &[Comment]) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.raw(COMMENT_MAGIC);
     writer.u8(COMMENT_VERSION);
-    writer.u32(comments.len() as u32);
+    writer.u32(crate::codec::record_count(comments.len()));
     for comment in comments {
         writer.u64(comment.id);
         writer.text(&comment.branch);

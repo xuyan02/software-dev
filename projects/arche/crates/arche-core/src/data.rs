@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
 use crate::object::ObjectKind;
@@ -40,21 +40,14 @@ pub trait InputObject {
 
     /// Element count of a list, validated against the bytes that are left.
     ///
-    /// Records reach the repository from other repositories, so a count is
-    /// never trusted as a capacity: `count` elements of `element_len` bytes
-    /// each have to fit in what remains of the record. A corrupted or hostile
-    /// count therefore fails the read instead of reserving memory for elements
-    /// that cannot exist.
+    /// Records reach the repository from other repositories, so a count is never
+    /// trusted as a capacity. The rule is [`crate::codec::checked_count`], the same
+    /// one a loose record read by a [`crate::codec::Reader`] goes through: two
+    /// answers for one trust boundary would let a hardening of one path miss the
+    /// other.
     fn bounded_count(&mut self, element_len: usize) -> Result<usize> {
-        let count = self.u32()? as usize;
-        let capacity = self.remaining() / element_len.max(1);
-        if count > capacity {
-            bail!(
-                "list length {count} exceeds the {} bytes that are left",
-                self.remaining()
-            );
-        }
-        Ok(count)
+        let count = self.u32()?;
+        crate::codec::checked_count(count, element_len, self.remaining())
     }
 
     fn source_path(&mut self) -> Result<SourcePath> {

@@ -12,9 +12,9 @@ use std::collections::{HashSet, VecDeque};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use arche_core::CommitHash;
-use arche_core::protocol::{encode_query_value, valid_record_path};
+use arche_core::protocol::{encode_query_value, valid_record_path, validate_branch_name};
 
 pub(crate) mod http;
 pub(crate) mod ssh;
@@ -233,6 +233,41 @@ pub(crate) fn next_listing_cursor(
         );
     }
     Ok(Some(cursor))
+}
+
+/// One `name<TAB>hash` line of a ref listing.
+///
+/// The name is a branch name this end turns into a ref path -
+/// `refs/remotes/origin/{name}`, and `refs/heads/{name}` for a clone - so it is
+/// checked here, where the other end's text stops being text. `Path::join` keeps
+/// `..`, so a listing line naming `../../../HEAD` would otherwise be written as
+/// `.arche/HEAD` instead of a remote-tracking ref.
+fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
+    validate_branch_name(branch)
+        .with_context(|| format!("remote listed an invalid branch name {branch}"))?;
+    Ok((branch.to_owned(), CommitHash::from_hex(hash)?))
+}
+
+/// Parse the `name<TAB>hash` lines of a ref listing.
+///
+/// A ref listing is a listing like the record one: the lines come from the other
+/// end, so one line may not be longer than [`MAX_LISTED_NAME`] and the listing as a
+/// whole is bounded by the body it arrives in ([`MAX_LISTING_BODY`]). Both transports
+/// answer with the same lines, so the rule lives here and not in either encoding.
+pub(crate) fn listed_refs<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<(String, CommitHash)>> {
+    let mut refs = Vec::new();
+    for line in lines {
+        if line.len() > MAX_LISTED_NAME {
+            bail!("remote listed a branch name longer than {MAX_LISTED_NAME} bytes");
+        }
+        let Some((branch, hash)) = line.split_once('\t') else {
+            continue;
+        };
+        refs.push(remote_ref(branch, hash)?);
+    }
+    Ok(refs)
 }
 
 /// The tip a ref listing names for `branch`, or `None` when it does not name the

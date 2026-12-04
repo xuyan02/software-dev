@@ -16,7 +16,12 @@ pub trait ObjectCodec: Sized {
     fn load_into(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()>;
 
     /// Write the object and return its object hash.
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32>;
+    ///
+    /// Writing does not change the object: the fields a record holds are the fields the
+    /// object has, and a value the format does not store (an empty supporter list entry,
+    /// say) is left out of what is written rather than kept out of the object. That is
+    /// what lets [`Object::symbols`] read a record out of an object it may not change.
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32>;
 }
 
 struct ObjectHasher {
@@ -51,19 +56,19 @@ impl ObjectHasher {
     }
 
     fn text(&mut self, value: &str) {
-        self.u32(value.len() as u32);
+        self.u32(crate::codec::record_count(value.len()));
         self.hasher.update(value.as_bytes());
     }
 
     fn symbols(&mut self, values: &[SymbolHash]) {
-        self.u32(values.len() as u32);
+        self.u32(crate::codec::record_count(values.len()));
         for value in values {
             self.symbol(*value);
         }
     }
 
     fn objects(&mut self, values: &[ObjectHash]) {
-        self.u32(values.len() as u32);
+        self.u32(crate::codec::record_count(values.len()));
         for value in values {
             self.hash(value.0);
         }
@@ -80,7 +85,7 @@ impl ObjectHasher {
     }
 
     fn texts(&mut self, values: &[String]) {
-        self.u32(values.len() as u32);
+        self.u32(crate::codec::record_count(values.len()));
         for value in values {
             self.text(value);
         }
@@ -91,7 +96,7 @@ impl ObjectHasher {
     }
 
     fn topics(&mut self, value: &TopicList) {
-        self.u32(value.items().len() as u32);
+        self.u32(crate::codec::record_count(value.items().len()));
         for topic in value.items() {
             self.text(topic.title());
             self.paragraphs(topic.body());
@@ -112,7 +117,7 @@ fn write_paragraphs(output: &mut dyn OutputObject, value: &ParagraphList) {
 }
 
 fn write_topics(output: &mut dyn OutputObject, value: &TopicList) {
-    output.u32(value.items().len() as u32);
+    output.u32(crate::codec::record_count(value.items().len()));
     for topic in value.items() {
         output.text(topic.title());
         write_paragraphs(output, topic.body());
@@ -450,7 +455,7 @@ impl Object {
         }
     }
 
-    pub fn save(&mut self, store: &dyn Store) -> Result<ObjectHash> {
+    pub fn save(&self, store: &dyn Store) -> Result<ObjectHash> {
         let mut output = store.create_object(object_version(self.kind()), self.kind())?;
         let hash = ObjectHash(self.write(output.as_mut())?);
         output.commit(hash)?;
@@ -463,7 +468,7 @@ impl Object {
     /// [`Self::save`] is this plus a store to publish into. A caller that wants
     /// what the record holds without storing it - the collection pass reading out
     /// the symbol fields - brings an output of its own.
-    pub fn write(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    pub fn write(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         Ok(match self {
             Self::TechnicalRoot(value) => value.save(output)?,
             Self::RequirementRoot(value) => value.save(output)?,
@@ -526,9 +531,11 @@ impl Object {
     /// format. A symbol no record names cannot be reached from the object graph,
     /// which is what [`crate::Repository::gc`] collects.
     pub fn symbols(&self) -> Result<Vec<SymbolHash>> {
+        // Read out of a record written by this object, not a copy of it: writing takes
+        // `&self`, so collecting symbols costs the fields a sink keeps and not a deep copy
+        // of every field the object has (a document image's bytes among them).
         let mut sink = SymbolSink::new(self.kind());
-        let mut copy = self.clone();
-        copy.write(&mut sink)?;
+        self.write(&mut sink)?;
         Ok(sink.into_symbols())
     }
 
@@ -602,7 +609,7 @@ impl ObjectCodec for TechnicalRoot {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -648,7 +655,7 @@ impl ObjectCodec for RequirementRoot {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -691,7 +698,7 @@ impl ObjectCodec for ConceptDirectory {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -732,7 +739,7 @@ impl ObjectCodec for TechnicalSystem {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 2 {
             bail!("TechnicalSystem v{version} is read-only; save it as v2");
@@ -842,7 +849,7 @@ impl ObjectCodec for TechnicalModule {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 2 {
             bail!("TechnicalModule v{version} is read-only; save it as v2");
@@ -944,7 +951,7 @@ impl ObjectCodec for Root {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1000,7 +1007,7 @@ impl ObjectCodec for ProjectRoot {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1037,7 +1044,7 @@ impl ObjectCodec for ProjectDocument {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1074,7 +1081,7 @@ impl ObjectCodec for ObjectList {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1111,7 +1118,7 @@ impl ObjectCodec for DocumentText {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1148,7 +1155,7 @@ impl ObjectCodec for DocumentList {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1185,7 +1192,7 @@ impl ObjectCodec for DocumentParagraphList {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1222,7 +1229,7 @@ impl ObjectCodec for DocumentTopic {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1262,7 +1269,7 @@ impl ObjectCodec for DocumentCode {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1302,7 +1309,7 @@ impl ObjectCodec for DocumentMermaid {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1339,7 +1346,7 @@ impl ObjectCodec for DocumentHtml {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1376,7 +1383,7 @@ impl ObjectCodec for DocumentImage {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         // The payload is encoded once: the name is computed over the same bytes the record
         // carries, and an image is the largest field any record has, so encoding twice means
         // two copies of it and two places that decide how it is written.
@@ -1436,7 +1443,7 @@ impl ObjectCodec for Concept {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 2 {
             bail!("Concept v{version} is read-only; save it as v2");
@@ -1490,7 +1497,7 @@ impl ObjectCodec for RequirementUser {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 3 {
             bail!("RequirementUser v{version} is read-only; save it as v3");
@@ -1571,8 +1578,16 @@ impl ObjectCodec for RequirementStory {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        self.supporters.retain(|user| *user != self.protagonist);
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        // The protagonist is not one of their own supporters, and the record does not name
+        // them as one: filtered here, on the way out, so writing does not have to change the
+        // object (and [`Object::symbols`] does not have to copy it to write a record).
+        let supporters: Vec<SymbolHash> = self
+            .supporters
+            .iter()
+            .copied()
+            .filter(|user| *user != self.protagonist)
+            .collect();
         let version = output.version();
         if version < 4 {
             bail!("RequirementStory v{version} is read-only; save it as v4");
@@ -1585,7 +1600,7 @@ impl ObjectCodec for RequirementStory {
         output.u8(self.frequency);
         output.object(self.narrative);
         write_texts(output, &self.requirement);
-        output.symbols(&self.supporters);
+        output.symbols(&supporters);
         output.symbols(&self.functions);
         output.symbol(self.protagonist);
         output.text(&self.display_name);
@@ -1688,7 +1703,7 @@ impl ObjectCodec for RequirementSystem {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 3 {
             bail!("RequirementSystem v{version} is read-only; save it as v3");
@@ -1770,7 +1785,7 @@ impl ObjectCodec for RequirementModule {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 2 {
             bail!("RequirementModule v{version} is read-only; save it as v2");
@@ -1836,7 +1851,7 @@ impl ObjectCodec for RequirementFunction {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let version = output.version();
         if version < 7 {
             bail!("RequirementFunction v{version} is read-only; save it as v7");
@@ -2015,7 +2030,7 @@ impl ObjectCodec for TechnicalDirectory {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2058,7 +2073,7 @@ impl ObjectCodec for TechnicalFile {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2101,7 +2116,7 @@ impl ObjectCodec for TechnicalLayer {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2144,7 +2159,7 @@ impl ObjectCodec for TechnicalNamespace {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2193,7 +2208,7 @@ impl ObjectCodec for TechnicalClass {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalClass v{} is read-only; save it as v2",
@@ -2320,7 +2335,7 @@ impl ObjectCodec for TechnicalStruct {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalStruct v{} is read-only; save it as v2",
@@ -2397,7 +2412,7 @@ impl ObjectCodec for TechnicalEnum {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2452,7 +2467,7 @@ impl ObjectCodec for TechnicalInterface {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalInterface v{} is read-only; save it as v2",
@@ -2547,7 +2562,7 @@ impl ObjectCodec for TechnicalMethod {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalMethod v{} is read-only; save it as v2",
@@ -2631,7 +2646,7 @@ impl ObjectCodec for TechnicalFunction {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalFunction v{} is read-only; save it as v2",
@@ -2712,7 +2727,7 @@ impl ObjectCodec for TechnicalMixin {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 2 {
             bail!(
                 "TechnicalMixin v{} is read-only; save it as v2",
@@ -2822,7 +2837,7 @@ impl ObjectCodec for TechnicalPart {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2874,7 +2889,7 @@ impl ObjectCodec for TechnicalVariable {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2917,7 +2932,7 @@ impl ObjectCodec for TechnicalConstant {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2960,7 +2975,7 @@ impl ObjectCodec for TechnicalMember {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3009,7 +3024,7 @@ impl ObjectCodec for TechnicalProperty {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3055,7 +3070,7 @@ impl ObjectCodec for TechnicalEnumValue {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3095,7 +3110,7 @@ impl ObjectCodec for TechnicalArgument {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3138,7 +3153,7 @@ impl ObjectCodec for TechnicalReturnValue {
         }
     }
 
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3185,7 +3200,7 @@ impl ObjectCodec for InteractionRoot {
         self.flow = input.object()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3221,7 +3236,7 @@ impl ObjectCodec for InteractionSystemRoot {
         self.systems = input.objects()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3256,7 +3271,7 @@ impl ObjectCodec for InteractionFlowRoot {
         self.flows = input.objects()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3293,7 +3308,7 @@ impl ObjectCodec for InteractionFlowDirectory {
         self.flows = input.objects()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3329,7 +3344,7 @@ impl ObjectCodec for InteractionSystem {
         self.entry = input.symbol()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3356,7 +3371,7 @@ impl InteractionSystem {
 }
 
 fn write_texts(output: &mut dyn OutputObject, values: &[String]) {
-    output.u32(values.len() as u32);
+    output.u32(crate::codec::record_count(values.len()));
     for value in values {
         output.text(value);
     }
@@ -3375,7 +3390,7 @@ fn read_texts(input: &mut dyn InputObject) -> Result<Vec<String>> {
 }
 
 fn hash_texts(object: &mut ObjectHasher, values: &[String]) {
-    object.u32(values.len() as u32);
+    object.u32(crate::codec::record_count(values.len()));
     for value in values {
         object.text(value);
     }
@@ -3405,7 +3420,7 @@ impl ObjectCodec for InteractionElement {
         self.data = InteractionElementData::from_json(kind, &input.text()?)?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         if output.version() < 3 {
             bail!(
                 "InteractionElement v{} is read-only; save it as v3",
@@ -3458,7 +3473,7 @@ impl ObjectCodec for InteractionFlow {
         self.description = input.text()?;
         Ok(())
     }
-    fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
+    fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -4034,7 +4049,7 @@ mod tests {
             }),
         ];
 
-        for mut object in objects {
+        for object in objects {
             let hash = object.save(&repo).unwrap();
             let loaded = Object::load(&repo, hash).unwrap();
             assert_eq!(
@@ -4053,7 +4068,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
         let parent = SymbolHash::of("concept/domain/agent");
-        let mut text = Object::new_document_text(
+        let text = Object::new_document_text(
             &repo,
             "concept/domain/agent",
             None,
@@ -4062,7 +4077,7 @@ mod tests {
         .unwrap();
         let text_hash = text.save(&repo).unwrap();
         let list_qname = repo.intern("concept/domain/agent/explanation").unwrap();
-        let mut list = Object::new_document_paragraph_list(
+        let list = Object::new_document_paragraph_list(
             list_qname,
             SymbolHash::of("explanation"),
             parent,
@@ -4106,11 +4121,11 @@ mod tests {
         let repo = Repository::init(temp.path()).unwrap();
         let qname = SymbolHash::of("technical/app");
 
-        let mut text =
+        let text =
             Object::new_document_text(&repo, "technical/app", None, "承担交付职责。".to_owned())
                 .unwrap();
         let text_hash = text.save(&repo).unwrap();
-        let mut responsibilities = Object::DocumentList(DocumentList {
+        let responsibilities = Object::DocumentList(DocumentList {
             qname: repo.intern("technical/app/responsibilities").unwrap(),
             name: SymbolHash::of("responsibilities"),
             parent: qname,
@@ -4118,7 +4133,7 @@ mod tests {
         });
         let responsibilities_hash = responsibilities.save(&repo).unwrap();
 
-        let mut paragraph = Object::new_document_text(
+        let paragraph = Object::new_document_text(
             &repo,
             "technical/app/usage/topic",
             None,
@@ -4127,14 +4142,14 @@ mod tests {
         .unwrap();
         let paragraph_hash = paragraph.save(&repo).unwrap();
         let topic_qname = repo.intern("technical/app/usage/topic").unwrap();
-        let mut body = Object::DocumentParagraphList(DocumentParagraphList {
+        let body = Object::DocumentParagraphList(DocumentParagraphList {
             qname: repo.intern("technical/app/usage/topic/body").unwrap(),
             name: SymbolHash::of("body"),
             parent: topic_qname,
             items: vec![paragraph_hash],
         });
         let body_hash = body.save(&repo).unwrap();
-        let mut topic = Object::DocumentTopic(DocumentTopic {
+        let topic = Object::DocumentTopic(DocumentTopic {
             qname: topic_qname,
             name: SymbolHash::of("topic"),
             parent: repo.intern("technical/app/usage").unwrap(),
@@ -4142,7 +4157,7 @@ mod tests {
             body: body_hash,
         });
         let topic_hash = topic.save(&repo).unwrap();
-        let mut usage = Object::DocumentParagraphList(DocumentParagraphList {
+        let usage = Object::DocumentParagraphList(DocumentParagraphList {
             qname: repo.intern("technical/app/usage").unwrap(),
             name: SymbolHash::of("usage"),
             parent: qname,

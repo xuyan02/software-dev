@@ -61,7 +61,7 @@ impl Commit {
         writer.text(&self.message);
         writer.text(&self.author);
         writer.u64(self.timestamp as u64);
-        writer.u32(self.objects.len() as u32);
+        writer.u32(crate::codec::record_count(self.objects.len()));
         for (qname, object) in &self.objects {
             writer.symbol(*qname);
             writer.hash(object.0);

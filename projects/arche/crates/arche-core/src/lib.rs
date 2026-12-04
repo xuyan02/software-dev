@@ -6,6 +6,7 @@ pub mod data;
 pub mod frequency;
 pub mod function_type;
 pub mod hash;
+mod levels;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 pub(crate) mod lifecycle_tests;

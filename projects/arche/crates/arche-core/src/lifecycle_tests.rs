@@ -904,3 +904,71 @@ fn a_take_says_whether_it_met_a_holder_or_a_name_that_could_not_be_asked_about()
         "a marker that could not be asked about was reported as another clone's"
     );
 }
+
+/// A `.arche` that names a directory rather than being one is not a claim, and filling it
+/// would write into whatever it names: `create_dir` answers `AlreadyExists` for a link to a
+/// directory, so the question a claim asks about the name is the only place the difference
+/// can be read ([`crate::lifecycle::claim::is_claim`]). The directory the link names is
+/// outside the root this initialisation was pointed at, and a build that filled it would
+/// rename over its names, publish a repository there, and collect - from a root it does not
+/// belong to - whatever that `gc` decided the repository no longer names.
+#[test]
+fn a_claim_does_not_fill_a_directory_its_name_is_a_link_to() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.txt"), b"somebody else's work").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join(ARCHE_DIR)).unwrap();
+
+    assert_eq!(
+        occupancy(&root.join(ARCHE_DIR)),
+        Occupancy::Damaged,
+        "a link to a directory was read as a claim of this root"
+    );
+    assert!(!crate::lifecycle::claim::is_claim(&root.join(ARCHE_DIR)));
+    assert!(
+        matches!(
+            Initialisation::claim(&root).unwrap(),
+            ClaimOfADirectory::NotAClaim
+        ),
+        "an initialisation claimed a directory its name is a link to"
+    );
+    assert!(
+        !elsewhere.join("config").exists() && !elsewhere.join(INITIALISATION_LEASE).exists(),
+        "a claim wrote into the directory the link named"
+    );
+}
+
+/// A directory that holds a name this tool never writes is not a claim, however empty of a
+/// repository it looks: what a build publishes renames over the names it writes, so filling
+/// one of somebody else's directories in place would overwrite that tool's file with
+/// `config`, `HEAD` or a ref, and its `gc` would then collect what is left among "objects the
+/// repository does not name".
+#[test]
+fn a_claim_does_not_fill_a_directory_of_somebody_elses_names() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let dir = root.join(ARCHE_DIR);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), b"not this tool's name").unwrap();
+
+    assert_eq!(
+        occupancy(&dir),
+        Occupancy::Damaged,
+        "a directory of somebody else's names was read as a claim"
+    );
+    assert!(
+        matches!(
+            Initialisation::claim(root).unwrap(),
+            ClaimOfADirectory::NotAClaim
+        ),
+        "an initialisation filled a directory that holds names which are not its own"
+    );
+    assert_eq!(
+        fs::read(dir.join("notes.txt")).unwrap(),
+        b"not this tool's name",
+        "a refused claim changed the directory it refused"
+    );
+}

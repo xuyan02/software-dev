@@ -14,6 +14,41 @@ use crate::util::{Lease, Take, UseOfADirectory};
 /// on it says whether the claim still has an owner. See [`Initialisation`].
 pub(crate) const INITIALISATION_LEASE: &str = "init.lock";
 
+/// Every name a `.arche` holds at its top level, as this tool writes them.
+///
+/// A claim may only fill a directory whose names are all of these: a directory of some
+/// other tool's files - a shared directory, a restored backup, an old layout - is not the
+/// leftover of a build, and filling it in place would rename over what it holds and collect
+/// what it does not name. The list is what the claim, a clone's takeover and the build
+/// itself publish: the working area a lease is built in (`tmp`), the two leases
+/// ([`INITIALISATION_LEASE`], [`super::clone::CLONE_LEASE`]), and the repository the build
+/// writes. A kill can leave any prefix of these, so all of them are a claim's shape.
+const CLAIM_LAYOUT: &[&str] = &[
+    "objects",
+    "symbols",
+    "commits",
+    "refs",
+    "packs",
+    "tmp",
+    "leases",
+    "legacy",
+    "comments",
+    "config",
+    "HEAD",
+    "index",
+    "worktree",
+    "records.version",
+    "refs.transaction",
+    "refs.lock",
+    "remotes.lock",
+    "worktree.lock",
+    "sweep.lock",
+    "maintenance.lock",
+    "leases.lock",
+    "init.lock",
+    "clone.lock",
+];
+
 /// What a `.arche` that is already there holds for an initialisation.
 ///
 /// A finished build ends with the bootstrap commit - the head ref that names what
@@ -37,9 +72,11 @@ pub(crate) enum Occupancy {
     /// and the lease - has no history to lose and is filled the same way.
     Unfinished,
     /// A repository that lost part of what a finished build publishes - a head ref
-    /// or a snapshot table - after that build took its lease down. Nothing says it
-    /// is a claim, so no initialisation may fill it: what is gone is not the
-    /// leftover of a build but damage to a repository.
+    /// or a snapshot table - after that build took its lease down, or a directory that
+    /// holds names which are not this tool's. Nothing says it is a claim, so no
+    /// initialisation may fill it: what is there is not the leftover of a build, and
+    /// in place a build would overwrite what it found and collect what it did not
+    /// write.
     Damaged,
 }
 
@@ -55,12 +92,36 @@ pub(crate) fn occupancy(dir: &Path) -> Occupancy {
         // still here is a build that never got that far.
         return Occupancy::Unfinished;
     }
-    if head || index || worktree {
+    if head || index || worktree || !holds_only_layout_names(dir) {
+        // Either a repository that lost part of itself, or a directory whose names are
+        // not this tool's: neither is a claim, so no build may write in it.
         Occupancy::Damaged
     } else {
-        // Nothing at all, and no lease to say why: nothing to lose either, so a
-        // rerun may fill it.
+        // Nothing at all, and no lease to say why - a kill between `create_dir` and
+        // the lease: nothing to lose either, so a rerun may fill it. Only a directory
+        // that holds nothing at all is that, so a run of some other tool's files is not
+        // filled in place.
         Occupancy::Unfinished
+    }
+}
+
+/// Whether every name `dir` holds is one this tool writes ([`CLAIM_LAYOUT`]).
+///
+/// The three names a finished build publishes are not the whole of what a claim looks
+/// like: a kill between `create_dir` and the lease leaves nothing at all, and one after a
+/// clone's takeover leaves the marker and whatever the build had written so far. What no
+/// kill leaves is a name that is not this tool's, so a directory holding one is not a claim
+/// and no build fills it.
+fn holds_only_layout_names(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(Result::ok).all(|entry| {
+            let name = entry.file_name();
+            CLAIM_LAYOUT
+                .iter()
+                .any(|layout| name.to_string_lossy() == *layout)
+        }),
+        // A directory that cannot be listed is one nothing may be written into either.
+        Err(_) => false,
     }
 }
 
@@ -77,7 +138,13 @@ fn head_ref(dir: &Path) -> bool {
 
 /// Whether an `.arche` that is already there is a claim an initialisation may fill.
 pub(crate) fn is_claim(dir: &Path) -> bool {
-    dir.is_dir() && occupancy(dir) == Occupancy::Unfinished
+    // The name itself has to be a directory: `Path::is_dir` follows a symbolic link, so a
+    // `.arche` that names one would make this claim fill - and `gc` collect - whatever it
+    // names, outside the root this initialisation was pointed at.
+    let Ok(metadata) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    metadata.is_dir() && occupancy(dir) == Occupancy::Unfinished
 }
 
 /// Whether `root` holds the `.arche` an initialisation claimed and never filled.
@@ -258,7 +325,12 @@ impl Initialisation {
                 // is the leftover a rerun fills.
                 drop(use_of_the_directory);
                 if made && let Ok(Some(_removal)) = UseOfADirectory::take_alone(&dir) {
-                    let _ = fs::remove_dir_all(&dir);
+                    // Taken away the one way a `.arche` is destroyed
+                    // ([`take_the_directory_away`]): marked, moved to a name of its own and
+                    // emptied there, so a kill in the middle of this leaves a tree a
+                    // [`sweep_taken_back`] collects instead of a half-emptied directory the
+                    // next `occupancy` would have to interpret.
+                    let _ = take_the_directory_away(&dir);
                 }
                 return Err(error);
             }

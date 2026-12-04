@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
-use arche_core::protocol::{BRANCH_NOT_FOUND, listing_cursor, validate_branch_name};
+use arche_core::protocol::{BRANCH_NOT_FOUND, listing_cursor};
 use arche_core::{CommitHash, Repository};
 
 /// Send one request, trying it again while the server answers that it is busy.
@@ -273,19 +273,6 @@ fn http_source(url: &str) -> Result<Option<String>> {
     Ok((!source.is_empty()).then_some(source))
 }
 
-/// One `name<TAB>hash` line of a ref listing.
-///
-/// The name is a branch name this end turns into a ref path -
-/// `refs/remotes/origin/{name}`, and `refs/heads/{name}` for a clone - so it is
-/// checked here, where the other end's text stops being text. `Path::join` keeps
-/// `..`, so a listing line naming `../../../HEAD` would otherwise be written as
-/// `.arche/HEAD` instead of a remote-tracking ref.
-fn remote_ref(branch: &str, hash: &str) -> Result<(String, CommitHash)> {
-    validate_branch_name(branch)
-        .with_context(|| format!("remote listed an invalid branch name {branch}"))?;
-    Ok((branch.to_owned(), CommitHash::from_hex(hash)?))
-}
-
 /// The refs of the remote, asked once.
 ///
 /// It is one request and no wait of its own: a busy server is reported as [`ServerBusy`] and
@@ -348,27 +335,6 @@ fn refs_failure(response: reqwest::blocking::Response, failure: Failure) -> Stri
     format!("HTTP {status}: {reason}")
 }
 
-/// Parse the `name<TAB>hash` lines of a ref listing.
-///
-/// A ref listing is a listing like the record one: the lines come from the other
-/// end, so one line may not be longer than [`MAX_LISTED_NAME`] and the listing as a
-/// whole is bounded by the body it arrives in ([`MAX_LISTING_BODY`]).
-pub(crate) fn listed_refs<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-) -> Result<Vec<(String, CommitHash)>> {
-    let mut refs = Vec::new();
-    for line in lines {
-        if line.len() > MAX_LISTED_NAME {
-            bail!("remote listed a branch name longer than {MAX_LISTED_NAME} bytes");
-        }
-        let Some((branch, hash)) = line.split_once('\t') else {
-            continue;
-        };
-        refs.push(remote_ref(branch, hash)?);
-    }
-    Ok(refs)
-}
-
 fn http_client() -> reqwest::blocking::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = auth_token()
@@ -389,13 +355,13 @@ use crate::push::push_failure;
 use crate::push::record_pushed_refs;
 use crate::transport::Failure;
 use crate::transport::MAX_ERROR_BODY;
-use crate::transport::MAX_LISTED_NAME;
 use crate::transport::MAX_LISTING_BODY;
 use crate::transport::MAX_RESPONSE_BODY;
 use crate::transport::MAX_SOURCE_BODY;
 use crate::transport::RecordListing;
 use crate::transport::ServerBusy;
 use crate::transport::Transport;
+use crate::transport::listed_refs;
 use crate::transport::listing_path;
 use crate::transport::retry_while_busy;
 
