@@ -520,9 +520,27 @@ impl PushSessions {
     /// is the route that answer belongs to; a bundle push opens its own session
     /// ([`PushSession::open`]) and holds no row here.
     pub(crate) fn open(&self, repo: &Repository) -> Result<String> {
+        // The area is made outside the registry's lock. This lock is not one repository's:
+        // it is the push registry of every repository in the process, and every
+        // `POST /push-session`, `PUT files?push=` and `PUT refs?push=` takes it
+        // ([`Self::open`], [`Self::stage`], [`Self::take`]). Leasing the name and making the
+        // directory are the disk's work - a full disk, a read-only remount or a slow network
+        // filesystem would otherwise make every push in the process queue for as long as the
+        // disk takes, with nothing in the log pointing at it. What the lock protects is the
+        // map: the check that the table is not full and the insert.
+        let session = PushSession::open(repo)?;
+        let name = session.area().to_owned();
+        let key = SessionKey::new(repo, &name)?;
         let mut sessions = self.lock();
         let expired = Self::expire(&mut sessions, self.idle);
-        let answer = Self::open_into(&mut sessions, repo);
+        let answer = if sessions.len() >= MAX_PUSH_SESSIONS {
+            // The area made above is dropped with `session`: an upload answered "try again"
+            // leaves nothing staged ([`PushSession`]'s `Drop` gives the area back).
+            Err(TooManySessions.into())
+        } else {
+            sessions.insert(key, session);
+            Ok(name)
+        };
         // Dropping a session deletes the whole staging area it holds, so the sessions given
         // up above go after the lock, not under it.
         drop(sessions);
@@ -604,19 +622,6 @@ impl PushSessions {
     /// A full table is [`TooManySessions`] and not a plain message, so the transport can
     /// answer it as the state it is - "busy, try again" - instead of blaming the request
     /// that happened to arrive while the table was full.
-    fn open_into(
-        sessions: &mut HashMap<SessionKey, Arc<PushSession>>,
-        repo: &Repository,
-    ) -> Result<String> {
-        if sessions.len() >= MAX_PUSH_SESSIONS {
-            return Err(TooManySessions.into());
-        }
-        let session = PushSession::open(repo)?;
-        let name = session.area().to_owned();
-        sessions.insert(SessionKey::new(repo, &name)?, session);
-        Ok(name)
-    }
-
     /// Take the session `name` out, so the caller can publish what it staged.
     ///
     /// Taking it out is what gives the area up: a publish has already moved every record,
