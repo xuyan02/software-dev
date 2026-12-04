@@ -6,7 +6,8 @@
 //! `ArcheAccess` surface while projects migrate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use arche_core::{
     CommentFilter, Commit, CommitHash, Object, ObjectHash, PropertyAccess, PropertyValue,
@@ -254,73 +255,115 @@ struct Element {
     is_structure: bool,
 }
 
-fn collect_elements(repo: &Repository, commit: &Commit) -> Result<Vec<Element>, String> {
-    let mut elements = Vec::new();
-    for (qname, hash) in &commit.objects {
-        let object = repo.read(*hash).map_err(|error| error.to_string())?;
-        let qname = symbol(repo, *qname);
-        if is_skeleton_qname(&qname) || !is_element(&object) {
-            continue;
-        }
-        let (path, start_line, end_line) = source_info(repo, &object);
-        elements.push(Element {
-            hash: *hash,
-            qname: qname.clone(),
-            name: name_of(repo, &object, &qname),
-            kind: kind_label(&object),
-            path,
-            start_line,
-            end_line,
-            has_design: has_design(&object),
-            is_file: matches!(object, Object::TechnicalFile(_)),
-            is_structure: is_structure(&object),
-        });
-    }
-    Ok(elements)
-}
-
-/// Skeleton nodes are not design elements, but the console still renders them
-/// so an initialized repository shows its full shape instead of only the
-/// concept space.
-fn collect_skeleton(repo: &Repository, commit: &Commit) -> Result<Vec<ArcheElement>, String> {
-    let mut elements = Vec::new();
-    for (qname, hash) in &commit.objects {
-        let object = repo.read(*hash).map_err(|error| error.to_string())?;
-        let qname = symbol(repo, *qname);
-        if !is_skeleton_qname(&qname) {
-            continue;
-        }
-        elements.push(ArcheElement {
-            hash: hash.to_hex(),
-            qname: qname.clone(),
-            name: name_of(repo, &object, &qname),
-            path: String::new(),
-            lang: String::new(),
-            kind: kind_label(&object).to_owned(),
-            start_line: 0,
-            end_line: 0,
-            has_design: false,
-            is_file: false,
-            is_structure: false,
-            members: Vec::new(),
-        });
-    }
-    Ok(elements)
-}
-
 type ChildIndex = BTreeMap<String, Vec<(ObjectHash, String, String, String)>>;
 
-fn children(repo: &Repository, commit: &Commit) -> Result<ChildIndex, String> {
-    let mut entries = Vec::new();
+/// One object of the commit, with the values the tree, the skeleton and the
+/// element list each used to compute in their own walk over `commit.objects`.
+struct Node {
+    qname: String,
+    hash: ObjectHash,
+    name: String,
+    kind: String,
+    object: Object,
+}
+
+/// The console's projections of one commit's object graph, built in one pass.
+///
+/// The tree, the element list and the skeleton are three views of the same
+/// objects. They used to be collected by three separate walks, so an overview
+/// read and parsed every object three times and an element lookup scanned the
+/// whole list; they are built together here and then looked up by hash or
+/// qname.
+struct Graph {
+    elements: Vec<Element>,
+    skeleton: Vec<ArcheElement>,
+    children: ChildIndex,
+    by_hash: BTreeMap<String, usize>,
+    by_qname: BTreeMap<String, usize>,
+    /// The git commit the design objects were built from, taken from `root`.
+    source_commit: String,
+}
+
+impl Graph {
+    fn element_by_hash(&self, hash: &str) -> Option<&Element> {
+        self.by_hash.get(hash).map(|index| &self.elements[*index])
+    }
+
+    fn element_by_qname(&self, qname: &str) -> Option<&Element> {
+        self.by_qname.get(qname).map(|index| &self.elements[*index])
+    }
+
+    fn children_of(&self, qname: &str) -> &[(ObjectHash, String, String, String)] {
+        self.children.get(qname).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// The last few graphs, keyed by repository path and commit. A commit's
+/// contents are content-addressed and never change, so an entry cannot go
+/// stale: it is only evicted to keep the cache bounded.
+const GRAPH_CACHE_LEN: usize = 4;
+static GRAPH_CACHE: Mutex<Vec<(PathBuf, String, Arc<Graph>)>> = Mutex::new(Vec::new());
+
+/// How many graphs were built per repository, so a test can pin that requests
+/// for the same commit share one build.
+#[cfg(test)]
+static GRAPH_BUILDS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_build(path: &Path) {
+    if let Ok(mut builds) = GRAPH_BUILDS.lock() {
+        *builds.entry(path.to_path_buf()).or_default() += 1;
+    }
+}
+
+#[cfg(test)]
+fn builds_for(path: &Path) -> usize {
+    GRAPH_BUILDS
+        .lock()
+        .map(|builds| builds.get(path).copied().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn graph(
+    path: &Path,
+    repo: &Repository,
+    head: &CommitHash,
+    commit: &Commit,
+) -> Result<Arc<Graph>, String> {
+    let key = head.to_hex();
+    if let Ok(cache) = GRAPH_CACHE.lock()
+        && let Some((_, _, cached)) = cache
+            .iter()
+            .find(|(cached_path, cached_key, _)| cached_path == path && *cached_key == key)
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let built = Arc::new(build_graph(repo, commit)?);
+    #[cfg(test)]
+    record_build(path);
+    if let Ok(mut cache) = GRAPH_CACHE.lock() {
+        if cache.len() >= GRAPH_CACHE_LEN {
+            cache.remove(0);
+        }
+        cache.push((path.to_path_buf(), key, Arc::clone(&built)));
+    }
+    Ok(built)
+}
+
+fn build_graph(repo: &Repository, commit: &Commit) -> Result<Graph, String> {
+    let mut nodes = Vec::with_capacity(commit.objects.len());
     for (qname, hash) in &commit.objects {
         let object = repo.read(*hash).map_err(|error| error.to_string())?;
         let qname = symbol(repo, *qname);
-        if !is_tree_object(&qname, &object) {
-            continue;
-        }
         let name = name_of(repo, &object, &qname);
         let kind = kind_label(&object);
-        entries.push((qname, *hash, name, kind, object));
+        nodes.push(Node {
+            qname,
+            hash: *hash,
+            name,
+            kind,
+            object,
+        });
     }
 
     // Root spaces such as `requirement` own their items through ObjectLists
@@ -328,55 +371,106 @@ fn children(repo: &Repository, commit: &Commit) -> Result<ChildIndex, String> {
     // item's `parent` field points at the root, so using parent alone would
     // render every user/story/system as a sibling of those list nodes. Use the
     // list membership for items held by a visible skeleton list instead.
-    let by_qname = entries
+    let node_qnames = nodes
         .iter()
-        .map(|(qname, _, _, _, _)| qname.clone())
+        .map(|node| node.qname.as_str())
         .collect::<BTreeSet<_>>();
-    let by_hash = entries
+    let node_hashes = nodes
         .iter()
-        .map(|(qname, hash, _, _, _)| (*hash, qname.clone()))
+        .map(|node| (node.hash, node.qname.as_str()))
         .collect::<BTreeMap<_, _>>();
     let mut list_parent: BTreeMap<String, String> = BTreeMap::new();
-    for (qname, _, _, _, object) in &entries {
-        if !is_skeleton_qname(qname) || !qname.starts_with("requirement/") {
+    for node in &nodes {
+        if !is_skeleton_qname(&node.qname) || !node.qname.starts_with("requirement/") {
             continue;
         }
-        let Object::ObjectList(list) = object else {
+        let Object::ObjectList(list) = &node.object else {
             continue;
         };
         for item in list.items() {
-            if let Some(item_qname) = by_hash.get(item)
-                && by_qname.contains(item_qname)
+            if let Some(item_qname) = node_hashes.get(item)
+                && node_qnames.contains(item_qname)
             {
-                list_parent.insert(item_qname.clone(), qname.clone());
+                list_parent.insert((*item_qname).to_owned(), node.qname.clone());
             }
         }
     }
 
-    let mut index: ChildIndex = BTreeMap::new();
-    for (qname, hash, name, kind, object) in entries {
+    let mut elements = Vec::new();
+    let mut skeleton = Vec::new();
+    let mut children: ChildIndex = BTreeMap::new();
+    let mut source_commit = String::new();
+    for node in nodes {
+        if node.qname == "root"
+            && let Object::Root(root) = &node.object
+        {
+            source_commit = root.source_commit().to_hex();
+        }
+        if is_skeleton_qname(&node.qname) {
+            skeleton.push(ArcheElement {
+                hash: node.hash.to_hex(),
+                qname: node.qname.clone(),
+                name: node.name.clone(),
+                path: String::new(),
+                lang: String::new(),
+                kind: node.kind.clone(),
+                start_line: 0,
+                end_line: 0,
+                has_design: false,
+                is_file: false,
+                is_structure: false,
+                members: Vec::new(),
+            });
+        } else if is_element(&node.object) {
+            let (path, start_line, end_line) = source_info(repo, &node.object);
+            elements.push(Element {
+                hash: node.hash,
+                qname: node.qname.clone(),
+                name: node.name.clone(),
+                kind: node.kind.clone(),
+                path,
+                start_line,
+                end_line,
+                has_design: has_design(&node.object),
+                is_file: matches!(node.object, Object::TechnicalFile(_)),
+                is_structure: is_structure(&node.object),
+            });
+        }
+        if !is_tree_object(&node.qname, &node.object) {
+            continue;
+        }
         let parent = list_parent
-            .get(&qname)
+            .get(&node.qname)
             .cloned()
-            .unwrap_or_else(|| symbol(repo, object.parent()));
+            .unwrap_or_else(|| symbol(repo, node.object.parent()));
         if parent.is_empty() {
             continue;
         }
-        index
-            .entry(parent)
-            .or_default()
-            .push((hash, qname, name, kind));
+        children.entry(parent).or_default().push((
+            node.hash,
+            node.qname.clone(),
+            node.name.clone(),
+            node.kind.clone(),
+        ));
     }
-    for values in index.values_mut() {
+    for values in children.values_mut() {
         values.sort_by(|left, right| left.1.cmp(&right.1));
     }
-    Ok(index)
-}
 
-fn element<'a>(elements: &'a [Element], hash: &str) -> Option<&'a Element> {
-    elements
-        .iter()
-        .find(|element| element.hash.to_hex() == hash)
+    let mut by_hash = BTreeMap::new();
+    let mut by_qname = BTreeMap::new();
+    for (index, element) in elements.iter().enumerate() {
+        by_hash.insert(element.hash.to_hex(), index);
+        by_qname.insert(element.qname.clone(), index);
+    }
+    Ok(Graph {
+        elements,
+        skeleton,
+        children,
+        by_hash,
+        by_qname,
+        source_commit,
+    })
 }
 
 pub(super) fn overview(path: &Path, branch: &str) -> Result<ArcheOverview, String> {
@@ -391,13 +485,13 @@ pub(super) fn overview(path: &Path, branch: &str) -> Result<ArcheOverview, Strin
         designed_count: 0,
         elements: Vec::new(),
     };
-    let Some((hash, commit)) = commit_of(&repo, branch)? else {
+    let Some((head, commit)) = commit_of(&repo, branch)? else {
         return Ok(overview);
     };
-    overview.version = Some(hash.to_hex());
-    overview.source_commit = source_commit(&repo, &commit);
-    let elements = collect_elements(&repo, &commit)?;
-    for element in &elements {
+    overview.version = Some(head.to_hex());
+    let graph = graph(path, &repo, &head, &commit)?;
+    overview.source_commit = graph.source_commit.clone();
+    for element in &graph.elements {
         if element.is_file {
             overview.file_count += 1;
         } else if element.is_structure {
@@ -420,17 +514,23 @@ pub(super) fn overview(path: &Path, branch: &str) -> Result<ArcheOverview, Strin
             has_design: element.has_design,
             is_file: element.is_file,
             is_structure: element.is_structure,
-            members: Vec::new(),
+            members: graph
+                .children_of(&element.qname)
+                .iter()
+                .map(|value| value.1.clone())
+                .collect(),
         });
     }
-    overview.elements.extend(collect_skeleton(&repo, &commit)?);
-    let index = children(&repo, &commit)?;
-    for element in &mut overview.elements {
-        element.members = index
-            .get(&element.qname)
-            .map(|values| values.iter().map(|value| value.1.clone()).collect())
-            .unwrap_or_default();
-    }
+    overview
+        .elements
+        .extend(graph.skeleton.iter().cloned().map(|mut element| {
+            element.members = graph
+                .children_of(&element.qname)
+                .iter()
+                .map(|value| value.1.clone())
+                .collect();
+            element
+        }));
     overview.elements.sort_by(|left, right| {
         left.path
             .cmp(&right.path)
@@ -438,22 +538,6 @@ pub(super) fn overview(path: &Path, branch: &str) -> Result<ArcheOverview, Strin
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(overview)
-}
-
-fn source_commit(repo: &Repository, commit: &Commit) -> String {
-    for (qname, hash) in &commit.objects {
-        let qname = symbol(repo, *qname);
-        if qname != "root" {
-            continue;
-        }
-        let Ok(object) = repo.read(*hash) else {
-            return String::new();
-        };
-        if let Object::Root(root) = object {
-            return root.source_commit().to_hex();
-        }
-    }
-    String::new()
 }
 
 pub(super) fn image(path: &Path, hash: &str) -> Result<(String, Vec<u8>), String> {
@@ -473,13 +557,15 @@ pub(super) fn image(path: &Path, hash: &str) -> Result<(String, Vec<u8>), String
 
 pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetail, String> {
     let repo = open(path)?;
-    let Some((_, commit)) = commit_of(&repo, branch)? else {
+    let Some((head, commit)) = commit_of(&repo, branch)? else {
         return Err("设计空间分支还没有提交".to_string());
     };
-    let elements = collect_elements(&repo, &commit)?;
-    let found = element(&elements, hash).ok_or_else(|| format!("对象不存在: {hash}"))?;
+    let graph = graph(path, &repo, &head, &commit)?;
+    let found = graph
+        .element_by_hash(hash)
+        .ok_or_else(|| format!("对象不存在: {hash}"))?;
     let object = repo.read(found.hash).map_err(|error| error.to_string())?;
-    let design = design_markdown(&repo, &object, &elements)?;
+    let design = design_markdown(&repo, &object, &graph)?;
     let comments = repo
         .comment_list_on(branch, Some(&found.qname), CommentFilter::default())
         .map_err(|error| error.to_string())?
@@ -491,13 +577,12 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
             text: comment.body,
         })
         .collect();
-    let index = children(&repo, &commit)?;
     // The listed sections are the blocks the design text renders, in the same order and
     // from the same values: they used to be derived from the attribute list alone, so a
     // `RequirementUser` attribute the text skips (`age` / `occupation` / `priority` left
     // empty or "未标定") was listed as a section that `section` then answered "章节不存在"
     // for, and the flow description was rendered but never listed.
-    let sections = rendered_sections(&repo, &object, &elements)?
+    let sections = rendered_sections(&repo, &object, &graph)?
         .into_iter()
         .map(|(field, title)| ArcheSection {
             qname: format!("{}/{}", found.qname, field),
@@ -509,20 +594,16 @@ pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetai
         // Modules stay in the tree, not in the system detail pane.
         Vec::new()
     } else {
-        index
-            .get(&found.qname)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|(hash, qname, name, kind)| ArcheMember {
-                        hash: hash.to_hex(),
-                        qname: qname.clone(),
-                        name: name.clone(),
-                        kind: kind.to_string(),
-                    })
-                    .collect()
+        graph
+            .children_of(&found.qname)
+            .iter()
+            .map(|(hash, qname, name, kind)| ArcheMember {
+                hash: hash.to_hex(),
+                qname: qname.clone(),
+                name: name.clone(),
+                kind: kind.to_string(),
             })
-            .unwrap_or_default()
+            .collect()
     };
     Ok(ArcheDetail {
         hash: found.hash.to_hex(),
@@ -546,22 +627,24 @@ pub(super) fn section(
     qname: &str,
 ) -> Result<String, String> {
     let repo = open(path)?;
-    let Some((_, commit)) = commit_of(&repo, branch)? else {
+    let Some((head, commit)) = commit_of(&repo, branch)? else {
         return Err("设计空间分支还没有提交".to_string());
     };
-    let elements = collect_elements(&repo, &commit)?;
-    let found = element(&elements, hash).ok_or_else(|| format!("对象不存在: {hash}"))?;
+    let graph = graph(path, &repo, &head, &commit)?;
+    let found = graph
+        .element_by_hash(hash)
+        .ok_or_else(|| format!("对象不存在: {hash}"))?;
     let Some(field) = qname.strip_prefix(&format!("{}/", found.qname)) else {
         if qname.is_empty() || qname == found.qname {
             let object = repo.read(found.hash).map_err(|error| error.to_string())?;
-            return design_markdown(&repo, &object, &elements)?
+            return design_markdown(&repo, &object, &graph)?
                 .ok_or_else(|| "对象没有文档字段".to_string());
         }
         return Err(format!("章节不属于该对象: {qname}"));
     };
     let object = repo.read(found.hash).map_err(|error| error.to_string())?;
-    let markdown = design_markdown(&repo, &object, &elements)?
-        .ok_or_else(|| "对象没有文档字段".to_string())?;
+    let markdown =
+        design_markdown(&repo, &object, &graph)?.ok_or_else(|| "对象没有文档字段".to_string())?;
     if field.is_empty() {
         return Ok(markdown);
     }
@@ -569,7 +652,7 @@ pub(super) fn section(
     // rendered markdown: the two answers - what `sections` lists and what `section` can
     // return - drifted apart, and a paragraph whose own text began with "## " silently
     // truncated the section at that line.
-    let body = render_section(&repo, &object, field, &elements)?
+    let body = render_section(&repo, &object, field, &graph)?
         .ok_or_else(|| format!("章节不存在: {qname}"))?;
     Ok(body.trim_end().to_string())
 }
@@ -578,7 +661,7 @@ pub(super) fn section(
 fn rendered_sections(
     repo: &Repository,
     object: &Object,
-    elements: &[Element],
+    graph: &Graph,
 ) -> Result<Vec<(String, String)>, String> {
     let attributes = repo
         .object_attributes(object)
@@ -595,7 +678,7 @@ fn rendered_sections(
             let Some(value) = attributes.get(name) else {
                 continue;
             };
-            if !section_has_value(repo, object, name, value.clone(), elements) {
+            if !section_has_value(repo, object, name, value.clone(), graph) {
                 continue;
             }
             sections.push((name.to_string(), label.to_string()));
@@ -630,9 +713,9 @@ fn section_has_value(
     object: &Object,
     name: &str,
     value: String,
-    elements: &[Element],
+    graph: &Graph,
 ) -> bool {
-    let value = attribute_value(repo, object, name, value, elements);
+    let value = attribute_value(repo, object, name, value, graph);
     !(value.trim().is_empty() || value == "未标定")
 }
 
@@ -641,7 +724,7 @@ fn render_section(
     repo: &Repository,
     object: &Object,
     field: &str,
-    elements: &[Element],
+    graph: &Graph,
 ) -> Result<Option<String>, String> {
     if let Object::InteractionFlow(flow) = object
         && field == "description"
@@ -657,11 +740,11 @@ fn render_section(
     if let Some((_, value)) = attributes.iter().find(|(name, _)| name == field) {
         let value = value.clone();
         if matches!(object, Object::RequirementUser(_))
-            && !section_has_value(repo, object, field, value.clone(), elements)
+            && !section_has_value(repo, object, field, value.clone(), graph)
         {
             return Ok(None);
         }
-        let (is_list, items) = attribute_items(repo, object, field, value, elements);
+        let (is_list, items) = attribute_items(repo, object, field, value, graph);
         let mut out = format!("## {}\n\n", attribute_label(object, field));
         if is_list {
             for item in items {
@@ -726,15 +809,17 @@ pub(super) fn source(
     branch: &str,
 ) -> Result<ArcheSource, String> {
     let repo = open(path)?;
-    let Some((_, commit)) = commit_of(&repo, branch)? else {
+    let Some((head, commit)) = commit_of(&repo, branch)? else {
         return Err("设计空间分支还没有提交".to_string());
     };
-    let elements = collect_elements(&repo, &commit)?;
-    let found = element(&elements, hash).ok_or_else(|| format!("对象不存在: {hash}"))?;
+    let graph = graph(path, &repo, &head, &commit)?;
+    let found = graph
+        .element_by_hash(hash)
+        .ok_or_else(|| format!("对象不存在: {hash}"))?;
     if found.path.is_empty() {
         return Err("该对象没有源码锚点".to_string());
     }
-    let git_commit = source_commit(&repo, &commit);
+    let git_commit = graph.source_commit.clone();
     if git_commit.is_empty() || git_commit == ZERO_HEX {
         return Err("该设计空间还没有绑定源码提交".to_string());
     }
@@ -1032,8 +1117,8 @@ fn doc_field_label(object: &Object, field: &str) -> String {
     label.to_string()
 }
 
-fn qname_link(qname: &str, elements: &[Element]) -> String {
-    if let Some(element) = elements.iter().find(|element| element.qname == qname) {
+fn qname_link(qname: &str, graph: &Graph) -> String {
+    if let Some(element) = graph.element_by_qname(qname) {
         let label = if element.name.is_empty() {
             qname
         } else {
@@ -1050,7 +1135,7 @@ fn attribute_value(
     object: &Object,
     name: &str,
     value: String,
-    elements: &[Element],
+    graph: &Graph,
 ) -> String {
     if name == "priority"
         && let Ok(priority) = value.parse::<u8>()
@@ -1072,15 +1157,12 @@ fn attribute_value(
     match object.get_property(name) {
         Ok(PropertyValue::StringRef(hash)) if !hash.is_zero() => repo
             .resolve(hash)
-            .map(|qname| qname_link(&qname, elements))
+            .map(|qname| qname_link(&qname, graph))
             .unwrap_or(value),
         Ok(PropertyValue::StringRefList(values)) => values
             .as_slice()
             .iter()
-            .map(|hash| {
-                repo.resolve(*hash)
-                    .map(|qname| qname_link(&qname, elements))
-            })
+            .map(|hash| repo.resolve(*hash).map(|qname| qname_link(&qname, graph)))
             .collect::<Result<Vec<_>, _>>()
             .map(|values| values.join("、"))
             .unwrap_or(value),
@@ -1092,7 +1174,7 @@ fn attribute_value(
                 let qname = repo
                     .resolve(object.qname())
                     .map_err(|error| error.to_string())?;
-                Ok(qname_link(&qname, elements))
+                Ok(qname_link(&qname, graph))
             })
             .collect::<Result<Vec<_>, String>>()
             .map(|values| values.join("、"))
@@ -1109,7 +1191,7 @@ fn attribute_items(
     object: &Object,
     name: &str,
     value: String,
-    elements: &[Element],
+    graph: &Graph,
 ) -> (bool, Vec<String>) {
     match object.get_property(name) {
         Ok(PropertyValue::StringRefList(values)) => (
@@ -1118,7 +1200,7 @@ fn attribute_items(
                 .as_slice()
                 .iter()
                 .filter_map(|hash| repo.resolve(*hash).ok())
-                .map(|qname| qname_link(&qname, elements))
+                .map(|qname| qname_link(&qname, graph))
                 .collect(),
         ),
         Ok(PropertyValue::ObjectRefList(values)) => (
@@ -1131,13 +1213,13 @@ fn attribute_items(
                         .ok()
                         .and_then(|object| repo.resolve(object.qname()).ok())
                 })
-                .map(|qname| qname_link(&qname, elements))
+                .map(|qname| qname_link(&qname, graph))
                 .collect(),
         ),
         Ok(PropertyValue::StringList(values)) => (true, values),
         _ => (
             false,
-            vec![attribute_value(repo, object, name, value, elements)],
+            vec![attribute_value(repo, object, name, value, graph)],
         ),
     }
 }
@@ -1145,7 +1227,7 @@ fn attribute_items(
 fn design_markdown(
     repo: &Repository,
     object: &Object,
-    elements: &[Element],
+    graph: &Graph,
 ) -> Result<Option<String>, String> {
     let mut out = String::new();
     let attributes = repo
@@ -1171,7 +1253,7 @@ fn design_markdown(
             let Some(value) = attributes.get(name) else {
                 continue;
             };
-            let value = attribute_value(repo, object, name, value.clone(), elements);
+            let value = attribute_value(repo, object, name, value.clone(), graph);
             if value.trim().is_empty() || value == "未标定" {
                 continue;
             }
@@ -1179,7 +1261,7 @@ fn design_markdown(
         }
     } else {
         for (name, value) in attributes {
-            let (is_list, items) = attribute_items(repo, object, &name, value, elements);
+            let (is_list, items) = attribute_items(repo, object, &name, value, graph);
             out.push_str(&format!("## {}\n\n", attribute_label(object, &name)));
             if is_list {
                 for item in items {
@@ -1244,7 +1326,7 @@ fn design_markdown(
             Ok(PropertyValue::StringRefList(values)) if !values.as_slice().is_empty() => {
                 for hash in values.as_slice() {
                     if let Ok(qname) = repo.resolve(*hash) {
-                        out.push_str(&format!("- {}\n", qname_link(&qname, elements)));
+                        out.push_str(&format!("- {}\n", qname_link(&qname, graph)));
                     }
                 }
             }
@@ -1334,6 +1416,38 @@ mod tests {
     fn local_part_strips_hash_and_parent() {
         assert_eq!(local_part("technical/namespace/app/run#abcd1234"), "run");
         assert_eq!(local_part("technical/file/src/main.rs"), "main.rs");
+    }
+
+    #[test]
+    fn one_graph_is_built_per_commit() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        let branch = repo.current_branch().unwrap();
+
+        let first = overview(temp.path(), &branch).unwrap();
+        let element = first
+            .elements
+            .iter()
+            .find(|element| element.qname == "technical/app")
+            .expect("system element");
+        detail(temp.path(), &element.hash, &branch).unwrap();
+        overview(temp.path(), &branch).unwrap();
+        assert_eq!(
+            builds_for(temp.path()),
+            1,
+            "the tree, the detail pane and a second request share one read of the commit"
+        );
+
+        repo.set_document_text("technical/app", "position", "应用入口。")
+            .unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("position", true).unwrap();
+        let after = overview(temp.path(), &branch).unwrap();
+        assert_ne!(after.version, first.version, "a new commit is a new graph");
+        assert_eq!(builds_for(temp.path()), 2);
     }
 
     #[test]
