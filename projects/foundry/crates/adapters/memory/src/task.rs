@@ -103,6 +103,23 @@ impl MemoryTasks {
         ids.into_iter().collect()
     }
 
+    /// Drop the events of an aggregate that is no longer in the store.
+    ///
+    /// `delete_project` removes the events it can see, but an event appended after it ran - by
+    /// `dispatch_ready`, which selects the task under the read lock and appends under the write
+    /// lock - survives it. No consumer can apply such an event (`process_partition` has no
+    /// aggregate to apply it to), so it is removed instead of being selected again on every
+    /// tick. The task row is re-checked under the caller's write lock: a task that still exists
+    /// keeps its events.
+    fn drop_events_of(&mut self, task_id: Uuid) {
+        if self.tasks.contains_key(&task_id) {
+            return;
+        }
+        self.events
+            .retain(|(_, event)| event.aggregate_id != task_id);
+        self.cursors.remove(&task_id);
+    }
+
     /// Write one partition's results into the live store.
     ///
     /// `process_partition` works on a clone because workflow calls may await, and it used to
@@ -568,18 +585,9 @@ impl TaskDispatcher for InMemoryTaskDispatcher {
             return Ok(0);
         }
 
-        let mut state = self.store.tasks.write().expect("lock poisoned");
-        for id in &ids {
-            state.append(&[DomainEvent::new(
-                DomainEventKind::DispatchRequested,
-                *id,
-                Actor::System,
-                json!({}),
-            )]);
-        }
-        drop(state);
-        woken.extend(ids.iter().copied());
-        Ok(ids.len())
+        let appended = self.wake(&ids);
+        woken.extend(appended.iter().copied());
+        Ok(appended.len())
     }
 
     async fn process_pending(&self, limit: i64) -> Result<usize, TaskDispatchError> {
@@ -606,8 +614,35 @@ impl TaskDispatcher for InMemoryTaskDispatcher {
         for id in ids {
             match self.store.process_partition(id, None).await {
                 Ok(()) => processed += 1,
-                Err(TaskDispatchError::NotFound(_)) => {}
-                Err(error) => return Err(error),
+                Err(TaskDispatchError::NotFound(_)) => {
+                    // The partition has triggers in the log but no task row: `dispatch_ready`
+                    // selects the task under the read lock and appends under the write lock, and
+                    // a project deletion that ran in between took the row (and the events it
+                    // could see) away. Such an event can never be applied, so it is dropped -
+                    // left in place it was selected on every tick, took one of the `limit` slots
+                    // of the page, and once enough of them had accumulated the real pending
+                    // tasks were pushed out of the page for good: the dispatcher looked healthy
+                    // while no task advanced.
+                    self.store
+                        .tasks
+                        .write()
+                        .expect("lock poisoned")
+                        .drop_events_of(id);
+                }
+                Err(error) => {
+                    // A partition whose trigger cannot be applied keeps its cursor, so it is
+                    // selected again first on every tick. Returning here - the caller only logs
+                    // it and polls again - meant every partition after it in the sorted batch
+                    // never advanced: one permanently rejected task (its pinned
+                    // `(workflow, version)` no longer resolves, `crates/app/src/task/service.rs`)
+                    // stopped the dispatcher for all the others. `PostgresTaskDispatcher::
+                    // process_pending` warns and continues for the same reason.
+                    tracing::warn!(
+                        task_id = %id,
+                        error = %error,
+                        "task partition failed; the rest of the batch continues"
+                    );
+                }
             }
         }
         Ok(processed)
@@ -626,6 +661,38 @@ impl InMemoryTaskDispatcher {
             store,
             woken: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Append `DispatchRequested` for the ids that still need it, and report which ones got one.
+    ///
+    /// `dispatch_ready` picks the ids under the read lock and releases it before they are
+    /// written, so the store can change in between: `ProjectRepository::delete` takes the
+    /// project and its tasks out through `MemoryTasks::delete_project` without waiting for the
+    /// dispatcher. Appending anyway put a trigger into the log for an aggregate that no longer
+    /// exists - nobody consumes it, `delete_project` has already run and cannot clean it up, and
+    /// it then holds a slot of every `process_pending` page forever. The row is therefore
+    /// re-checked under the same write lock the event is appended under, and only a task that is
+    /// still `pending` and still has its dependencies met is woken.
+    fn wake(&self, ids: &[Uuid]) -> Vec<Uuid> {
+        let mut state = self.store.tasks.write().expect("lock poisoned");
+        let mut appended = Vec::with_capacity(ids.len());
+        for id in ids {
+            let wakeable = state
+                .tasks
+                .get(id)
+                .is_some_and(|task| task.state == TaskState::Pending && state.is_ready(*id));
+            if !wakeable {
+                continue;
+            }
+            state.append(&[DomainEvent::new(
+                DomainEventKind::DispatchRequested,
+                *id,
+                Actor::System,
+                json!({}),
+            )]);
+            appended.push(*id);
+        }
+        appended
     }
 }
 
@@ -722,8 +789,7 @@ impl InMemoryStore {
                     // Collected, not written: a rejected event later in this batch must leave
                     // no issue or link behind, and a retry would otherwise add another copy.
                     new_issues.extend(InMemoryStore::build_task_issues(
-                        mutation.task.id,
-                        mutation.task.project_id,
+                        &mutation.task,
                         &mutation.issues,
                     )?);
                 }
@@ -1033,6 +1099,169 @@ mod tests {
             0,
             "the applied trigger appended no event of its own, so the cursor stayed behind and \
              every round applied it again"
+        );
+    }
+
+    fn dispatch_requested(task_id: Uuid) -> DomainEvent {
+        DomainEvent::new(
+            DomainEventKind::DispatchRequested,
+            task_id,
+            Actor::System,
+            json!({}),
+        )
+    }
+
+    /// One partition that can never be applied must not stop the rest of the batch.
+    ///
+    /// The batch is `ids.sort_unstable()` and a partition whose pinned `(workflow, version)` no
+    /// longer resolves fails on every tick (its cursor never advances), so returning its error
+    /// left every id sorted after it unprocessed on every tick as well - the state
+    /// `crates/app/src/task/service.rs` documents as real.
+    #[tokio::test]
+    async fn a_partition_that_cannot_be_applied_does_not_stop_the_rest_of_the_batch() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let mut broken = running_task(
+            project_id,
+            None,
+            "workflow_that_no_longer_exists",
+            "working",
+        );
+        broken.id = Uuid::from_u128(1);
+        let mut live = running_task(project_id, None, "development_iteration", "working");
+        live.id = Uuid::from_u128(2);
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&broken, &[], &[]).unwrap();
+            state.insert(&live, &[], &[]).unwrap();
+            state.append(&[dispatch_requested(broken.id), dispatch_requested(live.id)]);
+        }
+
+        let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+        assert_eq!(
+            dispatcher.process_pending(100).await.unwrap(),
+            1,
+            "the rejected partition returned its error and the task sorted behind it was never \
+             dispatched"
+        );
+    }
+
+    /// A trigger whose task row is gone must not keep a slot in the page.
+    ///
+    /// `dispatch_ready` selects the task under the read lock and appends under the write lock, so
+    /// a project deletion that lands in between leaves a `dispatch_requested` behind for an id
+    /// nobody can dispatch; `delete_project` has already run and cannot clean it. Every tick
+    /// reselected it, and once enough of them had accumulated they filled the `limit` slots and
+    /// pushed the real pending tasks out of the page for good.
+    #[tokio::test]
+    async fn an_event_of_a_task_that_is_gone_is_dropped_instead_of_filling_the_page() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        // Sorted before the live task, so with `limit = 1` the orphan owns the only slot.
+        let mut ghost = running_task(project_id, None, "development_iteration", "working");
+        ghost.id = Uuid::from_u128(1);
+        let mut live = running_task(project_id, None, "development_iteration", "working");
+        live.id = Uuid::from_u128(2);
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&ghost, &[], &[]).unwrap();
+            state.append(&[dispatch_requested(ghost.id)]);
+            state.insert(&live, &[], &[]).unwrap();
+            state.append(&[dispatch_requested(live.id)]);
+            state.tasks.remove(&ghost.id);
+        }
+
+        let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+        assert_eq!(
+            dispatcher.process_pending(1).await.unwrap(),
+            0,
+            "a partition without a task row applied nothing"
+        );
+        assert_eq!(
+            dispatcher.process_pending(1).await.unwrap(),
+            1,
+            "the event of the deleted task kept the only slot and the live task was never seen"
+        );
+        let state = store.tasks.read().expect("lock poisoned");
+        assert!(
+            state
+                .events
+                .iter()
+                .all(|(_, event)| event.aggregate_id != ghost.id),
+            "an event that no aggregate can apply was left in the log"
+        );
+    }
+
+    /// `dispatch_ready` re-checks the task under the lock it appends under.
+    ///
+    /// The ids come from the read lock and the write happens after it is released; a task that a
+    /// project deletion removed in that window must not be woken, or the log keeps an event for
+    /// an aggregate nobody can dispatch and nobody can clean.
+    #[tokio::test]
+    async fn a_task_deleted_between_selection_and_append_is_not_woken() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let mut pending = running_task(project_id, None, "development_iteration", "working");
+        pending.state = TaskState::Pending;
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&pending, &[], &[]).unwrap();
+        }
+        // The window `dispatch_ready` has between its two locks.
+        store
+            .tasks
+            .write()
+            .expect("lock poisoned")
+            .tasks
+            .remove(&pending.id);
+
+        let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+        assert!(
+            dispatcher.wake(&[pending.id]).is_empty(),
+            "a task row that is gone was woken anyway"
+        );
+        let state = store.tasks.read().expect("lock poisoned");
+        assert!(
+            state.events.is_empty(),
+            "the wake appended an event for a task that no longer exists"
+        );
+    }
+
+    /// An issue names the task whose mutation asked for it, in the Postgres form.
+    ///
+    /// `IssueSource.reference` is the only pointer back from an issue to the run that produced
+    /// it. The Postgres adapter writes `<workflow>:<task id>` of the task that ran the mutation
+    /// (`persist_created_issues`); this adapter used to write the id of the *link* task - a child
+    /// task when the workflow created one - so the same domain event produced different data on
+    /// the two backends.
+    #[test]
+    fn a_created_issue_names_the_task_that_asked_for_it() {
+        let project_id = Uuid::now_v7();
+        let host = running_task(project_id, None, "development_iteration", "working");
+        let child_id = Uuid::now_v7();
+        let spec = foundry_domain::TaskIssueCreate {
+            kind: "task_request".to_string(),
+            title: "Add the thing".to_string(),
+            description: "why".to_string(),
+            relation: "produces".to_string(),
+            pool: None,
+            task: None,
+            link_task_id: Some(child_id),
+        };
+
+        let built = InMemoryStore::build_task_issues(&host, &[spec]).unwrap();
+        let (issue, link) = &built[0];
+        assert_eq!(
+            issue.source.reference.as_deref(),
+            Some(format!("development_iteration:{}", host.id).as_str()),
+            "the source reference has to name the task that ran the mutation, like Postgres"
+        );
+        assert_eq!(
+            link.task_id, child_id,
+            "the link still points at the task the issue was created for"
         );
     }
 }

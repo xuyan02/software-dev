@@ -96,9 +96,16 @@ impl InMemoryStore {
     /// issue and its link stayed, pointing at a task that never advanced - and a retry created
     /// another copy, because the new rows carry new ids so `insert_link`'s duplicate check
     /// never matched.
+    ///
+    /// `reference` is `<workflow>:<task id>` of the task that ran the mutation, the same value
+    /// `persist_created_issues` writes in the Postgres adapter (`crates/adapters/postgres/src/
+    /// task.rs`). It used to be the link's task id, which is a different task whenever the
+    /// issue comes from a host workflow: `WorkflowContext::create_issue` creates a child task
+    /// and sets `link_task_id` to that child, so the two adapters stored different data for the
+    /// same domain event - `IssueSource.reference` is the only pointer from an issue back to
+    /// the run that produced it, and a test asserting the Postgres value failed here.
     pub(crate) fn build_task_issues(
-        task_id: Uuid,
-        project_id: Uuid,
+        task: &TaskDAO,
         issues: &[TaskIssueCreate],
     ) -> Result<Vec<(Issue, TaskLink)>, RepoError> {
         let mut built = Vec::with_capacity(issues.len());
@@ -108,15 +115,17 @@ impl InMemoryStore {
             let relation = TaskLinkRelation::parse(&spec.relation).ok_or_else(|| {
                 RepoError::Invalid(format!("unknown link relation {:?}", spec.relation))
             })?;
-            let link_task_id = spec.link_task_id.unwrap_or(task_id);
+            // The link points at the task the issue was asked for; the source reference always
+            // names the task whose mutation asked for it.
+            let link_task_id = spec.link_task_id.unwrap_or(task.id);
             let mut issue = Issue::new(
-                project_id,
+                task.project_id,
                 spec.title.clone(),
                 spec.description.clone(),
                 kind,
                 IssueSource {
                     kind: IssueSourceKind::Internal,
-                    reference: Some(link_task_id.to_string()),
+                    reference: Some(format!("{}:{}", task.workflow.as_str(), task.id)),
                 },
                 Actor::System,
             )
