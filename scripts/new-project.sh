@@ -150,16 +150,60 @@ grep -qF "{ name = \"$NAME\" }" "$DENY_TOML" ||
 # The registry is the single list of projects; a project that is not in it can only be found
 # by reading the whole repository, and its build unit (root workspace or standalone) is what
 # decides which gate covers it.
-awk -v row="| $NAME | \`$PROJECT_DIR\` | Rust | 根 workspace | TBD | 新建工程，由 \`scripts/new-project.sh\` 生成 |" '
-  { lines[NR] = $0; if ($0 ~ /^\|/) last = NR }
+#
+# The row goes at the end of the *project* table, found by its header, and its column count is
+# taken from that header. Anchoring on "the last line that starts with a pipe" (what this used
+# to do) silently appended to whatever table came last once the file gained a second one, and
+# the `grep` that followed could not notice - it only asked whether the string appeared
+# anywhere. A hard-coded six-column row has the same failure after the header gains or loses a
+# column, which is a change this file has already seen once (the 构建单元 vocabulary).
+REGISTRY_HEADER="| 工程 | 路径 | 语言 | 构建单元 | 负责人 | 状态 |"
+REGISTRY_ROW="| $NAME | \`$PROJECT_DIR\` | Rust | 根 workspace | TBD | 新建工程，由 \`scripts/new-project.sh\` 生成 |"
+
+# `pipes()` counts the `|` so the row and the header can be compared: awk passes parameters by
+# value, so `gsub` there does not touch the caller's string.
+registry_content="$(awk -v header="$REGISTRY_HEADER" -v row="$REGISTRY_ROW" '
+  function pipes(text,   count) { count = gsub(/\|/, "|", text); return count }
+  { lines[NR] = $0 }
   END {
+    start = 0
+    for (i = 1; i <= NR; i++) {
+      if (lines[i] == header) { start = i; break }
+    }
+    if (start == 0) {
+      print "no project table: the header \"" header "\" is not in the registry"
+      exit 1
+    }
+    end = start + 1
+    while (end <= NR && lines[end] ~ /^\|/) end++
+    end--
+    if (pipes(row) - 1 != pipes(header) - 1) {
+      print "the row has " (pipes(row) - 1) " columns, the project table has " (pipes(header) - 1)
+      exit 1
+    }
     for (i = 1; i <= NR; i++) {
       print lines[i]
-      if (i == last) print row
+      if (i == end) print row
     }
   }
-' "$REGISTRY_BACKUP" > "$REGISTRY" || fail "failed to register $NAME in docs/projects.md"
-grep -qF "| $NAME |" "$REGISTRY" || fail "failed to register $NAME in docs/projects.md"
+' "$REGISTRY_BACKUP")" || fail "cannot add a row to the project table in docs/projects.md: $registry_content"
+printf '%s\n' "$registry_content" > "$REGISTRY" || fail "failed to register $NAME in docs/projects.md"
+
+# Verify the row landed *inside* that table and not somewhere else in the file.
+awk -v header="$REGISTRY_HEADER" -v row="$REGISTRY_ROW" '
+  { lines[NR] = $0 }
+  END {
+    start = 0
+    for (i = 1; i <= NR; i++) {
+      if (lines[i] == header) { start = i; break }
+    }
+    if (start == 0) exit 1
+    for (i = start + 1; i <= NR && lines[i] ~ /^\|/; i++) {
+      if (lines[i] == row) found = 1
+    }
+    exit(found ? 0 : 1)
+  }
+' "$REGISTRY" || fail "failed to register $NAME in docs/projects.md (the row is not in the project table)"
 
 trap cleanup EXIT
 

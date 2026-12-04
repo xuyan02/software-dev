@@ -1,19 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The repository pins its toolchain in rust-toolchain.toml; a component
-# installed for the "active" toolchain would land somewhere else whenever this
-# script is invoked from outside the repository, and every repository command
-# (which rustup routes to the pinned toolchain) would then fail with
-# `'cargo-fmt' is not installed for the toolchain '1.93.1'`.
-TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/rust-toolchain.toml")"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TOOLCHAIN_FILE="$ROOT/rust-toolchain.toml"
 
-echo "==> installing Rust toolchain ${TOOLCHAIN:-1.93.1}"
-rustup toolchain install "${TOOLCHAIN:-1.93.1}" --profile minimal
-rustup component add --toolchain "${TOOLCHAIN:-1.93.1}" rustfmt clippy
+# The repository pins its toolchain in rust-toolchain.toml, and that file is the only place
+# the version lives: `rustup` routes every cargo command in the repository to it, and CI
+# installs it from there too (`rustup show` in `.github/workflows/ci.yml`). A component
+# installed for the "active" toolchain would land somewhere else whenever this script is
+# invoked from outside the repository, and every repository command would then fail with
+# `'cargo-fmt' is not installed for the toolchain '<pinned>'`.
+#
+# A `sed` that matches nothing still exits 0 under `set -e`, so a renamed file, a
+# single-quoted value or a directory toolchain (`path = ...`) used to fall through to a
+# hard-coded version below: the components went to that version instead of the pinned one,
+# the script printed "installing Rust toolchain 1.93.1" as if it had read the file, and the
+# next gate failed with a message that pointed at nothing. Failing here instead names the
+# file that could not be read.
+if [[ ! -f "$TOOLCHAIN_FILE" ]]; then
+  echo "error: $TOOLCHAIN_FILE is missing; it is where the repository pins its toolchain" >&2
+  exit 1
+fi
 
-echo "==> installing common cargo tools (best effort)"
-cargo install --locked cargo-nextest cargo-deny cargo-audit sqlx-cli || true
+TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"[[:space:]]*$/\1/p' "$TOOLCHAIN_FILE" | head -n 1)"
+
+if [[ -z "$TOOLCHAIN" ]]; then
+  echo "error: $TOOLCHAIN_FILE declares no 'channel = \"...\"' line; cannot tell which toolchain to install" >&2
+  exit 1
+fi
+
+echo "==> installing Rust toolchain $TOOLCHAIN (pinned in rust-toolchain.toml)"
+rustup toolchain install "$TOOLCHAIN" --profile minimal
+rustup component add --toolchain "$TOOLCHAIN" rustfmt clippy
+
+# `cargo deny check` and `scripts/check-deny-coverage.sh` are part of the gate
+# (`scripts/check-all.sh` runs both), so cargo-deny is required: a `cargo install` line that
+# carries it together with the optional tools and swallows the failure (`... || true`) leaves
+# the next command failing with `error: no such command: deny`, long after the cause.
+echo "==> installing cargo-deny (required by scripts/check-all.sh)"
+cargo install --locked cargo-deny
+
+# The rest is convenience, and each one only affects itself: `cargo test` (not nextest),
+# `cargo deny check` (which covers advisories) and `just migrate` (sqlx-cli) are what the
+# gates call, so a failure here is reported and the script carries on.
+for tool in cargo-nextest cargo-audit sqlx-cli; do
+  echo "==> installing $tool (optional)"
+  if ! cargo install --locked "$tool"; then
+    echo "warning: $tool was not installed; the gates in scripts/check-all.sh do not need it" >&2
+  fi
+done
 
 echo "==> done"
-echo "Run: scripts/check-all.sh (needs cargo-deny above; the workflow editor needs npm)"
+echo "Run: scripts/check-all.sh (the workflow editor needs npm)"

@@ -1,16 +1,18 @@
 [package]
 name = "data-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 description = "A compact, arena-backed JSON-like data store"
-license = "MIT"
-rust-version = "1.93"
 
 # Member of the repository workspace at the repository root: one Cargo.lock and
-# one target/ directory, and `cargo fmt/clippy/test --workspace` covers it.
+# one target/ directory, and `cargo fmt/clippy/test --workspace` covers it. Every
+# shared value is inherited from `[workspace.package]`/`[workspace.dependencies]`
+# like the other members, so a version or an MSRV bump has one place to change.
 
 [dependencies]
-indexmap = "2"
-rustc-hash = "2"
-serde_json = { version = "1", features = ["preserve_order"] }
-thiserror = "2"
+indexmap = { workspace = true }
+rustc-hash = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

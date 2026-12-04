@@ -7,9 +7,10 @@
   `Cargo.lock` 和一个根 `target/`。
 - Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。唯一的例外是
   `docs/projects.md` 里登记为「独立 workspace」的工程（当前是
-  `capsules/{android,browser}-capsule`）；它们必须同时列在 `scripts/check-all.sh` 的
-  `STANDALONE` 与 CI 的 `standalone` 作业里，否则它们的测试、lint 与 `cargo deny check`
-  不会在任何门禁里执行。其它工程（含 `data-core`、`template-core`）一律是根 workspace 成员。
+  `capsules/{android,browser}-capsule`）；它们必须列在 `scripts/check-all.sh` 的 `STANDALONE`
+  里（CI 的 `check` 作业执行的就是这个脚本，没有第二份清单），否则它们的测试、lint 与
+  `cargo deny check` 不会在任何门禁里执行。其它工程（含 `data-core`、`template-core`）一律是
+  根 workspace 成员。
 
 ## 目录
 
@@ -46,8 +47,10 @@ scripts/new-project.sh <name>
 连续连字符（`demo--app` 的 crate 名 `demo__app` 不是 snake case，`clippy -D warnings` 直接失败），不能以
 数字开头，也不能是 Rust 关键字（`self`、`type`、`match` 等 cargo 会直接拒绝）。脚本在落盘前就拒绝这些
 形态，而不是等下一次 `scripts/check-all.sh` 在根 `Cargo.toml` 上报错。同一规则由
-`scripts/check-deny-coverage.sh` 在门禁里复核：根 `Cargo.toml` 的每个 member 都必须在 `deny.toml`
-里被点名，`deny.toml` 里的每个名字也必须是 member。
+`scripts/check-deny-coverage.sh` 在门禁里复核：`deny.toml` 的每一层都必须为每个 member 作出取舍
+（层看不到的 member 必须被该层点名，层能到达的 member 不能点名），点名的名字必须是 member，也不能是
+该层自己；member 之间的可达性由各 `Cargo.toml` 的 workspace 内依赖推出，与 `cargo deny check`
+检查的那张图一致。
 
 ## 分支与提交
 
@@ -65,9 +68,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-或 `./scripts/check-all.sh`：它依次执行上面三条、`scripts/check-deny-coverage.sh`（根 `Cargo.toml`
-的 member 与 `deny.toml` 列表是否互相覆盖）与 `cargo deny check`（license/advisory/依赖方向策略，
-见 `deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
-`cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们。CI 的 `check`、
-`standalone`、`editor` 三个作业覆盖同一组门禁；`editor` 跑的是 workflow-editor SPA 的
-`npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分）。
+或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、`scripts/check-deny-coverage.sh`
+（每一层是否为每个 member 作出取舍）与 `cargo deny check`（license/advisory/依赖方向策略，见
+`deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
+`cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
+workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
+命令的 `standalone` 作业），因此「加一条门禁」或「提升一个 workspace」只改脚本一处。另一处例外是
+workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，由 CI 的 `editor` 作业跑
+`npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分），脚本结束时也会打印
+同样三条命令。

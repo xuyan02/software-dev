@@ -5,86 +5,54 @@ on:
     branches: [master]
   pull_request:
 
+# Every job only reads the repository. Stating it here means a hijacked step (or an
+# action whose tag moved) inherits a token that cannot push, publish or edit the
+# repository, instead of the organization's default.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The gates are defined once, in `scripts/check-all.sh`, and this job calls it: fmt,
+  # clippy, tests, `scripts/check-deny-coverage.sh` and `cargo deny check` for the root
+  # workspace, then the same set for every workspace that is not a member of it (they
+  # carry their own `[workspace]`, so `--workspace` above never reaches them; the list
+  # lives in the script). Spelling the steps out again here - and the standalone
+  # workspace list in a matrix - meant every new gate had to be added twice, and three
+  # of this repository's rounds were fixes for exactly that: `cargo deny check` and
+  # `scripts/check-deny-coverage.sh` landed in the script first, and a workspace
+  # promoted to a member stayed in the matrix. One caller, one definition.
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93.1"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace
-      # `cargo deny check` cannot report a member its layer lists never mention, so
-      # "every member is named in deny.toml, and nothing else is" is checked on its own.
-      # `scripts/check-all.sh` runs the same script; docs/conventions.md says the CI jobs
-      # cover the same gates as the local script, so this is its CI entry point.
-      - name: Deny coverage
-        run: scripts/check-deny-coverage.sh
-      # deny.toml states the license/advisory/dependency-direction policy; it is
-      # only a gate when something runs it.
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The toolchain is pinned in `rust-toolchain.toml` (version, components and
+      # profile); `rustup` installs exactly that on the first command that reads the
+      # file, so the version is not repeated here.
+      - name: Toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # `cargo deny check` is part of the gate; the action installs the binary only.
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-deny
-      - name: Policy
-        run: cargo deny check
+      - name: Gates
+        run: scripts/check-all.sh
 
-  # Workspaces that are not members of the root workspace (they carry their own
-  # `[workspace]`); `--workspace` above never reaches them. Only repositories
-  # whose Cargo.toml has a `[workspace]` belong here.
-  standalone:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        workspace:
-          - projects/foundry/capsules/android-capsule
-          - projects/foundry/capsules/browser-capsule
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93.1"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ${{ matrix.workspace }}
-      - name: Format
-        run: cargo fmt --all --check
-        working-directory: ${{ matrix.workspace }}
-      - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
-        working-directory: ${{ matrix.workspace }}
-      - name: Test
-        run: cargo test --workspace
-        working-directory: ${{ matrix.workspace }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      - name: Policy
-        run: cargo deny check
-        working-directory: ${{ matrix.workspace }}
-
-  # The workflow editor is a real deliverable (its dist/ is copied into the
-  # control-plane image and served at /workflows/editor/), so its type check,
-  # bundle and vitest suites run here.
+  # The workflow editor is a separate npm package (its dist/ is copied into the
+  # control-plane image and served at /workflows/editor/), so `scripts/check-all.sh`
+  # cannot run it: it needs node, not a Rust toolchain. The script prints the same
+  # commands when it finishes.
   editor:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: projects/foundry/web/workflow-editor
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm

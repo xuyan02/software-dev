@@ -49,8 +49,9 @@ docs/                   # 跨工程约定（含 projects.md：工程登记处）
 - 单一 git 仓库，根目录即构建单元。
 - Cargo 不允许嵌套 workspace：Rust crate 都列在根 `Cargo.toml` 的 `members` 中。唯一的例外是
   `docs/projects.md` 里登记为「独立 workspace」的工程（当前只有
-  `capsules/{android,browser}-capsule`）：它们有自己的 `[workspace]`，由 `scripts/check-all.sh` 与
-  CI 的 `standalone` 作业各跑一遍 fmt/clippy/test/deny，不参与根 workspace 的 `cargo test --workspace`。
+  `capsules/{android,browser}-capsule`）：它们有自己的 `[workspace]`，由 `scripts/check-all.sh`
+  各跑一遍 fmt/clippy/test/deny（CI 的 `check` 作业执行的就是这个脚本），不参与根 workspace 的
+  `cargo test --workspace`。
 - 每个工程的代码放在 `projects/<name>/`；文档、迁移、部署配置跟随工程。
 - 共享依赖版本在根 `[workspace.dependencies]` 中声明，crate 用 `.workspace = true` 继承。
 - 新建工程：`scripts/new-project.sh <name>`，脚本会把新 crate 插入根 workspace、把它写进

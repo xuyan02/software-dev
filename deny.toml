@@ -33,13 +33,16 @@ multiple-versions = "warn"
 # always does) and nothing in the workspace would notice, so the rule lives
 # here and `cargo deny check` enforces it.
 #
-# Every package the root `Cargo.toml` lists as a member must be named in this
-# file: a new member that appears nowhere below is a hole in the rule, because
-# the deny lists are the only place a reversed edge is checked. The rule is
-# enforced, not documented: `scripts/check-deny-coverage.sh` (run by
-# `scripts/check-all.sh`, and by `xtask check`) fails when a member is not named
-# here or a name here is not a member, and `scripts/new-project.sh` writes the
-# new package name into every layer list below when it adds the member.
+# Every package the root `Cargo.toml` lists as a member must be named in *every*
+# layer below: a member that appears nowhere is a hole in the rule (no reversed
+# edge is checked for it), and a layer that lists only a few members is the same
+# hole for the rest - the reversed edge into a layer that forgot to name it goes
+# unnoticed. So each layer declares a decision for every member except itself.
+# The rule is enforced, not documented: `scripts/check-deny-coverage.sh` (run by
+# `scripts/check-all.sh`, and by `xtask check`) fails when a member is missing
+# from a layer, when a name here is not a member, or when a layer names itself,
+# and `scripts/new-project.sh` writes the new package name into every layer list
+# below when it adds the member.
 crates = [
   { name = "foundry-domain", deny = [
       { name = "__project__" },
@@ -95,10 +98,37 @@ crates = [
       { name = "xtask" },
   ] },
   # `arche-core` is the storage/engine library; the CLI and the server are the
-  # composition roots around it.
+  # composition roots around it. It depends on nothing else in the workspace, so
+  # it denies every other member - the same granularity as the two layers above.
+  # A short list here would leave the reversed edge (a member it may not see
+  # being added as its dependency) unnoticed, which is the hole this file exists
+  # to close; `scripts/check-deny-coverage.sh` now requires every layer to name
+  # every member.
   { name = "arche-core", deny = [
+      { name = "__project__" },
       { name = "arche" },
-      { name = "arche-server" },
       { name = "arche-client" },
+      { name = "arche-server" },
+      { name = "data-core" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-agent-runtime" },
+      { name = "foundry-agentd" },
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-app" },
+      { name = "foundry-cli" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-domain" },
+      { name = "foundry-shared" },
+      { name = "foundry-web" },
+      { name = "foundry-worker" },
+      { name = "graph-agent" },
+      { name = "linux-capsule" },
+      { name = "template-core" },
+      { name = "xtask" },
   ] },
 ]

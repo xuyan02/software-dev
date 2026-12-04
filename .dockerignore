@@ -1,4 +1,22 @@
+# The build context is the repository root (`Dockerfile:1`) and the builder copies whole
+# directories (`COPY projects/foundry ./projects/foundry`), so this file is the only filter
+# between a developer's machine and the image: what it does not exclude is sent to the
+# builder and kept in its cache.
 .git
 **/target
 **/node_modules
 projects/foundry/web/workflow-editor/dist
+
+# Local-only state and secrets, mirroring the "these never leave this machine" part of
+# `.gitignore`: `.env` carries the database and provider credentials, `data/` and
+# `*.sqlite*` are a developer's Arche workspaces and local databases, `*.log` and `**/dist`
+# are run output. `.env.example` stays in the context (it documents the keys).
+.env
+.env.local
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite3
+data/
+**/dist
