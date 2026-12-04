@@ -94,8 +94,8 @@ export function KeyInput({
   // Escape has to *cancel*, and it cannot do that by setting the draft back to `value`: the
   // `setState` above only schedules a render, while the `blur()` right after it dispatches
   // `focusout` synchronously - so `onBlur` still sees this render's closure, where `draft` is
-  // the text the user just typed and `value` is the old name. `draft.trim() === value` then
-  // does not hold and the commit runs: the rename is applied (a stage rename also rewrites
+  // the text the user just typed and `value` is the old name. `draft === value` then does not
+  // hold and the commit runs: the rename is applied (a stage rename also rewrites
   // `initial_stage` / `transitions[].to` / `reject_to` / `retry_to` and pushes an undo entry)
   // although the user pressed Escape. The flag is what `onBlur` reads instead, so cancelling
   // does not depend on a render having happened in between.
@@ -105,8 +105,14 @@ export function KeyInput({
     setRejected(null);
   }, [value]);
   // `storedProblem` describes `value`, so it only applies while the field shows that value; a
-  // draft the user is still editing is described by the refusal of its own commit.
-  const problem = rejected ?? (draft.trim() === value ? storedProblem : null);
+  // draft the user is still editing is described by the refusal of its own commit. The
+  // comparison is against the stored value *as it is*: trimming the draft here made the branch
+  // unreachable for every value with leading or trailing whitespace - the very values (a blank
+  // `display_name`, an assignment written through the API as `" x "`) that publish refuses - so
+  // the field looked normal while `invalid` was dropped. `onBlur` commits the trimmed text and
+  // `useEffect` then puts `value` back in the draft, so "unmodified" always means `draft ===
+  // value` here (`draft.trim() === value` also made the two disagree for `" x "`).
+  const problem = rejected ?? (draft === value ? storedProblem : null);
   return (
     <label className="field">
       {label}

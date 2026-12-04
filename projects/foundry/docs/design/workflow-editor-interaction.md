@@ -498,7 +498,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 | 对象 | 入口 | 默认值 | 创建后选中 | 焦点 |
 |---|---|---|---|---|
 | stage | 对象工具栏「阶段」/ 双击空白 | `stage_N`，无角色、无内容 | 新 stage | name 全选 |
-| operation | 对象工具栏「操作」拖到 stage | `operation_N`，display_name 空，roles 空，action 空 | 新 operation | 角色复选框 |
+| operation | 对象工具栏「操作」拖到 stage | `operation_N`，display_name 回退 name，description 说明所在 stage，roles 空，action 空 | 新 operation | 角色复选框 |
 | 子任务 | 对象工具栏「子任务」拖到 stage | `create_child`，默认子流程，title“子 Task” | 新进入效果 | 子流程输入 |
 | event | stage 检查器 `+ 事件` | 第一个未使用的事件类型，action 空 | 新 event | action |
 | 进入效果 | 检查器 `+ set_state` / `+ create_child` | `set_state: in_progress` 或默认子流程 | 新效果 | 对应字段 |
@@ -511,8 +511,8 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 入口是对象工具栏的「操作」：拖到 stage 图形或 operation 标签新建。stage 图形里没有 `+ 操作`、`+ 事件` 或 `+ 转移`。
 - 新建时名称自动生成 `operation_N`，保证同一 stage 内唯一；`roles` 初始为空，检查器聚焦角色复选框。勾选角色后角色同时加入 `active_roles`。
 - 没有声明任何角色时，检查器提示先去右侧「角色」面板添加角色；此时 operation 保持无角色并显示校验错误。
-- display_name 为空时画布上的 operation 标签回退显示 name；不建议留空，检查器显示“建议填写显示名”的轻提示。
-- 名称在失焦/Enter 时提交；非法或重复时保留输入内容，输入框标红（`aria-invalid`）并在字段下方显示具体原因，按 Escape 恢复原值。
+- `display_name` 与 `description` 都是发布必填（`invalid_display_name` / `invalid_description`，均为 `trim()` 非空；display_name 上限 100 字符，description 上限 1000 字符，与 `MAX_DISPLAY_NAME_LEN` / `MAX_DESCRIPTION_LEN` 同口径）。因此创建路径直接给出能通过校验的默认值（display_name 回退 name，description 写“在 stage X 中发送 Y”），而不是留空等作者发现；已有空值或超长值在字段下方标红并 `aria-invalid`，不再用“建议填写”的轻提示。画布上的 operation 标签显示 display_name（为空时回退 name）。
+- 名称在失焦/Enter 时提交；非法、重复或是平台命令保留名（`start` / `accept` / `reject` / `retry` / `abandon`，`reserved_operation`）时保留输入内容，输入框标红（`aria-invalid`）并在字段下方显示具体原因，按 Escape 恢复原值；草稿里已有的保留名同样就地提示。形状与保留名共用一份判断（`model.ts::operationNameProblem`）。
 - 删除 operation 不询问；可撤销。删除后选中下一个 operation，没有则上一个，再没有则 stage。
 - 角色授权只在检查器勾选；勾选和取消各产生一条撤销记录。
 
@@ -633,6 +633,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 移除一个被 operation 引用的 active role 时，先确认并列出受影响的 operation；确认后 operation 的 roles 中保留该名称并显示为无效标签，由用户逐个移除或重新加回角色。
 - `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
+- 检查器里的面板级状态（“添加全员确认”表单的 role / operation / target 与它的错误、变量面板的草稿行与重命名提示）属于当前 stage：`StageInspector` 以 `key={stage.name}` 挂载，切换 stage 时整体重挂载，`approvalRole` 取新 stage 的首个 active role。否则 React 复用同一实例，上一个 stage 的表单会留在新 stage 面板里（`<select>` 的值不在候选里显示空白，“生成”用错角色），上一个 stage 的错误/提示也会显示到当前对象上。
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
@@ -647,9 +648,9 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 
 **字段。**
 
-- `name`：同一 stage 内唯一；失焦/Enter 提交，重复/非法时保留输入并标红。
-- `display_name`：画布上 operation 标签的主文本；建议填写。
-- `description`：展示给发送者；多行文本。
+- `name`：同一 stage 内唯一；失焦/Enter 提交，重复/非法/平台命令保留名（`start` / `accept` / `reject` / `retry` / `abandon`，`reserved_operation`）时保留输入并标红。
+- `display_name`：画布上 operation 标签的主文本；**必填**（`invalid_display_name`：`trim()` 非空、至多 100 字符）。新建时回退 name，清空或超长时字段标红并在下方给出原因。
+- `description`：展示给发送者；多行文本，**必填**（`invalid_description`：`trim()` 非空、至多 1000 字符），校验错误 `stages[i].operations[j].description` 定位到该输入框（`data-field="operation-description"`）。
 - `roles`：列出流程声明的全部角色，多选；至少一个。勾选角色会同时把它加入当前 stage 的 `active_roles`；取消勾选只从 operation 移除。这是唯一的授权手势，画布上没有角色线。
   - 只剩一个已选角色时，该复选框禁用，提示“至少保留一个角色；如需停用此操作，请删除操作”。
   - 如果 operation.roles 中存在已不在 `active_roles` 的角色（旧数据或移除角色后），显示为红色无效标签，带 `×` 移除；不要隐藏。
@@ -811,6 +812,8 @@ RFC 0007 §11 规定的目标编辑器：
 3. 行/字段高亮 1.5 秒；尊重 `prefers-reduced-motion`。
 4. 检查器滚动到字段并聚焦：
    - `stages[i].operations[j].action` → operation 的 action 输入框。
+   - `stages[i].operations[j].name` / `.display_name` / `.description` → 对应的 name / 显示名 / 说明字段（`data-field="operation-name"` / `"operation-display"` / `"operation-description"`）。
+   - `stages[i].operations[j].roles` / `.roles[k]` → operation 的角色复选框组（`data-field="operation-roles"`）。
    - `stages[i].transitions[j].on` → 转移的 `on` 输入框。
    - `stages[i].transitions[j].to` → `to` 下拉。
    - `stages[i].reject_to` / `stages[i].retry_to` → 对应的 stage 引用下拉（`data-field="reject_to"` / `"retry_to"`）。

@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { autoLayout } from './layout';
 import {
   END_NODE,
+  MAX_DESCRIPTION_LEN,
   MAX_DISPLAY_NAME_LEN,
+  RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
   deriveEdges,
+  descriptionProblem,
   displayNameProblem,
   moveItem,
+  operationNameProblem,
   parseTitle,
   renameStage,
   roleReferenceTargets,
@@ -362,6 +366,27 @@ describe('operation names', () => {
     });
     expect(uniqueOperationName(stage)).toBe('operation_2');
   });
+
+  it('refuses the names the platform owns', () => {
+    // `validate.rs` refuses these with `reserved_operation`; all of them satisfy the shape
+    // check, so only this list keeps them out of a draft.
+    expect(RESERVED_OPERATION_NAMES).toEqual([
+      'start',
+      'accept',
+      'reject',
+      'retry',
+      'abandon',
+    ]);
+    for (const name of RESERVED_OPERATION_NAMES) {
+      expect(operationNameProblem(name)).toContain('reserved_operation');
+    }
+    // `failed` is deliberately not reserved: a workflow operation of that name wins over the
+    // platform's failure operation, so the definition may declare it.
+    expect(operationNameProblem('failed')).toBeNull();
+    expect(operationNameProblem('operation_1')).toBeNull();
+    expect(operationNameProblem('Start')).not.toBeNull();
+    expect(operationNameProblem('')).not.toBeNull();
+  });
 });
 
 describe('variable names and display names', () => {
@@ -390,5 +415,15 @@ describe('variable names and display names', () => {
     expect(
       displayNameProblem('a'.repeat(MAX_DISPLAY_NAME_LEN + 1)),
     ).toContain('100');
+  });
+
+  it('holds a description to the same publish rule', () => {
+    expect(descriptionProblem('发送给审批人')).toBeNull();
+    expect(descriptionProblem('')).toContain('invalid_description');
+    expect(descriptionProblem('   ')).toContain('invalid_description');
+    expect(descriptionProblem('a'.repeat(MAX_DESCRIPTION_LEN))).toBeNull();
+    expect(
+      descriptionProblem('a'.repeat(MAX_DESCRIPTION_LEN + 1)),
+    ).toContain('1000');
   });
 });

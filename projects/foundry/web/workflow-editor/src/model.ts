@@ -87,6 +87,25 @@ export function displayNameProblem(value: string): string | null {
   return null;
 }
 
+/** `MAX_DESCRIPTION_LEN` in `crates/domain/src/task/definition/validate.rs`. */
+export const MAX_DESCRIPTION_LEN = 1000;
+
+/**
+ * Why an operation `description` would fail publish (`invalid_description`), or `null`.
+ *
+ * Same rule as `displayNameProblem` and for the same reason: `publish` validates the draft body
+ * as it is, so an empty description is a publish error, not a missing optional field.
+ */
+export function descriptionProblem(value: string): string | null {
+  if (value.trim() === '') {
+    return '说明不能为空（发布校验会以 invalid_description 拒绝）。';
+  }
+  if ([...value].length > MAX_DESCRIPTION_LEN) {
+    return `说明不能超过 ${MAX_DESCRIPTION_LEN} 个字符（当前 ${[...value].length} 个）。`;
+  }
+  return null;
+}
+
 /**
  * The name rules a variable must satisfy wherever it is declared, i.e. the ones publish
  * enforces through `validate_var` (`invalid_variable_name`, `script_reserved_name`) plus the
@@ -105,6 +124,43 @@ export function variableNameProblem(candidate: string): string | null {
   }
   if (isReservedScriptWord(candidate)) {
     return `${candidate} 是脚本语言的保留字，脚本里无法引用它；发布校验会以 script_reserved_name 拒绝。`;
+  }
+  return null;
+}
+
+/**
+ * The operation names a workflow may not declare: the platform commands
+ * `START_OPERATION` / `ACCEPT_OPERATION` / `REJECT_OPERATION` / `RETRY_OPERATION` /
+ * `ABANDON_OPERATION` (`crates/domain/src/task/model.rs`).
+ *
+ * `validate.rs` refuses them with `reserved_operation`: `start` / `accept` / `reject` are what
+ * the platform itself sends, and `retry` / `abandon` are intercepted by the runtime before a
+ * workflow operation of that name (`runtime.rs`), so a declared operation of that name could
+ * never be called - or would have its action replaced. All five match `isKey`, so the shape
+ * check alone lets them through.
+ */
+export const RESERVED_OPERATION_NAMES: readonly string[] = [
+  'start',
+  'accept',
+  'reject',
+  'retry',
+  'abandon',
+];
+
+/**
+ * The name rules an operation must satisfy: the ones publish enforces through
+ * `invalid_operation` and `reserved_operation`.
+ *
+ * Both the rename path and every existing row use this, so a name that can be saved but never
+ * published (or never called) cannot be produced - and one written through the API cannot stay
+ * unmarked.
+ */
+export function operationNameProblem(candidate: string): string | null {
+  if (!isKey(candidate)) {
+    return '操作 name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
+  }
+  if (RESERVED_OPERATION_NAMES.includes(candidate)) {
+    return `${candidate} 是平台命令的保留名（start / accept / reject / retry / abandon），发布校验会以 reserved_operation 拒绝。`;
   }
   return null;
 }

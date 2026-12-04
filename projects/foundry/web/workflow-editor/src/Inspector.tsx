@@ -11,12 +11,15 @@ import {
   applyApprovalTemplate,
   approvalPattern,
   compactScript,
+  descriptionProblem,
+  displayNameProblem,
   effectDisplayLabel,
   effectKind,
   eventKindLabel,
   findStage,
   isKey,
   moveItem,
+  operationNameProblem,
   renameStage,
   roleReferenceTargets,
   selectionAfterRoleDelete,
@@ -331,6 +334,11 @@ function OperationInspector({
   const invalidRoles = operation.roles.filter(
     (role) => !stage.active_roles.includes(role),
   );
+  // The three required fields of an operation, each held to the rule publish enforces, so the
+  // checks below and the rename path share one source instead of a local spelling per field.
+  const nameProblem = operationNameProblem(operation.name);
+  const displayProblem = displayNameProblem(operation.display_name);
+  const descriptionIssue = descriptionProblem(operation.description);
   const tokens = scriptScope(
     body,
     stage,
@@ -340,9 +348,12 @@ function OperationInspector({
   );
   const rename = (next: string): string | null => {
     if (next === operation.name) return null;
-    if (!isKey(next)) {
-      return '操作 name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
-    }
+    // The shape *and* the platform command names, from the one place that mirrors
+    // `validate.rs` (`invalid_operation` / `reserved_operation`): `retry` and `abandon` are
+    // intercepted by the runtime before a workflow operation of that name, so saving one would
+    // produce an operation publish refuses and no client could ever send.
+    const problem = operationNameProblem(next);
+    if (problem) return problem;
     if (
       stage.operations.some(
         (item, itemIndex) => itemIndex !== index && item.name === next,
@@ -382,13 +393,20 @@ function OperationInspector({
         label="名称（同一 stage 内唯一）"
         readOnly={false}
         field="operation-name"
+        invalid={nameProblem}
         onCommit={rename}
       />
+      {/* `display_name` and `description` are both required by publish
+          (`validate.rs::validate_operation`, `invalid_display_name` / `invalid_description`), so
+          each field carries the rule and says why it is red. The old hint ("建议填写显示名") told
+          the author that a field which blocks publish was optional, and `invalid_description`
+          had no `data-field` to be located at. */}
       <label className="field">
         显示名
         <input
           value={operation.display_name}
           data-field="operation-display"
+          aria-invalid={displayProblem !== null || undefined}
           onChange={(event) =>
             mutate((value) => (value.display_name = event.target.value), {
               coalesce: true,
@@ -396,8 +414,8 @@ function OperationInspector({
             })
           }
         />
-        {operation.display_name.trim() === '' && (
-          <span className="hint">建议填写显示名；卡片目前回退显示 name。</span>
+        {displayProblem !== null && (
+          <span className="error-text">{displayProblem}</span>
         )}
       </label>
       <label className="field">
@@ -405,6 +423,8 @@ function OperationInspector({
         <textarea
           rows={3}
           value={operation.description}
+          data-field="operation-description"
+          aria-invalid={descriptionIssue !== null || undefined}
           onChange={(event) =>
             mutate((value) => (value.description = event.target.value), {
               coalesce: true,
@@ -412,6 +432,9 @@ function OperationInspector({
             })
           }
         />
+        {descriptionIssue !== null && (
+          <span className="error-text">{descriptionIssue}</span>
+        )}
       </label>
       <div className="field-label">允许的角色（至少一个）</div>
       <div className="role-checks" data-field="operation-roles">
@@ -2135,8 +2158,17 @@ export function Inspector({
 
   let content: ReactNode;
   if (selection.kind === 'stage') {
+    // `key` binds the panel to the stage it shows: `StageInspector` and the panels under it hold
+    // per-object state (the approval form's role/operation/target and its error, and
+    // `VariablesEditor`'s draft rows and its rename notice). Switching from stage A to stage B
+    // keeps the same element type and position in the tree, so React reused the instance and
+    // that state came along: the approval form stayed open with A's role (not one of B's active
+    // roles, so the select showed blank and `applyApprovalTemplate` refused the generation), and
+    // A's `approvalError` / "N 处脚本仍使用旧名称" notice was shown under B's fields. Remounting
+    // on the stage name makes every one of them start from the new stage.
     content = (
       <StageInspector
+        key={stage.name}
         body={body}
         stage={stage}
         readOnly={readOnly}

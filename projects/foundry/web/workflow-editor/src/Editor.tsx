@@ -482,20 +482,30 @@ export function Editor({ workflow }: { workflow: string }) {
     if (readOnly) return;
     const stage = findStage(bodyRef.current, stageName);
     if (!stage) return;
+    // `display_name` and `description` are required by publish (`invalid_display_name` /
+    // `invalid_description`), so the two defaults are values that pass: every operation used to
+    // be created with both empty and therefore started with two publish errors it could only
+    // clear by typing into two fields nobody had marked as required. The name is the one value
+    // there already is, and the description says where the operation lives - the same fallback
+    // the variable rows use (§12.7).
+    const name = uniqueOperationName(stage);
     const [next, index] = addOperation(bodyRef.current, stageName, {
-      name: uniqueOperationName(stage),
-      display_name: '',
-      description: '',
+      name,
+      display_name: name,
+      description: `在 stage ${stageName} 中发送 ${name}。`,
       roles: [],
       action: '',
     });
     applyBody(next, '添加操作');
     setSelection({ kind: 'operation', stage: stageName, index });
     centerStage(stageName);
+    // The name, display name and description now start out valid, so the first thing left to
+    // decide is the roles; with no declared role there is no checkbox to focus, and the panel
+    // says to add one, so the caret goes to the description the author may still want to edit.
     focusField(
       bodyRef.current.roles.length > 0
         ? 'operation-roles'
-        : 'operation-display',
+        : 'operation-description',
       stageName,
       bodyRef.current.roles.length === 0,
     );
@@ -687,9 +697,13 @@ export function Editor({ workflow }: { workflow: string }) {
             ? 'operation-name'
             : property === 'display_name'
               ? 'operation-display'
-              : property === 'action'
-                ? 'action'
-                : null
+              : property === 'description'
+                ? 'operation-description'
+                : property === 'roles' || property.startsWith('roles[')
+                  ? 'operation-roles'
+                  : property === 'action'
+                    ? 'action'
+                    : null
           : kind === 'event'
             ? property === 'event'
               ? 'event-kind'
