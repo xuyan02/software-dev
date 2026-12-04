@@ -56,7 +56,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-
 /// Write one screenshot under a name that cannot collide with an existing file.
 ///
 /// The demo used to write `/tmp/NAME-before.png` with `fs::write`, which follows symlinks and

@@ -16,16 +16,6 @@ ENABLE_LINGER=0
 ANDROID_CLI_TOOLS="${ANDROID_CLI_TOOLS:-16111833}"
 ANDROID_API="${ANDROID_API:-34}"
 ANDROID_IMAGE="${ANDROID_IMAGE:-system-images;android-34;google_apis;x86_64}"
-TMP_DIR="$(mktemp -d)"
-SMOKE_CONTAINERS=()
-cleanup() {
-    for container in "${SMOKE_CONTAINERS[@]}"; do
-        podman rm -f "$container" >/dev/null 2>&1 || true
-    done
-    rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-
 usage() {
     cat <<EOF
 Usage: ./install.sh [options]
@@ -224,60 +214,21 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     if ! podman image exists "$IMAGE" >/dev/null 2>&1; then
         echo "==> skipping smoke test: image $IMAGE is missing"
     else
-        NAME="android-capsule-smoke-$$"
-        echo "==> smoke test (boot can take 1-3 minutes)"
-        CID="$(podman run -d --rm --name "$NAME" \
-            --device /dev/kvm \
-            --shm-size 2g \
-            --tmpfs /tmp:rw,size=2g \
-            --tmpfs /run:rw,size=64m \
-            --memory 4096m \
-            --cpus 2 \
-            --pids-limit 1024 \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            -p "127.0.0.1::5555" \
-            "$IMAGE")"
-        SMOKE_CONTAINERS+=("$CID")
-        # Let podman pick the host port and read it back. Probing for a free port first
-        # needed python3, and a missing python3 used to turn this whole verification into a
-        # silent skip that still exited 0; letting the container runtime assign the port also
-        # cannot lose a race to another process taking the port between probe and start.
-        PORT="$(podman port "$CID" 5555 | head -n 1 | sed 's/.*://')"
-        if [[ -z "$PORT" ]]; then
-            echo "==> smoke test: podman did not publish a host port for $CID" >&2
-            podman logs "$CID" >&2 || true
+        # The smoke test is the library's own demo, not a second copy of the container
+        # specification. `AndroidCapsule::create()` is what a caller runs: the create arguments
+        # (`src/lib.rs`, `build_create_args_owned`), the port publishing and the readiness probe
+        # (`src/adb.rs`, `wait_for_device`/`wait_for_boot`) are the ones the crate ships. The block
+        # that used to live here repeated all of them - `--device /dev/kvm`, `--shm-size`,
+        # `--memory`, `--cpus`, `--pids-limit`, `--cap-drop`, `--security-opt`, `-p 127.0.0.1::5555`
+        # plus its own `adb connect` and 120 x 2 s `getprop sys.boot_completed` poll - so a change
+        # to either side let the test pass against an approximation of the delivered path. The
+        # repo gate (`scripts/check-all.sh`, the CI `standalone` job) never runs podman, so this is
+        # the only place the image is really started; it has to be the real path.
+        echo "==> smoke test: cargo run --bin androidcapsule -- demo (boot can take 1-3 minutes)"
+        if ! cargo run --quiet --bin androidcapsule -- demo; then
+            echo "==> smoke test failed" >&2
             exit 1
         fi
-        SERIAL="127.0.0.1:$PORT"
-        echo "    adb target $SERIAL"
-        adb disconnect "$SERIAL" >/dev/null 2>&1 || true
-        adb connect "$SERIAL" >/dev/null 2>&1 || true
-        READY=0
-        for _ in $(seq 1 120); do
-            if [[ "$(adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
-                READY=1
-                break
-            fi
-            sleep 2
-        done
-        if [[ "$READY" -eq 1 ]]; then
-            echo "    Android boot completed"
-            if adb -s "$SERIAL" exec-out screencap -p >"$TMP_DIR/smoke.png" 2>/dev/null \
-                && grep -q 'PNG' "$TMP_DIR/smoke.png"; then
-                echo "    screencap OK"
-            else
-                echo "    screencap failed" >&2
-                podman logs "$CID" >&2 || true
-                exit 1
-            fi
-        else
-            echo "    Android did not finish booting; logs:" >&2
-            podman logs "$CID" >&2 || true
-            exit 1
-        fi
-        adb disconnect "$SERIAL" >/dev/null 2>&1 || true
-        podman rm -f "$CID" >/dev/null 2>&1 || true
     fi
 fi
 

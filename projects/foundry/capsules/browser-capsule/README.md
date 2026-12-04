@@ -15,6 +15,17 @@
 
 容器共享宿主内核，不是硬安全边界；对抗性代码请用 microVM。
 
+**已知边界：CDP 端口没有认证。** `create()` 把 Chromium 的 DevTools 端点发布在
+`127.0.0.1:<随机端口>`，而 Chromium 的 `--remote-debugging-port` 只能指定地址和端口，没有
+任何要求凭据的选项。loopback 不是按进程隔离的命名空间：同机的任何本地账户都能连
+`127.0.0.0/8`，扫到该端口的进程就能用 `Runtime.evaluate`、`Page.navigate`、
+`Network.getAllCookies` 读取这个胶囊访问过的页面与其中的会话 Cookie，并接管浏览器。
+
+要关掉它需要一跳**能够**认证的转发（镜像里 `images/browser-capsule/entrypoint.sh` 现在用
+`socat` 原样转发，可以改成带 token 校验的转发并发布那一层），或把胶囊跑在专用的单用户宿主/
+账户上。在此之前：只在「本机其它账户可信」的宿主上运行，并且不要让它访问会话状态属于真实
+用户的页面。对照做法见 `capsules/linux-capsule` 的 sidecar 端口，它带 bearer token。
+
 ## 目录
 
 ```

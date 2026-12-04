@@ -6,6 +6,24 @@
 //!
 //! It is not a hard security boundary: containers share the host kernel. Use a
 //! microVM if the workload is adversarial.
+//!
+//! # Known boundary: the CDP port has no authentication
+//!
+//! `create()` publishes Chromium's DevTools endpoint on `127.0.0.1:<random>`, and Chromium has
+//! no way to require a credential on it: `--remote-debugging-port` accepts a bind address and a
+//! port, nothing else. Loopback is not a per-process namespace - every local account can connect
+//! to `127.0.0.0/8` - so on a host with other users, anything that scans local ports finds this
+//! endpoint and can drive the browser: `Runtime.evaluate`, `Page.navigate` and
+//! `Network.getAllCookies` read the pages the capsule visited and the cookies they hold, and the
+//! same page-tree is what the agent is operating while acting for a user.
+//!
+//! Closing it needs a hop that *can* authenticate, which is why it is not closed here: put a
+//! token-checking relay in the image in front of Chromium (`images/browser-capsule/entrypoint.sh`
+//! currently relays with plain `socat`) and publish the relay instead, or run the capsule under a
+//! dedicated, single-user host or user. Until one of those is in place, only run this capsule on a
+//! host whose other local accounts are trusted, and do not point it at pages whose session state
+//! belongs to a real user. The `linux-capsule` sidecar port is the contrast: it carries a bearer
+//! token (`capsules/linux-capsule/src/lib.rs`, `LINUX_CAPSULE_TOKEN`).
 
 mod cdp;
 mod podman;
