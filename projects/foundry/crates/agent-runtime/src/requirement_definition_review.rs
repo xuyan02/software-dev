@@ -170,4 +170,14 @@ mod tests {
             vec![DONE_EXIT, FAILED_EXIT]
         );
     }
+
+    /// The mirror of the content review's boundary: this stage judges one
+    /// object's fields against `arche help requirement-*`, and says so where the
+    /// whole-space criteria used to be repeated.
+    #[test]
+    fn the_definition_review_judges_fields_and_leaves_whole_space_questions_alone() {
+        assert!(DEFINITION_REVIEW_SYSTEM_PROMPT.contains("单个对象的字段是否符合"));
+        assert!(DEFINITION_REVIEW_SYSTEM_PROMPT.contains("requirement-content-review"));
+        assert!(DEFINITION_REVIEW_SYSTEM_PROMPT.contains("不判断整份空间是否完整"));
+    }
 }

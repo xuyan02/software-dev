@@ -167,4 +167,16 @@ mod tests {
             vec![DONE_EXIT, FAILED_EXIT]
         );
     }
+
+    /// The two requirement review stages run over the same objects on the same
+    /// branch and both write open comments, so overlapping criteria meant one
+    /// defect was commented on twice and fixed twice. Each prompt now names what
+    /// the other stage owns; a stage that starts judging the other's criteria
+    /// again would have to delete that paragraph first.
+    #[test]
+    fn the_content_review_leaves_field_definitions_to_the_definition_review() {
+        assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("requirement-definition-review"));
+        assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("字段级判据不在"));
+        assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("requirement-style-review"));
+    }
 }
