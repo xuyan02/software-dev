@@ -51,13 +51,16 @@ workflow 中的字符串，两者刻意分开：
 |---|---|---|
 | `pending` | 尚未开始 | `start`（保留操作）→ `in_progress` |
 | `in_progress` | 当前 stage 正在推进 | 阶段动作发操作；`failed` 进入可重试失败；`abandon`（以 `abandoned` 完成） |
-| `failed` | 当前 stage 未能完成，保留 stage | `retry`（回到当前 stage 重新开始）/ `abandon`（以 `abandoned` 完成） |
+| `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result` 并立刻求值一次 transition）/ `abandon`（以 `abandoned` 完成） |
 | `completed` | 终态；`result` 说明结果（`completed` / `approved` / `abandoned` 等） | — |
 
 `abandon`（`POST /tasks/{id}/abandon`，控制台「放弃任务」）是卡住的活跃任务的人工出口，所以
 `in_progress` 也能用它离开。完成前仍然要求没有「在跑」的子任务：`pending` / `in_progress` 的子任务
 会让 `abandon` 以 `ChildrenNotCompleted` 拒绝，只有已经 `failed` 的子任务被豁免（`failed` 不是终态，
-放弃卡住的父任务时它不可能先变成 `completed`）。
+放弃卡住的父任务时它不可能先变成 `completed`）。失败出口（`result` 为 `failed` / `infeasible` /
+`obsolete`）是同一口径：豁免的是「已经失败」的那个子任务，`pending` / `in_progress` 的子任务照样让
+`complete_task` 以 `ChildrenNotCompleted` 拒绝——失败出口是因为已经发生的失败才成立，不是从还在跑的
+子任务下面收尾的出口。
 
 依赖与子任务同一口径：`pending` / `in_progress` 的依赖让完成以 `DependencyBlocked` 拒绝，而停在
 `failed` 的依赖在 `result` 为 `failed` / `infeasible` / `obsolete` / `abandoned` 时被豁免——否则串行

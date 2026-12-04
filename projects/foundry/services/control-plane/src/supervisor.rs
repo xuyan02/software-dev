@@ -92,6 +92,14 @@ impl AgentSupervisor {
         {
             if let Some(pid) = self.process_pid(id).await
                 && process_alive(pid)
+                // The same question the loop above asks. `agent_processes.pid` is written by
+                // the child's exit task and every one of those writes is best effort, so the
+                // row - and therefore `running` - can name a pid which has since exited and
+                // been handed to an unrelated process of the host. Without the identity check
+                // `terminate_agentd` would send nothing to that process, the wait below would
+                // run its full five seconds because it never dies, and the fallback would
+                // SIGKILL it.
+                && is_agentd(pid)
                 && !pids.iter().any(|(_, known)| *known == pid)
             {
                 pids.push((id, pid));
@@ -104,15 +112,31 @@ impl AgentSupervisor {
             terminate_agentd(*pid);
         }
         for _ in 0..50 {
-            if pids.iter().all(|(_, pid)| !process_alive(*pid)) {
+            // A pid which is gone, or which is now somebody else's process, is not an agentd
+            // that owes us a shutdown: waiting the full five seconds for it only slows the
+            // exit down.
+            if pids
+                .iter()
+                .all(|(_, pid)| !process_alive(*pid) || !is_agentd(*pid))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         for (id, pid) in &pids {
-            if process_alive(*pid) {
+            // Every pid in `pids` was an agentd when it was collected, but this loop runs
+            // after a five second wait: by now it may have exited and its pid may already
+            // belong to another process. `kill_force` has no guard of its own, so ask the
+            // identity question once more instead of SIGKILLing whatever took the pid.
+            if process_alive(*pid) && is_agentd(*pid) {
                 tracing::warn!(agent_id = %id, pid = *pid, "agentd ignored SIGTERM; killing");
                 kill_force(*pid);
+            } else if process_alive(*pid) {
+                tracing::warn!(
+                    agent_id = %id,
+                    pid = *pid,
+                    "pid no longer belongs to an agentd; not killing it"
+                );
             }
             let _ = self.store.agent_process_stopped(*id).await;
         }

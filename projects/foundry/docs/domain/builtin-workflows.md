@@ -105,7 +105,10 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 活跃组时同样进入 `waiting_failed`——被放弃的组是 `completed` + `result = 'abandoned'`，`count_children`
 会把它当成功、`count_failed_children` 看不到它，只有这个判据能发现「这一组设计从未合入」。
 `waiting_failed` 是带 `retry_to: waiting` 的失败阶段：本轮停在可重试的 `Failed`，重试失败的组（复用同一
-Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组继续执行、集成分支照常审查合入并清理。它不用
+Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组继续执行、集成分支照常审查合入并清理。重试本轮
+时 `waiting` 是按组任务**当前状态**立刻求值一次的，不等事件：`waiting_failed` 期间组报告的
+`child.state_changed` 都被丢弃了，重入后如果还等事件，这一轮就再也不会被求值。所以顺序是「先重试失败的组、
+再重试本轮」——组还是 `failed` 时重试本轮，会立刻又停在 `waiting_failed`，这时再重试组即可。它不用
 `ended` + `result = 'failed'` 结束，因为那是终态：父任务 `Completed` 之后，仍然 `pending` 的组和已经建好
 的集成分支都再没有阶段能收口（这些组也只能被人工逐个放弃）。`waiting` 的 `child.state_changed` 事件不写
 任何变量，它只是让阶段在组报告状态时重新判定 transition。
@@ -132,8 +135,10 @@ Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组�
 → 提交、推送、提交 MR；没有暂存改动、平台还没有 MR、但分支相对 `group_target_branch` 有内容
 （`arche diff --ref`）→ 重新 `arche push`（幂等）后再提交 MR，这样一次失败的推送能在重试中收敛；
 没有内容可提交 → 走 `skipped`（`result = 'unchanged'`），不推送也不创建 MR——推送一个 head 等于目标
-分支的分支只会换来平台的 `source branch has no new commit`，让本组每轮都 `failed`；其余情况复用平台
-已记录的 MR。
+分支的分支只会换来平台的 `source branch has no new commit`，让本组每轮都 `failed`；`arche diff --ref`
+本身失败（引用解析不到、shell 报错、超时）不算「没有内容」：这时分支里有没有东西是未知的，走
+`skipped` 会把这组已经提交的设计当成「已经和代码一致」静默丢掉，所以它让本组 `failed`（可见、可重试）；
+其余情况复用平台已记录的 MR。
 
 `submitted` 与 `resubmitted` 分开表达「这一轮有没有新内容」：summary 节点把本轮是否产生改动写成
 `changed` 交给 agentd，`submitted + changed` 发 `submitted`（新内容，`resubmit_rounds` 归零），

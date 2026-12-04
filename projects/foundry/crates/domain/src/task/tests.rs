@@ -2612,24 +2612,112 @@ fn a_round_stopped_by_a_failed_group_retries_back_into_waiting() {
     let stopped = group_reported(&workflow, state, failed, TaskState::Failed, "failed");
     assert_eq!(stopped.task.stage.as_deref(), Some("waiting_failed"));
 
-    let retried = operation(
+    // A round retried while its group is still `failed` is decided by `waiting` itself: the
+    // retry re-enters the stage and evaluates its conditions there, so the round stops in
+    // its failure stage again. Nothing else would ever evaluate `waiting`: it wakes on
+    // `child.state_changed`, and the failure stage drops every event that could have woken
+    // it - leaving the task `in_progress` in a stage with no role and no operation.
+    let bounced = operation(
         &workflow,
-        aggregate_of(stopped),
+        aggregate(
+            stopped.task,
+            stopped.actors,
+            stopped.dependencies,
+            vec![group(failed, TaskState::Failed, "failed")],
+        ),
         crate::RETRY_OPERATION,
         Uuid::now_v7(),
     );
-    assert_eq!(retried.task.stage.as_deref(), Some("waiting"));
-    assert_eq!(retried.task.state, TaskState::InProgress);
+    assert_eq!(bounced.task.stage.as_deref(), Some("waiting_failed"));
+    assert_eq!(bounced.task.state, TaskState::Failed);
 
-    // With the group delivered, the same round moves on instead of failing again.
+    // The documented order is the other way round: the failed group is retried first, then
+    // this round. Its group is `completed` by now, and the event that would have woken the
+    // round was dropped in `waiting_failed`, so the re-entered `waiting` has to decide from
+    // the group's current state on its own - it moves on to `structure_survey` without
+    // another event ever arriving.
     let resumed = aggregate(
-        retried.task,
-        retried.actors,
-        retried.dependencies,
+        bounced.task,
+        bounced.actors,
+        bounced.dependencies,
         vec![group(failed, TaskState::Completed, "merged")],
     );
-    let mutation = group_reported(&workflow, resumed, failed, TaskState::Completed, "merged");
-    assert_eq!(mutation.task.stage.as_deref(), Some("structure_survey"));
+    let retried = operation(&workflow, resumed, crate::RETRY_OPERATION, Uuid::now_v7());
+    assert_eq!(retried.task.stage.as_deref(), Some("structure_survey"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+}
+
+#[test]
+fn retrying_a_stage_clears_the_result_of_the_failed_attempt() {
+    // `dispatch` leaves for `dispatch_failed` on `result == 'failed'`, and the `failed`
+    // operation writes that into the task variables. Keeping it across the retry sent the
+    // re-entered `dispatch` straight back to `dispatch_failed` before the scanner could send
+    // a single operation, which made `dispatch_failed.retry_to` worthless.
+    let workflow = builtin("design_consistency_maintenance");
+    let mut parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::Failed,
+            Some("dispatch_failed"),
+        ),
+    );
+    parent.task_variables.insert(
+        crate::RESULT_VARIABLE.to_string(),
+        VariableValue::String("failed".to_string()),
+    );
+    let retried = operation(
+        &workflow,
+        aggregate(parent, vec![], vec![], vec![]),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("dispatch"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+}
+
+#[test]
+fn a_failed_result_still_refuses_a_child_that_is_still_running() {
+    // A failing result exempts the child that *already failed* - the exit happens because of
+    // it - but not the children that are still on their way: a `pending` child is a group
+    // waiting for its dependency, and an `in_progress` one is an agent still working on the
+    // same project. Completing the parent under it leaves that agent editing code and opening
+    // merge requests for a task that is already `Completed`, which is exactly what `abandon`
+    // refuses.
+    let workflow = builtin("project");
+    let running = Uuid::now_v7();
+    let state = aggregate(
+        task("project", TaskState::InProgress, Some("goal")),
+        vec![],
+        vec![],
+        vec![
+            ChildState {
+                task_id: Uuid::now_v7(),
+                workflow: WorkflowId::new("goal_clarification"),
+                state: TaskState::Failed,
+                result: None,
+            },
+            ChildState {
+                task_id: running,
+                workflow: WorkflowId::new("goal_clarification"),
+                state: TaskState::InProgress,
+                result: None,
+            },
+        ],
+    );
+    let error = apply(
+        &workflow,
+        state,
+        TaskEvent::ChildStateChanged {
+            child_id: Uuid::now_v7(),
+            child_workflow: WorkflowId::new("goal_clarification"),
+            child_state: TaskState::Failed,
+            result: Some(TaskResult::new("failed")),
+        },
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(error, TaskError::ChildrenNotCompleted);
 }
 
 #[test]

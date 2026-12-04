@@ -119,10 +119,28 @@ pub async fn apply(
                     .and_then(|stage| stage.retry_to.clone())
             });
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-            if let Some(target) = target {
-                ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
-            }
+            // The result of the attempt that failed is not this task's answer any more; a
+            // stage whose exit conditions read it would otherwise leave again immediately.
+            ctx.clear_result();
+            let Some(target) = target else {
+                ctx.set_state(TaskState::InProgress)?;
+                return Ok(ctx.into_mutation());
+            };
+            ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
             ctx.set_state(TaskState::InProgress)?;
+            // Re-entering the stage is not enough on its own. A retried stage whose exit
+            // conditions are already decidable from the state it re-enters with - the group
+            // that was retried in the meantime is `completed`, or is still `failed`, and
+            // `count_active_children(...)` answers from the child rows - has no operation a
+            // role could send and no event to wait for: `waiting` wakes on
+            // `child.state_changed`, and every event that would have woken it was dropped
+            // while the task sat in its failure stage (`waiting_failed` declares no events at
+            // all). Leaving it there parked the task `in_progress` in a stage that would never
+            // be evaluated again. The state change back to `in_progress` is the trigger that
+            // asks the workflow to evaluate the stage it just re-entered.
+            workflow
+                .on_event(&mut ctx, TaskEvent::Reevaluate, reborrow_conn(&mut conn))
+                .await?;
             return Ok(ctx.into_mutation());
         }
         TaskEvent::Operation { operation, .. } if operation.as_str() == ABANDON_OPERATION => {

@@ -239,6 +239,18 @@ impl<'a> WorkflowContext<'a> {
         );
     }
 
+    /// `retry` starts the stage over, so the `result` of the attempt that failed is not this
+    /// task's answer any more. Leaving it set made a retried stage whose exit conditions read
+    /// it end again before it did anything: `design_consistency_maintenance.dispatch` leaves
+    /// for `dispatch_failed` on `result == 'failed'`, so retrying that stage bounced straight
+    /// back into its failure stage.
+    pub fn clear_result(&mut self) {
+        self.task.task_variables.insert(
+            RESULT_VARIABLE.to_string(),
+            VariableValue::String(String::new()),
+        );
+    }
+
     /// Recompute the current stage's active actors without touching variables,
     /// `created` effects or transitions. Used for `ActorBound`.
     pub fn refresh_active_actors(&mut self) -> Result<(), TaskError> {
@@ -462,29 +474,29 @@ impl<'a> WorkflowContext<'a> {
         // that delegated the work and found the child failed completes with
         // `result = 'failed'`, and `TaskState::Failed` is not terminal (it can be retried), so
         // requiring every child to be terminal made that exit impossible - the mutation rolled
-        // back and the same failure event was replayed for as long as the task existed. The
-        // requirement stays for every other result: a task may only report success once its
-        // children are done.
-        let failing_result = result
-            .as_ref()
-            .is_some_and(|result| matches!(result.as_str(), "failed" | "infeasible" | "obsolete"));
+        // back and the same failure event was replayed for as long as the task existed.
         // `abandoned` is the give-up exit (`docs/domain/state-machines.md`: `failed` ->
         // `abandon` completes the task with `abandoned`), and it is the only way to close a
-        // task whose child is `Failed`: a failed child is not terminal either, so the parent
-        // was refused with `ChildrenNotCompleted` and could not be closed at all. That reason
-        // only covers children that already failed - a `Pending` or `InProgress` child is work
-        // in flight, and completing the parent under it would leave an agent editing code,
-        // opening merge requests or merging them under a task that is already `Completed`
-        // (`abandon` is offered on every non-terminal task, parents included, and nothing
-        // cascades to the children). Those children still have to be finished, failed or
-        // abandoned first, so the gate below keeps refusing them.
-        let abandoned = result
-            .as_ref()
-            .is_some_and(|result| result.as_str() == "abandoned");
+        // task whose child is `Failed`.
+        //
+        // Both exemptions cover a child that *already failed*, and nothing else: a `Pending`
+        // or `InProgress` child is work in flight, and completing the parent under it would
+        // leave an agent editing code, opening merge requests or merging them under a task
+        // that is already `Completed` (nothing cascades to the children). The exit is granted
+        // because of the failure that already happened, not as a way out from under the
+        // children that are still running - so the gate keeps refusing those, exactly like
+        // the dependency gate above only exempts a dependency that is `failed`.
+        let ends_because_of_a_failed_child = result.as_ref().is_some_and(|result| {
+            matches!(
+                result.as_str(),
+                "failed" | "infeasible" | "obsolete" | "abandoned"
+            )
+        });
         let child_finished = |child: &ChildState| {
-            child.state.is_terminal() || (abandoned && child.state == TaskState::Failed)
+            child.state.is_terminal()
+                || (ends_because_of_a_failed_child && child.state == TaskState::Failed)
         };
-        if !failing_result && !self.children.iter().all(child_finished) {
+        if !self.children.iter().all(child_finished) {
             return Err(TaskError::ChildrenNotCompleted);
         }
 
