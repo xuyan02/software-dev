@@ -119,6 +119,7 @@ describe('AST edits', () => {
   it('reports the references that block deleting a stage', () => {
     expect(stageIncomingReferences(body(), 'review')).toEqual([
       {
+        kind: 'field',
         label: 'start 的转移 1',
         selection: { kind: 'transition', stage: 'start', index: 0 },
       },
@@ -134,14 +135,17 @@ describe('AST edits', () => {
     });
     expect(stageIncomingReferences(draft, 'review')).toEqual([
       {
+        kind: 'field',
         label: 'start 的 reject_to（reject 时进入的 stage）',
         selection: { kind: 'stage', stage: 'start' },
       },
       {
+        kind: 'field',
         label: 'start 的 retry_to（retry 时进入的 stage）',
         selection: { kind: 'stage', stage: 'start' },
       },
       {
+        kind: 'field',
         label: 'start 的转移 1',
         selection: { kind: 'transition', stage: 'start', index: 0 },
       },
@@ -167,6 +171,7 @@ describe('AST edits', () => {
     });
     expect(stageIncomingReferences(alsoReferenced, 'review')).toEqual([
       {
+        kind: 'field',
         label: 'start 的转移 1',
         selection: { kind: 'transition', stage: 'start', index: 0 },
       },
@@ -194,22 +199,27 @@ describe('AST edits', () => {
     });
     expect(roleReferenceTargets(draft, 'owner')).toEqual([
       {
+        kind: 'field',
         label: 'start 的 active_roles',
         selection: { kind: 'stage', stage: 'start' },
       },
       {
+        kind: 'field',
         label: 'start 的操作 finish',
         selection: { kind: 'operation', stage: 'start', index: 0 },
       },
       {
+        kind: 'field',
         label: 'review 的操作 check 的 action',
         selection: { kind: 'operation', stage: 'review', index: 0 },
       },
       {
+        kind: 'field',
         label: 'review 的事件 child.state_changed 的 action',
         selection: { kind: 'event', stage: 'review', index: 0 },
       },
       {
+        kind: 'field',
         label: 'review 的转移 1',
         selection: { kind: 'transition', stage: 'review', index: 0 },
       },
@@ -239,14 +249,17 @@ describe('AST edits', () => {
     });
     expect(roleReferenceTargets(spaced, 'qa')).toEqual([
       {
+        kind: 'field',
         label: 'review 的操作 spaced 的 action',
         selection: { kind: 'operation', stage: 'review', index: 0 },
       },
       {
+        kind: 'field',
         label: 'review 的事件 child.state_changed 的 action',
         selection: { kind: 'event', stage: 'review', index: 0 },
       },
       {
+        kind: 'field',
         label: 'review 的转移 1',
         selection: { kind: 'transition', stage: 'review', index: 0 },
       },
@@ -653,34 +666,82 @@ describe('a draft that declares one stage name twice', () => {
     ]);
   });
 
-  it('does not let the copy lock another stage or role behind an unreachable row', () => {
+  it('keeps a reference a copy of a name holds, because that copy can become the addressed one', () => {
     // The copy carries `transition.to = 'start'`, an `active_roles` entry and an operation with
-    // that role. `Selection` and the whole inspector address the first `review`, whose
-    // transitions and operations do not have those rows: the guard used to list the copy's
-    // references, so `start` / `owner` could only be deleted after clearing the copy - and the
-    // listed item opened the first declaration (another object, or nothing).
+    // that role, while the addressed `review` - the declaration the canvas, the panel and every
+    // `Selection` address - has none of them. That is not dead content: `renameStage` of the
+    // addressed declaration keeps the name (and with it the reference) while a copy still declares
+    // it, and `removeStage` removes the addressed declaration only - so from either moment the
+    // copy is the declaration `review` addresses and its target is live. Leaving the copy out of
+    // the enumeration let the author delete a stage that copy already pointed at, and the dangling
+    // target only surfaced later as `unknown_transition_stage` / `unknown_role` on publish.
     const draft = doubled();
     draft.stages[2].active_roles = ['owner'];
     draft.stages[2].operations[0].roles = ['owner'];
-    expect(stageIncomingReferences(draft, 'start')).toEqual([]);
+    // The copy's references block the delete, and the item says where they are - not a link, since
+    // no selection reaches a copy's rows.
+    expect(stageIncomingReferences(draft, 'start')).toEqual([
+      {
+        kind: 'declaration',
+        label: 'review 的第 2 份同名声明的转移 1',
+        stage: 'review',
+      },
+    ]);
     expect(roleReferenceTargets(draft, 'owner')).toEqual([
       {
+        kind: 'field',
         label: 'start 的 active_roles',
         selection: { kind: 'stage', stage: 'start' },
       },
       {
+        kind: 'field',
         label: 'start 的操作 finish',
         selection: { kind: 'operation', stage: 'start', index: 0 },
       },
-    ]);
-    // The addressed declaration's own references are still listed.
-    draft.stages[1].transitions.push({ on: 'again', action: '', to: 'start' });
-    expect(stageIncomingReferences(draft, 'start')).toEqual([
       {
+        kind: 'declaration',
+        label: 'review 的第 2 份同名声明的 active_roles',
+        stage: 'review',
+      },
+      {
+        kind: 'declaration',
+        label: 'review 的第 2 份同名声明的操作 approve',
+        stage: 'review',
+      },
+    ]);
+  });
+
+  it('addresses the copy once the first declaration is renamed or deleted', () => {
+    const draft = doubled();
+    // Renaming the addressed `review` rewrites no reference - `review` still names the copy - so
+    // the copy's target is now the one the addressed declaration carries.
+    const renamed = renameStage(draft, 'review', 'qa');
+    expect(renamed.stages.map((stage) => stage.name)).toEqual([
+      'start',
+      'qa',
+      'review',
+    ]);
+    expect(stageIncomingReferences(renamed, 'start')).toEqual([
+      {
+        kind: 'field',
         label: 'review 的转移 1',
         selection: { kind: 'transition', stage: 'review', index: 0 },
       },
     ]);
+    // Deleting the addressed declaration leaves the copy in its place, with the same consequence.
+    expect(
+      stageIncomingReferences(removeStage(draft, 'review'), 'start'),
+    ).toEqual([
+      {
+        kind: 'field',
+        label: 'review 的转移 1',
+        selection: { kind: 'transition', stage: 'review', index: 0 },
+      },
+    ]);
+    // Clearing the copies releases the guard: the reference goes away with the copy.
+    expect(
+      stageIncomingReferences(removeStageCopies(draft, 'review'), 'start'),
+    ).toEqual([]);
   });
 
   it('draws the transitions of the declaration the canvas shows, once per name', () => {

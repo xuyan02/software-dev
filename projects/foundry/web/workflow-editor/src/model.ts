@@ -1033,14 +1033,61 @@ export function variableReferences(
   return references;
 }
 
-export interface ReferenceTarget {
-  label: string;
-  selection: Selection;
+/**
+ * One reason a stage or a role cannot be deleted, and where it can be removed.
+ *
+ * Two shapes, because the reference sits in one of two kinds of place:
+ *
+ * - `field`: in a field of an object a `Selection` addresses, so the item opens it.
+ * - `declaration`: in a stage declaration nothing addresses - a copy of a name the canvas, the
+ *   layout and the whole inspector leave alone (`declaredStages`). No `Selection` reaches those
+ *   rows, so the item carries the stage instead of a selection: it names the declaration it is in
+ *   and points at the stage whose panel clears it (`removeStageCopies`, the "同名声明 ×N" notice).
+ *   It is not a link, because opening the addressed declaration of that name would open another
+ *   object under the label of this one - the trap the previous enumeration was avoiding by
+ *   leaving these references out altogether (and by that, letting the guard be bypassed).
+ */
+export type ReferenceTarget =
+  | { kind: 'field'; label: string; selection: Selection }
+  | { kind: 'declaration'; label: string; stage: string };
+
+/** Which declaration of its name `body.stages[at]` is, counting from 1 (`stageIndex`). */
+function declarationOrdinal(body: WorkflowBody, at: number): number {
+  const { name } = body.stages[at];
+  let ordinal = 0;
+  for (let index = 0; index <= at; index += 1) {
+    if (body.stages[index].name === name) ordinal += 1;
+  }
+  return ordinal;
 }
 
 /**
- * Clickable references that block deleting a stage: another stage's `transition.to`, or another
- * stage's `reject_to` / `retry_to`.
+ * The reference an item reports: `what` is the field inside `body.stages[at]` (e.g. `转移 1`), and
+ * `selection` is where that field is edited - meaningless, and not used, when the declaration is a
+ * copy.
+ */
+function referenceTarget(
+  body: WorkflowBody,
+  at: number,
+  what: string,
+  selection: Selection,
+): ReferenceTarget {
+  const stage = body.stages[at];
+  // The project's spacing rule: Latin text is set off from Chinese, a Chinese word follows "的".
+  const gap = /^[a-z]/i.test(what) ? ' ' : '';
+  if (stageIndex(body, stage.name) === at) {
+    return { kind: 'field', label: `${stage.name} 的${gap}${what}`, selection };
+  }
+  return {
+    kind: 'declaration',
+    label: `${stage.name} 的第 ${declarationOrdinal(body, at)} 份同名声明的${gap}${what}`,
+    stage: stage.name,
+  };
+}
+
+/**
+ * References that block deleting a stage: another declaration's `transition.to`, or another
+ * declaration's `reject_to` / `retry_to`.
  *
  * References the stage holds itself are not included, and `initial_stage` is not either: none of
  * them can be left dangling by the delete. Deleting a stage removes its own transitions and its
@@ -1052,41 +1099,56 @@ export interface ReferenceTarget {
  * A selection carries no field, so a `reject_to` / `retry_to` link selects the owning stage,
  * whose panel holds the reference (and the publish error focuses it there).
  *
- * One stage per name (`declaredStages`): a `Selection` and the whole inspector address the first
- * declaration of a name, so a reference held by a copy nothing addresses cannot be listed - its
- * item would select the addressed declaration (a different object, or a row that does not exist)
- * and only make the stage "undeletable by something the panel cannot show". The copy is cleared
- * where it is visible (`removeStageCopies`, §13.2), and the draft cannot publish while it exists
- * (`duplicate_stage_name`), so no reference of it can outlive the guard.
+ * Every declaration is enumerated (`body.stages`, not `declaredStages`), copies included: a copy
+ * of a name is not dead content, it is content that becomes reachable. `PUT .../draft` only
+ * checks the structure, so a draft can carry the second declaration of a name; `renameStage` of
+ * the addressed one keeps the references under the old name while a copy still declares it, and
+ * `removeStage` removes the addressed one and nothing else - in both cases the copy is the
+ * declaration the name addresses from then on, and its `transition.to` / `reject_to` / `retry_to`
+ * are live. Leaving the copy out of this list let the author delete a stage that was already
+ * pointed at by that copy, and the dangling target only surfaced later as
+ * `unknown_transition_stage` / `unknown_reject_stage` on publish - a reference the guard had
+ * silently let through, for a delete that looked unreferenced.
+ *
+ * A copy's references are `kind: 'declaration'` (see `ReferenceTarget`): they block the delete,
+ * and the item names the stage whose panel clears the copy (`removeStageCopies`, §13.2) instead of
+ * opening the addressed declaration, which is a different object.
  */
 export function stageIncomingReferences(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
-  for (const stage of declaredStages(body)) {
-    if (stage.name === name) continue;
+  body.stages.forEach((stage, at) => {
+    if (stage.name === name) return;
     if (stage.reject_to === name) {
-      references.push({
-        label: `${stage.name} 的 reject_to（reject 时进入的 stage）`,
-        selection: { kind: 'stage', stage: stage.name },
-      });
+      references.push(
+        referenceTarget(body, at, 'reject_to（reject 时进入的 stage）', {
+          kind: 'stage',
+          stage: stage.name,
+        }),
+      );
     }
     if (stage.retry_to === name) {
-      references.push({
-        label: `${stage.name} 的 retry_to（retry 时进入的 stage）`,
-        selection: { kind: 'stage', stage: stage.name },
-      });
+      references.push(
+        referenceTarget(body, at, 'retry_to（retry 时进入的 stage）', {
+          kind: 'stage',
+          stage: stage.name,
+        }),
+      );
     }
     stage.transitions.forEach((transition, index) => {
       if (transition.to === name) {
-        references.push({
-          label: `${stage.name} 的转移 ${index + 1}`,
-          selection: { kind: 'transition', stage: stage.name, index },
-        });
+        references.push(
+          referenceTarget(body, at, `转移 ${index + 1}`, {
+            kind: 'transition',
+            stage: stage.name,
+            index,
+          }),
+        );
       }
     });
-  }
+  });
   return references;
 }
 
@@ -1120,49 +1182,63 @@ function scriptReadsRole(source: string, name: string): boolean {
 }
 
 /**
- * Clickable references that block deleting a role: a stage's `active_roles`, an operation's
- * `roles`, and scripts that ask for the role by name (`active_actors('<name>')` in an operation
- * action, an event action, or a transition's `on` / `action`). This is the only enumeration of
- * role references - `RoleInspector` disables the delete button and lists them, `Editor`'s
- * Delete key refuses on the same list - so a script reference cannot be missed by one of them.
+ * References that block deleting a role: a stage's `active_roles`, an operation's `roles`, and
+ * scripts that ask for the role by name (`active_actors('<name>')` in an operation action, an
+ * event action, or a transition's `on` / `action`). This is the only enumeration of role
+ * references - `RoleInspector` disables the delete button and lists them, `Editor`'s Delete key
+ * refuses on the same list - so a script reference cannot be missed by one of them.
  *
- * One stage per name (`declaredStages`), for the reason `stageIncomingReferences` states: the
- * item selects a stage by name and an operation / event / transition by its index there, so a
- * reference held by a copy nothing addresses would select another object (or nothing) and lock
- * the role behind a repair entry the panel cannot reach.
+ * Every declaration is enumerated (`body.stages`), copies included, for the reason
+ * `stageIncomingReferences` states: a copy of a stage name becomes the declaration the name
+ * addresses once the addressed one is renamed (`renameStage`) or deleted (`removeStage`), so the
+ * role its `active_roles` / `operation.roles` / scripts name is live content. Leaving it out let
+ * the author delete the role and read `unknown_role` on publish later, with no step in between
+ * that showed the reference. A copy's items are `kind: 'declaration'` (see `ReferenceTarget`):
+ * they block the delete and point at the stage whose panel clears the copy.
  */
 export function roleReferenceTargets(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
-  for (const stage of declaredStages(body)) {
+  body.stages.forEach((stage, at) => {
     if (stage.active_roles.includes(name)) {
-      references.push({
-        label: `${stage.name} 的 active_roles`,
-        selection: { kind: 'stage', stage: stage.name },
-      });
+      references.push(
+        referenceTarget(body, at, 'active_roles', {
+          kind: 'stage',
+          stage: stage.name,
+        }),
+      );
     }
     stage.operations.forEach((operation, index) => {
       if (operation.roles.includes(name)) {
-        references.push({
-          label: `${stage.name} 的操作 ${operation.name}`,
-          selection: { kind: 'operation', stage: stage.name, index },
-        });
+        references.push(
+          referenceTarget(body, at, `操作 ${operation.name}`, {
+            kind: 'operation',
+            stage: stage.name,
+            index,
+          }),
+        );
       }
       if (scriptReadsRole(operation.action, name)) {
-        references.push({
-          label: `${stage.name} 的操作 ${operation.name} 的 action`,
-          selection: { kind: 'operation', stage: stage.name, index },
-        });
+        references.push(
+          referenceTarget(body, at, `操作 ${operation.name} 的 action`, {
+            kind: 'operation',
+            stage: stage.name,
+            index,
+          }),
+        );
       }
     });
     stage.events.forEach((event, index) => {
       if (scriptReadsRole(event.action, name)) {
-        references.push({
-          label: `${stage.name} 的事件 ${event.event} 的 action`,
-          selection: { kind: 'event', stage: stage.name, index },
-        });
+        references.push(
+          referenceTarget(body, at, `事件 ${event.event} 的 action`, {
+            kind: 'event',
+            stage: stage.name,
+            index,
+          }),
+        );
       }
     });
     stage.transitions.forEach((transition, index) => {
@@ -1170,13 +1246,16 @@ export function roleReferenceTargets(
         scriptReadsRole(transition.on, name) ||
         scriptReadsRole(transition.action, name)
       ) {
-        references.push({
-          label: `${stage.name} 的转移 ${index + 1}`,
-          selection: { kind: 'transition', stage: stage.name, index },
-        });
+        references.push(
+          referenceTarget(body, at, `转移 ${index + 1}`, {
+            kind: 'transition',
+            stage: stage.name,
+            index,
+          }),
+        );
       }
     });
-  }
+  });
   return references;
 }
 

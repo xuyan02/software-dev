@@ -42,6 +42,7 @@ import {
   variableReferences,
   type ApprovalPattern,
   type EditOptions,
+  type ReferenceTarget,
   type Selection,
 } from './model';
 import { KeyInput, VariablesEditor } from './VariablesEditor';
@@ -1256,6 +1257,51 @@ function stageTargetDisplay(target: string | null | undefined): string {
   return target;
 }
 
+/**
+ * The references that keep a stage or a role from being deleted (`model.ts`'s
+ * `stageIncomingReferences` / `roleReferenceTargets`).
+ *
+ * A `field` item opens the object that holds the reference. A `declaration` item is a field of a
+ * copy of a stage name - the rows of a copy exist nowhere a `Selection` can point at, and opening
+ * the addressed declaration of that name would open a different object under this label - so it
+ * is a warning that names the copy and the panel that clears it (`removeStageCopies`, the
+ * "同名声明 ×N" notice) instead of a link. The item still blocks the delete: the copy becomes the
+ * declaration the name addresses as soon as the addressed one is renamed or deleted, and then the
+ * reference is live.
+ */
+function ReferenceList({
+  hint,
+  references,
+  onSelect,
+}: {
+  hint: string;
+  references: ReferenceTarget[];
+  onSelect(selection: Selection | null): void;
+}) {
+  if (references.length === 0) return null;
+  return (
+    <div className="reference-list">
+      <span className="hint">{hint}</span>
+      {references.map((reference) =>
+        reference.kind === 'field' ? (
+          <button
+            type="button"
+            className="link"
+            key={JSON.stringify(reference)}
+            onClick={() => onSelect(reference.selection)}
+          >
+            {reference.label}
+          </button>
+        ) : (
+          <span className="hint" key={JSON.stringify(reference)}>
+            {reference.label}（在 stage {reference.stage} 的「同名声明」里清除）
+          </span>
+        ),
+      )}
+    </div>
+  );
+}
+
 function StageInspector({
   body,
   stage,
@@ -1992,21 +2038,11 @@ function StageInspector({
           删除 stage
         </button>
       </div>
-      {incoming.length > 0 && (
-        <div className="reference-list">
-          <span className="hint">删除前需要先移除引用：</span>
-          {incoming.map((reference) => (
-            <button
-              type="button"
-              className="link"
-              key={reference.label}
-              onClick={() => onSelect(reference.selection)}
-            >
-              {reference.label}
-            </button>
-          ))}
-        </div>
-      )}
+      <ReferenceList
+        hint="删除前需要先移除引用："
+        references={incoming}
+        onSelect={onSelect}
+      />
     </section>
   );
 }
@@ -2119,21 +2155,11 @@ function RoleInspector({
           删除角色
         </button>
       </div>
-      {references.length > 0 && (
-        <div className="reference-list">
-          <span className="hint">仍在使用：</span>
-          {references.map((reference) => (
-            <button
-              type="button"
-              className="link"
-              key={`${reference.label}-${JSON.stringify(reference.selection)}`}
-              onClick={() => onSelect(reference.selection)}
-            >
-              {reference.label}
-            </button>
-          ))}
-        </div>
-      )}
+      <ReferenceList
+        hint="仍在使用："
+        references={references}
+        onSelect={onSelect}
+      />
     </section>
   );
 }

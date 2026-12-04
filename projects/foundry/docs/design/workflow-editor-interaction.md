@@ -617,7 +617,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 **字段。**
 
 - `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
-- name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）：节点、节点上的 operation 标签（`canvas.tsx` 的 `measure`）和转移边（`model.ts::deriveEdges`）都按 `declaredStages(body)` 枚举，所以同名第二份的 operation 不会画在第一份节点上、也不会产生重复的 `operation:<stage>:<index>` key 或撞同一个 `t:<stage>:<index>` 边 id。按 name 渲染的候选列表同样每个 name 一条：转移的 `to`、`reject_to` / `retry_to`、模板的目标与角色（否则同名两份渲染出两个 `value` 和 React key 完全相同的选项，作者无法分辨哪一条是第一份）。引用枚举与定位也只算被 name 定位的那一份（`model.ts::stageIncomingReferences` / `roleReferenceTargets` 按 `declaredStages` 枚举）：同名第二份里的引用在检查器里没有对应行可展示，列出来只会挡住别的 stage / 角色的删除，而第二份本身在“同名声明 ×N”里清除；校验项落在第二份的字段上时（`stages[i]…` 的 `i` 是原始下标），定位到“同名声明”那一组而不是另一份的同名行（见 14.3）。
+- name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）：节点、节点上的 operation 标签（`canvas.tsx` 的 `measure`）和转移边（`model.ts::deriveEdges`）都按 `declaredStages(body)` 枚举，所以同名第二份的 operation 不会画在第一份节点上、也不会产生重复的 `operation:<stage>:<index>` key 或撞同一个 `t:<stage>:<index>` 边 id。按 name 渲染的候选列表同样每个 name 一条：转移的 `to`、`reject_to` / `retry_to`、模板的目标与角色（否则同名两份渲染出两个 `value` 和 React key 完全相同的选项，作者无法分辨哪一条是第一份）。引用枚举则按 `body.stages` 全量枚举（`model.ts::stageIncomingReferences` / `roleReferenceTargets`），同名第二份持有的引用同样计入删除守卫：第二份的内容不是死内容——被定位的那一份改名（`renameStage` 在旧 name 仍被声明时不重写引用）或删掉（`removeStage` 只删被定位的一份）之后，第二份就是 name 指向的那一份，它的 `transition.to` / `reject_to` / `retry_to`、`active_roles` / `operation.roles` / `active_actors(...)` 随即生效；漏掉它会让作者删掉一个其实已被指向的 stage 或角色，直到发布才报 `unknown_transition_stage` / `unknown_role`。第二份的引用列成警告项（`model.ts::ReferenceTarget` 的 `kind: 'declaration'`，形如“review 的第 2 份同名声明的转移 1”），后面注明在哪个 stage 的“同名声明 ×N”里清除，不做成链接：同名第二份的行在任何 `Selection` 里都不存在，链接只会打开另一份的同名对象。校验项落在第二份的字段上时（`stages[i]…` 的 `i` 是原始下标），定位到“同名声明”那一组而不是另一份的同名行（见 14.3）。
 - 同名声明多于一份时，name 字段下方列出“同名声明 ×N”和原因（面板只作用于第一份，其余不可编辑，发布会被 `duplicate_stage_name` 拒绝），并提供“只保留这一份”的确认删除（`removeStageCopies`）；删除按钮本身一次只删一份（`removeStage`），确认里统计的就是那一份的操作/事件/进入效果/转移。
 - 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局，只有这一对 key 变化）：被改名的那张卡保留旧坐标，旧 key 仅在没有任何 stage 再声明旧 name 时删除；旧 name 仍被另一份声明时保留旧 key（那一份还在画布上，删掉它会把节点丢到原点），但两份不能共用同一个坐标——重合的一张会被另一张完全盖住、既点不到也拖不动，也照样会被保存下去——所以留在旧 name 上的那一份拿到布局为它算出的位置，必要时再下移一行（`layout.ts::layoutAfterRename`）。删除旧 key 的判据与重写引用的判据是同一个：旧 name 是否还有人声明。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
@@ -630,7 +630,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 同一份表单状态在同一个 stage 的两次表单会话之间也不共享：`添加全员确认` 每次收起/展开都把 role / operation 名称 / 目标复位成默认值（首个 active role、`review_approved`、`ended`）并清空上一次的错误，否则重新打开的表单会带着上一次被拒的名称和不再对应当前输入的失败提示；表单打开期间 stage 的 active roles 被改掉时，角色回退到剩余的第一个、目标回退到 `ended`，而不是显示空白并用一个已不存在的值去生成；最后一个 active role 被取消勾选后开关仍可点，表单不会变成一个打不开也收不起的状态。
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
-  - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
+  - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。同名第二份持有的引用同样阻断删除，并标成不可点击的“X 的第 N 份同名声明的……”（见上文）。
   - 本 stage 自身的 `transition.to`、`reject_to`、`retry_to`（含自指和自转移）不算阻断引用：它们就在被删的 stage 里，随 stage 一起删除，不会留下悬空引用；若把它们列出来，引用项只是把已经选中的同一个 stage 再选一次，删除按钮却因此永久禁用。
   - 是初始 stage 但没有入边时允许删除，确认“删除后流程没有初始 stage，需要重新指定”；确认后清空 `initial_stage`。
   - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量；统计的是被删的那一份（`removeStage` 只删被 name 定位的一份），同名声明还有别的份时确认里说明初始 stage 由剩下那份承担。
@@ -689,7 +689,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 类型：人类/智能体。
 - `assignment`：智能体角色填 workflow，人类角色填身份；不能为空。
 - `assignment` 按与新增角色相同的规则校验（`[a-z][a-z0-9_]*`）：不匹配时不写入草稿，字段下方显示错误、输入框 `aria-invalid`；草稿里已有的非法值同样就地提示。校验错误 `roles[i].assignment` 定位到该字段。被拒的提示属于这次输入本身（由字段组件持有，字段以角色名重挂载），切换到另一个角色不会把上一个角色的错误显示到它的字段下方。
-- 删除：被 `active_roles`、operation.roles 或 `active_actors('<name>')` 脚本引用时禁用，列出引用（可点击定位）。删除不可用时不弹确认。
+- 删除：被 `active_roles`、operation.roles 或 `active_actors('<name>')` 脚本引用时禁用，列出引用（可点击定位）；同名第二份 stage 里的这类引用同样计入，标成不可点击的“X 的第 N 份同名声明的……”并指向它的“同名声明”清除入口（原因见 13.2）。删除不可用时不弹确认。
 - 脚本引用按 token 判断：`active_actors` 与参数之间可有任意空白和 `//` 注释（RFC 0007 §2.1），`active_actors ( 'owner' )`、跨行写法同样算引用；注释或其它字符串字面量里出现的同名文本不算。
 - 只读：文档式展示。
 
