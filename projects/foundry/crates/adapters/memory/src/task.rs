@@ -33,6 +33,21 @@ pub(crate) struct MemoryTasks {
     seq: u64,
 }
 
+/// What `process_partition` hands to `MemoryTasks::merge_partition`: the facts only the
+/// partition that ran knows, which cannot be re-derived from the clone it worked on.
+struct PartitionWrite<'a> {
+    task_id: Uuid,
+    /// Highest sequence number the live store held when the partition cloned it, read before
+    /// the partition appended any event of its own.
+    snapshot_high: u64,
+    /// Tasks this partition created, taken from the mutations it applied. Never inferred from
+    /// a snapshot-minus-live difference: that difference also matches rows another writer
+    /// deleted while the partition was running.
+    created: &'a [Uuid],
+    /// Events this partition appended, in the order it appended them.
+    appended: &'a [(u64, DomainEvent)],
+}
+
 impl MemoryTasks {
     pub(crate) fn insert(
         &mut self,
@@ -135,12 +150,13 @@ impl MemoryTasks {
     /// (`add_comment`, `insert_actors`, another task's `dispatch_requested`) - and copying
     /// the snapshot over it either rolled that write back or resurrected a row somebody had
     /// just deleted.
-    fn merge_partition(
-        &mut self,
-        partition: &MemoryTasks,
-        task_id: Uuid,
-        appended: &[(u64, DomainEvent)],
-    ) {
+    fn merge_partition(&mut self, partition: &MemoryTasks, write: &PartitionWrite<'_>) {
+        let PartitionWrite {
+            task_id,
+            snapshot_high,
+            created,
+            appended,
+        } = *write;
         // The project was deleted while this partition was running (`delete_project`
         // takes the project and every task of it out of the live store without waiting
         // for an in-flight partition). Writing the snapshot back would resurrect the
@@ -150,24 +166,24 @@ impl MemoryTasks {
         if !self.tasks.contains_key(&task_id) {
             return;
         }
-        // The ids this partition created: a child that is in the snapshot but not in the
-        // live store. Their actor rows are this partition's to write; every other task's
-        // are not.
-        let created: Vec<Uuid> = partition
-            .tasks
-            .keys()
-            .copied()
-            .filter(|id| *id != task_id && !self.tasks.contains_key(id))
-            .collect();
-
+        // `created` is what this partition's mutations created, not "in the snapshot but
+        // not in the live store": the snapshot is the whole store, so that difference also
+        // holds every task another writer removed while the partition was running (a
+        // `delete_project` of another project does not touch this task and so passes the
+        // guard above). Writing those back resurrected deleted tasks under a project that
+        // no longer exists - `list(project_id)` returned them, `dispatch_ready` woke them
+        // and `process_partition` advanced them, while every issue they asked for belonged
+        // to a project `project_quality` answers `NotFound` for.
         if let Some(task) = partition.tasks.get(&task_id) {
             self.tasks.insert(task_id, task.clone());
         }
         if let Some(dependencies) = partition.dependencies.get(&task_id) {
             self.dependencies.insert(task_id, dependencies.clone());
         }
-        for id in &created {
-            let task = &partition.tasks[id];
+        for id in created {
+            let Some(task) = partition.tasks.get(id) else {
+                continue;
+            };
             self.tasks.insert(*id, task.clone());
             if let Some(dependencies) = partition.dependencies.get(id) {
                 self.dependencies.insert(*id, dependencies.clone());
@@ -198,17 +214,19 @@ impl MemoryTasks {
         {
             self.inputs.insert(key.clone());
         }
-        // Every trigger event this store held when the partition was cloned has a lower
-        // sequence number than `snapshot_high`. Events for this task above it were
-        // appended by another writer while the partition was running; the partition did
-        // not apply them, so they have to stay pending. They are moved to the end of the
-        // log after the events this partition produced, which keeps the single cursor a
-        // prefix of what has been applied.
-        let snapshot_high = partition
-            .events
-            .last()
-            .map(|(seq, _)| *seq)
-            .unwrap_or_default();
+        // Every trigger event the live store held when the partition cloned it has a sequence
+        // number at or below `snapshot_high`, and that number is the clone-time one, not the
+        // clone's own last number: this partition appends its own events to the clone, so the
+        // clone's last sequence number is `snapshot_high + k` for the `k` events it made, and
+        // using it as the boundary swallowed concurrent triggers. Events for this task above
+        // `snapshot_high` were appended by another writer while the partition was running;
+        // the partition did not apply them, so they have to stay pending. They are moved to
+        // the end of the log after the events this partition produced, which keeps the single
+        // cursor a prefix of what has been applied. A concurrent `child.state_changed` for
+        // this task that landed in `(snapshot_high, snapshot_high + k]` used to stay where it
+        // was and then got a lower sequence number than the cursor written below - left in
+        // the log but never applied: `pending` skips it and `process_pending` no longer
+        // selects the aggregate, so a parent never saw its child finish.
         let mut carried = Vec::new();
         self.events.retain(|(seq, event)| {
             if *seq > snapshot_high && event.aggregate_id == task_id {
@@ -727,18 +745,28 @@ impl InMemoryStore {
         // Work on a copy so a rejected command or a failing workflow leaves no
         // input row, event or cursor advance behind. Workflow calls may await,
         // so the store lock is released before the event loop runs.
-        let (mut state, mut aggregate) = {
+        let (mut state, mut aggregate, snapshot_high) = {
             let stored = self.tasks.read().expect("lock poisoned");
             let state = stored.clone();
             let aggregate = state
                 .aggregate(task_id)
                 .ok_or(TaskDispatchError::NotFound(task_id))?;
-            (state, aggregate)
+            // Read here, before this partition appends anything: the highest sequence number
+            // the live store held at clone time. Taken from `state` later it would also count
+            // the events of this partition, which pushes the boundary past the triggers other
+            // writers appended while this one was running.
+            let snapshot_high = state.events.last().map(|(seq, _)| *seq).unwrap_or_default();
+            (state, aggregate, snapshot_high)
         };
         // Everything this partition appends is recorded so the write-back below can copy just
         // that, instead of assigning the whole clone over the live store.
         let events_before = state.events.len();
         let mut new_issues: Vec<(foundry_domain::Issue, foundry_domain::TaskLink)> = Vec::new();
+        // The tasks this partition creates. Recorded from the mutations instead of being
+        // inferred from the snapshot at write-back time: the snapshot is the whole store, so
+        // "in the snapshot, not in the live store" also holds the tasks another writer deleted
+        // while this partition was running.
+        let mut created: Vec<Uuid> = Vec::new();
 
         if let Some(command) = command {
             self.apply_command(&mut state, &mut aggregate, command)?;
@@ -783,6 +811,11 @@ impl InMemoryStore {
                             ))
                         })?;
                     child.task.workflow_version = reference.version;
+                }
+                for child in &mutation.children {
+                    if child.task.id != task_id && !created.contains(&child.task.id) {
+                        created.push(child.task.id);
+                    }
                 }
                 state.persist(&mutation);
                 if !mutation.issues.is_empty() {
@@ -831,7 +864,15 @@ impl InMemoryStore {
                 issues.insert(issue.id, issue.clone());
             }
         }
-        store.merge_partition(&state, task_id, &appended);
+        store.merge_partition(
+            &state,
+            &PartitionWrite {
+                task_id,
+                snapshot_high,
+                created: &created,
+                appended: &appended,
+            },
+        );
         Ok(())
     }
 
@@ -1262,6 +1303,157 @@ mod tests {
         assert_eq!(
             link.task_id, child_id,
             "the link still points at the task the issue was created for"
+        );
+    }
+
+    /// A trigger another writer appends for this task while a partition runs stays pending.
+    ///
+    /// The boundary `merge_partition` uses to carry them over is the sequence number the live
+    /// store had when the partition cloned it, not the clone's own last number: the partition
+    /// appends its own events to the clone, so the latter is `snapshot_high + k`. A concurrent
+    /// trigger whose sequence number landed in `(snapshot_high, snapshot_high + k]` was neither
+    /// applied (it is not in the clone) nor carried (it is not above the boundary), and the
+    /// cursor written afterwards passed it - `pending` skips it and `process_pending` no longer
+    /// selects the task, so a parent never saw its child finish.
+    #[tokio::test]
+    async fn a_concurrent_trigger_is_not_skipped_by_the_cursor_of_a_running_partition() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let parent = running_task(project_id, None, "development_iteration", "working");
+        let child = running_task(project_id, Some(parent.id), "code_develop", "work");
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&parent, &[], &[]).unwrap();
+            state.insert(&child, &[], &[]).unwrap();
+            state.append(&[child_state_changed(
+                parent.id,
+                &child,
+                TaskState::InProgress,
+            )]);
+        }
+
+        let (mut partition, snapshot_high) = {
+            let state = store.tasks.read().expect("lock poisoned");
+            let snapshot_high = state.events.last().map(|(seq, _)| *seq).unwrap_or_default();
+            (state.clone(), snapshot_high)
+        };
+        // The partition applies the trigger and appends an event of its own.
+        let events_before = partition.events.len();
+        partition.append(&[child_state_changed(
+            parent.id,
+            &child,
+            TaskState::InProgress,
+        )]);
+        let appended: Vec<(u64, DomainEvent)> = partition.events[events_before..].to_vec();
+        // Another partition appends a second `child.state_changed` for the same task in the
+        // meantime; its live sequence number is `snapshot_high + 1`.
+        let concurrent = child_state_changed(parent.id, &child, TaskState::Completed);
+        store
+            .tasks
+            .write()
+            .expect("lock poisoned")
+            .append(std::slice::from_ref(&concurrent));
+
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.merge_partition(
+                &partition,
+                &PartitionWrite {
+                    task_id: parent.id,
+                    snapshot_high,
+                    created: &[],
+                    appended: &appended,
+                },
+            );
+        }
+
+        let state = store.tasks.read().expect("lock poisoned");
+        let cursor = state.cursors[&parent.id];
+        let pending: Vec<Uuid> = state
+            .pending(parent.id, cursor)
+            .into_iter()
+            .map(|(_, event)| event.id)
+            .collect();
+        assert_eq!(
+            pending,
+            vec![concurrent.id],
+            "the trigger another writer appended during the partition was left below the cursor"
+        );
+    }
+
+    /// A task another writer deleted while a partition ran is not written back.
+    ///
+    /// The partition clones the whole store, so "in the snapshot, not in the live store" also
+    /// holds every task a concurrent `delete_project` removed - of another project too, which
+    /// the guard on this partition's own `task_id` does not cover. Writing those back
+    /// resurrected them under a project that no longer exists: `list(project_id)` returned
+    /// them, `dispatch_ready` woke them and `process_partition` advanced them.
+    #[tokio::test]
+    async fn a_partition_merge_does_not_resurrect_a_concurrently_deleted_task() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let other_project_id = Uuid::now_v7();
+        let parent = running_task(project_id, None, "development_iteration", "working");
+        let other = running_task(other_project_id, None, "code_develop", "work");
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&parent, &[], &[]).unwrap();
+            state.insert(&other, &[], &[]).unwrap();
+        }
+
+        let mut partition = store.tasks.read().expect("lock poisoned").clone();
+        // No event was appended yet, so the clone-time boundary is 0.
+        let snapshot_high = partition
+            .events
+            .last()
+            .map(|(seq, _)| *seq)
+            .unwrap_or_default();
+        // The partition applies a mutation that creates a child.
+        let child = running_task(project_id, Some(parent.id), "code_develop", "work");
+        let events_before = partition.events.len();
+        partition.tasks.insert(child.id, child.clone());
+        partition.dependencies.insert(child.id, Vec::new());
+        partition.append(&[DomainEvent::new(
+            DomainEventKind::ChildCreated,
+            parent.id,
+            Actor::System,
+            json!({ "child_id": child.id, "child_workflow": child.workflow.as_str() }),
+        )]);
+        let appended: Vec<(u64, DomainEvent)> = partition.events[events_before..].to_vec();
+        // Another request deletes the other project while the partition is still running.
+        store
+            .tasks
+            .write()
+            .expect("lock poisoned")
+            .delete_project(other_project_id);
+
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.merge_partition(
+                &partition,
+                &PartitionWrite {
+                    task_id: parent.id,
+                    snapshot_high,
+                    created: &[child.id],
+                    appended: &appended,
+                },
+            );
+        }
+
+        let state = store.tasks.read().expect("lock poisoned");
+        assert!(
+            !state.tasks.contains_key(&other.id),
+            "a task the concurrent `delete_project` removed was written back"
+        );
+        assert!(
+            !state.dependencies.contains_key(&other.id),
+            "the dependencies of the resurrected task were written back too"
+        );
+        assert!(
+            state.tasks.contains_key(&child.id),
+            "the child this partition created has to be written"
         );
     }
 }
