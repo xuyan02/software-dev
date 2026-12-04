@@ -1,8 +1,11 @@
+import { useState } from 'react';
+
 import {
   MAX_TITLE_COUNT_OFFSET,
   MAX_TITLE_TEMPLATE_LEN,
   parseTitle,
   serializeTitle,
+  titleCountIdProblem,
   titleSourceLength,
   titleTemplateProblem,
   titleTextWithinBudget,
@@ -24,12 +27,18 @@ const FIELD_OPTIONS = ['task.title'] as const;
  * this editor cannot parse has no segments to address, hence the one raw field.
  *
  * The template's own limits do not belong to any segment. `MAX_TITLE_TEMPLATE_LEN` and
- * `MAX_TITLE_COUNT_OFFSET` are `TitleTemplate::parse` rules, and the body is parsed while the
- * request is deserialized: an over-long template or a bigger offset saves nothing at all (422,
- * no field named), while an empty or over-long rendered title is a publish error (`empty_title`
- * / `title_too_long`). So the text field stops at the source budget and the offset field stops
- * at the parser's maximum, and whatever problem remains is shown on the template
- * (`titleTemplateProblem`, plus the reason publish gave for it).
+ * `MAX_TITLE_COUNT_OFFSET` are `TitleTemplate::parse` rules, and a `create_child` title is
+ * parsed while the body is deserialized: an over-long template, an id that is not a key or a
+ * bigger offset saves nothing at all (422, no field named). An empty or over-long rendered
+ * title, by contrast, is a publish error (`empty_title` / `title_too_long`). So the text field
+ * stops at the source budget, the offset field stops at the parser's maximum and the count id
+ * field keeps the last id the parser would accept (`titleCountIdProblem`), and whatever problem
+ * remains is shown on the template (`titleTemplateProblem`, plus the reason publish gave).
+ *
+ * `create_issue.title` / `task_title` are script string literals, not this component's field:
+ * the body keeps them as text, so their template bounds are not a request-boundary rule -
+ * publish reports them as `script_invalid_title`. This editor's closing is about
+ * `create_child.title` only.
  */
 export function TitleEditor({
   value,
@@ -50,6 +59,15 @@ export function TitleEditor({
   /** Why publish refuses the template itself (`empty_title` / `title_too_long`). */
   problem?: string | null;
 }) {
+  // The id the author typed but `TitleTemplate::parse` would refuse: held outside the template so
+  // the segment keeps its storable id, and named here so the field itself can say why. `id` is the
+  // id the segment still carries, so the reason cannot follow the panel to another entry effect
+  // whose segment at this index is a different one.
+  const [refused, setRefused] = useState<{
+    index: number;
+    id: string;
+    reason: string;
+  } | null>(null);
   const segments = parseTitle(value);
   if (!segments) {
     return (
@@ -68,7 +86,10 @@ export function TitleEditor({
       </div>
     );
   }
-  const update = (next: TitleSegment[]) => onChange(serializeTitle(next));
+  const update = (next: TitleSegment[]) => {
+    setRefused(null);
+    onChange(serializeTitle(next));
+  };
   // The template's own problem, shown on the template itself: publish reports the empty /
   // over-long rendered title, the parser-only bounds are prevented at the inputs.
   const problem = titleTemplateProblem(value) ?? storedProblem ?? null;
@@ -87,10 +108,29 @@ export function TitleEditor({
       ? reason
       : null;
   };
+  // `empty_title` names the template itself, and an empty template has no control to focus: with
+  // no segment the container is the target (`tabIndex={-1}`, not in the tab order, with a name for
+  // screen readers), which is how `active-roles` / `stage-copies` take a locating click as well.
+  // With any segment the container stays out of the tab order, so locating a `title_too_long` -
+  // which always has a text input - still lands on that input.
   return (
-    <div className="title-editor" data-field="created-title">
+    <div
+      className="title-editor"
+      data-field="created-title"
+      tabIndex={segments.length === 0 ? -1 : undefined}
+      role={segments.length === 0 ? 'group' : undefined}
+      aria-label={segments.length === 0 ? '标题模板' : undefined}
+    >
       {segments.map((segment, index) => {
         const reason = reasonFor(segment, index);
+        // The id this segment was just given that the parser would refuse; not written into the
+        // template, so the field can say why instead of turning the template unparseable.
+        const refusedHere =
+          refused?.index === index &&
+          segment.kind === 'count' &&
+          refused.id === segment.workflow
+            ? refused.reason
+            : null;
         return (
           <div className="title-segment" key={index}>
             {segment.kind === 'text' && (
@@ -140,19 +180,37 @@ export function TitleEditor({
                   list="workflow-ids"
                   aria-label="子流程 id"
                   data-field={`created-title-segment:${index}`}
-                  aria-invalid={reason !== null || undefined}
+                  aria-invalid={
+                    reason !== null || refusedHere !== null || undefined
+                  }
                   onChange={(event) => {
+                    const workflow = event.target.value;
+                    // The parser reads this id as it is written, and it decides whether the
+                    // template can be stored at all: an id that is not a key, or one that pushes
+                    // the source past `MAX_TITLE_TEMPLATE_LEN`, would leave the author with an
+                    // unparseable template (raw fallback here, 422 on save). So the field keeps
+                    // the last id that is storable and names the reason for the refused one.
+                    const problem = titleCountIdProblem(
+                      segments,
+                      index,
+                      workflow,
+                    );
+                    if (problem !== null) {
+                      setRefused({
+                        index,
+                        id: segment.workflow,
+                        reason: problem,
+                      });
+                      return;
+                    }
                     const copy = [...segments];
-                    copy[index] = { ...segment, workflow: event.target.value };
+                    copy[index] = { ...segment, workflow };
                     update(copy);
                   }}
                 />
                 <span className="hint">) +</span>
-                {segment.workflow === '' && (
-                  <span className="error-text">请填写流程 id</span>
-                )}
-                {segment.workflow !== '' && reason !== null && (
-                  <span className="error-text">{reason}</span>
+                {(refusedHere ?? reason) !== null && (
+                  <span className="error-text">{refusedHere ?? reason}</span>
                 )}
                 <input
                   type="number"

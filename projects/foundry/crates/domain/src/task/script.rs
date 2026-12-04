@@ -14,6 +14,9 @@ use uuid::Uuid;
 use super::definition::{TitleContext, TitleTemplate};
 
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
+/// How deep a script may nest, counted by the parser as it recurses (`()`/`{}` nesting, and the
+/// `not` / `-` prefix chains) and by the AST depth check for the operator chains the parser builds
+/// iteratively. Both sides use this one number, so "it parses" means "walking it is bounded".
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_STATEMENTS: usize = 1024;
 
@@ -946,7 +949,13 @@ impl Parser {
     fn not_expression(&mut self) -> Result<Expression, ScriptIssue> {
         if matches!(self.peek().kind, TokenKind::Not) {
             let token = self.next();
-            let operand = self.not_expression()?;
+            // Each `not` is one more frame of this function, so it pays into the same budget
+            // `expression` and `block` use: `MAX_SOURCE_BYTES` alone leaves room for thousands of
+            // prefix operators, i.e. thousands of frames before any post-parse check could run.
+            self.enter_depth(token.line, token.column)?;
+            let operand = self.not_expression();
+            self.leave_depth();
+            let operand = operand?;
             return Ok(Expression {
                 kind: ExpressionKind::Not(Box::new(operand)),
                 line: token.line,
@@ -1001,7 +1010,12 @@ impl Parser {
     fn unary(&mut self) -> Result<Expression, ScriptIssue> {
         if matches!(self.peek().kind, TokenKind::Minus) {
             let token = self.next();
-            let operand = self.unary()?;
+            // Same budget as `not_expression`: `-` is the cheapest token the source limit allows,
+            // so an uncounted recursion here was the easiest way to exhaust the stack.
+            self.enter_depth(token.line, token.column)?;
+            let operand = self.unary();
+            self.leave_depth();
+            let operand = operand?;
             return Ok(Expression {
                 kind: ExpressionKind::Negate(Box::new(operand)),
                 line: token.line,

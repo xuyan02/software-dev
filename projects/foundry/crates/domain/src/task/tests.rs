@@ -1948,7 +1948,9 @@ fn validator_rejects_an_issue_title_template_that_cannot_render() {
 fn validator_rejects_deeply_nested_expressions() {
     // The parser only counted `{}`/`()` nesting, so operator chains built an
     // arbitrarily deep AST that the checker and evaluator then walked
-    // recursively.  The compiled depth is checked after parsing now.
+    // recursively.  The compiled depth is checked after parsing now; the prefix
+    // operators (`not` / `-`) that recurse inside the parser itself are counted
+    // while parsing - see `validator_rejects_a_chain_of_prefix_operators`.
     let chain = std::iter::repeat_n("1", crate::task::script::MAX_DEPTH + 8)
         .collect::<Vec<_>>()
         .join(" + ");
@@ -1974,6 +1976,55 @@ fn validator_rejects_deeply_nested_expressions() {
             .iter()
             .any(|issue| issue.code == "script_too_deep"),
         "expected script_too_deep, got {:?}",
+        validation.errors
+    );
+}
+
+#[test]
+fn validator_rejects_a_chain_of_prefix_operators() {
+    // `not_expression` and `unary` recurse once per operator and used to count nothing, so a
+    // script inside `MAX_SOURCE_BYTES` could still build thousands of parser frames - the depth
+    // check ran only after parsing, i.e. after the stack was already gone. `-` is the cheapest
+    // token the limit allows (`-` x 16000 + `1` is still inside 16 KiB), `not ` the next.
+    let deep = crate::task::script::MAX_DEPTH + 8;
+    let body = |on: &str| -> WorkflowBody {
+        serde_json::from_str(&format!(
+            r#"{{
+                "schema_version": 1,
+                "roles": [],
+                "initial_stage": "work",
+                "stages": [{{ "name": "work", "transitions": [{{ "to": "work", "on": "{on}" }}] }}]
+            }}"#
+        ))
+        .unwrap()
+    };
+    for on in [
+        format!("{}1", "-".repeat(deep)),
+        format!("{}true", "not ".repeat(deep)),
+        // The same chain at the size `MAX_SOURCE_BYTES` still allows: refused while parsing, not
+        // by the stack running out (which aborts the process where this test is run).
+        format!("{}1", "-".repeat(16_000)),
+    ] {
+        let validation = validate(&body(&on), &|_| true);
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|issue| issue.code == "script_too_deep"),
+            "expected script_too_deep for a chain of {} characters, got {:?}",
+            on.len(),
+            validation.errors
+        );
+    }
+    // The budget is the same one `()`/`{}` nesting pays, so a chain just inside it still parses.
+    let shallow = "not ".repeat(crate::task::script::MAX_DEPTH - 2) + "true";
+    let validation = validate(&body(&shallow), &|_| true);
+    assert!(
+        !validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_too_deep"),
+        "{shallow} is inside MAX_DEPTH: {:?}",
         validation.errors
     );
 }

@@ -859,6 +859,41 @@ export function titleTextWithinBudget(
 }
 
 /**
+ * Why `workflow` cannot be written into the count segment at `index`, or `null`.
+ *
+ * `serializeTitle` puts the id into the template verbatim, and `TitleTemplate::parse` decides
+ * whether that template can be stored at all: `parse_count` requires the id to be a key
+ * (`is_valid_key`) and the whole source to stay inside `MAX_TITLE_TEMPLATE_LEN`. An id that
+ * breaks either rule does not fail the save with a field named - it makes the template
+ * unparseable, i.e. the raw fallback of the editor and a 422 at the request boundary - so the
+ * field keeps the id that is still storable and says why the new one is not, the way the offset
+ * field holds at `MAX_TITLE_COUNT_OFFSET`. The text segment's budget (`titleTextWithinBudget`)
+ * is the same rule applied to the only segment whose value can be cut; a count segment cannot.
+ */
+export function titleCountIdProblem(
+  segments: TitleSegment[],
+  index: number,
+  workflow: string,
+): string | null {
+  if (workflow === '') {
+    return '计数必须填写流程 id：空 id 的 {count_children(...)} 不是服务端解析器接受的模板，这份草稿无法保存。';
+  }
+  if (!isKey(workflow)) {
+    return `流程 id ${workflow} 写不进模板：必须以小写字母开头，只能包含小写字母、数字和下划线（服务端解析器的 count_children 规则），这份草稿无法保存。`;
+  }
+  const next: TitleSegment[] = segments.map((segment, position) =>
+    position === index && segment.kind === 'count'
+      ? { ...segment, workflow }
+      : segment,
+  );
+  const length = titleSourceLength(next);
+  if (length > MAX_TITLE_TEMPLATE_LEN) {
+    return `流程 id 太长：这一段写成模板是 ${length} 个字符，超过上限 ${MAX_TITLE_TEMPLATE_LEN}，服务端解析器在请求边界会拒绝这份草稿。`;
+  }
+  return null;
+}
+
+/**
  * Why a title template cannot be saved, or cannot render, or `null`.
  *
  * Two different limits live in one string, and neither of them is a field of its own:

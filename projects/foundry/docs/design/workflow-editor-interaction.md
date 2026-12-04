@@ -720,10 +720,11 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 按片段编辑：文本、`{task.title}` 字段、`{count_children('workflow') + offset}` 计数。
 - 每个片段可删除；底部提供 `+ 文本`、`+ 字段`、`+ 计数`。
 - 预览显示原始模板文本；模板无法解析时显示错误和原始输入（`data-field="created-title"`），允许继续编辑。
-- 计数片段的 workflow id 使用可见流程列表；没有可选项时不要伪造 `project`，留空并显示错误。
+- 计数片段的 workflow id 使用可见流程列表（`Editor` 的 `<datalist id="workflow-ids">`，与 §13.5 子流程 id 是同一份候选）；没有可选项时 `+ 计数` 禁用并说明原因，不伪造一个 id。输入框按服务端解析器同一条规则收口（`model.ts::titleCountIdProblem`，对应 `parse_count` 的 `is_valid_key`）：id 必须是小写字母开头、只含小写字母/数字/下划线，且写成模板后不超过 `MAX_TITLE_TEMPLATE_LEN`；不满足时不写入草稿，保留原来的 id、输入框标红并在下方给出原因——写进去的 id 会让模板变成解析不了的状态（编辑器退回原始文本、保存 422），这正是这条规则不能在字段上放过一格的原因。空 id 同样走这条原因，「请填写流程 id」那种永远渲不出来的提示已删掉。
+- `empty_title` / `title_too_long` 指向模板本身（`data-field="created-title"`）：模板没有任何片段时容器自己是聚焦目标（`tabIndex={-1}` + `role="group"` + `aria-label`，与 `active-roles` / `stage-copies` 同样的收口），有片段时容器不进 tab 序，定位仍然落在具体输入框上。
 - 计数片段是发布校验能单独点名的部分（`stages[i].created[j].create_child.title.segments[k]`），所以每个片段的 workflow 输入框都是独立字段（`data-field="created-title-segment:<k>"`，`k` 与校验路径同序号），发布拒绝该片段时输入框标红并就地显示校验给出的原因；原因只在片段仍携带消息里那个 id 时显示，改过之后不会留在新值下面。
 - 限制分两类，落在不同的位置：
-  - 模板源码最多 500 字符（`MAX_TITLE_TEMPLATE_LEN`）、计数偏移最大 1000（`MAX_TITLE_COUNT_OFFSET`）：这两条由 `TitleTemplate::parse` 在**请求边界**强制，超限的 body 直接 422，发布校验根本看不到。所以编辑器自己收口：文本片段的输入按剩余源码预算截断（`model.ts::titleTextWithinBudget`，花括号按 `{{`/`}}` 各算 2 个字符），偏移输入钳在 `0..=1000`，源码到顶时三个「+ 文本 / + 字段 / + 计数」按钮禁用并说明原因；存储里已有的越界值仍会在模板下方标红。
+  - 模板源码最多 500 字符（`MAX_TITLE_TEMPLATE_LEN`）、计数偏移最大 1000（`MAX_TITLE_COUNT_OFFSET`）：这两条由 `TitleTemplate::parse` 在**请求边界**强制，超限的 body 直接 422，发布校验根本看不到——但**只对 `create_child.title` 成立**，因为它是有自定义 `Deserialize` 的 AST 字段。`create_issue` 的 `title` / `task_title` 是脚本里的字符串字面量：body 照常反序列化，草稿存得下，超限或 id 非法由发布以 `script_invalid_title` 拒绝（见 `docs/domain/workflow-ast.md` 的 Title 模板一节）；这条路的编辑器边界和报错位置与本节不同，不要按本节实现。所以编辑器自己收口：文本片段的输入按剩余源码预算截断（`model.ts::titleTextWithinBudget`，花括号按 `{{`/`}}` 各算 2 个字符），计数片段的 id 按 key + 剩余预算拒绝（`titleCountIdProblem`），偏移输入钳在 `0..=1000`，源码到顶时三个「+ 文本 / + 字段 / + 计数」按钮禁用并说明原因；存储里已有的越界值仍会在模板下方标红。
   - 生成标题不能为空、最多 200 字符（`MAX_GENERATED_TITLE_LEN`）：模板自己就能决定的部分由发布校验报错——没有任何 `{task.title}` / 计数片段且文本全空是 `empty_title`（`...create_child.title`），固定文本本身就超过 200 字符是 `title_too_long`；`create_issue` 的 `title` / `task_title` 同样在发布时以 `script_invalid_title` 拒绝。含 `{task.title}` 或计数的模板还要按实际值计算，所以上限同时在运行期渲染检查，编辑器在模板下方就地提示（`titleTemplateProblem` + 校验给出的原因）。
 
 ### 13.11 脚本字段（RFC 缺口）

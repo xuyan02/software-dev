@@ -31,6 +31,7 @@ import {
   stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
+  titleCountIdProblem,
   titleTemplateProblem,
   titleTextWithinBudget,
   uniqueOperationName,
@@ -130,6 +131,26 @@ describe('title templates', () => {
       titleTemplateProblem("{count_children('x') + 1001}"),
     ).toContain(`${MAX_TITLE_COUNT_OFFSET}`);
     expect(titleTemplateProblem('unclosed {')).toBeNull();
+  });
+
+  it('keeps a count id to the ids the parser accepts', () => {
+    const segments = parseTitle("ab{count_children('x') + 1}")!;
+    // A key is what `parse_count` requires; anything else would make the template unparseable
+    // once the id is written into `{count_children('...')}`.
+    expect(titleCountIdProblem(segments, 1, 'iteration')).toBeNull();
+    expect(titleCountIdProblem(segments, 1, 'iteration_2')).toBeNull();
+    expect(titleCountIdProblem(segments, 1, '')).toContain('必须填写');
+    expect(titleCountIdProblem(segments, 1, 'Iteration')).not.toBeNull();
+    expect(titleCountIdProblem(segments, 1, 'it-2')).not.toBeNull();
+    expect(titleCountIdProblem(segments, 1, "it'")).not.toBeNull();
+    // The id is part of the source, so it pays into the same budget the text segment does. One
+    // character is already there (`x`), so the longest id that still fits replaces it.
+    const longest =
+      MAX_TITLE_TEMPLATE_LEN - serializeTitle(segments).length + 1;
+    expect(titleCountIdProblem(segments, 1, 'a'.repeat(longest))).toBeNull();
+    expect(titleCountIdProblem(segments, 1, 'a'.repeat(longest + 1))).toContain(
+      `${MAX_TITLE_TEMPLATE_LEN}`,
+    );
   });
 
   it('keeps the text segment inside the source limit', () => {

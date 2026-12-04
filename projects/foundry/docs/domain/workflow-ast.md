@@ -299,7 +299,7 @@ count_children('iteration') >= 2
 - `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”；`count_failed_children` 只统计 `failed`，用于判断“有没有子任务停在平台失败态、还等着 retry 或 abandon”；`count_abandoned_children` 只统计“被人放弃的子任务”（`completed` 且 `result = 'abandoned'`），这类子任务既不是成功也不是失败，`count_children` 会把它们当成已完成，`count_failed_children` 又看不到它们。四者都按 `parent_id` 和 workflow 精确匹配，不递归。`failed` 不是终态：只要它还在，成功出口（`result` 不是 `failed` / `infeasible` / `obsolete` / `abandoned`）就无法 `complete_task`，所以“本轮成功结束”的判据要用 `count_active_children(...) == 0 and count_failed_children(...) == 0`，而不是只看活跃子任务；失败和放弃出口按上面的完成闸门只豁免“已经失败”的子任务，`pending` / `in_progress` 的子任务照样拒绝，所以这类出口不需要先等 `count_failed_children(...) == 0`（有失败子任务时它永不为真），但也不能拿来收掉还有活子任务的一轮。需要区分“放弃”时要额外读 `count_abandoned_children(...)`。
 - 子任务状态的事件只在当前 stage 声明了对应 `event` 处理器时才会触发转移求值。用事件里的累加变量判断“还有多少子任务没结束”会在事件被别的 stage 丢弃时失准，所以判据优先读上面的 `count_*`：它们每次都从子任务当前状态重新计数。
 - 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出或子任务查询失败。
-- 源文本上限 16 KiB，嵌套深度 32，语句数 1024。
+- 源文本上限 16 KiB，嵌套深度 32，语句数 1024。嵌套深度由解析器在递归时计数（`()` / `{}` 嵌套，以及 `not` / `-` 这类前缀运算符链），算子链（`+` 等迭代建树的部分）在解析后按 AST 深度检查，两边用同一个上限：能解析出来的脚本，遍历它的递归也是有界的。
 
 ### 创建 Issue
 
@@ -333,7 +333,14 @@ Issue；需要幂等时，由脚本只在只触发一次的事件或 operation �
 | `{count_children('iteration') + 1}` | 计数加偏移 |
 | `{{` / `}}` | 输出字面量 `{` / `}` |
 
-限制：模板源码最多 500 字符；生成后的标题最多 200 字符且不能为空；`count_children` 引用的 workflow id 必须可解析。源码上限与计数偏移上限由解析器在反序列化时强制；生成标题的规则里，模板自己能决定的部分（没有任何 `{task.title}` / 计数且文本全空、固定文本本身已超过 200 字符）在发布校验时报错（`create_child.title` 报 `empty_title` / `title_too_long`，`create_issue` 的模板报 `script_invalid_title`），其余部分在运行期渲染时检查。
+限制：模板源码最多 500 字符；生成后的标题最多 200 字符且不能为空；`count_children` 引用的 workflow id 必须是合法的 key（小写字母开头，只含小写字母、数字、下划线）。
+
+两类模板的上限落在不同位置，不能互相套用：
+
+- `create_child.title` 是 AST 字段（`TitleTemplate` 的自定义 `Deserialize` 直接调 `parse`），所以源码上限与计数偏移上限在**请求反序列化时**强制：超限或 id 非法的 body 直接 422，草稿根本存不下来，发布校验看不到这两种情况，只能由编辑器在写入前收口。
+- `create_issue` 的 `title` / `task_title` 是脚本字符串里的字面量：body 反序列化只把它当普通 `String`，`TitleTemplate::parse` 要到发布校验（以及运行期每次编译）才被调用，所以**草稿可以保存**，超限或 id 非法由发布以 `script_invalid_title` 拒绝，报错位置是那条 `create_issue(...)` 所在的脚本字段（`action` / `on`），不是模板本身。
+
+生成标题的规则里，模板自己能决定的部分（没有任何 `{task.title}` / 计数且文本全空、固定文本本身已超过 200 字符）在发布校验时报错（`create_child.title` 报 `empty_title` / `title_too_long`，`create_issue` 的模板报 `script_invalid_title`），其余部分在运行期渲染时检查。
 
 ## 运行时管线
 
