@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { isKey, RESULT_VARIABLE, type EditOptions } from './model';
 import type { InitialValue, VarSpec, VarType } from './types';
 
@@ -63,6 +63,15 @@ export function KeyInput({
 }) {
   const [draft, setDraft] = useState(value);
   const [invalid, setInvalid] = useState(false);
+  // Escape has to *cancel*, and it cannot do that by setting the draft back to `value`: the
+  // `setState` above only schedules a render, while the `blur()` right after it dispatches
+  // `focusout` synchronously - so `onBlur` still sees this render's closure, where `draft` is
+  // the text the user just typed and `value` is the old name. `draft.trim() === value` then
+  // does not hold and the commit runs: the rename is applied (a stage rename also rewrites
+  // `initial_stage` / `transitions[].to` / `reject_to` / `retry_to` and pushes an undo entry)
+  // although the user pressed Escape. The flag is what `onBlur` reads instead, so cancelling
+  // does not depend on a render having happened in between.
+  const cancelled = useRef(false);
   useEffect(() => {
     setDraft(value);
     setInvalid(false);
@@ -76,10 +85,15 @@ export function KeyInput({
         data-field={field}
         aria-invalid={invalid || undefined}
         onChange={(event) => {
+          cancelled.current = false;
           setDraft(event.target.value);
           setInvalid(false);
         }}
         onBlur={() => {
+          if (cancelled.current) {
+            cancelled.current = false;
+            return;
+          }
           if (draft.trim() === value) return;
           const ok = onCommit(draft.trim());
           setInvalid(!ok);
@@ -87,6 +101,7 @@ export function KeyInput({
         onKeyDown={(event) => {
           if (event.key === 'Enter') event.currentTarget.blur();
           if (event.key === 'Escape') {
+            cancelled.current = true;
             setDraft(value);
             setInvalid(false);
             event.currentTarget.blur();

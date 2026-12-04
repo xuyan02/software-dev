@@ -1055,15 +1055,27 @@ function TransitionInspector({
 }
 
 /**
+ * Sentinel option value for a reference the definition carries as the empty string.
+ *
+ * `""` cannot be the option's `value`: the select already uses `""` for "未设置", so a carried
+ * `""` would render as "未设置" (`value=""` matches that option) — the AST keeps `Some("")`,
+ * `unknown_reject_stage` / `unknown_retry_stage` point at it, and the current value cannot be
+ * cleared in one step (choosing "未设置" is a no-op when the select's value already is `''`).
+ */
+const BLANK_TARGET = '__blank__';
+
+/**
  * A stage reference field (`reject_to` / `retry_to`).
  *
  * The options are "未设置" plus every other declared stage, but the definition's own value
  * stays visible even when it is not among them: a target that was renamed or deleted
- * (`unknown_reject_stage` / `unknown_retry_stage`), or the stage itself (`reject_to` is legal
- * there, `retry_to` re-enters the stage). Filtering the value out used to render the select as
- * "未设置" while the AST still carried it, so the publish error pointed at a field that looked
- * empty and its real target could not be read - or cleared in one step. Same idea as the
- * `set_state` select keeping a state the editor does not know.
+ * (`unknown_reject_stage` / `unknown_retry_stage`), the stage itself (`reject_to` is legal
+ * there, `retry_to` re-enters the stage), or an empty / whitespace-only string written through
+ * the API or the CLI (that one is in neither list and would otherwise render as "未设置").
+ * Filtering the value out used to render the select as "未设置" while the AST still carried it,
+ * so the publish error pointed at a field that looked empty and its real target could not be
+ * read - or cleared in one step. Same idea as the `set_state` select keeping a state the
+ * editor does not know.
  */
 function StageTargetField({
   label,
@@ -1082,10 +1094,9 @@ function StageTargetField({
   stageNames: string[];
   onChange(target: string | undefined): void;
 }) {
-  const current =
-    value === undefined || value === null || value.trim() === ''
-      ? undefined
-      : value;
+  const carried = value ?? undefined;
+  const blank = carried !== undefined && carried.trim() === '';
+  const current = blank ? undefined : carried;
   const offered = stageNames.filter((name) => name !== currentStage);
   const options =
     current === undefined || offered.includes(current)
@@ -1095,13 +1106,17 @@ function StageTargetField({
     <>
       <div className="field-label">{label}</div>
       <select
-        value={current ?? ''}
+        value={blank ? BLANK_TARGET : (current ?? '')}
         data-field={label}
-        onChange={(event) =>
-          onChange(event.target.value === '' ? undefined : event.target.value)
-        }
+        onChange={(event) => {
+          const next = event.target.value;
+          onChange(next === '' || next === BLANK_TARGET ? undefined : next);
+        }}
       >
         <option value="">未设置</option>
+        {blank && (
+          <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串）`}</option>
+        )}
         {options.map((name) => (
           <option key={name} value={name}>
             {name}
@@ -1116,6 +1131,12 @@ function StageTargetField({
         ))}
       </select>
       <p className="hint">{hint}</p>
+      {blank && (
+        <p className="hint">
+          当前值是空字符串 "": 它不是已声明的 stage，发布校验会以 {unknownCode} 定位它，运行时会拿空名去进入
+          stage。选中新的目标或「未设置」即可清除。
+        </p>
+      )}
       {current !== undefined && !offered.includes(current) && (
         <p className="hint">
           当前值 {current}
@@ -1129,6 +1150,19 @@ function StageTargetField({
       )}
     </>
   );
+}
+
+/**
+ * Read-only counterpart of `StageTargetField`: a reference the options cannot express (a target
+ * that is no longer declared, or an empty / whitespace-only string) still has to show the value
+ * the AST carries - `target ?? '未设置'` rendered `""` as nothing at all.
+ */
+function stageTargetDisplay(target: string | null | undefined): string {
+  if (target === undefined || target === null) return '未设置';
+  if (target.trim() === '') {
+    return `${JSON.stringify(target)}（空字符串，不是已声明的 stage）`;
+  }
+  return target;
 }
 
 function StageInspector({
@@ -1241,8 +1275,8 @@ function StageInspector({
         <h3>Stage</h3>
         <DocField label="name">{stage.name}</DocField>
         <DocField label="初始 stage">{isInitial ? '是' : '否'}</DocField>
-        <DocField label="reject_to">{stage.reject_to ?? '未设置'}</DocField>
-        <DocField label="retry_to">{stage.retry_to ?? '未设置'}</DocField>
+        <DocField label="reject_to">{stageTargetDisplay(stage.reject_to)}</DocField>
+        <DocField label="retry_to">{stageTargetDisplay(stage.retry_to)}</DocField>
         <DocField label="active roles">
           <DocChips values={stage.active_roles} empty="无角色" />
         </DocField>

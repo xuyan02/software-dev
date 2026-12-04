@@ -547,7 +547,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 ### 12.5.1 stage 引用（`reject_to` / `retry_to`）
 
 - stage 检查器里是两个下拉：「未设置」+ 其它已声明 stage。`reject_to` 不设置时 `reject` 回到初始 stage；`retry_to` 不设置时 `retry` 留在原 stage。
-- 下拉必须能把定义里已有的值显示出来，即使它不在选项里：目标已被删除/改名（发布校验 `unknown_reject_stage` / `unknown_retry_stage`）、或指向本 stage 自己（`reject_to` 自指合法，`retry_to` 自指是原地重入）。这类值作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
+- 下拉必须能把定义里已有的值显示出来，即使它不在选项里：目标已被删除/改名（发布校验 `unknown_reject_stage` / `unknown_retry_stage`）、指向本 stage 自己（`reject_to` 自指合法，`retry_to` 自指是原地重入）、或者是空字符串（API / CLI 写进来的 `""` / 纯空白：它同样不在已声明 stage 里，发布校验用同一个码拒绝）。这类值作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
 - 校验面板点到 `stages[i].reject_to` / `stages[i].retry_to` 时聚焦对应的下拉（`data-field="reject_to"` / `"retry_to"`），而不是只选中 stage。
 
 ### 12.6 角色
@@ -705,7 +705,8 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 
 - 位置：stage 检查器。
 - 每次进入 stage（包括自转移）按声明重新初始化，离开后丢弃；面板要写明这一点。
-- 名称不能与任务变量或其他 stage 变量重名；不能是 `result`。
+- 名称不能与任务变量重名；不能是 `result`。跨 stage 同名合法（RFC 0006 §3.1），所以这里不检查其它
+  stage 的变量名，也不把同名当成需要处理的冲突；发布校验同样只拦 `variable_shadows_task_variable`。
 - 删除前扫描当前 stage 的 action/on；列出受影响字段并确认。
 - 只读：文档式列表。
 

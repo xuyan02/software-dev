@@ -380,10 +380,12 @@ pinned 版本保留。
 
 - 不存在：创建一条迭代任务；
 - `waiting`：发送 `waiting:work_arrived` 唤醒（唤醒只认这个阶段名）；
-- `Failed`：池不再被分派。控制平面把这条任务当成活动任务，既不新建迭代任务、也不会唤醒它（stage 不是
-  `waiting`），整个池（含此后新进的 Issue）就停在原地，直到有人处理这条任务。恢复动作是维护者先修掉
-  阻塞原因，再对这条迭代任务 `retry`；不想继续这一轮就对它 `abandon`（池恢复后控制平面会新建一条迭代
-  任务）。
+- `Failed`：池不再被分派。控制平面把这条任务当成活动任务，既不新建迭代任务、也不会唤醒它——唤醒分支
+  只在 `stage == waiting` 时触发，而且 `authorize_operation` 对 `Failed` 任务一律拒绝（`task is
+  failed; retry or abandon it`），所以即使任务停在 `waiting`，`waiting:work_arrived` 也发不进去（对账
+  每轮会打一条 `cannot wake waiting iteration` 的 warn）。整个池（含此后新进的 Issue）就停在原地，
+  直到有人处理这条任务。恢复动作是维护者先修掉阻塞原因，再对这条迭代任务 `retry`；不想继续这一轮就对
+  它 `abandon`（池恢复后控制平面会新建一条迭代任务）。
 - 池空：任务保持 InProgress 等待。
 
 任务怎么进入 `Failed`、`retry` 之后从哪继续，三类迭代不一样：
@@ -395,10 +397,18 @@ pinned 版本保留。
   重新分派。
 - `requirements_iteration` / `interaction_design_iteration` / `visual_design_iteration` /
   `architecture_design_iteration` / `detailed_design_iteration` 没有 `failed` stage，也没有
-  `blocked_rounds`：唯一进入 `Failed` 的路径是平台 `failed` 操作（当前 stage 有 active actor 即可，
-  这些 `verify` 不声明 `failed` operation，所以平台分支接管），stage 保持在 `verify`。`retry` 因此
-  留在 `verify`（没有 `retry_to` 可进）：任务回到 `in_progress`，`verify` 的 stage 变量（`outcome`）
-  按声明重置，verifier 可以重新发 `ready` / `blocked` —— 发 `blocked` 回到 `waiting`，池在下一次
-  有新 Issue 时被唤醒；发 `ready` 直接回到 `dispatch`。这五个池没有「`retry` 就重新分派」那条捷径。
+  `blocked_rounds`：它们唯一的失败路径是平台 `failed` 操作，而 `dispatch`、`waiting`、`verify` 都声明了
+  active role（`dispatcher` / `verifier`）、都不声明 `failed` operation，所以这三个 stage 里任一角色发
+  `failed` 都走平台分支，任务 `Failed` 而 stage 不变；`working` 没有 active role，没有角色能在那里报
+  失败。`retry` 因此落在原 stage（没有 `retry_to` 可进）：任务回到 `in_progress`，该 stage 的变量按声明
+  重置（`reset_stage_variables`），并对它求值一次（`Reevaluate`）：
+  - 停在 `verify`：`outcome` 清空，没有转移可用，verifier 重新发 `ready` / `blocked` —— 发 `blocked`
+    回到 `waiting`，池在下一次有新 Issue 时被唤醒；发 `ready` 直接回到 `dispatch`。
+  - 停在 `dispatch`：`attempted` / `no_work` 清空，但池里若仍有活动子任务，求值会立刻按
+    `count_active_children(...) > 0` 跳到 `working` 等它们结束；没有活动子任务时留在 `dispatch`，等
+    dispatcher 重新发 `dispatched` / `nothing`。
+  - 停在 `waiting`：`woken` 清空，求值不产生转移，任务在 `waiting` 等控制平面的
+    `waiting:work_arrived`——此时 state 已不是 `Failed`，`authorize_operation` 不再拒绝。
+  这五个池没有「`retry` 就重新分派」那条捷径。
 
 控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。

@@ -613,13 +613,16 @@ alter table tasks
 | 错误码 | 条件 |
 |---|---|
 | `invalid_variable_name` | 变量名不匹配 `[a-z][a-z0-9_]*`。 |
-| `duplicate_variable` | 同一作用域（task 或某个 stage）内变量名重复。 |
-| `variable_shadows_task_variable` | stage 变量与 task 变量同名。 |
+| `variable_shadows_task_variable` | stage 变量与 task 变量同名（不同 stage 之间的同名合法，见 §3.1）。 |
 | `reset_on_retry_on_stage_variable` | stage 变量声明了 `reset_on_retry`（stage 变量每次进入都会重新初始化）。 |
 | `invalid_display_name` | `display_name` 缺失、trim 后为空，或超过 100 个字符。 |
-| `invalid_variable_type` | 类型不是 `bool`、`string`、`int`、`actor_set`。 |
-| `invalid_initial_value` | `initial` 与声明类型不匹配，或 `actor_set` 声明了 `initial`。 |
+| `initial_variable_type` | `initial` 与声明类型不匹配；`actor_set` 声明任何 `initial` 也报这个码（它总是从空集合开始）。 |
 | `script_reserved_name` | 变量名是 RFC 0007 的保留字（包括内置 `result`）。 |
+
+这张表只列 `validate` 真正产生的码。同一作用域内重名和未知类型都到不了这里：变量存放在 `BTreeMap`
+（`ast.rs`），同名键在解析时就被后一个覆盖（serde_json 对重复键不报错），所以没有 `duplicate_variable`；
+`type` 是 `VarType` 枚举，未知类型在反序列化阶段就失败，所以没有 `invalid_variable_type`。这两类问题
+不会出现在 `stages[i].vars.<name>` 路径的校验结果里。
 
 ### 6.2 Operations
 
