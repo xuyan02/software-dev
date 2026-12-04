@@ -836,19 +836,53 @@ fn find_string(value: &Value, prefix: &str) -> Option<String> {
     }
 }
 
-async fn run_graph(
-    graph: Graph,
-    agent_id: &str,
+/// Everything one graph run needs besides the model, the tools and the request.
+///
+/// Every agent that runs a Foundry graph goes through `run_graph_with`, so the
+/// rules that hold for all of them are written once instead of once per agent
+/// family: the stage tools are hidden from the model, the run gets
+/// `task_id`/`stage`/`project_id` and the rendered input, token usage is logged,
+/// and a run that cannot finish is reported on the task. The fields below are
+/// what actually differs between families.
+pub(crate) struct GraphRun<'a> {
+    pub(crate) graph: Graph,
+    /// Name this run is logged and reported under.
+    pub(crate) agent_id: &'a str,
+    /// LLM nodes the graph runs; each one needs an `LlmConfig`.
+    pub(crate) llm_nodes: &'a [&'a str],
+    /// Context variables that carry the rendered task input. The prompt
+    /// families name it differently (`design_input`, `review_input`,
+    /// `analysis_input`), so the caller states which ones to fill.
+    pub(crate) input_vars: &'a [&'a str],
+    /// Reported when the graph itself fails (shell, clone, transport).
+    pub(crate) unrunnable_label: &'a str,
+    /// Reported when the graph reaches its `failed` exit (a rejected check).
+    pub(crate) failed_label: &'a str,
+}
+
+pub(crate) async fn run_graph_with(
+    run: GraphRun<'_>,
     model: Arc<dyn ModelGateway>,
     tools: Arc<ToolRegistry>,
     request: AgentRunRequest,
 ) -> Result<RunResult, RunError> {
+    let GraphRun {
+        graph,
+        agent_id,
+        llm_nodes,
+        input_vars,
+        unrunnable_label,
+        failed_label,
+    } = run;
     let rendered_context = request.context.render();
     let input = if rendered_context.is_empty() {
         request.user_message.clone()
     } else {
         format!("{rendered_context}\n\n{}", request.user_message)
     };
+    // The model may inspect the task, but the stage's own operation belongs to a
+    // deterministic node; handing it the tool only invites it to complete a
+    // stage whose checks have not run.
     let mut tool_names = tools.names();
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
@@ -862,11 +896,14 @@ async fn run_graph(
         ("task_id", request.task_id.clone()),
         ("task_input", request.task_input.to_string()),
         ("stage", request.stage.clone().unwrap_or_default()),
-        ("design_input", input.clone()),
-        ("review_input", input),
     ] {
         context
             .set_var(name, value)
+            .map_err(|error| RunError::Graph(error.to_string()))?;
+    }
+    for name in input_vars {
+        context
+            .set_var(*name, input.clone())
             .map_err(|error| RunError::Graph(error.to_string()))?;
     }
     if let Some(project_id) = &request.project_id {
@@ -874,9 +911,9 @@ async fn run_graph(
             .set_var("project_id", project_id.clone())
             .map_err(|error| RunError::Graph(error.to_string()))?;
     }
-    for node in [DESIGN_NODE, REVIEW_NODE] {
+    for node in llm_nodes {
         context.set_llm_config(
-            node,
+            *node,
             LlmConfig {
                 model: ModelProfileRef::new(""),
                 shared_system: PromptTemplate::literal(""),
@@ -899,7 +936,7 @@ async fn run_graph(
         Ok(output) => output,
         Err(error) => {
             let message = error.to_string();
-            report_unrunnable(&tools, &context, &request, &message).await;
+            report_unrunnable(&tools, &context, &request, unrunnable_label, &message).await;
             return Err(RunError::Graph(message));
         }
     };
@@ -914,12 +951,35 @@ async fn run_graph(
     );
     let text = output.output.to_string();
     if output.exit.as_str() == FAILED_EXIT {
-        report_unrunnable(&tools, &context, &request, &text).await;
+        report_unrunnable(&tools, &context, &request, failed_label, &text).await;
         return Err(RunError::Graph(text));
     }
     Ok(RunResult {
         final_message: Some(text),
     })
+}
+
+async fn run_graph(
+    graph: Graph,
+    agent_id: &str,
+    model: Arc<dyn ModelGateway>,
+    tools: Arc<ToolRegistry>,
+    request: AgentRunRequest,
+) -> Result<RunResult, RunError> {
+    run_graph_with(
+        GraphRun {
+            graph,
+            agent_id,
+            llm_nodes: &[DESIGN_NODE, REVIEW_NODE],
+            input_vars: &["design_input", "review_input"],
+            unrunnable_label: "本轮无法完成",
+            failed_label: "本轮无法完成",
+        },
+        model,
+        tools,
+        request,
+    )
+    .await
 }
 
 /// Make a run that could not finish visible on the task.
@@ -935,6 +995,7 @@ async fn report_unrunnable(
     tools: &ToolRegistry,
     context: &graph_agent::Context,
     request: &AgentRunRequest,
+    label: &str,
     reason: &str,
 ) {
     // The run is over, so its usage is the only record of what the failed
@@ -956,7 +1017,7 @@ async fn report_unrunnable(
         tools,
         &tool_context,
         "task_comment",
-        json!({ "task_id": task_id, "body": format!("本轮无法完成：{reason}") }),
+        json!({ "task_id": task_id, "body": format!("{label}：{reason}") }),
     )
     .await;
     let _ = crate::tool_shell::tool_json(

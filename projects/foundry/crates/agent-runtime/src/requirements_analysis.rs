@@ -11,8 +11,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use graph_agent::{
-    Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
+    Context, Graph, GraphError, LlmNode, ModelGateway, Node, NodeError, PromptTemplate,
+    ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -90,130 +90,23 @@ pub async fn run(
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = RequirementAnalysisAgent::new(Arc::clone(&shell), system, user)
         .map_err(|error| RunError::Graph(error.to_string()))?;
-
-    let rendered_context = request.context.render();
-    let analysis_input = if rendered_context.is_empty() {
-        request.user_message.clone()
-    } else {
-        format!("{rendered_context}\n\n{}", request.user_message)
-    };
-
-    // The `work` stage only declares `started`/`completed`, so a failed
-    // self-check would leave the task parked in `work` with nothing to see.
-    // Keep a handle on the tools to report the failure through the platform's
-    // `failed` operation, which makes the task retryable.
-    let failure_tools = Arc::clone(&tools);
-    let tool_context = graph_agent::ToolContext {
-        run_id: request.task_id.clone(),
-        agent_id: Some(request.agent_id.clone()),
-        task_id: Some(request.task_id.clone()),
-        project_id: request.project_id.clone(),
-    };
-
-    // The LLM must not complete the stage itself; TaskCompleteNode owns that.
-    let mut tool_names = tools.names();
-    tool_names
-        .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-    let llm = Arc::new(LlmRuntime::new(
+    // `work` only declares `started`/`completed`, so a failed self-check has to
+    // leave a trace: `run_graph_with` writes the task comment and sends the
+    // platform `failed` operation, which is what makes the round retryable.
+    crate::quality_stage::run_graph_with(
+        crate::quality_stage::GraphRun {
+            graph: agent.graph,
+            agent_id: "requirement-analysis",
+            llm_nodes: &[ANALYSIS_NODE],
+            input_vars: &["analysis_input"],
+            unrunnable_label: "本轮需求分析无法完成",
+            failed_label: "需求自检未通过",
+        },
         model,
         tools,
-        Arc::new(crate::skills::NoSkills),
-    ));
-    let mut context = Context::new();
-    context
-        .set_var("task_id", request.task_id.clone())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("task_input", request.task_input.clone())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("stage", request.stage.clone().unwrap_or_default())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("analysis_input", analysis_input)
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    if let Some(project_id) = &request.project_id {
-        context
-            .set_var("project_id", project_id.clone())
-            .map_err(|error| RunError::Graph(error.to_string()))?;
-    }
-    context.set_llm_config(
-        ANALYSIS_NODE,
-        LlmConfig {
-            model: ModelProfileRef::new(""),
-            shared_system: PromptTemplate::literal(""),
-            tools: tool_names,
-            params: LlmParams::default(),
-        },
-    );
-    context.set_tool_context(tool_context.clone());
-
-    let agent = Agent::new("requirement-analysis", agent.graph, llm);
-    let output = match agent.run(context, Value::Null).await {
-        Ok(output) => output,
-        Err(error) => {
-            // A graph error is a machine/assembly failure (shell, clone, timeout),
-            // not a content self-check failure: label it as such on the task.
-            report_failure(
-                &failure_tools,
-                &tool_context,
-                "本轮需求分析无法完成",
-                &error.to_string(),
-            )
-            .await;
-            return Err(RunError::Graph(error.to_string()));
-        }
-    };
-    let text = output.output.to_string();
-    if output.exit.as_str() == FAILED_EXIT {
-        report_failure(&failure_tools, &tool_context, "需求自检未通过", &text).await;
-        return Err(RunError::Graph(text));
-    }
-    Ok(RunResult {
-        final_message: Some(text),
-    })
-}
-
-/// Record the failed self-check on the task and move it into the platform's
-/// `Failed` state, so the round is visible and can be retried.
-async fn report_failure(
-    tools: &Arc<ToolRegistry>,
-    context: &graph_agent::ToolContext,
-    summary: &str,
-    reason: &str,
-) {
-    let task_id = context.task_id.clone().unwrap_or_default();
-    if let Err(error) = tools
-        .call(
-            "task_comment",
-            json!({
-                "task_id": task_id,
-                "body": format!("{summary}：{reason}"),
-            }),
-            context,
-        )
-        .await
-    {
-        tracing::warn!(
-            task_id = %task_id,
-            error = %error,
-            "requirement analysis could not record the failure comment"
-        );
-    }
-    if let Err(error) = tools
-        .call(
-            "task_operation",
-            json!({ "task_id": task_id, "operation": "failed" }),
-            context,
-        )
-        .await
-    {
-        tracing::warn!(
-            task_id = %task_id,
-            error = %error,
-            "requirement analysis could not send the failed operation"
-        );
-    }
+        request,
+    )
+    .await
 }
 
 const ANALYSIS_USER_PROMPT: &str = include_str!("../prompts/requirement-analysis/analysis.user.md");

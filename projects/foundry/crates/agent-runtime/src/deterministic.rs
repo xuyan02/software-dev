@@ -801,6 +801,22 @@ async fn design_consistency_scanner(
         .filter(|output| output.exit_code == Some(0))
         .map(|output| output.stdout.trim().to_string())
         .unwrap_or_default();
+    // A retry re-enters this stage after the children were created but before
+    // `dispatch:groups_created` was sent (the comment below it can fail). The
+    // groups are what the stage was asked to produce, so a second run must not
+    // produce a second set of them: two batches would edit the same files into
+    // the same integration branch, and `dispatch` would wait for both.
+    let existing = children(tools, context, task_id)
+        .await?
+        .iter()
+        .filter(|child| child.get("workflow").and_then(Value::as_str) == Some("code_summary_group"))
+        .count();
+    if existing > 0 {
+        let evidence = format!("已存在 {existing} 个设计总结组任务，本轮不再创建新的组。");
+        comment(tools, context, task_id, &evidence).await?;
+        send(tools, context, task_id, "dispatch:groups_created").await?;
+        return Ok(evidence);
+    }
     let groups = group_changed_files(&files, 50);
     let tasks = groups
         .iter()

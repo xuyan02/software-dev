@@ -11,10 +11,6 @@
     {"name": "style_reviewer", "kind": "agent", "assignment": "design_consistency_maintenance"}
   ],
   "vars": {
-    "expected": {
-      "type": "int",
-      "display_name": "Expected groups"
-    },
     "no_changes": {
       "type": "bool",
       "display_name": "No changes"
@@ -31,11 +27,11 @@
         {
           "name": "groups_created",
           "display_name": "完成扫描和分组",
-          "description": "基础同步完成，代码总结组任务已创建。",
+          "description": "基础同步完成，代码总结组任务已创建。阶段出口按子任务是否存在判定，因此重复进入本阶段不会再建一批组。",
           "roles": [
             "scanner"
           ],
-          "action": "expected = count_children('code_summary_group')"
+          "action": ""
         },
         {
           "name": "no_changes",
@@ -58,7 +54,7 @@
       ],
       "transitions": [
         {
-          "on": "expected > 0",
+          "on": "count_children('code_summary_group') > 0",
           "to": "waiting"
         },
         {

@@ -11,8 +11,8 @@ use crate::{
     RunResult, Shell,
 };
 use graph_agent::{
-    Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
+    Context, Graph, GraphError, LlmNode, ModelGateway, NodeError, PromptTemplate, ToolRegistry,
+    TransitionIndex,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -80,71 +80,23 @@ pub async fn run(
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = RequirementDefinitionReviewAgent::new(Arc::clone(&shell), system, user)
         .map_err(|error| RunError::Graph(error.to_string()))?;
-
-    let rendered_context = request.context.render();
-    let review_input = if rendered_context.is_empty() {
-        request.user_message.clone()
-    } else {
-        format!("{rendered_context}\n\n{}", request.user_message)
-    };
-
-    // The LLM may inspect the task and add comments, but must not complete the
-    // stage itself. RequirementReviewDecisionNode owns that operation..
-    let mut tool_names = tools.names();
-    tool_names
-        .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-
-    let llm = Arc::new(LlmRuntime::new(
+    // How a graph run is assembled (filtered tools, context variables, usage
+    // logging, failure reporting) belongs to `quality_stage::run_graph_with`;
+    // this module only says which node and input variable it uses.
+    crate::quality_stage::run_graph_with(
+        crate::quality_stage::GraphRun {
+            graph: agent.graph,
+            agent_id: "requirement-definition-review",
+            llm_nodes: &[REVIEW_NODE],
+            input_vars: &["review_input"],
+            unrunnable_label: "本次评审无法完成",
+            failed_label: "本次评审未通过",
+        },
         model,
         tools,
-        Arc::new(crate::skills::NoSkills),
-    ));
-    let mut context = Context::new();
-    context
-        .set_var("task_id", request.task_id.clone())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("task_input", request.task_input.clone())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("stage", request.stage.clone().unwrap_or_default())
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    context
-        .set_var("review_input", review_input)
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    if let Some(project_id) = &request.project_id {
-        context
-            .set_var("project_id", project_id.clone())
-            .map_err(|error| RunError::Graph(error.to_string()))?;
-    }
-    context.set_llm_config(
-        REVIEW_NODE,
-        LlmConfig {
-            model: ModelProfileRef::new(""),
-            shared_system: PromptTemplate::literal(""),
-            tools: tool_names,
-            params: LlmParams::default(),
-        },
-    );
-    context.set_tool_context(graph_agent::ToolContext {
-        run_id: request.task_id.clone(),
-        agent_id: Some(request.agent_id.clone()),
-        task_id: Some(request.task_id.clone()),
-        project_id: request.project_id.clone(),
-    });
-
-    let agent = Agent::new("requirement-definition-review", agent.graph, llm);
-    let output = agent
-        .run(context, Value::Null)
-        .await
-        .map_err(|error| RunError::Graph(error.to_string()))?;
-    let text = output.output.to_string();
-    if output.exit.as_str() == FAILED_EXIT {
-        return Err(RunError::Graph(text));
-    }
-    Ok(RunResult {
-        final_message: Some(text),
-    })
+        request,
+    )
+    .await
 }
 
 const DEFINITION_REVIEW_SYSTEM_PROMPT: &str =

@@ -66,50 +66,42 @@ pub async fn listen_foundry_changes(
 pub async fn listen_task_changes(
     database_url: &str,
 ) -> Result<tokio::sync::mpsc::Receiver<()>, RepoError> {
-    let mut listener = sqlx::postgres::PgListener::connect(database_url)
-        .await
-        .map_err(backend)?;
-    listener
-        .listen("foundry_task_changes")
-        .await
-        .map_err(backend)?;
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tx.closed() => break,
-                received = listener.recv() => {
-                    if received.is_err() || tx.send(()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    Ok(rx)
+    listen_one_channel(database_url, FoundryChange::Task).await
 }
 
-/// Listen for Issue-change notifications. The returned receiver yields once
-/// per notification; the listener task stops when the receiver is dropped.
+/// Listen for Issue-change notifications. The returned receiver yields once per
+/// notification; the listener task stops when the receiver is dropped.
 pub async fn listen_issue_changes(
     database_url: &str,
 ) -> Result<tokio::sync::mpsc::Receiver<()>, RepoError> {
-    let mut listener = sqlx::postgres::PgListener::connect(database_url)
-        .await
-        .map_err(backend)?;
-    listener
-        .listen("foundry_issue_changes")
-        .await
-        .map_err(backend)?;
+    listen_one_channel(database_url, FoundryChange::Issue).await
+}
+
+/// Narrow [`listen_foundry_changes`] to one channel.
+///
+/// The three listeners used to be three copies of "connect, listen, forward in a
+/// `select!` loop", which is how a new channel needed three edits and how the
+/// two `()`-sending copies drifted from the one that sends
+/// [`FoundryChange`]. The single-channel ones are consumers that do not care
+/// which channel woke them.
+async fn listen_one_channel(
+    database_url: &str,
+    wanted: FoundryChange,
+) -> Result<tokio::sync::mpsc::Receiver<()>, RepoError> {
+    let mut changes = listen_foundry_changes(database_url).await?;
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
-                received = listener.recv() => {
-                    if received.is_err() || tx.send(()).await.is_err() {
-                        break;
+                received = changes.recv() => match received {
+                    Some(change) if change == wanted => {
+                        if tx.send(()).await.is_err() {
+                            break;
+                        }
                     }
+                    Some(_) => {}
+                    None => break,
                 }
             }
         }

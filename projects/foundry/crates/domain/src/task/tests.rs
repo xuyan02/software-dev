@@ -2955,6 +2955,30 @@ fn group(task_id: Uuid, state: TaskState, result: &str) -> ChildState {
     }
 }
 
+#[test]
+fn a_round_that_already_spawned_its_groups_still_advances() {
+    // `dispatch:groups_created` is sent *after* `task_spawn_children`, and the comment before
+    // it can fail; the round then has its group children but never recorded a reason to leave
+    // `dispatch`, so nothing but a second scan (which spawned a second batch of the same
+    // groups) moved it. The exit is the children themselves now: a retry re-enters `dispatch`
+    // and leaves it for `waiting` without spawning anything.
+    let workflow = builtin("design_consistency_maintenance");
+    let state = aggregate(
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+        vec![],
+        vec![],
+        vec![group(Uuid::now_v7(), TaskState::Pending, "")],
+    );
+
+    let advanced = apply(&workflow, state, TaskEvent::Reevaluate, now()).unwrap();
+
+    assert_eq!(advanced.task.stage.as_deref(), Some("waiting"));
+}
+
 fn group_reported(
     workflow: &dyn TaskWorkflow,
     state: TaskAggregate,

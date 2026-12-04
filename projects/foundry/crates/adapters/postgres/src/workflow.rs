@@ -157,8 +157,14 @@ impl WorkflowCatalog for PostgresWorkflowCatalog {
 }
 
 impl PostgresStore {
-    /// Seed the nine platform workflows and validate that every existing Task
-    /// pins a published version.
+    /// Seed the nine platform workflows.
+    ///
+    /// This used to also validate `tasks_workflow_version_fk` and backfill
+    /// `projects.root_task_id`. Both are one-time repairs over existing rows, and
+    /// as startup work they were DDL (`ACCESS EXCLUSIVE` on `tasks`) and a
+    /// cross-aggregate write on every boot; they live in migration 0084 now. What
+    /// stays here is the read-only diagnosis a repository can still make: a
+    /// project whose root task cannot be determined is reported, never guessed.
     ///
     /// The platform catalog is system state, not business data: it is
     /// reproduced on every startup. Published versions are immutable, so a
@@ -244,37 +250,6 @@ impl PostgresStore {
                 }
             }
         }
-
-        let unknown: Vec<(String, i32)> = sqlx::query_as(
-            "select distinct t.workflow, t.workflow_version from tasks t \
-             left join workflow_versions v \
-               on v.workflow_id = t.workflow and v.version = t.workflow_version \
-             where v.workflow_id is null order by t.workflow, t.workflow_version",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?;
-        if !unknown.is_empty() {
-            return Err(RepoError::Backend(format!(
-                "tasks pin workflows with no published version: {unknown:?}"
-            )));
-        }
-
-        sqlx::query("alter table tasks validate constraint tasks_workflow_version_fk")
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
-
-        sqlx::query(
-            "update projects p set root_task_id = t.id \
-             from tasks t \
-             where t.project_id = p.id and t.parent_id is null and p.root_task_id is null \
-               and (select count(*) from tasks r \
-                    where r.project_id = p.id and r.parent_id is null) = 1",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
 
         let missing: Vec<(Uuid, String)> = sqlx::query_as(
             "select id, name from projects where root_task_id is null order by created_at",
