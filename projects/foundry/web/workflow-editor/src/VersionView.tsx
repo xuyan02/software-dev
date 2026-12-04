@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from './api';
 import { FlowCanvas } from './canvas';
-import { BASE } from './Editor';
 import { DiffPanel } from './DiffPanel';
 import { diffBodies } from './diff';
 import { Inspector } from './Inspector';
 import { mergePositions } from './layout';
 import type { Selection } from './model';
+import { LOGIN_PATH, WORKFLOWS_PATH, editorPath, versionPath } from './routes';
 import { RolesPanel, TaskVarsPanel } from './panels';
 import {
   type WorkflowBody,
@@ -26,7 +26,7 @@ function errorText(error: unknown): string {
 }
 
 function navigate(path: string): void {
-  window.location.assign(`${BASE}${path}`);
+  window.location.assign(path);
 }
 
 export function VersionView({
@@ -138,7 +138,7 @@ export function VersionView({
     setMessage(null);
     try {
       const created = await api.copyFromPlatform(title, workflow, version);
-      navigate(`${encodeURIComponent(created.definition.id)}?copied=1`);
+      navigate(`${editorPath(created.definition.id)}?copied=1`);
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) {
         setStatus('login');
@@ -157,7 +157,7 @@ export function VersionView({
     return (
       <div className="full-screen">
         <p>会话已失效。</p>
-        <a href="/login">重新登录</a>
+        <a href={LOGIN_PATH}>重新登录</a>
       </div>
     );
   }
@@ -165,7 +165,7 @@ export function VersionView({
     return (
       <div className="full-screen">
         <p>{error || '版本不存在。'}</p>
-        <a href="/workflows">返回流程列表</a>
+        <a href={WORKFLOWS_PATH}>返回流程列表</a>
       </div>
     );
   }
@@ -179,7 +179,7 @@ export function VersionView({
   return (
     <div className="editor">
       <header className="toolbar">
-        <a className="back" href="/workflows">
+        <a className="back" href={WORKFLOWS_PATH}>
           ← 流程
         </a>
         <div className="title-block">
@@ -193,9 +193,7 @@ export function VersionView({
           aria-label="版本"
           value={loaded.version}
           onChange={(event) =>
-            navigate(
-              `${encodeURIComponent(workflow)}/versions/${event.target.value}`,
-            )
+            navigate(versionPath(workflow, Number(event.target.value)))
           }
         >
           {versions.map((item) => (
@@ -229,7 +227,7 @@ export function VersionView({
         {definition.editable && (
           <a
             className="button secondary"
-            href={`${BASE}${encodeURIComponent(workflow)}`}
+            href={editorPath(workflow)}
           >
             返回草稿
           </a>

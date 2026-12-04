@@ -1014,14 +1014,14 @@ async fn execute_task(
     let tools = match build_tools(definition, &client, shell.clone(), services) {
         Ok(tools) => tools,
         Err(error) => {
-            finish_unstartable(&client, task, definition, false, None).await;
+            finish_unstartable(&client, task, definition).await;
             return Err(error);
         }
     };
     let runtime = match build_runtime(definition, model, tools, shell.clone()) {
         Ok(runtime) => runtime,
         Err(error) => {
-            finish_unstartable(&client, task, definition, false, None).await;
+            finish_unstartable(&client, task, definition).await;
             return Err(error);
         }
     };
@@ -1029,7 +1029,7 @@ async fn execute_task(
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
     if definition.shell {
         let Some(shell) = shell.as_ref() else {
-            finish_unstartable(&client, task, definition, false, None).await;
+            finish_unstartable(&client, task, definition).await;
             anyhow::bail!("shell agent has no shell");
         };
         match client.agent_credentials(task.task_id).await {
@@ -1048,7 +1048,7 @@ async fn execute_task(
                     // credential. Answering that with a warn left the task in its stage with
                     // no operation and no comment, while the sibling branch below sent
                     // `{stage}:failed`.
-                    finish_unstartable(&client, task, definition, false, None).await;
+                    finish_unstartable(&client, task, definition).await;
                     return Err(error);
                 }
                 credential_refresh = start_git_credential_refresh(
@@ -1064,7 +1064,7 @@ async fn execute_task(
                     error = %error,
                     "cannot fetch task credentials"
                 );
-                finish_unstartable(&client, task, definition, false, None).await;
+                finish_unstartable(&client, task, definition).await;
                 return Err(anyhow::anyhow!("cannot fetch task credentials: {error}"));
             }
         }
@@ -1082,7 +1082,7 @@ async fn execute_task(
             if definition.shell {
                 clear_task_credentials(shell.as_ref()).await;
             }
-            finish_unstartable(&client, task, definition, false, None).await;
+            finish_unstartable(&client, task, definition).await;
             return Err(anyhow::anyhow!(error));
         }
     };
@@ -1127,17 +1127,14 @@ async fn execute_task(
     if definition.shell {
         clear_task_credentials(shell.as_ref()).await;
     }
-    if definition.role.ends_with(":summarizer")
-        && task.workflow.as_str() == "code_summary_group"
-        && task.stage.as_deref() == Some("summary")
-    {
-        finish_codesummary(&client, task, succeeded, final_message.as_deref()).await;
-    }
-    if definition.role == "design_baseline:architect" {
-        finish_design_baseline(&client, task, succeeded).await;
-    } else if definition.role.starts_with("design_baseline:") {
-        finish_design_baseline_review(&client, task, definition, succeeded).await;
-    }
+    finish_deterministic(
+        &client,
+        task,
+        definition,
+        succeeded,
+        final_message.as_deref(),
+    )
+    .await;
     Ok(())
 }
 
@@ -1198,18 +1195,32 @@ async fn finish_unstartable(
     client: &FoundryClient,
     task: &AssignedTask,
     definition: &AgentDefinition,
+) {
+    finish_deterministic(client, task, definition, false, None).await;
+}
+
+/// Report the deterministic finish for a role whose task has one.
+///
+/// A run that could not start and a run that ran and failed are the same answer to the task
+/// (`succeeded = false`), so `execute_task` and `finish_unstartable` share this mapping
+/// instead of each spelling out which roles have a finish. `finish_codesummary` itself
+/// ignores roles outside `code_summary_group`, which is why the caller does not repeat the
+/// workflow and stage guards.
+async fn finish_deterministic(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    definition: &AgentDefinition,
     succeeded: bool,
     final_message: Option<&str>,
 ) {
     if definition.role.ends_with(":summarizer") {
-        finish_codesummary(client, task, false, final_message).await;
+        finish_codesummary(client, task, succeeded, final_message).await;
     }
     if definition.role == "design_baseline:architect" {
-        finish_design_baseline(client, task, false).await;
+        finish_design_baseline(client, task, succeeded).await;
     } else if definition.role.starts_with("design_baseline:") {
-        finish_design_baseline_review(client, task, definition, false).await;
+        finish_design_baseline_review(client, task, definition, succeeded).await;
     }
-    let _ = (succeeded, final_message);
 }
 
 async fn finish_codesummary(

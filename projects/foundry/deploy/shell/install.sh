@@ -35,4 +35,19 @@ trap 'rm -f ./arche' EXIT
 
 podman build -t "$IMAGE" .
 echo "built $IMAGE"
+
+# `built` only says the layers were accepted. The two things an agent needs
+# from this image are the prebuilt `arche` (whose glibc requirement is not
+# checked by the build) and a Chromium the harness can launch; both otherwise
+# fail on the agent's first tool call. The capsule installers smoke-test their
+# images the same way.
+if ! podman run --rm "$IMAGE" arche --version >/dev/null; then
+  echo "error: arche does not run inside $IMAGE" >&2
+  exit 1
+fi
+if ! podman run --rm "$IMAGE" foundry-browser '[]' | grep -q '"screenshots"'; then
+  echo "error: foundry-browser cannot launch Chromium inside $IMAGE" >&2
+  exit 1
+fi
+
 echo "if this is not the default tag, set shell_image = \"$IMAGE\" in ~/.foundry/foundry.toml"

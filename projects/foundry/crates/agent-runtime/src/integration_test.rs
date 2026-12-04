@@ -21,6 +21,25 @@ pub async fn run_finalize(
         json!({ "task_id": request.task_id }),
     )
     .await?;
+    // `finalize:done` availability is checked before anything is written: the two
+    // statements below change project state (the product quality level, a bug
+    // issue), and a stage that does not declare `done` - or a later failure of the
+    // operation itself - would leave those side effects behind with no way to take
+    // them back. A retry would then write them again.
+    let operation = "finalize:done";
+    let allowed = task
+        .get("allowed_operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RunError::Graph("finalize task has no allowed operations".to_owned()))?;
+    if !allowed
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .any(|name| name == operation)
+    {
+        return Err(RunError::Graph(format!(
+            "this task does not allow {operation}"
+        )));
+    }
     let (level, failed) = product_level(&task);
     let quality = tool_shell::tool_json(
         tools,
@@ -61,7 +80,6 @@ pub async fn run_finalize(
             .await?,
         )
     };
-    let operation = "finalize:done";
     tool_shell::tool_json(
         tools,
         &context,

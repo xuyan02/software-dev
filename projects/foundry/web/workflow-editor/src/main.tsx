@@ -1,7 +1,8 @@
 import '@xyflow/react/dist/style.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Editor, BASE } from './Editor';
+import { Editor } from './Editor';
+import { BASE } from './routes';
 import { VersionView } from './VersionView';
 import './styles.css';
 

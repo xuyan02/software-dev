@@ -164,6 +164,57 @@ pub enum ProjectError {
     Archived,
 }
 
+/// Longest repository address accepted.
+///
+/// The address is echoed into pages, command lines and the source cache key;
+/// git itself has no useful upper bound.
+const MAX_GIT_REPOSITORY_LEN: usize = 2048;
+
+/// Explain why `value` cannot be a git remote address, or `None` when it can.
+///
+/// The value is handed to git as a remote (`git clone --bare -- <value>` in the
+/// source cache, `git remote add` in the Arche provisioner), and git's own
+/// transports include `ext::`, which runs the rest of the URL as a shell command,
+/// plus `file://` and bare local paths, which read any repository on the host.
+/// Creating a project only requires an account that is allowed to create
+/// projects, so the accepted shape is limited to the transports this product
+/// uses: `https://`, `ssh://` and the `user@host:path` form.
+fn git_repository_problem(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return Some("git_repository cannot be empty".to_string());
+    }
+    if value.len() > MAX_GIT_REPOSITORY_LEN {
+        return Some(format!(
+            "git_repository must be at most {MAX_GIT_REPOSITORY_LEN} characters"
+        ));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Some("git_repository cannot contain whitespace or control characters".to_string());
+    }
+    if let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("ssh://"))
+    {
+        let host = rest.split(['/', ':']).next().unwrap_or("");
+        let path = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+        if host.is_empty() || path.is_empty() {
+            return Some("git_repository must name a host and a path".to_string());
+        }
+        return None;
+    }
+    if let Some((user, rest)) = value.split_once('@')
+        && !user.is_empty()
+        && !user.contains(['/', ':', '@'])
+        && let Some((host, path)) = rest.split_once(':')
+        && !host.is_empty()
+        && !host.contains(['/', '@'])
+        && !path.is_empty()
+    {
+        return None;
+    }
+    Some("git_repository must be an https://, ssh:// or user@host:path address".to_string())
+}
+
 impl Project {
     pub fn new(
         name: impl Into<String>,
@@ -217,6 +268,9 @@ impl Project {
         }
         if self.members.is_empty() {
             errors.push("project must have at least one member".to_string());
+        }
+        if let Some(problem) = git_repository_problem(&self.git_repository) {
+            errors.push(problem);
         }
         if !self
             .members
@@ -375,10 +429,9 @@ impl Project {
         }
         if let Some(git_repository) = git_repository {
             let git_repository = git_repository.trim().to_string();
-            if git_repository.is_empty() {
-                errors.push("git_repository cannot be empty".to_string());
-            } else {
-                self.git_repository = git_repository;
+            match git_repository_problem(&git_repository) {
+                Some(problem) => errors.push(problem),
+                None => self.git_repository = git_repository,
             }
         }
         if !errors.is_empty() {
@@ -521,6 +574,39 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("git repository"))
         );
+    }
+
+    #[test]
+    fn a_git_repository_address_is_limited_to_the_transports_git_is_given() {
+        // `git clone` runs `ext::` URLs as shell commands and reads local paths,
+        // and this field is set by whoever creates the project.
+        for address in [
+            "ext::sh -c id",
+            "file:///srv/git/repo.git",
+            "/srv/git/repo.git",
+            "http://example.com/repo.git",
+            "https://example.com",
+            "https://",
+            "git@",
+            "git@example.com",
+            "git@exa mple.com:repo.git",
+        ] {
+            assert!(
+                git_repository_problem(address).is_some(),
+                "{address} must be refused"
+            );
+        }
+        for address in [
+            "https://example.com/acme/repo.git",
+            "ssh://git@example.com/acme/repo.git",
+            "ssh://git@example.com:2222/repo.git",
+            "git@example.com:acme/repo.git",
+        ] {
+            assert!(
+                git_repository_problem(address).is_none(),
+                "{address} must be accepted"
+            );
+        }
     }
 
     #[test]

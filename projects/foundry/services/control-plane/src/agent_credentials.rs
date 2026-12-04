@@ -185,6 +185,28 @@ fn not_found(message: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": message }))).into_response()
 }
 
-fn server_error(message: String) -> Response {
-    (StatusCode::BAD_GATEWAY, Json(json!({ "error": message }))).into_response()
+/// Answer a credential request that failed on our side.
+///
+/// The detail (a `sqlx` message naming tables and columns, a host path from the
+/// SSH key store, a provider response) goes to the log together with a request
+/// id; the response only carries that id, a stable code and a short summary.
+/// Agentd reports tool output into task comments, so an upstream message copied
+/// into the body ends up in human-visible records; it also cannot be acted on,
+/// while the request id can be matched against the log.
+fn server_error(error: impl std::fmt::Display) -> Response {
+    let request_id = Uuid::now_v7().to_string();
+    tracing::warn!(
+        request_id = %request_id,
+        error = %error,
+        "cannot issue agent credentials"
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "cannot issue credentials, retry later",
+            "code": "credential_unavailable",
+            "request_id": request_id,
+        })),
+    )
+        .into_response()
 }

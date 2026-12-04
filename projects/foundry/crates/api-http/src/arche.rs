@@ -558,7 +558,15 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<std::process::Output, String
     command
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "false");
+        .env("GIT_ASKPASS", "false")
+        // The remote address comes from `projects.git_repository`, which the
+        // project owner sets. `git clone` also understands `ext::` (runs the
+        // rest of the URL as a shell command) and local paths (reads any
+        // repository on this host); the address is validated when it is stored,
+        // and this keeps git from honouring a transport that slipped through or
+        // was stored before that check existed.
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     }

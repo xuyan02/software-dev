@@ -41,8 +41,7 @@ import {
   type WorkflowStage,
   type WorkflowVersionInfo,
 } from './types';
-
-export const BASE = import.meta.env.BASE_URL;
+import { versionPath } from './routes';
 
 interface StagePoint {
   x: number;
@@ -1388,7 +1387,7 @@ export function Editor({ workflow }: { workflow: string }) {
         kind: 'ok',
         text: `已发布 v${result.version} · ${timeText(new Date())}${warningText}`,
         link: {
-          href: `${BASE}${encodeURIComponent(workflow)}/versions/${result.version}`,
+          href: versionPath(workflow, result.version),
           label: '查看版本',
         },
       });
@@ -1578,7 +1577,7 @@ export function Editor({ workflow }: { workflow: string }) {
             if (event.target.value === versionValue) return;
             if (event.target.value === 'draft') return;
             void leaveTo(
-              `${BASE}${encodeURIComponent(workflow)}/versions/${event.target.value}`,
+              versionPath(workflow, Number(event.target.value)),
             );
           }}
         >

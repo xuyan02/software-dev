@@ -721,13 +721,17 @@ mod tests {
         std::fs::write(upstream.path().join("README.md"), "hello\n").unwrap();
         git(upstream.path(), &["add", "README.md"]);
         git(upstream.path(), &["commit", "-m", "initial"]);
-        let project = Project::new(
+        // The gateway pushes into an upstream repository; this test uses a local one,
+        // which is not an address a project may store (the domain accepts only the
+        // transports a deployment uses). Write it after validation instead.
+        let mut project = Project::new(
             "Project",
             None,
-            upstream.path().to_string_lossy(),
+            "https://example.test/project.git",
             account.id,
         )
         .unwrap();
+        project.git_repository = upstream.path().to_string_lossy().to_string();
         let store = Arc::new(InMemoryStore::new());
         // The merge-request write path re-checks the project row in the store (a create whose
         // project is gone must not store an orphan), so the project the gateway resolves

@@ -3024,6 +3024,24 @@ mod tests {
     }
 
     #[test]
+    fn every_declared_skill_is_a_code_owned_skill() {
+        // `agent_definitions.skills` holds IDs, and `compose_system_prompt` fails the run
+        // for an ID the code-owned catalog does not know ("a configured skill must never be
+        // silently dropped"). Nothing checked the IDs when they were written or reconciled,
+        // so a renamed prompt file made every agent that carries it fail on its first run,
+        // while the stored definition looked fine. The catalog is the only source of IDs.
+        for template in TEMPLATES {
+            for id in template.skills {
+                assert!(
+                    foundry_agent_runtime::skill(id).is_some(),
+                    "{} declares unknown skill {id}",
+                    template.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_template_that_does_not_ask_for_the_shell_does_not_declare_it() {
         // agentd registers the shell tools only for a definition whose `shell` is true, and
         // `reconcile_platform_agent_definitions` writes this list back into

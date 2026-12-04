@@ -7,14 +7,35 @@
 alter table project_members
     add column if not exists revoked_identities text[] not null default '{}';
 
--- Keep one actor per task role. Prefer an active actor, then the lowest
--- account id, so the result is deterministic.
+-- Keep one actor per task role. The actor that `task_agent_assignments` points
+-- at is the authoritative one: it is what `list_ready_tasks` reports as bound
+-- and what the running process's operations are authorized against. An active
+-- flag cannot decide between the duplicates (activating a stage marks every
+-- actor row of the role active), and the lowest account id is the *oldest*
+-- account, i.e. the agent that was replaced by the reassignment. Only when no
+-- assignment exists does the tie fall back to "active, then lowest id".
+with ranked as (
+    select ta.task_id,
+           ta.role_key,
+           ta.account_id,
+           row_number() over (
+               partition by ta.task_id, ta.role_key
+               order by (d.account_id = ta.account_id) desc nulls last,
+                        ta.active desc,
+                        ta.account_id asc
+           ) as position
+    from task_actors ta
+    left join task_agent_assignments assignment
+           on assignment.task_id = ta.task_id
+          and assignment.role = ta.role_key
+    left join agent_definitions d on d.id = assignment.agent_definition_id
+)
 delete from task_actors a
-using task_actors b
-where a.task_id = b.task_id
-  and a.role_key = b.role_key
-  and a.account_id <> b.account_id
-  and (a.active < b.active or (a.active = b.active and a.account_id > b.account_id));
+using ranked
+where a.task_id = ranked.task_id
+  and a.role_key = ranked.role_key
+  and a.account_id = ranked.account_id
+  and ranked.position > 1;
 
 create unique index if not exists task_actors_one_per_role
     on task_actors (task_id, role_key);

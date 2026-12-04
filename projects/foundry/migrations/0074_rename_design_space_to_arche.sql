@@ -39,10 +39,22 @@ from workflow_definitions
 where id = 'design_space_merge'
 on conflict (id) do nothing;
 
-update workflow_versions
-set workflow_id = 'arche_merge',
-    body = replace(body::text, 'design_space_reviewer', 'arche_reviewer')::jsonb
-where workflow_id = 'design_space_merge';
+-- `tasks_workflow_version_fk` references `(workflow_id, version)` and has no
+-- `on update` option, so renaming the key of a version a task still pins fails
+-- with 23503 - and updating the tasks first only moves the violation to the
+-- other side. Publish the same versions under the new id first, then move the
+-- references, then drop the old rows.
+insert into workflow_versions
+    (workflow_id, version, body, published_by_account_id, published_at)
+select
+    'arche_merge',
+    version,
+    replace(body::text, 'design_space_reviewer', 'arche_reviewer')::jsonb,
+    published_by_account_id,
+    published_at
+from workflow_versions
+where workflow_id = 'design_space_merge'
+on conflict (workflow_id, version) do nothing;
 
 update workflow_drafts
 set workflow_id = 'arche_merge',
@@ -56,6 +68,9 @@ where workflow_id = 'design_space_merge';
 update tasks
 set workflow = 'arche_merge'
 where workflow = 'design_space_merge';
+
+delete from workflow_versions
+where workflow_id = 'design_space_merge';
 
 delete from workflow_definitions
 where id = 'design_space_merge';
