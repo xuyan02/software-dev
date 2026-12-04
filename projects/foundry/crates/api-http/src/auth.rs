@@ -309,7 +309,7 @@ pub fn web_error(error: ServiceError) -> Response {
         ServiceError::Validation(message) | ServiceError::InvalidTransition(message) => {
             (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
         }
-        other @ ServiceError::Conflict { .. } => {
+        other @ (ServiceError::Conflict { .. } | ServiceError::MergeConflict(_)) => {
             (StatusCode::CONFLICT, other.to_string()).into_response()
         }
         other => web_internal(other.to_string()),

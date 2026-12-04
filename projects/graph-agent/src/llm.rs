@@ -513,14 +513,32 @@ async fn compress_history(
     }
 
     let keep_budget = (budget / 4).max(1);
-    let keep_from = keep_start(ctx.history().messages(), keep_budget);
-    // The assistant call and its tool results must reach the provider together:
-    // summarizing the batch the model is working with would replace the tool
-    // output with a summary, so the model would call the tool again and again.
-    let keep_from = match trailing_tool_batch_start(ctx.history().messages()) {
-        Some(batch_start) => keep_from.min(batch_start),
-        None => keep_from,
+    let keep_from = {
+        let messages = ctx.history().messages();
+        let keep_from = keep_start(messages, keep_budget);
+        // The assistant call and its tool results must reach the provider
+        // together: summarizing the batch the model is working with would
+        // replace the tool output with a summary, so the model would call the
+        // tool again and again.
+        match trailing_tool_batch_start(messages) {
+            Some(batch_start) => keep_from.min(batch_start),
+            // Tool results without the call that produced them are not a state
+            // the model can continue from - leave the history alone.
+            None if messages
+                .last()
+                .is_some_and(|message| message.role == LlmRole::Tool) =>
+            {
+                return Ok(false);
+            }
+            None => keep_from,
+        }
     };
+    // `keep_start` answers `messages.len()` when the last message alone exceeds
+    // the keep budget. Summarizing everything then swallowed the node's own user
+    // prompt - the model got a summary of its instruction instead of the
+    // instruction - so the last message is always kept and the rest is
+    // compressed around it.
+    let keep_from = keep_from.min(ctx.history().messages().len().saturating_sub(1));
     if keep_from == 0 {
         return Ok(false);
     }

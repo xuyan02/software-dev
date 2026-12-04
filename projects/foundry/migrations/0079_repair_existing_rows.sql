@@ -22,6 +22,14 @@ update workflow_drafts
 set body = replace(body::text, 'awaiting_acceptance', 'human_review')::jsonb
 where body::text like '%awaiting_acceptance%';
 
+-- The body is only half of the rename: 0039 also renamed `tasks.stage`, once, for the rows
+-- that existed at that moment. A task that entered the stage afterwards (under a body which
+-- still declared `awaiting_acceptance`) kept the old stage name, and after the statements
+-- above its pinned body no longer declares it: `human_review:*` answers `UnknownStage`,
+-- `current_stage_roles` finds nothing and the task disappears from the dispatch view. The
+-- same idempotent statement belongs here, after the bodies were rewritten.
+update tasks set stage = 'human_review' where stage = 'awaiting_acceptance';
+
 -- 0047 makes `project_id` mandatory and allows one dispatcher per project; 0061
 -- renamed platform-wide dispatchers in place without collapsing duplicates, so
 -- two of them can point at the same project. The unique index from 0047 makes
@@ -55,12 +63,16 @@ set revoked_identities = array_replace(
 where 'design_space_reviewer' = any (revoked_identities);
 
 -- 0063 removed the `design_rework` definition and its published versions. A task
--- pins `(workflow, version)` and every read resolves that pair: `TaskService`
--- answers `workflow design_rework version N is not registered`, the project's
--- task list fails as a whole, and the dispatcher retries the same partition for
--- ever. Retire the tasks that can never be resolved again - deepest first, so a
--- parent is only retired once its children are - instead of deleting rows that
+-- pins `(workflow, version)`, so those tasks can never be dispatched again: the
+-- dispatcher retries the same partition for ever. Retire them - deepest first, so
+-- a parent is only retired once its children are - instead of deleting rows that
 -- history and comments still point at.
+--
+-- Reading them is handled where the pair is resolved (`TaskService::build_with_dependencies`
+-- shows a task whose pinned version is gone with no roles and no operations instead of failing
+-- the whole list), so this statement only has to stop the retries. It deliberately leaves the
+-- rows already `completed` alone: they are readable for the same reason, and rewriting their
+-- `completed_at` would rewrite history.
 do $$
 begin
     loop

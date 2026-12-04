@@ -121,6 +121,18 @@ pub enum IssuePool {
 }
 
 impl IssuePool {
+    /// Every pool, in the order an issue moves through a project.
+    pub const ALL: &'static [IssuePool] = &[
+        Self::Requirements,
+        Self::ArchitectureDesign,
+        Self::Design,
+        Self::DetailedDesign,
+        Self::Interaction,
+        Self::Visual,
+        Self::Development,
+        Self::Tests,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ArchitectureDesign => "architecture_design",

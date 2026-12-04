@@ -18,6 +18,10 @@
 set -euo pipefail
 
 SRC="${SRC:-/src/projects/foundry}"
+# The repository root, not the foundry directory: `Cargo.lock` lives there (the root
+# `Cargo.toml` is the only workspace and `linux-capsule` is one of its members). The compose
+# file mounts the repository at /src, so the lock is `/src/Cargo.lock`, not `$SRC/Cargo.lock`.
+REPO_ROOT="${REPO_ROOT:-/src}"
 SHELL_IMAGE="${FOUNDRY_SHELL_IMAGE:-localhost/foundry-shell:1}"
 CAPSULE_IMAGE="${FOUNDRY_DESKTOP_IMAGE:-localhost/linux-capsule:1}"
 NETWORK="${FOUNDRY_CAPSULE_NETWORK:-linux-capsule}"
@@ -80,7 +84,10 @@ build_capsule_image() {
     local context="$WORK/linux-capsule"
     mkdir -p "$context/images/linux-capsule"
     cp "$SRC/capsules/linux-capsule/Cargo.toml" "$context/Cargo.toml"
-    cp "$SRC/Cargo.lock" "$context/Cargo.lock"
+    # `COPY Cargo.toml Cargo.lock ./` in the Containerfile needs both files in the context,
+    # and the lock is the repository's: `$SRC` holds no lock and `cp` under `set -e` stopped
+    # the whole `docker compose up` here.
+    cp "$REPO_ROOT/Cargo.lock" "$context/Cargo.lock"
     cp -a "$SRC/capsules/linux-capsule/src" "$context/src"
     cp "$SRC/capsules/linux-capsule/images/linux-capsule/Containerfile" \
        "$context/images/linux-capsule/Containerfile"

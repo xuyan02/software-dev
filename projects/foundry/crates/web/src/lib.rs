@@ -2501,19 +2501,25 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
             .iter()
             .map(|status| (status.as_str(), issue_status_label(*status)))
             .collect::<Vec<_>>();
+        let pool_options = foundry_domain::IssuePool::ALL
+            .iter()
+            .map(|pool| (pool.as_str(), issue_pool_label(*pool)))
+            .collect::<Vec<_>>();
         format!(
             r#"<h2>状态转换</h2>
 <form method="post" action="/issues/{id}/transitions">
   <div class="grid">
     {to}
+    {pool}
   </div>
   {resolution}
   {duplicate_of}
-  <p class="hint">Resolved / Rejected 需要处置结论；Duplicate 需要目标议题 ID。将以 {viewer} 的身份记录处置。</p>
+  <p class="hint">Pooled 必须选择工作池（议题被池纳后才可被迭代任务领取）；Resolved / Rejected 需要处置结论；Duplicate 需要目标议题 ID。将以 {viewer} 的身份记录处置。</p>
   <div class="actions"><button type="submit">执行转换</button></div>
 </form>"#,
             id = issue.id,
             to = select_field("to", "目标状态", allowed[0].as_str(), &options),
+            pool = select_field("pool", "工作池（Pooled 时必填）", "", &pool_options),
             resolution = textarea_field(
                 "resolution",
                 "处置结论",
@@ -3971,7 +3977,7 @@ pub fn merge_requests_page(
     let body = format!(
         r#"<p><a href="/projects/{id}">← {name}</a></p>
 <h1>设计空间合并请求</h1>
-<p class="sub">设计空间合并请求的审批、评论和操作都在关联任务中完成。</p>
+<p class="sub">审批请使用本页每行的批准按钮（它会记录被审批的设计内容摘要）；评论写在关联任务里（<code>/api/v1/tasks/{{task}}/comments</code>）；只有驳回与关闭走通用任务操作，直接发送审批操作会被服务端拒绝（<code>reserved_operation</code>）。</p>
 {error}
 {create_form}
 <table>
@@ -5742,6 +5748,20 @@ fn issue_status_label(status: IssueStatus) -> &'static str {
     }
 }
 
+fn issue_pool_label(pool: foundry_domain::IssuePool) -> &'static str {
+    use foundry_domain::IssuePool::*;
+    match pool {
+        Requirements => "需求池",
+        ArchitectureDesign => "架构设计池",
+        Design => "设计池",
+        DetailedDesign => "详细设计池",
+        Interaction => "交互设计池",
+        Visual => "视觉设计池",
+        Development => "开发池",
+        Tests => "测试池",
+    }
+}
+
 fn issue_classification_label(classification: IssueClassification) -> &'static str {
     use IssueClassification::*;
     match classification {
@@ -6867,10 +6887,10 @@ fn render_git_diff(
             let mut sides = value.split_whitespace().next().unwrap_or("").split("..");
             let old = sides.next().filter(|blob| !blob.is_empty());
             let new = sides.next().filter(|blob| !blob.is_empty());
-            if let (Some(old), Some(new)) = (old, new) {
-                if let Some(path) = current_paths.1.as_ref().or(current_paths.0.as_ref()) {
-                    blobs.insert(path.clone(), (Some(old.to_string()), Some(new.to_string())));
-                }
+            if let (Some(old), Some(new)) = (old, new)
+                && let Some(path) = current_paths.1.as_ref().or(current_paths.0.as_ref())
+            {
+                blobs.insert(path.clone(), (Some(old.to_string()), Some(new.to_string())));
             }
             continue;
         }

@@ -4122,6 +4122,16 @@ impl Repository {
     /// that ref is the branch's current value, repairing it meant editing `.arche`
     /// by hand.
     pub fn checkout(&self, branch: &str, create: bool) -> Result<()> {
+        self.checkout_with(branch, create, false)
+    }
+
+    /// Switch branches, optionally discarding local changes.
+    ///
+    /// `force` is the "throw away what is here" half of `checkout`: without it a switch with
+    /// a dirty index or worktree is refused, and the only way to get past that was
+    /// `reset --hard` followed by `checkout` - two steps with a window in which the checkout
+    /// still failed. `design.md` §13.2 documented `checkout --force` and there was no flag.
+    pub fn checkout_with(&self, branch: &str, create: bool, force: bool) -> Result<()> {
         validate_branch_name(branch)?;
         let path = self.dir.join("refs/heads").join(branch);
         let target = if create {
@@ -4150,7 +4160,10 @@ impl Repository {
             return Ok(());
         }
         let head = self.head_snapshot()?;
-        if self.index_snapshot()?.as_ref() != &head || self.worktree_snapshot()?.as_ref() != &head {
+        if !force
+            && (self.index_snapshot()?.as_ref() != &head
+                || self.worktree_snapshot()?.as_ref() != &head)
+        {
             bail!("index or worktree has local changes; commit or reset first");
         }
         write_ref_file(&self.dir, &format!("refs/heads/{branch}"), target)?;
@@ -4379,7 +4392,10 @@ impl Repository {
                 snapshot.insert(modules_qname, modules_hash);
                 snapshot.insert(parent_symbol, updated_parent_hash);
             }
-            Object::TechnicalModule(_) => {}
+            // A module has no list of child modules (`members` holds code types and
+            // functions), so accepting one as the parent put the new module in the worktree
+            // snapshot with nothing pointing at it: `structure list` and `structure unassigned`
+            // never showed it and the parent module did not change.
             other => bail!("{} cannot contain a module", other.kind().name()),
         }
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
@@ -5013,11 +5029,12 @@ impl Repository {
         let parent_hash = snapshot
             .get(parent)
             .with_context(|| format!("{parent_qname} not found"))?;
-        if !matches!(
-            self.read(parent_hash)?,
-            Object::TechnicalSystem(_) | Object::TechnicalModule(_)
-        ) {
-            bail!("{parent_qname} cannot contain a layer");
+        // Only a system has a `layers` list. A module is not a container for layers: the
+        // record has no field to hold one, so accepting it here wrote the layer into
+        // `objects/` and then failed on `append_to_list` - with an error about a missing list
+        // field and an unreferenced object left behind.
+        if !matches!(self.read(parent_hash)?, Object::TechnicalSystem(_)) {
+            bail!("{parent_qname} cannot contain a layer; only a technical system can");
         }
         let qname_text = format!("{parent_qname}/{name}");
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
@@ -6321,11 +6338,16 @@ impl Repository {
         )
     }
 
+    /// Every filter is applied together: `--text` used to be a second mode of the CLI
+    /// that dropped `query`, `--kind` and `--has-design`, so an accepted flag silently had
+    /// no effect and the answer was a different set of objects (document owners instead of
+    /// matching objects).
     pub fn search(
         &self,
         query: Option<&str>,
         kinds: &[String],
         has_design: bool,
+        text: Option<&str>,
     ) -> Result<Vec<(ObjectHash, Object)>> {
         let normalized_kinds = kinds
             .iter()
@@ -6369,9 +6391,54 @@ impl Repository {
                     continue;
                 }
             }
+            if let Some(text) = text
+                && !self.document_contains(&object, text)?
+            {
+                continue;
+            }
             result.push((*hash, object));
         }
         Ok(result)
+    }
+
+    /// Whether any document text this object owns contains `text`.
+    ///
+    /// The words live in document objects: an owner's field is a reference to one, and a
+    /// paragraph/topic body is inline. Searching only the owner's own fields would miss
+    /// every design field, which is where the text actually is.
+    fn document_contains(&self, object: &Object, text: &str) -> Result<bool> {
+        match object {
+            Object::DocumentText(value) => return Ok(value.content().contains(text)),
+            Object::DocumentTopic(value) => return Ok(value.title().contains(text)),
+            Object::DocumentCode(value) => return Ok(value.source().contains(text)),
+            Object::DocumentMermaid(value) => return Ok(value.source().contains(text)),
+            Object::DocumentHtml(value) => return Ok(value.source().contains(text)),
+            _ => {}
+        }
+        for (_, value) in doc_fields(object) {
+            let found = match value {
+                DocFieldValue::Ref(hash) if !hash.is_zero() => {
+                    self.document_contains(&self.read(hash)?, text)?
+                }
+                DocFieldValue::Ref(_) => false,
+                DocFieldValue::Texts(values) => values.iter().any(|value| value.contains(text)),
+                DocFieldValue::Paragraphs(list) => {
+                    list.items().iter().any(|value| value.contains(text))
+                }
+                DocFieldValue::Topics(list) => list.items().iter().any(|topic| {
+                    topic.title().contains(text)
+                        || topic
+                            .body()
+                            .items()
+                            .iter()
+                            .any(|value| value.contains(text))
+                }),
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::collapsible_if)]
@@ -8334,8 +8401,28 @@ impl Repository {
         self.write_snapshot(SnapshotName::Index, &index)
     }
 
-    pub fn reset_paths(&self, qnames: &[String]) -> Result<()> {
-        self.unstage(qnames)
+    /// Restore the given qnames, from the index, and - with `hard` - in the worktree too.
+    ///
+    /// `arche reset --hard <qname>` used to accept the flag and then run `unstage` only: the
+    /// exit code said the worktree was back at HEAD while `status --porcelain` still listed
+    /// the qname, and the next `checkout` then failed on "local changes".
+    pub fn reset_paths(&self, qnames: &[String], hard: bool) -> Result<()> {
+        self.unstage(qnames)?;
+        if !hard || qnames.is_empty() {
+            return Ok(());
+        }
+        let index = self.index_snapshot()?;
+        let mut worktree = self.editable_worktree_snapshot()?;
+        for qname in qnames {
+            let qname = SymbolHash::of(qname);
+            match index.get(qname) {
+                Some(hash) => worktree.insert(qname, hash),
+                None => {
+                    worktree.remove(qname);
+                }
+            }
+        }
+        self.write_snapshot(SnapshotName::Worktree, &worktree)
     }
 
     pub fn remove_objects(&self, qnames: &[String], force: bool, recursive: bool) -> Result<()> {

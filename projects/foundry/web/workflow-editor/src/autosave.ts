@@ -19,7 +19,12 @@ export interface DraftSaverCallbacks {
   onState(state: SaveState): void;
   onSaved(revision: number, body: WorkflowBody): void;
   onConflict(currentRevision: number | null): void;
-  onFailure?(error: unknown): void;
+  /**
+   * A save failed. `body` is the body the server actually validated (the
+   * snapshot that was PUT), not whatever the editor holds now: a failure that
+   * arrives while the user kept typing must not be shown against the new text.
+   */
+  onFailure?(error: unknown, body: string): void;
 }
 
 const DEBOUNCE_MS = 600;
@@ -163,6 +168,11 @@ export class DraftSaver {
   /** Last-chance save on page hide; failures are irrelevant by then. */
   saveKeepalive(): void {
     if (this.disposed || this.state === 'conflict') return;
+    // Suspended means a publish round-trip owns the revision: a PUT from here would carry the
+    // revision the publish is about to advance, so the publish would come back 409 and the
+    // page would report a conflict it caused itself. The pending body stays in the backup and
+    // is sent by `resume()` (or by the reset path) once the publish finished.
+    if (this.suspended) return;
     if (!this.hasUnsaved()) return;
     // A save is already on the wire. Sending a second PUT with the same
     // revision but a new client_save_id misses the server's dedupe and makes
@@ -237,7 +247,7 @@ export class DraftSaver {
   }
 
   private fail(snapshot: Snapshot, error: unknown): void {
-    this.callbacks.onFailure?.(error);
+    this.callbacks.onFailure?.(error, snapshot.body);
     if (error instanceof ApiError && error.status === 409) {
       this.pending = snapshot;
       this.setState('conflict');

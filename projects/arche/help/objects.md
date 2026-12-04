@@ -1,17 +1,21 @@
 对象共同规则：
 
   qname    全局唯一，格式 <parent>/<name>
-  name     本地 key，不能含空格、/、.
+  name     本地 key，不能含空格、/、.（技术方法的本地 key 是例外：见下）
   parent   父对象 qname；Root 没有 parent
 
 方法 qname：
 
   <parent>/<prototype>
 
-方法没有独立的 name：`arche create technical-method --prototype "<name>(<types>) -> <return>"`
-的规范化原型文本就是本地 key，例如 `technical/ns/task/add(int,int)`。hash8 或 `#`
-分隔的写法不存在，用 `#` 拼出的 qname 任何命令都找不到。原型文本不保存为字段，
-`arche update --prototype` 会被拒绝。
+方法没有独立的 name：`arche create technical-method --prototype "<prototype>"` 的
+**原型原文**就是本地 key，没有任何规范化步骤——空格、括号、`->` 全部保留。因此
+`arche create technical-method --parent technical/ns/task --prototype "add(int, int) -> int"`
+建出的 qname 是 `technical/ns/task/add(int, int) -> int`，包含空格；按
+`technical/ns/task/add(int,int)`（挤掉空格）去 `arche show`、`arche update`、`arche comment
+add` 都找不到对象。要让 qname 好拼，就把原型写成不带多余空格的单段文本（例如
+`add(int,int)`），它保存成什么样，qname 就是什么样。hash8 或 `#` 分隔的写法不存在，用 `#`
+拼出的 qname 任何命令都找不到。原型文本不保存为字段，`arche update --prototype` 会被拒绝。
 
 技术对象：
 

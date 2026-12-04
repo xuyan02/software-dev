@@ -38,7 +38,11 @@
 scripts/new-project.sh <name>
 ```
 
-脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`（插入失败会回滚），并在结尾提示到 `docs/projects.md`（唯一的工程登记处）登记。
+脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`、把新包名写进
+`deny.toml` 每一层 `[bans] crates` 列表、在 `docs/projects.md`（唯一的工程登记处）追加一行。任何一步
+失败都会把目录与这三个文件恢复到运行前，因此失败后可以直接重试。同一规则由
+`scripts/check-deny-coverage.sh` 在门禁里复核：根 `Cargo.toml` 的每个 member 都必须在 `deny.toml`
+里被点名，`deny.toml` 里的每个名字也必须是 member。
 
 ## 分支与提交
 
@@ -56,7 +60,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-或 `./scripts/check-all.sh`：它依次执行上面三条、`cargo deny check`（license/advisory/依赖方向策略，
+或 `./scripts/check-all.sh`：它依次执行上面三条、`scripts/check-deny-coverage.sh`（根 `Cargo.toml`
+的 member 与 `deny.toml` 列表是否互相覆盖）与 `cargo deny check`（license/advisory/依赖方向策略，
 见 `deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们。CI 的 `check`、
 `standalone`、`editor` 三个作业覆盖同一组门禁；`editor` 跑的是 workflow-editor SPA 的

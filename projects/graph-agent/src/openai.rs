@@ -540,7 +540,11 @@ fn parse_dsml_tool_calls(content: &str) -> Option<(Vec<LlmToolCall>, String)> {
             arguments,
             argument_error: None,
         });
-        search_from = body_end.saturating_add(1);
+        // `body_end` falls back to `content.len()` when the closing tag is
+        // missing (a reply truncated by `max_tokens`, or prose that merely
+        // mentions the markup), so this must stay inside the string: the loop
+        // slices `content[search_from..]` and an index past the end panics.
+        search_from = body_end.saturating_add(1).min(content.len());
         if calls.len() >= 64 {
             break;
         }

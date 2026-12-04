@@ -1,4 +1,4 @@
-use crate::{Error, Result, MANAGED_LABEL};
+use crate::{Error, Result, MANAGED_LABEL, OWNER_LABEL};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -130,7 +130,13 @@ impl Podman {
     /// that dies by a signal, or a process that exits before its `Drop` thread
     /// finished, leaves a running container on a fixed host port, and nothing
     /// else on the host records that it belongs to this capsule.
-    pub async fn managed_containers(&self) -> Result<Vec<String>> {
+    /// Name and owner label of every container this crate created and that is still on this
+    /// host.
+    ///
+    /// The owner (`{pid}:{token}`) is what lets the caller keep a capsule another `create()`
+    /// of the same process is using: the label alone says "this crate made it", not "nobody
+    /// needs it".
+    pub async fn managed_containers(&self) -> Result<Vec<(String, Option<String>)>> {
         let output = self
             .output_allow_failure(&[
                 "ps".into(),
@@ -138,7 +144,7 @@ impl Podman {
                 "--filter".into(),
                 format!("label={MANAGED_LABEL}"),
                 "--format".into(),
-                "{{.Names}}".into(),
+                format!("{{{{.Names}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}"),
             ])
             .await?;
         if !output.status.success() {
@@ -151,7 +157,13 @@ impl Podman {
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(str::to_owned)
+            .map(|line| match line.split_once('\t') {
+                Some((name, owner)) if !owner.trim().is_empty() => {
+                    (name.trim().to_owned(), Some(owner.trim().to_owned()))
+                }
+                Some((name, _)) => (name.trim().to_owned(), None),
+                None => (line.to_owned(), None),
+            })
             .collect())
     }
 

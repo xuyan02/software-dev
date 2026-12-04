@@ -143,15 +143,22 @@ stage 名，不是任务状态。
 | 动作 | Human | Agent | System |
 |---|---|---|---|
 | 创建议题 / 评论 | ✅ | ✅ | ❌ |
+| Open → Pooled | ✅ | ✅ | ❌ |
+| Pooled → InProgress | ✅ | ✅ | ❌ |
 | Open → InProgress | ✅ | ✅ | ❌ |
 | Open / InProgress → Resolved | ✅ | ✅ | ❌ |
-| Resolved → Closed | ✅ | ❌ | ❌ |
-| 任意 → Rejected / Duplicate | ✅ | ❌ | ❌ |
+| InProgress → Pooled（退回池） | ✅ | ✅ | ❌ |
+| Open / Pooled / InProgress → Duplicate | ✅ | ✅ | ❌ |
+| Resolved → Closed | ✅ | ✅ | ❌ |
+| 任意 → Rejected | ✅ | ❌ | ❌ |
 | Closed / Rejected / Duplicate → Open | ✅ | ❌ | ❌ |
+
+这张表逐行对应 `crates/adapters/policy/src/lib.rs` 的 `agent_issue_transition_allowed`：智能体可以
+领取、分池、处理、关闭已解决的议题与标记重复，但不能拒绝或重开。
 
 这张表是 `crates/adapters/policy` 中的演示策略，生产环境应替换为 OPA/Cedar 策略，并把“谁有权批准”绑定到项目角色、风险等级和变更影响面。
 
-请求必须先通过项目角色检查，再进入这张策略表；两层都通过才执行转换。因此一个 `member` 智能体即使策略允许某些 Issue 转换，也不能执行处置，因为项目角色不足。全局 admin 只覆盖项目角色检查，不会绕过 DemoPolicy 的业务限制。
+请求必须先通过项目角色检查，再进入这张策略表；两层都通过才执行转换。因此一个 `member` 智能体即使策略允许某些 Issue 转换，也不能执行处置（`Rejected`/`Closed` 之外的处置需要更高项目角色）。全局 admin 只覆盖项目角色检查，不会绕过 DemoPolicy 的业务限制。
 
 ## 生命周期对象状态机（设计稿，RFC 0008–0019）
 

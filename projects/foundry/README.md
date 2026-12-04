@@ -177,11 +177,13 @@ TOKEN=$(curl -s http://127.0.0.1:8080/api/v1/auth/login \
   -H 'content-type: application/json' \
   -d "{\"handle\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" | jq -r .token)
 
-# 首个项目由管理员显式创建；创建者成为 Owner
+# 首个项目由管理员显式创建；创建者成为 Owner。
+# `git_repository` 与 `root_workflow_id` 都是必填（`CreateProjectRequest` 没有默认值，缺了会 422）；
+# 根工作流只接受已启用的根流程，当前只有 software_development
 PROJECT=$(curl -s -X POST http://127.0.0.1:8080/api/v1/projects \
   -H "Authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"name":"Payments"}' | jq -r .id)
+  -d '{"name":"Payments","git_repository":"git@github.com:acme/payments.git","root_workflow_id":"software_development"}' | jq -r .id)
 
 AUTH=(-H "Authorization: Bearer $TOKEN" -H "X-Foundry-Project: $PROJECT")
 ```

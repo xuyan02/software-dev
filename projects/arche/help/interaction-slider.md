@@ -6,8 +6,9 @@ interaction-slider
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --label       字段标签，必填
-    --min         数值下限，必填
-    --max         数值上限，必填
+    --min         数值下限，必填（但记录里是 `i64`，省略时静默写成 0，
+                   `arche check interaction` 无法区分「没填」和「真的 0」）
+    --max         数值上限，必填（同上，省略时是 0；min 与 max 的关系也不校验）
     --step        数值步长；不填默认 1
     --default     设计默认值，整数
     --position    一句话说明滑块让用户调整什么，必填（`arche check interaction` 要求非空）

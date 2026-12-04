@@ -21,7 +21,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # deny.toml (licenses, advisories, dependency directions) is policy, not
-# documentation: it only holds if a gate reads it.
+# documentation: it only holds if a gate reads it. `cargo deny check` cannot see
+# a member the file never mentions, so the coverage of the layer lists is
+# checked separately.
+scripts/check-deny-coverage.sh
 cargo deny check
 
 for dir in "${STANDALONE[@]}"; do

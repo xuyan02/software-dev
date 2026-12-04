@@ -59,8 +59,14 @@ impl Tool for ArtifactStartTool {
         // repository) left the artifact running in the capsule's default cwd - which is `/`,
         // because `podman exec` sets no workdir - and the script still printed
         // `started pid=...`, so the caller was told the artifact was up in the project.
+        // The pid file is the only handle `artifact_status`/`artifact_logs`/`artifact_stop`
+        // have, so a second start under the same name must not overwrite it: it used to
+        // clobber the pid and truncate the log of a process that was still running, which
+        // left that process on its port with nothing able to observe or stop it - and the
+        // caller was told "started". The log is appended to as well, so the previous run's
+        // failure stays readable.
         let script = format!(
-            "mkdir -p {dir}; cd {cwd} || {{ echo \"artifact directory {cwd} is not there\"; exit 1; }}; nohup setsid sh -c {command} > {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
+            "mkdir -p {dir}; if [ -f {dir}/{name}.pid ]; then old=$(cat {dir}/{name}.pid 2>/dev/null || true); if [ -n \"$old\" ] && kill -0 \"$old\" 2>/dev/null; then echo \"artifact {name} is already running pid=$old; run artifact_stop before starting it again\"; exit 1; fi; fi; echo \"--- start $(date -u +%FT%TZ) ---\" >> {dir}/{name}.log; cd {cwd} || {{ echo \"artifact directory {cwd} is not there\"; exit 1; }}; nohup setsid sh -c {command} >> {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
             dir = ARTIFACT_DIR,
             cwd = quote(&cwd),
             command = quote(command),

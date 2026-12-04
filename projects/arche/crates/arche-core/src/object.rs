@@ -972,7 +972,7 @@ pub struct TechnicalSystem {
 pub struct TechnicalModule {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash, // TechnicalSystem | TechnicalModule | TechnicalLayer qname
+    parent: SymbolHash,  // TechnicalSystem qname (a module contains no module)
     members: ObjectHash, // ObjectList<code type | TechnicalFunction>
     dependencies: Vec<SymbolHash>, // Vec<technical type qname>
     constants: ObjectHash, // ObjectList<TechnicalConstant>
@@ -1174,10 +1174,10 @@ pub struct TechnicalFile {
 pub struct TechnicalLayer {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,            // TechnicalSystem | TechnicalModule qname
-    members: ObjectHash,           // ObjectList<code type | TechnicalFunction>
+    parent: SymbolHash,  // TechnicalSystem qname (only a system lists layers)
+    members: ObjectHash, // ObjectList<code type | TechnicalFunction>
     dependencies: Vec<SymbolHash>, // Vec<technical type qname>
-    position: ObjectHash,          // DocumentText
+    position: ObjectHash, // DocumentText
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

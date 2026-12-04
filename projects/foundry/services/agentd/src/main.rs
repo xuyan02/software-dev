@@ -975,8 +975,27 @@ async fn execute_task(
         config.shell_image.clone(),
         workspace,
     );
-    let tools = build_tools(definition, &client, shell.clone(), services)?;
-    let runtime = build_runtime(definition, model, tools, shell.clone())?;
+    // `build_tools`/`build_runtime`/`system_prompt_for` all mean the same thing when they
+    // fail - this round did not start - so they report it the same way the credential paths
+    // below do. Left as bare `?` they were the one early exit that reported nothing:
+    // `scan_assigned_tasks` already recorded the fingerprint, the task's stage/state never
+    // changed, and a `design_baseline`/`code_summary_group` task stayed in its stage with a
+    // single warn line instead of a visible failure (`build_runtime` refuses "role needs a
+    // shell but the definition says `shell = false`", which an admin can save).
+    let tools = match build_tools(definition, &client, shell.clone(), services) {
+        Ok(tools) => tools,
+        Err(error) => {
+            finish_unstartable(&client, task, definition, false, None).await;
+            return Err(error);
+        }
+    };
+    let runtime = match build_runtime(definition, model, tools, shell.clone()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            finish_unstartable(&client, task, definition, false, None).await;
+            return Err(error);
+        }
+    };
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
     if definition.shell {
@@ -1023,7 +1042,21 @@ async fn execute_task(
     }
 
     let task_id = task.task_id.to_string();
-    let system_prompt = system_prompt_for(definition).map_err(|error| anyhow::anyhow!(error))?;
+    // A configured skill that no longer exists fails here (`skills::compose_system_prompt`
+    // refuses to drop one silently), and so does a definition whose prompt cannot be read.
+    // The task credentials are already in the shell at this point, so they are cleared
+    // before the round is reported as not started.
+    let system_prompt = match system_prompt_for(definition) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            drop(credential_refresh);
+            if definition.shell {
+                clear_task_credentials(shell.as_ref()).await;
+            }
+            finish_unstartable(&client, task, definition, false, None).await;
+            return Err(anyhow::anyhow!(error));
+        }
+    };
     let mut request = AgentRunRequest::new(
         definition.name.clone(),
         task_id.clone(),

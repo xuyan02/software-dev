@@ -731,11 +731,27 @@ impl PostgresTaskDispatcher {
                 let Some(role_key) = approval_roles.first() else {
                     return Ok(false);
                 };
+                // The fallback may only stand in for a role that has no assignee at all. A
+                // row that exists but is currently `active = false` (the stage rolled over, so
+                // `activate_roles` deactivated the role) is still a person's assignment:
+                // overwriting `account_id` with the owner lost the reviewer the task was
+                // assigned to, permanently, and silently. Hand the round back to that person
+                // instead.
+                let bound: Option<Uuid> = sqlx::query_scalar(
+                    "select account_id from task_actors where task_id = $1 and role_key = $2",
+                )
+                .bind(aggregate.task.id)
+                .bind(role_key)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_error)?;
+                if bound.is_some() {
+                    return Ok(false);
+                }
                 sqlx::query(
                     "insert into task_actors (task_id, role_key, account_id, active, work) \
                      values ($1, $2, $3, true, null) \
-                     on conflict (task_id, role_key) do update set \
-                       account_id = excluded.account_id, active = true",
+                     on conflict (task_id, role_key) do nothing",
                 )
                 .bind(aggregate.task.id)
                 .bind(role_key)
@@ -743,6 +759,18 @@ impl PostgresTaskDispatcher {
                 .execute(&mut **tx)
                 .await
                 .map_err(db_error)?;
+                // The in-memory aggregate is what `foundry_domain::apply` authorizes against:
+                // `authorize_operation` looks at `actors`, not at the database. Writing only
+                // the row left the aggregate without the binding, so the operation this
+                // function sends was refused as `Unauthorized`, the transaction rolled back
+                // (row included) and the same events were retried for ever.
+                aggregate.actors.push(foundry_domain::TaskActorDAO {
+                    task_id: aggregate.task.id,
+                    role_key: foundry_domain::RoleKey::new(role_key.clone()),
+                    account_id: owner,
+                    active: true,
+                    work: None,
+                });
                 owner
             }
         };

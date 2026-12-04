@@ -10,14 +10,17 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 `builtin workflow changed; publishing it as a new version`），v1 保持原样。pin 到 v1 的
 存量任务继续按旧 AST 运行，新任务使用最新可见版本；内置定义与数据库不一致不会拒绝启动。
 
-`DISABLED_WORKFLOWS`（`builtin.rs`）中的流程仍保留在目录里，以便已存在的任务能解析自己 pin 的版本，但它们不出现在流程列表里、也不接受新建任务；下表中标为「已停用」。
+`DISABLED_WORKFLOWS`（`builtin.rs`）中的流程仍保留在目录里，以便已存在的任务能解析自己 pin 的版本，但
+它们不出现在流程列表里、也不接受**从外部**新建任务（`TaskService::create_task`/`spawn_children`、
+`TriggerService::create`）；阶段里的 `create_child` 属于工作流内部创建，不受这份清单限制——
+`design_consistency_maintenance` 就是这样创建 `code_summary_group` 子任务的。下表中标为「已停用」。
 
 状态列只有三种取值：已实现（可用）、已停用（`DISABLED_WORKFLOWS`）、计划（尚未实现）。
 
 | id | 标题 | 用途 | 状态 |
 |---|---|---|---|
 | `empty` | Empty (no-op) | 不声明阶段和角色；用于测试和空 Task | 已实现 |
-| `project` | Project lifecycle | 旧项目生命周期模板（不再是根流程） | 已实现 |
+| `project` | Project lifecycle | 旧项目生命周期模板：不再是根流程（`ENABLED_ROOT_WORKFLOWS` 只有 `software_development`），但仍是普通任务，阶段里用工作流内部的 `create_child` 创建 `test_planning`/`iteration` 子任务 | 已实现 |
 | `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
 | `feedback_cycle` | Continuous feedback cycle | 并行审计需求、技术设计、代码、测试和产品试用，去重后转成后续 Issue | 已实现 |
 | `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirement_design` 任务；任务 finalizer 向下游交互池交 Issue | 已实现 |
@@ -33,7 +36,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `test_audit` | Test audit | 测试反馈审计叶子流程 | 已实现 |
 | `product_audit` | Product audit | 产品试用反馈审计叶子流程 | 已实现 |
 | `maintenance_development` | Maintenance development | 长期运行的维护根流程；创建分诊子任务，适合已经完成生命周期、只需要持续维护的项目 | 已实现 |
-| `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求 → 交互设计 → 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已实现 |
+| `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求 → 交互设计 → 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已停用（与它创建的子流程 `test_planning`/`iteration` 一起停用） |
 | `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后进入六个 Issue 池 | 已实现 |
 | `goal_clarification` | 项目文档撰写 | 澄清并撰写项目文档；Clarifier → Writer → 文风 Reviewer → 内容 Reviewer → 人类合并请求审批 | 已实现 |
 | `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已停用 |
@@ -47,7 +50,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `integration_test` | Integration test | L2 → L3 → L4 → L5 顺序测试真实产物，finalizer 评价产品等级；产品等级允许下降 | 已实现 |
 | `roadmap` | Roadmap | 制定路线图 | 已停用 |
 | `iteration` | Iteration | 规划、实现、评审和验收一个迭代；开发证据写入任务评论 | 已停用 |
-| `release` | Release | 候选、验证、批准、部署和观察 | 已停用 |
+| `release` | Release | 候选、验证、批准、部署和观察；由测试验收通过时的 `handoff_release` 用 `task_spawn_children` 创建 | 已实现 |
 | `project_review` | Project review | 项目复盘 | 已停用 |
 | `arche_merge` | Arche merge | 设计空间合并请求的人类审核与快进合并 | 已实现 |
 | `code_summary_group` | Code summary group | 按文件组总结设计，经过文风和内容审查后自动合入集成分支 | 已停用 |
@@ -76,7 +79,8 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 - 项目只能由人类账户创建；智能体不能创建项目。
 - `software_development` 是推荐根流程：项目创建后直接创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊。澄清、需求设计、交互设计、视觉设计、架构设计、详细设计、开发、测试智能体通过 Arche 读取项目说明书和源码；阶段验收通过时用池内 Issue 交接，测试通过后创建 `release` 子任务。
-- `autonomous_software_development` 保留为早期完整生命周期实现；`maintenance_development` 用于只需长期维护的项目。
+- `autonomous_software_development` 已停用（与 `project` 一样是早期生命周期的第二份定义），只为历史任务保留在
+  目录里以便解析 pinned 版本；`maintenance_development` 用于只需长期维护的项目。
 - 人类只承担三类工作：创建项目、回答澄清、审批。其他撰写、实现、评审、测试、合入、发布均由平台 Agent 执行。
 - 项目设置中的“跳过所有人工审批”开启后，所有人类审批阶段自动通过，包括设计空间合并请求：
   - 设计空间合并请求由平台自动审批并执行快进合入；缺少 MR 时先自动创建；

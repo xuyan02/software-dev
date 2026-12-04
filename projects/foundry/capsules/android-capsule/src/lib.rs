@@ -21,6 +21,58 @@ const PORT_ATTEMPTS: u8 = 3;
 /// Label every container this crate creates carries. `Podman::managed_containers`
 /// reads it back to reclaim capsules an earlier run left running.
 const MANAGED_LABEL: &str = "android-capsule.managed=true";
+/// Who owns a container: `{pid}:{token}`.
+///
+/// The managed label alone cannot say whether a container is a leftover or a capsule that
+/// another `create()` in this very process is using, so reclaiming by label removed live
+/// capsules: the second `create()` deleted the first one's container, and the first one
+/// then failed with "did not finish booting".
+const OWNER_LABEL: &str = "android-capsule.owner";
+
+/// The tokens of the capsules this process is running, so `create` never reclaims one of
+/// them (the pid in the label is the same for all of them).
+fn live_tokens() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn new_owner() -> String {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = token[..12].to_string();
+    live_tokens()
+        .lock()
+        .expect("lock poisoned")
+        .insert(token.clone());
+    format!("{}:{token}", std::process::id())
+}
+
+fn forget_owner(owner: &str) {
+    let Some((_, token)) = owner.split_once(':') else {
+        return;
+    };
+    live_tokens().lock().expect("lock poisoned").remove(token);
+}
+
+/// Whether a container this process did not create is still wanted by the process that did.
+fn owner_is_gone(owner: &str) -> bool {
+    let Some((pid, token)) = owner.split_once(':') else {
+        return true;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return true;
+    };
+    if token.is_empty() {
+        return true;
+    }
+    if pid == std::process::id() {
+        // Our own pid but a token we are not running: an earlier capsule of this process
+        // that was dropped without its `rm -f` finishing.
+        return !live_tokens().lock().expect("lock poisoned").contains(token);
+    }
+    // The owner runs in the same pid namespace as this process.
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -68,6 +120,8 @@ pub struct AndroidCapsule {
     name: String,
     serial: String,
     podman: podman::Podman,
+    /// Value of `OWNER_LABEL` this capsule wrote, unregistered on drop/close.
+    owner: String,
     closed: bool,
 }
 
@@ -92,8 +146,16 @@ impl AndroidCapsule {
         // that exists to identify these containers had no consumer at all.
         match podman.managed_containers().await {
             Ok(leftovers) => {
-                for name in leftovers {
-                    let _ = podman.force_remove(&name).await;
+                for (name, owner) in leftovers {
+                    let stale = match owner.as_deref() {
+                        Some(owner) => owner_is_gone(owner),
+                        // A container from a version that wrote no owner: nothing can say
+                        // it is in use, and its port is what the next capsule needs.
+                        None => true,
+                    };
+                    if stale {
+                        let _ = podman.force_remove(&name).await;
+                    }
                 }
             }
             Err(error) => {
@@ -109,13 +171,18 @@ impl AndroidCapsule {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let name = format!("android-capsule-{}", &id[..12]);
             let port = free_port()?;
-            let args = build_create_args(&name, image, port);
+            let owner = new_owner();
+            let args = build_create_args_owned(&name, image, port, &owner);
 
-            podman.create(&args).await?;
+            if let Err(error) = podman.create(&args).await {
+                forget_owner(&owner);
+                return Err(error);
+            }
             match podman.start(&name).await {
-                Ok(()) => return Self::finish_create(podman, name, port).await,
+                Ok(()) => return Self::finish_create(podman, name, port, owner).await,
                 Err(error) => {
                     let _ = podman.force_remove(&name).await;
+                    forget_owner(&owner);
                     // `free_port` only observed that the port was free; podman binds it at
                     // `start`. Anything else on the host can take it in between, and the failure
                     // is podman's "port already in use" - retry with another port instead of
@@ -131,11 +198,17 @@ impl AndroidCapsule {
         Err(last_error.unwrap_or_else(|| Error::Backend("could not bind a host port".into())))
     }
 
-    async fn finish_create(podman: podman::Podman, name: String, port: u16) -> Result<Self> {
+    async fn finish_create(
+        podman: podman::Podman,
+        name: String,
+        port: u16,
+        owner: String,
+    ) -> Result<Self> {
         let serial = format!("127.0.0.1:{port}");
         if let Err(error) = adb::wait_for_device(&serial, BOOT_TIMEOUT).await {
             let logs = podman.logs(&name).await.unwrap_or_default();
             let _ = podman.force_remove(&name).await;
+            forget_owner(&owner);
             return Err(Error::NotReady(format!(
                 "{error}\n--- container logs ---\n{logs}"
             )));
@@ -144,6 +217,7 @@ impl AndroidCapsule {
             let logs = podman.logs(&name).await.unwrap_or_default();
             let _ = adb::disconnect(&serial).await;
             let _ = podman.force_remove(&name).await;
+            forget_owner(&owner);
             return Err(Error::NotReady(format!(
                 "{error}\n--- container logs ---\n{logs}"
             )));
@@ -153,6 +227,7 @@ impl AndroidCapsule {
             name,
             serial,
             podman,
+            owner,
             closed: false,
         })
     }
@@ -191,10 +266,12 @@ impl AndroidCapsule {
     pub async fn close(mut self) -> Result<()> {
         let _ = adb::emu_kill(&self.serial).await;
         let _ = adb::disconnect(&self.serial).await;
-        self.podman.stop(&self.name).await?;
-        self.podman.force_remove(&self.name).await?;
+        let stopped = self.podman.stop(&self.name).await;
+        let removed = self.podman.force_remove(&self.name).await;
         self.closed = true;
-        Ok(())
+        forget_owner(&self.owner);
+        stopped?;
+        removed
     }
 }
 
@@ -203,25 +280,36 @@ impl Drop for AndroidCapsule {
         if self.closed {
             return;
         }
+        // The owner token is released *after* the removal ran, and the removal is waited
+        // for: a thread spawned here and never joined is killed when the process exits, and
+        // what it was removing - a running emulator with a host port - stayed behind with no
+        // record. `create()` can also find it through the owner label.
         let name = self.name.clone();
         let program = self.podman.program().to_string_lossy().into_owned();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new(program)
-                .args(["rm", "-f", &name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+        let _ = std::process::Command::new(program)
+            .args(["rm", "-f", &name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        forget_owner(&self.owner);
     }
 }
 
+/// Arguments for the tests; production code passes the owner it registered.
+#[cfg(test)]
 fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
+    build_create_args_owned(name, image, host_port, &new_owner())
+}
+
+fn build_create_args_owned(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
     vec![
         "create".to_string(),
         "--name".to_string(),
         name.to_string(),
         "--label".to_string(),
         MANAGED_LABEL.to_string(),
+        "--label".to_string(),
+        format!("{OWNER_LABEL}={owner}"),
         "--device".to_string(),
         "/dev/kvm".to_string(),
         "--shm-size".to_string(),

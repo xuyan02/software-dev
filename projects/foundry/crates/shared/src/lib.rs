@@ -185,6 +185,14 @@ impl Config {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         };
+        // The three bootstrap values are used **verbatim**, like their file counterparts
+        // (`bootstrap_password` below is compared as written, and the handle/name are stored
+        // as written). Trimming only the environment side meant the same passphrase produced
+        // two different strings depending on where it came from: a `docker secret` file with a
+        // trailing newline, or a passphrase that starts with a space, was silently shortened
+        // in the container and `/setup` then answered "wrong password" for the value the
+        // operator had. An empty value is still "not set".
+        let verbatim = |name: &str| lookup(name).filter(|value| !value.is_empty());
         if let Some(value) = text("FOUNDRY_ADDR") {
             self.addr = value
                 .parse()
@@ -193,13 +201,13 @@ impl Config {
         if let Some(value) = text("DATABASE_URL") {
             self.database_url = value;
         }
-        if let Some(value) = text("FOUNDRY_BOOTSTRAP_HANDLE") {
+        if let Some(value) = verbatim("FOUNDRY_BOOTSTRAP_HANDLE") {
             self.bootstrap_handle = value;
         }
-        if let Some(value) = text("FOUNDRY_BOOTSTRAP_NAME") {
+        if let Some(value) = verbatim("FOUNDRY_BOOTSTRAP_NAME") {
             self.bootstrap_name = value;
         }
-        if let Some(value) = text("FOUNDRY_BOOTSTRAP_PASSWORD") {
+        if let Some(value) = verbatim("FOUNDRY_BOOTSTRAP_PASSWORD") {
             self.bootstrap_password = Some(value);
         }
         if let Some(value) = text("FOUNDRY_SESSION_TTL_HOURS") {

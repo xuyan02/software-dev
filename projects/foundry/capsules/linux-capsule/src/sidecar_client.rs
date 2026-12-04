@@ -107,7 +107,19 @@ impl SidecarClient {
         // The sidecar reports how long the capture and the encode took; they
         // were emitted and never read, so a slow screenshot looked like a slow
         // caller. Logging them keeps a reader on the real path.
-        let header_ms = |name: &str| {
+        //
+        // The two timings are formatted with two decimals (`{capture_ms:.2}`), so
+        // parsing them as integers always failed and the fields were logged as
+        // `null` - the same "emitted and never read". Parse the format the sidecar
+        // writes; `x-frame-bytes` stays an integer.
+        let header_f64 = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<f64>().ok())
+        };
+        let header_u64 = |name: &str| {
             response
                 .headers()
                 .get(name)
@@ -115,9 +127,9 @@ impl SidecarClient {
                 .and_then(|value| value.parse::<u64>().ok())
         };
         tracing::debug!(
-            capture_ms = header_ms("x-capture-ms"),
-            encode_ms = header_ms("x-encode-ms"),
-            frame_bytes = header_ms("x-frame-bytes"),
+            capture_ms = header_f64("x-capture-ms"),
+            encode_ms = header_f64("x-encode-ms"),
+            frame_bytes = header_u64("x-frame-bytes"),
             "sidecar screenshot"
         );
         response

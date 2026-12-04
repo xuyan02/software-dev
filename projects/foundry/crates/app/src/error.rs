@@ -40,6 +40,10 @@ pub enum ServiceError {
     Conflict { expected: u32, actual: u32 },
     #[error("invalid transition: {0}")]
     InvalidTransition(String),
+    /// The merge itself is blocked by the state of the branches or by unresolved
+    /// review comments - the caller has to refresh or resolve, not fix the input.
+    #[error("merge conflict: {0}")]
+    MergeConflict(String),
     #[error("workflow draft is invalid")]
     WorkflowInvalid(Validation),
     #[error("workflow definition exceeds the size limit")]

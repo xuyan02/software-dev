@@ -33,10 +33,13 @@ multiple-versions = "warn"
 # always does) and nothing in the workspace would notice, so the rule lives
 # here and `cargo deny check` enforces it.
 #
-# Every package the root `Cargo.toml` lists as a member must appear in every
-# layer's list below (or be one of the packages that layer is allowed to see):
-# a new member that is missing here is a hole in the rule, because the deny
-# lists are the only place a reversed edge is checked.
+# Every package the root `Cargo.toml` lists as a member must be named in this
+# file: a new member that appears nowhere below is a hole in the rule, because
+# the deny lists are the only place a reversed edge is checked. The rule is
+# enforced, not documented: `scripts/check-deny-coverage.sh` (run by
+# `scripts/check-all.sh`, and by `xtask check`) fails when a member is not named
+# here or a name here is not a member, and `scripts/new-project.sh` writes the
+# new package name into every layer list below when it adds the member.
 crates = [
   { name = "foundry-domain", deny = [
       { name = "__PROJECT__" },

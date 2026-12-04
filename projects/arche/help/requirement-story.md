@@ -124,9 +124,10 @@ supporters  Vec<SymbolHash>
     requirement/user/reviewer
   反例：把主角写进来；只列主角；漏掉配合者；列无关角色；把部门、系统或外部服务
         写进 supporters。
-  约束：每个 qname 必须是 RequirementUser；不能包含 protagonist；narrative 中
-        除主角外的人都必须在此列表中；他们的 needs 不作为本故事的 requirement
-        条目；arche check 会校验。
+  约束：每个 qname 必须是 RequirementUser；不能包含 protagonist——这两条
+        `arche check requirement` 会校验。另外两条是写作约定，没有校验：
+        narrative 中除主角外的人都应在此列表中，辅助用户的 needs 不作为本故事的
+        requirement 条目；核对时请人工比对 narrative、supporters 与 requirement 三段。
 
 preconditions  字符串列表
   含义：故事开始前已经成立、可以核对的条件或状态。

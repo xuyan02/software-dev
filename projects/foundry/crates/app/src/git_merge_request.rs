@@ -34,12 +34,17 @@ pub trait GitMergeRequestRepository: Send + Sync {
 
     async fn list(&self, project_id: Uuid) -> Result<Vec<GitMergeRequestDAO>, RepoError>;
 
-    async fn update_head(
+    /// Write the metadata and the commits of an open merge request.
+    ///
+    /// `create` answers "this task already has an open merge request" by refreshing it,
+    /// and the caller sends the whole request every time (title, description, both branch
+    /// names, both commits). Writing only the commits kept the old title and branch names
+    /// while the head moved: delivery pushes the new head and then uses the *stored*
+    /// `target_branch` as the pull request base, so a corrected target branch was ignored
+    /// and the stored branch no longer contained the stored head.
+    async fn update_open_request(
         &self,
-        project_id: Uuid,
-        id: Uuid,
-        base_commit: &str,
-        head_commit: &str,
+        request: &GitMergeRequestDAO,
         now: OffsetDateTime,
     ) -> Result<bool, RepoError>;
 
@@ -238,23 +243,21 @@ impl GitMergeRequestService {
             && existing.status == GitMergeRequestStatus::Open
         {
             // The open merge request of this task is the one this delivery belongs to, so
-            // its head moves to the new (validated) commit and the approval it no longer
-            // covers is cleared, in the same statement, in both adapters.
-            if !self
-                .repository
-                .update_head(
-                    project_id,
-                    existing.id,
-                    &merge_request.base_commit,
-                    &merge_request.head_commit,
-                    now,
-                )
-                .await?
-            {
+            // it takes this request's metadata and head and the approval it no longer
+            // covers is cleared, in the same statement, in both adapters. Keeping the old
+            // title/branches here made the record disagree with the head it names.
+            let head_commit = merge_request.head_commit.clone();
+            let refreshed = GitMergeRequestDAO {
+                id: existing.id,
+                created_by: existing.created_by,
+                created_at: existing.created_at,
+                ..merge_request
+            };
+            if !self.repository.update_open_request(&refreshed, now).await? {
                 return Err(ServiceError::not_found("git merge request", existing.id));
             }
             self.repository
-                .outdate_threads(project_id, existing.id, &merge_request.head_commit)
+                .outdate_threads(project_id, existing.id, &head_commit)
                 .await?;
             return self.get(project_id, existing.id).await;
         }
@@ -308,15 +311,14 @@ impl GitMergeRequestService {
                 "base and head commits are required".to_string(),
             ));
         }
+        let updated = GitMergeRequestDAO {
+            base_commit,
+            head_commit: head_commit.clone(),
+            ..merge_request
+        };
         if !self
             .repository
-            .update_head(
-                project_id,
-                id,
-                &base_commit,
-                &head_commit,
-                OffsetDateTime::now_utc(),
-            )
+            .update_open_request(&updated, OffsetDateTime::now_utc())
             .await?
         {
             return Err(ServiceError::not_found("git merge request", id));

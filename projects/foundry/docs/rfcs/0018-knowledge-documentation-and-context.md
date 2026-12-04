@@ -408,8 +408,10 @@ foundry memory list <project>
 > 因此 §10 的 `knowledge_links` 不能与「血缘边」共用，需要自己定义表结构；§14 阶段 0「知识可引用」
 > 与 §15 验收 7 要按 `task_links` 或新建表重新设计。
 
-- 现有 `documents` 表存文档元数据；本 RFC 扩展知识条目和上下文包。
-- 现有 `artifact_edges` 可以作为知识链接的一部分；知识条目通过边关联对象。
+- `documents` 表没有读写方（只有项目删除时的清理路径），不能作为知识条目的元数据落点；知识条目
+  与它的引用需要新表，或在 Arche 对象上扩展（当前项目文档、需求与技术设计都在 Arche 设计空间）。
+- `artifact_edges` 不存在，也没有代码读写它；现存的关系结构只有 `task_links`。因此
+  `knowledge_links` 必须自己定义表结构（或复用 `task_links` 的语义），不能假设已有一张血缘边表。
 - 现有 `web/workflow-editor` 不涉及知识 UI；控制台后续增加知识/上下文页面。
 - 现有 Agent runtime（RFC 0015）需要调用上下文组装；本 RFC 定义契约。
 - 现有凭证和项目隔离继续适用；知识不能绕过。

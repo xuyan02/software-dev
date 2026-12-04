@@ -110,6 +110,11 @@ impl TaskLinkRepository for InMemoryStore {
 
     async fn insert_replacing_issue_handler(&self, link: &TaskLink) -> Result<(), RepoError> {
         let mut links = self.task_links.write().expect("lock poisoned");
+        // Both steps are one write: the Postgres adapter does them in a single
+        // transaction. Deactivating the old handler and then failing to insert left the
+        // caller with an error and the issue without an active handler at all, and the
+        // two adapters answered the same request differently.
+        let previous = links.links.clone();
         if let Some(target_id) = link.target_id {
             for existing in &mut links.links {
                 if existing.kind == TaskLinkKind::Issue && existing.target_id == Some(target_id) {
@@ -117,7 +122,11 @@ impl TaskLinkRepository for InMemoryStore {
                 }
             }
         }
-        links.insert_link(link)
+        if let Err(error) = links.insert_link(link) {
+            links.links = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn activate_task_issue_links(&self, task_id: Uuid) -> Result<(), RepoError> {

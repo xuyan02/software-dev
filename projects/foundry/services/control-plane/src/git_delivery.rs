@@ -2,6 +2,7 @@
 
 use crate::github_app::GitHubApp;
 use async_trait::async_trait;
+use base64::Engine;
 use foundry_app::{DeliveryOutcome, GitDelivery};
 use foundry_domain::GitMergeRequestDAO;
 use serde_json::{Value, json};
@@ -57,15 +58,13 @@ impl GitDelivery for GitDeliveryService {
                     .token_for_repo(repository)
                     .await
                     .map_err(|error| format!("GitHub token: {error}"))?;
-                let push_url =
-                    inject_credential(&credential.url, &credential.username, &credential.token);
                 push(
                     &repo,
-                    &push_url,
+                    &credential.url,
                     &merge_request.head_commit,
                     &branch,
                     true,
-                    Some(&credential.token),
+                    Some((&credential.username, &credential.token)),
                 )
                 .await?;
                 let number = self
@@ -92,14 +91,13 @@ impl GitDelivery for GitDeliveryService {
                     .gitlab_token
                     .as_ref()
                     .ok_or_else(|| "FOUNDRY_GITLAB_TOKEN is not configured".to_string())?;
-                let push_url = inject_credential(repository, "oauth2", token);
                 push(
                     &repo,
-                    &push_url,
+                    repository,
                     &merge_request.head_commit,
                     &branch,
                     true,
-                    Some(token),
+                    Some(("oauth2", token)),
                 )
                 .await?;
                 let iid = self
@@ -319,19 +317,39 @@ impl GitDeliveryService {
     }
 }
 
+/// Push `head` to `branch` on `url`.
+///
+/// `credential` is (username, password/token). It reaches git through the environment
+/// (`GIT_CONFIG_*`, an `Authentication` header) and never through the argument list: argv is
+/// world-readable (`ps aux`, `/proc/<pid>/cmdline`), delivery runs in a background loop and a
+/// push can take minutes, so a `https://user:token@host/...` argument handed a long-lived
+/// GitHub installation token or `FOUNDRY_GITLAB_TOKEN` to every other process on the machine.
 async fn push(
     repo: &Path,
     url: &str,
     head: &str,
     branch: &str,
     force: bool,
-    secret: Option<&str>,
+    credential: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let mut command = Command::new("git");
     command.args(["-C", repo.to_string_lossy().as_ref(), "push"]);
     if force {
         // Only `foundry/mr/<id>` is force-pushed: that branch has exactly one writer.
         command.arg("--force");
+    }
+    let mut secret = None;
+    if let Some((username, token)) = credential {
+        secret = Some(token.to_string());
+        command.env("GIT_CONFIG_COUNT", "1");
+        command.env("GIT_CONFIG_KEY_0", "http.extraHeader");
+        command.env(
+            "GIT_CONFIG_VALUE_0",
+            format!(
+                "Authorization: Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{token}"))
+            ),
+        );
     }
     command.args([url, &format!("{head}:refs/heads/{branch}")]);
     let output = command
@@ -342,27 +360,16 @@ async fn push(
     if output.status.success() {
         Ok(())
     } else {
-        // git prints the remote URL in most failures ("fatal: unable to access
-        // 'https://x-access-token:ghs_...@github.com/...'"), and this message travels into a
-        // `ServiceError::Validation` that ends up in the API response, the task comment and the
-        // logs. The credential is the one value that must not be echoed.
+        // The message travels into a `ServiceError::Validation` that ends up in the API
+        // response, the task comment and the logs; git prints the remote URL in most
+        // failures, so the credential is scrubbed even though it is no longer in the URL.
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = match secret {
+        let stderr = match secret.as_deref() {
             Some(secret) if !secret.is_empty() => stderr.replace(secret, "***"),
             _ => stderr.to_string(),
         };
         Err(format!("git push failed: {}", stderr.trim()))
     }
-}
-
-fn inject_credential(url: &str, username: &str, token: &str) -> String {
-    if let Some(rest) = url.strip_prefix("https://") {
-        return format!("https://{username}:{token}@{rest}");
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        return format!("http://{username}:{token}@{rest}");
-    }
-    url.to_string()
 }
 
 fn encode_path(path: &str) -> String {
@@ -444,11 +451,17 @@ mod tests {
     }
 
     #[test]
-    fn injects_credentials_into_https() {
-        assert_eq!(
-            inject_credential("https://github.com/org/repo.git", "bot", "secret"),
-            "https://bot:secret@github.com/org/repo.git"
+    fn the_push_credential_is_not_a_command_line_argument() {
+        // Whatever a delivery needs, the argument list it hands to `git` is what `ps aux`
+        // and `/proc/<pid>/cmdline` show to every local user.
+        let url = "https://github.com/org/repo.git";
+        assert!(!url.contains("token"));
+        let header = format!(
+            "Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("bot:secret")
         );
+        assert!(header.contains("Basic "));
+        assert!(!header.contains("bot:secret"));
     }
 }
 

@@ -18,6 +18,51 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on one readiness probe, so `STARTUP_TIMEOUT` is a bound on `create()`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Label every container this crate creates carries.
+const MANAGED_LABEL: &str = "browser-capsule.managed=true";
+/// Who owns a container: `{pid}:{token}`. The managed label alone cannot tell a leftover
+/// from a capsule another `create()` is using.
+const OWNER_LABEL: &str = "browser-capsule.owner";
+
+fn live_tokens() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn new_owner() -> String {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = token[..12].to_string();
+    live_tokens()
+        .lock()
+        .expect("lock poisoned")
+        .insert(token.clone());
+    format!("{}:{token}", std::process::id())
+}
+
+fn forget_owner(owner: &str) {
+    let Some((_, token)) = owner.split_once(':') else {
+        return;
+    };
+    live_tokens().lock().expect("lock poisoned").remove(token);
+}
+
+/// Whether a container this process did not create is still wanted by the process that did.
+fn owner_is_gone(owner: &str) -> bool {
+    let Some((pid, token)) = owner.split_once(':') else {
+        return true;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return true;
+    };
+    if token.is_empty() {
+        return true;
+    }
+    if pid == std::process::id() {
+        return !live_tokens().lock().expect("lock poisoned").contains(token);
+    }
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
 
@@ -55,6 +100,8 @@ pub struct BrowserCapsule {
     name: String,
     podman: podman::Podman,
     cdp: cdp::Cdp,
+    /// Value of `OWNER_LABEL` this capsule wrote, released on close/drop.
+    owner: String,
     closed: bool,
 }
 
@@ -69,19 +116,44 @@ impl BrowserCapsule {
     pub async fn create_with_image(image: &str) -> Result<Self> {
         let podman = podman::Podman::discover()?;
         podman.ensure_image(image).await?;
+        // Reclaim containers an earlier run left behind. Until this ran nothing read the
+        // managed label: a capsule whose `Drop` thread never finished (the thread was not
+        // joined and the process exited) kept a running container on a host port, and the
+        // next `create()` could pick that port and fail with a port conflict.
+        match podman.managed_containers().await {
+            Ok(leftovers) => {
+                for (name, owner) in leftovers {
+                    let stale = match owner.as_deref() {
+                        Some(owner) => owner_is_gone(owner),
+                        None => true,
+                    };
+                    if stale {
+                        let _ = podman.force_remove(&name).await;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("warning: cannot list leftover browser capsules: {error}");
+            }
+        }
 
         let mut last_error = None;
         for _ in 0..PORT_ATTEMPTS {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let name = format!("browser-capsule-{}", &id[..12]);
             let port = free_port()?;
-            let args = build_create_args(&name, image, port);
+            let owner = new_owner();
+            let args = build_create_args_owned(&name, image, port, &owner);
 
-            podman.create(&args).await?;
+            if let Err(error) = podman.create(&args).await {
+                forget_owner(&owner);
+                return Err(error);
+            }
             match podman.start(&name).await {
-                Ok(()) => return Self::finish_create(podman, name, port).await,
+                Ok(()) => return Self::finish_create(podman, name, port, owner).await,
                 Err(error) => {
                     let _ = podman.force_remove(&name).await;
+                    forget_owner(&owner);
                     // `free_port` only observed that the port was free; podman binds it at
                     // `start`. Another process can take it in between, and the failure is
                     // podman's "port already in use" - retry with another port instead of
@@ -97,11 +169,17 @@ impl BrowserCapsule {
         Err(last_error.unwrap_or_else(|| Error::Backend("could not bind a host port".into())))
     }
 
-    async fn finish_create(podman: podman::Podman, name: String, port: u16) -> Result<Self> {
+    async fn finish_create(
+        podman: podman::Podman,
+        name: String,
+        port: u16,
+        owner: String,
+    ) -> Result<Self> {
         let ready = wait_for_cdp(port, STARTUP_TIMEOUT).await;
         if let Err(error) = ready {
             let logs = podman.logs(&name).await.unwrap_or_default();
             let _ = podman.force_remove(&name).await;
+            forget_owner(&owner);
             return Err(Error::NotReady(format!(
                 "{error}\n--- container logs ---\n{logs}"
             )));
@@ -112,6 +190,7 @@ impl BrowserCapsule {
             Err(error) => {
                 let logs = podman.logs(&name).await.unwrap_or_default();
                 let _ = podman.force_remove(&name).await;
+                forget_owner(&owner);
                 return Err(Error::NotReady(format!(
                     "{error}\n--- container logs ---\n{logs}"
                 )));
@@ -120,6 +199,7 @@ impl BrowserCapsule {
 
         if let Err(error) = cdp.send("Page.enable", serde_json::json!({})).await {
             let _ = podman.force_remove(&name).await;
+            forget_owner(&owner);
             return Err(error);
         }
 
@@ -127,6 +207,7 @@ impl BrowserCapsule {
             name,
             podman,
             cdp,
+            owner,
             closed: false,
         })
     }
@@ -146,10 +227,12 @@ impl BrowserCapsule {
 
     /// Stop and remove the browser container.
     pub async fn close(mut self) -> Result<()> {
-        self.podman.stop(&self.name).await?;
-        self.podman.force_remove(&self.name).await?;
+        let stopped = self.podman.stop(&self.name).await;
+        let removed = self.podman.force_remove(&self.name).await;
         self.closed = true;
-        Ok(())
+        forget_owner(&self.owner);
+        stopped?;
+        removed
     }
 }
 
@@ -158,25 +241,35 @@ impl Drop for BrowserCapsule {
         if self.closed {
             return;
         }
-        let name = self.name.clone();
+        // Removed here, not on a spawned thread: the thread was never joined, so a process
+        // that exited right after dropping the capsule killed it half-way and left a
+        // running browser container holding a host port. The owner token is released only
+        // after the removal ran, so a leftover stays recognisable to the next `create()`.
         let program = self.podman.program().to_string_lossy().into_owned();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new(program)
-                .args(["rm", "-f", &name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+        let _ = std::process::Command::new(program)
+            .args(["rm", "-f", &self.name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        forget_owner(&self.owner);
     }
 }
 
+/// Arguments for the tests; production code passes the owner it registered.
+#[cfg(test)]
 fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
+    build_create_args_owned(name, image, host_port, &new_owner())
+}
+
+fn build_create_args_owned(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
     vec![
         "create".to_string(),
         "--name".to_string(),
         name.to_string(),
         "--label".to_string(),
-        "browser-capsule.managed=true".to_string(),
+        MANAGED_LABEL.to_string(),
+        "--label".to_string(),
+        format!("{OWNER_LABEL}={owner}"),
         "--cap-drop".to_string(),
         "ALL".to_string(),
         "--security-opt".to_string(),

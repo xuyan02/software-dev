@@ -2739,7 +2739,7 @@ pub async fn ensure_project_dispatcher(
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
-        .find(|definition| definition.role == "dispatcher");
+        .find(|definition| definition.role == DISPATCHER_ROLE);
     if let Some(definition) = existing {
         let command = dispatcher_command(
             project_id,
@@ -2783,6 +2783,10 @@ pub async fn ensure_project_dispatcher(
     Ok(())
 }
 
+/// The role of the per-project Task Dispatcher. It is not a platform template: this
+/// binary creates the definition, so it must be skipped by template reconciliation.
+const DISPATCHER_ROLE: &str = "dispatcher";
+
 fn dispatcher_command(
     project_id: Uuid,
     name: String,
@@ -2793,7 +2797,7 @@ fn dispatcher_command(
     CreateAgentDefinition {
         name,
         account_handle,
-        role: "dispatcher".to_string(),
+        role: DISPATCHER_ROLE.to_string(),
         project_id,
         model_base_url: base_url.to_string(),
         model_name: model_name.to_string(),
@@ -2840,6 +2844,13 @@ async fn reconcile_platform_agent_definitions(
         }
     };
     for definition in definitions {
+        // The per-project Task Dispatcher is created by this binary (`dispatcher_command`)
+        // and has no template on purpose. Reading "no template" as "the capability is
+        // gone" disabled every project's dispatcher on each start - and `start` refuses a
+        // disabled definition - so no task was ever assigned or started again.
+        if definition.role == DISPATCHER_ROLE {
+            continue;
+        }
         let Some(template) = templates().iter().find(|template| {
             definition.role == template.role
                 && (definition.name == template.name

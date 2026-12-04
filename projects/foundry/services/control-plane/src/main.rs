@@ -115,11 +115,17 @@ async fn main() -> anyhow::Result<()> {
         arche_repos,
     ));
     let task_repository: Arc<dyn TaskRepository> = store.clone();
-    let tasks = Arc::new(TaskService::new(
-        task_repository,
-        Arc::clone(&task_dispatcher),
-        Arc::clone(&workflows),
-    ));
+    let task_projects: Arc<dyn ProjectRepository> = store.clone();
+    let tasks = Arc::new(
+        TaskService::new(
+            task_repository,
+            Arc::clone(&task_dispatcher),
+            Arc::clone(&workflows),
+        )
+        // Task creation has to see whether the project is archived: an archived project is
+        // read-only, and the task creators are one of its write paths.
+        .with_projects(task_projects),
+    );
     let workflows_admin: Arc<dyn WorkflowUseCases> = Arc::new(WorkflowService::new(
         Arc::clone(&store),
         Arc::clone(&store),

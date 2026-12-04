@@ -794,7 +794,8 @@ impl Tool for TaskChildrenTool {
         // about. The tool therefore asks for the complete list: every consumer
         // (`development_verifier`, `design_verifier`, `batch_verifier`) decides "is this
         // round done" from this answer, and a silently shortened list made them answer
-        // about old, already-completed rounds.
+        // about old, already-completed rounds. When the children do not fit one page the
+        // tool fails instead of answering about a shortened list.
         let listed = self
             .client
             .list_tasks(
@@ -803,6 +804,15 @@ impl Tool for TaskChildrenTool {
             )
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
+        if listed
+            .as_array()
+            .is_some_and(|rows| rows.len() as i64 >= TASK_LIST_LIMIT)
+        {
+            return Err(ToolError::Failed(format!(
+                "task {task_id} has at least {TASK_LIST_LIMIT} children, which is more than \
+                 one page; the list is oldest-first, so the newest ones may be missing"
+            )));
+        }
         let mut children = Vec::new();
         for child in listed.as_array().cloned().unwrap_or_default() {
             let Some(id) = child.get("id").and_then(Value::as_str) else {
@@ -822,11 +832,12 @@ impl Tool for TaskChildrenTool {
     }
 }
 
-/// How many tasks `task_children` asks for: all of them.
-///
-/// There is no "fetch the last round" query, and the list is oldest-first, so the only
-/// safe limit for a consumer that takes `all(...)` over the answer is "no truncation".
-const TASK_LIST_LIMIT: i64 = i64::MAX;
+/// How many tasks `task_children` asks for: one page, the largest the API serves
+/// (`dto::TASK_LIST_MAX_LIMIT`). The list endpoint used to accept `i64::MAX` and read the
+/// whole table; it now bounds `limit`. A parent with more children than one page is
+/// reported as an error instead of being returned half-way, because every caller of this
+/// tool takes `all(...)` over the answer.
+const TASK_LIST_LIMIT: i64 = 1000;
 
 pub struct TaskCreateFollowUpTool {
     client: Arc<FoundryClient>,

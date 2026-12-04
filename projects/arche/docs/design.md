@@ -1215,16 +1215,14 @@ TechnicalClass/usage#e5f60718
 
 ```text
 <workspace>/.arche/
-  config
+  config                    # remote= / source= 以及对象格式（`Repository::open` 读它）
   HEAD
-  source-head
   index
   worktree
   refs/
     heads/<branch>
     remotes/origin/<branch>
-  source/
-  repo.toml
+  source.git/               # 源码仓库的 Git 缓存（`source` 是它迁移前的旧名）
   objects/<aa>/<bb>/<object-hash>
   symbols/<aa>/<bb>/<symbol-hash>
   commits/<aa>/<bb>/<commit-hash>
@@ -1237,11 +1235,16 @@ TechnicalClass/usage#e5f60718
                             # 才出现）。它只用来判断版本里的操作数是不是被 kill 的操作留下的
   remotes.lock              # 远端分支集「读清单 → 写 refs/remotes」这一步的传输锁
   incoming/                 # 服务端 quarantine
-  tmp/
+  tmp/                      # 临时目录（每次 `Repository::open` 会清一次残留）
+  tmp/about
   init.lock                 # 初始化认领的租约，只在建立过程中存在
   clone.lock                # clone 的租约，覆盖整个 clone（传输、补齐、指向、导入）；clone 结束、
                             # 或目录被其它命令接管时取下
 ```
+
+`repo.toml` 与 `source-head` 不属于这个布局：源码 URL 存在 `.arche/config` 的 `source=`，源码
+commit 存在 `Root.source_commit`（由 `arche source checkout/sync` 读写），源码 HEAD 用
+`git -C <source worktree> rev-parse HEAD` 取。备份或排障时按这三处读，不要找那两个文件。
 
 - 不设 `docs/`：文档内容全部是对象；
 - `objects/` 存 DSO2 记录；
@@ -1512,12 +1515,14 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 
 ### 13.1 工作区
 
-- `.arche/config` 保存 remote；
-- `.arche/repo.toml` 保存仓库元数据；
+- `.arche/config` 保存 `remote=` 与源码 `source=` URL（以及对象格式）；
 - `.arche/index` 保存暂存对象；
 - `.arche/worktree` 保存工作区对象图；
 - `.arche/HEAD` 指向当前分支/提交；
-- `.arche/source-head` 指向源码 commit。
+- `.arche/refs/heads/<branch>` 与 `.arche/refs/remotes/origin/<branch>` 保存分支与远端跟踪分支；
+- 源码 commit 不落在单独文件里：它是 `Root.source_commit`，由 `arche source checkout` /
+  `arche source sync` 写入；源码仓库的 Git 缓存是 `.arche/source.git`（`source/` 是迁移前的
+  旧名，`Repository::open` 每次都会把它迁走）。
 
 对象内容不可变，修改一个对象会产生新的 `ObjectHash`。工作区写入时会把对象图中的 `ObjectHash` 引用归一化到 qname 映射的当前版本，因此列表项和父对象始终指向最新内容；旧版本仍留在对象库中，由提交快照和 GC 管理。
 
@@ -2307,12 +2312,14 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
 - 客户端使用 host known_hosts；
 - `.arche/config` 在工作区创建/刷新时从凭证 URL 更新，避免旧 remote 残留。
 
-### 14.5 repo.toml
+### 14.5 仓库元数据（`.arche/config`）
 
-- 服务端建库时写入；
-- 客户端 clone/fetch 读取；
-- 客户端不能修改；
-- 包含源码 URL 和 object format。
+历史上这里描述的是一个 `repo.toml`；实现里没有这个文件，仓库元数据只存在 `.arche/config`：
+
+- 服务端建库时写入（`Repository::bootstrap` 写 `config` 与 `HEAD`）；
+- 客户端 `clone` 后由 `set_source_url` 写入 `source=`，`fetch`/`pull` 读它；
+- 只包含 remote、源码 URL（`source=`）与对象格式，没有别的字段；
+- 客户端可以修改它自己的 `source=`（换一个源码仓库是合法操作）。
 
 ## 15. 搜索与查询
 
@@ -2325,7 +2332,8 @@ arche search [QUERY] [--kind <kind>]... [--has-design] [--text <text>]
 - `QUERY` 匹配 qname 与 name；
 - `--kind` 可按对象类型过滤，可重复；
 - `--has-design` 只保留至少一个文档字段非空的对象；
-- `--text` 匹配文档内容。
+- `--text` 匹配文档内容；它是与 `QUERY`/`--kind`/`--has-design` 并列的过滤条件，
+  四个条件同时生效（`Repository::search` 一次应用全部条件）。
 
 **尚未实现**的参数：`--namespace`、`--file`、`--module`、`--requirement`、`--concept`、
 `--format`、`--ignore-case`、`--staged`。真需要按子树过滤时用 `arche show <qname> --recursive`
@@ -2420,8 +2428,12 @@ technical-class
 technical-method
 requirement-system
 requirement-function
-concept
 ```
+
+概念不是 `arche create` 的 kind：它只有 `arche concept create`（以及 `arche concept mkdir`、
+`arche concept list`）这一条入口，`arche create concept` 会以 `unsupported object kind` 失败。
+交互空间的 kind（`interaction-system`、`interaction-flow`、`interaction-flow-directory` 与
+各种 `interaction-<kind>` 元素）同样可以由 `arche create` 创建。
 
 ### 17.3 文档内容
 

@@ -82,18 +82,15 @@ impl GitMergeRequestRepository for InMemoryStore {
         Ok(requests)
     }
 
-    async fn update_head(
+    async fn update_open_request(
         &self,
-        project_id: Uuid,
-        id: Uuid,
-        base_commit: &str,
-        head_commit: &str,
+        update: &GitMergeRequestDAO,
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let mut requests = self.git_merge_requests.write().expect("lock poisoned");
         let Some(request) = requests
-            .get_mut(&id)
-            .filter(|request| request.project_id == project_id)
+            .get_mut(&update.id)
+            .filter(|request| request.project_id == update.project_id)
         else {
             return Ok(false);
         };
@@ -102,12 +99,18 @@ impl GitMergeRequestRepository for InMemoryStore {
         }
         // The approval names the head it reviewed: a new head has not been reviewed, and
         // `merge`/`deliver_merge` only look at `approved_by`.
-        if request.head_commit != head_commit {
+        if request.head_commit != update.head_commit {
             request.approved_by = None;
             request.approved_at = None;
         }
-        request.base_commit = base_commit.to_string();
-        request.head_commit = head_commit.to_string();
+        // The metadata is part of the request, like the commits: delivery reads the stored
+        // `target_branch` and title.
+        request.title = update.title.clone();
+        request.description = update.description.clone();
+        request.source_branch = update.source_branch.clone();
+        request.target_branch = update.target_branch.clone();
+        request.base_commit = update.base_commit.clone();
+        request.head_commit = update.head_commit.clone();
         request.updated_at = now;
         Ok(true)
     }

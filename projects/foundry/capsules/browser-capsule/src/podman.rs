@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Result, MANAGED_LABEL, OWNER_LABEL};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -115,6 +115,40 @@ impl Podman {
             text.push_str(&stderr);
         }
         Ok(text)
+    }
+
+    /// Name and owner label of every container this crate created and that is still on this
+    /// host. The owner says whether anyone still needs it; the managed label only says this
+    /// crate made it.
+    pub async fn managed_containers(&self) -> Result<Vec<(String, Option<String>)>> {
+        let output = self
+            .output_allow_failure(&[
+                "ps".into(),
+                "-a".into(),
+                "--filter".into(),
+                format!("label={MANAGED_LABEL}"),
+                "--format".into(),
+                format!("{{{{.Names}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}"),
+            ])
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Backend(format!(
+                "podman ps: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| match line.split_once('\t') {
+                Some((name, owner)) if !owner.trim().is_empty() => {
+                    (name.trim().to_owned(), Some(owner.trim().to_owned()))
+                }
+                Some((name, _)) => (name.trim().to_owned(), None),
+                None => (line.to_owned(), None),
+            })
+            .collect())
     }
 
     pub async fn ensure_image(&self, image: &str) -> Result<()> {

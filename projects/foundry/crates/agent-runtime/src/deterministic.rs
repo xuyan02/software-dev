@@ -485,7 +485,7 @@ async fn code_summary_merger(
         .await
         .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
     let (operation, evidence) = if output.is_error {
-        let operation = if output.content.to_ascii_lowercase().contains("conflict") {
+        let operation = if is_conflict(&output.content) {
             "merge:conflict"
         } else {
             "merge:failed"
@@ -621,7 +621,7 @@ async fn design_consistency_integrator(
         .await
         .map_err(|error| RunError::Graph(format!("merge_request failed: {error}")))?;
     let (operation, evidence) = if output.is_error {
-        let operation = if output.content.to_ascii_lowercase().contains("conflict") {
+        let operation = if is_conflict(&output.content) {
             "merge:conflict"
         } else {
             "merge:failed"
@@ -1588,6 +1588,20 @@ async fn code_merger(
     Ok(evidence)
 }
 
+/// Whether a failed `merge_request merge` asks for conflict resolution.
+///
+/// The tool reports the API status as `conflict` (`ServiceError::MergeConflict` answers
+/// 409: an unresolved design comment, an approval that no longer covers the content, a
+/// source branch that moved, a target branch that moved). Matching the word "conflict" in
+/// the message never worked - every one of those messages is Chinese - so
+/// `merge:conflict` was unreachable and the conflict-resolution stages were never entered.
+fn is_conflict(content: &str) -> bool {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|value| value.get("conflict").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 async fn fail_merge(
     tools: &ToolRegistry,
     context: &ToolContext,
@@ -2155,7 +2169,7 @@ fn dispatch_round() -> String {
 /// Keep only the children of the newest dispatch round. Children without a
 /// marker predate it; they are kept so an iteration that is already running
 /// still finishes.
-fn children_of_latest_round<'a>(tasks: Vec<&'a Value>) -> Vec<&'a Value> {
+fn children_of_latest_round(tasks: Vec<&Value>) -> Vec<&Value> {
     let latest = tasks
         .iter()
         .filter_map(|child| child_round(child))

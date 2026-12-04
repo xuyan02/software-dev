@@ -14,6 +14,9 @@
         "attempted": {"type": "bool", "display_name": "Dispatch attempted"},
         "no_work": {"type": "bool", "display_name": "No work"}
       },
+      "events": [
+        {"event": "child.created", "action": "no_work = false"}
+      ],
       "operations": [
         {
           "name": "dispatched",

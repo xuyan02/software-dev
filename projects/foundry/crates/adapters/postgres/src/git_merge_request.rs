@@ -269,27 +269,34 @@ impl GitMergeRequestRepository for PostgresStore {
         rows.into_iter().map(merge_request).collect()
     }
 
-    async fn update_head(
+    async fn update_open_request(
         &self,
-        project_id: Uuid,
-        id: Uuid,
-        base_commit: &str,
-        head_commit: &str,
+        request: &GitMergeRequestDAO,
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
             // An approval names the head it approved. Moving the head forward without
             // clearing it let the new commits through unreviewed: `merge`/`deliver_merge`
             // only check that `approved_by` is set.
-            "update git_merge_requests set base_commit = $3, head_commit = $4, updated_at = $5, \
-             approved_by = case when head_commit = $4 then approved_by else null end, \
-             approved_at = case when head_commit = $4 then approved_at else null end \
+            //
+            // The title, the description and both branch names are written too: delivery
+            // uses the stored `target_branch` as the pull request base and the stored
+            // title as its title, so a refresh that kept them answered with metadata that
+            // did not describe `head_commit`.
+            "update git_merge_requests set title = $3, description = $4, source_branch = $5, \
+             target_branch = $6, base_commit = $7, head_commit = $8, updated_at = $9, \
+             approved_by = case when head_commit = $8 then approved_by else null end, \
+             approved_at = case when head_commit = $8 then approved_at else null end \
              where project_id = $1 and id = $2 and status = 'open'",
         )
-        .bind(project_id)
-        .bind(id)
-        .bind(base_commit)
-        .bind(head_commit)
+        .bind(request.project_id)
+        .bind(request.id)
+        .bind(&request.title)
+        .bind(&request.description)
+        .bind(&request.source_branch)
+        .bind(&request.target_branch)
+        .bind(&request.base_commit)
+        .bind(&request.head_commit)
         .bind(now)
         .execute(self.pool())
         .await

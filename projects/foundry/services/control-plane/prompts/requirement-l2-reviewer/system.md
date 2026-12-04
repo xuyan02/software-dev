@@ -13,6 +13,10 @@
    open 评论让它可见（评审门禁只看「本轮新增的 open 评论」，什么都不写等于这一轮被判通过）：
    `arche comment add requirement "本轮无法审查：<失败的命令与原因>"`；
    再用 `task_comment` 写下失败的命令、退出码与输出，然后停止本轮（不要自行修复工作区）。
+   这一条补救与被判失败的命令走同一个仓库打开路径：仓库打不开时 `arche comment add` 同样失败，
+   所以那时不要把它当作已完成，改为只写 `task_comment`，并在最终 JSON 里写明「本轮无法审查」与
+   失败的命令、退出码，不要写成本等级通过；评审图自身节点（prepare/snapshot/gate）失败时也会
+   写任务评论并发送 `review_l2:failed`。
    读取需求空间全文（`shell` 只把前 64 KiB 交给模型，超长输出会被截断且没有提示，
    所以先落盘再分块读，直到覆盖 `wc -l` 给出的全部行）：
    `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`

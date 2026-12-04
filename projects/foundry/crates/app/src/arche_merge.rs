@@ -50,9 +50,10 @@ impl std::fmt::Display for ArcheGatewayError {
 impl From<ArcheGatewayError> for ServiceError {
     fn from(error: ArcheGatewayError) -> Self {
         match error {
-            ArcheGatewayError::Conflict(message) | ArcheGatewayError::NotFound(message) => {
-                Self::Validation(message)
-            }
+            // The gateway says `Conflict` for "the branch moved under you", which is not a
+            // malformed request: it answers 409 so the caller can refresh and retry.
+            ArcheGatewayError::Conflict(message) => Self::MergeConflict(message),
+            ArcheGatewayError::NotFound(message) => Self::Validation(message),
             ArcheGatewayError::Backend(message) => Self::Internal(message),
         }
     }
@@ -332,6 +333,16 @@ impl MergeRequestService {
             .branch_head(project, &target_branch)
             .await?
             .ok_or_else(|| ServiceError::Validation(format!("分支不存在: {target_branch}")))?;
+        // The same check `create` makes: two different names can point at one commit (a
+        // branch just created from the target), and `merge` treats `source == target` as a
+        // successful fast-forward. It then records the merge request as merged, deletes the
+        // source branch - the only reference to those commits - and advances the task,
+        // although nothing was merged.
+        if source_commit == target_commit {
+            return Err(ServiceError::Validation(
+                "source branch has no new commit".to_string(),
+            ));
+        }
         if !self
             .arche
             .is_ancestor(project, &target_commit, &source_commit)
@@ -827,7 +838,7 @@ impl MergeRequestService {
                     ServiceError::Validation(format!("源分支不存在: {}", request.source_branch))
                 })?;
             if source_head != request.source_commit {
-                return Err(ServiceError::Validation(
+                return Err(ServiceError::MergeConflict(
                     "源分支在合并请求刷新后又有新提交；请先刷新合并请求".to_string(),
                 ));
             }
@@ -847,7 +858,7 @@ impl MergeRequestService {
                         .content_digest(project, &request.source_commit)
                         .await?;
                     if current != approved {
-                        return Err(ServiceError::Validation(
+                        return Err(ServiceError::MergeConflict(
                             "审批后设计内容发生变化；需要重新审批".to_string(),
                         ));
                     }
@@ -858,7 +869,7 @@ impl MergeRequestService {
                         .comment_count(project, &request.source_branch, &request.source_commit)
                         .await?;
                     if comments > 0 {
-                        return Err(ServiceError::Validation(format!(
+                        return Err(ServiceError::MergeConflict(format!(
                             "源分支还有 {comments} 条未解决的设计评论；请解决后刷新合并请求"
                         )));
                     }
@@ -882,7 +893,7 @@ impl MergeRequestService {
                 )
                 .await?
             {
-                return Err(ServiceError::Validation(
+                return Err(ServiceError::MergeConflict(
                     "合并请求已经被其他操作合并".to_string(),
                 ));
             }

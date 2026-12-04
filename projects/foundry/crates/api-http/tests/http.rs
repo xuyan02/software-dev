@@ -218,7 +218,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
                 description: None,
                 git_repository: "git@example.com:test/repo.git".to_string(),
                 git_branch: None,
-                root_workflow_id: WorkflowId::new("project"),
+                root_workflow_id: WorkflowId::new("software_development"),
             },
         )
         .await
@@ -380,7 +380,7 @@ async fn only_owners_can_delete_a_project_and_deletion_removes_its_data() {
             "/api/v1/projects",
             Some(&harness.admin_token),
             None,
-            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Retired", "root_workflow_id": "project" }),
+            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Retired", "root_workflow_id": "software_development" }),
         ),
     )
     .await;
@@ -508,7 +508,7 @@ async fn project_console_delete_redirects_and_clears_the_project_cookie() {
             "/api/v1/projects",
             Some(&harness.admin_token),
             None,
-            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Console delete", "root_workflow_id": "project" }),
+            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Console delete", "root_workflow_id": "software_development" }),
         ),
     )
     .await;
@@ -571,7 +571,7 @@ async fn only_owners_manage_projects_and_archived_projects_can_be_restored() {
             "/api/v1/projects",
             Some(&harness.admin_token),
             None,
-            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "project" }),
+            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "software_development" }),
         ),
     )
     .await;
@@ -1427,7 +1427,7 @@ async fn issues_are_isolated_between_projects() {
             "/api/v1/projects",
             Some(&harness.admin_token),
             None,
-            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "project" }),
+            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "software_development" }),
         ),
     )
     .await;
@@ -1531,7 +1531,7 @@ async fn project_roles_limit_contributions_and_visibility() {
             "/api/v1/projects",
             Some(&harness.admin_token),
             None,
-            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "project" }),
+            json!({ "git_repository": "git@example.com:test/repo.git", "name": "Payments", "root_workflow_id": "software_development" }),
         ),
     )
     .await;
@@ -2197,9 +2197,12 @@ async fn project_creation_rejects_an_unknown_root_workflow() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // `project_service` checks the root workflow against `ENABLED_ROOT_WORKFLOWS` before it
+    // looks the workflow up, so an unknown id is a validation error (422), not a 404: the
+    // answer says which workflows may start a project, which is the actionable part.
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["error"]["code"], "workflow_not_found");
+    assert_eq!(body["error"]["code"], "validation_failed");
 }
 
 #[tokio::test]

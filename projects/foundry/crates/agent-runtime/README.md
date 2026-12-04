@@ -68,8 +68,12 @@ prepare
 - `verify` 执行 `arche check`、`arche structure check`，通过后 commit/push；失败则流程失败；
 - 关系允许前向引用，最终由 `arche check` 解析。
 
-Agent 定义 `shell = true`，工具面为 `project` + `shell`，技能为 `arche`、
-`design-writing` 和 `code-summary`。CodeSummary graph 由 `code_summary_group:summarizer` 使用。
+Agent 定义 `shell = true`：工具白名单是 `project` + `shell`，并且 `definition.shell = true` 时还会注册
+`read_file` / `read_image` / `write_file` / `edit_file`（见上面的「当前工具面」）；`codesummary.rs` 给
+LLM 节点的工具正是 `project`/`shell`/`read_file`/`write_file`/`edit_file`。技能是 `arche`、
+`design-writing`、`code-summary`，组模式（`code_summary_group` 模板）还挂 `design-consistency`，
+并额外需要 `merge_request` 工具来创建/刷新 DS MR。CodeSummary graph 由
+`code_summary_group:summarizer` 使用。
 
 ### 组模式
 

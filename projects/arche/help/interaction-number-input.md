@@ -7,12 +7,16 @@ interaction-number-input
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
-    --required       是否必填；不填默认 false
+    --required       是否必填；不填默认 false（记录里是 null，没有消费者把 null 当 false）
     --default        固定设计默认值
     --min            数值下限
     --max            数值上限
-    --step           数值步长；不填默认 1
+    --step           数值步长；省略表示「未确定」（记录里是 null，实现方自己决定步长）
     --validation     整数/小数规则和错误提示
+
+    --min/--max/--step/--default/--validation 只被原样写进 properties，`arche check
+    interaction` 不校验它们：倒置区间（`--min 10 --max 0`）、`--step 0`、非数字默认值都会
+    被静默接受。写的时候自己保证 min <= max、step > 0、default 落在区间内且是数字。
     --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 

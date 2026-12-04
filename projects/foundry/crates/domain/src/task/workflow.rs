@@ -343,6 +343,16 @@ impl<'a> WorkflowContext<'a> {
             .collect();
         self.activate_roles(&stage.active_roles)?;
 
+        // A stage that declares `retry_to` and offers nothing to do is the workflow's
+        // failure stage: no role to activate, no operation to send. Entering it left the task
+        // `in_progress` with an empty stage, so `retry` answered "only a failed task can be
+        // retried" (its `retry_to` was unreachable), the platform-level `failed` operation
+        // answered `Unauthorized` (no active actor), and `TaskDispatchState` still said
+        // Running - a task stuck between failed and running, visible only as an empty stage.
+        let failure_stage = stage.retry_to.is_some()
+            && stage.operations.is_empty()
+            && stage.active_roles.is_empty()
+            && stage.transitions.is_empty();
         let created = stage.created.clone();
         for effect in created {
             match effect {
@@ -360,6 +370,9 @@ impl<'a> WorkflowContext<'a> {
                     self.create_child(spec.workflow.as_str(), title);
                 }
             }
+        }
+        if failure_stage && !self.task.state.is_terminal() && self.task.state != TaskState::Failed {
+            self.set_state(TaskState::Failed)?;
         }
         Ok(())
     }

@@ -15,6 +15,8 @@ use graph_agent::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 const PREPARE_NODE: &str = "code_mr_prepare";
 const SNAPSHOT_NODE: &str = "code_threads_snapshot";
@@ -331,6 +333,49 @@ impl Node for ThreadSnapshotNode {
     }
 }
 
+/// When the task entered `stage`, from its own event log.
+///
+/// `TaskStageChanged` is appended on every stage entry and carries the target stage, so the
+/// newest one for this stage is when this round began. `None` (an older task, a missing tool)
+/// keeps the caller on the per-run snapshot.
+async fn stage_started_at(
+    registry: &graph_agent::ToolRegistry,
+    ctx: &graph_agent::Context,
+    stage: &str,
+) -> Option<OffsetDateTime> {
+    let task_id = ctx.var::<String>("task_id").ok()?;
+    let output = registry
+        .call(
+            "task_get",
+            json!({ "task_id": task_id }),
+            ctx.tool_context(),
+        )
+        .await
+        .ok()?;
+    if output.is_error {
+        return None;
+    }
+    let task: Value = serde_json::from_str(&output.content).ok()?;
+    task.get("operations")?
+        .as_array()?
+        .iter()
+        .filter(|operation| {
+            operation.get("kind").and_then(Value::as_str) == Some("task_stage_changed")
+                && operation
+                    .get("payload")
+                    .and_then(|payload| payload.get("to"))
+                    .and_then(Value::as_str)
+                    == Some(stage)
+        })
+        .filter_map(|operation| {
+            operation
+                .get("occurred_at")
+                .and_then(Value::as_str)
+                .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        })
+        .max()
+}
+
 struct CodeQualityGateNode {
     stage: String,
     reviewer_index: u8,
@@ -372,15 +417,30 @@ impl Node for CodeQualityGateNode {
                 }));
             }
         };
+        // The reviewer wrote a comment in this stage, not just since this run started: a run
+        // that wrote its comments and then failed (a provider error, a tool error) is retried
+        // into the same stage, and its `open` threads are exactly the ones this stage has to
+        // answer. The per-run snapshot says "not mine", so the retry approved a level whose
+        // blocking comments were still open.
+        let stage_started = stage_started_at(&registry, ctx, &self.stage).await;
         let has_comments = threads
             .as_array()
             .map(|threads| {
                 threads.iter().any(|thread| {
-                    thread.get("status").and_then(Value::as_str) == Some("open")
-                        && thread
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| !before.contains(&id))
+                    if thread.get("status").and_then(Value::as_str) != Some("open") {
+                        return false;
+                    }
+                    let created_after_stage = thread
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .and_then(|created| OffsetDateTime::parse(created, &Rfc3339).ok())
+                        .zip(stage_started)
+                        .is_some_and(|(created, started)| created >= started);
+                    let created_this_run = thread
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !before.contains(&id));
+                    created_after_stage || created_this_run
                 })
             })
             .unwrap_or(false);

@@ -474,24 +474,40 @@ foundry requirement coverage <project>
 > 没有迁移或代码实现，`docs/domain/state-machines.md` 也没有 Requirement 小节。RFC 0020 的
 > 「需求文档」模型与本文的「每需求一行」模型互斥，以 0020 为准。
 
-现有 Requirement 是早期实现（`work_items` + 领域模型 + 状态机）。迁移策略：
+真实起点（不是早期实现，见上面的「现状对照」）：
 
-1. 保留 `work_items` 作为通用身份和查询入口；新增 `requirements` 类型化表，通过 `artifact_id`/`work_item_id` 关联。
-2. 现有字段映射：`problem`、`users`、`acceptance`、`non_goals`、`constraints`、`priority`、`risk`、`owner`。
-3. 现有状态机保留；新增门禁先以告警模式运行，再阻塞。
-4. 现有验收场景如果是自由文本，迁移为初始 Scenario；无法结构化的保留为 `legacy` 场景，要求后续补齐。
-5. 现有 `task_links` 映射为 `artifact_edges`，标记 `origin=derived`（通用 `links` 表已由
-   `migrations/0075_drop_decisions_and_links.sql` 删除，没有可迁移的内容）。
-6. 新老版本并存期间，API 返回统一视图；旧客户端可以继续使用旧字段。
-7. 迁移脚本幂等、可重放，带校验和回滚说明。
+- 需求是 Arche `requirement` 空间的对象（User / Story / System / Module / Function），由
+  `requirement` 空间的合并请求评审与合入；没有 `work_items`、没有 `requirements` /
+  `requirement_scenarios` / `requirement_holdouts` / `requirement_baseline_items` 表，
+  也没有可「保留」的 Requirement 状态机。
+- 关系结构只有 `task_links`（`migrations/0013_task_links.sql`）；`links` / `decisions` 已由
+  `migrations/0075_drop_decisions_and_links.sql` 删除，`artifact_edges` 只是 RFC 0009 的提案。
+
+迁移策略（从上面这个起点出发）：
+
+1. 不新建 `requirements` 表：需求对象已经在 Arche 里，需要索引时由 Arche 对象生成读模型，
+   而不是再存一份可写副本（两份写入口会让审批和版本语义分叉）。
+2. 本 RFC 的字段（`problem`、`users`、`acceptance`、`non_goals`、`constraints`、`priority`、`risk`、
+   `owner`）落到 Arche 对象字段或文档主题上，字段名以 `projects/arche/help/requirement-*` 为准。
+3. 不存在「保留现有状态机」这件事：需求对象的评审状态是设计空间合并请求的状态
+   （打开 / 已合入 / 关闭），门禁先在合并请求上以告警模式运行，再阻塞。
+4. 验收场景没有迁移源：`arche create requirement-function` 的 Story/Scenario 内容按
+   `projects/arche/help/requirement-*.md` 重写，不存在的旧自由文本无需兼容。
+5. `task_links` 保持原样（它已是唯一的关系表）；`artifact_edges` 若要做，需要新建迁移，
+   不能声称「把已有 `task_links` 映射过去」——那会丢掉 `task_links` 的既有语义。
+6. 两条读取路径（Arche 对象、平台 API 视图）并行期间，API 只读 Arche 并渲染统一视图，
+   不写回第二份真相。
+7. 如果仍然需要一份关系表迁移，脚本必须幂等、可重放，带校验和回滚说明。
 
 ## 12. 实施计划
 
 ### 阶段 0：模型与迁移
 
-- `requirements`、`requirement_scenarios`、`requirement_holdouts` 表。
-- 现有 Requirement 迁移；状态机和字段兼容。
-- 出口标准：旧需求可读、可编辑，新增字段可选。
+- 读模型（从 Arche `requirement` 对象生成），不新增可写的 `requirements` / `requirement_scenarios` /
+  `requirement_holdouts` 表；若确实需要持久化派生数据，只做只读投影。
+- 没有「现有 Requirement 迁移」这一步（需求已经在 Arche 对象里，见 §11 的真实起点）；这一阶段只做
+  读模型、评审门禁与合并请求的接线。
+- 出口标准：需求对象经 Arche / 需求空间合并请求可读可改，`task_links` 与历史评论仍可查。
 
 ### 阶段 1：需求池与分诊
 
@@ -525,7 +541,8 @@ foundry requirement coverage <project>
 7. 需求追溯覆盖可查询；缺口在需求页和发布门禁中显示。
 8. 辅助分析输出可追溯、可验证、可替换；不自动批准。
 9. 需求状态转换的门禁在界面上显示原因，并定位到缺失字段。
-10. 迁移后旧需求可读、可编辑，历史讨论和来源链接保留。
+10. 需求对象通过 Arche / 需求空间合并请求读写，历史评论与 `task_links` 仍然可查（不存在需要
+   「迁移后」才可读的旧需求表）。
 
 ## 14. 风险与待决问题
 

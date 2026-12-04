@@ -127,6 +127,12 @@ impl From<ServiceError> for ApiError {
                 "invalid_transition",
                 error.to_string(),
             ),
+            // A merge that has to be refreshed or resolved before it can succeed answers
+            // 409: the agent runtime tells "conflict resolution" from a plain failure by
+            // this status, instead of looking for a word in the message.
+            ServiceError::MergeConflict(_) => {
+                Self::new(StatusCode::CONFLICT, "merge_conflict", error.to_string())
+            }
             ServiceError::Repository(RepoError::NotFound) => {
                 Self::new(StatusCode::NOT_FOUND, "not_found", error.to_string())
             }

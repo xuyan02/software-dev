@@ -11,7 +11,7 @@
 - [foundry](projects/foundry/)：AI 原生的软件工程控制平面（MVP 纵向切片可运行；完整生命周期见 RFC 0008–0019）
 - [arche](projects/arche/)：设计空间仓库（对象、loose store/pack、分支与远端同步）
 - [graph-agent](projects/graph-agent/)：节点图与 LLM 工具循环
-- [data-core](projects/data-core/)、[template-core](projects/template-core/)：独立 workspace 的值与模板库
+- [data-core](projects/data-core/)、[template-core](projects/template-core/)：根 workspace 上的值与模板库
 - [code-reader-agent](projects/code-reader-agent/)：设计文档
 
 ## 构建
@@ -53,7 +53,7 @@ docs/                   # 跨工程约定（含 projects.md：工程登记处）
   CI 的 `standalone` 作业各跑一遍 fmt/clippy/test/deny，不参与根 workspace 的 `cargo test --workspace`。
 - 每个工程的代码放在 `projects/<name>/`；文档、迁移、部署配置跟随工程。
 - 共享依赖版本在根 `[workspace.dependencies]` 中声明，crate 用 `.workspace = true` 继承。
-- 新建工程：`scripts/new-project.sh <name>`，脚本会把新 crate 插入根 workspace 并在
-  `docs/projects.md` 登记。
+- 新建工程：`scripts/new-project.sh <name>`，脚本会把新 crate 插入根 workspace、把它写进
+  `deny.toml` 的每一层依赖列表，并在 `docs/projects.md` 登记一行。
 
 详见 [docs/conventions.md](docs/conventions.md)。

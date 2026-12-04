@@ -151,11 +151,16 @@ qname 示例：
     - name 等于 function 的本地名
     - qname 最后一段等于 name
     - function 存在且是 RequirementFunction
-    - 每个有交互的功能恰好一个 Flow
+    - 每个 Flow 的 function 互不重复（同一功能有第二个 Flow 会报 duplicate）
+    注意「每个有交互的功能恰好一个 Flow」只有重复方向被检查：没有任何检查遍历
+    RequirementFunction 去问它「有没有 Flow」，所以漏掉一个功能的 Flow 不会被
+    `arche check interaction` 发现，只能靠评审。
     - elements 非空，至少一个非容器基本元素
     - elements 引用存在且属于本 Flow 的交互系统：Flow 自己的 qname 在 interaction/flow 下，
       所属系统由 function 的 RequirementSystem 决定（该系统对应的 InteractionSystem 的
-      requirement_system 字段），elements 必须落在同一个系统里
+      requirement_system 字段），elements 必须落在同一个系统里。
+      这一条只在能推导出系统时生效：Flow 的 function 属于一个**没有对应 InteractionSystem**
+      的需求系统时（交互侧还没建这个系统），跨系统引用不会被报出来。
     - description 非空
     - Flow 和 FlowDirectory 不形成循环
     - 同一父节点下 Flow 名和 Directory 名不重复

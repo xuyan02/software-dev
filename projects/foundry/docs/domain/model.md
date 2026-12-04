@@ -14,8 +14,8 @@ Foundry 的核心命题：**工作项不是便签，而是可执行契约。**
 | Account | 谁在操作 | 活跃 → 停用 |
 | Session | 谁在什么时间内代表账户 | 活跃 → 过期 / 撤销 |
 | Project | 这是哪个隔离边界 | 活跃 → 归档 |
-| Issue | 世界上发生了什么、谁想要什么、哪里需要讨论 | 待处理 → 处理中 → 待确认 → 已关闭 / 不处理 / 重复 |
-| Task | 谁在什么时候做什么 | 待办 → 进行中 → 评审 → 完成 |
+| Issue | 世界上发生了什么、谁想要什么、哪里需要讨论 | Open → Pooled → InProgress → Resolved → Closed；另有 Rejected / Duplicate，Closed / Rejected / Duplicate 可以回到 Open |
+| Task | 谁在什么时候做什么 | pending → in_progress →（failed ⇄ retry）→ completed |
 | TaskLink | 任务与议题/其他任务的关系 | 建立 → 退休 |
 | GitMergeRequest | 代码合并请求 | 打开 → 已合并 / 关闭 |
 | Trigger | 定时或连续地创建任务 | 启用 → 停用 |

@@ -195,7 +195,8 @@ for c in $(podman ps -q --filter ancestor=localhost/foundry-shell:1); do
 done
 ```
 
-首次启动时账户库为空，打开 <http://127.0.0.1:8080/setup>，先用配置中的初始账号和初始密码登录初始化流程，再创建首个管理员。没有默认账户、默认密码或默认项目；初始身份只用于授权初始化，不是系统账户，也不是管理员密码。创建管理员后会进入项目页，由管理员显式创建第一个项目。
+首次启动时账户库为空，打开 <http://127.0.0.1:8080/setup>，先用配置中的初始账号和初始密码登录初始化流程，再创建首个管理员。没有默认账户、默认密码或默认项目；初始身份只用于授权初始化，不是系统账户，也不是管理员密码。创建管理员后会进入项目页，由管理员显式创建第一个项目：`git_repository` 与 `root_workflow_id` 都是必填字段
+（缺一个就是 422），根工作流当前只接受 `software_development`。
 
 数据库连接串可以放在用户配置文件 `~/.foundry/foundry.toml` 中，参考 `foundry.toml.example`：
 
@@ -372,11 +373,12 @@ TOKEN=$(curl -s localhost:8080/api/v1/auth/login \
   -H 'content-type: application/json' \
   -d "{\"handle\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" | jq -r .token)
 
-# 首次项目由管理员显式创建，创建者成为 Owner
+# 首次项目由管理员显式创建，创建者成为 Owner。
+# `git_repository` 与 `root_workflow_id` 必填（缺字段是 422）；根工作流当前只有 software_development
 PROJECT=$(curl -s -X POST localhost:8080/api/v1/projects \
   -H "Authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"name":"Payments"}' | jq -r .id)
+  -d '{"name":"Payments","git_repository":"git@github.com:acme/payments.git","root_workflow_id":"software_development"}' | jq -r .id)
 AUTH=(-H "Authorization: Bearer $TOKEN" -H "X-Foundry-Project: $PROJECT")
 
 # 3. 创建议题
@@ -430,6 +432,12 @@ export FOUNDRY_URL=http://127.0.0.1:8080
 # 登录并保存 token（token 只显示一次）
 export FOUNDRY_TOKEN=$(cargo run -q -p foundry-cli -- login admin "$ADMIN_PASSWORD" | jq -r .token)
 export FOUNDRY_PROJECT="$PROJECT"
+
+# 建项目：--git-repository 与 --root-workflow 都必填，且根工作流必须是已启用的根流程
+# （当前只有 software_development；缺一个字段服务端会拒绝）
+cargo run -q -p foundry-cli -- create-project payments \
+  --git-repository git@github.com:acme/payments.git \
+  --root-workflow software_development
 
 cargo run -q -p foundry-cli -- projects
 cargo run -q -p foundry-cli -- accounts          # 仅 admin
@@ -488,28 +496,35 @@ export DATABASE_URL=postgres://foundry:foundry@localhost:5432/foundry
 - 任何 Task 的 `(workflow, workflow_version)` 没有对应已发布版本 → 拒绝启动。
 - `projects.root_task_id` 为空、或项目下不只有一个无父 Task 时不会自动修改，只打印警告；需要人工确认后设置。
 
-**不会**拒绝启动但会改写数据的情况：已存在的内置 v1 与嵌入 JSON 不一致时，`seed_builtin_workflows`
-打印 `builtin workflow v1 changed; updating it from the embedded definition` 后执行
-`update workflow_versions set body = $2 where workflow_id = $1 and version = 1`，就地覆盖 v1。也就是说升级
-二进制时若某个内置定义变了，线上 v1 会被静默改写（同一次运行期内 `pinned` 缓存仍是旧 AST，重启后
-按新定义执行）。`DISABLED_WORKFLOWS` 里的 10 个流程仍播种，但不出现在列表中、也不接受新建任务。
+**不会**拒绝启动、但会写入新版本的情况：`seed_builtin_workflows` 先确认 v1 是否存在，然后把嵌入定义
+与**最新已发布版本**比较（`crates/adapters/postgres/src/workflow.rs:196-245`；v1 不可变，和它比较会让
+每次启动都以为有变化）。两者不同时不再改写 v1，而是发布一个新版本：
+
+```text
+builtin workflow changed; publishing it as a new version
+insert ... select $1, coalesce(max(version), 0) + 1, $2
+```
+
+所以升级二进制不会覆盖任何已发布版本：pin 到旧版本（含 v1）的存量任务继续跑旧 AST，只有新任务用
+新版本。`DISABLED_WORKFLOWS` 里的 11 个流程仍播种，但不出现在列表中、也不接受从外部新建任务（工作流
+内部阶段创建的子任务不受这条限制）。
 
 升级步骤：
 
 1. 备份数据库。
 2. 同时部署控制面二进制和 `web/workflow-editor/dist`；只更新其中一个会让编辑器 503 或与 API 不匹配。
 3. 启动并检查日志：除缺少唯一根 Task 的警告外，不应出现版本固定或外键相关错误；出现时按下面的故障处理。
-   如果某个内置定义被改动过，日志里会出现 `builtin workflow v1 changed` 的警告——先确认这是本次发版
-   预期的改动，再继续。
+   如果某个内置定义被改动过，日志里会出现 `builtin workflow changed; publishing it as a new version`
+   ——先确认这是本次发版预期的改动，再继续（它意味着库里多了一个版本，旧任务仍跑旧版本）。
 4. 打开 `/workflows` 确认平台流程存在且可进入编辑器（可见数量 = `SOURCES` 总数减去 `DISABLED_WORKFLOWS`
-   中的 10 个；当前是 40）。
+   中的 11 个；当前是 50 − 11 = 39）。
 
 故障处理：
 
-- **内置 v1 被就地改写**：启动时 `seed_builtin_workflows` 会用嵌入定义覆盖 v1（见上一节）。需要保留
-  旧语义时，先增加数据迁移发布一个新版本，再升级二进制；不要依赖「v1 不一致会拒绝启动」这个假设，
-  它不会发生。
-- **开发环境中的旧 AST**：本轮 AST 就地改写且 `schema_version` 仍为 1，旧定义（如 stage 带 `terminal` / `result`）无法反序列化。确认 `tasks` 为空后，删除 `workflow_drafts`、`workflow_layouts`、`workflow_versions`、`workflow_definitions` 的数据并重启，启动时会重新播种内置流程。不要在生产库这样做。
+- **内置定义变了，线上用哪个版本**：启动时 `seed_builtin_workflows` 只发布新版本，不改写已发布版本
+  （见上一节）。旧任务继续 pin 旧版本；要让它们改用新定义，需要显式迁移它们的 `workflow_version`。
+  「v1 不一致会拒绝启动」不会发生，也不存在「v1 被就地改写」这种情况。
+- **开发环境中的旧 AST**：新版本里旧定义（如 stage 带 `terminal` / `result`）无法反序列化，且它们仍在库里（旧版本不会被改写）。确认 `tasks` 为空后，删除 `workflow_drafts`、`workflow_layouts`、`workflow_versions`、`workflow_definitions` 的数据并重启，启动时会重新播种内置流程。不要在生产库这样做。
 - **Task 指向未知版本**：为这些 id 插入显式定义和版本，或回滚部署；不要删除 Task 来“修复”外键。
 - **项目没有唯一根 Task**：检查项目下的 Task 树；确认哪个 Task 是根后显式设置 `root_task_id`，不要删除 Task。
 - **编辑器 503**：部署 `dist/` 或执行 `npm run build`，并确认 `FOUNDRY_EDITOR_DIR` 指向该目录。Docker 镜像会构建并打包编辑器，无需额外步骤。

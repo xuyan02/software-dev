@@ -1,16 +1,17 @@
 [package]
-# The placeholder name is replaced by `scripts/new-project.sh`. It is not snake case
-# (`__PROJECT__` -> `PROJECT`), and this package is a member of the root workspace, so
-# the crate-name lint fired on every build and the `-D warnings` gate
-# (`cargo clippy --workspace --all-targets`) failed on the template rather than on any
-# real project. The allow exists for the placeholder only; a generated project renames
-# the package, and the lint keeps applying there.
+# The placeholder package name below is replaced by `scripts/new-project.sh`. It is not
+# snake case, and this package is a member of the root workspace, so the crate-name lint
+# fired on every build and the `-D warnings` gate
+# (`cargo clippy --workspace --all-targets`) failed on the template rather than on any real
+# project. The exemption further down is for the placeholder only: `scripts/new-project.sh`
+# removes it from a generated project, which is named after its directory.
 name = "__PROJECT__"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# Deleted from a generated project by `scripts/new-project.sh`.
 [lints.rust]
 non_snake_case = "allow"
 

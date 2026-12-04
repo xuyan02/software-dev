@@ -206,19 +206,28 @@ pub const ENABLED_ROOT_WORKFLOWS: &[&str] = &["software_development"];
 
 /// Builtin workflows temporarily disabled. They stay in the catalog so
 /// existing tasks can resolve their pinned versions, but they are hidden from
-/// workflow listings and reject new task creation.
+/// workflow listings and reject creation through the user-facing entries
+/// (`TaskService::create_task`/`spawn_children` and `TriggerService::create`).
+///
+/// A stage's own `create_child` is internal: it is how `design_consistency_maintenance`
+/// (disabled) starts its `code_summary_group` children (also disabled). That is the
+/// contract, so a workflow may keep declaring children of a disabled workflow; the list
+/// only governs what a person or a dispatcher can start from outside.
 pub const DISABLED_WORKFLOWS: &[&str] = &[
-    // Not a root workflow, and its stages create children of `test_planning`,
-    // `iteration` and `release`, which are themselves disabled: an "enabled" workflow whose
-    // child creation is refused cannot run to the end, so it is disabled with them instead
-    // of staying in the catalog as a workflow that always fails.
+    // A second, older copy of the `software_development` lifecycle. Nothing creates it -
+    // it is not a root workflow and no other stage names it - and its stages create
+    // `test_planning`/`iteration` children, so an "enabled" entry here only offered a
+    // workflow nobody can run to the end. Disabled with the siblings it depends on; it
+    // stays in the catalog so a task pinned to it still resolves.
     "autonomous_software_development",
     "code_summary_group",
     "design_consistency_maintenance",
     "issue_triage",
     "design_change",
     "roadmap",
-    "release",
+    // `release` is NOT disabled: the test verifier creates it as a child through
+    // `task_spawn_children`, which refuses a disabled workflow, so disabling it cut the only
+    // path from a finished test iteration to a release.
     "project_review",
     "requirements_discovery",
     "iteration",

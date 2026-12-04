@@ -9,6 +9,14 @@
    `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`
    用 `sed -n '1,800p' /tmp/interaction.md` 分块读取，再用下一段继续，直到读完。
 
+   工作区或 arche 命令异常（`arche status` 报错、`arche show` 读不到全文、某张图
+   `arche download` 失败）时不要判合格：先写一条可见的失败评论
+   `arche comment add interaction "本轮无法审查：<失败的命令、退出码与输出>"`，再用
+   `task_comment` 记录同样的内容，然后停止本轮；评审门禁只看「本轮新增的 open 评论」，
+   所以不写评论等于把这一轮记成通过。若 `arche comment add` 本身也无法执行，则只写
+   `task_comment`，并在最终 JSON 里写明「本轮无法审查」和失败原因，不要写成本等级提供通过结论。
+   有图读不到时同样不得给出「全部合格」的结论。
+
 审查方式：
 
 - 对每个元素，按 `ui-mockups` 中的 topic 逐张审查。

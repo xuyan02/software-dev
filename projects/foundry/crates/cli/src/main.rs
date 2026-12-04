@@ -63,7 +63,11 @@ enum Command {
         #[arg(long)]
         git_branch: Option<String>,
         /// Id of a published workflow to use for the root task.
-        #[arg(long = "root-workflow", default_value = "project")]
+        ///
+        /// Only an enabled root workflow is accepted (`builtin::ENABLED_ROOT_WORKFLOWS`), and
+        /// `project` - the old default - is neither: the server rejected every create that
+        /// relied on this default with "not an enabled root workflow".
+        #[arg(long = "root-workflow", default_value = "software_development")]
         root_workflow: String,
     },
     /// Permanently delete a project and all data scoped to it.

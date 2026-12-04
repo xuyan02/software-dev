@@ -520,6 +520,24 @@ impl Node for ArchePushNode {
             }));
         }
 
+        if comments_only && ahead {
+            // Nothing was staged in this run, so this run produced no commit - but the branch
+            // is ahead of the remote. That is a commit an earlier run of this task left
+            // behind (a conflict resolution whose verification failed but whose commit was
+            // not undone). Pushing it would report success for a branch nobody verified: the
+            // missing objects would never be noticed, because every later run only sees a
+            // clean worktree.
+            return Ok(json!({
+                "ok": false,
+                "error": "this run staged no changes, but the local branch is ahead of the \
+                          remote: an earlier attempt left a commit that was never verified. \
+                          Reset the branch before uploading again",
+                "branch": status.branch,
+                "local": local,
+                "remote": remote,
+            }));
+        }
+
         match run_arche(ctx, &workspace, "push").await {
             Ok(output) if output.exit_code == Some(0) => Ok(json!({
                 "ok": true,

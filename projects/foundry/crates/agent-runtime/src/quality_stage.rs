@@ -842,7 +842,11 @@ async fn run_graph(
     let mut tool_names = tools.names();
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(
+        model,
+        Arc::clone(&tools),
+        Arc::new(NoSkills),
+    ));
     let mut context = Context::new();
     for (name, value) in [
         ("task_id", request.task_id.clone()),
@@ -878,10 +882,14 @@ async fn run_graph(
         project_id: request.project_id.clone(),
     });
     let agent = Agent::new(agent_id, graph, llm);
-    let output = agent
-        .run(context, Value::Null)
-        .await
-        .map_err(|error| RunError::Graph(error.to_string()))?;
+    let output = match agent.run(context.clone(), Value::Null).await {
+        Ok(output) => output,
+        Err(error) => {
+            let message = error.to_string();
+            report_unrunnable(&tools, &context, &request, &message).await;
+            return Err(RunError::Graph(message));
+        }
+    };
     // Token usage used to stop at the provider response; without a consumer a
     // run's cost was unobservable.
     tracing::info!(
@@ -893,11 +901,51 @@ async fn run_graph(
     );
     let text = output.output.to_string();
     if output.exit.as_str() == FAILED_EXIT {
+        report_unrunnable(&tools, &context, &request, &text).await;
         return Err(RunError::Graph(text));
     }
     Ok(RunResult {
         final_message: Some(text),
     })
+}
+
+/// Make a run that could not finish visible on the task.
+///
+/// The design and review graphs route prepare/snapshot/upload/gate failures to `failed`, and
+/// `run_graph` turned that exit (and any graph error) into a bare `RunError`. agentd only
+/// logs the error for these roles, and `scan_assigned_tasks` skips a task whose stage,
+/// state and timestamp did not change, so one 5xx or one missing remote branch left the task
+/// parked in `review_l2`..`review_l5` (or in a design stage) with no comment, no
+/// `{stage}:failed`, and nothing that would retry it. `run_finalize` already reports its
+/// failures this way.
+async fn report_unrunnable(
+    tools: &ToolRegistry,
+    context: &graph_agent::Context,
+    request: &AgentRunRequest,
+    reason: &str,
+) {
+    let _ = context;
+    let tool_context = graph_agent::ToolContext {
+        run_id: request.task_id.clone(),
+        agent_id: Some(request.agent_id.clone()),
+        task_id: Some(request.task_id.clone()),
+        project_id: request.project_id.clone(),
+    };
+    let task_id = request.task_id.clone();
+    let _ = tool_json(
+        tools,
+        &tool_context,
+        "task_comment",
+        json!({ "task_id": task_id, "body": format!("本轮无法完成：{reason}") }),
+    )
+    .await;
+    let _ = tool_json(
+        tools,
+        &tool_context,
+        "task_operation",
+        json!({ "task_id": task_id, "operation": "failed" }),
+    )
+    .await;
 }
 
 struct PromptNode {

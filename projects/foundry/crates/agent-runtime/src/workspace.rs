@@ -156,10 +156,19 @@ async fn run(
     // limited what the model saw. A build log, `yes`, or `find /` wrote hundreds
     // of megabytes within the default timeout and the agentd process died before
     // it could answer at all. `sandbox.rs` reads the same way.
-    let cap = workspace.max_output_bytes;
+    // Take one byte more than the limit so `truncate_tail` can tell "exactly at
+    // the limit" from "there was more"; with `cap == max_output_bytes` the marker
+    // could never appear and the model read a truncated log as the whole one.
+    let cap = workspace.max_output_bytes.saturating_add(1);
     let collect = async {
-        let stdout = read_capped(stdout_pipe.take(), cap).await;
-        let stderr = read_capped(stderr_pipe.take(), cap).await;
+        // Both pipes are read at once: reading them one after the other deadlocks
+        // as soon as one side fills its 64 KiB pipe buffer while we wait for the
+        // other one to reach EOF (a `cargo test` writes warnings to stderr and
+        // results to stdout), and the command then "times out" while it is fine.
+        let (stdout, stderr) = tokio::join!(
+            read_capped(stdout_pipe.take(), cap),
+            read_capped(stderr_pipe.take(), cap)
+        );
         let status = child.wait().await;
         (stdout, stderr, status)
     };

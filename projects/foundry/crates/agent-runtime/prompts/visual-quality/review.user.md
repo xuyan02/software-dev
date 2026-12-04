@@ -2,8 +2,8 @@
 
 {{review_input}}
 
-工作区：{{input.workspace}}
-任务分支：{{input.branch}}
+工作区：{{workspace}}
+任务分支：{{task_branch}}
 
 要求：
 

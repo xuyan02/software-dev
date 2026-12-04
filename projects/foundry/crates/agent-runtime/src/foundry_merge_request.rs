@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{FoundryClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+use crate::{FoundryClient, FoundryError, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 pub struct MergeRequestTool {
     client: Arc<FoundryClient>,
@@ -68,7 +68,26 @@ impl Tool for MergeRequestTool {
             }
             "merge" => {
                 let merge_request_id = parse_uuid(&arguments, "merge_request_id")?;
-                self.client.merge_merge_request(merge_request_id).await
+                return match self.client.merge_merge_request(merge_request_id).await {
+                    Ok(value) => pretty(value),
+                    // "The merge has to be refreshed or resolved" is a different outcome
+                    // from "the merge failed": the workflow sends `merge:conflict` for the
+                    // first and `merge:failed` for the second. It is read from the status
+                    // (`ServiceError::MergeConflict` answers 409), not from a word in the
+                    // message - the messages are Chinese, so matching "conflict" in the
+                    // text never fired and every comment/approval conflict landed in the
+                    // stage that can only retry the same merge.
+                    Err(FoundryError::Status { status, body }) => Ok(ToolOutput::error(
+                        json!({
+                            "ok": false,
+                            "conflict": status == 409,
+                            "status": status,
+                            "error": body,
+                        })
+                        .to_string(),
+                    )),
+                    Err(error) => Err(ToolError::Failed(error.to_string())),
+                };
             }
             "delete_branch" => {
                 let _project = context.project_id.as_deref().ok_or_else(|| {

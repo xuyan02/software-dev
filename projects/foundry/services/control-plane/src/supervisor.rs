@@ -205,6 +205,7 @@ impl AgentSupervisor {
                 role = %definition.role,
                 "agent start rejected: model API key is not configured"
             );
+            self.running.lock().await.remove(&id);
             return Err(
                 "model API key is not configured in the Foundry config file or environment"
                     .to_string(),

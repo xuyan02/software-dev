@@ -85,6 +85,7 @@ pub struct TaskService {
     repository: Arc<dyn TaskRepository>,
     dispatcher: Arc<dyn TaskDispatcher>,
     workflows: Arc<dyn WorkflowCatalog>,
+    projects: Option<Arc<dyn crate::ProjectRepository>>,
 }
 
 impl TaskService {
@@ -97,7 +98,38 @@ impl TaskService {
             repository,
             dispatcher,
             workflows,
+            projects: None,
         }
+    }
+
+    /// Read the project before creating a task.
+    ///
+    /// `Project::is_archived` guards every write to the project aggregate, and the trigger
+    /// path refuses an archived project (`TriggerService::run`), but the three task creators
+    /// did not look at it: the project's standing triage task, the iteration reconciler and
+    /// `POST /tasks/{id}/children|follow-up` kept creating and dispatching work in an archived
+    /// project, although an archived project is read-only (invariant 8 in
+    /// `docs/domain/model.md`). Without this port the service keeps working as before, so
+    /// callers that have no project repository (unit tests) are unaffected.
+    pub fn with_projects(mut self, projects: Arc<dyn crate::ProjectRepository>) -> Self {
+        self.projects = Some(projects);
+        self
+    }
+
+    async fn ensure_project_writable(&self, project_id: Uuid) -> Result<(), ServiceError> {
+        let Some(projects) = &self.projects else {
+            return Ok(());
+        };
+        let project = projects
+            .get(project_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
+        if project.is_archived() {
+            return Err(ServiceError::Validation(
+                "project is archived; it accepts no new task".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolve the project that owns a task. Tasks never move between projects.
@@ -265,6 +297,7 @@ impl TaskService {
         spec: NewTask,
         actor_id: Uuid,
     ) -> Result<Task, ServiceError> {
+        self.ensure_project_writable(project_id).await?;
         if spec.title.trim().is_empty() {
             return Err(ServiceError::Validation(
                 "task title is required".to_string(),
@@ -347,6 +380,7 @@ impl TaskService {
         dependencies: Vec<Uuid>,
         actor_id: Uuid,
     ) -> Result<Task, ServiceError> {
+        self.ensure_project_writable(project_id).await?;
         if spec.title.trim().is_empty() {
             return Err(ServiceError::Validation(
                 "task title is required".to_string(),
@@ -437,6 +471,7 @@ impl TaskService {
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_project_writable(project_id).await?;
         let parent = self.load(project_id, parent_id).await?;
         let now = OffsetDateTime::now_utc();
         // The batch is one logical unit (`POST /tasks/{id}/children`), so every
@@ -686,19 +721,29 @@ impl TaskService {
         viewer: TaskViewer,
         full: bool,
     ) -> Result<Task, ServiceError> {
+        // A task can pin a `(workflow, version)` pair that no longer resolves: 0063 removed
+        // `design_rework` with its published versions, and a version that was dropped leaves
+        // every other reader of the pair without an answer. Answering that with
+        // `ServiceError::Internal` failed the *whole* project's task list (and the task page)
+        // for as long as those rows existed, which is what the repair migration cannot fix by
+        // itself: setting `state = 'completed'` does not make the pair resolvable. The task is
+        // shown instead: no roles and no operations, so nothing can be sent to it, and the
+        // stage it names is kept as the record says.
         let workflow = self
             .workflows
             .pinned(&WorkflowVersionRef {
                 workflow_id: task.workflow.clone(),
                 version: task.workflow_version,
             })
-            .await?
-            .ok_or_else(|| {
-                ServiceError::Internal(format!(
-                    "workflow {} version {} is not registered",
-                    task.workflow, task.workflow_version
-                ))
-            })?;
+            .await?;
+        if workflow.is_none() {
+            tracing::warn!(
+                task_id = %task.id,
+                workflow = %task.workflow,
+                version = task.workflow_version,
+                "task pins a workflow version that is not registered; showing it without operations"
+            );
+        }
 
         let actor_rows = self.repository.actors(task.id).await?;
         let allowed_operations = if task.state.is_terminal() || task.state == TaskState::Failed {
@@ -716,7 +761,8 @@ impl TaskService {
                 })
                 .unwrap_or_default();
             workflow
-                .stage(stage)
+                .as_ref()
+                .and_then(|workflow| workflow.stage(stage))
                 .map(|stage| {
                     stage
                         .operations
@@ -775,7 +821,10 @@ impl TaskService {
             updated_at: task.updated_at,
             completed_at: task.completed_at,
             dependencies: dependencies.into_iter().map(dependency_view).collect(),
-            role_specs: workflow.roles().to_vec(),
+            role_specs: workflow
+                .as_ref()
+                .map(|workflow| workflow.roles().to_vec())
+                .unwrap_or_default(),
             actors,
             allowed_operations,
             comments,

@@ -853,10 +853,12 @@ export function Editor({ workflow }: { workflow: string }) {
               },
               onConflict: (currentRevision) =>
                 setConflict({ currentRevision }),
-              onFailure: (failure) => {
+              onFailure: (failure, validatedBody) => {
                 if (failure instanceof ApiError && failure.validation) {
                   setValidation(failure.validation);
-                  setValidationBody(JSON.stringify(bodyRef.current));
+                  // The errors are the server's verdict on the body it received
+                  // (`validatedBody`), which may not be what is in the editor now.
+                  setValidationBody(validatedBody);
                   setMessage({
                     kind: 'error',
                     text: '草稿包含无法保存的结构错误。',
@@ -1231,7 +1233,9 @@ export function Editor({ workflow }: { workflow: string }) {
         });
       } else if (failure instanceof ApiError && failure.validation) {
         setValidation(failure.validation);
-        setValidationBody(JSON.stringify(bodyRef.current));
+        // The server validated `bodyAtPublish` (the flushed draft), not the body
+        // that may have been re-queued during the round-trip.
+        setValidationBody(JSON.stringify(bodyAtPublish));
         setMessage({ kind: 'error', text: '校验失败，未发布。' });
         const first = failure.validation.errors[0];
         if (first) locate(first.path);

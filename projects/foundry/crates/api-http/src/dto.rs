@@ -761,6 +761,11 @@ pub struct IssueTransitionForm {
     pub resolution: String,
     #[serde(default)]
     pub duplicate_of: String,
+    /// The pool a `pooled` transition goes into. The domain requires one
+    /// (`IssueTransitionError::NotReady("a pool is required")`), and the form used to offer
+    /// "在池中" without any way to name the pool: every such transition answered 422.
+    #[serde(default)]
+    pub pool: String,
 }
 
 impl IssueTransitionForm {
@@ -774,6 +779,13 @@ impl IssueTransitionForm {
             .map(|value| value.parse::<uuid::Uuid>())
             .transpose()
             .map_err(|_| "重复的目标议题 ID 不是合法 UUID".to_string())?;
+        let pool = match optional_text(&self.pool) {
+            Some(value) => Some(
+                foundry_domain::IssuePool::parse(&value)
+                    .ok_or_else(|| format!("未知的工作池 {value}"))?,
+            ),
+            None => None,
+        };
         Ok(TransitionIssue {
             project_id,
             id,
@@ -782,7 +794,7 @@ impl IssueTransitionForm {
             expected_version: None,
             resolution: optional_text(&self.resolution),
             duplicate_of,
-            pool: None,
+            pool,
         })
     }
 }
@@ -901,6 +913,14 @@ pub struct TaskListQuery {
     pub limit: Option<i64>,
 }
 
+/// The most rows one task list request may ask for.
+///
+/// `limit` used to be passed to `sql ... limit $10` as it arrived: `-1` was a backend
+/// error answered as a 500, and a large value made one request read the whole table (and
+/// build a view per row in `TaskService::list`). Every other page in this API clamps
+/// (`PageQuery::page`); this is the same bound for the task list.
+pub const TASK_LIST_MAX_LIMIT: i64 = 1000;
+
 impl TaskListQuery {
     pub fn into_filter(self) -> Result<TaskFilter, String> {
         let parse = |value: Option<&str>| -> Result<Option<TaskState>, String> {
@@ -921,7 +941,7 @@ impl TaskListQuery {
             parent_id: self.parent_id,
             workflow: None,
             text: self.text,
-            limit: self.limit,
+            limit: self.limit.map(|limit| limit.clamp(1, TASK_LIST_MAX_LIMIT)),
         })
     }
 }

@@ -124,6 +124,15 @@ impl MemoryTasks {
         task_id: Uuid,
         appended: &[(u64, DomainEvent)],
     ) {
+        // The project was deleted while this partition was running (`delete_project`
+        // takes the project and every task of it out of the live store without waiting
+        // for an in-flight partition). Writing the snapshot back would resurrect the
+        // task, its actors, inputs, cursor and events under a project that no longer
+        // exists - an orphan `list(project_id)` returns and `process_pending` keeps
+        // dispatching.
+        if !self.tasks.contains_key(&task_id) {
+            return;
+        }
         // The ids this partition created: a child that is in the snapshot but not in the
         // live store. Their actor rows are this partition's to write; every other task's
         // are not.
@@ -172,14 +181,39 @@ impl MemoryTasks {
         {
             self.inputs.insert(key.clone());
         }
-        if let Some(cursor) = partition.cursors.get(&task_id) {
-            // The cursor only moves forward. A partition that started from an older
-            // snapshot could otherwise write back a smaller sequence than one that
-            // finished before it, and the events in between would be applied again.
-            let entry = self.cursors.entry(task_id).or_insert(*cursor);
-            *entry = (*entry).max(*cursor);
-        }
+        // Every trigger event this store held when the partition was cloned has a lower
+        // sequence number than `snapshot_high`. Events for this task above it were
+        // appended by another writer while the partition was running; the partition did
+        // not apply them, so they have to stay pending. They are moved to the end of the
+        // log after the events this partition produced, which keeps the single cursor a
+        // prefix of what has been applied.
+        let snapshot_high = partition
+            .events
+            .last()
+            .map(|(seq, _)| *seq)
+            .unwrap_or_default();
+        let mut carried = Vec::new();
+        self.events.retain(|(seq, event)| {
+            if *seq > snapshot_high && event.aggregate_id == task_id {
+                carried.push(event.clone());
+                false
+            } else {
+                true
+            }
+        });
         for (_, event) in appended {
+            self.seq += 1;
+            self.events.push((self.seq, event.clone()));
+        }
+        // Append before moving the cursor: the cursor is a live sequence number, and the
+        // snapshot's own number only says where the clone stopped. Writing it back left
+        // every event this partition appended above the cursor, so the next round applied
+        // them a second time - a replayed `OperationReceived` fails against the stage the
+        // task has already moved to, and the task never advances again.
+        if !appended.is_empty() || !carried.is_empty() {
+            self.cursors.insert(task_id, self.seq);
+        }
+        for event in carried {
             self.seq += 1;
             self.events.push((self.seq, event.clone()));
         }

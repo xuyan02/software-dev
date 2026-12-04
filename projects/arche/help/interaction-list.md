@@ -12,7 +12,9 @@ interaction-list
     --note                特殊状态说明
 
   宿主：
-    page、panel 或 dialog。
+    page、panel 或 dialog（这是设计约定，不是检查项：`arche create` 和
+    `arche check interaction` 都不按种类限制普通元素的宿主，list 挂在 tooltip、button 挂在
+    command 下都会被接受；后者还会被记进 command 的 subcommands。放之前自己确认宿主种类）。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

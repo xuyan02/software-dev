@@ -14,6 +14,12 @@
 addr = "127.0.0.1:8080"                  # FOUNDRY_ADDR
 database_url = "postgres://foundry:foundry@localhost:5432/foundry"  # DATABASE_URL
 
+# The three `bootstrap_*` values are read verbatim from both sources: the file
+# value is used as written and the environment variable is not trimmed, so the
+# same value gives the same result either way. (A password file read into
+# FOUNDRY_BOOTSTRAP_PASSWORD keeps its trailing newline; put the passphrase in
+# the variable without one if you do not want it to be part of the secret.)
+#
 # Initial account used to sign in to the first-run setup flow. This is an
 # authorization identity, not a system account.
 bootstrap_handle = "admin"              # FOUNDRY_BOOTSTRAP_HANDLE

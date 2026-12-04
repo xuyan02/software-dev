@@ -26,6 +26,10 @@
     "no_changes": {
       "type": "bool",
       "display_name": "No changes"
+    },
+    "finished": {
+      "type": "int",
+      "display_name": "Finished groups"
     }
   },
   "initial_stage": "dispatch",
@@ -86,17 +90,17 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'code_summary_group' and event.child.state == 'completed' { if event.child.result == 'merged' { merged = merged + 1 } if event.child.result == 'abandoned' { abandoned = abandoned + 1 } }"
+          "action": "if event.child.workflow == 'code_summary_group' and event.child.state == 'completed' {\n  finished = finished + 1\n  if event.child.result == 'merged' { merged = merged + 1 }\n  if event.child.result == 'abandoned' { abandoned = abandoned + 1 }\n}"
         }
       ],
       "transitions": [
         {
-          "on": "abandoned > 0 and merged + abandoned == expected",
+          "on": "abandoned > 0 and finished == expected",
           "action": "result = 'failed'",
           "to": "ended"
         },
         {
-          "on": "expected > 0 and merged == expected",
+          "on": "expected > 0 and finished == expected",
           "to": "structure_survey"
         }
       ]

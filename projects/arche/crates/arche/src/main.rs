@@ -334,6 +334,9 @@ enum Command {
         /// Create the branch at HEAD before switching.
         #[arg(short = 'b')]
         create: bool,
+        /// Discard index and worktree changes instead of refusing the switch.
+        #[arg(long)]
+        force: bool,
     },
     /// Push to the configured remote.
     Push {
@@ -369,16 +372,23 @@ enum Command {
         command: SourceCommand,
     },
     /// Create a design object.
-    #[command(
-        after_help = "Kinds: technical-system, technical-module, technical-layer, \
-technical-namespace, technical-class, technical-struct, technical-enum, technical-interface, \
-technical-mixin, technical-function, technical-method, technical-part, requirement-user, \
-requirement-story, requirement-system, requirement-module, requirement-function. \
-Run `arche help technical` or `arche help requirement` for qnames \
-and fields. All named objects take --name <name>; technical-method is unnamed. Requirement \
-user, story, system, module and function take --display-name. Use --json FILE to pass all \
-fields at once."
-    )]
+    #[command(after_help = "Kinds:\n  \
+technical-*: technical-system, technical-module, technical-layer, technical-namespace, \
+technical-class, technical-struct, technical-enum, technical-interface, technical-mixin, \
+technical-function, technical-method, technical-part\n  \
+requirement-*: requirement-user, requirement-story, requirement-system, requirement-module, \
+requirement-function\n  \
+interaction-*: interaction-system, interaction-flow, interaction-flow-directory, and \
+interaction-<element> for every element kind (page, panel, dialog, button, input, list, \
+table, form, menu, notification, tooltip, command, mode, ... - run \
+`arche help interaction` for the list)\n\
+All named objects take --name <name>; technical-method is unnamed (--prototype). \
+Requirement user, story, system, module and function take --display-name; every interaction \
+element requires --display-name and --position, interaction-system requires \
+--requirement-system, interaction-tooltip requires --anchor, interaction-flow requires \
+--function and --description. Use --json FILE to pass all fields at once. \
+Run `arche help technical`, `arche help requirement` or `arche help interaction` for qnames \
+and fields.")]
     Create {
         /// Object kind, for example technical-system or requirement-user.
         kind: String,
@@ -889,8 +899,12 @@ fn main() -> Result<()> {
                 BranchCommand::Delete { name } => repo.branch_delete(&name)?,
             }
         }
-        Command::Checkout { branch, create } => {
-            Repository::open(".")?.checkout(&branch, create)?;
+        Command::Checkout {
+            branch,
+            create,
+            force,
+        } => {
+            Repository::open(".")?.checkout_with(&branch, create, force)?;
         }
         Command::Push { force } => {
             arche_client::push(&Repository::open(".")?, force)?;
@@ -1335,16 +1349,15 @@ fn main() -> Result<()> {
             text,
         } => {
             let repo = Repository::open(".")?;
-            if let Some(text) = text.as_deref() {
-                search_text(&repo, text)?;
-            } else {
-                for (_, object) in repo.search(query.as_deref(), &kind, has_design)? {
-                    println!(
-                        "{}\t{}",
-                        object_kind_label(&object),
-                        repo.resolve(object.qname())?
-                    );
-                }
+            // `--text` is one more filter, not a mode: applied on its own it used to replace
+            // the query, the kinds and `--has-design`, so the other flags on the command line
+            // had no effect.
+            for (_, object) in repo.search(query.as_deref(), &kind, has_design, text.as_deref())? {
+                println!(
+                    "{}\t{}",
+                    object_kind_label(&object),
+                    repo.resolve(object.qname())?
+                );
             }
         }
         Command::Check {
@@ -1440,7 +1453,10 @@ fn main() -> Result<()> {
             if qnames.is_empty() {
                 repo.reset(hard)?;
             } else {
-                repo.reset_paths(&qnames)?;
+                // `--hard` with qnames restores those paths in the worktree as well; it used
+                // to be accepted and ignored, leaving the caller with a "reset" worktree that
+                // still had the changes.
+                repo.reset_paths(&qnames, hard)?;
             }
         }
         Command::Batch { json } => {
@@ -4569,23 +4585,6 @@ fn apply_batch_function_fields(
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             replace_document_list(repo, qname, field, &values)?;
-        }
-    }
-    Ok(())
-}
-
-fn search_text(repo: &Repository, text: &str) -> Result<()> {
-    for (_, object) in repo.list_objects()? {
-        let haystack = match &object {
-            Object::DocumentText(value) => value.content(),
-            Object::DocumentTopic(value) => value.title(),
-            Object::DocumentCode(value) => value.source(),
-            Object::DocumentMermaid(value) => value.source(),
-            Object::DocumentHtml(value) => value.source(),
-            _ => continue,
-        };
-        if haystack.contains(text) {
-            println!("{}\t{haystack}", repo.resolve(object.qname())?);
         }
     }
     Ok(())
