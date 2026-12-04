@@ -8,6 +8,7 @@
 use crate::tool_shell::quote;
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -1257,25 +1258,20 @@ async fn design_verifier_for(
             }
         }
     }
-    let mut actionable = Vec::new();
-    for issue_id in issues {
-        if issue_is_actionable(tools, context, &issue_id).await? {
-            actionable.push(issue_id);
-        }
-    }
+    let mut batch = issue_batch(tools, context, issues).await?;
     let round_id = design_round_issue(tools, context, task_id, scope.round_role()).await?;
     if completed && checks_passed {
         let resolution = format!("{}已完成、评审通过并合入。", scope.label());
-        for issue_id in &actionable {
-            handoff_issue(
-                tools,
-                context,
-                issue_id,
-                scope.next_pool(),
-                scope.next_title_prefix(),
-                scope.next_description(),
-            )
-            .await?;
+        hand_off_issues(
+            tools,
+            context,
+            &mut batch,
+            scope.next_pool(),
+            scope.next_title_prefix(),
+            scope.next_description(),
+        )
+        .await?;
+        for issue_id in &issue_ids_of(&batch.open) {
             transition_issue(
                 tools,
                 context,
@@ -1299,14 +1295,14 @@ async fn design_verifier_for(
             "本轮 {} 个{}任务全部完成，arche 检查通过，{} 个 Issue 已关闭。",
             designed.len(),
             scope.label(),
-            actionable.len()
+            batch.open.len()
         );
         comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "verify:ready").await?;
         return Ok(evidence);
     }
     let blocked_resolution = format!("{}轮次未完成或 arche 检查失败。", scope.label());
-    for issue_id in &actionable {
+    for issue_id in &issue_ids_of(&batch.open) {
         transition_issue_pool(
             tools,
             context,
@@ -1330,7 +1326,7 @@ async fn design_verifier_for(
         &format!("{}验收", scope.label()),
         &format!(
             "completed={completed}\nchecks_passed={checks_passed}\nissues_returned={}\n{}",
-            actionable.len(),
+            batch.open.len(),
             shell_evidence(&checks),
         ),
     );
@@ -1779,24 +1775,18 @@ async fn development_verifier(
             }
         }
     }
-    let mut actionable = Vec::new();
-    for issue_id in issues {
-        if issue_is_actionable(tools, context, &issue_id).await? {
-            actionable.push(issue_id);
-        }
-    }
-    let issues = actionable;
+    let mut batch = issue_batch(tools, context, issues).await?;
     if verified {
-        for issue_id in &issues {
-            handoff_issue(
-                tools,
-                context,
-                issue_id,
-                "tests",
-                "Test",
-                "对已合入的代码和构建产物执行最终产物验收测试。读取来源 Issue、设计空间、代码提交和验收条件，提交测试报告与证据。",
-            )
-            .await?;
+        hand_off_issues(
+            tools,
+            context,
+            &mut batch,
+            "tests",
+            "Test",
+            "对已合入的代码和构建产物执行最终产物验收测试。读取来源 Issue、设计空间、代码提交和验收条件，提交测试报告与证据。",
+        )
+        .await?;
+        for issue_id in &issue_ids_of(&batch.open) {
             transition_issue(
                 tools,
                 context,
@@ -1810,13 +1800,13 @@ async fn development_verifier(
         let evidence = format!(
             "本轮 {} 个 code_develop 子任务全部完成，{} 个 Issue 已关闭。",
             changes.len(),
-            issues.len()
+            batch.open.len()
         );
         comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "verify:ready").await?;
         return Ok(evidence);
     }
-    for issue_id in &issues {
+    for issue_id in &issue_ids_of(&batch.open) {
         transition_issue_pool(
             tools,
             context,
@@ -2142,30 +2132,23 @@ async fn batch_verifier(
             }
         }
     }
-    let mut actionable = Vec::new();
-    for issue_id in issues {
-        if issue_is_actionable(tools, context, &issue_id).await? {
-            actionable.push(issue_id);
-        }
-    }
+    let mut batch = issue_batch(tools, context, issues).await?;
     if verified {
         if let Some(next_pool) = next_pool {
-            for issue_id in &actionable {
-                handoff_issue(
-                    tools,
-                    context,
-                    issue_id,
-                    next_pool,
-                    next_title_prefix,
-                    next_description,
-                )
-                .await?;
-            }
+            hand_off_issues(
+                tools,
+                context,
+                &mut batch,
+                next_pool,
+                next_title_prefix,
+                next_description,
+            )
+            .await?;
         }
         if release && !tasks.is_empty() {
-            handoff_release(tools, context, task_id, &actionable).await?;
+            handoff_release(tools, context, task_id, &issue_ids_of(&batch.open)).await?;
         }
-        for issue_id in &actionable {
+        for issue_id in &issue_ids_of(&batch.open) {
             transition_issue(
                 tools,
                 context,
@@ -2179,13 +2162,13 @@ async fn batch_verifier(
         let evidence = format!(
             "本轮 {} 个{label}子任务全部完成，{} 个 Issue 已关闭。",
             tasks.len(),
-            actionable.len()
+            batch.open.len()
         );
         comment(tools, context, task_id, &evidence).await?;
         send(tools, context, task_id, "verify:ready").await?;
         return Ok(evidence);
     }
-    for issue_id in &actionable {
+    for issue_id in &issue_ids_of(&batch.open) {
         transition_issue_pool(
             tools,
             context,
@@ -2445,74 +2428,136 @@ async fn transition_issue_pool(
     .map(|_| ())
 }
 
-async fn issue_is_actionable(
-    tools: &ToolRegistry,
-    context: &ToolContext,
-    issue_id: &str,
-) -> Result<bool, RunError> {
-    let issue = tool_json(tools, context, "issue_get", json!({ "issue_id": issue_id })).await?;
-    Ok(!matches!(
-        issue.get("status").and_then(Value::as_str),
-        Some("closed" | "resolved" | "rejected" | "duplicate")
-    ))
+/// The Issues a verifier round works on, read from one project listing.
+///
+/// Both questions a verifier asks about a source Issue - is it still open, and has it already
+/// been handed to this pool - are answered by the listing: `handoff:<pool>:<issue>` is the
+/// idempotency label. The verifiers used to ask them per Issue with an `issue_get` plus a
+/// second `issue_get` of the same Issue inside `handoff_issue`, and every `handoff_issue` read
+/// a fresh project listing (which takes no filters at all). That is one full listing per Issue
+/// on a path that runs on every worker poll and every `dispatch -> verify` retry.
+struct IssueBatch {
+    /// The Issues that still need work, in the order they were named.
+    open: Vec<Value>,
+    /// Labels an open Issue already carries, so each pool is handed an Issue once.
+    taken: HashSet<String>,
 }
 
-async fn handoff_issue(
+fn issue_key(issue: &Value) -> Option<&str> {
+    issue.get("id").and_then(Value::as_str)
+}
+
+fn issue_ids_of(issues: &[Value]) -> Vec<String> {
+    issues
+        .iter()
+        .filter_map(issue_key)
+        .map(str::to_string)
+        .collect()
+}
+
+fn issue_is_open(issue: &Value) -> bool {
+    !matches!(
+        issue.get("status").and_then(Value::as_str),
+        Some("closed" | "resolved" | "rejected" | "duplicate")
+    )
+}
+
+/// A handoff Issue that is not finished still stands for its source Issue. `resolved` is
+/// different here from a source Issue: the round that resolved it closes it in the same call,
+/// so a `resolved` handoff is the record of a round that is ending, not an invitation to start
+/// a second one.
+fn handoff_is_active(issue: &Value) -> bool {
+    !matches!(
+        issue.get("status").and_then(Value::as_str),
+        Some("closed" | "rejected" | "duplicate")
+    )
+}
+
+fn active_handoff_labels(issues: &[Value]) -> HashSet<String> {
+    issues
+        .iter()
+        .filter(|issue| handoff_is_active(issue))
+        .flat_map(issue_labels)
+        .filter(|label| label.starts_with("handoff:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn issue_labels(issue: &Value) -> impl Iterator<Item = &str> {
+    issue
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+async fn issue_batch(
     tools: &ToolRegistry,
     context: &ToolContext,
-    source_issue_id: &str,
+    issue_ids: Vec<String>,
+) -> Result<IssueBatch, RunError> {
+    if issue_ids.is_empty() {
+        return Ok(IssueBatch {
+            open: Vec::new(),
+            taken: HashSet::new(),
+        });
+    }
+    let listed = tool_json(tools, context, "issue_list", json!({})).await?;
+    let listed = listed.as_array().cloned().unwrap_or_default();
+    let taken = active_handoff_labels(&listed);
+    let mut open = Vec::new();
+    for issue_id in issue_ids {
+        let issue = match listed
+            .iter()
+            .find(|issue| issue_key(issue) == Some(issue_id.as_str()))
+        {
+            Some(issue) => issue.clone(),
+            // An Issue the listing does not name - created after it, or outside the page it
+            // answered - is read on its own rather than assumed open or gone.
+            None => tool_json(tools, context, "issue_get", json!({ "issue_id": issue_id })).await?,
+        };
+        if issue_is_open(&issue) {
+            open.push(issue);
+        }
+    }
+    Ok(IssueBatch { open, taken })
+}
+
+/// Create one handoff Issue per source Issue and pool, remembering the labels it created so a
+/// second call in the same round cannot hand the same Issue to the same pool twice.
+async fn hand_off_issues(
+    tools: &ToolRegistry,
+    context: &ToolContext,
+    batch: &mut IssueBatch,
     next_pool: &str,
     title_prefix: &str,
     description: &str,
 ) -> Result<(), RunError> {
-    let label = format!("handoff:{next_pool}:{source_issue_id}");
-    let issues = tool_json(tools, context, "issue_list", json!({})).await?;
-    if has_active_handoff(&issues, &label) {
-        return Ok(());
+    for issue in &batch.open {
+        let Some(source_issue_id) = issue_key(issue) else {
+            continue;
+        };
+        let label = format!("handoff:{next_pool}:{source_issue_id}");
+        if !batch.taken.insert(label.clone()) {
+            continue;
+        }
+        let title = issue_title(issue);
+        tool_json(
+            tools,
+            context,
+            "issue_create",
+            json!({
+                "kind": "task_request",
+                "title": format!("{title_prefix}: {title}"),
+                "description": format!("{description}\n\n来源 Issue: {source_issue_id}"),
+                "labels": ["handoff", label],
+                "pool": next_pool,
+            }),
+        )
+        .await?;
     }
-    let source = tool_json(
-        tools,
-        context,
-        "issue_get",
-        json!({ "issue_id": source_issue_id }),
-    )
-    .await?;
-    let title = issue_title(&source);
-    tool_json(
-        tools,
-        context,
-        "issue_create",
-        json!({
-            "kind": "task_request",
-            "title": format!("{title_prefix}: {title}"),
-            "description": format!("{description}\n\n来源 Issue: {source_issue_id}"),
-            "labels": ["handoff", label],
-            "pool": next_pool,
-        }),
-    )
-    .await?;
     Ok(())
-}
-
-fn has_active_handoff(issues: &Value, label: &str) -> bool {
-    issues.as_array().is_some_and(|issues| {
-        issues.iter().any(|issue| {
-            let labeled = issue
-                .get("labels")
-                .and_then(Value::as_array)
-                .is_some_and(|labels| {
-                    labels
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|value| value == label)
-                });
-            let active = !matches!(
-                issue.get("status").and_then(Value::as_str),
-                Some("closed" | "rejected" | "duplicate")
-            );
-            labeled && active
-        })
-    })
 }
 
 async fn handoff_release(
@@ -2970,15 +3015,29 @@ mod tests {
     fn detects_an_active_handoff_and_allows_a_new_round_after_it_closes() {
         let label = "handoff:design:issue-1";
         let active = json!([{
+            "id": "handoff-1",
             "status": "pooled",
             "labels": ["handoff", label]
         }]);
-        assert!(has_active_handoff(&active, label));
+        assert!(active_handoff_labels(active.as_array().unwrap()).contains(label));
         let closed = json!([{
+            "id": "handoff-1",
             "status": "closed",
             "labels": ["handoff", label]
         }]);
-        assert!(!has_active_handoff(&closed, label));
+        assert!(!active_handoff_labels(closed.as_array().unwrap()).contains(label));
+    }
+
+    #[test]
+    fn an_issue_the_round_finished_needs_no_handoff() {
+        let issue = |status: &str| json!({ "id": "issue-1", "status": status });
+        assert!(issue_is_open(&issue("pooled")));
+        assert!(issue_is_open(&issue("open")));
+        // `resolved` is what the verifier itself writes when it closes the round out; the
+        // same Issue must not be handed on again.
+        for finished in ["resolved", "closed", "rejected", "duplicate"] {
+            assert!(!issue_is_open(&issue(finished)), "{finished}");
+        }
     }
 
     #[test]

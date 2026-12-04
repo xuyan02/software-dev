@@ -371,6 +371,54 @@ impl PostgresTaskDispatcher {
             woken: Mutex::new(HashSet::new()),
         }
     }
+
+    /// The workflow reference a task is pinned to, read on its own connection.
+    ///
+    /// `process` needs the definition before it opens the transaction: resolving it
+    /// through [`WorkflowCatalog::pinned`] on a cache miss is a query of its own, and
+    /// running that inside the transaction would hold the task row (and the cursor row)
+    /// while asking the pool for a second connection.
+    async fn pinned_reference(
+        &self,
+        task_id: Uuid,
+    ) -> Result<(WorkflowId, u32), TaskDispatchError> {
+        let row: Option<(String, i64)> =
+            sqlx::query_as("select workflow, workflow_version from tasks where id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        match row {
+            Some((workflow, version)) => {
+                let version = u32::try_from(version).map_err(|_| {
+                    TaskDispatchError::Rejected(format!(
+                        "task {task_id} names workflow version {version}, which cannot be pinned"
+                    ))
+                })?;
+                Ok((WorkflowId::new(workflow), version))
+            }
+            None => Err(TaskDispatchError::NotFound(task_id)),
+        }
+    }
+
+    async fn pinned_workflow(
+        &self,
+        workflow: &WorkflowId,
+        version: u32,
+    ) -> Result<Arc<dyn TaskWorkflow>, TaskDispatchError> {
+        self.workflows
+            .pinned(&foundry_domain::WorkflowVersionRef {
+                workflow_id: workflow.clone(),
+                version,
+            })
+            .await
+            .map_err(TaskDispatchError::from)?
+            .ok_or_else(|| {
+                TaskDispatchError::Rejected(format!(
+                    "workflow {workflow} version {version} is not registered"
+                ))
+            })
+    }
 }
 
 #[async_trait]
@@ -380,6 +428,8 @@ impl TaskDispatcher for PostgresTaskDispatcher {
         task_id: Uuid,
         command: Option<TaskCommand>,
     ) -> Result<(), TaskDispatchError> {
+        let (mut pinned_id, mut pinned_version) = self.pinned_reference(task_id).await?;
+        let mut workflow = self.pinned_workflow(&pinned_id, pinned_version).await?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let mut last_seq = lock_cursor(&mut tx, task_id).await?;
         let mut aggregate = match load_aggregate(&mut tx, task_id).await {
@@ -418,20 +468,16 @@ impl TaskDispatcher for PostgresTaskDispatcher {
             for (seq, kind, payload, _occurred_at) in rows {
                 let kind: DomainEventKind = parse_enum(&kind).map_err(TaskDispatchError::from)?;
                 let event = TaskEvent::from_parts(kind, &payload).map_err(task_error)?;
-                let workflow = self
-                    .workflows
-                    .pinned(&foundry_domain::WorkflowVersionRef {
-                        workflow_id: aggregate.task.workflow.clone(),
-                        version: aggregate.task.workflow_version,
-                    })
-                    .await
-                    .map_err(TaskDispatchError::from)?
-                    .ok_or_else(|| {
-                        TaskDispatchError::Rejected(format!(
-                            "workflow {} version {} is not registered",
-                            aggregate.task.workflow, aggregate.task.workflow_version
-                        ))
-                    })?;
+                // The row read before the transaction named the definition; a task's pinned
+                // version does not move, so this only re-resolves if the row changed between
+                // that read and the locked load.
+                if pinned_id != aggregate.task.workflow
+                    || pinned_version != aggregate.task.workflow_version
+                {
+                    pinned_id = aggregate.task.workflow.clone();
+                    pinned_version = aggregate.task.workflow_version;
+                    workflow = self.pinned_workflow(&pinned_id, pinned_version).await?;
+                }
 
                 let TaskAggregate {
                     task,

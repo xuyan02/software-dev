@@ -1271,17 +1271,124 @@ fn release_flow_returns_to_candidate_until_healthy() {
     state = aggregate_of(operation(&workflow, state, "verified", verifier));
     state = aggregate_of(operation(&workflow, state, "approved", approver));
     state = aggregate_of(operation(&workflow, state, "deployed", deployer));
-    state = aggregate_of(operation(&workflow, state, "unhealthy", observer));
-    assert_eq!(state.task.stage.as_deref(), Some("candidate"));
-
-    state = aggregate_of(operation(&workflow, state, "completed", release_manager));
-    state = aggregate_of(operation(&workflow, state, "verified", verifier));
-    state = aggregate_of(operation(&workflow, state, "approved", approver));
-    state = aggregate_of(operation(&workflow, state, "deployed", deployer));
     let completed = operation(&workflow, state, "healthy", observer);
     assert_eq!(completed.task.state, TaskState::Completed);
     assert_eq!(completed.task.stage.as_deref(), Some("observation"));
     assert_eq!(completed.task.result.as_deref(), Some("released"));
+}
+
+#[test]
+fn release_stops_retrying_after_the_round_budget() {
+    let workflow = builtin("release");
+    let leaf = task("release", TaskState::Pending, None);
+    let task_id = leaf.id;
+    let release_manager = Uuid::now_v7();
+    let verifier = Uuid::now_v7();
+    let approver = Uuid::now_v7();
+    let deployer = Uuid::now_v7();
+    let observer = Uuid::now_v7();
+    let mut state = aggregate(
+        leaf,
+        vec![
+            actor(task_id, "release_manager", release_manager, false),
+            actor(task_id, "verifier", verifier, false),
+            actor(task_id, "approver", approver, false),
+            actor(task_id, "deployer", deployer, false),
+            actor(task_id, "observer", observer, false),
+        ],
+        vec![],
+        vec![],
+    );
+
+    // Two rounds that fail in verification return to the candidate stage; the third one
+    // exhausts the budget the definition declares for itself, so the task fails instead of
+    // circling `candidate → verification → approval → deployment → observation` forever.
+    state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+    for _ in 0..2 {
+        state = aggregate_of(operation(&workflow, state, "started", release_manager));
+        state = aggregate_of(operation(&workflow, state, "completed", release_manager));
+        state = aggregate_of(operation(&workflow, state, "verification_failed", verifier));
+        assert_eq!(state.task.stage.as_deref(), Some("candidate"));
+    }
+
+    state = aggregate_of(operation(&workflow, state, "started", release_manager));
+    state = aggregate_of(operation(&workflow, state, "completed", release_manager));
+    let exhausted = operation(&workflow, state, "verification_failed", verifier);
+    assert_eq!(exhausted.task.state, TaskState::Failed);
+    assert_eq!(exhausted.task.stage.as_deref(), Some("failed"));
+}
+
+#[test]
+fn integration_test_reports_the_levels_that_failed() {
+    let workflow = builtin("integration_test");
+    let leaf = task("integration_test", TaskState::Pending, None);
+    let task_id = leaf.id;
+    let l2 = Uuid::now_v7();
+    let l3 = Uuid::now_v7();
+    let l4 = Uuid::now_v7();
+    let l5 = Uuid::now_v7();
+    let finalizer = Uuid::now_v7();
+    let mut state = aggregate(
+        leaf,
+        vec![
+            actor(task_id, "test_l2", l2, false),
+            actor(task_id, "test_l3", l3, false),
+            actor(task_id, "test_l4", l4, false),
+            actor(task_id, "test_l5", l5, false),
+            actor(task_id, "finalizer", finalizer, false),
+        ],
+        vec![],
+        vec![],
+    );
+
+    // A level that failed is remembered past its own stage: the task var survives the stage
+    // change that throws the stage-local `decision` away, so `finalize` can report it.
+    state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+    state = aggregate_of(operation(&workflow, state, "failed", l2));
+    state = aggregate_of(operation(&workflow, state, "passed", l3));
+    state = aggregate_of(operation(&workflow, state, "failed", l4));
+    state = aggregate_of(operation(&workflow, state, "passed", l5));
+    let completed = operation(&workflow, state, "done", finalizer);
+    assert_eq!(completed.task.state, TaskState::Failed);
+    assert_eq!(completed.task.stage.as_deref(), Some("failed"));
+}
+
+#[test]
+fn integration_test_completes_when_every_level_passed() {
+    let workflow = builtin("integration_test");
+    let leaf = task("integration_test", TaskState::Pending, None);
+    let task_id = leaf.id;
+    let l2 = Uuid::now_v7();
+    let l3 = Uuid::now_v7();
+    let l4 = Uuid::now_v7();
+    let l5 = Uuid::now_v7();
+    let finalizer = Uuid::now_v7();
+    let mut state = aggregate(
+        leaf,
+        vec![
+            actor(task_id, "test_l2", l2, false),
+            actor(task_id, "test_l3", l3, false),
+            actor(task_id, "test_l4", l4, false),
+            actor(task_id, "test_l5", l5, false),
+            actor(task_id, "finalizer", finalizer, false),
+        ],
+        vec![],
+        vec![],
+    );
+
+    state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+    for (level, actor_id) in [
+        ("test_l2", l2),
+        ("test_l3", l3),
+        ("test_l4", l4),
+        ("test_l5", l5),
+    ] {
+        assert_eq!(state.task.stage.as_deref(), Some(level));
+        state = aggregate_of(operation(&workflow, state, "passed", actor_id));
+    }
+    let completed = operation(&workflow, state, "done", finalizer);
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(completed.task.result.as_deref(), Some("completed"));
 }
 
 #[test]
@@ -1446,6 +1553,29 @@ fn project_treats_an_abandoned_child_as_a_failed_stage() {
     // `abandon` completes the child with `result = 'abandoned'`, which is neither "approved"
     // nor one of the failure results the handlers used to list: `outcome` stayed empty and the
     // task sat in its stage with no transition left to take.
+    let (_, mutation) = child_changed(
+        &workflow,
+        aggregate(root, vec![], vec![], vec![]),
+        Uuid::now_v7(),
+        "goal_clarification",
+        "abandoned",
+    );
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(mutation.task.result.as_deref(), Some("failed"));
+}
+
+#[test]
+fn autonomous_treats_an_abandoned_child_as_a_failed_stage() {
+    let workflow = builtin("autonomous_software_development");
+    let root = task(
+        "autonomous_software_development",
+        TaskState::InProgress,
+        Some("goal"),
+    );
+    // Same shape as the `project` flow: `abandon` completes the child with
+    // `result = 'abandoned'`, which none of the per-stage result lists name, so each handler
+    // has to treat a completed child it does not recognise as a failed round instead of
+    // leaving `outcome` empty and the task parked in its stage.
     let (_, mutation) = child_changed(
         &workflow,
         aggregate(root, vec![], vec![], vec![]),

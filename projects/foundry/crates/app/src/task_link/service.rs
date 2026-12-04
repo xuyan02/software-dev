@@ -11,8 +11,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    AccountRepository, EventSink, ProjectRepository, RepoError, ServiceError, TaskLinkRepository,
-    TaskRepository,
+    AccountRepository, EventSink, IssueRepository, ProjectRepository, RepoError, ServiceError,
+    TaskLinkRepository, TaskRepository,
 };
 
 #[derive(Debug, Clone)]
@@ -46,20 +46,22 @@ pub struct LinkedTaskView {
     pub active: bool,
 }
 
-pub struct TaskLinkService<R, A, T, P, E> {
+pub struct TaskLinkService<R, A, T, P, I, E> {
     links: Arc<R>,
     accounts: Arc<A>,
     tasks: Arc<T>,
     projects: Arc<P>,
+    issues: Arc<I>,
     events: Arc<E>,
 }
 
-impl<R, A, T, P, E> TaskLinkService<R, A, T, P, E>
+impl<R, A, T, P, I, E> TaskLinkService<R, A, T, P, I, E>
 where
     R: TaskLinkRepository,
     A: AccountRepository,
     T: TaskRepository,
     P: ProjectRepository,
+    I: IssueRepository,
     E: EventSink,
 {
     pub fn new(
@@ -67,6 +69,7 @@ where
         accounts: Arc<A>,
         tasks: Arc<T>,
         projects: Arc<P>,
+        issues: Arc<I>,
         events: Arc<E>,
     ) -> Self {
         Self {
@@ -74,6 +77,7 @@ where
             accounts,
             tasks,
             projects,
+            issues,
             events,
         }
     }
@@ -112,6 +116,29 @@ where
                     .collect::<Vec<_>>()
                     .join("; "),
             ));
+        }
+        // The target is request input, so the project it belongs to has to be checked here:
+        // making a link active retires the Issue's previous handler, and a target in another
+        // project used to retire that project's handler while the link itself stayed invisible
+        // to `linked_issue_tasks` (which filters by project).
+        if link.kind == TaskLinkKind::Issue
+            && let Some(target_id) = link.target_id
+        {
+            let issue = self.issues.get(target_id).await?;
+            match issue {
+                Some(issue) if issue.project_id == task.project_id => {}
+                Some(_) => {
+                    return Err(ServiceError::Validation(
+                        "the linked Issue belongs to another project".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(ServiceError::NotFound {
+                        kind: "issue",
+                        id: target_id,
+                    });
+                }
+            }
         }
         if link.active && link.kind == TaskLinkKind::Issue && link.target_id.is_some() {
             // Retiring the previous handler and inserting the new one has to be
@@ -299,12 +326,13 @@ pub trait TaskLinkUseCases: Send + Sync {
 }
 
 #[async_trait]
-impl<R, A, T, P, E> TaskLinkUseCases for TaskLinkService<R, A, T, P, E>
+impl<R, A, T, P, I, E> TaskLinkUseCases for TaskLinkService<R, A, T, P, I, E>
 where
     R: TaskLinkRepository,
     A: AccountRepository,
     T: TaskRepository,
     P: ProjectRepository,
+    I: IssueRepository,
     E: EventSink,
 {
     async fn list(&self, actor: Actor, task_id: Uuid) -> Result<Vec<TaskLink>, ServiceError> {

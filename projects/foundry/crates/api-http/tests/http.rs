@@ -199,6 +199,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         Arc::clone(&store),
         Arc::clone(&store),
         Arc::clone(&store),
+        Arc::clone(&store),
         Arc::clone(&events),
     ));
     let merge_requests = Arc::new(MergeRequestService::new(
@@ -1778,6 +1779,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         Arc::clone(&events),
     ));
     let task_links: Arc<dyn TaskLinkUseCases> = Arc::new(TaskLinkService::new(
+        Arc::clone(&store),
         Arc::clone(&store),
         Arc::clone(&store),
         Arc::clone(&store),
@@ -3439,6 +3441,103 @@ async fn task_links_round_trip_over_http() {
     )
     .await;
     assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_issue_link_must_name_an_issue_of_the_same_project() {
+    let harness = harness().await;
+    let tasks = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            "/api/v1/tasks",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    let task_id = tasks[0]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/v1/tasks/{task_id}/links");
+
+    let own_issue = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({ "title": "Handled here", "description": "same project" }),
+        ),
+    )
+    .await;
+    let own_issue_id = own_issue["id"].as_str().unwrap().to_string();
+
+    let other_project = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/projects",
+            Some(&harness.admin_token),
+            None,
+            json!({ "git_repository": "git@example.com:test/other.git", "name": "Other", "root_workflow_id": "software_development" }),
+        ),
+    )
+    .await;
+    let other_project_id = other_project["id"].as_str().unwrap().to_string();
+    let foreign_issue = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&other_project_id),
+            json!({ "title": "Handled there", "description": "another project" }),
+        ),
+    )
+    .await;
+    let foreign_issue_id = foreign_issue["id"].as_str().unwrap().to_string();
+
+    // Making a link active retires the Issue's current handler, so a target in another project
+    // would have retired that project's handler while staying invisible to this one.
+    let (status, _, body) = send(
+        &harness.router,
+        workflow_request(
+            "POST",
+            &base,
+            &harness.admin_token,
+            None,
+            json!({
+                "kind": "issue",
+                "target_id": foreign_issue_id,
+                "title": "Foreign issue",
+                "relation": "references",
+                "active": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // The same link against an Issue of this project still works.
+    let created = body_json(
+        &harness.router,
+        workflow_request(
+            "POST",
+            &base,
+            &harness.admin_token,
+            None,
+            json!({
+                "kind": "issue",
+                "target_id": own_issue_id,
+                "title": "Own issue",
+                "relation": "references",
+                "active": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(created["target_id"], own_issue_id);
 }
 
 #[tokio::test]

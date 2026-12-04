@@ -7,6 +7,9 @@
     {"name": "deployer", "kind": "agent", "assignment": "release"},
     {"name": "observer", "kind": "agent", "assignment": "release"}
   ],
+  "vars": {
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be released", "reset_on_retry": true}
+  },
   "initial_stage": "candidate",
   "stages": [
     {
@@ -54,10 +57,11 @@
           "display_name": "Verification failed",
           "description": "The release candidate failed verification; return to the candidate stage.",
           "roles": ["verifier"],
-          "action": "outcome = 'failed'"
+          "action": "outcome = 'failed'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'verified'", "to": "approval"},
         {"on": "outcome == 'failed'", "to": "candidate"}
       ]
@@ -81,10 +85,11 @@
           "display_name": "Reject",
           "description": "Reject the release; return to the candidate stage.",
           "roles": ["approver"],
-          "action": "decision = 'rejected'"
+          "action": "decision = 'rejected'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "decision == 'approved'", "to": "deployment"},
         {"on": "decision == 'rejected'", "to": "candidate"}
       ]
@@ -108,10 +113,11 @@
           "display_name": "Deployment failed",
           "description": "Deployment failed; return to the candidate stage.",
           "roles": ["deployer"],
-          "action": "outcome = 'failed'"
+          "action": "outcome = 'failed'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'deployed'", "to": "observation"},
         {"on": "outcome == 'failed'", "to": "candidate"}
       ]
@@ -135,13 +141,19 @@
           "display_name": "Unhealthy",
           "description": "The release is unhealthy; return to the candidate stage.",
           "roles": ["observer"],
-          "action": "outcome = 'unhealthy'"
+          "action": "outcome = 'unhealthy'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'healthy'", "action": "result = 'released'", "to": "ended"},
         {"on": "outcome == 'unhealthy'", "to": "candidate"}
       ]
+    },
+    {
+      "name": "failed",
+      "active_roles": [],
+      "retry_to": "candidate"
     }
   ]
 }

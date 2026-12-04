@@ -147,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&store),
         Arc::clone(&store),
+        Arc::clone(&store),
         Arc::clone(&events),
     ));
     let auth = Arc::new(AuthService::new(
