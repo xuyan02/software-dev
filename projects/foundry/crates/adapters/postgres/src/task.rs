@@ -113,6 +113,22 @@ impl TaskRepository for PostgresStore {
         row.map(row_to_task).transpose()
     }
 
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<TaskDAO>, RepoError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<TaskRow> = sqlx::query_as(
+            "select id, project_id, parent_id, workflow, workflow_version, title, description, \
+             state, stage, result, stage_variables, task_variables, input, created_at, updated_at, completed_at \
+             from tasks where id = any($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter().map(row_to_task).collect()
+    }
+
     async fn list(
         &self,
         project_id: Uuid,
@@ -271,6 +287,46 @@ impl TaskRepository for PostgresStore {
                 },
             )
             .collect())
+    }
+
+    async fn actors_many(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskActorRow>>, RepoError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        // One query for the page: the list view used to run this join once per task, which is
+        // `limit` round trips for a page that already came back as one.
+        let rows: Vec<(Uuid, String, Uuid, String, Option<Uuid>, bool, Option<String>)> =
+            sqlx::query_as(
+                "select a.task_id, a.role_key, a.account_id, acc.display_name, \
+                        (select d.id from agent_definitions d where d.account_id = a.account_id limit 1), \
+                        a.active, a.work \
+                 from task_actors a join accounts acc on acc.id = a.account_id \
+                 where a.task_id = any($1) \
+                 order by a.task_id, a.active desc, a.role_key, acc.display_name",
+            )
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?;
+        // Every requested id gets an entry, empty when the task has no actors yet: the caller
+        // reads "present but empty" as answered, and "absent" as "ask again".
+        let mut grouped: std::collections::HashMap<Uuid, Vec<TaskActorRow>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        for (task_id, role_key, account_id, display_name, agent_definition_id, active, work) in rows
+        {
+            grouped.entry(task_id).or_default().push(TaskActorRow {
+                role_key: foundry_domain::RoleKey::new(role_key),
+                account_id,
+                display_name,
+                agent_definition_id,
+                active,
+                work,
+            });
+        }
+        Ok(grouped)
     }
 
     async fn comments(

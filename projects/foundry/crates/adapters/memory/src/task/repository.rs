@@ -40,6 +40,16 @@ impl TaskRepository for InMemoryStore {
             .cloned())
     }
 
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<TaskDAO>, RepoError> {
+        // One read lock for the whole batch: the ids come from a single list query, so the
+        // alternative - a lock per id - paid for the same map lookup N times.
+        let state = self.tasks.read().expect("lock poisoned");
+        Ok(ids
+            .iter()
+            .filter_map(|id| state.tasks.get(id).cloned())
+            .collect())
+    }
+
     async fn list(
         &self,
         project_id: Uuid,
@@ -155,6 +165,45 @@ impl TaskRepository for InMemoryStore {
                 .then_with(|| left.display_name.cmp(&right.display_name))
         });
         Ok(rows)
+    }
+
+    async fn actors_many(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskActorRow>>, RepoError> {
+        // One read lock for the whole page: `actors` per row took two locks per task and
+        // rebuilt the same sorted vector for every task that shares its actors' role keys.
+        let state = self.tasks.read().expect("lock poisoned");
+        let accounts = self.accounts.read().expect("lock poisoned");
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for task_id in ids {
+            let mut rows: Vec<TaskActorRow> = state
+                .actors
+                .get(task_id)
+                .into_iter()
+                .flatten()
+                .map(|actor| TaskActorRow {
+                    role_key: actor.role_key.clone(),
+                    account_id: actor.account_id,
+                    display_name: accounts
+                        .get(&actor.account_id)
+                        .map(|account| account.display_name.clone())
+                        .unwrap_or_default(),
+                    agent_definition_id: None,
+                    active: actor.active,
+                    work: actor.work.clone(),
+                })
+                .collect();
+            rows.sort_by(|left, right| {
+                right
+                    .active
+                    .cmp(&left.active)
+                    .then_with(|| left.role_key.cmp(&right.role_key))
+                    .then_with(|| left.display_name.cmp(&right.display_name))
+            });
+            grouped.insert(*task_id, rows);
+        }
+        Ok(grouped)
     }
 
     async fn comments(

@@ -973,3 +973,76 @@ async fn a_page_of_comments_is_taken_from_that_task_rows_only() {
         assert_eq!(state.comments[&other.id].len(), 1);
     }
 }
+
+/// `TaskRepository::actors_many` answers a whole page and agrees with `actors`.
+///
+/// The task list shows one row per task and each row shows its actors. Asking `actors` per row
+/// made a page of `limit` tasks cost `limit` reads; the batched method is what the list uses now,
+/// so it has to return exactly what the single-task read returns for the same task.
+#[tokio::test]
+async fn a_page_of_actors_is_answered_for_the_whole_page_at_once() {
+    let store = Arc::new(InMemoryStore::new());
+    store.seed_builtin_workflows().unwrap();
+    let project_id = Uuid::now_v7();
+    let first = running_task(project_id, None, "development_iteration", "working");
+    let second = running_task(project_id, None, "development_iteration", "working");
+    {
+        let mut state = store.tasks.write().expect("lock poisoned");
+        state.insert(&first, &[], &[]).unwrap();
+        state.insert(&second, &[], &[]).unwrap();
+    }
+    let account = foundry_domain::Account::new(
+        "owner",
+        "Owner",
+        foundry_domain::AccountKind::Agent,
+        foundry_domain::AccountRole::Member,
+        None,
+        None,
+    )
+    .unwrap();
+    foundry_app::AccountRepository::insert(&*store, &account)
+        .await
+        .unwrap();
+    {
+        let mut state = store.tasks.write().expect("lock poisoned");
+        state
+            .insert_actors(&[foundry_domain::TaskActorDAO {
+                task_id: first.id,
+                role_key: foundry_domain::RoleKey::new("driving"),
+                account_id: account.id,
+                active: true,
+                work: None,
+            }])
+            .unwrap();
+    }
+
+    let ids = [first.id, second.id, Uuid::now_v7()];
+    let grouped = TaskRepository::actors_many(&*store, &ids).await.unwrap();
+    assert_eq!(grouped.len(), ids.len(), "every requested id is answered");
+    // `TaskActorRow` is not `PartialEq`: compare the projection the list view reads.
+    let projection = |rows: &[foundry_app::TaskActorRow]| {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.role_key.as_str().to_string(),
+                    row.account_id,
+                    row.display_name.clone(),
+                    row.agent_definition_id,
+                    row.active,
+                    row.work.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for id in [first.id, second.id] {
+        assert_eq!(
+            grouped.get(&id).map(|rows| projection(rows)),
+            Some(projection(
+                &TaskRepository::actors(&*store, id).await.unwrap()
+            )),
+            "the batched read agrees with the single-task read"
+        );
+    }
+    assert_eq!(grouped.get(&first.id).map(Vec::len), Some(1));
+    assert_eq!(grouped.get(&second.id).map(Vec::len), Some(0));
+}

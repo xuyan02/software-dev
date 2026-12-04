@@ -21,6 +21,23 @@ pub trait TaskRepository: Send + Sync {
 
     async fn get(&self, id: Uuid) -> Result<Option<TaskDAO>, RepoError>;
 
+    /// Fetch every task named in `ids` that still exists.
+    ///
+    /// Callers assemble a list view from a set of ids (`TaskLinkRepository::list_by_target`
+    /// answers the ids of an Issue's handling tasks): asking `get` once per id made the cost of
+    /// one request the number of links an Issue accumulated, not the number of rows it shows.
+    /// The default implementation is that loop, so an adapter that cannot batch keeps working;
+    /// the shipped adapters answer in one round trip.
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<TaskDAO>, RepoError> {
+        let mut tasks = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(task) = self.get(*id).await? {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
     async fn list(
         &self,
         project_id: Uuid,
@@ -30,6 +47,23 @@ pub trait TaskRepository: Send + Sync {
     async fn dependencies(&self, task_id: Uuid) -> Result<Vec<TaskDependencyRow>, RepoError>;
 
     async fn actors(&self, task_id: Uuid) -> Result<Vec<TaskActorRow>, RepoError>;
+
+    /// Every task's actors, grouped by task id.
+    ///
+    /// The task list assembles one row per task and each row shows its actors: asking `actors`
+    /// once per row made a page of `limit` tasks cost `limit` queries (the Postgres list view
+    /// defaults to 100). The default implementation is that loop; the shipped adapters answer
+    /// the whole page in one query.
+    async fn actors_many(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskActorRow>>, RepoError> {
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            grouped.insert(*id, self.actors(*id).await?);
+        }
+        Ok(grouped)
+    }
 
     async fn comments(
         &self,

@@ -6,15 +6,28 @@ use crate::{
 use foundry_domain::{
     Actor, AllowedOperation, DomainEvent, DomainEventKind, OperationName, StageKey, Task,
     TaskActor, TaskComment, TaskCommentDAO, TaskDAO, TaskDependency, TaskDispatchState,
-    TaskOperation, TaskState, WorkflowId, WorkflowVersionRef,
+    TaskOperation, TaskState, TaskWorkflow, WorkflowId, WorkflowVersionRef,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 const VIEW_LIMIT: i64 = 50;
+
+/// What one page of tasks loads once and every row reuses.
+///
+/// A row of the task list needs its actors and the workflow version it pins. Both used to be
+/// asked per row inside [`TaskService::build_with_dependencies`], so a page of `limit` tasks cost
+/// `limit` actor queries (Postgres answers `limit 100` by default) plus one catalog lookup per
+/// row. The cache lives for a single call: the rows behind it are what that call just listed, so
+/// it cannot go stale.
+#[derive(Default)]
+struct ViewCache {
+    actors: HashMap<Uuid, Vec<TaskActorRow>>,
+    workflows: HashMap<(WorkflowId, u32), Option<Arc<dyn TaskWorkflow>>>,
+}
 
 /// The row every creation entry writes, once [`TaskService::resolve_new_task`] has resolved the
 /// workflow version and the input.
@@ -248,7 +261,8 @@ impl TaskService {
         viewer: TaskViewer,
     ) -> Result<Task, ServiceError> {
         let task = self.load(project_id, id).await?;
-        self.view(task, viewer, true).await
+        self.view(task, viewer, true, &mut ViewCache::default())
+            .await
     }
 
     pub async fn list(
@@ -258,9 +272,15 @@ impl TaskService {
         viewer: TaskViewer,
     ) -> Result<Vec<Task>, ServiceError> {
         let rows = self.repository.list(project_id, filter).await?;
+        // One actor query for the page instead of one per row; see [`ViewCache`].
+        let ids: Vec<Uuid> = rows.iter().map(|row| row.task.id).collect();
+        let mut cache = ViewCache::default();
+        if !ids.is_empty() {
+            cache.actors = self.repository.actors_many(&ids).await?;
+        }
         let mut tasks = Vec::with_capacity(rows.len());
         for row in rows {
-            tasks.push(self.view_row(row, viewer, false).await?);
+            tasks.push(self.view_row(row, viewer, false, &mut cache).await?);
         }
         Ok(tasks)
     }
@@ -689,12 +709,14 @@ impl TaskService {
         row: TaskListRow,
         viewer: TaskViewer,
         full: bool,
+        cache: &mut ViewCache,
     ) -> Result<Task, ServiceError> {
         let TaskListRow {
             task,
             dependencies_ready,
         } = row;
-        self.build(task, dependencies_ready, viewer, full).await
+        self.build(task, dependencies_ready, viewer, full, cache)
+            .await
     }
 
     async fn view(
@@ -702,6 +724,7 @@ impl TaskService {
         task: TaskDAO,
         viewer: TaskViewer,
         full: bool,
+        cache: &mut ViewCache,
     ) -> Result<Task, ServiceError> {
         let dependencies = if full {
             self.repository.dependencies(task.id).await?
@@ -715,7 +738,7 @@ impl TaskService {
         } else {
             true
         };
-        self.build_with_dependencies(task, dependencies, ready, viewer, full)
+        self.build_with_dependencies(task, dependencies, ready, viewer, full, cache)
             .await
     }
 
@@ -725,13 +748,14 @@ impl TaskService {
         dependencies_ready: bool,
         viewer: TaskViewer,
         full: bool,
+        cache: &mut ViewCache,
     ) -> Result<Task, ServiceError> {
         let dependencies = if full {
             self.repository.dependencies(task.id).await?
         } else {
             Vec::new()
         };
-        self.build_with_dependencies(task, dependencies, dependencies_ready, viewer, full)
+        self.build_with_dependencies(task, dependencies, dependencies_ready, viewer, full, cache)
             .await
     }
 
@@ -742,6 +766,7 @@ impl TaskService {
         dependencies_ready: bool,
         viewer: TaskViewer,
         full: bool,
+        cache: &mut ViewCache,
     ) -> Result<Task, ServiceError> {
         // A task can pin a `(workflow, version)` pair that no longer resolves: 0063 removed
         // `design_rework` with its published versions, and a version that was dropped leaves
@@ -751,13 +776,21 @@ impl TaskService {
         // itself: setting `state = 'completed'` does not make the pair resolvable. The task is
         // shown instead: no roles and no operations, so nothing can be sent to it, and the
         // stage it names is kept as the record says.
-        let workflow = self
-            .workflows
-            .pinned(&WorkflowVersionRef {
-                workflow_id: task.workflow.clone(),
-                version: task.workflow_version,
-            })
-            .await?;
+        let key = (task.workflow.clone(), task.workflow_version);
+        let workflow = match cache.workflows.get(&key) {
+            Some(workflow) => workflow.clone(),
+            None => {
+                let workflow = self
+                    .workflows
+                    .pinned(&WorkflowVersionRef {
+                        workflow_id: task.workflow.clone(),
+                        version: task.workflow_version,
+                    })
+                    .await?;
+                cache.workflows.insert(key, workflow.clone());
+                workflow
+            }
+        };
         if workflow.is_none() {
             tracing::warn!(
                 task_id = %task.id,
@@ -767,7 +800,14 @@ impl TaskService {
             );
         }
 
-        let actor_rows = self.repository.actors(task.id).await?;
+        let actor_rows = match cache.actors.get(&task.id) {
+            Some(rows) => rows.clone(),
+            None => {
+                let rows = self.repository.actors(task.id).await?;
+                cache.actors.insert(task.id, rows.clone());
+                rows
+            }
+        };
         let allowed_operations = if task.state.is_terminal() || task.state == TaskState::Failed {
             Vec::new()
         } else {

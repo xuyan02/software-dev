@@ -2,11 +2,12 @@
 
 use async_trait::async_trait;
 use foundry_domain::{
-    Account, AccountStatus, Actor, DomainEvent, DomainEventKind, ProjectRole, TaskLink,
+    Account, AccountStatus, Actor, DomainEvent, DomainEventKind, ProjectRole, TaskDAO, TaskLink,
     TaskLinkKind, TaskLinkRelation,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -190,9 +191,23 @@ where
             .links
             .list_by_target(TaskLinkKind::Issue, issue_id)
             .await?;
+        // Every id the links name, in one query. An Issue keeps one link per handover (the old
+        // ones are only marked inactive), so asking `get` once per link made this read cost the
+        // Issue's whole history - including the links whose task belongs to another project and
+        // is dropped below.
+        let mut ids: Vec<Uuid> = links.iter().map(|link| link.task_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let tasks_by_id: HashMap<Uuid, TaskDAO> = self
+            .tasks
+            .get_many(&ids)
+            .await?
+            .into_iter()
+            .map(|task| (task.id, task))
+            .collect();
         let mut tasks = Vec::new();
         for link in links {
-            let Some(task) = self.tasks.get(link.task_id).await? else {
+            let Some(task) = tasks_by_id.get(&link.task_id) else {
                 continue;
             };
             if task.project_id != project_id {
@@ -200,11 +215,14 @@ where
             }
             tasks.push(LinkedTaskView {
                 id: task.id,
-                title: task.title,
+                title: task.title.clone(),
                 workflow: task.workflow.as_str().to_string(),
-                stage: task.stage.map(|stage| stage.as_str().to_string()),
+                stage: task.stage.as_ref().map(|stage| stage.as_str().to_string()),
                 state: task.state.as_str().to_string(),
-                result: task.result.map(|result| result.as_str().to_string()),
+                result: task
+                    .result
+                    .as_ref()
+                    .map(|result| result.as_str().to_string()),
                 active: link.active,
             });
         }
