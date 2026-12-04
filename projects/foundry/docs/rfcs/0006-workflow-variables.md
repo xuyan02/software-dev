@@ -522,6 +522,8 @@ action 执行失败时的错误分类与事务行为按 RFC 0007 和现有 `Task
 
 ### 4.4 Stage 生命周期
 
+> 前置定义见 [RFC 0003](0003-task-workflow-model.md) §3.2/§3.2.1：`TaskState` 的 `Failed` 状态、平台命令 `failed`/`retry`/`abandon`/`accept`，以及 stage 字段 `reject_to`/`retry_to`。本节与 §6.5 只补充它们与变量的交互，不再另行引入状态。
+
 - **创建**：task 变量按声明初始化，进入初始 stage（stage 变量按声明初始化），激活 active roles，执行初始 stage 的 `created` effects；然后处理初始 stage 的 `task.created` 事件（如果有）；最后按 4.3 求值一次 transitions。
 - **`to` 进入**：在 4.3 中设置新 stage，stage 变量重置，task 变量保留，激活 active roles，执行目标 stage 的 `created` effects。不再次求值 transitions。
 - **自转移**：`to` 等于当前 stage；按一次新的进入处理，stage 变量重置，task 变量保留，`created` 重新执行。

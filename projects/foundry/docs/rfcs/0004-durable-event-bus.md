@@ -108,6 +108,22 @@ Subscription
 5. `partition_by = Aggregate` 使用 `aggregate_id`；`Project` 使用 `project_id`（为 null 的事件跳过）；`Global` 使用固定键 `global`。
 6. 首期只支持 `initial_position = Beginning`（游标从 0 开始）。新增 consumer 的“从注册时开始”需要持久化起始位置，留到有实际需求时再做。
 
+### 3.2.1 事件保留与起始位置的边界（必须在上线前定）
+
+`events` 永不删除，而首期起始位置恒为 0，两者叠加意味着：
+
+- 任何新增 consumer 都要从全量历史开始回放，回放会按**当前**定义重新产生效果（RFC 0003 §4.2），不只是历史投影；
+- 每轮轮询的候选分区查询随 `events` 增长变慢（`events(kind, seq)` 只能把扫描变索引扫描），订阅数 × 分区数 × 轮询次数随时间单调上升；
+- 没有「新 consumer 从某个 seq 快照开始」的机制，也没有归档边界。
+
+因此首期实现必须至少选择一条明确路径，并写进 `event_consumer_cursors` 的语义：
+
+1. **保留窗口 + 归档**：`events` 按 `(kind, created_at)` 分区，超过窗口的行移到 `events_archive`（或导出对象存储），新 consumer 的起始位置取窗口起点，并在订阅上声明 `earliest_available`；
+2. **持久化起始位置**：注册 consumer 时把当前 `max(seq)` 写进 `event_consumer_cursors`（`initial_position = Registered`），此后只回放注册之后的事件；
+3. **两者都要**：注册位置 + 保留窗口，游标落后于归档边界时报 `consumer_lagging` 并阻止启动，而不是静默跳过事件。
+
+在没有这条边界之前，「事件永不删除 + 起始位置恒为 0」不能上线。
+
 ### 3.3 消费游标
 
 ```sql

@@ -189,18 +189,17 @@ non_goals/constraints/risks」，第 2-4 条与上面的修订版（只有项目
 
 ### 3.1 层级
 
+> **已失效（2026-12-04）**：项目层不在需求文档内部。项目文档与需求文档是两个独立聚合（见文件头 2026-11-11 修订与 §0），
+> `migrations/0035_remove_requirements_project_layer.sql` 已把 `background/goals/non_goals/constraints/risks/glossary` 从需求文档版本里删除。
+> 当前载体：项目文档 = Arche 设计空间 `project/document` 对象（`docs/domain/model.md:26-30`）；需求 = Arche `requirement` 空间对象
+> （`requirement-user` / `requirement-function` / `requirement-story` / `requirement-system` / `requirement-module`）。下面的层级仅作迁移前设计记录。
+
 ```text
 Project
+├─ ProjectDocument（Arche project/document）            ← 项目层在这里
+│    ├─ positioning / background / goals / non_goals
+│    ├─ constraints / risks / glossary
 └─ RequirementsDocument
-   ├─ project layer
-   │    ├─ background
-   │    │    ├─ context: String
-   │    │    └─ problems: Problem[]
-   │    ├─ goals: String[]
-   │    ├─ non_goals: String[]
-   │    ├─ constraints: String[]
-   │    ├─ risks: Risk[]
-   ├─ glossary: GlossaryTerm[]
    ├─ users: UserModel[]
    └─ functions: Function[]
         ├─ operations: Operation[]
@@ -691,7 +690,7 @@ draft revision R → validate → 人工审批 → 同一事务创建 version N
 - 拒绝只记录审批记录和意见，不生成版本；草案继续修改，revision 前进。
 - 审批记录存 `project_id / revision / decision / actor / comment / content_hash / created_at`。
 - 批准由人或授权角色完成；Agent 不能批准。
-- 先批项目层、再批整体：第一次批准可以只包含项目层，形成项目基线；第二次批准在加入需求层后进行。没有 ApprovalScope，审批对象永远是当时的完整 revision。
+- 项目文档与需求文档各自审批：「先批项目层」现在指**先合入项目文档的合并请求**，再审批需求文档；两者是不同的聚合，不存在「一份 revision 里有项目层」的审批对象。没有 ApprovalScope，审批对象永远是当时的完整 revision。
 - 发布失败不改变已发布版本。
 
 ### 6.5 阶段版本与评审
@@ -729,7 +728,7 @@ draft revision R → validate → 人工审批 → 同一事务创建 version N
 
 ### 7.1 输入
 
-- 需求文档项目层（background：context / problems；goals / non_goals / constraints / risks）；
+- 项目文档（定位 / background / goals / non_goals / constraints / risks，Arche `project/document` 对象）；
 - 已批准的需求/Issue；
 - 用户研究、工单、数据、访谈；
 - 外部依赖和约束；
@@ -1112,7 +1111,7 @@ create table requirements_stage_reviews (
 - 草案和版本用 JSONB 保存结构化快照；操作日志是增量真相，快照用于读取和重放校验。
 - 图片内容在对象存储；`requirement_assets` 只存元数据、哈希、尺寸、alt text、分类和链接。
 - 大文档可以拆投影表（用户、功能、故事、操作）用于查询；投影可重建。
-- 文档与 Artifact/血缘通过 `artifact_id` 关联；版本哈希进入产物基线。
+- 文档与 Artifact/血缘的关联**尚未可实施**：`artifact_id` 依赖的 `artifacts` / `artifact_edges` / `baselines` 都只是 RFC 0009 的提案，`migrations/` 里没有创建；当前追溯只走 `task_links`（见 §13）。
 
 ## 11. API、MCP、CLI、Web
 
@@ -1214,7 +1213,7 @@ Issue / 来源
   → Task / 测试 / 发布
 ```
 
-- 文档版本是 Artifact；进入产物血缘。
+- 文档版本**不是** Artifact：`artifacts` / `artifact_edges` 从未被创建（见 §13），追溯只走 `task_links` 与 Arche 的 commit/qname。若要引入 Artifact 血缘，必须先落 [RFC 0009](0009-artifact-lineage-baselines-and-change.md) 的迁移。
 - 故事和操作可以被下游设计、任务和测试引用。
 - 操作 → 交互规格 → 界面形成追溯链；界面必须能追溯到操作和故事。
 - 图片资产按内容哈希进入文档版本；图片与屏幕、故事、操作关联，可追溯。

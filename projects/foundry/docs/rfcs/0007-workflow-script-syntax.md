@@ -404,6 +404,9 @@ task.state == 'in_progress'
 6. 引用检查：`active_actors` 的 role、`count_children` 的 workflow。
 7. 限制检查：源文本大小、嵌套深度、语句数量。
 8. 静态分析结果：每个 action 的读/写变量集合，每个 `on` 的读变量集合。
+9. 子流程结果契约：workflow 定义声明 `results`（可产出的 `result` 标签集合，例如 `["approved","rejected","failed","infeasible","obsolete"]`）；父定义里对 `event.child.result` 的字面量比较必须落在子 workflow **已发布版本**声明的集合内，否则报 `unknown_child_result`（error）。子 workflow 未声明 `results` 时退化为 warning `child_results_undeclared`。
+
+第 9 步的理由：`result` 是自由 string，父子之间只靠字面量约定。子流程写成 `'approved '`（尾随空格）、`'Approve'`，或只产出 `completed` 时，父定义的所有 `on` 都为 false，父任务静默停在原 stage——不产生错误、不产生事件，只能靠人发现卡住的任务。`transition_never_triggered` 只覆盖「变量从未被任何 action 写」，覆盖不了 result 标签拼写与契约不匹配。
 
 ### 8.2 错误码
 

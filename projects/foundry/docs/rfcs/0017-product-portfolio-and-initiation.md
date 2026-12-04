@@ -257,6 +257,8 @@
 
 ### 5.1 流程
 
+> **已失效（2026-12-04）**：独立的 `ProjectBrief` 聚合已删除（见文件头与 [RFC 0020](0020-requirements-subsystem.md)）。项目级内容（定位、background、goals / non_goals / constraints / risks、术语表）现在是**独立的项目文档**——Arche 设计空间的 `project/document` 对象，由 `goal_clarification` 写入并经设计空间合并请求合入。因此本节流程中的「起草 ProjectBrief」与 「立项评审」两步按上面的项目文档路径理解，下面的门禁表是历史设计记录。
+
 ```text
 Opportunity / 组合决策
   → 创建项目（选择根流程）
@@ -455,17 +457,17 @@ foundry metrics attainment <project>
 
 ## 11. 与现有实现的关系
 
-- 现有 `Project` 和 `goal_clarification` 流程是立项阶段的实现基础；本 RFC 增加 ProjectBrief、SuccessMetric 和组合对象。
+- 现有 `Project` 和 `goal_clarification` 流程是立项阶段的实现基础；项目级内容现由 Arche `project/document` 对象承载（`docs/domain/model.md:26-30`），**不再新增 ProjectBrief 聚合**。本 RFC 只剩 SuccessMetric 与组合对象（Opportunity / PortfolioDecision）是待建部分。
 - 项目创建必须选择根流程（RFC 0005 已要求）；本 RFC 把 ProjectBrief 和根流程绑定。
 - 现有 Issue 继续作为问题空间入口；Opportunity 是组合层的候选，可以转化为 Issue/Requirement。
 - 现有 `project_review` 流程与成功指标达成复盘衔接。
-- 现有 `documents`/Artifact 承载简报内容；类型化表存可查询字段。
+- 简报内容**不**落在 `documents` 或 Artifact 上：`documents` 表已由 `migrations/0067_drop_anchor_documents.sql` 删除且此前已无读写方；`artifacts` 只是 [RFC 0009](0009-artifact-lineage-baselines-and-change.md) 的提案，`migrations/` 里从未创建。项目文档的真实载体是 Arche 设计空间的 `project/document` 对象；若要把它投影成可查询字段，需要新建表，并明确「Arche 是真相、投影可重建」。
 
 ## 12. 实施计划
 
 ### 阶段 0：简报与目标
 
-- ProjectBrief、SuccessMetric 表；精简/完整立项门禁。
+- SuccessMetric 表；精简/完整立项门禁（项目文档已存在，不建 ProjectBrief 表）。
 - 出口标准：新项目有目标、成功指标、范围、风险和批准。
 
 ### 阶段 1：机会与组合
@@ -485,7 +487,7 @@ foundry metrics attainment <project>
 
 ## 13. 验收标准
 
-1. 新项目有 ProjectBrief，必填字段完整；轻量项目有精简记录。
+1. 新项目有项目文档（`project/document` 对象），定位/目标/非目标/风险等必填字段完整；轻量项目有精简记录。
 2. 成功指标有基线、目标、单位、测量方式和时间窗。
 3. 立项批准人不是唯一分析者；高风险项目有多角色批准。
 4. 项目根流程已选择并固定版本。

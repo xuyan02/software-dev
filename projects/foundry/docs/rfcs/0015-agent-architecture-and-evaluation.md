@@ -491,6 +491,8 @@ draft → evaluating → active → deprecated → retired
 
 ## 11. 数据模型
 
+> **迁移，不是新表**：`agent_definitions` 与 `agent_bindings` 已由 `migrations/0017_managed_agents.sql` 建好并被 `services/control-plane/src/agent_admin.rs` 读写（`agent_definitions` 上是内联的 model/prompt/tools 字段，`agent_bindings` 的唯一键是 `(project_id, workflow_id, role)`）。下面的 DDL 是**目标形状**：落地时必须写成对 `0017` 两张表的 `alter table` + 新的版本表，而不是再 `create table` 同名表——否则会造出第二份 AgentDefinition，运行时读一份、评测/晋升门禁读另一份。
+
 ```sql
 create table agent_definitions (
   id            uuid primary key,
@@ -664,7 +666,7 @@ foundry tool list
 
 ## 13. 与现有实现的关系
 
-- 现有 `AccountKind::Agent` 继续作为身份；本 RFC 增加 AgentDefinition/AgentVersion/Binding。
+- 现有 `AccountKind::Agent` 继续作为身份；本 RFC 在 `0017` 已有的简化版 AgentDefinition/Binding 上增加版本（`agent_versions`）、评测（`evaluation_*`）与晋升门禁，不新建同名的定义/绑定表。
 - 现有 Workflow role 通过 AgentBinding 绑定 Agent；不修改 Workflow AST。
 - 现有 `api-mcp` 入站工具继续使用；工具网关是出站能力，二者分离。
 - 现有 Policy 扩展为工具/动作授权；DemoPolicy 先支持最小规则。

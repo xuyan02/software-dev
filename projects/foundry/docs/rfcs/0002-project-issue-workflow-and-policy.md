@@ -276,7 +276,7 @@ ReleasePlan
 
 项目可以有很多 Issue，但项目阶段不会因为“所有 Issue 都关闭”就自动前进；项目阶段由项目流程和人类/策略决定。
 
-**项目流程不是每个 Issue 的处理流程，也不是每个 Issue 都带一份完整的项目流程。** 项目流程属于项目本身，一个项目只有一个项目流程实例；Issue 处理流程属于工作项，每个 Issue 有自己的 Issue 流程实例，但它只是 Issue 的处理路径，不携带项目流程的全部阶段。多数 Issue 只经过项目流程的一个子集：一个问题可能只经历“分诊 → 回答 → 关闭”，一个反馈可能只经历“分诊 → 拒绝”，只有需要交付的 Issue 才会进入需求分析、设计、开发、评审、测试和发布。项目流程可以在没有任何活跃 Issue 时继续推进，Issue 也可以不属于任何迭代或发布。
+**项目流程不是每个 Issue 的处理流程，也不是每个 Issue 都带一份完整的项目流程。** 项目流程属于项目本身，一个项目只有一个项目流程实例；Issue 处理流程属于工作项，每个 Issue 有自己的 Issue 流程实例，但它只是 Issue 的处理路径，不携带项目流程的全部阶段。多数 Issue 只经过项目流程的一个子集：一个问题可能只经历“创建 → 回答 → 关闭”，一个反馈可能只经历“创建 → 拒绝”，只有需要交付的 Issue 才会创建对应的工作项并进入需求分析、设计、开发、评审、测试和发布。项目流程可以在没有任何活跃 Issue 时继续推进，Issue 也可以不属于任何迭代或发布。
 
 代码上不能把 `ProjectStage` 塞进 `Issue`，也不能用 Issue 状态聚合出项目阶段。Project、Iteration、Release 是项目级对象；Issue 只保存自己的 `workflow_template`、`workflow_version` 和 `stage`，通过链接参与某个迭代或发布。项目流程是这些项目级对象的状态与事件，加上人类/策略的推进，不是每个 Issue 内部的完整副本。
 
@@ -339,18 +339,18 @@ pub struct Project {
 
 ### 3.7 Issue 类型与工作流模板
 
-Issue 保留现有 `kind`，并增加 `workflow_template`。模板决定阶段序列和退出证据，策略决定谁能推进、是否需要批准。
+Issue 保留现有 `kind`；**Issue 自身不再带模板与阶段**：分类与严重度在创建议题时确定，后续推进由工作项（Task）按 [RFC 0003](0003-task-workflow-model.md) 的工作流定义承载。下表仅保留为历史设计记录。
 
-| 类型 | 默认模板 | 典型阶段 |
+| 类型 | ~~默认模板~~ | ~~典型阶段~~ |
 |---|---|---|
-| `feedback` | `feature` | 分诊 → 需求分析 → 设计 → 实现 → 评审 → 验证 → 发布 → 关闭 |
-| `bug` | `bugfix` | 分诊 → 复现 → 修复 → 评审 → 测试 → 发布/热修复 → 验证 → 关闭 |
-| `incident` | `incident` | 分诊 → 缓解 → 根因 → 修复 → 复盘 → 关闭 |
-| `idea` | `discovery` | 分诊 → 评估 → 转需求/拒绝 |
-| `question` | `support` | 分诊 → 回答 → 关闭 |
-| `task_request` | `task` | 分诊 → 计划 → 实现 → 评审 → 完成 |
+| `feedback` | `feature` | ~~需求分析 → 设计 → 实现 → 评审 → 验证 → 发布 → 关闭~~ |
+| `bug` | `bugfix` | ~~复现 → 修复 → 评审 → 测试 → 发布/热修复 → 验证 → 关闭~~ |
+| `incident` | `incident` | ~~缓解 → 根因 → 修复 → 复盘 → 关闭~~ |
+| `idea` | `discovery` | ~~评估 → 转需求/拒绝~~ |
+| `question` | `support` | ~~回答 → 关闭~~ |
+| `task_request` | `task` | ~~计划 → 实现 → 评审 → 完成~~ |
 
-模板是流程定义，不是权限。Owner 可以选择模板；如果模板不适用，应创建新的模板版本，而不是用策略绕过状态机。
+当前实现里 Issue 只是一个可评论、可流转的对象（`Open → InProgress / Resolved / Rejected / Duplicate`），"分诊"这一环节已不存在；交付路径的模板与阶段属于 Task 工作流定义，不再是 Issue 的属性。
 
 ### 3.8 迭代、发布与 Issue 的关系
 
@@ -383,7 +383,6 @@ Project
 | RoadmapItem | 未来一段时间要达成什么结果 | Draft / Planned / InProgress / Done / Cancelled |
 | Iteration | 本轮计划做什么 | Planned / Active / Closed |
 | Issue | 世界上发生了什么、要处理什么 | Open / InProgress / Resolved / Closed / Rejected / Duplicate |
-| IssueStage | 当前处理到哪一步 | 由工作流模板定义 |
 | Requirement | 为谁解决什么问题、怎样算解决 | Draft / InReview / Approved / InDesign / InDevelopment / InVerification / Done / Rejected / Deferred / Superseded |
 | DesignDoc | 打算怎么实现、权衡是什么 | Draft / InReview / Accepted / Superseded |
 | ADR | 为什么做长期决定 | Proposed / Accepted / Rejected / Superseded / Deprecated |
@@ -457,29 +456,25 @@ Environment：
 
 ### 4.5 Issue 扩展
 
-保留现有 Issue 状态机，增加：
+**现状（2026-12-04）**：Issue 只有一条状态机，没有任何阶段字段；下列"扩展"中除 `links` 与 `visibility` 外的条目均未实施且不再计划。
 
-- `workflow_template`：feature / bugfix / incident / discovery / support / task。
-- `stage`：当前处理阶段，由模板定义；只在 `InProgress` 期间有意义。
-- `stage_history`：阶段、actor、时间、证据、策略决策。
-- `links`：Requirement、Design、Task、Release、Decision。
+当前 Issue 模型：
+
+- `kind`：反馈 / 缺陷 / 事件 / 想法 / 问题 / 任务请求，创建时确定，不再有后续分诊。
+- `status`：`Open → InProgress / Resolved / Rejected / Duplicate`，`InProgress` 之后可以回到 `Open`（重开）。
+- `pool`：进入待办池时使用的池名，由工作流迭代任务领取。
+- `links`：与 Task 的关联（当前唯一的关系结构是 `task_links`）。
 - `visibility`：项目内可见范围；敏感 Issue 可限制。
-- `policy_override_ids`：该 Issue 的显式权限覆盖。
-
-状态与阶段的关系：
 
 ```text
-Open ──triage──► Triaged ──start──► InProgress ──resolve──► Resolved ──close──► Closed
-  │                 │                   │
-  │                 │                   └── stage: analysis → design → implementation
-  │                 │                              → review → verification → release
-  │                 └──► Rejected / Duplicate
+Open ──start──► InProgress ──resolve──► Resolved
+  │                  │                     │
+  │                  └──► Rejected / Duplicate
   └──► Rejected / Duplicate
 ```
 
-- `status` 是粗粒度生命周期。
-- `stage` 是 `InProgress` 内的细粒度流程。
-- 不是所有 Issue 都需要 `Resolved → Closed`；具体模板和策略决定是否允许直接关闭、是否需要发布验证。
+- `status` 是 Issue 唯一的状态维度；"当前处理到哪一步"属于工作项（Task）的工作流阶段，不属于 Issue。
+- 不是所有 Issue 都需要 `Resolved`；策略决定是否允许直接关闭、是否需要发布验证。
 - 状态机负责合法性；策略负责权限和审批；两者不能互相替代。
 
 ### 4.6 Task、Review、Evidence、Approval
@@ -729,7 +724,7 @@ Issue 覆盖示例：
 智能体是账户，`kind=agent`。它可以：
 
 - 读取其项目内可见的 Issue。
-- 创建、评论、分诊、推进阶段、提交证据、请求审批。
+- 创建、评论、提交证据、请求审批。
 - 在策略允许时直接执行动作。
 - 在策略允许时批准动作。
 - 在人类显式授权时修改策略或 Issue 覆盖。
@@ -875,7 +870,7 @@ Owner 显式授予某个智能体 `policy.edit`。该智能体可以创建策略
 已有项目在迁移时创建策略版本 1，内容等价于当前 DemoPolicy：
 
 - 人类可以执行全部现有动作。
-- 智能体可以创建、评论、分诊、推进到 Resolved，但不能关闭、拒绝、判重、重开、批准需求。
+- 智能体可以创建、评论、推进到 Resolved，但不能关闭、拒绝、判重、重开、批准需求。
 - 项目角色仍作为默认条件。
 - 该策略是普通的可编辑策略，不是硬编码；Owner 可以立即放宽或收紧。
 
@@ -963,7 +958,7 @@ Owner 显式授予某个智能体 `policy.edit`。该智能体可以创建策略
 - `create_issue_override` / `revoke_issue_override`
 - `list_pending_approvals` / `approve` / `reject`
 - `attach_evidence`
-- `claim_task` / `heartbeat_task` / `complete_task`
+- `task_operation` / `task_get` / `task_list`
 - `create_deployment` / `report_deployment_health`
 
 工具仍只操作当前项目；权限由会话、项目上下文和策略共同决定。权限不足通过 `tools/call` 的 `isError` 返回，不产生 JSON-RPC 协议错误。
@@ -989,7 +984,7 @@ foundry evidence attach
 ### 8.1 智能体执行
 
 - 智能体使用账户登录，拿会话 token；项目通过 `X-Foundry-Project` 或 MCP 上下文确定。
-- 智能体通过 `claim_task` 获取 Task 租约；租约包含 `lease_expires_at`，需要心跳续租。
+- 智能体通过 `task_operation` 提交任务操作（`start` / `work` / `accept` 等）；平台按工作流定义的 allowed operations 与学生效期判定。
 - 执行在沙箱中进行；命令、日志、产物作为 Evidence 回传。
 - 智能体不能直接改策略；只能按策略行动或请求审批。
 - 人类可以在控制台看到任务时间线、工具调用、证据和策略决策。

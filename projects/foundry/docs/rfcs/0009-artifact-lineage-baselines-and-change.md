@@ -620,7 +620,7 @@ foundry change approve <change-request>
 > `task_links` 推导边」需要以这些真实结构为起点重新设计，不能假定已有 artifact 行可回填。
 
 - 现有关系结构只有 `task_links`（`migrations/0013_task_links.sql`）；`links` 与 `decisions` 已由
-  `migrations/0075_drop_decisions_and_links.sql` 删除，所以没有「把 links 迁移为边」这一步。
+  `migrations/0075_drop_decisions_and_links.sql` 删除，所以「把 links 迁移为边」这一步不存在。
   新的 `artifact_edges`（本文提案）成为血缘真相，初始边只能从现存外键与 `task_links` 推导。
 - `documents` 元数据表已由 `migrations/0067_drop_anchor_documents.sql` 删除，不再有可直接投影的表；
   文档（设计对象）现在只存在于 Arche 设计仓库，Artifact 只能按 commit/qname 指向它。
@@ -628,16 +628,15 @@ foundry change approve <change-request>
   工作项与 Artifact 的关联需要新建，不能沿用旧结构。
 - Issue 通过 `derives_from` 或 `satisfies` 连接到 Requirement；Requirement 通过 `implements`/`verifies` 连接到架构、任务和测试。
 - 现有事件日志继续使用；新增 `artifact.created`、`artifact.versioned`、`edge.created`、`baseline.approved`、`change.approved` 等事件类型。
-- 旧数据迁移：先建 Artifact 记录并回填版本；边从现存外键和 `task_links` 推导，标记 `origin=derived`；人工确认后再提升信任。
+- 初始边只能**推导**，不存在可回填的既有 artifact 行：Project/Issue/Requirement/Task 都在各自的表里（`projects`/`issues`/`task_*`），文档只在 Arche 设计仓库；因此没有「先建 Artifact 记录并回填版本」这一步。正确顺序是：先按现存行与 `task_links` 生成 `origin=derived` 的候选边（每条边带来源表/行/commit），人工确认后提升信任；Artifact 行在第一次需要版本或基线时才创建。
 
 ## 13. 实施计划
 
 ### 阶段 0：模型与迁移
 
 - 建表、迁移脚本、事件类型。
-- 把 Project/Issue/Requirement/Task/Document 映射为 Artifact 和初始版本。
-- `task_links` 与新 `artifact_edges` 之间的映射（没有可转换的 `links`：它已随 0075 删除）。
-- 出口标准：任意现有对象可查询版本和基本血缘。
+- 以 `projects` / `issues` / `task_*` / `task_links` 与 Arche 设计仓库（commit + qname）为起点，为现有对象生成 `origin=derived` 的候选 `artifact_edges`；**没有**可回填的既有 Artifact 行或 `documents` 行（`work_items`、`documents`、`links` 均已删除，见 §12）。
+- 出口标准：任意现有对象可查询到「以哪张现存表/哪个 commit 为起点」的基本血缘（不要求已有版本）。
 
 ### 阶段 1：版本与基线
 

@@ -62,7 +62,7 @@ Foundry 的工作单位统一为 **Task**。原 Issue 改名为 Task；现有代
 | 术语 | 含义 |
 |---|---|
 | Task | 流程的唯一参与单位。原 Issue 改名而来。 |
-| state | 所有 Task 共享的执行状态：`Pending` / `InProgress` / `Completed`。 |
+| state | 所有 Task 共享的执行状态：`Pending` / `InProgress` / `Failed` / `Completed`。 |
 | stage | 流程定义的阶段，如 `discovery`、`awaiting_acceptance`、`implementation`；可以为空。 |
 | workflow | Task 的 `workflow` 字段（workflow id）指向的程序化流程定义，包含角色、stage、输入、效果。 |
 | role | 流程声明的职责位，如 `discoverer`、`acceptor`、`planner`。 |
@@ -123,7 +123,7 @@ Task
   parent_id?           父 Task；Root Task 为空
   workflow             workflow id
   title
-  state                Pending | InProgress | Completed
+  state                Pending | InProgress | Failed | Completed
   stage?               流程定义；可为空
   result?              终止时由流程设置，表示结果标签
   dependencies         创建时固定的前置 Task 列表（关系表，不是 tasks 列）
@@ -136,16 +136,33 @@ Task 不保存 `description`；需要上下文时通过 `title`、引用或附�
 
 ### 3.2 state 与 stage
 
-`state` 是共享的粗粒度生命周期。首期只有三个状态，`Completed` 是唯一终态：
+`state` 是共享的粗粒度生命周期，共四个状态，`Completed` 是唯一终态：
 
 | From | To | 说明 |
 |---|---|---|
-| Pending | InProgress | 工作开始，通常是 `started` 信号或流程初始化；仅当所有依赖 `Completed` |
+| Pending | InProgress | 工作开始，通常是 `start` 操作或流程初始化；仅当所有依赖 `Completed` |
 | Pending | Completed | 极少数无工作 Task；流程可直接完成；仅当所有依赖 `Completed` |
 | InProgress | Completed | 流程定义的完成条件满足 |
+| InProgress | Failed | 当前 stage 无法完成（重试预算耗尽、脚本/工具反复失败）；保留 `stage` 以便重跑同一 stage |
+| Failed | InProgress | `retry` 操作：重新进入该 stage（声明了 `retry_to` 的 stage 进入 `retry_to` 指向的 stage） |
+| Failed | Completed | `abandon` 操作：以 `result = "abandoned"` 结束 |
 | Completed | — | 终止后不可变；重试创建新 Task |
 
-进入 `Completed` 只能通过 `Complete` 效果；它同时设置 `result`、冻结 `stage` 并清空 assignee。`SetState` 只用于 `Pending` / `InProgress`。`Completed` 只表示“已终止”，不表示成功；成功、失败、废弃等结果由 `result` 标签表达。父 Task 只有在所有直接子 Task 都已 `Completed` 时才能 `Complete`；没有强制终止级联，因为首期没有 `Cancelled` 状态。
+进入 `Completed` 只能通过 `Complete` 效果或平台 `abandon`/`accept` 命令；`Complete` 同时设置 `result`、冻结 `stage` 并清空 assignee。`SetState` 只用于 `Pending` / `InProgress`；`Failed` 只由平台命令（阶段失败、`failed` 操作）写入，workflow 脚本不能直接设置。`Completed` 只表示“已终止”，不表示成功；成功、失败、废弃等结果由 `result` 标签表达。父 Task 只有在所有直接子 Task 都已 `Completed` 时才能 `Complete`；没有强制终止级联，因为首期没有 `Cancelled` 状态。
+
+### 3.2.1 平台命令与失败/重试语义
+
+以下命令由平台实现，不属于任何 workflow 的角色操作：
+
+| 命令 | 前置条件 | 效果 |
+|---|---|---|
+| `start` | `state = Pending` 且依赖全部 `Completed` | `state = InProgress`，执行初始 stage 的 `created` |
+| `failed` | `state = InProgress` 且调用者是当前 stage 的 active actor | `state = Failed`，保留 `stage` |
+| `retry` | `state = Failed` | 进入 `retry_to`（未声明则留在当前 stage），重新执行该 stage 的 `created`；`reset_on_retry: true` 的变量按声明重置 |
+| `abandon` | 所有直接子 Task 已终态 | `state = Completed`、`result = "abandoned"` |
+| `accept` | 同上 | `state = Completed`、`result = "approved"` |
+
+`reject_to` 是 workflow 阶段字段：`reject` 操作把任务送回 `reject_to` 指向的 stage（未声明则回初始 stage）。它与 `retry_to` 的区别是语义（`reject` 是“本轮被退回”，`retry` 是“本 stage 失败后重试”），两者都是 stage 级转移，不经过 `transitions` 的 `to`。发布校验会拒绝指向未声明 stage 的 `reject_to`/`retry_to`，也拒绝声明了 `retry_to` 却没有任何可执行内容的 stage（`WorkflowStage::fails_on_entry`）。
 
 `stage` 由流程定义，只在非终止状态变化；终止时 stage 冻结。流程可以定义空 stage，此时 UI 不展示阶段。
 
@@ -162,6 +179,7 @@ Task 不保存 `description`；需要上下文时通过 `title`、引用或附�
 | `Blocked` | `state = Pending` 且至少一个依赖不是 `Completed` |
 | `Ready` | `state = Pending` 且所有依赖 `Completed`（包括没有依赖） |
 | `Running` | `state = InProgress` |
+| `Failed` | `state = Failed` |
 | `Closed` | `state = Completed` |
 
 规则：
@@ -365,6 +383,8 @@ pub struct ActiveActor {
 首期不做用户自定义 DSL；如果后续需要，可在同一运行时上增加声明式解释器，但不得绕过上面的效果边界。
 
 ### 4.2 事件
+
+> **已失效（2026-12-04）**：触发事件与输入契约已被 [RFC 0005](0005-workflow-definitions.md) §4.5/§5.4（`created`/`input`/`child_terminal`，取消 per-signal 授权）与 [RFC 0006](0006-workflow-variables.md) §3.2/§4.2/§10（`signal` → `operation`，`InputReceived` → `OperationReceived`，`ChildTerminal` → `ChildStateChanged`，`/inputs` → `/operations`）取代。下表的 `InputReceived`/`ChildTerminal` 等名称仅作历史参考；`TaskCreated`、`DispatchRequested` 与审计事件仍然有效。
 
 Task workflow 是平台事件总线的 `task-workflow` consumer，按 `task_id` 分区、事务型投递（见 [RFC 0004](0004-durable-event-bus.md)）。它处理的事件：
 
@@ -1002,6 +1022,7 @@ pub struct Task {
     pub dependencies: Vec<TaskDependency>,
     pub role_specs: Vec<RoleSpec>,
     pub actors: Vec<TaskActor>,
+    // 已由 `allowed_operations: Vec<OperationKey>` 取代（RFC 0006 §3.2）。
     pub allowed_inputs: Vec<SignalKey>,
     pub comments: Vec<TaskComment>,
     pub operations: Vec<TaskOperation>,
@@ -1082,8 +1103,8 @@ pub struct TaskOperation {
 | `POST` | `/api/v1/projects` | 创建项目，同时创建 Root Task |
 | `GET` | `/api/v1/tasks` | 按项目、`state`、`dispatch_state`、`stage`、role、active actor、parent 过滤 |
 | `GET` | `/api/v1/tasks/{id}` | Task、`dispatch_state`、依赖摘要、角色成员、active actors、当前 actor 的 `work`、允许的输入、最近一页评论、最近一页操作记录、子 Task 摘要 |
-| `POST` | `/api/v1/tasks/{id}/inputs` | 发送纯信号 |
-| `GET` | `/api/v1/tasks/{id}/allowed-inputs` | 当前 actor 可发送的信号 |
+| `POST` | `/api/v1/tasks/{id}/operations` | 发送操作（旧 `/inputs` + `signal`，见 RFC 0006 §10） |
+| `GET` | `/api/v1/tasks/{id}/allowed-operations` | 当前 actor 可发送的操作（旧 `allowed-inputs`） |
 | `GET` | `/api/v1/tasks/{id}/comments` | 分页读取评论 |
 | `POST` | `/api/v1/tasks/{id}/comments` | 添加评论 |
 | `PUT` | `/api/v1/tasks/{id}/roles/{role}/actors/{account_id}` | PM 加入角色成员（仅 PM） |

@@ -496,6 +496,8 @@ Requirement / QualityAttribute
 
 ## 11. 数据模型
 
+> **提案，不是迁移**：`baselines` 属于 [RFC 0009](0009-artifact-lineage-baselines-and-change.md) 的提案，`migrations/` 里没有创建它；本节的 DDL 依赖它，因此不能直接执行。落地顺序是先落 RFC 0009 的 `baselines`，或把这里的 `baseline_id` 改成自有表的主键。
+
 ```sql
 create table architecture_baselines (
   baseline_id   uuid primary key references baselines (id),
@@ -708,18 +710,18 @@ foundry design doc new <project>
 > 架构与设计内容以 Arche `technical` 空间对象承载。因此 §15 阶段 0「现有 ADR/DesignDoc/Contract
 > 领域模型接入」与 §16 验收 1-3 都需要从零建立模型，而不是接入已有代码。
 
-- 现有 `crates/domain/src/document/{adr,design,contract}.rs` 提供领域模型；本 RFC 增加持久化、版本、契约校验和基线。
-- 现有 `documents` 表存 path/git_revision/status/version；本 RFC 保留为投影，新增类型化表存可查询字段。
-- 现有 `work_items` 的 `kind` 不扩展为架构对象；架构对象通过 Artifact + 类型化表管理。
-- 现有 `links` 迁移为 `artifact_edges`，架构对象参与血缘。
-- 现有 ADR 文档（`docs/adr/`）可以继续作为仓库内决策记录；项目级 ADR 通过 API/编辑器管理，保持同步或引用。
+- **没有**可接入的 ADR/DesignDoc/Contract 领域模型：`crates/domain/src` 没有 `document` 模块，本 RFC 的类型化表与聚合都要从零建立（上文的「接入」表述作废）。
+- `documents` 表已由 `migrations/0067_drop_anchor_documents.sql` 删除，且在此前也没有读写方；不存在可直接保留为投影的 `documents` 行。
+- `work_items` 已由 `migrations/0028_drop_work_items.sql` 删除；架构对象与工作项的关系需要新建（只用 `task_links`），不能扩展一个不存在的 `kind`。
+- `links` 已由 `migrations/0075_drop_decisions_and_links.sql` 删除，`artifact_edges` 尚未创建（它只是 [RFC 0009](0009-artifact-lineage-baselines-and-change.md) 的提案）：现存唯一的关系结构是 `task_links`，架构对象参与血缘需要先落 RFC 0009。
+- 现有 ADR 文档（`docs/adr/`）继续作为仓库内决策记录；项目级 ADR 通过 API/编辑器管理，保持同步或引用。
 
 ## 15. 实施计划
 
 ### 阶段 0：模型与内容
 
 - 类型化表、Artifact 关联、Git 内容引用。
-- 现有 ADR/DesignDoc/Contract 领域模型接入。
+- 从零建立 ADR/DesignDoc/Contract 的领域模型（没有可接入的既有模型，见 §14）。
 - 出口标准：架构对象可版本化、可查询、可追溯。
 
 ### 阶段 1：契约与 fitness function

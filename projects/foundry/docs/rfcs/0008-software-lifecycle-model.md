@@ -265,7 +265,9 @@ Foundry 管理的不是“需求到发布”的一段流水线，而是**从产�
 
 ### 6.1 根流程
 
-项目创建时选择一个根流程（RFC 0005）。根流程的 stage 就是项目生命周期阶段。根流程通过子 Task 协调各阶段：
+> **现状（2026-12-04）**：本节是**目标**生命周期模型，尚未实现。已发布并可用的根流程只有 `software_development`（stage：`goal` → `running`，见 `crates/domain/src/task/definitions/software_development.json` 与 [RFC 0005](0005-workflow-definitions.md) §4.11、[RFC 0003](0003-task-workflow-model.md) §7.2）；`project` 与 `autonomous_software_development` 已停用，只作为已 pin 任务的历史解析目标。下文的 16 阶段序列与 §6.2 的 7 个内置流程都还没有迁移方案，落到实现前需要先给出 9 个内置 v1 版本的升级路径（新版本 + 显式迁移，不能原地改已发布版本）。
+
+项目创建时选择一个根流程（RFC 0005）。根流程的 stage 就是项目生命周期阶段。目标模型里，根流程通过子 Task 协调各阶段：
 
 ```text
 project
@@ -287,6 +289,8 @@ project
 ```
 
 阶段内的工作由子 Task 或工作项推进；根 Task 只负责阶段转移、收集结果和评估门禁，不直接执行具体工作。
+
+当前 `software_development` 的实现形态与上图不同：`goal` 之后进入 `running`，由 7 个常驻迭代子任务（requirements / interaction / visual / architecture_design / detailed_design / development / tests）加一个 `triage` 承载各阶段工作，根任务本身不逐阶段转移。将上图落地的唯一安全路径是发布新的内置版本并迁移，而不是修改 `software_development` v1。
 
 ### 6.2 新增内置流程
 
@@ -326,13 +330,27 @@ project
       { "type": "security_scan", "trust": "tool_verified" },
       { "type": "approval", "trust": "human_approved" }
     ],
-    "policy": "release.approver != author && release.approver.role == 'release_manager'"
+    "policy": {
+      "all": [
+        { "not_author": "release.approver" },
+        { "role_is": { "actor": "release.approver", "role": "release_manager" } }
+      ]
+    }
   },
   "waivable": true,
   "waiver_authority": "release_manager",
   "max_waiver_hours": 72
 }
 ```
+
+`policy` 不是自由文本：它是一组结构化的条件（`not_author`、`role_is`、`evidence_present`、`trust_at_least`），由平台按固定上下文求值——被评估对象（阶段、产物）、证据集合、发起者与批准者。若需要更复杂的组合，使用 [RFC 0007](0007-workflow-script-syntax.md) 的受限表达式（`on` 形式、同一校验器与错误码），而不是另造一套语言；自由文本策略串在求值失败时只能「放行」或「阻塞」二选一，无法给出可定位的原因。
+
+求值契约（必须实现，顺序固定）：
+
+1. 求值在门禁评估时进行，输入是本次评估的不可变快照（证据哈希 + 参与者）；
+2. 求值失败（引用未知角色、类型不匹配、缺证据）一律记为 `blocked` 并写入原因，不能默认为通过；
+3. 所有条件必须可解释：评估结果写入事件日志时附带每条条件的真值与证据引用；
+4. 发布校验与门禁使用同一份错误码与同一套表达式语义（RFC 0007 §8）。
 
 门禁评估结果只有三种：`pass`、`blocked`、`waived`。每次评估写入事件日志，包含证据快照哈希和评估者。
 

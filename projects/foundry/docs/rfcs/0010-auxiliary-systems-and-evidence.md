@@ -151,6 +151,14 @@
 | `secrets` | key id 列表 | 只能引用，不能读取值 |
 | `tools` | 工具能力列表 | 允许调用的工具 |
 
+**声明不等于授权。** `permissions` 是注册者申请的上限，实际生效值是「平台策略 ∩ 项目允许集合 ∩ 声明值」：
+
+- `network` / `filesystem` / `secrets` / `read` 的每次越界都必须在注册或调用时被拒绝，而不是交给被调用方自觉；
+- 平台级系统（`owner.kind = platform`）与任何带 `network != none`、非空 `secrets` 的声明需要管理员审批并写入审计日志；
+- 项目级系统由项目 Owner 审批；审批结果与被批准的权限集一起持久化，权限集变化需要重新审批；
+- `auxiliary_systems.endpoint`（§9）必须是 allowlist 中的 scheme + 主机，注册时与每次调用时各校验一次，禁止内网/元数据地址（`169.254.169.254`、`127.0.0.0/8`、RFC 1918），除非显式列入 allowlist；
+- §10 的注册/调用端点需要显式角色：`POST /api/v1/auxiliary-systems` 需要管理员（平台级）或项目 Owner（项目级），`POST /api/v1/projects/{project}/invocations` 需要该项目 Member 及以上。
+
 ### 4.3 确定性
 
 | 值 | 含义 | 处理 |
@@ -223,7 +231,7 @@
 
 ### 5.3 幂等与重试
 
-- 调用必须带幂等键；相同键和相同输入返回同一 Invocation。
+- 调用必须带幂等键；幂等命中的判据是「同一项目 + 同一调用者 + 同一键 + 同一 `input_hash`」，命中时返回该调用者自己的 Invocation。项目/调用者不同或 `input_hash` 不同一律返回 `409 conflict`，绝不返回他人的记录，也不把对他人的调用当成重复调用吞掉。
 - 超时和 5xx 可以重试，使用同一 Invocation id；4xx 不重试。
 - 重试不重复计费；成本以实际执行为准，记录每次尝试。
 - 长任务支持取消；取消后输出不进入证据。
@@ -355,6 +363,9 @@ create table tool_invocations (
   project_id        uuid not null references projects (id),
   task_id           uuid,
   caller            jsonb not null,
+  -- 去重键的组成部分，取自 caller（human/agent/tool）的账号或工具 id。
+  caller_kind       text not null,
+  caller_id         text not null,
   system_id         uuid not null references auxiliary_systems (id),
   capability_id     uuid not null references auxiliary_capabilities (id),
   input_hash        text not null,
@@ -368,7 +379,11 @@ create table tool_invocations (
   error             text,
   idempotency_key   text not null,
   created_at        timestamptz not null default now(),
-  unique (idempotency_key)
+  -- 幂等键是调用方生成的字符串，只在「同一项目 + 同一调用者」内有意义：
+  -- 全局唯一会让不同项目/不同调用者的同名键互相命中，把对方的 output_refs /
+  -- policy_decision / cost 当成自己的结果返回（跨项目泄露），或让对方的调
+  -- 用被当成重复调用而不执行。
+  unique (project_id, caller_kind, caller_id, idempotency_key)
 );
 
 create table evidence (

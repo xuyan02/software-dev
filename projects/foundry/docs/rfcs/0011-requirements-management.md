@@ -412,6 +412,8 @@ create table requirement_baseline_items (
 
 ## 9. API、MCP、CLI、Web
 
+> **已失效（2026-12-04）**：本节建立在 §3.4 的转换图、§8 的四张表（`requirement_scenarios`/`requirement_holdouts`/评审状态机）之上，而这些都已随 [RFC 0020](0020-requirements-subsystem.md) 失效。当前起点见 §11：需求是 Arche `requirement` 空间的对象，评审状态是设计空间合并请求的状态，验收场景按 `arche create requirement-*` 创建。下面列出的 `transitions`、`scenarios`、`holdouts` 端点**不存在也不应实现**——实现它们只会造出 §11 明确要避免的第二份可写副本。
+
 ### 9.1 REST
 
 ```text

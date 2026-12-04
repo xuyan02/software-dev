@@ -162,6 +162,8 @@ Foundry 的 workflow 从“启动时注册的 Rust 代码”升级为**可版本
 
 ## 4. Workflow 定义语言
 
+> **已失效（2026-12-04）**：本节的 signal + guard + actions 语言已被 [RFC 0006](0006-workflow-variables.md)（operation 术语、`created` 可用于任意 stage）与 [RFC 0007](0007-workflow-script-syntax.md)（guard/action 改为文本脚本 `on`/`run`）取代。§11.2 的画布映射、§12 的发布校验、§15 的验收标准都按旧语言写成，同样以 0006/0007 为准；本节其余内容（归属、版本、可见性）仍然有效。
+
 ### 4.1 设计原则
 
 1. **声明式**：定义是数据，不是脚本；解释器执行受限 AST。
@@ -1271,12 +1273,11 @@ CLI 不提供 AST 直接编辑；结构化编辑在 Web 编辑器中完成，CLI
 |---|---|
 | Start 节点 | `initial_stage` |
 | Stage 卡片节点 | `stages[i]`；标题显示 `key`，副标题显示 `active_roles` |
-| 卡片内的输入行 | `stages[i].inputs[j]`；显示 signal、guard 摘要、actions |
-| 卡片内的子 Task 终止行 | `stages[i].child_terminal[j]`；显示 guard 摘要、actions |
-| 卡片内的创建行动作 | 仅初始 stage 的 `created` 行 |
-| 边 Stage → Stage | `inputs[j].actions` 中的 `to`，或 `child_terminal[j].actions` 中的 `to`；标签显示 signal 或 “child terminal” + guard 摘要 |
-| 边 Stage → End | `actions` 中的 `complete`；标签显示 result |
-| 无边的行 | 没有 `to`/`complete` 的转移（例如 `started`、创建下一个迭代）；卡片内显示“停留”图标 |
+| 卡片内的转移行 | `stages[i].transitions[j]`；显示 `on` 脚本摘要与 `run` 摘要（RFC 0007） |
+| 卡片内的创建行动作 | `stages[i].created`（任意 stage 都可声明，RFC 0006 §3.6） |
+| 边 Stage → Stage | `transitions[j].to`；标签显示 `on` 摘要 |
+| 边 Stage → End | `to: "ended"`（`complete` 效果已由 `to: "ended"` 取代，RFC 0006 §3.6）；标签显示 result |
+| 无边的行 | 没有 `to` 的转移；卡片内显示“停留”图标 |
 | 角色面板 | 顶层 `roles` |
 | 校验面板 | 服务端校验结果，按 AST 路径定位 |
 
@@ -1317,6 +1318,8 @@ CLI 不提供 AST 直接编辑；结构化编辑在 Web 编辑器中完成，CLI
 - 版本 diff 是后续增强：前端可获取两个版本 AST 做结构化对比，不需要新 API；本期不做也可以，先保证版本可读和可复制。
 
 ## 12. 校验规则
+
+> **已失效（2026-12-04）**：本节按 §4 的旧语言写成（`inputs`/`signal`/`guard`/`complete`/初始 stage 的 `created`）。当前发布校验见 [RFC 0007](0007-workflow-script-syntax.md) §8 与 `crates/domain/src/task/definition/validate.rs`；错误码以代码为准。
 
 ### 12.1 Error（阻止发布）
 
