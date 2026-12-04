@@ -40,15 +40,7 @@ fn creates_technical_code_objects() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     run(&["create", "technical-system", "--name", "app"]);
     run(&[
@@ -117,15 +109,7 @@ fn imports_documents_and_applies_batch() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     run(&["create", "technical-system", "--name", "app"]);
 
     let document = temp.path().join("position.json");
@@ -181,15 +165,7 @@ fn repack_keeps_objects_readable() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     run(&["create", "technical-system", "--name", "app"]);
     run(&["repack"]);
     let shown = run(&["show", "technical/app"]);
@@ -351,15 +327,7 @@ fn requirement_function_create_update_and_batch_accept_all_fields() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     run(&[
         "create",
         "requirement-system",
@@ -497,20 +465,28 @@ fn arche() -> Command {
     Command::new(env!("CARGO_BIN_EXE_arche"))
 }
 
+/// Run one `arche` command in `dir`, assert it succeeded, and answer its stdout.
+///
+/// Every test that drives the CLI goes through this (or [`arche_status`] when the exit
+/// status is the thing under test): one command run has one meaning here, so a case cannot
+/// pass with an exit status its own call site no longer checks.
+fn arche_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = arche_status(dir, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Run one `arche` command in `dir` and answer its output without judging the status.
+fn arche_status(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    arche().current_dir(dir).args(args).output().unwrap()
+}
+
 #[test]
 fn status_and_diff_name_the_same_changes_in_the_same_order() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     run(&["create", "technical-system", "--name", "app"]);
     run(&["add", "-A"]);
     run(&["commit", "-m", "one"]);
@@ -590,15 +566,7 @@ fn a_batch_update_replaces_a_reference_list_instead_of_appending() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     for name in ["dev", "ops"] {
         run(&[
             "create",
@@ -649,15 +617,18 @@ fn a_batch_update_replaces_a_reference_list_instead_of_appending() {
     }
 }
 
-#[test]
-fn init_create_show() {
+/// A temporary repository, initialised, as every CLI case starts.
+fn initialized_repo() -> TempDir {
     let temp = TempDir::new().unwrap();
-    let init = arche()
-        .arg("init")
-        .arg(temp.path())
-        .output()
-        .expect("run arche init");
-    assert!(init.status.success(), "{:?}", init);
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    temp
+}
+
+/// A technical object and its module are created, documented, committed and commented on.
+#[test]
+fn technical_objects_show_commits_and_comments() {
+    let temp = initialized_repo();
 
     let create = arche()
         .current_dir(temp.path())
@@ -790,6 +761,12 @@ fn init_create_show() {
     let stdout = String::from_utf8(comments.stdout).unwrap();
     assert!(stdout.contains("1\tresolved\ttechnical/app\t补充错误码"));
     assert!(stdout.contains("conclusion (by reviewer-agent): 已补充"));
+}
+
+/// A concept carries its name and explanation, and is listed under its qname.
+#[test]
+fn concepts_are_created_and_listed() {
+    let temp = initialized_repo();
 
     let concept = arche()
         .current_dir(temp.path())
@@ -813,6 +790,13 @@ fn init_create_show() {
     let stdout = String::from_utf8(concepts.stdout).unwrap();
     assert!(stdout.contains("concept/domain/agent"));
     assert!(stdout.contains("智能体"));
+}
+
+/// The requirement objects (system, module, user, function, story) accept their fields,
+/// references and batch import, and the recursive view lists them.
+#[test]
+fn requirement_objects_are_created_shown_updated_and_batched() {
+    let temp = initialized_repo();
 
     let system = arche()
         .current_dir(temp.path())
@@ -1308,21 +1292,9 @@ fn structure_and_doc_checks_cover_authoring_commands() {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     let fail = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
+        let output = arche_status(temp.path(), args);
         assert!(!output.status.success(), "{args:?} unexpectedly passed");
         output
     };
@@ -1603,11 +1575,7 @@ fn the_stdio_listing_answers_a_missing_branch_instead_of_failing() {
 fn pull_fast_forwards_keeps_local_commits_and_rejects_divergence() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -1678,11 +1646,7 @@ fn pull_fast_forwards_keeps_local_commits_and_rejects_divergence() {
 fn pull_rebase_replays_local_changes_on_top_of_remote() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -1732,11 +1696,7 @@ fn pull_rebase_replays_local_changes_on_top_of_remote() {
 fn pull_rebase_reports_conflicting_objects() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -1798,11 +1758,7 @@ fn pull_rebase_reports_conflicting_objects() {
 fn pull_rebase_manual_keeps_a_backup_and_resets_to_remote() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -1868,11 +1824,7 @@ fn pull_rebase_manual_keeps_a_backup_and_resets_to_remote() {
 fn pull_discard_resets_the_branch_and_worktree_to_remote() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -1948,11 +1900,7 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
 fn pull_discard_on_a_branch_the_remote_deleted_keeps_the_local_branch() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2022,11 +1970,7 @@ fn pull_discard_on_a_branch_the_remote_deleted_keeps_the_local_branch() {
 fn pull_rebase_on_a_new_local_branch_is_a_noop() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2064,11 +2008,7 @@ fn pull_rebase_on_a_new_local_branch_is_a_noop() {
 fn fetch_and_pull_keep_a_local_comment_resolution_the_remote_has_not_seen() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2130,11 +2070,7 @@ fn fetch_and_pull_keep_a_local_comment_resolution_the_remote_has_not_seen() {
 fn fetch_brings_in_a_comment_resolution_another_workspace_pushed() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2203,11 +2139,7 @@ fn fetch_brings_in_a_comment_resolution_another_workspace_pushed() {
 fn push_only_sends_the_current_branch() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2249,11 +2181,7 @@ fn push_only_sends_the_current_branch() {
 fn push_creates_a_missing_remote_branch() {
     let server = TempDir::new().unwrap();
     let server_repo = server.path().join("server");
-    let run_in = |dir: &std::path::Path, args: &[&str]| {
-        let output = arche().current_dir(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run_in = |dir: &std::path::Path, args: &[&str]| arche_in(dir, args);
     run_in(server.path(), &["init", server_repo.to_str().unwrap()]);
     run_in(
         &server_repo,
@@ -2337,12 +2265,7 @@ fn requirement_check_reports_each_field_as_a_diagnostic() {
     assert!(init.status.success(), "{init:?}");
 
     let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
+        arche_in(temp.path(), args);
     };
     run(&[
         "create",
@@ -2375,12 +2298,7 @@ fn requirement_check_rejects_fields_forbidden_by_function_type() {
     assert!(init.status.success(), "{init:?}");
 
     let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
+        arche_in(temp.path(), args);
     };
     run(&[
         "create",
@@ -2579,15 +2497,7 @@ fn requirement_story_display_name_is_required_and_updated() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     let missing = arche()
         .current_dir(temp.path())
@@ -2677,15 +2587,7 @@ fn interaction_space_create_show_check() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     run(&[
         "create",
@@ -2806,15 +2708,7 @@ fn interaction_surfaces_and_flow_directory_round_trip() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     run(&[
         "create",
@@ -2966,15 +2860,7 @@ fn interaction_cli_elements_use_hierarchical_qnames() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     run(&[
         "create",
@@ -3061,15 +2947,7 @@ fn uploads_and_downloads_ui_mockup_images() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     let png = b"\x89PNG\r\n\x1a\nmockup".to_vec();
     let source = temp.path().join("mockup.png");
@@ -3507,15 +3385,7 @@ fn a_stdio_server_says_which_branches_are_protected() {
 #[test]
 fn a_refset_block_moves_all_its_refs_or_none_of_them() {
     let temp = TempDir::new().unwrap();
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
     arche().arg("init").arg(temp.path()).output().unwrap();
     let base = fs::read_to_string(temp.path().join(".arche/refs/heads/main"))
         .unwrap()
@@ -3586,15 +3456,7 @@ fn a_cleared_comment_is_restored() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     run(&["create", "technical-system", "--name", "app"]);
     run(&["comment", "add", "technical/app", "补充错误码"]);
@@ -3648,15 +3510,7 @@ fn a_flow_naming_another_systems_element_is_reported() {
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let run = |args: &[&str]| {
-        let output = arche()
-            .current_dir(temp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |args: &[&str]| arche_in(temp.path(), args);
 
     for system in ["platform", "admin"] {
         run(&[
