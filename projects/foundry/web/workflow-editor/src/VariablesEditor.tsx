@@ -117,6 +117,7 @@ function InitialField({
 export function VariablesEditor({
   vars,
   readOnly,
+  taskScope = false,
   existing = [],
   emptyHint,
   highlight,
@@ -125,6 +126,8 @@ export function VariablesEditor({
 }: {
   vars: Record<string, VarSpec>;
   readOnly: boolean;
+  /** Task variables: offer the `reset_on_retry` flag. */
+  taskScope?: boolean;
   /** Names that are already taken elsewhere and cannot be used here. */
   existing?: string[];
   emptyHint: string;
@@ -231,6 +234,7 @@ export function VariablesEditor({
             <dd>
               {VAR_TYPE_LABELS[spec.type]}
               {spec.initial !== undefined && ` · 初始 ${displayValue(spec)}`}
+              {spec.reset_on_retry === true && ' · 重试时重置'}
             </dd>
           </div>
         ))}
@@ -309,6 +313,31 @@ export function VariablesEditor({
                 )
               }
             />
+            {taskScope && (
+              <label
+                className="checkbox"
+                title="retry 开始新一轮时把这个任务变量置回初始值；失败出口读的进度计数需要它，否则重试会带着上一轮花掉的预算进入新一轮"
+              >
+                <input
+                  type="checkbox"
+                  checked={spec.reset_on_retry === true}
+                  aria-label={`${key} 重试时重置`}
+                  onChange={(event) =>
+                    onChange(
+                      {
+                        ...vars,
+                        [key]: {
+                          ...spec,
+                          reset_on_retry: event.target.checked ? true : undefined,
+                        },
+                      },
+                      { label: `修改变量 ${key} 重试时重置` },
+                    )
+                  }
+                />
+                重试时重置
+              </label>
+            )}
             <button
               type="button"
               className="icon"

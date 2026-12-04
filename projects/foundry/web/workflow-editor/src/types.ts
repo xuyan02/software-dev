@@ -26,6 +26,13 @@ export interface VarSpec {
   display_name: string;
   /** The value the variable starts with. `actor_set` variables start empty. */
   initial?: InitialValue;
+  /**
+   * Task variables only: reset to the declared initial value when `retry` starts a new
+   * round. Failure exits read task-level progress budgets (`blocked_rounds`,
+   * `resubmit_rounds`), so a retried round that keeps the spent budget ends in the same
+   * failure on its first step.
+   */
+  reset_on_retry?: boolean;
 }
 
 export interface OperationSpec {

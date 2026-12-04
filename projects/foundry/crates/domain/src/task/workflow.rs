@@ -239,16 +239,41 @@ impl<'a> WorkflowContext<'a> {
         );
     }
 
-    /// `retry` starts the stage over, so the `result` of the attempt that failed is not this
-    /// task's answer any more. Leaving it set made a retried stage whose exit conditions read
-    /// it end again before it did anything: `design_consistency_maintenance.dispatch` leaves
-    /// for `dispatch_failed` on `result == 'failed'`, so retrying that stage bounced straight
-    /// back into its failure stage.
-    pub fn clear_result(&mut self) {
+    /// `retry` starts a new round, so nothing that belonged to the attempt that failed may
+    /// survive into it.
+    ///
+    /// The `result` of that attempt is not this task's answer any more: leaving it set made a
+    /// retried stage whose exit conditions read it end again before it did anything
+    /// (`design_consistency_maintenance.dispatch` leaves for `dispatch_failed` on
+    /// `result == 'failed'`).
+    ///
+    /// Task variables declared `reset_on_retry` go back to their declared initial value.
+    /// They are the per-round progress budgets a failure exit reads, and those exits only
+    /// reset them on the success path (`verify:ready` zeroes `blocked_rounds`,
+    /// `summary:submitted` zeroes `resubmit_rounds`), so a retried round used to inherit the
+    /// budget it had already spent: `test_iteration`/`design_iteration`/
+    /// `development_iteration` left `verify` for `failed` again on the first blocked round of
+    /// the new attempt (`blocked_rounds` was still 3), and a retried `code_summary_group`
+    /// that still had nothing new to submit went straight back to `failed` on
+    /// `resubmit_rounds >= 2` without ever reaching `style_review`.
+    pub fn begin_retried_round(&mut self) {
         self.task.task_variables.insert(
             RESULT_VARIABLE.to_string(),
             VariableValue::String(String::new()),
         );
+        let workflow = self.workflow;
+        let Some(body) = workflow.body() else {
+            return;
+        };
+        let reset: Vec<(String, VariableValue)> = body
+            .vars
+            .iter()
+            .filter(|(_, spec)| spec.reset_on_retry)
+            .map(|(name, spec)| (name.clone(), spec.initial_value()))
+            .collect();
+        for (name, value) in reset {
+            self.task.task_variables.insert(name, value);
+        }
     }
 
     /// Recompute the current stage's active actors without touching variables,

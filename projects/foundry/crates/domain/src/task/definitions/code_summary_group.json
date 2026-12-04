@@ -8,7 +8,7 @@
     {"name": "conflict_resolver", "kind": "agent", "assignment": "code_summary_group"}
   ],
   "vars": {
-    "resubmit_rounds": {"type": "int", "display_name": "Rounds that resubmitted unchanged content"}
+    "resubmit_rounds": {"type": "int", "display_name": "Rounds that resubmitted unchanged content", "reset_on_retry": true}
   },
   "initial_stage": "summary",
   "stages": [

@@ -2677,6 +2677,102 @@ fn retrying_a_stage_clears_the_result_of_the_failed_attempt() {
 }
 
 #[test]
+fn retrying_an_iteration_restores_its_blocked_round_budget() {
+    // `verify` leaves for `failed` on `blocked_rounds >= 3`, and only `verify:ready` zeroes
+    // that task-level counter. A retried round therefore inherited the budget it had already
+    // spent: `retry` re-entered `dispatch`, and the first `verify:blocked` of the new attempt
+    // (3 + 1) went straight back to `failed`, so the round `retry_to` bought ended after one
+    // blocked round with the same symptom and no hint that the budget was gone.
+    let workflow = builtin("test_iteration");
+    let mut parent = with_vars(
+        &workflow,
+        task("test_iteration", TaskState::Failed, Some("failed")),
+    );
+    parent
+        .task_variables
+        .insert("blocked_rounds".to_string(), VariableValue::Int(3));
+    let retried = operation(
+        &workflow,
+        aggregate(parent, vec![], vec![], vec![]),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("dispatch"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+    assert_eq!(
+        retried.task.task_variables.get("blocked_rounds"),
+        Some(&VariableValue::Int(0)),
+        "the retried round must start with its whole budget, not the spent one"
+    );
+}
+
+#[test]
+fn retrying_a_group_restores_its_resubmit_budget() {
+    // `summary` leaves for `failed` on `resubmit_rounds >= 2` and only `summary:submitted`
+    // zeroes the counter, so a group that was retried after two unchanged resubmissions went
+    // straight back to `failed` whenever the new round again had nothing new to submit -
+    // `failed.retry_to` pointed at `summary`, but that round could never reach `style_review`.
+    let workflow = builtin("code_summary_group");
+    let summarizer = Uuid::now_v7();
+    let mut parent = with_vars(
+        &workflow,
+        task("code_summary_group", TaskState::Failed, Some("failed")),
+    );
+    parent
+        .task_variables
+        .insert("resubmit_rounds".to_string(), VariableValue::Int(2));
+    let retried = operation(
+        &workflow,
+        aggregate(
+            parent,
+            vec![actor(Uuid::now_v7(), "summarizer", summarizer, true)],
+            vec![],
+            vec![],
+        ),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("summary"));
+    assert_eq!(
+        retried.task.task_variables.get("resubmit_rounds"),
+        Some(&VariableValue::Int(0))
+    );
+
+    // The retried round is still allowed to be a round without new content: it is
+    // resubmitted (counter back to 1) and continues to the style review instead of ending in
+    // the failure stage it was just retried out of.
+    let resubmitted = operation(&workflow, aggregate_of(retried), "resubmitted", summarizer);
+    assert_eq!(resubmitted.task.stage.as_deref(), Some("style_review"));
+    assert_eq!(resubmitted.task.state, TaskState::InProgress);
+}
+
+#[test]
+fn validator_rejects_reset_on_retry_on_a_stage_variable() {
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [{
+                "name": "work",
+                "vars": {"attempts": {"type": "int", "display_name": "尝试次数", "reset_on_retry": true}},
+                "transitions": []
+            }]
+        }"#,
+    )
+    .unwrap();
+    let validation = validate(&body, &|_| true);
+    assert!(
+        validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "reset_on_retry_on_stage_variable"),
+        "{:?}",
+        validation.errors
+    );
+}
+
+#[test]
 fn a_failed_result_still_refuses_a_child_that_is_still_running() {
     // A failing result exempts the child that *already failed* - the exit happens because of
     // it - but not the children that are still on their way: a `pending` child is a group

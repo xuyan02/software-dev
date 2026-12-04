@@ -179,14 +179,16 @@ function initialText(spec: VarSpec): string {
 }
 
 function varDetail(spec: VarSpec): string {
-  return `${spec.type} · ${spec.display_name} · 初始 ${initialText(spec)}`;
+  const retry = spec.reset_on_retry === true ? ' · 重试时重置' : '';
+  return `${spec.type} · ${spec.display_name} · 初始 ${initialText(spec)}${retry}`;
 }
 
 function sameVar(before: VarSpec, after: VarSpec): boolean {
   return (
     before.type === after.type &&
     before.display_name === after.display_name &&
-    before.initial === after.initial
+    before.initial === after.initial &&
+    before.reset_on_retry === after.reset_on_retry
   );
 }
 

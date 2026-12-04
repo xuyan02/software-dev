@@ -83,7 +83,7 @@
 
 变量有两个作用域：
 
-- workflow 顶层的 `vars` 是 task 变量；Task 创建时初始化，跨 stage 保留。
+- workflow 顶层的 `vars` 是 task 变量；Task 创建时初始化，跨 stage 保留（声明了 `reset_on_retry` 的在 `retry` 开始新一轮时回到初始值）。
 - stage 的 `vars` 是 stage 变量；每次进入 stage（包括自转移）按声明重新初始化，离开后丢弃。
 
 | 字段 | 说明 |
@@ -91,6 +91,7 @@
 | `type` | `bool` / `string` / `int` / `actor_set` |
 | `display_name` | 展示名；必填 |
 | `initial` | 可选初始值；类型必须与 `type` 一致。`actor_set` 不能声明初始值 |
+| `reset_on_retry` | 只对 task 变量有效：`retry` 开始新一轮时把它置回声明的初始值（见下文 `retry`）。stage 变量每次进入都会重新初始化，声明它是校验错误 |
 
 | 类型 | 未声明 `initial` 时的值 |
 |---|---|
@@ -199,10 +200,13 @@
 - transition 的 action 读不到 `event.*`；读写的变量与触发器 action 使用同一个合并作用域。
 - 一次触发器至多执行一条 transition；进入新 stage 后不会再次求值。
 - `retry` 重入失败阶段的 `retry_to` 指向的 stage，并立刻对新 stage 求值一次 transition：重入按一次新的进入处理
-  （stage 变量重置、`created` 重新执行），内置 `result` 被清空（失败那一次的答案不再是本轮的答案，否则读
-  `result` 的出口会立刻再触发一次），然后按当前状态求值一次 transition。只在重入后等事件是不够的：停在失败
-  阶段期间的 `child.state_changed` 已经被丢弃，而既没有 operation 也没有 role 的 stage（如
-  `design_consistency_maintenance.waiting`）没有别的事件能唤醒它，任务会永远停在 `in_progress`。
+  （stage 变量重置、`created` 重新执行），失败那一次的痕迹也不带进新一轮——内置 `result` 被清空（失败那一次的
+  答案不再是本轮的答案，否则读 `result` 的出口会立刻再触发一次），声明了 `reset_on_retry` 的 task 变量置回
+  声明的初始值（失败出口读的正是这些进度计数，例如 `blocked_rounds`、`resubmit_rounds`；它们只在成功路径上
+  归零，不重置就会让重试的一轮在第一次失败时回到同一个失败出口），然后按当前状态求值一次 transition。只在
+  重入后等事件是不够的：停在失败阶段期间的 `child.state_changed` 已经被丢弃，而既没有 operation 也没有 role
+  的 stage（如 `design_consistency_maintenance.waiting`）没有别的事件能唤醒它，任务会永远停在
+  `in_progress`。没有 `retry_to` 的失败（平台 `failed` 操作保留 stage）走同一条路径，只是不重入 stage。
 - 自转移按一次新的进入处理：stage 变量重置为初始值、task 变量保留、`active_roles` 重新激活、`created` 重新执行。
 - `to` 为 `ended` 时任务完成：若内置 `result` 非空则写入 `task.result`，写入 `completed_at`，清空 active actors；`task.stage` 保持为转移前的 stage。
 - 完成要求依赖与直接子任务都已就位，但两处闸门都带同一组例外：`result` 为 `failed` / `infeasible` /

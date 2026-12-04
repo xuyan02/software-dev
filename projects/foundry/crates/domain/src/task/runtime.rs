@@ -119,9 +119,12 @@ pub async fn apply(
                     .and_then(|stage| stage.retry_to.clone())
             });
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
-            // The result of the attempt that failed is not this task's answer any more; a
-            // stage whose exit conditions read it would otherwise leave again immediately.
-            ctx.clear_result();
+            // Nothing of the attempt that failed survives into the new round: the result it
+            // wrote, and the task-level progress counters declared `reset_on_retry` that a
+            // stage's failure exit reads. Both are decided here, before the stage is
+            // re-entered, so the branch without a `retry_to` (a platform failure keeps its
+            // stage) starts from the same clean round.
+            ctx.begin_retried_round();
             let Some(target) = target else {
                 ctx.set_state(TaskState::InProgress)?;
                 return Ok(ctx.into_mutation());

@@ -83,6 +83,17 @@ pub struct VarSpec {
     /// `actor_set` variables always start empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<InitialValue>,
+    /// Task variables only: reset to the declared initial value when `retry` starts a
+    /// new round. Failure exits read task-level progress counters (`blocked_rounds`,
+    /// `resubmit_rounds`); a counter that keeps the budget it already spent makes every
+    /// retried round fail again on its first step. Stage variables are re-initialized on
+    /// entry, so declaring it there is a validation error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reset_on_retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl VarSpec {

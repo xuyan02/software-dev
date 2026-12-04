@@ -5,7 +5,7 @@
     {"name": "verifier", "kind": "agent", "assignment": "development_iteration"}
   ],
   "vars": {
-    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified"}
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified", "reset_on_retry": true}
   },
   "initial_stage": "dispatch",
   "stages": [

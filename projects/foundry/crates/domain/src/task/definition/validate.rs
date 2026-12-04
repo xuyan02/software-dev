@@ -305,6 +305,16 @@ fn validate_stage(
 
     for (name, spec) in &stage.vars {
         validate_var(name, spec, &format!("{path}.vars.{name}"), validation);
+        if spec.reset_on_retry {
+            validation.error(
+                format!("{path}.vars.{name}.reset_on_retry"),
+                "reset_on_retry_on_stage_variable",
+                format!(
+                    "stage variable {name:?} is re-initialized on every stage entry; \
+                     reset_on_retry is only meaningful for task variables"
+                ),
+            );
+        }
         if task_var_types.contains_key(name) {
             validation.error(
                 format!("{path}.vars.{name}"),

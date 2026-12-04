@@ -331,14 +331,24 @@ MCP/REST 客户端直接调这个接口；控制台上还没有对应的检查�
 
 ## 软件开发根流程
 
-`software_development`、`maintenance_development`、`autonomous_software_development` 都可以作为项目根流程，其中 `software_development` 是推荐的统一流程：
+内置流程里唯一被列为根流程的是 `software_development`（`ENABLED_ROOT_WORKFLOWS`，
+`crates/domain/src/task/definition/builtin.rs`）：项目根任务的候选列表 `root_candidates` 按这份清单
+过滤，控制台与 CLI 的根流程下拉也只列它。`maintenance_development` 和 `autonomous_software_development`
+都不在这份清单里：前者只把 `triage` 子任务拉起来后长期停在 `running`，用于已经进入维护期的项目
+（项目创建只要求 `root_workflow_id` 解析到一个已发布版本，所以它仍可被显式指定，但不会被列出来）；
+后者和 `project` 一样是早期生命周期的第二份定义，已停用（`DISABLED_WORKFLOWS`），只为历史任务的
+pinned 版本保留。
 
-```text
-setup（project_setup 智能体）
-  → running
-```
+根流程没有 `setup` 阶段，也没有 `project_setup` 智能体：项目创建时根任务与项目在同一个事务里插入
+（`insert_with_root`），`Created` 事件直接在唯一的 `running` 阶段求值——`created` 先
+`set_state: in_progress`，再创建八个子任务（七个长期迭代——需求设计、交互设计、视觉设计、架构设计、
+详细设计、开发、测试——加一个分诊），`task.created` 事件另外创建一条“项目澄清”Issue。此后根任务长期
+停在 `running`：没有 operation、没有 transition，也没有出口。
 
-`setup` 阶段创建一个名为“日常检查”的项目触发器：
+“日常检查”触发器不是根任务创建的，它由控制面启动时确保：`services/control-plane/src/main.rs` 对每个
+项目调用 `TriggerService::ensure_daily_check`（`crates/app/src/trigger.rs`），缺触发器时按下面的默认值
+插入，已有 workflow 为 `daily_check` 的触发器则复用（把系统默认的名称/描述/标题模板升级到当前文案，
+项目自定义过的不动）：
 
 ```json
 {
@@ -349,7 +359,7 @@ setup（project_setup 智能体）
 }
 ```
 
-如果同名触发器已存在则复用。创建成功后根任务进入 `running` 并长期保持运行；用户可以在项目页手动运行日常检查。
+用户也可以在项目页手动运行日常检查。
 
 `daily_check` 由触发器创建，`audits` 阶段一次性并行创建四个子任务：
 

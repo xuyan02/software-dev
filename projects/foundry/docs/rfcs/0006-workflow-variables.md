@@ -596,6 +596,7 @@ alter table tasks
 | `invalid_variable_name` | 变量名不匹配 `[a-z][a-z0-9_]*`。 |
 | `duplicate_variable` | 同一作用域（task 或某个 stage）内变量名重复。 |
 | `variable_shadows_task_variable` | stage 变量与 task 变量同名。 |
+| `reset_on_retry_on_stage_variable` | stage 变量声明了 `reset_on_retry`（stage 变量每次进入都会重新初始化）。 |
 | `invalid_display_name` | `display_name` 缺失、trim 后为空，或超过 100 个字符。 |
 | `invalid_variable_type` | 类型不是 `bool`、`string`、`int`、`actor_set`。 |
 | `invalid_initial_value` | `initial` 与声明类型不匹配，或 `actor_set` 声明了 `initial`。 |
@@ -658,7 +659,7 @@ alter table tasks
 ### 7.1 类型与 API
 
 - `WorkflowBody` 增加 task 级 `vars`；`WorkflowStage` 增加 `vars`、`operations`、`events`、`transitions`；移除 `inputs`、`child_terminal`、`terminal` 和 `result`。
-- `VarSpec { type, display_name, initial? }`。
+- `VarSpec { type, display_name, initial?, reset_on_retry? }`（`reset_on_retry` 只对 task 变量有效：`retry` 开始新一轮时置回 `initial`）。
 - `OperationSpec { name, display_name, description, roles, action }`。
 - `EventSpec { event, action }`。
 - `TransitionSpec { on: String, action: String, to: String }`；`to` 是 stage 名或 `ended`；没有 `effects`，没有结构化的 `Guard` 对象。

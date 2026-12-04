@@ -51,7 +51,7 @@ workflow 中的字符串，两者刻意分开：
 |---|---|---|
 | `pending` | 尚未开始 | `start`（保留操作）→ `in_progress` |
 | `in_progress` | 当前 stage 正在推进 | 阶段动作发操作；`failed` 进入可重试失败；`abandon`（以 `abandoned` 完成） |
-| `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result` 并立刻求值一次 transition）/ `abandon`（以 `abandoned` 完成） |
+| `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result`、把声明了 `reset_on_retry` 的进度计数置回初始值，并立刻求值一次 transition）/ `abandon`（以 `abandoned` 完成） |
 | `completed` | 终态；`result` 说明结果（`completed` / `approved` / `abandoned` 等） | — |
 
 `abandon`（`POST /tasks/{id}/abandon`，控制台「放弃任务」）是卡住的活跃任务的人工出口，所以

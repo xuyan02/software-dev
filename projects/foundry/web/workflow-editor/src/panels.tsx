@@ -34,11 +34,14 @@ export function TaskVarsPanel({
     <section className="panel" data-panel="taskvars">
       <h2>任务变量</h2>
       <p className="hint">
-        跨 stage 保留。result 是内置任务级 string 变量，不在这里声明。
+        跨 stage 保留。result 是内置任务级 string 变量，不在这里声明。勾选「重试时重置」的变量在
+        retry 开始新一轮时回到初始值——失败出口读的进度计数（如 blocked_rounds）需要它，否则重试会带着
+        上一轮花掉的预算进入新一轮。
       </p>
       <VariablesEditor
         vars={body.vars}
         readOnly={readOnly}
+        taskScope
         existing={existing}
         emptyHint="尚未声明任务变量"
         highlight={selectedName}
