@@ -392,6 +392,13 @@ pub struct TaskChild {
 /// A child task a `create_issue` action asked to create alongside the Issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskIssueTask {
+    /// The id the child is created with.
+    ///
+    /// `create_issue` with a `task_workflow` creates its child where the statement runs, so a
+    /// count or a title later in the same action sees it; the id is decided at that point and the
+    /// mutation adopts the child under it (`WorkflowContext::create_issue`), so the child the
+    /// script counted is the child storage gets.
+    pub id: Uuid,
     pub workflow: String,
     pub title: String,
 }
@@ -405,8 +412,9 @@ pub struct TaskIssueCreate {
     pub relation: String,
     /// When present, the Issue starts in this work pool instead of Open.
     pub pool: Option<String>,
-    /// When present, the engine creates this child task and links the Issue to
-    /// it; otherwise the Issue links to the task running the action.
+    /// When present, the Issue links to this child task instead of to the task running the
+    /// action. The child was created where the `create_issue` statement ran, not when the
+    /// mutation is persisted, so the action's own counts and titles saw it.
     pub task: Option<TaskIssueTask>,
     /// Resolved by the workflow context before the mutation is persisted.
     pub link_task_id: Option<Uuid>,

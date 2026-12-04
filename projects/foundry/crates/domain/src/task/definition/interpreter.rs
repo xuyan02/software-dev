@@ -291,6 +291,10 @@ async fn run_script(
     };
 
     let mut values = merged_values(ctx);
+    // The children this mutation already created. The action appends the ones its
+    // `create_issue(task_workflow = ...)` statements create as they run, so the counts and titles
+    // inside one action agree with the transition conditions that run after it.
+    let mut created_children = ctx.created_children().to_vec();
     let result = {
         let active = |role: &str| ctx.active_actors(role);
         let mut context = RuntimeContext {
@@ -299,7 +303,7 @@ async fn run_script(
             task_title: &ctx.task().title,
             active_actors: &active,
             stored_children: ctx.stored_children(),
-            created_children: ctx.created_children(),
+            created_children: &mut created_children,
             conn: reborrow(&mut conn),
             event,
         };
@@ -324,6 +328,9 @@ async fn evaluate_transitions(
     let known = |_: &str| true;
     let values = merged_values(ctx);
     let mut matched: Option<usize> = None;
+    // A condition creates no children, but it counts the same list an action sees - the mutation's
+    // created children - so it is seeded the same way (`run_script`).
+    let mut created_children = ctx.created_children().to_vec();
     for (index, transition) in stage.transitions.iter().enumerate() {
         let compiled = {
             let scope = ScriptScope {
@@ -342,7 +349,7 @@ async fn evaluate_transitions(
             task_title: &ctx.task().title,
             active_actors: &active,
             stored_children: ctx.stored_children(),
-            created_children: ctx.created_children(),
+            created_children: &mut created_children,
             conn: reborrow(&mut conn),
             event: None,
         };

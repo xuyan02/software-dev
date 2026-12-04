@@ -610,7 +610,16 @@ impl<'a> WorkflowContext<'a> {
     }
 
     fn create_child(&mut self, workflow: &str, title: String) -> Uuid {
-        let id = Uuid::now_v7();
+        self.create_child_at(Uuid::now_v7(), workflow, title)
+    }
+
+    /// Create a child under the id the caller already named.
+    ///
+    /// A `create_issue` statement with a `task_workflow` creates its child where the statement
+    /// runs, so the counts and titles after it in the same action see it; the id is decided there
+    /// and adopted here, which is what makes the child the action counted and the child this
+    /// mutation persists the same one.
+    fn create_child_at(&mut self, id: Uuid, workflow: &str, title: String) -> Uuid {
         let child = TaskDAO {
             id,
             project_id: self.task.project_id,
@@ -666,12 +675,18 @@ impl<'a> WorkflowContext<'a> {
         id
     }
 
+    /// Adopt the child a `create_issue` statement created while the action ran.
+    ///
+    /// The statement creates the child itself (`script::Statement::CreateIssue`), so the counts
+    /// and titles after it in the same action already saw it; here the mutation takes it under the
+    /// same id, which is what makes "the child a count saw" and "the child storage gets" one
+    /// child rather than two.
     pub(crate) fn create_issue(
         &mut self,
         mut issue: crate::TaskIssueCreate,
     ) -> Result<(), TaskError> {
         let link_task_id = if let Some(task) = issue.task.take() {
-            self.create_child(task.workflow.as_str(), task.title)
+            self.create_child_at(task.id, task.workflow.as_str(), task.title)
         } else {
             self.task.id
         };

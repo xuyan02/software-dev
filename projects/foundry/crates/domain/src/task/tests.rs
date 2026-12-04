@@ -2117,6 +2117,57 @@ fn validator_rejects_a_chain_of_prefix_operators() {
 }
 
 #[test]
+fn validator_rejects_a_chain_of_else_if_branches() {
+    // `if …{} else if …{}` recurses inside `if_statement`, not through `statement`, and the
+    // condition's expression has already left its depth by the time the `else` is read, so an
+    // uncounted recursion there kept `MAX_DEPTH` at the baseline for the whole chain: `else if
+    // true{}` is one link per 14 bytes, i.e. ~1100 links inside `MAX_SOURCE_BYTES`, each a parser
+    // frame and one frame per later walk of the AST (the depth check, `Checker`, run time).
+    let deep = crate::task::script::MAX_DEPTH + 8;
+    let body = |action: &str| -> WorkflowBody {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [{
+                "name": "work",
+                "events": [{"event": "task.created", "action": action}]
+            }]
+        }))
+        .unwrap()
+    };
+    for action in [
+        format!("if true {{}}{}", "else if true{}".repeat(deep)),
+        // The same chain at the size `MAX_SOURCE_BYTES` still allows: refused while parsing, not
+        // by the stack running out (which aborts the process where this test is run).
+        format!("if true {{}}{}", "else if true{}".repeat(1_100)),
+    ] {
+        let validation = validate(&body(&action), &|_| true);
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|issue| issue.code == "script_too_deep"),
+            "expected script_too_deep for a chain of {} characters, got {:?}",
+            action.len(),
+            validation.errors
+        );
+    }
+    // The budget is the one `{}` nesting pays too, so a chain just inside it still parses.
+    let depth = crate::task::script::MAX_DEPTH - 2;
+    let shallow = format!("if true {{}}{}", "else if true{}".repeat(depth));
+    let validation = validate(&body(&shallow), &|_| true);
+    assert!(
+        !validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_too_deep"),
+        "an else-if chain {depth} deep is inside MAX_DEPTH: {:?}",
+        validation.errors
+    );
+}
+
+#[test]
 fn validator_reports_never_triggered_transitions() {
     let body: WorkflowBody = serde_json::from_str(
         r#"{
@@ -2304,6 +2355,58 @@ fn create_issue_action_emits_issue_create() {
     assert_eq!(child.workflow.as_str(), "goal_clarification");
     assert_eq!(child.title, "项目文档撰写");
     assert_eq!(issue.link_task_id, Some(child.id));
+}
+
+#[test]
+fn an_action_counts_the_children_it_creates_while_it_runs() {
+    // `create_issue(task_workflow = ...)` creates its child where the statement runs, so a count or
+    // a title later in the same action sees it. The child used to be created after the whole
+    // action: both titles below rendered "Iteration 1" (nothing counted the first child), and
+    // `first` was `false` although the transition condition that runs right after the action saw
+    // one child - one expression, two answers in one trigger.
+    let action = "create_issue(kind = 'task_request', title = 'Plan 1', task_workflow = 'iteration', task_title = 'Iteration {count_children(\\'iteration\\') + 1}')\n\
+                  first = count_children('iteration') == 1\n\
+                  create_issue(kind = 'task_request', title = 'Plan 2', task_workflow = 'iteration', task_title = 'Iteration {count_children(\\'iteration\\') + 1}')";
+    let body: WorkflowBody = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "roles": [],
+        "initial_stage": "plan",
+        "stages": [{
+            "name": "plan",
+            "vars": {"first": {"type": "bool", "display_name": "First"}},
+            "events": [{"event": "task.created", "action": action}]
+        }]
+    }))
+    .unwrap();
+    let workflow = DefinitionWorkflow::new("plan", body);
+    let mutation = apply(
+        &workflow,
+        aggregate(
+            task("plan", TaskState::Pending, None),
+            vec![],
+            vec![],
+            vec![],
+        ),
+        TaskEvent::Created,
+        now(),
+    )
+    .unwrap();
+
+    assert_eq!(mutation.issues.len(), 2);
+    let child_titles: Vec<&str> = mutation
+        .children
+        .iter()
+        .map(|child| child.task.title.as_str())
+        .collect();
+    assert_eq!(child_titles, vec!["Iteration 1", "Iteration 2"]);
+    // The child each Issue links to is the child the action created and counted, not a second one.
+    for (issue, child) in mutation.issues.iter().zip(&mutation.children) {
+        assert_eq!(issue.link_task_id, Some(child.task.id));
+    }
+    assert_eq!(
+        mutation.task.stage_variables.get("first"),
+        Some(&VariableValue::Bool(true))
+    );
 }
 
 #[test]

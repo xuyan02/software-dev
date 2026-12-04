@@ -14,9 +14,10 @@ use uuid::Uuid;
 use super::definition::{TitleContext, TitleTemplate};
 
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
-/// How deep a script may nest, counted by the parser as it recurses (`()`/`{}` nesting, and the
-/// `not` / `-` prefix chains) and by the AST depth check for the operator chains the parser builds
-/// iteratively. Both sides use this one number, so "it parses" means "walking it is bounded".
+/// How deep a script may nest, counted by the parser as it recurses (`()`/`{}` nesting, the
+/// `not` / `-` prefix chains, and the `else if` chain, which is a recursion of its own) and by the
+/// AST depth check for the operator chains the parser builds iteratively. Both sides use this one
+/// number, so "it parses" means "walking it is bounded".
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_STATEMENTS: usize = 1024;
 
@@ -719,8 +720,18 @@ impl Parser {
         let then_branch = self.block_statements()?;
         let else_branch = if self.eat(&TokenKind::Else) {
             if matches!(self.peek().kind, TokenKind::If) {
-                let nested = self.if_statement()?;
-                Some(vec![nested])
+                // `else if` recurses here rather than through `statement`, and the branch it
+                // opens is not a `{}` block either: the condition's expression chain has already
+                // left its depth (`expression` / `block` both `leave_depth` before this), so an
+                // uncounted recursion here kept `MAX_DEPTH` at the baseline for the whole chain.
+                // Each link costs `else if true{}` - 14 bytes - so 16 KiB bought ~1100 links, each
+                // with its own frames while parsing and one per later walk of the AST. It pays the
+                // same budget `not` and `-` do, for the same reason.
+                let token = self.peek().clone();
+                self.enter_depth(token.line, token.column)?;
+                let nested = self.if_statement();
+                self.leave_depth();
+                Some(vec![nested?])
             } else {
                 Some(self.block_statements()?)
             }
@@ -1226,9 +1237,9 @@ fn check_expression_depth(expression: &Expression) -> Result<(), ScriptIssue> {
     Ok(())
 }
 
-/// Every expression and nested branch of a program, checked iteratively: the
-/// parser only counts `{}` and parenthesised nesting, so `1+1+…`, `not not …`
-/// and `a and a and …` build arbitrarily deep trees without passing through it.
+/// Every expression and nested branch of a program, checked iteratively: the parser only counts
+/// the nesting it recurses through itself, so `1+1+…`, `not not …` and `a and a and …` build
+/// arbitrarily deep trees without passing through it.
 fn check_statements_depth(statements: &[Statement]) -> Result<(), ScriptIssue> {
     let mut stack: Vec<&Statement> = statements.iter().collect();
     while let Some(statement) = stack.pop() {
@@ -1830,8 +1841,15 @@ pub struct RuntimeContext<'a> {
     /// read before the events this run applies, so a child that changed state in between is
     /// still in here with its previous one.
     pub stored_children: &'a [ChildState],
-    /// The children this mutation created; the `tasks` table does not hold them yet.
-    pub created_children: &'a [ChildState],
+    /// The children this mutation created and the `tasks` table cannot answer for yet.
+    ///
+    /// It grows while the script runs: a `create_issue` with a `task_workflow` creates its child
+    /// where the statement runs (see `Statement::CreateIssue`), so a `count_children(...)` or a
+    /// title later in the same action sees it - the same rule `enter_stage`'s `created` effects
+    /// follow by counting themselves. The caller seeds it with the children this mutation already
+    /// created, and the mutation adopts the ones the action made under the ids it gave them, so
+    /// the child a count saw and the child storage gets are one and the same.
+    pub created_children: &'a mut Vec<ChildState>,
     pub conn: Option<&'a mut sqlx::PgConnection>,
     pub event: Option<EventData<'a>>,
 }
@@ -1931,26 +1949,54 @@ async fn run_statement(
             task_title,
             ..
         } => {
-            let title_context = TitleContext {
-                task_id: context.task_id,
-                task_title: context.task_title,
-                stored_children: context.stored_children,
-                created_children: context.created_children,
+            // The child of a `create_issue(task_workflow = ...)` is created here, where the
+            // statement runs, instead of after the whole action: otherwise a later
+            // `count_children(...)` and a later title in the same action would see the children
+            // the trigger started with, while the transition conditions that run right after the
+            // action would see this one too - one expression, two answers in one trigger.
+            let (title, task, child) = {
+                let title_context = TitleContext {
+                    task_id: context.task_id,
+                    task_title: context.task_title,
+                    stored_children: context.stored_children,
+                    created_children: context.created_children.as_slice(),
+                };
+                let title = title
+                    .render_async(&title_context, context.conn.as_deref_mut())
+                    .await
+                    .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+                match (task_workflow, task_title) {
+                    (Some(workflow), Some(template)) => {
+                        // The title is rendered before the child is counted, so a
+                        // `count_children('x') + 1` whose child is itself an `x` numbers it as
+                        // the child it is about to become, exactly like `enter_stage` does.
+                        let child_title = template
+                            .render_async(&title_context, context.conn.as_deref_mut())
+                            .await
+                            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+                        let id = Uuid::now_v7();
+                        let child = ChildState {
+                            task_id: id,
+                            workflow: crate::WorkflowId::new(workflow),
+                            state: TaskState::Pending,
+                            result: None,
+                        };
+                        (
+                            title,
+                            Some(TaskIssueTask {
+                                id,
+                                workflow: workflow.clone(),
+                                title: child_title,
+                            }),
+                            Some(child),
+                        )
+                    }
+                    _ => (title, None, None),
+                }
             };
-            let title = title
-                .render_async(&title_context, context.conn.as_deref_mut())
-                .await
-                .map_err(|error| RuntimeError::Internal(error.to_string()))?;
-            let task = match (task_workflow, task_title) {
-                (Some(workflow), Some(template)) => Some(TaskIssueTask {
-                    workflow: workflow.clone(),
-                    title: template
-                        .render_async(&title_context, context.conn.as_deref_mut())
-                        .await
-                        .map_err(|error| RuntimeError::Internal(error.to_string()))?,
-                }),
-                _ => None,
-            };
+            if let Some(child) = child {
+                context.created_children.push(child);
+            }
             issues.push(TaskIssueCreate {
                 kind: kind.clone(),
                 title,
@@ -2211,7 +2257,7 @@ async fn child_count(
     };
     Ok(counted_children(
         stored,
-        context.created_children,
+        context.created_children.as_slice(),
         workflow,
         filter,
     ))

@@ -295,11 +295,11 @@ count_children('iteration') >= 2
 - 类型只有 `bool`、`string`、`int`、`actor_set`，以及只在 event 上下文出现的 `actor` 和 `string?`。
 - action 可以执行受控副作用（目前是 `create_issue`），但不能改变 task state/stage、不能完成任务；这些仍由 transition 和进入效果负责。
 - `on` 必须是纯 boolean 表达式，没有副作用。
-- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children`、`count_active_children`、`count_failed_children` 和 `count_abandoned_children` 是唯一的受控读取，口径一致（`crates/domain/src/task/script.rs` 的 `child_count`）：带数据库连接时先查调用方事务里的 `tasks` 表，再并入本次 mutation 已 `create_child` 出来、还没落库的子任务，按 id 去重后计数；没有数据库的适配器（内存适配器、单元测试）数聚合快照里的已落库子任务（`WorkflowContext::stored_children`）。也就是说两条路径都把「同一次 action 里刚建出来的子任务」算进去，结果相同；而**已落库子任务的状态只以数据库为准**：快照是在本轮事件之前读的，同一事务里 `tasks` 表的行可能已经被这些事件更新过，所以并集只并入本次 `create_child` 出来的那一半（`created_children`），绝不把快照里的已落库子任务按旧状态再加一遍。标题模板中的 `count_children` 在运行期同样优先按数据库计数，并集同样只并入这一半。
+- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children`、`count_active_children`、`count_failed_children` 和 `count_abandoned_children` 是唯一的受控读取，口径一致（`crates/domain/src/task/script.rs` 的 `child_count`）：带数据库连接时先查调用方事务里的 `tasks` 表，再并入本次 mutation 已 `create_child` 出来、还没落库的子任务，按 id 去重后计数；没有数据库的适配器（内存适配器、单元测试）数聚合快照里的已落库子任务（`WorkflowContext::stored_children`）。也就是说两条路径都把「同一次 action 里刚建出来的子任务」算进去（`create_issue(task_workflow = ...)` 的子 Task 在语句执行处就计入，见下文），结果相同；而**已落库子任务的状态只以数据库为准**：快照是在本轮事件之前读的，同一事务里 `tasks` 表的行可能已经被这些事件更新过，所以并集只并入本次 `create_child` 出来的那一半（`created_children`），绝不把快照里的已落库子任务按旧状态再加一遍。标题模板中的 `count_children` 在运行期同样优先按数据库计数，并集同样只并入这一半。
 - `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”；`count_failed_children` 只统计 `failed`，用于判断“有没有子任务停在平台失败态、还等着 retry 或 abandon”；`count_abandoned_children` 只统计“被人放弃的子任务”（`completed` 且 `result = 'abandoned'`），这类子任务既不是成功也不是失败，`count_children` 会把它们当成已完成，`count_failed_children` 又看不到它们。四者都按 `parent_id` 和 workflow 精确匹配，不递归。`failed` 不是终态：只要它还在，成功出口（`result` 不是 `failed` / `infeasible` / `obsolete` / `abandoned`）就无法 `complete_task`，所以“本轮成功结束”的判据要用 `count_active_children(...) == 0 and count_failed_children(...) == 0`，而不是只看活跃子任务；失败和放弃出口按上面的完成闸门只豁免“已经失败”的子任务，`pending` / `in_progress` 的子任务照样拒绝，所以这类出口不需要先等 `count_failed_children(...) == 0`（有失败子任务时它永不为真），但也不能拿来收掉还有活子任务的一轮。需要区分“放弃”时要额外读 `count_abandoned_children(...)`。
 - 子任务状态的事件只在当前 stage 声明了对应 `event` 处理器时才会触发转移求值。用事件里的累加变量判断“还有多少子任务没结束”会在事件被别的 stage 丢弃时失准，所以判据优先读上面的 `count_*`：它们每次都从子任务当前状态重新计数。
 - 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出或子任务查询失败。
-- 源文本上限 16 KiB，嵌套深度 32，语句数 1024。嵌套深度由解析器在递归时计数（`()` / `{}` 嵌套，以及 `not` / `-` 这类前缀运算符链），算子链（`+` 等迭代建树的部分）在解析后按 AST 深度检查，两边用同一个上限：能解析出来的脚本，遍历它的递归也是有界的。
+- 源文本上限 16 KiB，嵌套深度 32，语句数 1024。嵌套深度由解析器在递归时计数（`()` / `{}` 嵌套，`not` / `-` 这类前缀运算符链，以及 `else if` 链——它是 `if_statement` 自己的递归，不经过 `statement`，所以也单独计数），算子链（`+` 等迭代建树的部分）在解析后按 AST 深度检查，两边用同一个上限：能解析出来的脚本，遍历它的递归也是有界的。
 
 ### 创建 Issue
 
@@ -314,9 +314,12 @@ count_children('iteration') >= 2
 | `task_workflow` | 否 | 提供时先创建一个该 workflow 的子 Task（标题取 `task_title`），Issue 的链接指向这个**子 Task** 而不是当前 Task；发布校验要求该 workflow id 可解析（`script_unknown_workflow`） |
 | `task_title` | 否 | `task_workflow` 子 Task 的标题模板；语法与 `title` 相同，上限也相同 |
 
-执行时由任务引擎创建 Issue 和 TaskLink，并在处理该 trigger 的同一个事务里落库；带 `task_workflow`
-时还会额外创建一个子 Task，TaskLink 的 `task_id` 随之指向该子 Task。每次执行都会创建一条新
-Issue；需要幂等时，由脚本只在只触发一次的事件或 operation 中调用。
+带 `task_workflow` 时，子 Task 在**该语句执行的位置**创建（不是等整个 action 跑完），它的 id 也在
+那里定下来，落库时就按这个 id 写：因此同一 action 里后面的 `count_children(...)` 和标题模板都看得到它
+（与进入效果的 `create_child` 一致），而 action 之后求值的 transition 条件看到的是同一个子 Task，不会
+出现「同一个表达式在一次 trigger 里两个答案」。执行时由任务引擎创建 Issue 和 TaskLink，并在处理该
+trigger 的同一个事务里落库，TaskLink 的 `task_id` 指向这个子 Task。每次执行都会创建一条新 Issue；
+需要幂等时，由脚本只在只触发一次的事件或 operation 中调用。
 
 例子（`software_development.json` 的 `task.created` action）：
 `create_issue(kind = 'question', title = '...', task_workflow = 'goal_clarification', task_title = '项目文档撰写')`。
