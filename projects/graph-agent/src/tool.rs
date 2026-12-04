@@ -143,6 +143,15 @@ pub enum RegistryError {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    /// Definitions captured once, at [`ToolRegistry::register`].
+    ///
+    /// `Tool::definition` returns an owned value, and implementations build it
+    /// on every call (`json!` schema plus fresh strings). Every LLM node asks
+    /// for its tool set once and every request in its tool loop clones it, so
+    /// asking the tool each time rebuilt the same schema per node and per
+    /// round. The definition is part of what a tool is; capturing it once makes
+    /// both paths a clone of an `Arc`.
+    definitions: BTreeMap<String, Arc<ToolDefinition>>,
 }
 
 impl ToolRegistry {
@@ -151,10 +160,12 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), RegistryError> {
-        let name = tool.definition().name;
+        let definition = tool.definition();
+        let name = definition.name.clone();
         if self.tools.contains_key(&name) {
             return Err(RegistryError::DuplicateTool(name));
         }
+        self.definitions.insert(name.clone(), Arc::new(definition));
         self.tools.insert(name, tool);
         Ok(())
     }
@@ -167,19 +178,19 @@ impl ToolRegistry {
         self.tools.keys().cloned().collect()
     }
 
-    pub fn definition(&self, name: &str) -> Result<ToolDefinition, ToolError> {
-        let tool = self
+    pub fn definition(&self, name: &str) -> Result<Arc<ToolDefinition>, ToolError> {
+        self.definitions
             .get(name)
-            .ok_or_else(|| ToolError::new(codes::UNKNOWN_TOOL, format!("unknown tool: {name}")))?;
-        Ok(tool.definition())
+            .cloned()
+            .ok_or_else(|| ToolError::new(codes::UNKNOWN_TOOL, format!("unknown tool: {name}")))
     }
 
     /// Return definitions in request order, skipping duplicate names.
-    pub fn definitions(&self, names: &[String]) -> Result<Vec<ToolDefinition>, ToolError> {
+    pub fn definitions(&self, names: &[String]) -> Result<Vec<Arc<ToolDefinition>>, ToolError> {
         let mut seen = std::collections::BTreeSet::new();
         let mut definitions = Vec::with_capacity(names.len());
         for name in names {
-            if !seen.insert(name.clone()) {
+            if !seen.insert(name.as_str()) {
                 continue;
             }
             definitions.push(self.definition(name)?);

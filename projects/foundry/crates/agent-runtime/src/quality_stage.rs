@@ -20,8 +20,7 @@ use crate::{AgentRunRequest, RunError, RunResult, TaskCompleteNode};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
-    TransitionIndex,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -890,7 +889,10 @@ async fn run_graph(
         project_id: request.project_id.clone(),
     });
     let agent = Agent::new(agent_id, graph, llm);
-    let output = match agent.run(context.clone(), Value::Null).await {
+    // `run_mut` borrows the context instead of consuming it, so the failure
+    // path still has this run's history and usage. `run` would need a clone of
+    // the whole context (task input plus history) just to report a failure.
+    let output = match agent.run_mut(&mut context, Value::Null).await {
         Ok(output) => output,
         Err(error) => {
             let message = error.to_string();
@@ -903,8 +905,8 @@ async fn run_graph(
     tracing::info!(
         agent = agent_id,
         task_id = %request.task_id,
-        input_tokens = output.usage.input_tokens,
-        output_tokens = output.usage.output_tokens,
+        input_tokens = context.usage().input_tokens,
+        output_tokens = context.usage().output_tokens,
         "agent run token usage"
     );
     let text = output.output.to_string();
@@ -932,7 +934,14 @@ async fn report_unrunnable(
     request: &AgentRunRequest,
     reason: &str,
 ) {
-    let _ = context;
+    // The run is over, so its usage is the only record of what the failed
+    // attempt cost; the task comment cannot carry it, so log it here.
+    tracing::warn!(
+        task_id = %request.task_id,
+        input_tokens = context.usage().input_tokens,
+        output_tokens = context.usage().output_tokens,
+        "agent run did not finish"
+    );
     let tool_context = graph_agent::ToolContext {
         run_id: request.task_id.clone(),
         agent_id: Some(request.agent_id.clone()),

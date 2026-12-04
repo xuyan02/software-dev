@@ -9,8 +9,7 @@ use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
-    TransitionIndex,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,7 +120,11 @@ pub async fn run(
     let shell =
         shell.ok_or_else(|| RunError::Graph("CodeSummary requires an agent shell".to_owned()))?;
     let graph = build_graph(Arc::clone(&shell))?;
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(
+        model,
+        tools,
+        Arc::new(crate::skills::NoSkills),
+    ));
     let agent = Agent::new("codesummary", graph, llm);
 
     let mut context = Context::new();
@@ -878,7 +881,12 @@ impl Node for ApplyFileNode {
         );
 
         if verdict.passed {
-            arche_ok(&shell, &workspace, format!("add --file {}", quote(&item.path))).await?;
+            arche_ok(
+                &shell,
+                &workspace,
+                format!("add --file {}", quote(&item.path)),
+            )
+            .await?;
             return Ok(json!({"next":"select"}));
         }
 

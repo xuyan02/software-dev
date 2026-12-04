@@ -1,36 +1,13 @@
+mod common;
+
 use async_trait::async_trait;
+use common::{EchoTool, NoSkills};
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmResponse, LlmRole, LlmRuntime,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ScriptedModel, SkillError, SkillRegistry,
-    Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry, TransitionIndex,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ScriptedModel, ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-struct EchoTool;
-
-#[async_trait]
-impl Tool for EchoTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "echo".to_owned(),
-            description: "Echo text.".to_owned(),
-            input_schema: json!({ "type": "object" }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let text = arguments
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::new(graph_agent::codes::INVALID_ARGUMENTS, "missing text"))?;
-        Ok(ToolOutput::success(text.to_owned()))
-    }
-}
 
 struct TestLlm;
 
@@ -69,14 +46,6 @@ impl Node for MarkerNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }
 

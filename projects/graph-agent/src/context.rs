@@ -44,6 +44,36 @@ impl History {
         )));
         self.messages.extend(tail);
     }
+
+    /// Drop the pictures from every message except the last `keep` image
+    /// messages, replacing them with a line the model can follow.
+    ///
+    /// Images travel inline as base64 and every request carries the whole
+    /// history, so a run that takes screenshots keeps paying for them on every
+    /// later request. Only the picture that was just returned matters for the
+    /// current step; the tool also reported a file path, so an older one can be
+    /// loaded again with `read_image`. Returns how many messages lost their
+    /// images.
+    pub fn expire_images(&mut self, keep: usize) -> usize {
+        let holders = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !message.images.is_empty())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let expired = holders.len().saturating_sub(keep);
+        for index in holders.into_iter().take(expired) {
+            let message = &mut self.messages[index];
+            let count = message.images.len();
+            message.images.clear();
+            message.content.push_str(&format!(
+                "\n[{count} image(s) from an earlier tool call are no longer attached; \
+                 read them again with the image tool if this step still needs them]"
+            ));
+        }
+        expired
+    }
 }
 
 /// State shared by all nodes in one graph run.

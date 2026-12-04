@@ -13,8 +13,7 @@ use crate::{
 };
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, NodeError, PromptTemplate,
-    ToolContext as GraphToolContext, TransitionIndex,
+    ModelProfileRef, NodeError, PromptTemplate, ToolContext as GraphToolContext, TransitionIndex,
 };
 use serde::Serialize;
 use serde_json::Value;

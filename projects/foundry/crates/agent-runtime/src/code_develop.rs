@@ -10,8 +10,7 @@ use crate::{AgentRunRequest, RunError, RunResult};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
-    TransitionIndex,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -71,7 +70,11 @@ pub async fn run(
         task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     });
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(
+        model,
+        tools,
+        Arc::new(crate::skills::NoSkills),
+    ));
     let agent = Agent::new("code-develop", graph, llm);
     let output = agent
         .run(context, Value::String(user_input))

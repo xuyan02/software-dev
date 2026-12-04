@@ -119,7 +119,11 @@ async fn prepare_arche(
         };
         run_ok(shell, clone).await?;
     } else {
-        run_ok(shell, format!("cd {} && arche fetch", quote(&arche_workspace))).await?;
+        run_ok(
+            shell,
+            format!("cd {} && arche fetch", quote(&arche_workspace)),
+        )
+        .await?;
     }
 
     let head_path = format!("{}/.arche/HEAD", arche_workspace);
@@ -210,12 +214,20 @@ async fn prepare_arche(
             )
             .await?;
             // Create the remote task branch now, at the base commit.
-            run_ok(shell, format!("cd {} && arche push", quote(&arche_workspace))).await?;
+            run_ok(
+                shell,
+                format!("cd {} && arche push", quote(&arche_workspace)),
+            )
+            .await?;
             created = true;
         } else {
             // Already on a local-only task branch: keep the workspace, but
             // publish the branch now so later uploads can pull from it.
-            run_ok(shell, format!("cd {} && arche push", quote(&arche_workspace))).await?;
+            run_ok(
+                shell,
+                format!("cd {} && arche push", quote(&arche_workspace)),
+            )
+            .await?;
         }
     }
 
@@ -261,7 +273,12 @@ async fn is_healthy(
     {
         return Ok(false);
     }
-    if !command_ok(shell, format!("cd {} && arche status", quote(arche_workspace))).await? {
+    if !command_ok(
+        shell,
+        format!("cd {} && arche status", quote(arche_workspace)),
+    )
+    .await?
+    {
         return Ok(false);
     }
     if !command_ok(

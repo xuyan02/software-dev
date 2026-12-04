@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arche_core::pack::PackKind;
 use arche_core::{Hash32, Repository};
 

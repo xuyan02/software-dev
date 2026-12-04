@@ -73,11 +73,22 @@ impl ModelProfileRef {
     }
 }
 
+/// Tool rounds one node may run before it must produce a final answer.
+///
+/// The loop ends when the model stops asking for tools, so a model that keeps
+/// asking (a failing tool it retries, or "one more check" forever) would
+/// otherwise issue unbounded billable requests and execute tools with side
+/// effects. `output_retries` already bounds the other retry in this node; this
+/// bounds the tool loop.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 64;
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmParams {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub timeout: Option<Duration>,
+    /// Overrides [`DEFAULT_MAX_TOOL_ROUNDS`] for one node.
+    pub max_tool_rounds: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,7 +96,7 @@ pub struct LlmRequest {
     pub model: ModelProfileRef,
     pub params: LlmParams,
     pub messages: Vec<LlmMessage>,
-    pub tools: Vec<ToolDefinition>,
+    pub tools: Vec<Arc<ToolDefinition>>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,22 +235,17 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
 
         ctx.history_mut().push(LlmMessage::user(user_text));
         let mut messages = Vec::new();
-        if !system.is_empty() {
-            messages.push(LlmMessage::system(system.clone()));
-        }
-        messages.extend(ctx.history().messages().iter().cloned());
+        rebuild_messages(&mut messages, &system, ctx);
 
         let mut output_retries = 0u8;
+        let max_tool_rounds = params.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+        let mut tool_rounds = 0usize;
         loop {
             // A single node can run a long tool loop. Re-check the budget on
             // every iteration; otherwise one node can grow past the provider's
             // context limit even though the node start was under budget.
             if compress_history(&runtime, &model, history_budget, fixed_tokens, 0, ctx).await? {
-                messages.clear();
-                if !system.is_empty() {
-                    messages.push(LlmMessage::system(system.clone()));
-                }
-                messages.extend(ctx.history().messages().iter().cloned());
+                rebuild_messages(&mut messages, &system, ctx);
             }
             // `LlmParams::timeout` is the per-request deadline: the gateway's own
             // timeout is client-wide, so a node that asks for a shorter (or longer)
@@ -282,6 +288,12 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
 
             let registry = ctx.tool_registry()?.clone();
             let tool_context = ctx.tool_context().clone();
+            tool_rounds += 1;
+            if tool_rounds > max_tool_rounds {
+                return Err(NodeError::failed(format!(
+                    "LLM node ran {max_tool_rounds} tool rounds without a final answer"
+                )));
+            }
             let mut image_tools = Vec::new();
             let mut pending_images = Vec::new();
             for call in message.tool_calls {
@@ -348,8 +360,20 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                     ),
                     pending_images,
                 );
-                ctx.history_mut().push(image_message.clone());
-                messages.push(image_message);
+                ctx.history_mut().push(image_message);
+                // Images travel inline as base64 and every request re-sends the
+                // whole history, so a run that screenshots each round grew the
+                // request body for the rest of its life. Keep only this batch;
+                // older pictures stay reachable through the file the tool
+                // reported, and `read_image` can load them again.
+                let expired = ctx.history_mut().expire_images(1);
+                rebuild_messages(&mut messages, &system, ctx);
+                if expired > 0 {
+                    tracing::debug!(
+                        expired,
+                        "dropped images from earlier tool rounds out of the request"
+                    );
+                }
             }
         }
     }
@@ -621,7 +645,7 @@ fn trailing_tool_batch_start(messages: &[LlmMessage]) -> Option<usize> {
 
 /// Tokens the tool definitions add to every request body: `openai::tool_json`
 /// sends the name, the description and the whole `input_schema`.
-fn estimate_tool_tokens(tools: &[ToolDefinition]) -> usize {
+fn estimate_tool_tokens(tools: &[Arc<ToolDefinition>]) -> usize {
     tools
         .iter()
         .map(|tool| {
@@ -705,6 +729,20 @@ fn tool_error_json(tool: &str, code: u32, message: &str) -> String {
         "error": { "code": code, "message": message },
     })
     .to_string()
+}
+
+/// Rebuild the request body from the system prompt plus the current history.
+///
+/// The adapter keeps a local message list so each request can be cloned from
+/// it; anything that changes the history in place (compaction, expiring
+/// earlier tool images) has to rebuild it, otherwise the request keeps sending
+/// a version of the history that no longer exists.
+fn rebuild_messages(messages: &mut Vec<LlmMessage>, system: &str, ctx: &Context) {
+    messages.clear();
+    if !system.is_empty() {
+        messages.push(LlmMessage::system(system.to_owned()));
+    }
+    messages.extend(ctx.history().messages().iter().cloned());
 }
 
 fn join_system(shared: String, node: String) -> String {
@@ -953,6 +991,68 @@ mod tests {
         assert_eq!(after[1].tool_call_id.as_deref(), Some("call-echo"));
         assert_eq!(after[2].role, LlmRole::User);
         assert_eq!(after[2].images.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_tool_images_travel_with_the_next_request() {
+        // Every request carries the whole history and images are inline base64,
+        // so keeping each round's screenshot would grow the request body for the
+        // rest of the run.
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(ImageTool)).unwrap();
+        let image_call = || {
+            LlmResponse::tool_calls(vec![crate::message::LlmToolCall {
+                id: "call-image".to_owned(),
+                name: "image".to_owned(),
+                arguments: serde_json::json!({}),
+                argument_error: None,
+            }])
+        };
+        let model = Arc::new(ScriptedModel::new(vec![
+            image_call(),
+            image_call(),
+            LlmResponse::final_answer(serde_json::json!({ "ok": true }).to_string()),
+        ]));
+        let llm = Arc::new(LlmRuntime::new(
+            model.clone(),
+            Arc::new(tools),
+            Arc::new(NoSkills),
+        ));
+        let graph = Graph::builder("image-retention")
+            .entry("agent")
+            .exit("done")
+            .llm_node("agent", TestLlm)
+            .edge("agent", 0, "done")
+            .build()
+            .unwrap();
+        let agent = Agent::new("image-retention", graph, llm);
+
+        let mut context = Context::new();
+        context.set_llm_config(
+            "agent",
+            LlmConfig {
+                model: ModelProfileRef::new("test"),
+                shared_system: PromptTemplate::literal(""),
+                tools: vec!["image".to_owned()],
+                params: LlmParams::default(),
+            },
+        );
+        agent
+            .run(context, serde_json::json!("inspect"))
+            .await
+            .unwrap();
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3);
+        let third = &requests[2].messages;
+        let images: usize = third.iter().map(|message| message.images.len()).sum();
+        assert_eq!(images, 1, "only the newest tool image is attached");
+        assert!(
+            third
+                .iter()
+                .any(|message| message.content.contains("no longer attached")),
+            "the earlier image is replaced by a line the model can follow"
+        );
     }
 
     #[tokio::test]

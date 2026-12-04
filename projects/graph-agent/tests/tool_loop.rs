@@ -1,68 +1,14 @@
+mod common;
+
 use async_trait::async_trait;
+use common::{EchoTool, NoSkills};
 use graph_agent::{
-    Agent, Context, Graph, LlmConfig, LlmMessage, LlmNode, LlmParams, LlmRequest, LlmResponse,
-    LlmRole, LlmRuntime, LlmToolCall, ModelError, ModelGateway, ModelProfileRef, NodeError,
-    PromptTemplate, SkillError, SkillRegistry, Tool, ToolContext, ToolDefinition, ToolError,
-    ToolOutput, ToolRegistry, TransitionIndex,
+    Agent, Context, Graph, LlmConfig, LlmMessage, LlmNode, LlmParams, LlmResponse, LlmRole,
+    LlmRuntime, LlmToolCall, ModelProfileRef, NodeError, PromptTemplate, ScriptedModel, Tool,
+    ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
-struct ScriptedModel {
-    responses: Mutex<VecDeque<LlmResponse>>,
-    requests: Mutex<Vec<LlmRequest>>,
-}
-
-impl ScriptedModel {
-    fn new(responses: Vec<LlmResponse>) -> Self {
-        Self {
-            responses: Mutex::new(responses.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn requests(&self) -> Vec<LlmRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl ModelGateway for ScriptedModel {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, ModelError> {
-        self.requests.lock().unwrap().push(request);
-        self.responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| ModelError::Exhausted)
-    }
-}
-
-struct EchoTool;
-
-#[async_trait]
-impl Tool for EchoTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "echo".to_owned(),
-            description: "Echo text.".to_owned(),
-            input_schema: json!({ "type": "object" }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let text = arguments
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::new(1000, "missing text"))?;
-        Ok(ToolOutput::success(text.to_owned()))
-    }
-}
+use std::sync::Arc;
 
 struct FailingTool;
 
@@ -105,14 +51,6 @@ impl LlmNode for SummarizeNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }
 
@@ -324,4 +262,43 @@ async fn tools_not_enabled_for_the_node_are_denied() {
         .expect("tool result");
     let error: Value = serde_json::from_str(&tool_message.content).unwrap();
     assert_eq!(error["error"]["code"], graph_agent::codes::DENIED);
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_calling_tools_stops_at_the_round_budget() {
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool)).unwrap();
+    // The model never stops asking for a tool. Without a bound the node would
+    // run one billable request plus one tool execution per round, forever.
+    let responses = (0..16)
+        .map(|_| {
+            LlmResponse::new(LlmMessage::assistant(
+                "",
+                vec![call("call-1", "echo", json!({"text": "again"}))],
+            ))
+        })
+        .collect();
+    let (agent, model) = runtime(responses, tools);
+    let mut context = Context::new();
+    context.set_llm_config(
+        "summarize",
+        LlmConfig {
+            model: ModelProfileRef::new("test"),
+            shared_system: PromptTemplate::parse("").unwrap(),
+            tools: vec!["echo".to_owned()],
+            params: LlmParams {
+                max_tool_rounds: Some(3),
+                ..Default::default()
+            },
+        },
+    );
+
+    let error = agent.run(context, json!(null)).await.expect_err("run");
+
+    assert!(
+        error.to_string().contains("3 tool rounds"),
+        "unexpected error: {error}"
+    );
+    // Three tool rounds plus the request that followed the last one.
+    assert_eq!(model.request_count(), 4);
 }

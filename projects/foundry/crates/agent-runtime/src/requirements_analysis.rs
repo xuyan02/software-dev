@@ -12,8 +12,7 @@ use crate::{
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
-    TransitionIndex,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry, TransitionIndex,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -115,7 +114,11 @@ pub async fn run(
     let mut tool_names = tools.names();
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(
+        model,
+        tools,
+        Arc::new(crate::skills::NoSkills),
+    ));
     let mut context = Context::new();
     context
         .set_var("task_id", request.task_id.clone())

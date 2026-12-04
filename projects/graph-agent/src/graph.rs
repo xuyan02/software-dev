@@ -3,6 +3,15 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+/// Steps one run may execute before the graph gives up.
+///
+/// `GraphBuilder::build` only checks that every node is reachable; it does not
+/// reject a cycle, and a `to()` that keeps returning the same index keeps the
+/// run inside the cycle forever. Each step is a real node execution (an LLM
+/// request or a tool call), so "how many steps may a run take" needs an answer
+/// that does not depend on every node author remembering to terminate.
+pub const DEFAULT_MAX_STEPS: usize = 10_000;
+
 /// A configured binding from `(node, local target index)` to a target node.
 #[derive(Debug, Clone)]
 pub struct Edge {
@@ -18,6 +27,7 @@ pub struct Graph {
     exits: BTreeSet<NodeId>,
     nodes: BTreeMap<NodeId, Arc<dyn Node>>,
     edges: BTreeMap<(NodeId, TransitionIndex), NodeId>,
+    max_steps: usize,
 }
 
 impl Graph {
@@ -27,6 +37,11 @@ impl Graph {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Upper bound on the number of steps one [`Graph::run`] may execute.
+    pub fn max_steps(&self) -> usize {
+        self.max_steps
     }
 
     pub fn entry(&self) -> &NodeId {
@@ -39,7 +54,8 @@ impl Graph {
         self.exits.iter()
     }
 
-    /// Execute until an exit is reached.
+    /// Execute until an exit is reached, or until [`Graph::max_steps`] steps
+    /// have run.
     ///
     /// Exits are virtual: they are not executable nodes, and reaching one ends
     /// the run. Each node's return value becomes the next node's input and is
@@ -47,8 +63,22 @@ impl Graph {
     pub async fn run(&self, ctx: &mut Context, input: Value) -> Result<GraphOutput, GraphError> {
         let mut current = self.entry.clone();
         let mut input = input;
+        let mut steps = 0usize;
 
         loop {
+            // A graph may legally contain a cycle (the builder only requires
+            // reachability), so the loop needs its own bound: without it a
+            // wrong `to()` or a model that keeps asking for another tool call
+            // burns unbounded model requests and tool executions.
+            steps += 1;
+            if steps > self.max_steps {
+                return Err(GraphError::TooManySteps {
+                    graph: self.id.clone(),
+                    steps: self.max_steps,
+                    last_node: current,
+                });
+            }
+
             let node = self
                 .nodes
                 .get(&current)
@@ -97,6 +127,7 @@ pub struct GraphBuilder {
     exits: BTreeSet<NodeId>,
     nodes: Vec<(NodeId, Arc<dyn Node>)>,
     edges: Vec<Edge>,
+    max_steps: usize,
 }
 
 impl GraphBuilder {
@@ -107,7 +138,14 @@ impl GraphBuilder {
             exits: BTreeSet::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            max_steps: DEFAULT_MAX_STEPS,
         }
+    }
+
+    /// Set how many node executions one run may perform.
+    pub fn max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps;
+        self
     }
 
     pub fn entry(mut self, id: impl Into<NodeId>) -> Self {
@@ -259,6 +297,7 @@ impl GraphBuilder {
             exits: self.exits,
             nodes,
             edges,
+            max_steps: self.max_steps,
         })
     }
 }
@@ -325,6 +364,13 @@ pub enum GraphError {
 
     #[error("current node not found: {0}")]
     NodeNotFound(NodeId),
+
+    #[error("graph {graph} did not reach an exit within {steps} steps (still at {last_node})")]
+    TooManySteps {
+        graph: String,
+        steps: usize,
+        last_node: NodeId,
+    },
 
     #[error(transparent)]
     Node(#[from] NodeError),

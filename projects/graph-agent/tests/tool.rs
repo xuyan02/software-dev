@@ -1,39 +1,14 @@
+mod common;
+
 use async_trait::async_trait;
+use common::EchoTool;
 use graph_agent::{
     Context, Graph, Node, NodeError, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
     ToolRegistry, TransitionIndex, codes,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-struct EchoTool;
-
-#[async_trait]
-impl Tool for EchoTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "echo".to_owned(),
-            description: "Echo text.".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["text"],
-                "properties": { "text": { "type": "string" } }
-            }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let text = arguments
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::new(codes::INVALID_ARGUMENTS, "missing text"))?;
-        Ok(ToolOutput::success(text.to_owned()))
-    }
-}
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct JsonTool;
 
@@ -169,4 +144,53 @@ async fn deterministic_nodes_call_the_same_registry() {
     assert_eq!(output.exit.as_str(), "done");
     let result: ToolOutput = serde_json::from_value(output.output).unwrap();
     assert_eq!(result, ToolOutput::success("from-node".to_owned()));
+}
+
+#[tokio::test]
+async fn definitions_are_captured_at_registration() {
+    // `Tool::definition` builds a fresh schema on every call. Every LLM node
+    // asks for its tool set once and every request in its tool loop clones it,
+    // so the configuration must be captured once instead of rebuilt per call.
+    struct CountingTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn definition(&self) -> ToolDefinition {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            ToolDefinition {
+                name: "counted".to_owned(),
+                description: "Count definition calls.".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(
+            &self,
+            _arguments: Value,
+            _context: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::success("counted"))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(CountingTool {
+            calls: Arc::clone(&calls),
+        }))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let names = vec!["counted".to_owned()];
+    let first = registry.definitions(&names).unwrap();
+    let second = registry.definitions(&names).unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "definitions are not rebuilt"
+    );
+    assert_eq!(first[0].name, second[0].name);
 }

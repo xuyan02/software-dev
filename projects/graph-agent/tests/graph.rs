@@ -336,3 +336,37 @@ async fn transition_receives_the_node_output() {
     let output = graph.run(&mut ctx, json!(null)).await.expect("run");
     assert_eq!(output.exit.as_str(), "left");
 }
+
+#[tokio::test]
+async fn a_graph_that_never_reaches_an_exit_stops_after_its_step_budget() {
+    // `build` only requires reachability, so a cycle like this one is legal.
+    // Without a step bound the run would loop forever, spending one node
+    // execution (and one billable LLM request, for an LLM node) per step.
+    let graph = Graph::builder("cycling")
+        .entry("a")
+        .exit("done")
+        .max_steps(4)
+        .node("a", fixed(1, "a"))
+        // `b` can reach the exit, but its `to` keeps choosing the cycle: a
+        // single wrong transition index is enough to loop forever.
+        .node("b", fixed(2, "b"))
+        .edge("a", 0, "b")
+        .edge("b", 0, "a")
+        .edge("b", 1, "done")
+        .build()
+        .expect("valid graph");
+    let mut ctx = Context::new();
+
+    let error = graph.run(&mut ctx, json!(null)).await.expect_err("run");
+
+    assert!(matches!(
+        error,
+        GraphError::TooManySteps { ref graph, steps: 4, .. } if graph == "cycling"
+    ));
+}
+
+#[tokio::test]
+async fn a_graph_defaults_to_the_documented_step_budget() {
+    let graph = simple_graph();
+    assert_eq!(graph.max_steps(), graph_agent::DEFAULT_MAX_STEPS);
+}

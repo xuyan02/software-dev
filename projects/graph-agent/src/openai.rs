@@ -275,7 +275,13 @@ fn request_body(config: &OpenAiCompatibleConfig, request: &LlmRequest) -> Value 
     let messages: Vec<Value> = request.messages.iter().map(message_json).collect();
     let mut body = json!({ "model": model, "messages": messages });
     if !request.tools.is_empty() {
-        body["tools"] = json!(request.tools.iter().map(tool_json).collect::<Vec<_>>());
+        body["tools"] = json!(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool_json(tool))
+                .collect::<Vec<_>>()
+        );
     }
     if let Some(temperature) = request.params.temperature {
         body["temperature"] = json!(temperature);
@@ -688,13 +694,14 @@ mod tests {
                 max_tokens: Some(100),
                 temperature: Some(0.2),
                 timeout: None,
+                max_tool_rounds: None,
             },
             messages: vec![LlmMessage::system("system"), LlmMessage::user("hello")],
-            tools: vec![ToolDefinition {
+            tools: vec![Arc::new(ToolDefinition {
                 name: "echo".to_string(),
                 description: "echo".to_string(),
                 input_schema: json!({ "type": "object" }),
-            }],
+            })],
         }
     }
 

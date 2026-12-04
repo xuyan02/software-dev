@@ -134,7 +134,11 @@ pub async fn run(
         PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
 
     let graph = build_graph(Arc::clone(&shell), store.clone(), system.clone(), user)?;
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(
+        model,
+        tools,
+        Arc::new(crate::skills::NoSkills),
+    ));
     let agent = Agent::new("design-baseline", graph, llm);
 
     let mut context = snapshot
@@ -555,7 +559,12 @@ async fn prepare_workspace(
         let _ = arche(shell, arche_workspace, "reset --hard".to_owned()).await;
         let _ = arche(shell, arche_workspace, "fetch".to_owned()).await;
         let _ = arche(shell, arche_workspace, "pull".to_owned()).await;
-        let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
+        let checkout = arche(
+            shell,
+            arche_workspace,
+            format!("checkout {}", quote(branch)),
+        )
+        .await?;
         if checkout.exit_code != Some(0) {
             let _ = arche(
                 shell,
@@ -569,11 +578,21 @@ async fn prepare_workspace(
                 format!("branch create {}", quote(branch)),
             )
             .await?;
-            arche_ok(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
+            arche_ok(
+                shell,
+                arche_workspace,
+                format!("checkout {}", quote(branch)),
+            )
+            .await?;
         }
     } else {
         let _ = arche(shell, arche_workspace, "pull".to_owned()).await;
-        let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
+        let checkout = arche(
+            shell,
+            arche_workspace,
+            format!("checkout {}", quote(branch)),
+        )
+        .await?;
         if checkout.exit_code != Some(0) {
             return Err(NodeError::failed(format!(
                 "design baseline branch {branch} does not exist; cannot fix"
@@ -619,7 +638,12 @@ async fn restore_workspace(
 
     if !exists {
         clone_workspace(shell, arche_workspace, project, &project.arche_branch).await?;
-        arche_ok(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
+        arche_ok(
+            shell,
+            arche_workspace,
+            format!("checkout {}", quote(branch)),
+        )
+        .await?;
     } else {
         let status = arche(shell, arche_workspace, "status".to_owned()).await?;
         let current = status
@@ -630,7 +654,12 @@ async fn restore_workspace(
             .unwrap_or_default()
             .to_owned();
         if current != branch {
-            let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
+            let checkout = arche(
+                shell,
+                arche_workspace,
+                format!("checkout {}", quote(branch)),
+            )
+            .await?;
             if checkout.exit_code != Some(0) {
                 return Err(NodeError::failed(format!(
                     "cannot restore design baseline branch {branch}"

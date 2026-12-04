@@ -41,18 +41,18 @@ mod variable;
 
 pub use agent::{Agent, AgentOutput};
 pub use context::{Context, ContextError, History};
-pub use graph::{Edge, Graph, GraphBuilder, GraphError, GraphOutput};
+pub use graph::{DEFAULT_MAX_STEPS, Edge, Graph, GraphBuilder, GraphError, GraphOutput};
 pub use graph_node::GraphNode;
 pub use id::{NodeId, TransitionIndex};
 pub(crate) use llm::LlmNodeAdapter;
 pub use llm::{
-    LlmConfig, LlmNode, LlmParams, LlmRequest, LlmResponse, LlmRuntime, ModelError, ModelGateway,
-    ModelProfileRef, SkillError, SkillRegistry,
+    DEFAULT_MAX_TOOL_ROUNDS, LlmConfig, LlmNode, LlmParams, LlmRequest, LlmResponse, LlmRuntime,
+    ModelError, ModelGateway, ModelProfileRef, SkillError, SkillRegistry,
 };
 pub use message::{LlmImage, LlmMessage, LlmRole, LlmToolCall, Usage};
 pub use node::{Node, NodeError};
 pub use openai::{OpenAiCompatibleConfig, OpenAiCompatibleModel, context_window_for_model};
-pub use scripted::ScriptedModel;
+pub use scripted::{MAX_RECORDED_REQUESTS, ScriptedModel};
 pub use template::{PromptTemplate, TemplateError};
 pub use tool::{
     RegistryError, Tool, ToolContext, ToolDefinition, ToolError, ToolImage, ToolOutput,
