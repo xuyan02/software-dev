@@ -31,6 +31,7 @@ import {
   selectionAfterRoleDelete,
   selectionAfterRowDelete,
   selectionAfterRowMove,
+  stageCopies,
   stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
@@ -44,6 +45,7 @@ import {
   type EditOptions,
   type ReferenceTarget,
   type Selection,
+  type StageCopyReference,
 } from './model';
 import { KeyInput, VariablesEditor } from './VariablesEditor';
 import type {
@@ -1302,6 +1304,24 @@ function ReferenceList({
   );
 }
 
+/**
+ * One row of a copy's reference list: what the reference keeps from being deleted, then the copy's
+ * field that holds it (`model.ts::stageCopySummary`).
+ *
+ * The label alone does not identify the row - a copy's `active_roles` entries are all worded
+ * `review 的第 2 份同名声明的 active_roles`, whatever role they name, and a transition says
+ * `转移 1` without naming the stage it enters - so the blocked stage / role is printed in front of
+ * it and the author can tell which delete this repair clears.
+ */
+function copyReferenceRow(reference: StageCopyReference): string {
+  const { blocked } = reference;
+  const blockedBy =
+    blocked.kind === 'stage'
+      ? `阻止删除 stage ${blocked.name}`
+      : `阻止删除角色 ${blocked.name}`;
+  return `${blockedBy}：${reference.label}`;
+}
+
 function StageInspector({
   body,
   stage,
@@ -1382,8 +1402,17 @@ function StageInspector({
   // `stageIncomingReferences` / `roleReferenceTargets`), so it lists what each copy carries and
   // which blocked delete the removal clears - and the confirmation repeats that list instead of
   // only counting declarations (`model.ts::stageCopySummary`).
-  const copies = stageCopySummary(body, stage.name);
-  const duplicateCopies = copies.count - 1;
+  //
+  // Only a name declared more than once has copies to list. `stageCopySummary` reads every field
+  // of the copies and words the guard items they hold, and this panel re-renders on every edit
+  // (active roles, variable types, undo / redo, a validation refresh), so it runs only in that
+  // state - a single declaration paid the whole enumeration on the render path for a notice it
+  // never shows, and so did the read-only branch below, which returns before this list is used.
+  const copyCount = stageCopies(body, stage.name);
+  const duplicateCopies = copyCount - 1;
+  const copies = duplicateCopies > 0 ? stageCopySummary(body, stage.name) : null;
+  const copyContents = copies?.contents ?? [];
+  const copyReferences = copies?.references ?? [];
   const rename = (next: string): string | null => {
     if (next === stage.name) return null;
     const problem = stageNameProblem(body, next, stage.name);
@@ -1569,7 +1598,7 @@ function StageInspector({
           aria-label="同名 stage 声明"
         >
           <span className="invalid-role">
-            同名声明 ×{copies.count}
+            同名声明 ×{copyCount}
             <button
               type="button"
               className="icon"
@@ -1580,14 +1609,14 @@ function StageInspector({
                 // delete removing it clears: this is the only place those rows are shown, and the
                 // guard makes the author come here to remove a reference.
                 const detail = [
-                  `stage ${stage.name} 在草稿里声明了 ${copies.count} 份。只保留这一份并删除其余 ${duplicateCopies} 份？`,
-                  ...(copies.contents.length > 0
-                    ? ['将一起删除：', ...copies.contents]
+                  `stage ${stage.name} 在草稿里声明了 ${copyCount} 份。只保留这一份并删除其余 ${duplicateCopies} 份？`,
+                  ...(copyContents.length > 0
+                    ? ['将一起删除：', ...copyContents]
                     : []),
-                  ...(copies.references.length > 0
+                  ...(copyReferences.length > 0
                     ? [
-                        `其中 ${copies.references.length} 处引用正阻止其他 stage / 角色被删除：`,
-                        ...copies.references,
+                        `其中 ${copyReferences.length} 处引用正阻止其他 stage / 角色被删除：`,
+                        ...copyReferences.map(copyReferenceRow),
                       ]
                     : []),
                 ].join('\n');
@@ -1604,15 +1633,15 @@ function StageInspector({
             面板、画布和布局都按 name 定位 stage，只作用于第一份；其余{' '}
             {duplicateCopies} 份不可编辑，发布也会被 duplicate_stage_name 拒绝。
           </span>
-          {copies.contents.length > 0 && (
+          {copyContents.length > 0 && (
             <span className="hint">
-              删除它们会一起丢掉：{copies.contents.join('；')}。
+              删除它们会一起丢掉：{copyContents.join('；')}。
             </span>
           )}
-          {copies.references.length > 0 && (
+          {copyReferences.length > 0 && (
             <span className="hint">
-              其中 {copies.references.length} 处引用正阻止其他 stage / 角色被删除：
-              {copies.references.join('；')}。
+              其中 {copyReferences.length} 处引用正阻止其他 stage / 角色被删除：
+              {copyReferences.map(copyReferenceRow).join('；')}。
             </span>
           )}
         </div>

@@ -803,22 +803,111 @@ describe('a draft that declares one stage name twice', () => {
     draft.stages[2].vars.approved = { type: 'bool', display_name: '已批准' };
     // Clearing the copies is the repair path a delete guard points at, so the notice has to say
     // what disappears with them and which blocked delete it releases - a declaration count alone
-    // asked the author to delete rows nothing displayed.
+    // asked the author to delete rows nothing displayed. Each row carries the object it blocks,
+    // because the label is worded for the blocked object's scope and cannot identify it.
     expect(stageCopySummary(draft, 'review')).toEqual({
       count: 2,
       contents: [
         '第 2 份同名声明：1 个操作、1 条转移、1 个 stage 变量、1 个 active role',
       ],
       references: [
-        'review 的第 2 份同名声明的转移 1',
-        'review 的第 2 份同名声明的 active_roles',
-        'review 的第 2 份同名声明的操作 approve',
+        {
+          blocked: { kind: 'stage', name: 'start' },
+          label: 'review 的第 2 份同名声明的转移 1',
+        },
+        {
+          blocked: { kind: 'role', name: 'owner' },
+          label: 'review 的第 2 份同名声明的 active_roles',
+        },
+        {
+          blocked: { kind: 'role', name: 'owner' },
+          label: 'review 的第 2 份同名声明的操作 approve',
+        },
       ],
     });
+    // The rows are the guard items the delete guards print, with the blocked object added: the two
+    // enumerations cannot word one field two ways or disagree about which references a copy holds.
+    const guards = [
+      ...stageIncomingReferences(draft, 'start'),
+      ...roleReferenceTargets(draft, 'owner'),
+    ].filter((target) => target.kind === 'declaration');
+    expect(
+      stageCopySummary(draft, 'review').references.map((row) => row.label),
+    ).toEqual(guards.map((target) => target.label));
     // Only the extra declarations are listed, and the guards are released with them.
     expect(stageCopySummary(removeStageCopies(draft, 'review'), 'review')).toEqual(
       { count: 1, contents: [], references: [] },
     );
+  });
+
+  it('names the object each held guard blocks, so one report cannot repeat a row', () => {
+    // The label is scoped to the blocked object: `roleReferenceTargets` words every `active_roles`
+    // entry of the copy the same way, so a report built from labels alone listed the same text
+    // twice and the author could not see which role the removal frees (`Inspector.tsx` prints the
+    // blocked name in front of the label).
+    const draft = doubled();
+    draft.roles.push({ name: 'qa', kind: 'human', assignment: 'acceptor' });
+    draft.stages[2].active_roles = ['owner', 'qa'];
+    const rows = stageCopySummary(draft, 'review').references;
+    expect(rows).toEqual([
+      {
+        blocked: { kind: 'stage', name: 'start' },
+        label: 'review 的第 2 份同名声明的转移 1',
+      },
+      {
+        blocked: { kind: 'role', name: 'owner' },
+        label: 'review 的第 2 份同名声明的 active_roles',
+      },
+      {
+        blocked: { kind: 'role', name: 'qa' },
+        label: 'review 的第 2 份同名声明的 active_roles',
+      },
+    ]);
+    // The two role rows are the same field of the same declaration, so their labels are identical;
+    // what tells them apart is the role they block.
+    const roles = rows.filter((row) => row.blocked.kind === 'role');
+    expect(new Set(roles.map((row) => row.label)).size).toBe(1);
+    expect(roles.map((row) => row.blocked.name)).toEqual(['owner', 'qa']);
+  });
+
+  it('counts the stage targets of a copy as content, with the stage they enter', () => {
+    // `removeStageCopies` deletes `reject_to` / `retry_to` with the copy, and the guard that sends
+    // the author to this notice can be exactly one of them (`stageIncomingReferences`): a copy
+    // that carries only `reject_to` used to read "没有内容" while the same notice listed its
+    // reject_to as blocking `start`'s delete.
+    const draft = doubled();
+    draft.stages[2].reject_to = 'start';
+    draft.stages[2].transitions = [];
+    const summary = stageCopySummary(draft, 'review');
+    expect(summary.contents).toEqual([
+      '第 2 份同名声明：1 个操作、reject_to → start',
+    ]);
+    expect(summary.references).toEqual([
+      {
+        blocked: { kind: 'stage', name: 'start' },
+        label: 'review 的第 2 份同名声明的 reject_to（reject 时进入的 stage）',
+      },
+    ]);
+    // The same for `retry_to`, and both names are listed when both are set.
+    draft.stages[2].retry_to = 'start';
+    expect(stageCopySummary(draft, 'review').contents).toEqual([
+      '第 2 份同名声明：1 个操作、reject_to → start、retry_to → start',
+    ]);
+    expect(
+      stageCopySummary(draft, 'review').references.map((row) => row.label),
+    ).toEqual([
+      'review 的第 2 份同名声明的 reject_to（reject 时进入的 stage）',
+      'review 的第 2 份同名声明的 retry_to（retry 时进入的 stage）',
+    ]);
+    // A copy with nothing in it is the only one that reads "没有内容".
+    draft.stages[2].operations = [];
+    draft.stages[2].reject_to = null;
+    draft.stages[2].retry_to = null;
+    expect(stageCopySummary(draft, 'review')).toEqual({
+      count: 2,
+      contents: ['第 2 份同名声明：没有内容'],
+      references: [],
+    });
   });
 
   it('draws the transitions of the declaration the canvas shows, once per name', () => {
