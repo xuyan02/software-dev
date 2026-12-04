@@ -33,6 +33,7 @@ import {
 import {
   END_NODE,
   START_NODE,
+  declaredStages,
   deriveEdges,
   sameSelection,
   type Selection,
@@ -514,7 +515,7 @@ function CanvasInner({
       : null;
 
   const nodes = useMemo<(StageNode | MarkerNode)[]>(() => {
-    const stageNodes: StageNode[] = body.stages.map((stage) => {
+    const stageNodes: StageNode[] = declaredStages(body).map((stage) => {
       return {
         id: stage.name,
         type: 'stage',

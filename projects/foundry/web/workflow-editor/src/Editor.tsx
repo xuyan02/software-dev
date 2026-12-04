@@ -742,6 +742,22 @@ export function Editor({ workflow }: { workflow: string }) {
       return;
     }
 
+    const activeRole = /^\.active_roles\[(\d+)\]$/.exec(rest);
+    if (activeRole) {
+      if (Number(activeRole[1]) >= stage.active_roles.length) {
+        missing();
+        return;
+      }
+      // `validate.rs` reports `unknown_role` / `duplicate_active_role` at
+      // `stages[i].active_roles[k]`. The list of entries the checkbox row cannot show (an
+      // undeclared name, a name listed twice) is the only place that can address it, so this is
+      // the field the validation panel focuses instead of dropping the reader on the stage.
+      setSelection({ kind: 'stage', stage: stage.name });
+      centerStage(stage.name);
+      focusField('active-roles', stage.name);
+      return;
+    }
+
     setSelection({ kind: 'stage', stage: stage.name });
     centerStage(stage.name);
     // `stages[i].reject_to` / `.retry_to` are the two stage references the panel shows as

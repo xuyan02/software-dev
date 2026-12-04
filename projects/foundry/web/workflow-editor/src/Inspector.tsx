@@ -11,6 +11,7 @@ import {
   applyApprovalTemplate,
   approvalPattern,
   compactScript,
+  declaredStages,
   descriptionProblem,
   displayNameProblem,
   effectDisplayLabel,
@@ -19,12 +20,16 @@ import {
   findStage,
   isKey,
   moveItem,
+  operationNameInStageProblem,
   operationNameProblem,
+  removeStage,
+  removeStageCopies,
   renameStage,
   roleReferenceTargets,
   selectionAfterRoleDelete,
   selectionAfterRowDelete,
   selectionAfterRowMove,
+  stageCopies,
   stageIncomingReferences,
   stageNameProblem,
   taskStateLabel,
@@ -337,7 +342,7 @@ function OperationInspector({
   );
   // The three required fields of an operation, each held to the rule publish enforces, so the
   // checks below and the rename path share one source instead of a local spelling per field.
-  const nameProblem = operationNameProblem(operation.name);
+  const nameProblem = operationNameInStageProblem(stage, operation.name, index);
   const displayProblem = displayNameProblem(operation.display_name);
   const descriptionIssue = descriptionProblem(operation.description);
   const tokens = scriptScope(
@@ -349,19 +354,14 @@ function OperationInspector({
   );
   const rename = (next: string): string | null => {
     if (next === operation.name) return null;
-    // The shape *and* the platform command names, from the one place that mirrors
-    // `validate.rs` (`invalid_operation` / `reserved_operation`): `retry` and `abandon` are
-    // intercepted by the runtime before a workflow operation of that name, so saving one would
-    // produce an operation publish refuses and no client could ever send.
-    const problem = operationNameProblem(next);
+    // The shape, the platform command names *and* the uniqueness within this stage, from the one
+    // place that mirrors `validate.rs` (`invalid_operation` / `reserved_operation` /
+    // `duplicate_operation`): `retry` and `abandon` are intercepted by the runtime before a
+    // workflow operation of that name, so saving one would produce an operation publish refuses
+    // and no client could ever send. The same judgement marks the stored value below, so a
+    // duplicate the draft already carries is not only refused on rename.
+    const problem = operationNameInStageProblem(stage, next);
     if (problem) return problem;
-    if (
-      stage.operations.some(
-        (item, itemIndex) => itemIndex !== index && item.name === next,
-      )
-    ) {
-      return '同一 stage 内操作 name 不能重复。';
-    }
     mutate((value) => (value.name = next), { label: `${label} 名称` });
     return null;
   };
@@ -1318,6 +1318,14 @@ function StageInspector({
   // show that, not only a rejected rename - the validation panel focuses `stage-name` but the
   // input used to look perfectly normal. Same rule as `OperationInspector`'s name.
   const nameProblem = stageNameProblem(body, stage.name, stage.name);
+  // A draft can declare the same stage name more than once (`duplicate_stage_name`; `PUT
+  // .../draft` only checks the structure). A name is not a unique key - canvas positions, the
+  // layout and `Selection` all address a stage by it - so `model.ts::stageIndex` resolves the
+  // ambiguity once, to the first declaration: this panel, every write path and the canvas act on
+  // that copy only, and the copies nothing addresses are listed here with a way to clear them.
+  // Without that, every stage-level edit landed in both copies and the only repair (renaming one
+  // of them) renamed both.
+  const duplicateCopies = stageCopies(body, stage.name) - 1;
   const rename = (next: string): string | null => {
     if (next === stage.name) return null;
     const problem = stageNameProblem(body, next, stage.name);
@@ -1329,6 +1337,26 @@ function StageInspector({
     onSelect({ kind: 'stage', stage: next });
     return null;
   };
+
+  const setActiveRoles = (change: (roles: string[]) => string[]) =>
+    onChange(
+      (current) =>
+        updateStage(current, stage.name, (value) => {
+          value.active_roles = change(value.active_roles);
+        }),
+      { label: `修改 ${stage.name} active roles` },
+    );
+  const declaredRoles = new Set(body.roles.map((role) => role.name));
+  const unknownActiveRoles = stage.active_roles.filter(
+    (name) => !declaredRoles.has(name),
+  );
+  const repeatedActiveRoles = [
+    ...new Set(
+      stage.active_roles.filter(
+        (name, index) => stage.active_roles.indexOf(name) !== index,
+      ),
+    ),
+  ];
 
   const addEffect = (effect: CreatedEffect) => {
     const index = stage.created.length;
@@ -1461,6 +1489,44 @@ function StageInspector({
         invalid={nameProblem}
         onCommit={rename}
       />
+      {duplicateCopies > 0 && (
+        // The repair path for `duplicate_stage_name`. The canvas, the layout and this panel all
+        // address the first declaration, so a second copy is content nobody can reach; the delete
+        // button below removes one declaration at a time, so it is not a way to clear them either.
+        // Renaming the addressed stage is enough to make the name unique again (the copies keep
+        // the old one); this clears them instead.
+        <div className="invalid-roles" data-field="stage-copies">
+          <span className="invalid-role">
+            同名声明 ×{duplicateCopies + 1}
+            <button
+              type="button"
+              className="icon"
+              title="只保留面板编辑的这一份，删除其余同名 stage"
+              aria-label="删除多余的同名 stage"
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    `stage ${stage.name} 在草稿里声明了 ${
+                      duplicateCopies + 1
+                    } 份。只保留这一份并删除其余 ${duplicateCopies} 份？`,
+                  )
+                ) {
+                  return;
+                }
+                onChange((current) => removeStageCopies(current, stage.name), {
+                  label: `删除多余的同名 stage ${stage.name}`,
+                });
+              }}
+            >
+              ×
+            </button>
+          </span>
+          <span className="hint">
+            面板、画布和布局都按 name 定位 stage，只作用于第一份；其余{' '}
+            {duplicateCopies} 份不可编辑，发布也会被 duplicate_stage_name 拒绝。
+          </span>
+        </div>
+      )}
       <label className="checkbox">
         <input
           type="checkbox"
@@ -1557,20 +1623,12 @@ function StageInspector({
                 ) {
                   return;
                 }
-                onChange(
-                  (current) =>
-                    updateStage(current, stage.name, (value) => {
-                      if (event.target.checked) {
-                        if (!value.active_roles.includes(role.name)) {
-                          value.active_roles.push(role.name);
-                        }
-                      } else {
-                        value.active_roles = value.active_roles.filter(
-                          (name) => name !== role.name,
-                        );
-                      }
-                    }),
-                  { label: `修改 ${stage.name} active roles` },
+                setActiveRoles((roles) =>
+                  event.target.checked
+                    ? roles.includes(role.name)
+                      ? roles
+                      : [...roles, role.name]
+                    : roles.filter((name) => name !== role.name),
                 );
               }}
             />
@@ -1578,6 +1636,59 @@ function StageInspector({
           </label>
         ))}
       </div>
+      {(unknownActiveRoles.length > 0 || repeatedActiveRoles.length > 0) && (
+        // `validate.rs` refuses these two (`unknown_role` / `duplicate_active_role`), and the
+        // checkbox list above cannot show either: it iterates `body.roles`, so a name nothing
+        // declares has no row at all, and a name listed twice renders as one checked box. The
+        // field therefore lists what the AST actually carries, with a removal per entry, the same
+        // treatment `OperationInspector` already gives `operation.roles`. `data-field` is what
+        // `Editor.locate` maps `stages[i].active_roles[k]` to.
+        <div className="invalid-roles" data-field="active-roles">
+          {unknownActiveRoles.map((name) => (
+            <span className="invalid-role" key={`unknown-${name}`}>
+              {name}
+              <button
+                type="button"
+                className="icon"
+                title="未声明的角色（unknown_role），发布会被拒绝"
+                aria-label={`移除未声明的 active role ${name}`}
+                onClick={() =>
+                  setActiveRoles((roles) =>
+                    roles.filter((item) => item !== name),
+                  )
+                }
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {repeatedActiveRoles.map((name) => (
+            <span className="invalid-role" key={`repeated-${name}`}>
+              {name} ×{stage.active_roles.filter((item) => item === name).length}
+              <button
+                type="button"
+                className="icon"
+                title="重复声明（duplicate_active_role），只保留一项"
+                aria-label={`移除重复的 active role ${name}`}
+                onClick={() =>
+                  setActiveRoles((roles) =>
+                    roles.filter(
+                      (item, index) =>
+                        item !== name || roles.indexOf(name) === index,
+                    ),
+                  )
+                }
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          <span className="hint">
+            未声明的名字发布时会被 unknown_role 拒绝，重复的名字会被
+            duplicate_active_role 拒绝；复选框只能增减已声明的角色，所以它们在这里列出。
+          </span>
+        </div>
+      )}
       <div className="field-label">stage 变量</div>
       <p className="hint">每次进入该 stage 重新初始化；自转移也会重置。</p>
       <VariablesEditor
@@ -1841,7 +1952,9 @@ function StageInspector({
             const detail =
               counts.length > 0 ? `将一起删除：${counts.join('、')}。` : '';
             const initialNote = isInitial
-              ? '删除后流程没有初始 stage，需要重新指定。'
+              ? duplicateCopies > 0
+                ? '初始 stage 仍由剩下那份同名 stage 承担。'
+                : '删除后流程没有初始 stage，需要重新指定。'
               : '';
             if (
               (detail !== '' || initialNote !== '') &&
@@ -1849,16 +1962,7 @@ function StageInspector({
             ) {
               return;
             }
-            onChange((current) => ({
-              ...current,
-              initial_stage:
-                current.initial_stage === stage.name
-                  ? null
-                  : current.initial_stage,
-              stages: current.stages.filter(
-                (item) => item.name !== stage.name,
-              ),
-            }));
+            onChange((current) => removeStage(current, stage.name));
             onSelect(null);
           }}
         >
@@ -2091,9 +2195,13 @@ function StageNav({
   // used to take the box away while `filter` stayed - leaving an empty list, a message pointing at
   // a box that was gone, and every remaining stage unreachable. A non-empty filter therefore keeps
   // the box on screen, and the list is filtered exactly when the box is shown.
-  const filterShown = body.stages.length > 12 || filter !== '';
+  // One row per name: a duplicated name is one stage as far as the canvas, the layout and
+  // `Selection` are concerned (`model.ts::declaredStages`), and two rows keyed by the same name
+  // both selected the first declaration.
+  const declared = declaredStages(body);
+  const filterShown = declared.length > 12 || filter !== '';
   const needle = filterShown ? filter.trim().toLowerCase() : '';
-  const stages = body.stages.filter((stage) =>
+  const stages = declared.filter((stage) =>
     stage.name.toLowerCase().includes(needle),
   );
   const counts = new Map<string, { errors: number; warnings: number }>();
@@ -2163,7 +2271,7 @@ function StageNav({
         ) : (
           <p className="hint">
             没有匹配的 stage：没有 name 包含 {JSON.stringify(filter.trim())}。
-            清空筛选框即可看到全部 {body.stages.length} 个 stage。
+            清空筛选框即可看到全部 {declared.length} 个 stage。
           </p>
         ))}
     </div>

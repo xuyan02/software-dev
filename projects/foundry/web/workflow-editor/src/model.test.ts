@@ -7,13 +7,18 @@ import {
   RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
+  addOperation,
   applyApprovalTemplate,
+  declaredStages,
   deriveEdges,
   descriptionProblem,
   displayNameProblem,
   moveItem,
+  operationNameInStageProblem,
   operationNameProblem,
   parseTitle,
+  removeStage,
+  removeStageCopies,
   renameStage,
   roleReferenceTargets,
   serializeTitle,
@@ -545,5 +550,141 @@ describe('variable names and display names', () => {
     expect(
       descriptionProblem('a'.repeat(MAX_DESCRIPTION_LEN + 1)),
     ).toContain('1000');
+  });
+});
+
+describe('a draft that declares one stage name twice', () => {
+  function doubled(): WorkflowBody {
+    const draft = body();
+    // `PUT .../draft` only checks the structure, so a definition can carry the declaration
+    // `validate.rs` refuses with `duplicate_stage_name`.
+    draft.stages.push({
+      name: 'review',
+      active_roles: [],
+      vars: {},
+      operations: [
+        {
+          name: 'approve',
+          display_name: '批准',
+          description: '第二份',
+          roles: [],
+          action: '',
+        },
+      ],
+      events: [],
+      created: [],
+      transitions: [{ on: 'false', action: '', to: 'start' }],
+    });
+    return draft;
+  }
+
+  it('writes into the declaration the name addresses and leaves the copy alone', () => {
+    const draft = doubled();
+    const edited = updateStage(draft, 'review', (stage) => {
+      stage.active_roles.push('owner');
+      stage.transitions.push({ on: 'true', action: '', to: 'ended' });
+    });
+    expect(edited.stages[1].active_roles).toEqual(['owner']);
+    expect(edited.stages[1].transitions.map((item) => item.to)).toEqual([
+      'ended',
+    ]);
+    // The second declaration is untouched: one edit used to land in both copies.
+    expect(edited.stages[2].active_roles).toEqual([]);
+    expect(edited.stages[2].transitions.map((item) => item.to)).toEqual([
+      'start',
+    ]);
+    // `add...` appends to the same declaration, so the row index it returns is the one the
+    // caller selects.
+    const [added, index] = addOperation(edited, 'review', {
+      name: 'operation_1',
+      display_name: '操作',
+      description: '说明',
+      roles: [],
+      action: '',
+    });
+    expect(index).toBe(0);
+    expect(added.stages[1].operations.map((item) => item.name)).toEqual([
+      'operation_1',
+    ]);
+    expect(added.stages[2].operations.map((item) => item.name)).toEqual([
+      'approve',
+    ]);
+  });
+
+  it('renames one declaration and keeps the references that still resolve', () => {
+    const renamed = renameStage(doubled(), 'review', 'qa');
+    expect(renamed.stages.map((stage) => stage.name)).toEqual([
+      'start',
+      'qa',
+      'review',
+    ]);
+    // `start`'s transition targets `review`, and `review` is still declared - so the reference
+    // keeps naming it. Rewriting it to `qa` would silently redirect it to the renamed copy.
+    expect(renamed.stages[0].transitions[0].to).toBe('review');
+    // Once the last copy is renamed, references follow the name as before.
+    const unique = renameStage(renamed, 'review', 'qa_2');
+    expect(unique.stages[0].transitions[0].to).toBe('qa_2');
+  });
+
+  it('deletes one declaration at a time, and clears the copies nothing addresses', () => {
+    const once = removeStage(doubled(), 'review');
+    expect(once.stages.map((stage) => stage.name)).toEqual(['start', 'review']);
+    // The addressed declaration is the one that went; the copy stays for the author to see.
+    expect(once.stages[1].operations.map((item) => item.name)).toEqual([
+      'approve',
+    ]);
+    const twice = removeStage(once, 'review');
+    expect(twice.stages.map((stage) => stage.name)).toEqual(['start']);
+    // `initial_stage` follows the name, so it is cleared only once no copy answers to it.
+    const withInitial = { ...doubled(), initial_stage: 'review' };
+    const keptInitial = removeStage(withInitial, 'review');
+    expect(keptInitial.initial_stage).toBe('review');
+    expect(removeStage(keptInitial, 'review').initial_stage).toBeNull();
+    // The repair path: keep the declaration the canvas and the panel address, drop the rest.
+    const cleared = removeStageCopies(doubled(), 'review');
+    expect(cleared.stages.map((stage) => stage.name)).toEqual(['start', 'review']);
+    expect(cleared.stages[1].operations).toEqual([]);
+    // One node per name on the canvas and one row in the stage list.
+    expect(declaredStages(doubled()).map((stage) => stage.name)).toEqual([
+      'start',
+      'review',
+    ]);
+  });
+});
+
+describe('operation names inside a stage', () => {
+  it('marks the repeating declaration and refuses a rename onto a taken name', () => {
+    const draft = body();
+    const stage = draft.stages[1];
+    stage.operations.push(
+      {
+        name: 'approve',
+        display_name: '批准',
+        description: '',
+        roles: [],
+        action: '',
+      },
+      {
+        name: 'approve',
+        display_name: '批准',
+        description: '',
+        roles: [],
+        action: '',
+      },
+    );
+    // `validate.rs` reports `duplicate_operation` on the declaration that repeats an earlier
+    // one, so the first row stays clean and the second one is marked in place.
+    expect(operationNameInStageProblem(stage, 'approve', 0)).toBeNull();
+    expect(operationNameInStageProblem(stage, 'approve', 1)).toContain(
+      'duplicate_operation',
+    );
+    // A rename candidate is a duplicate as soon as any other row carries it.
+    expect(operationNameInStageProblem(stage, 'approve')).toContain(
+      'duplicate_operation',
+    );
+    expect(operationNameInStageProblem(stage, 'operation_1')).toBeNull();
+    expect(operationNameInStageProblem(stage, 'retry')).toContain(
+      'reserved_operation',
+    );
   });
 });

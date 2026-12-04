@@ -617,9 +617,12 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 **字段。**
 
 - `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
-- 改名会同步更新 `initial_stage` 和所有 `transition.to`；图形位置保持不变（迁移布局 key，不重新自动布局）。
+- name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）。
+- 同名声明多于一份时，name 字段下方列出“同名声明 ×N”和原因（面板只作用于第一份，其余不可编辑，发布会被 `duplicate_stage_name` 拒绝），并提供“只保留这一份”的确认删除（`removeStageCopies`）；删除按钮本身一次只删一份（`removeStage`），确认里统计的就是那一份的操作/事件/进入效果/转移。
+- 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局）。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
+- `active_roles` 里“没有对应已声明角色”的名字（`unknown_role`）和重复声明的名字（`duplicate_active_role`）在复选框下面列成红色标签，各带 `×`：复选框只遍历 `body.roles`，前者因此没有任何行、后者只渲染成一个勾选框，两种发布阻塞错误既看不见也删不掉。整组标签带 `data-field="active-roles"`，`stages[i].active_roles[k]` 的校验项定位到这里（见 14.3）。这和 §13.3 对 `operation.roles` 中无效角色的处理是同一条规则。
 - 移除一个被 operation 引用的 active role 时，先确认并列出受影响的 operation；确认后 operation 的 roles 中保留该名称并显示为无效标签，由用户逐个移除或重新加回角色。
 - `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
@@ -630,7 +633,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
   - 本 stage 自身的 `transition.to`、`reject_to`、`retry_to`（含自指和自转移）不算阻断引用：它们就在被删的 stage 里，随 stage 一起删除，不会留下悬空引用；若把它们列出来，引用项只是把已经选中的同一个 stage 再选一次，删除按钮却因此永久禁用。
   - 是初始 stage 但没有入边时允许删除，确认“删除后流程没有初始 stage，需要重新指定”；确认后清空 `initial_stage`。
-  - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量。
+  - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量；统计的是被删的那一份（`removeStage` 只删被 name 定位的一份），同名声明还有别的份时确认里说明初始 stage 由剩下那份承担。
   - 删除后选中清空。
 
 **只读。** 名称、初始状态、`reject_to` / `retry_to`（空字符串等不可表示的值按原值展示，见 12.5.1）、角色、变量、进入效果都以文档形式展示；不显示删除。
@@ -639,7 +642,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 
 **字段。**
 
-- `name`：同一 stage 内唯一；失焦/Enter 提交，重复/非法/平台命令保留名（`start` / `accept` / `reject` / `retry` / `abandon`，`reserved_operation`）时保留输入并标红。
+- `name`：同一 stage 内唯一；失焦/Enter 提交，重复/非法/平台命令保留名（`start` / `accept` / `reject` / `retry` / `abandon`，`reserved_operation`）时保留输入并标红。改名路径与已有值共用 `model.ts::operationNameInStageProblem`（形状 + 保留名 + 同 stage 内唯一），所以草稿里已经写重的 operation（`duplicate_operation`）也会就地标红：`validate.rs` 把 `duplicate_operation` 报在重复了前面一份的那一行，`current` 因此只标后出现的行，改名的候选名则只要被任何一行占用就算重复。两处用同一句原因（`同一 stage 内操作 name 不能重复（发布校验会以 duplicate_operation 拒绝）。`）。
 - `display_name`：画布上 operation 标签的主文本；**必填**（`invalid_display_name`：`trim()` 非空、至多 100 字符）。新建时回退 name，清空或超长时字段标红并在下方给出原因。
 - `description`：展示给发送者；多行文本，**必填**（`invalid_description`：`trim()` 非空、至多 1000 字符），校验错误 `stages[i].operations[j].description` 定位到该输入框（`data-field="operation-description"`）。
 - `roles`：列出流程声明的全部角色，多选；至少一个。勾选角色会同时把它加入当前 stage 的 `active_roles`；取消勾选只从 operation 移除。这是唯一的授权手势，画布上没有角色线。
@@ -663,7 +666,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 
 - 类型：`set_state` 或 `create_child`。
 - `set_state`：`pending（待处理）` / `in_progress（进行中）`；不提供 `completed`。
-- `create_child`：子流程 id（datalist 可输入）、标题模板编辑器。
+- `create_child`：子流程 id（datalist 可输入，候选是 `Editor` 渲染的 `<datalist id="workflow-ids">`：可见流程目录 + 当前流程 id，与 §13.10 计数片段的候选是同一份）、标题模板编辑器。
 - 上移/下移（当前缺失）；删除不确认，可撤销。
 - 顺序有意义：每次进入 stage 按声明顺序执行；检查器注明“按顺序执行”。
 - `create_child` 的 workflow 必须能在所有者作用域内解析；输入未知 id 时保留输入并让校验报错，不自动改成别的流程。
@@ -766,7 +769,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 转移 | 否 | 同上 | 上移/下移 |
 | 变量 | 有脚本引用时确认 | 下一个变量 → 上一个 → 无 | 无（声明顺序不参与语义） |
 | 角色 | 被引用时禁用 | 下一个角色 → 无 | 无 |
-| stage | 有内容/是初始时确认；有其他 stage 的入边时禁用 | 清空 | 无 |
+| stage | 有内容/是初始时确认；有其他 stage 的入边时禁用；同名声明还有别的份时只删被定位的那一份 | 清空 | 无 |
 
 共同规则：
 
@@ -805,6 +808,7 @@ RFC 0007 §11 规定的目标编辑器：
    - `stages[i].operations[j].action` → operation 的 action 输入框。
    - `stages[i].operations[j].name` / `.display_name` / `.description` → 对应的 name / 显示名 / 说明字段（`data-field="operation-name"` / `"operation-display"` / `"operation-description"`）。
    - `stages[i].operations[j].roles` / `.roles[k]` → operation 的角色复选框组（`data-field="operation-roles"`）。
+   - `stages[i].active_roles[k]` → active roles 的无效条目列表（未声明 / 重复，`data-field="active-roles"`）。
    - `stages[i].transitions[j].on` → 转移的 `on` 输入框。
    - `stages[i].transitions[j].to` → `to` 下拉。
    - `stages[i].reject_to` / `stages[i].retry_to` → 对应的 stage 引用下拉（`data-field="reject_to"` / `"retry_to"`）。

@@ -165,6 +165,42 @@ export function operationNameProblem(candidate: string): string | null {
   return null;
 }
 
+/** One sentence for `duplicate_operation`, shared by the rename path and a stored value. */
+export const DUPLICATE_OPERATION_PROBLEM =
+  '同一 stage 内操作 name 不能重复（发布校验会以 duplicate_operation 拒绝）。';
+
+/**
+ * The name rules of an operation *row*: `operationNameProblem` plus the uniqueness within its
+ * stage (`duplicate_operation`).
+ *
+ * The rename path and the stored value both use this, so an operation the draft already
+ * declares twice is marked in place where the validation panel focuses it - before this, a name
+ * that is fine on its own (`approve`) looked normal while publish refused the stage, and the
+ * rename path was the only place that knew about the collision.
+ * `current` is the index of the row the value belongs to: `validate.rs` reports
+ * `duplicate_operation` on the declaration that repeats an earlier one, so a stored value is a
+ * duplicate only when an *earlier* row carries the name, while a rename candidate (`current`
+ * omitted) is one as soon as any other row does.
+ *
+ * The approval template keeps `operationNameProblem`: it resolves a collision itself
+ * (`applyApprovalTemplate` appends a suffix), so a name already in use is not an error there.
+ */
+export function operationNameInStageProblem(
+  stage: WorkflowStage,
+  candidate: string,
+  current?: number,
+): string | null {
+  const problem = operationNameProblem(candidate);
+  if (problem) return problem;
+  const carriers = stage.operations
+    .map((operation, index) => (operation.name === candidate ? index : -1))
+    .filter((index) => index >= 0 && index !== current);
+  if (carriers.some((index) => current === undefined || index < current)) {
+    return DUPLICATE_OPERATION_PROBLEM;
+  }
+  return null;
+}
+
 export const EVENT_KINDS: EventKind[] = [
   'task.created',
   'task.state_changed',
@@ -239,11 +275,57 @@ export function isKey(value: string): boolean {
 export const ASSIGNMENT_HINT =
   'assignment 不能为空，必须以小写字母开头，只能包含小写字母、数字和下划线。';
 
+/**
+ * The position of the stage a name addresses: its first declaration, or `-1` when no stage
+ * carries the name.
+ *
+ * A name is not a unique key. Every reference in the definition (`initial_stage`, a transition's
+ * `to`, `reject_to`, `retry_to`) and every name-keyed thing around the editor (canvas positions,
+ * layout, `Selection`) addresses a stage by its name, while `PUT .../draft` only checks the
+ * structure - so a draft can declare one name twice (`validate.rs` reports
+ * `duplicate_stage_name` and refuses to publish it). Until the author fixes that, the editor
+ * resolves the ambiguity in exactly one place, here: the first declaration is the stage a name
+ * addresses. Every stage-level write path (`updateStage`, `renameStage`, `removeStage`, the
+ * `add...` helpers) goes through it, so no edit, rename or delete can reach a second copy, and
+ * `findStage` / `stageCopies` let the panel show the copies nothing addresses.
+ */
+export function stageIndex(body: WorkflowBody, name: string): number {
+  return body.stages.findIndex((stage) => stage.name === name);
+}
+
+/** How many declarations of one name the draft carries (`duplicate_stage_name`). */
+export function stageCopies(body: WorkflowBody, name: string): number {
+  return body.stages.reduce(
+    (count, stage) => (stage.name === name ? count + 1 : count),
+    0,
+  );
+}
+
+/**
+ * The stages that have an identity on the canvas and in the stage list: one per name, the one
+ * that name addresses (`stageIndex`).
+ *
+ * A canvas node, its stored position and a `Selection` are all keyed by the stage name, so a
+ * draft that declares a name twice produced two nodes with the same id (and the same position) as
+ * well as two rows that select the same stage. The copies nothing addresses are listed by the
+ * stage inspector, which is also where they can be removed (`removeStageCopies`).
+ */
+export function declaredStages(body: WorkflowBody): WorkflowStage[] {
+  const seen = new Set<string>();
+  return body.stages.filter((stage) => {
+    if (seen.has(stage.name)) return false;
+    seen.add(stage.name);
+    return true;
+  });
+}
+
+/** The stage a name addresses: the first declaration (`stageIndex`). */
 export function findStage(
   body: WorkflowBody,
   name: string,
 ): WorkflowStage | undefined {
-  return body.stages.find((stage) => stage.name === name);
+  const at = stageIndex(body, name);
+  return at < 0 ? undefined : body.stages[at];
 }
 
 /**
@@ -275,20 +357,24 @@ export function stageNameProblem(
   return null;
 }
 
+/**
+ * Applies an edit to the one stage a name addresses (`stageIndex`).
+ *
+ * It used to map over every stage carrying the name, so in a draft that declares the name twice
+ * one edit (`active_roles`, `reject_to`, a variable, a row) silently landed in both copies.
+ */
 export function updateStage(
   body: WorkflowBody,
   name: string,
   update: (stage: WorkflowStage) => void,
 ): WorkflowBody {
-  return {
-    ...body,
-    stages: body.stages.map((stage) => {
-      if (stage.name !== name) return stage;
-      const copy = structuredClone(stage);
-      update(copy);
-      return copy;
-    }),
-  };
+  const at = stageIndex(body, name);
+  if (at < 0) return body;
+  const copy = structuredClone(body.stages[at]);
+  update(copy);
+  const stages = [...body.stages];
+  stages[at] = copy;
+  return { ...body, stages };
 }
 
 export function updateOperation(
@@ -392,20 +478,31 @@ export function addTransition(
 }
 
 /**
- * Renames a stage and every reference to it: `initial_stage`, transition
- * targets and the per-stage `reject_to` / `retry_to` references.
+ * Renames the stage a name addresses (`stageIndex`) and the references to it: `initial_stage`,
+ * transition targets and the per-stage `reject_to` / `retry_to` references.
+ *
+ * Only that one declaration is renamed - mapping over every stage carrying the name renamed the
+ * duplicate as well, so a draft with `duplicate_stage_name` could never be repaired by renaming
+ * one copy. The references are rewritten only when the old name disappears: a draft that still
+ * declares it elsewhere keeps it, so a reference naming it is not ambiguous and must not be
+ * redirected to the renamed copy.
  */
 export function renameStage(
   body: WorkflowBody,
   from: string,
   to: string,
 ): WorkflowBody {
+  const at = stageIndex(body, from);
+  if (at < 0) return body;
+  const stillDeclared = stageCopies(body, from) > 1;
   return {
     ...body,
-    initial_stage: body.initial_stage === from ? to : body.initial_stage,
-    stages: body.stages.map((stage) => {
+    initial_stage:
+      !stillDeclared && body.initial_stage === from ? to : body.initial_stage,
+    stages: body.stages.map((stage, index) => {
       const copy = structuredClone(stage);
-      if (copy.name === from) copy.name = to;
+      if (index === at) copy.name = to;
+      if (stillDeclared) return copy;
       if (copy.reject_to === from) copy.reject_to = to;
       if (copy.retry_to === from) copy.retry_to = to;
       for (const transition of copy.transitions) {
@@ -413,6 +510,42 @@ export function renameStage(
       }
       return copy;
     }),
+  };
+}
+
+/**
+ * Removes the stage a name addresses (`stageIndex`) and nothing else.
+ *
+ * Deleting by name (`stages.filter((item) => item.name !== name)`) took every copy of the name
+ * with it, so the confirmation counted one stage's rows while two disappeared.
+ */
+export function removeStage(body: WorkflowBody, name: string): WorkflowBody {
+  const at = stageIndex(body, name);
+  if (at < 0) return body;
+  const stillDeclared = stageCopies(body, name) > 1;
+  return {
+    ...body,
+    // A remaining copy still answers to the name, so `initial_stage` keeps pointing at it.
+    initial_stage:
+      !stillDeclared && body.initial_stage === name ? null : body.initial_stage,
+    stages: body.stages.filter((_, index) => index !== at),
+  };
+}
+
+/**
+ * Removes the copies of a duplicate stage name that nothing addresses, keeping the first
+ * declaration (`stageIndex`). This is the repair path for `duplicate_stage_name`: the canvas,
+ * the layout and the inspector all address the first declaration, so the other copies are
+ * unreachable content the author has to be told about and can clear here.
+ */
+export function removeStageCopies(body: WorkflowBody, name: string): WorkflowBody {
+  const at = stageIndex(body, name);
+  if (at < 0) return body;
+  return {
+    ...body,
+    stages: body.stages.filter(
+      (stage, index) => index === at || stage.name !== name,
+    ),
   };
 }
 
