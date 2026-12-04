@@ -934,6 +934,45 @@ export function titleCountOffsetProblem(
 }
 
 /**
+ * A value a count segment refused, together with the template it was refused in.
+ *
+ * The refused value itself is not written into the draft (`titleCountIdProblem` /
+ * `titleCountOffsetProblem` keep the last storable one), so the reason has to be held outside the
+ * template - and it belongs to that one template. Two entry effects can carry the same id or
+ * offset at the same segment index without either of them having been edited, so the value alone
+ * cannot be the identity: `template` + `index` is, and `field` says which of the segment's two
+ * inputs refused it.
+ */
+export type RefusedTitleSegment = {
+  /** The template source the value was refused in. */
+  template: string;
+  field: 'id' | 'offset';
+  index: number;
+  reason: string;
+};
+
+/**
+ * Why the `field` of the count segment at `index` carries a reason, or `null`.
+ *
+ * Only the segment the refusal happened in shows it: the same template source and the same
+ * segment index, which is what `refused.template` and `refused.index` pin. A different template -
+ * another entry effect, or this one after an undo - may have the very same value there and never
+ * received the input, so neither the value nor the segment alone is enough to make the reason
+ * follow.
+ */
+export function refusedTitleSegment(
+  refused: RefusedTitleSegment | null,
+  template: string,
+  index: number,
+  field: RefusedTitleSegment['field'],
+): string | null {
+  if (refused === null || refused.template !== template || refused.index !== index) {
+    return null;
+  }
+  return refused.field === field ? refused.reason : null;
+}
+
+/**
  * Why a title template cannot be saved, or cannot render, or `null`.
  *
  * Two different limits live in one string, and neither of them is a field of its own:

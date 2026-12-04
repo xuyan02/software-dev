@@ -2570,6 +2570,12 @@ export function Inspector({
     const effect = stage.created[selection.index];
     content = effect ? (
       <CreatedInspector
+        // Same reason as `StageInspector`'s key: the panel holds per-object state, and the title
+        // editor under it holds the segment it refused a value in. Switching from one entry
+        // effect to another keeps the same element type and position, so React reused the
+        // instance and that refusal came along - the second effect showed a reason for an id or
+        // offset it never received, because its own value at that index happened to be the same.
+        key={`${stage.name}:${selection.index}`}
         body={body}
         stage={stage}
         index={selection.index}

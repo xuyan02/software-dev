@@ -5,11 +5,13 @@ import {
   MAX_TITLE_TEMPLATE_LEN,
   parseTitle,
   serializeTitle,
+  refusedTitleSegment,
   titleCountIdProblem,
   titleCountOffsetProblem,
   titleSourceLength,
   titleTemplateProblem,
   titleTextWithinBudget,
+  type RefusedTitleSegment,
   type TitleSegment,
 } from './model';
 
@@ -63,14 +65,11 @@ export function TitleEditor({
   problem?: string | null;
 }) {
   // The value the author typed but `TitleTemplate::parse` would refuse: held outside the template
-  // so the segment keeps its storable value, and named here so the field itself can say why.
-  // `kept` is the value the segment still carries, so the reason cannot follow the panel to
-  // another entry effect whose segment at this index is a different one.
-  const [refused, setRefused] = useState<
-    | { field: 'id'; index: number; kept: string; reason: string }
-    | { field: 'offset'; index: number; kept: number; reason: string }
-    | null
-  >(null);
+  // so the segment keeps its storable value, and named here so the field itself can say why. The
+  // record carries the template it happened in, because the reason belongs to that one template:
+  // another entry effect - or this template after an undo - can carry the same id or offset at
+  // the same index without having been edited (`refusedTitleSegment`).
+  const [refused, setRefused] = useState<RefusedTitleSegment | null>(null);
   const segments = parseTitle(value);
   if (!segments) {
     return (
@@ -127,21 +126,11 @@ export function TitleEditor({
       {segments.map((segment, index) => {
         const reason = reasonFor(segment, index);
         // The value this segment was just given that the parser would refuse; not written into
-        // the template, so the field can say why instead of turning the template unparseable.
-        const refusedId =
-          refused?.field === 'id' &&
-          refused.index === index &&
-          segment.kind === 'count' &&
-          refused.kept === segment.workflow
-            ? refused.reason
-            : null;
-        const refusedOffset =
-          refused?.field === 'offset' &&
-          refused.index === index &&
-          segment.kind === 'count' &&
-          refused.kept === segment.offset
-            ? refused.reason
-            : null;
+        // the template, so the field can say why instead of turning the template unparseable. It
+        // is shown on the segment of the template it was refused in, not on any segment that
+        // happens to carry the same id or offset.
+        const refusedId = refusedTitleSegment(refused, value, index, 'id');
+        const refusedOffset = refusedTitleSegment(refused, value, index, 'offset');
         return (
           <div className="title-segment" key={index}>
             {segment.kind === 'text' && (
@@ -208,9 +197,9 @@ export function TitleEditor({
                     );
                     if (problem !== null) {
                       setRefused({
+                        template: value,
                         field: 'id',
                         index,
-                        kept: segment.workflow,
                         reason: problem,
                       });
                       return;
@@ -246,9 +235,9 @@ export function TitleEditor({
                     );
                     if (problem !== null) {
                       setRefused({
+                        template: value,
                         field: 'offset',
                         index,
-                        kept: segment.offset,
                         reason: problem,
                       });
                       return;

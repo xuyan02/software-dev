@@ -22,6 +22,7 @@ import {
   operationNameInStageProblem,
   operationNameProblem,
   parseTitle,
+  refusedTitleSegment,
   removeStage,
   removeStageCopies,
   renameStage,
@@ -174,6 +175,33 @@ describe('title templates', () => {
     const full = parseTitle('a'.repeat(MAX_TITLE_TEMPLATE_LEN - tail.length) + tail)!;
     expect(titleCountOffsetProblem(full, 1, '1')).toBeNull();
     expect(titleCountOffsetProblem(full, 1, '10')).toContain(`${MAX_TITLE_TEMPLATE_LEN}`);
+  });
+
+  it('keeps a refused value on the template it was refused in', () => {
+    // A value `parse_count` refuses is not written into the draft, so the field keeps it outside
+    // the template - but the reason belongs to that one template. Two entry effects can carry the
+    // same id or offset at the same segment index without either having been edited, so the value
+    // cannot be the identity: the template source and the index are.
+    const template = "ab{count_children('x') + 1}";
+    const refused = {
+      template,
+      field: 'offset' as const,
+      index: 1,
+      reason: '计数偏移必须是整数：1.5',
+    };
+    expect(refusedTitleSegment(refused, template, 1, 'offset')).toBe(refused.reason);
+    // Another template with the same segment value is another segment.
+    expect(
+      refusedTitleSegment(refused, "ab{count_children('x') + 1}cd", 1, 'offset'),
+    ).toBeNull();
+    expect(
+      refusedTitleSegment(refused, "cd{count_children('x') + 1}", 1, 'offset'),
+    ).toBeNull();
+    // The segment's other input is not the one that refused.
+    expect(refusedTitleSegment(refused, template, 1, 'id')).toBeNull();
+    // Nor is another segment of the same template.
+    expect(refusedTitleSegment(refused, template, 0, 'offset')).toBeNull();
+    expect(refusedTitleSegment(null, template, 1, 'offset')).toBeNull();
   });
 
   it('keeps the text segment inside the source limit', () => {
