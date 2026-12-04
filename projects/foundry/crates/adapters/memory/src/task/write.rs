@@ -3,7 +3,8 @@
 //!
 //! `migrations/0006_tasks.sql` makes the rows a task names foreign keys: `tasks.project_id
 //! references projects (id) on delete cascade`, `tasks.parent_id references tasks (id)` and
-//! `task_dependencies.depends_on_task_id references tasks (id)`. The in-memory store has no
+//! `task_dependencies.depends_on_task_id references tasks (id)`; `0086` narrows the last two to
+//! rows of the same project. The in-memory store has no
 //! foreign keys, so every write that stores a task re-checks the same rows under the same
 //! critical section, and the lock order is what makes that section real: `projects` first, then
 //! `tasks` - the order `ProjectRepository::delete` takes them, so a delete and an insert of one
@@ -90,13 +91,30 @@ impl InMemoryStore {
         if !projects.contains_key(&task.project_id) {
             return Err(RepoError::NotFound);
         }
-        if let Some(parent_id) = task.parent_id
-            && !tasks.contains(parent_id)
-        {
-            return Err(RepoError::NotFound);
+        if let Some(parent_id) = task.parent_id {
+            match tasks.project_of(parent_id) {
+                None => return Err(RepoError::NotFound),
+                // The parent has to be in the same project as the child (0086): the tree is
+                // per project, and a cross-project parent put one project's task inside
+                // another project's subtree, where nothing that walks a project sees it.
+                Some(project_id) if project_id != task.project_id => {
+                    return Err(RepoError::Invalid(
+                        "the parent task belongs to another project".to_owned(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
-        if dependencies.iter().any(|id| !tasks.contains(*id)) {
-            return Err(RepoError::NotFound);
+        for dependency in dependencies {
+            match tasks.project_of(*dependency) {
+                None => return Err(RepoError::NotFound),
+                Some(project_id) if project_id != task.project_id => {
+                    return Err(RepoError::Invalid(
+                        "a dependency belongs to another project".to_owned(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         tasks.insert(task, dependencies, events)
     }

@@ -652,26 +652,13 @@ impl ProjectRepository for PostgresStore {
         .await
         .map_err(backend)?;
 
-        // Task dependencies are a self-reference, so clear them before the
-        // tasks themselves. The remaining task tables cascade from tasks.
-        sqlx::query(
-            "delete from task_dependencies \
-             where task_id in (select id from tasks where project_id = $1) \
-                or depends_on_task_id in (select id from tasks where project_id = $1)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query(
-            "update tasks set parent_id = null \
-             where parent_id in (select id from tasks where project_id = $1) \
-               and project_id <> $1",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
+        // The remaining task tables cascade from tasks, including `task_dependencies` and
+        // `tasks.parent_id` since 0086: a parent and a dependency are tasks of the same project,
+        // so nothing outside this project can point at the rows deleted here, and nothing inside
+        // it survives the cascade. There used to be two statements before this one - a manual
+        // `delete from task_dependencies` and an `update tasks set parent_id = null where
+        // project_id <> $1` - and the second rewrote another project's rows because the schema
+        // allowed a cross-project parent in the first place.
         sqlx::query("delete from tasks where project_id = $1")
             .bind(id)
             .execute(&mut *tx)

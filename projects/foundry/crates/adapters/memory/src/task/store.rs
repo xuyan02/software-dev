@@ -493,6 +493,15 @@ impl MemoryTasks {
         self.tasks.contains_key(&task_id)
     }
 
+    /// The project a task row belongs to - what the `(parent_id, project_id)` and
+    /// `(depends_on_task_id, project_id)` foreign keys of 0086 answer for a write that points at
+    /// one. A parent or a dependency that lives in another project is not "a task row that
+    /// exists": the task tree and the dependency graph are per project, and the database keeps
+    /// them that way.
+    pub(crate) fn project_of(&self, task_id: Uuid) -> Option<Uuid> {
+        self.tasks.get(&task_id).map(|task| task.project_id)
+    }
+
     fn dependencies_ready(&self, dependencies: &[Uuid]) -> bool {
         dependencies.iter().all(|id| {
             self.tasks

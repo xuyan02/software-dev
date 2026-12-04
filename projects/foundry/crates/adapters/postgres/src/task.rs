@@ -1377,8 +1377,12 @@ async fn insert_dependency(
     task_id: Uuid,
     depends_on_task_id: Uuid,
 ) -> Result<(), RepoError> {
+    // The project column is what the composite keys of 0086 check: the row has to name tasks of
+    // one project, and `task_id` is the side that decides which. Taking it from the row itself
+    // means the insert cannot disagree with the task it hangs off.
     sqlx::query(
-        "insert into task_dependencies (task_id, depends_on_task_id) values ($1, $2) \
+        "insert into task_dependencies (task_id, depends_on_task_id, project_id) \
+         select $1, $2, t.project_id from tasks t where t.id = $1 \
          on conflict do nothing",
     )
     .bind(task_id)

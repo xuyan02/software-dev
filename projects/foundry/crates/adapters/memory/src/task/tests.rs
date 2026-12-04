@@ -382,6 +382,70 @@ async fn a_concurrent_trigger_is_not_skipped_by_the_cursor_of_a_running_partitio
     );
 }
 
+/// Two tasks of the same store, in different projects: what a cross-project parent or
+/// dependency needs to exist, and what 0086 refuses to let a write create.
+async fn two_projects() -> (Arc<InMemoryStore>, Project, Project) {
+    let store = Arc::new(InMemoryStore::new());
+    let mine = project();
+    let theirs = Project::new(
+        "Theirs",
+        None,
+        "git@example.com:test/other.git",
+        Uuid::now_v7(),
+    )
+    .unwrap();
+    foundry_app::ProjectRepository::insert(&*store, &mine)
+        .await
+        .unwrap();
+    foundry_app::ProjectRepository::insert(&*store, &theirs)
+        .await
+        .unwrap();
+    (store, mine, theirs)
+}
+
+/// A child cannot be stored under a parent of another project.
+///
+/// 0086 replaced the `(id)` self-references of 0006 with `(id, project_id)` keys, because a
+/// cross-project parent put one project's task inside another project's subtree: `children`
+/// and a script's `count_children` walk `parent_id` without a project filter, so the owning
+/// project never saw the child, and `ProjectRepository::delete` had to rewrite the other
+/// project's row to get its own delete through. The memory adapter has no foreign keys, so it
+/// answers the same question under the same lock.
+#[tokio::test]
+async fn a_task_cannot_hang_off_a_parent_in_another_project() {
+    let (store, mine, theirs) = two_projects().await;
+    let parent = running_task(theirs.id, None, "development_iteration", "working");
+    store.insert_task(&parent, &[], &[]).unwrap();
+
+    let child = running_task(mine.id, Some(parent.id), "code_develop", "work");
+    let error = store
+        .insert_task(&child, &[], &[])
+        .expect_err("a parent in another project is not a parent");
+    assert!(matches!(error, RepoError::Invalid(_)), "{error:?}");
+    assert!(!store.tasks.read().unwrap().tasks.contains_key(&child.id));
+}
+
+/// A dependency cannot point at a task of another project - the same 0086 key, on the other
+/// column of the `task_dependencies` row.
+#[tokio::test]
+async fn a_dependency_in_another_project_is_refused() {
+    let (store, mine, theirs) = two_projects().await;
+    let dependent = running_task(mine.id, None, "development_iteration", "working");
+    let foreign = running_task(theirs.id, None, "code_develop", "work");
+    store.insert_task(&dependent, &[], &[]).unwrap();
+    store.insert_task(&foreign, &[], &[]).unwrap();
+
+    let blocked = running_task(mine.id, None, "code_develop", "work");
+    let error = store
+        .insert_task(&blocked, &[foreign.id], &[])
+        .expect_err("a dependency in another project is not a dependency");
+    assert!(matches!(error, RepoError::Invalid(_)), "{error:?}");
+
+    // The same write inside one project still goes through.
+    let allowed = running_task(mine.id, None, "code_develop", "work");
+    store.insert_task(&allowed, &[dependent.id], &[]).unwrap();
+}
+
 /// A task another writer deleted while a partition ran is not written back.
 ///
 /// The partition clones the whole store, so "in the snapshot, not in the live store" also
