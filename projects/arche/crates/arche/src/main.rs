@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
 use arche_core::snapshot::Snapshot;
@@ -2568,7 +2568,11 @@ fn show_markdown(
     object: &Object,
     with_qname: bool,
 ) -> Result<()> {
-    print_markdown_object(repo, hash, object, with_qname, 1)
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    print_markdown_object(&mut out, repo, hash, object, with_qname, 1)?;
+    out.flush()?;
+    Ok(())
 }
 
 fn resolve_commit_ref(repo: &Repository, reference: &str) -> Result<CommitHash> {
@@ -2607,45 +2611,67 @@ fn show_markdown_tree_in(
         }
         None => repo.show_qname(qname)?,
     };
-    let mut rows = vec![(qname.to_owned(), root_hash, root_object)];
     let prefix = format!("{qname}/");
-    let objects = match snapshot {
+    // Narrow by qname before decoding anything. A symbol record is a small
+    // read; decoding every object in the repository (documents, images) to
+    // then throw away everything outside the prefix costs the whole tree, and
+    // `arche show <system> --recursive` used to cost exactly the same as
+    // `arche show technical --recursive`. So the symbols are resolved first and
+    // only the objects under the prefix are read.
+    let entries: Vec<(SymbolHash, ObjectHash)> = match snapshot {
         Some(snapshot) => snapshot
             .entries()
             .iter()
-            .map(|(_, hash)| Ok((*hash, repo.read(*hash)?)))
-            .collect::<Result<Vec<_>>>()?,
-        None => repo.list_objects()?,
+            .map(|(symbol, hash)| (*symbol, *hash))
+            .collect(),
+        None => repo
+            .worktree_snapshot()?
+            .entries()
+            .iter()
+            .map(|(symbol, hash)| (*symbol, *hash))
+            .collect(),
     };
-    for (hash, object) in objects {
-        let object_qname = repo.resolve(object.qname())?;
+    let mut rows = vec![(qname.to_owned(), root_hash, root_object)];
+    for (symbol, hash) in entries {
+        let object_qname = repo.resolve(symbol)?;
         if object_qname == qname || !object_qname.starts_with(&prefix) {
             continue;
         }
-        if matches!(
-            object,
-            Object::ObjectList(_)
-                | Object::DocumentText(_)
-                | Object::DocumentList(_)
-                | Object::DocumentParagraphList(_)
-                | Object::DocumentTopic(_)
-                | Object::DocumentCode(_)
-                | Object::DocumentMermaid(_)
-                | Object::DocumentHtml(_)
-                | Object::DocumentImage(_)
-        ) {
+        let object = repo.read(hash)?;
+        if is_document_part(&object) {
             continue;
         }
         rows.push((object_qname, hash, object));
     }
     rows.sort_by(|left, right| left.0.cmp(&right.0));
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
     for (_, hash, object) in rows {
-        print_markdown_object(repo, hash, &object, with_qname, 1)?;
+        print_markdown_object(&mut out, repo, hash, &object, with_qname, 1)?;
     }
+    out.flush()?;
     Ok(())
 }
 
+/// The objects that a document field points at rather than documents of their
+/// own: they are printed through the field that holds them.
+fn is_document_part(object: &Object) -> bool {
+    matches!(
+        object,
+        Object::ObjectList(_)
+            | Object::DocumentText(_)
+            | Object::DocumentList(_)
+            | Object::DocumentParagraphList(_)
+            | Object::DocumentTopic(_)
+            | Object::DocumentCode(_)
+            | Object::DocumentMermaid(_)
+            | Object::DocumentHtml(_)
+            | Object::DocumentImage(_)
+    )
+}
+
 fn print_markdown_object(
+    out: &mut dyn std::io::Write,
     repo: &Repository,
     _hash: ObjectHash,
     object: &Object,
@@ -2661,9 +2687,9 @@ fn print_markdown_object(
         _ if name.is_zero() => qname.clone(),
         _ => repo.resolve(name)?,
     };
-    println!("{} {title}\n", "#".repeat(level));
-    println!("- qname: `{qname}`");
-    println!("- kind: `{}`\n", object_kind_label(object));
+    writeln!(out, "{} {title}\n", "#".repeat(level))?;
+    writeln!(out, "- qname: `{qname}`")?;
+    writeln!(out, "- kind: `{}`\n", object_kind_label(object))?;
     let attributes = repo.object_attributes(object)?;
     if !attributes.is_empty() {
         for (name, value) in attributes {
@@ -2679,20 +2705,21 @@ fn print_markdown_object(
                 }
                 _ => value,
             };
-            println!("- {name}: {value}");
+            writeln!(out, "- {name}: {value}")?;
         }
-        println!();
+        writeln!(out)?;
     }
     for (field, value) in arche_core::repo::doc_fields(object) {
         if value.is_empty() {
             continue;
         }
-        print_doc_field_markdown(repo, field, &value, level + 1, with_qname)?;
+        print_doc_field_markdown(out, repo, field, &value, level + 1, with_qname)?;
     }
     Ok(())
 }
 
 fn print_doc_field_markdown(
+    out: &mut dyn std::io::Write,
     repo: &Repository,
     field: &str,
     value: &arche_core::repo::DocFieldValue,
@@ -2704,35 +2731,35 @@ fn print_doc_field_markdown(
         DocFieldValue::Ref(hash) => {
             let field_object = repo.read(*hash)?;
             if with_qname && !matches!(field_object, Object::DocumentText(_)) {
-                println!("（qname: `{}`）", repo.resolve(field_object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(field_object.qname())?)?;
             }
-            println!("{} {field}\n", "#".repeat(level));
-            print_markdown_block(repo, &field_object, level, with_qname)?;
+            writeln!(out, "{} {field}\n", "#".repeat(level))?;
+            print_markdown_block(out, repo, &field_object, level, with_qname)?;
         }
         DocFieldValue::Texts(values) => {
-            println!("{} {field}\n", "#".repeat(level));
+            writeln!(out, "{} {field}\n", "#".repeat(level))?;
             for value in values {
-                println!("- {value}");
+                writeln!(out, "- {value}")?;
             }
-            println!();
+            writeln!(out)?;
         }
         DocFieldValue::Paragraphs(value) => {
-            println!("{} {field}\n", "#".repeat(level));
+            writeln!(out, "{} {field}\n", "#".repeat(level))?;
             for paragraph in value.items() {
-                println!("{paragraph}\n");
+                writeln!(out, "{paragraph}\n")?;
             }
         }
         DocFieldValue::Topics(value) => {
-            println!("{} {field}\n", "#".repeat(level));
+            writeln!(out, "{} {field}\n", "#".repeat(level))?;
             for topic in value.items() {
-                println!("{} {}\n", "#".repeat(level + 1), topic.title());
+                writeln!(out, "{} {}\n", "#".repeat(level + 1), topic.title())?;
                 for paragraph in topic.body().items() {
-                    println!("{paragraph}\n");
+                    writeln!(out, "{paragraph}\n")?;
                 }
                 if let Some(image) = topic.image() {
                     let object = repo.read(image)?;
-                    println!("- image: {}", repo.resolve(object.qname())?);
-                    println!("![{}](arche://{})\n", topic.title(), image.to_hex());
+                    writeln!(out, "- image: {}", repo.resolve(object.qname())?)?;
+                    writeln!(out, "![{}](arche://{})\n", topic.title(), image.to_hex())?;
                 }
             }
         }
@@ -2741,6 +2768,7 @@ fn print_doc_field_markdown(
 }
 
 fn print_markdown_block(
+    out: &mut dyn std::io::Write,
     repo: &Repository,
     object: &Object,
     level: usize,
@@ -2749,9 +2777,9 @@ fn print_markdown_block(
     match object {
         Object::DocumentText(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("{}\n", value.content());
+            writeln!(out, "{}\n", value.content())?;
         }
         Object::DocumentList(value) => {
             for hash in value.items().iter() {
@@ -2759,83 +2787,98 @@ fn print_markdown_block(
                 match &item {
                     Object::DocumentText(text) => {
                         if with_qname {
-                            println!(
+                            writeln!(
+                                out,
                                 "- （qname: `{}`） {}",
                                 repo.resolve(item.qname())?,
                                 text.content()
-                            );
+                            )?;
                         } else {
-                            println!("- {}", text.content());
+                            writeln!(out, "- {}", text.content())?;
                         }
                     }
                     other => {
                         if with_qname {
-                            println!("（qname: `{}`）", repo.resolve(item.qname())?);
+                            writeln!(out, "（qname: `{}`）", repo.resolve(item.qname())?)?;
                         }
-                        println!(
+                        writeln!(
+                            out,
                             "- {}: `{}`",
                             object_kind_label(other),
                             repo.resolve(other.qname())?
-                        );
+                        )?;
                     }
                 }
             }
-            println!();
+            writeln!(out)?;
         }
         Object::DocumentParagraphList(value) => {
             for hash in value.items().iter() {
-                print_markdown_block(repo, &repo.read(*hash)?, level + 1, with_qname)?;
+                print_markdown_block(out, repo, &repo.read(*hash)?, level + 1, with_qname)?;
             }
         }
         Object::DocumentTopic(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("{} {}\n", "#".repeat(level), value.title());
-            print_markdown_block(repo, &repo.read(value.body().get())?, level + 1, with_qname)?;
+            writeln!(out, "{} {}\n", "#".repeat(level), value.title())?;
+            print_markdown_block(
+                out,
+                repo,
+                &repo.read(value.body().get())?,
+                level + 1,
+                with_qname,
+            )?;
         }
         Object::DocumentCode(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("```{}\n{}\n```\n", value.language(), value.source());
+            writeln!(out, "```{}\n{}\n```\n", value.language(), value.source())?;
         }
         Object::DocumentMermaid(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("```mermaid\n{}\n```\n", value.source());
+            writeln!(out, "```mermaid\n{}\n```\n", value.source())?;
         }
         Object::DocumentHtml(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("```html\n{}\n```\n", value.source());
+            writeln!(out, "```html\n{}\n```\n", value.source())?;
         }
         Object::DocumentImage(value) => {
-            println!(
+            writeln!(
+                out,
                 "- image: `{}` ({}, {} bytes)\n",
                 repo.resolve(object.qname())?,
                 value.media_type(),
                 value.data().len()
-            );
+            )?;
         }
         Object::InteractionElement(value) => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(object.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(object.qname())?)?;
             }
-            println!("{} {}\n", "#".repeat(level), repo.resolve(value.name())?);
-            println!("- kind: `interaction-{}`", value.kind_str());
+            writeln!(
+                out,
+                "{} {}\n",
+                "#".repeat(level),
+                repo.resolve(value.name())?
+            )?;
+            writeln!(out, "- kind: `interaction-{}`", value.kind_str())?;
             if !value.display_name().is_empty() {
-                println!("- display_name: {}", value.display_name());
+                writeln!(out, "- display_name: {}", value.display_name())?;
             }
-            println!("- position: {}", value.position());
+            writeln!(out, "- position: {}", value.position())?;
             for note in value.notes() {
-                println!("- note: {note}");
+                writeln!(out, "- note: {note}")?;
             }
             if !value.ui_mockups().is_empty() {
-                println!();
+                writeln!(out)?;
                 print_doc_field_markdown(
+                    out,
                     repo,
                     "ui_mockups",
                     &arche_core::repo::DocFieldValue::Topics(value.ui_mockups().clone()),
@@ -2843,17 +2886,18 @@ fn print_markdown_block(
                     with_qname,
                 )?;
             }
-            println!();
+            writeln!(out)?;
         }
         other => {
             if with_qname {
-                println!("（qname: `{}`）", repo.resolve(other.qname())?);
+                writeln!(out, "（qname: `{}`）", repo.resolve(other.qname())?)?;
             }
-            println!(
+            writeln!(
+                out,
                 "- {}: `{}`\n",
                 object_kind_label(other),
                 repo.resolve(other.qname())?
-            );
+            )?;
         }
     }
     Ok(())
@@ -2900,40 +2944,70 @@ fn status_porcelain(
     worktree: &Snapshot,
     detail: bool,
 ) -> Result<()> {
-    let mut qnames = BTreeSet::new();
-    qnames.extend(index.entries().iter().map(|(qname, _)| *qname));
-    qnames.extend(worktree.entries().iter().map(|(qname, _)| *qname));
-    let mut rows = Vec::new();
-    for qname in qnames {
-        if qname == SymbolHash::of("root") {
-            continue;
-        }
-        let old_hash = index.get(qname);
-        let new_hash = worktree.get(qname);
-        let status = match (old_hash, new_hash) {
-            (None, Some(_)) => 'A',
-            (Some(_), None) => 'D',
-            (Some(old), Some(new)) if old != new => 'M',
-            _ => continue,
-        };
-        let hash = new_hash.or(old_hash).expect("one side exists");
-        rows.push((qname, status, hash));
-    }
-    rows.sort_by_key(|(qname, _, _)| qname.to_hex());
-    for (qname, status, hash) in rows {
+    for change in snapshot_changes(index, worktree) {
+        let hash = change.new.or(change.old).expect("one side exists");
         if detail {
             let object = repo.read(hash)?;
             let source = object_source_path(repo, &object)?;
             println!(
-                "{status}\t{}\t{source}\t{}",
+                "{}\t{}\t{source}\t{}",
+                change.status,
                 object_kind_label(&object),
-                repo.resolve(qname)?
+                repo.resolve(change.qname)?
             );
         } else {
-            println!("{status}\t{}", repo.resolve(qname)?);
+            println!("{}\t{}", change.status, repo.resolve(change.qname)?);
         }
     }
     Ok(())
+}
+
+/// One object whose record differs between two snapshots.
+struct SnapshotChange {
+    qname: SymbolHash,
+    status: char,
+    old: Option<ObjectHash>,
+    new: Option<ObjectHash>,
+}
+
+/// The objects that changed between two snapshots: `A` when the object only
+/// exists in `new`, `D` when it only exists in `old`, `M` when both exist with
+/// different hashes. `root` is the same in every snapshot and is not a change.
+///
+/// `arche status` (both formats) and `arche diff` answer different questions
+/// about this one set - a letter per object, or a letter plus what the record
+/// says - so the comparison lives here and each caller only decides how to
+/// print it. Three copies used to answer it separately, and a change to one of
+/// them (the root skip, the ordering, a new state) did not reach the others.
+fn snapshot_changes(old: &Snapshot, new: &Snapshot) -> Vec<SnapshotChange> {
+    let mut qnames = BTreeSet::new();
+    qnames.extend(old.entries().iter().map(|(qname, _)| *qname));
+    qnames.extend(new.entries().iter().map(|(qname, _)| *qname));
+    let root = SymbolHash::of("root");
+    let mut changes = Vec::new();
+    for qname in qnames {
+        if qname == root {
+            continue;
+        }
+        let old_hash = old.get(qname);
+        let new_hash = new.get(qname);
+        if old_hash == new_hash {
+            continue;
+        }
+        let status = match (old_hash, new_hash) {
+            (None, Some(_)) => 'A',
+            (Some(_), None) => 'D',
+            _ => 'M',
+        };
+        changes.push(SnapshotChange {
+            qname,
+            status,
+            old: old_hash,
+            new: new_hash,
+        });
+    }
+    changes.sort_by_key(|change| change.qname.to_hex());
+    changes
 }
 
 fn object_source_path(repo: &Repository, object: &Object) -> Result<String> {
@@ -3355,64 +3429,91 @@ fn apply_user_fields(repo: &Repository, qname: &str, fields: &ObjectFieldArgs) -
 /// exists. The same flags are rejected up front by `arche update`
 /// (`update_object`), which made the two entries answer the same argument differently:
 /// `create` exited 0 and dropped the value.
-fn validate_create_flags(kind: &str, fields: &ObjectFieldArgs) -> Result<()> {
-    let is_user = kind == "requirement-user";
-    let is_function = kind == "requirement-function";
-    let is_story = kind == "requirement-story";
-    let is_interaction_system = kind == "interaction-system";
-    let is_dialog = kind == "interaction-dialog";
-    let is_tooltip = kind == "interaction-tooltip";
-    let is_flow = kind == "interaction-flow";
+/// The fields a kind has a place for, as `arche create` spells them.
+///
+/// One rule, three entries. `arche create`, `arche update` and `arche batch` all
+/// write records, and a field a kind cannot hold has to be refused by all of
+/// them: `create` refused `--display-name` on a `technical-system`, while the
+/// same plan sent through `arche batch` built the object, printed its qname and
+/// exited 0 with the value silently gone.
+fn kind_accepts_field(kind: &str, field: &str) -> bool {
+    match field {
+        "type" => kind == "requirement-function",
+        "frequency" => kind == "requirement-story",
+        "age" | "occupation" | "priority" | "situations" | "hobbies" | "needs" | "stories" => {
+            kind == "requirement-user"
+        }
+        "display_name" => {
+            interaction_element_kind(kind).is_some()
+                || matches!(
+                    kind,
+                    "requirement-user"
+                        | "requirement-story"
+                        | "requirement-system"
+                        | "requirement-module"
+                        | "requirement-function"
+                )
+        }
+        "medium" | "requirement_system" => kind == "interaction-system",
+        "anchor" => kind == "interaction-tooltip",
+        "modal" => kind == "interaction-dialog",
+        "description" => kind == "interaction-flow",
+        "properties" => interaction_element_kind(kind).is_some(),
+        // Everything else is either written for every kind that has the
+        // property (`position`, `notes`, `entry`, ...) or refused by the
+        // property table when the kind has no such property at all.
+        _ => true,
+    }
+}
 
-    if fields.function_type.is_some() && !is_function {
-        bail!("--type only applies to requirement-function");
+fn check_field_applies(kind: &str, field: &str) -> Result<()> {
+    if kind_accepts_field(kind, field) {
+        return Ok(());
     }
-    if fields.frequency.is_some() && !is_story {
-        bail!("--frequency only applies to requirement-story");
-    }
-    let user_only = fields.age.is_some()
-        || fields.occupation.is_some()
-        || fields.priority.is_some()
-        || !fields.situations.is_empty()
-        || !fields.hobbies.is_empty()
-        || !fields.needs.is_empty()
-        || !fields.stories.is_empty();
-    if user_only && !is_user {
-        bail!(
-            "--age/--occupation/--priority/--situation/--hobby/--need/--story only apply to requirement-user"
-        );
-    }
-    // `--display-name` is written by `create_object` for interaction elements and for
-    // requirement-{user,story,system,module,function}; every other kind has no field for
-    // it, so accepting it there was a value that never reached the repository.
-    let display_name_applies = interaction_element_kind(kind).is_some()
-        || matches!(
-            kind,
-            "requirement-user"
-                | "requirement-story"
-                | "requirement-system"
-                | "requirement-module"
-                | "requirement-function"
-        );
-    if fields.display_name.is_some() && !display_name_applies {
-        bail!(
+    match field {
+        "type" => bail!("--type only applies to requirement-function"),
+        "frequency" => bail!("--frequency only applies to requirement-story"),
+        "age" | "occupation" | "priority" | "situations" | "hobbies" | "needs" | "stories" => {
+            bail!(
+                "--age/--occupation/--priority/--situation/--hobby/--need/--story only apply to requirement-user"
+            )
+        }
+        "display_name" => bail!(
             "--display-name only applies to interaction elements and requirement-{{user,story,system,module,function}}"
-        );
+        ),
+        "medium" => bail!("--medium only applies to interaction-system"),
+        "requirement_system" => bail!("--requirement-system only applies to interaction-system"),
+        "anchor" => bail!("--anchor only applies to interaction-tooltip"),
+        "modal" => bail!("--modal only applies to interaction-dialog"),
+        "description" => bail!("--description only applies to interaction-flow"),
+        "properties" => bail!("--properties only applies to interaction elements"),
+        other => bail!("{other} does not apply to {kind}"),
     }
-    if fields.medium.is_some() && !is_interaction_system {
-        bail!("--medium only applies to interaction-system");
-    }
-    if fields.requirement_system.is_some() && !is_interaction_system {
-        bail!("--requirement-system only applies to interaction-system");
-    }
-    if fields.anchor.is_some() && !is_tooltip {
-        bail!("--anchor only applies to interaction-tooltip");
-    }
-    if fields.modal.is_some() && !is_dialog {
-        bail!("--modal only applies to interaction-dialog");
-    }
-    if fields.description.is_some() && !is_flow {
-        bail!("--description only applies to interaction-flow");
+}
+
+fn validate_create_flags(kind: &str, fields: &ObjectFieldArgs) -> Result<()> {
+    let present = [
+        ("type", fields.function_type.is_some()),
+        ("frequency", fields.frequency.is_some()),
+        ("age", fields.age.is_some()),
+        ("occupation", fields.occupation.is_some()),
+        ("priority", fields.priority.is_some()),
+        ("situations", !fields.situations.is_empty()),
+        ("hobbies", !fields.hobbies.is_empty()),
+        ("needs", !fields.needs.is_empty()),
+        ("stories", !fields.stories.is_empty()),
+        ("display_name", fields.display_name.is_some()),
+        ("medium", fields.medium.is_some()),
+        ("requirement_system", fields.requirement_system.is_some()),
+        ("anchor", fields.anchor.is_some()),
+        ("modal", fields.modal.is_some()),
+        ("description", fields.description.is_some()),
+        ("properties", fields.properties.is_some()),
+    ];
+    for (field, present) in present {
+        if present {
+            check_field_applies(kind, field)?;
+        }
     }
     Ok(())
 }
@@ -3978,8 +4079,21 @@ fn create_object(
     description: Option<&str>,
     flow_function: Option<&str>,
 ) -> Result<(SymbolHash, ObjectHash)> {
-    if kind != "requirement-function" && function_type.is_some() {
-        bail!("--type only applies to requirement-function");
+    // The same rule as `arche create`'s flag checks and `arche batch`: a value
+    // the kind has no place for is refused before the first record is written,
+    // instead of being accepted and then found nowhere in the record.
+    for (field, present) in [
+        ("type", function_type.is_some()),
+        ("display_name", display_name.is_some()),
+        ("medium", medium.is_some()),
+        ("requirement_system", requirement_system.is_some()),
+        ("anchor", anchor.is_some()),
+        ("modal", modal.is_some()),
+        ("description", description.is_some()),
+    ] {
+        if present {
+            check_field_applies(kind, field)?;
+        }
     }
     let require_parent =
         || parent.ok_or_else(|| anyhow::anyhow!("{kind} requires --parent <qname>"));
@@ -4390,6 +4504,10 @@ fn batch_apply_node_fields(
             continue;
         }
         if creating && FLAT_CREATE_FIELDS.contains(&key.as_str()) {
+            // The flat fields are written by `batch_create_flat`; a field the
+            // kind cannot hold is refused here rather than reaching the record
+            // as nothing. Same rule as `arche create` (see `kind_accepts_field`).
+            check_field_applies(kind, key)?;
             continue;
         }
         apply_json_field(repo, qname, key, value)?;
@@ -4514,12 +4632,11 @@ fn batch_update_node(repo: &Repository, node: &serde_json::Value) -> Result<()> 
                     }
                     continue;
                 }
-                PropertyValue::StringRefList(references) => {
-                    let mut targets = references
-                        .as_slice()
-                        .iter()
-                        .map(|symbol| repo.resolve(*symbol))
-                        .collect::<Result<Vec<_>>>()?;
+                PropertyValue::StringRefList(_) => {
+                    // A reference list in a plan is the whole list, exactly as
+                    // `arche update --json` reads it: the same field name used
+                    // to mean "replace" on `update` and "append" here.
+                    let mut targets = Vec::new();
                     for entry in value.as_array().expect("array checked") {
                         let reference = if let Some(reference) =
                             entry.get("ref").and_then(serde_json::Value::as_str)
@@ -4530,12 +4647,9 @@ fn batch_update_node(repo: &Repository, node: &serde_json::Value) -> Result<()> 
                         } else {
                             bail!("{key} entries must be qnames or {{\"ref\": qname}}");
                         };
-                        let reference = entry_reference(reference)?;
-                        if !targets.iter().any(|target| target == &reference) {
-                            targets.push(reference);
-                        }
+                        targets.push(serde_json::Value::String(entry_reference(reference)?));
                     }
-                    repo.set_refs(qname, key, &targets)?;
+                    apply_json_field(repo, qname, key, &serde_json::Value::Array(targets))?;
                     continue;
                 }
                 _ => {}
@@ -4615,27 +4729,8 @@ fn apply_batch_function_fields(
 }
 
 fn print_snapshot_changes(repo: &Repository, old: &Snapshot, new: &Snapshot) -> Result<()> {
-    let mut qnames = BTreeSet::new();
-    qnames.extend(old.entries().iter().map(|(qname, _)| *qname));
-    qnames.extend(new.entries().iter().map(|(qname, _)| *qname));
-    let mut rows = Vec::new();
-    for qname in qnames {
-        if qname == SymbolHash::of("root") {
-            continue;
-        }
-        let old_hash = old.get(qname);
-        let new_hash = new.get(qname);
-        let status = match (old_hash, new_hash) {
-            (None, Some(_)) => 'A',
-            (Some(_), None) => 'D',
-            (Some(old), Some(new)) if old != new => 'M',
-            _ => continue,
-        };
-        rows.push((qname, status));
-    }
-    rows.sort_by_key(|(qname, _)| qname.to_hex());
-    for (qname, status) in rows {
-        println!("  {status} {}", repo.resolve(qname)?);
+    for change in snapshot_changes(old, new) {
+        println!("  {} {}", change.status, repo.resolve(change.qname)?);
     }
     Ok(())
 }
@@ -4668,30 +4763,9 @@ fn diff(repo: &Repository, staged: bool, reference: Option<&str>) -> Result<()> 
         };
     println!("--- {old_label}");
     println!("+++ {new_label}");
-    let mut qnames = BTreeSet::new();
-    qnames.extend(old.entries().iter().map(|(qname, _)| *qname));
-    qnames.extend(new.entries().iter().map(|(qname, _)| *qname));
-    let mut rows = Vec::new();
-    for qname in qnames {
-        if qname == SymbolHash::of("root") {
-            continue;
-        }
-        let old_hash = old.get(qname);
-        let new_hash = new.get(qname);
-        if old_hash == new_hash {
-            continue;
-        }
-        rows.push((qname, old_hash, new_hash));
-    }
-    rows.sort_by_key(|(qname, _, _)| qname.to_hex());
-    for (qname, old_hash, new_hash) in rows {
-        let status = match (old_hash, new_hash) {
-            (None, Some(_)) => 'A',
-            (Some(_), None) => 'D',
-            _ => 'M',
-        };
-        println!("{status} {}", repo.resolve(qname)?);
-        if let (Some(old_hash), Some(new_hash)) = (old_hash, new_hash) {
+    for change in snapshot_changes(old, new) {
+        println!("{} {}", change.status, repo.resolve(change.qname)?);
+        if let (Some(old_hash), Some(new_hash)) = (change.old, change.new) {
             let old_object = repo.read(old_hash)?;
             let new_object = repo.read(new_hash)?;
             if let (Object::DocumentText(old_text), Object::DocumentText(new_text)) =

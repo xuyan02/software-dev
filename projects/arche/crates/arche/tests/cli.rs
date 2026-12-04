@@ -498,6 +498,149 @@ fn arche() -> Command {
 }
 
 #[test]
+fn status_and_diff_name_the_same_changes_in_the_same_order() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["create", "technical-system", "--name", "app"]);
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "one"]);
+    run(&[
+        "create",
+        "technical-module",
+        "--name",
+        "core",
+        "--parent",
+        "technical/app",
+    ]);
+
+    let porcelain = run(&["status", "--porcelain"]);
+    let qnames: Vec<&str> = porcelain
+        .lines()
+        .map(|line| line.split_once('\t').expect("letter and qname").1)
+        .collect();
+    let diff = run(&["diff"]);
+    let diffed: Vec<&str> = diff
+        .lines()
+        .filter(|line| !line.starts_with("---") && !line.starts_with("+++"))
+        .filter(|line| !line.starts_with(' '))
+        .map(|line| line.split_once(' ').expect("letter and qname").1)
+        .collect();
+    assert_eq!(qnames, diffed);
+    assert!(qnames.contains(&"technical/app/core"), "{porcelain}");
+
+    // The long format prints the same entries (indented, without the letter).
+    let long = run(&["status"]);
+    for qname in &qnames {
+        assert!(long.contains(&format!(" {}", qname)), "{long}");
+    }
+}
+
+#[test]
+fn a_batch_plan_cannot_carry_a_field_its_kind_has_no_place_for() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let plan = temp.path().join("plan.json");
+    fs::write(
+        &plan,
+        r#"[{"kind":"technical-system","name":"app","display_name":"应用"}]"#,
+    )
+    .unwrap();
+    let refused = arche()
+        .current_dir(temp.path())
+        .args(["batch", "--json", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--display-name only applies"), "{stderr}");
+
+    // The same plan without the field the kind cannot hold is accepted, so the
+    // refusal above is about the field and not about the plan shape.
+    fs::write(&plan, r#"[{"kind":"technical-system","name":"app"}]"#).unwrap();
+    let accepted = arche()
+        .current_dir(temp.path())
+        .args(["batch", "--json", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(accepted.status.success(), "{accepted:?}");
+}
+
+#[test]
+fn a_batch_update_replaces_a_reference_list_instead_of_appending() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["dev", "ops"] {
+        run(&[
+            "create",
+            "requirement-user",
+            "--name",
+            name,
+            "--display-name",
+            name,
+            "--occupation",
+            "engineer",
+            "--priority",
+            "core",
+            "--situation",
+            "work",
+            "--need",
+            "feedback",
+        ]);
+    }
+    run(&[
+        "create",
+        "requirement-story",
+        "--name",
+        "login",
+        "--display-name",
+        "Login",
+    ]);
+    let plan = temp.path().join("plan.json");
+    for (qnames, expected) in [
+        (
+            vec!["requirement/user/dev", "requirement/user/ops"],
+            "requirement/user/dev, requirement/user/ops",
+        ),
+        (vec!["requirement/user/dev"], "requirement/user/dev"),
+    ] {
+        fs::write(
+            &plan,
+            serde_json::json!([{
+                "op": "update",
+                "qname": "requirement/story/login",
+                "supporters": qnames,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        run(&["batch", "--json", plan.to_str().unwrap()]);
+        let shown = run(&["show", "requirement/story/login"]);
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+#[test]
 fn init_create_show() {
     let temp = TempDir::new().unwrap();
     let init = arche()
