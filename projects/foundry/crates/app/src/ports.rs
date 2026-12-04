@@ -56,6 +56,32 @@ pub trait AccountRepository: Send + Sync {
 
     async fn save(&self, account: &Account, expected_version: u32) -> Result<(), RepoError>;
 
+    /// Save `account`, refusing a write that would leave the platform without an
+    /// active administrator.
+    ///
+    /// Demoting or suspending the last active administrator cannot be undone through the
+    /// API (`create`/`update`/`list` all require an administrator whose row is active), so
+    /// "another active administrator remains" and the write itself have to be one step.
+    /// Read the count and write afterwards, and two administrators demoting each other
+    /// each see the other's row and both succeed - a state only a database edit can undo.
+    ///
+    /// The rule only applies to a demotion or suspension of an active administrator; any
+    /// other write is saved even on an installation that already has no active
+    /// administrator.
+    async fn save_keeping_an_active_admin(
+        &self,
+        account: &Account,
+        expected_version: u32,
+    ) -> Result<(), RepoError>;
+
+    /// Insert the first administrator, but only while the account table is empty.
+    ///
+    /// This is the only unauthenticated account write in the system. Checking
+    /// `setup_required` and inserting afterwards lets two requests that arrive together
+    /// both see an empty table and write two administrators, so the emptiness check
+    /// belongs inside the same write as the insert.
+    async fn insert_first_admin(&self, account: &Account) -> Result<(), RepoError>;
+
     async fn get(&self, id: Uuid) -> Result<Option<Account>, RepoError>;
 
     async fn get_by_handle(&self, handle: &str) -> Result<Option<Account>, RepoError>;

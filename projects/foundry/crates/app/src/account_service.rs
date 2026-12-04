@@ -1,8 +1,8 @@
 use crate::auth::hash_password_off_thread;
 use crate::commands::{CreateAccount, UpdateAccount};
-use crate::error::ServiceError;
+use crate::error::{RepoError, ServiceError};
 use crate::ports::{AccountFilter, AccountRepository, EventSink};
-use foundry_domain::{Account, AccountStatus, Actor, DomainEvent, DomainEventKind};
+use foundry_domain::{Account, Actor, DomainEvent, DomainEventKind};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -55,28 +55,6 @@ where
             .await?
             .ok_or_else(|| ServiceError::not_found("account", command.id))?;
 
-        if account.is_admin()
-            && (command.role.is_some_and(|role| !role.is_admin())
-                || command.status == Some(AccountStatus::Suspended))
-        {
-            let admins = self
-                .accounts
-                .list(AccountFilter {
-                    status: Some(AccountStatus::Active),
-                    ..Default::default()
-                })
-                .await?;
-            let remaining = admins
-                .iter()
-                .filter(|candidate| candidate.is_admin() && candidate.id != account.id)
-                .count();
-            if remaining == 0 {
-                return Err(ServiceError::Validation(
-                    "cannot demote or suspend the last active admin".to_string(),
-                ));
-            }
-        }
-
         let password_hash = match command.new_password.clone() {
             Some(new_password) => Some(hash_password_off_thread(new_password).await?),
             None => None,
@@ -92,7 +70,18 @@ where
             )
             .map_err(|error| ServiceError::Validation(error.to_string()))?;
 
-        self.accounts.save(&account, previous_version).await?;
+        // "Another active administrator remains" is checked inside the write: reading the
+        // count here and saving afterwards lets two administrators demote each other and
+        // leave the platform without one, which no API call can repair.
+        match self
+            .accounts
+            .save_keeping_an_active_admin(&account, previous_version)
+            .await
+        {
+            Ok(()) => {}
+            Err(RepoError::Invalid(message)) => return Err(ServiceError::Validation(message)),
+            Err(error) => return Err(error.into()),
+        }
         self.emit(DomainEventKind::AccountUpdated, &account, admin.actor())
             .await?;
         Ok(account)
@@ -134,18 +123,15 @@ where
     ///
     /// This is the only unauthenticated account write in the system and it is
     /// valid only while the account table is empty. Once any account exists it
-    /// refuses, so it can never create or elevate accounts later.
+    /// refuses, so it can never create or elevate accounts later. The emptiness
+    /// check lives inside the insert: two setup requests that arrive together
+    /// would otherwise both see an empty table and write an administrator each.
     pub async fn create_first_admin(
         &self,
         handle: &str,
         display_name: &str,
         password: &str,
     ) -> Result<Account, ServiceError> {
-        if !self.setup_required().await? {
-            return Err(ServiceError::Forbidden(
-                "setup is already complete".to_string(),
-            ));
-        }
         let password_hash = hash_password_off_thread(password.to_string()).await?;
         let account = Account::new(
             handle,
@@ -156,7 +142,15 @@ where
             Some(password_hash),
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.accounts.insert(&account).await?;
+        match self.accounts.insert_first_admin(&account).await {
+            Ok(()) => {}
+            Err(RepoError::Duplicate(_)) => {
+                return Err(ServiceError::Forbidden(
+                    "setup is already complete".to_string(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.emit(DomainEventKind::AccountCreated, &account, Actor::System)
             .await?;
         Ok(account)
