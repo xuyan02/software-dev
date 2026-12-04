@@ -117,6 +117,14 @@ impl AccountRepository for InMemoryStore {
             .cloned())
     }
 
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<Account>, RepoError> {
+        let accounts = self.accounts.read().expect("lock poisoned");
+        Ok(ids
+            .iter()
+            .filter_map(|id| accounts.get(id).cloned())
+            .collect())
+    }
+
     async fn list(&self, filter: AccountFilter) -> Result<Vec<Account>, RepoError> {
         let accounts = self.accounts.read().expect("lock poisoned");
         let mut result: Vec<Account> = accounts

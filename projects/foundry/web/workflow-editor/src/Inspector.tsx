@@ -20,6 +20,7 @@ import {
   effectKind,
   eventKindLabel,
   findStage,
+  isKey,
   moveItem,
   operationNameInStageProblem,
   operationNameProblem,
@@ -59,6 +60,7 @@ import type {
   SetState,
   TransitionSpec,
   Validation,
+  ValidationIssue,
   WorkflowBody,
   WorkflowStage,
 } from './types';
@@ -753,25 +755,36 @@ function CreatedInspector({
   // said anything while the error sat in the validation panel. Each reason is kept next to the
   // id it names (`reasonFor`), so it disappears as soon as the author changes that id.
   const prefix = `stages[${stageIndex(body, stage.name)}].created[${index}].create_child`;
-  const reasons = new Map<number, string>();
-  let workflowReason: string | null = null;
+  const reasons = new Map<number, ValidationIssue>();
+  let workflowIssue: ValidationIssue | null = null;
   // The template's own rules (`empty_title` / `title_too_long`) are reported at the template,
   // not at a segment, because the author edits it as one string.
   let titleReason: string | null = null;
   for (const issue of validation?.errors ?? []) {
-    if (issue.path === `${prefix}.workflow`) workflowReason = issue.message;
+    if (issue.path === `${prefix}.workflow`) workflowIssue = issue;
     if (issue.path === `${prefix}.title`) titleReason = issue.message;
     const segment = /^\.title\.segments\[(\d+)\]$/.exec(
       issue.path.slice(prefix.length),
     );
-    if (segment) reasons.set(Number(segment[1]), issue.message);
+    if (segment) reasons.set(Number(segment[1]), issue);
   }
-  const reasonFor = (reason: string | null, carried: string) =>
-    reason !== null && reason.includes(`"${carried}"`) ? reason : null;
-  const workflowProblem =
-    'create_child' in effect
-      ? reasonFor(workflowReason, effect.create_child.workflow)
-      : null;
+  // Which field an issue is about is decided by `path`; `code` says which rule. The rule is
+  // then re-checked against the current value, so a reason from the previous validation round
+  // does not stay under an id the author has already corrected - and nothing here reads the
+  // server's message text, which used to make the warning depend on `{:?}` formatting.
+  const workflowProblem = (workflow: string): string | null => {
+    if (workflowIssue === null) return null;
+    switch (workflowIssue.code) {
+      case 'invalid_workflow_id':
+        return isKey(workflow) ? null : workflowIssue.message;
+      case 'unknown_child_workflow':
+        return isKey(workflow) && !workflowIds.includes(workflow)
+          ? workflowIssue.message
+          : null;
+      default:
+        return null;
+    }
+  };
   const set = (next: CreatedEffect, options?: EditOptions) =>
     update(
       (current) =>
@@ -866,7 +879,7 @@ function CreatedInspector({
               value={effect.create_child.workflow}
               list="workflow-ids"
               data-field="created-workflow"
-              aria-invalid={workflowProblem !== null || undefined}
+              aria-invalid={workflowProblem(effect.create_child.workflow) !== null || undefined}
               onChange={(event) =>
                 set(
                   {
@@ -882,8 +895,10 @@ function CreatedInspector({
                 )
               }
             />
-            {workflowProblem !== null && (
-              <span className="error-text">{workflowProblem}</span>
+            {workflowProblem(effect.create_child.workflow) !== null && (
+              <span className="error-text">
+                {workflowProblem(effect.create_child.workflow)}
+              </span>
             )}
           </label>
           <div className="field">

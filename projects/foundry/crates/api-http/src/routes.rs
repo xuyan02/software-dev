@@ -1403,9 +1403,12 @@ async fn project_for_write(
     state: &AppState,
     account: &foundry_domain::Account,
     project_id: Uuid,
-) -> Result<ProjectDetail, ApiError> {
-    let project = state.projects.detail(account.actor(), project_id).await?;
-    if !can_contribute_to_project(account, &project.project) {
+) -> Result<Project, ApiError> {
+    // Authorization needs the project row and its member roles, not the page a project
+    // detail response assembles: asking `detail` here read one account per member on every
+    // write request and threw the result away.
+    let project = state.projects.get(account.actor(), project_id).await?;
+    if !can_contribute_to_project(account, &project) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -5135,7 +5138,7 @@ pub async fn merge_git_merge_request(
                     project_id,
                     merge_request_id,
                     session.id,
-                    &project.project.git_repository,
+                    &project.git_repository,
                 )
                 .await?
         }

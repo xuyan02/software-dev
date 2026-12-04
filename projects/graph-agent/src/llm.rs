@@ -231,9 +231,27 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
         // room.
         let fixed_tokens =
             estimate_tokens(&system) + estimate_tokens(&user_text) + estimate_tool_tokens(&tools);
-        let _ = compress_history(&runtime, &model, history_budget, fixed_tokens, 0, ctx).await?;
+        // The history only grows by the messages this loop appends, so its size is kept as a
+        // running total instead of re-estimating every message on every round: a node that
+        // runs k rounds used to pay O(k^2) character walks over a history it had already
+        // measured.
+        let mut history_tokens = estimate_history_tokens(ctx.history().messages());
+        let compressed = compress_history(
+            &runtime,
+            &model,
+            history_budget,
+            fixed_tokens,
+            history_tokens,
+            ctx,
+        )
+        .await?;
+        if compressed {
+            history_tokens = estimate_history_tokens(ctx.history().messages());
+        }
 
-        ctx.history_mut().push(LlmMessage::user(user_text));
+        let user_message = LlmMessage::user(user_text);
+        history_tokens += estimate_message_tokens(&user_message);
+        ctx.history_mut().push(user_message);
         let mut messages = Vec::new();
         rebuild_messages(&mut messages, &system, ctx);
 
@@ -244,7 +262,17 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
             // A single node can run a long tool loop. Re-check the budget on
             // every iteration; otherwise one node can grow past the provider's
             // context limit even though the node start was under budget.
-            if compress_history(&runtime, &model, history_budget, fixed_tokens, 0, ctx).await? {
+            if compress_history(
+                &runtime,
+                &model,
+                history_budget,
+                fixed_tokens,
+                history_tokens,
+                ctx,
+            )
+            .await?
+            {
+                history_tokens = estimate_history_tokens(ctx.history().messages());
                 rebuild_messages(&mut messages, &system, ctx);
             }
             // `LlmParams::timeout` is the per-request deadline: the gateway's own
@@ -266,6 +294,7 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
             ctx.add_usage(response.usage);
             let message = response.message;
             let final_answer = message.tool_calls.is_empty();
+            history_tokens += estimate_message_tokens(&message);
             ctx.history_mut().push(message.clone());
             messages.push(message.clone());
             if final_answer {
@@ -278,6 +307,7 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                              Return only one JSON object matching this node's output contract. \
                              Do not use Markdown fences, prose, or an empty response."
                         ));
+                        history_tokens += estimate_message_tokens(&correction);
                         ctx.history_mut().push(correction.clone());
                         messages.push(correction);
                         continue;
@@ -341,6 +371,7 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                     }
                 };
                 let tool_message = LlmMessage::tool(call.id.clone(), content);
+                history_tokens += estimate_message_tokens(&tool_message);
                 ctx.history_mut().push(tool_message.clone());
                 messages.push(tool_message);
                 if !images.is_empty() {
@@ -360,6 +391,7 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                     ),
                     pending_images,
                 );
+                history_tokens += estimate_message_tokens(&image_message);
                 ctx.history_mut().push(image_message);
                 // Images travel inline as base64 and every request re-sends the
                 // whole history, so a run that screenshots each round grew the
@@ -367,6 +399,12 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
                 // older pictures stay reachable through the file the tool
                 // reported, and `read_image` can load them again.
                 let expired = ctx.history_mut().expire_images(1);
+                if expired > 0 {
+                    // Dropping pictures from older messages shrinks the history; the running
+                    // total would otherwise keep charging the budget for bytes that are no
+                    // longer sent.
+                    history_tokens = estimate_history_tokens(ctx.history().messages());
+                }
                 rebuild_messages(&mut messages, &system, ctx);
                 if expired > 0 {
                     tracing::debug!(
@@ -525,21 +563,21 @@ async fn compress_history(
     model: &ModelProfileRef,
     budget: Option<usize>,
     fixed_tokens: usize,
-    input_tokens: usize,
+    history_tokens: usize,
     ctx: &mut Context,
 ) -> Result<bool, NodeError> {
     let Some(budget) = budget else {
         return Ok(false);
     };
-    let history_tokens = estimate_history_tokens(ctx.history().messages());
-    if fixed_tokens + input_tokens + history_tokens <= budget {
+    if fixed_tokens + history_tokens <= budget {
         return Ok(false);
     }
 
     let keep_budget = (budget / 4).max(1);
     let keep_from = {
         let messages = ctx.history().messages();
-        let keep_from = keep_start(messages, keep_budget);
+        let estimates = message_estimates(messages);
+        let keep_from = keep_start(messages, &estimates, keep_budget);
         // The assistant call and its tool results must reach the provider
         // together: summarizing the batch the model is working with would
         // replace the tool output with a summary, so the model would call the
@@ -611,6 +649,11 @@ fn estimate_history_tokens(messages: &[LlmMessage]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// Per-message estimates, measured once for both the budget check and the keep window.
+fn message_estimates(messages: &[LlmMessage]) -> Vec<usize> {
+    messages.iter().map(estimate_message_tokens).collect()
+}
+
 /// Every part of a message that `openai::message_json` sends back to the
 /// provider, not just `content`: base64 images and `reasoning_content` are
 /// re-sent on every turn and dominated the budget when only `content` was
@@ -665,11 +708,11 @@ fn estimate_tokens(text: &str) -> usize {
     ascii.div_ceil(4) + non_ascii + 1
 }
 
-fn keep_start(messages: &[LlmMessage], keep_budget: usize) -> usize {
+fn keep_start(messages: &[LlmMessage], estimates: &[usize], keep_budget: usize) -> usize {
     let mut tokens = 0;
     let mut start = messages.len();
-    for (index, message) in messages.iter().enumerate().rev() {
-        tokens += estimate_message_tokens(message);
+    for (index, estimate) in estimates.iter().enumerate().rev() {
+        tokens += *estimate;
         if tokens > keep_budget {
             start = index + 1;
             break;

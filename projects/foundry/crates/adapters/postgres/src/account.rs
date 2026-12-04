@@ -155,6 +155,18 @@ impl AccountRepository for PostgresStore {
         row.map(AccountRow::into_account).transpose()
     }
 
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<Account>, RepoError> {
+        let rows = sqlx::query_as::<_, AccountRow>(
+            "select id, handle, display_name, kind, role, status, email, password_hash, \
+             version, created_at, updated_at from accounts where id = any($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter().map(AccountRow::into_account).collect()
+    }
+
     async fn list(&self, filter: AccountFilter) -> Result<Vec<Account>, RepoError> {
         let kind = filter.kind.map(|kind| kind.as_str().to_string());
         let status = filter.status.map(|status| status.as_str().to_string());

@@ -315,13 +315,22 @@ where
 
     pub async fn detail(&self, actor: Actor, id: Uuid) -> Result<ProjectDetail, ServiceError> {
         let project = self.get(actor, id).await?;
-        let mut members = Vec::new();
-        for member in &project.members {
-            let Some(account) = self.accounts.get(member.account_id).await? else {
-                continue;
-            };
-            members.push(member_view(&account, member.role));
-        }
+        let ids: Vec<Uuid> = project
+            .members
+            .iter()
+            .map(|member| member.account_id)
+            .collect();
+        let accounts = self.accounts.get_many(&ids).await?;
+        let mut members: Vec<ProjectMemberView> = project
+            .members
+            .iter()
+            .filter_map(|member| {
+                accounts
+                    .iter()
+                    .find(|account| account.id == member.account_id)
+                    .map(|account| member_view(account, member.role))
+            })
+            .collect();
         members.sort_by(|a, b| b.role.cmp(&a.role).then_with(|| a.handle.cmp(&b.handle)));
         Ok(ProjectDetail { project, members })
     }

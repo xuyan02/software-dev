@@ -86,6 +86,13 @@ pub trait AccountRepository: Send + Sync {
 
     async fn get_by_handle(&self, handle: &str) -> Result<Option<Account>, RepoError>;
 
+    /// Read the accounts behind a set of ids in one query.
+    ///
+    /// A page that shows a project's members reads one account per member; asking for the
+    /// set keeps that page's cost tied to the project rather than to how many members it
+    /// happens to have, and keeps the reads out of a loop that also does authorization.
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<Account>, RepoError>;
+
     async fn list(&self, filter: AccountFilter) -> Result<Vec<Account>, RepoError>;
 }
 

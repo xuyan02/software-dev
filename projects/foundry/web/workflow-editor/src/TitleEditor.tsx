@@ -3,6 +3,7 @@ import { useState } from 'react';
 import {
   MAX_TITLE_COUNT_OFFSET,
   MAX_TITLE_TEMPLATE_LEN,
+  isKey,
   parseTitle,
   serializeTitle,
   refusedTitleSegment,
@@ -14,6 +15,7 @@ import {
   type RefusedTitleSegment,
   type TitleSegment,
 } from './model';
+import type { ValidationIssue } from './types';
 
 const FIELD_OPTIONS = ['task.title'] as const;
 
@@ -56,11 +58,11 @@ export function TitleEditor({
   onChange(value: string): void;
   workflowIds: string[];
   /**
-   * Why publish refuses a count segment, by segment index. The caller passes the server's own
-   * message only while the segment still carries the id that message names, so an issue from
-   * the last saved version cannot sit under a value the author has already changed.
+   * Why publish refuses a count segment, by segment index. The caller passes the issue itself
+   * (`code` included); the segment decides from `code` and its own current value whether the
+   * rule still applies, so nothing here depends on the wording of `message`.
    */
-  issues?: ReadonlyMap<number, string>;
+  issues?: ReadonlyMap<number, ValidationIssue>;
   /** Why publish refuses the template itself (`empty_title` / `title_too_long`). */
   problem?: string | null;
 }) {
@@ -102,13 +104,26 @@ export function TitleEditor({
   const room = MAX_TITLE_TEMPLATE_LEN - titleSourceLength(segments);
   const fits = (addition: TitleSegment): boolean =>
     titleSourceLength([...segments, addition]) <= MAX_TITLE_TEMPLATE_LEN;
-  // The reason for this segment, kept only while it still carries the id the message names.
+  // The reason for this segment. `path` (its index) decides *which* segment the issue is
+  // about and `code` decides which rule, so the text is only ever displayed: matching
+  // `"<id>"` inside the message made the field's warning depend on how the server rendered
+  // the id (`{:?}`), and a wording change silently hid it. The rule itself is re-checked
+  // against the current value so an issue from the previous validation round does not sit
+  // under an id the author has already corrected.
   const reasonFor = (segment: TitleSegment, index: number): string | null => {
     if (segment.kind !== 'count') return null;
-    const reason = issues?.get(index);
-    return reason !== undefined && reason.includes(`"${segment.workflow}"`)
-      ? reason
-      : null;
+    const issue = issues?.get(index);
+    if (issue === undefined) return null;
+    switch (issue.code) {
+      case 'invalid_workflow_id':
+        return isKey(segment.workflow) ? null : issue.message;
+      case 'unknown_workflow':
+        return isKey(segment.workflow) && !workflowIds.includes(segment.workflow)
+          ? issue.message
+          : null;
+      default:
+        return null;
+    }
   };
   // `empty_title` names the template itself, and an empty template has no control to focus: with
   // no segment the container is the target (`tabIndex={-1}`, not in the tab order, with a name for
