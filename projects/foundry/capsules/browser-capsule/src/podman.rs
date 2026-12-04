@@ -3,6 +3,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// `Ok` when podman did the job or had nothing left to do, the failure otherwise.
+fn gone_or_ok(output: std::process::Output, what: &str, name: &str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    if stderr.contains("no such container") || stderr.contains("no such object") {
+        return Ok(());
+    }
+    Err(Error::Backend(format!(
+        "podman {what} {name}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
 #[derive(Clone)]
 pub struct Podman {
     program: PathBuf,
@@ -71,17 +86,20 @@ impl Podman {
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let _ = self
+        // `close()` relies on these two answers: dropping the exit status made it report
+        // success (and set `closed = true`, which turns off the `Drop` fallback) while the
+        // container was still there. "no such container" is the only tolerated failure.
+        let output = self
             .output_allow_failure(&["stop".into(), "-t".into(), "2".into(), name.into()])
             .await?;
-        Ok(())
+        gone_or_ok(output, "stop", name)
     }
 
     pub async fn force_remove(&self, name: &str) -> Result<()> {
-        let _ = self
+        let output = self
             .output_allow_failure(&["rm".into(), "-f".into(), name.into()])
             .await?;
-        Ok(())
+        gone_or_ok(output, "rm -f", name)
     }
 
     pub async fn logs(&self, name: &str) -> Result<String> {

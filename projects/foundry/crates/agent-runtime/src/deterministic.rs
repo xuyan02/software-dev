@@ -515,6 +515,17 @@ async fn design_consistency_integrator(
     let stage = request.stage.as_deref().unwrap_or("");
     if stage == "integration_review" {
         let branch = format!("design-consistency/{task_id}");
+        // The design space's branch is a project field (`arche_branch`), not `main`: a
+        // project that named it anything else had its integration MR fast-forwarded into
+        // a branch the design space does not use (or into a stray `main`).
+        let project = project_info(tools, context).await?;
+        let target = project
+            .get("arche_branch")
+            .and_then(Value::as_str)
+            .filter(|branch| !branch.is_empty())
+            .ok_or_else(|| {
+                RunError::Graph("project has no arche branch for the design MR".to_string())
+            })?;
         let created = tools
             .call(
                 "merge_request",
@@ -522,7 +533,7 @@ async fn design_consistency_integrator(
                     "action": "create_for_task",
                     "task_id": task_id,
                     "source_branch": branch,
-                    "target_branch": "main",
+                    "target_branch": target,
                     "title": format!("Design consistency integration {task_id}"),
                     "description": "Aggregated design consistency changes for human review.",
                 }),
@@ -540,7 +551,7 @@ async fn design_consistency_integrator(
                 "integration_review:submitted",
                 evidence(
                     "设计一致性集成",
-                    &format!("source_branch={branch}\ntarget_branch=source"),
+                    &format!("source_branch={branch}\ntarget_branch={target}"),
                 ),
             )
         };

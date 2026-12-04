@@ -20,6 +20,8 @@ use crate::{
 /// found no work. Productive runs re-arm immediately, so a busy pool keeps
 /// running back-to-back while an idle project only checks once per hour.
 const CONTINUOUS_IDLE_BACKOFF_MINUTES: i64 = 60;
+/// How long a scheduled trigger that failed waits before it is due again.
+const FAILED_RUN_BACKOFF_MINUTES: i64 = 15;
 
 /// Workflows that a trigger may start. Triggers are intentionally limited to
 /// known inspection/quality tasks.
@@ -736,7 +738,13 @@ where
             // One broken continuous trigger must not end the sweep: `continuous` triggers keep
             // `next_run_at` in the past, `list_due` orders by it, so a `?` here stopped every
             // sweep at the same trigger and no other project's due trigger ever started.
-            if trigger.schedule == "continuous" {
+            // The schedule is compared through the parsed value: `update` writes the
+            // string as given, so `"continuous "` reached this line as a non-continuous
+            // trigger and skipped the idle back-off for ever.
+            if matches!(
+                TriggerSchedule::parse(&trigger.schedule),
+                Ok(TriggerSchedule::Continuous)
+            ) {
                 match self.continuous_run_is_idle(&trigger).await {
                     Ok(true) => {
                         if let Err(error) = self.back_off_continuous(trigger.clone(), now).await {
@@ -760,7 +768,7 @@ where
                 }
             }
             let actor = Actor::System;
-            if self
+            match self
                 .run_trigger(
                     trigger.project_id,
                     trigger.id,
@@ -768,9 +776,27 @@ where
                     actor,
                 )
                 .await
-                .is_ok()
             {
-                started += 1;
+                Ok(_) => started += 1,
+                Err(error) => {
+                    // A scheduled run that fails keeps `next_run_at` in the past, so this
+                    // trigger is due again on the next sweep. Without a log and without
+                    // moving the time forward, a permanently un-runnable trigger (disabled
+                    // workflow, archived project, no root task) retried every 30 seconds
+                    // for ever and left nothing behind in the run list or the logs.
+                    tracing::warn!(
+                        trigger_id = %trigger.id,
+                        %error,
+                        "scheduled trigger run failed; backing it off"
+                    );
+                    if let Err(error) = self.back_off_failed_scheduled(trigger.clone(), now).await {
+                        tracing::warn!(
+                            trigger_id = %trigger.id,
+                            %error,
+                            "cannot back off a failing scheduled trigger"
+                        );
+                    }
+                }
             }
         }
         Ok(started)
@@ -800,6 +826,24 @@ where
     ) -> Result<(), ServiceError> {
         let previous = trigger.version;
         trigger.next_run_at = Some(now + time::Duration::minutes(CONTINUOUS_IDLE_BACKOFF_MINUTES));
+        trigger.touch();
+        self.triggers.save(&trigger, previous).await?;
+        Ok(())
+    }
+
+    /// Move a scheduled trigger that failed past the failed occurrence.
+    ///
+    /// Retrying it on the next sweep does not help: the reasons a scheduled run fails
+    /// (archived project, no root task, disabled workflow, unpublished version) stay
+    /// true until somebody changes the configuration, so the sweep would rebuild the
+    /// same failure every 30 seconds.
+    async fn back_off_failed_scheduled(
+        &self,
+        mut trigger: Trigger,
+        now: OffsetDateTime,
+    ) -> Result<(), ServiceError> {
+        let previous = trigger.version;
+        trigger.next_run_at = Some(now + time::Duration::minutes(FAILED_RUN_BACKOFF_MINUTES));
         trigger.touch();
         self.triggers.save(&trigger, previous).await?;
         Ok(())
@@ -851,6 +895,33 @@ where
         let parent_id = project
             .root_task_id
             .ok_or_else(|| ServiceError::Validation("project has no root task".to_string()))?;
+        // The schedule is resolved before anything is written: a schedule this build
+        // cannot parse must not leave a task behind.
+        let schedule = TriggerSchedule::parse(&trigger.schedule)
+            .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        let now = OffsetDateTime::now_utc();
+        // The trigger is advanced *before* the task is created. `create_task`, the run
+        // record and `next_run_at` are three writes that cannot share one transaction
+        // across these repositories, so the order decides which half-state is possible:
+        // advancing first can at worst lose one occurrence (logged below), while
+        // advancing last leaves `next_run_at` in the past and makes the same occurrence
+        // run again - two tasks for one `daily@09:00` slot, one of them unrecorded.
+        if reason == TriggerRunReason::Scheduled {
+            trigger.last_run_at = Some(now);
+            trigger.next_run_at = match schedule {
+                // Keep the trigger armed while the run is active; the scheduler
+                // skips it through `has_active_run` and re-runs immediately
+                // once a productive run finishes.
+                TriggerSchedule::Continuous => Some(now),
+                schedule => schedule
+                    .next_after(now)
+                    .map_err(|error| ServiceError::Validation(error.to_string()))?,
+            };
+            trigger.touch();
+            self.triggers
+                .save(&trigger, trigger.version.saturating_sub(1))
+                .await?;
+        }
         let task = self
             .tasks
             .create_task(
@@ -871,27 +942,19 @@ where
             task_id: task.id,
             reason,
             triggered_by,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now,
         };
-        self.triggers.insert_run(&run).await?;
-        trigger.last_run_at = Some(run.created_at);
-        if reason == TriggerRunReason::Scheduled {
-            let schedule = TriggerSchedule::parse(&trigger.schedule)
-                .map_err(|error| ServiceError::Validation(error.to_string()))?;
-            trigger.next_run_at = match schedule {
-                // Keep the trigger armed while the run is active; the scheduler
-                // skips it through `has_active_run` and re-runs immediately
-                // once a productive run finishes.
-                TriggerSchedule::Continuous => Some(run.created_at),
-                schedule => schedule
-                    .next_after(run.created_at)
-                    .map_err(|error| ServiceError::Validation(error.to_string()))?,
-            };
+        if let Err(error) = self.triggers.insert_run(&run).await {
+            // The task exists and the trigger has moved on, so this run cannot be
+            // retried without creating a second task; the record is lost, and that has
+            // to be visible rather than silently missing from the run list.
+            tracing::warn!(
+                trigger_id = %trigger.id,
+                task_id = %task.id,
+                %error,
+                "trigger run created a task but its run record could not be written"
+            );
         }
-        trigger.touch();
-        self.triggers
-            .save(&trigger, trigger.version.saturating_sub(1))
-            .await?;
         Ok(run)
     }
 }

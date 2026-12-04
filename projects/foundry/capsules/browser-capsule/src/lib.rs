@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_IMAGE: &str = "localhost/browser-capsule:1";
 const VIEWPORT: &str = "1280x800";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one readiness probe, so `STARTUP_TIMEOUT` is a bound on `create()`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
@@ -209,22 +211,41 @@ fn free_port() -> Result<u16> {
 async fn wait_for_cdp(port: u16, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let url = format!("http://127.0.0.1:{port}/json/version");
+    // One request has to be able to fail on its own: `reqwest` sets no timeout by
+    // default, so a port that accepts the connection and then stops answering made
+    // this loop wait for ever and `STARTUP_TIMEOUT` never fired, leaving the container
+    // (and its host port) behind. The client is shared so the 100 ms poll does not
+    // build ~300 of them.
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .map_err(|error| Error::Backend(format!("cannot build the CDP probe client: {error}")))?;
     loop {
-        match reqwest::get(&url).await {
-            Ok(response) if response.status().is_success() => return Ok(()),
-            Ok(response) => {
+        let probe = tokio::time::timeout(PROBE_TIMEOUT, client.get(&url).send());
+        match probe.await {
+            Err(_) => {
                 if Instant::now() >= deadline {
                     return Err(Error::NotReady(format!(
-                        "CDP returned {}",
-                        response.status()
+                        "CDP did not answer within {PROBE_TIMEOUT:?}"
                     )));
                 }
             }
-            Err(_) => {
-                if Instant::now() >= deadline {
-                    return Err(Error::NotReady("CDP endpoint did not become ready".into()));
+            Ok(result) => match result {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::NotReady(format!(
+                            "CDP returned {}",
+                            response.status()
+                        )));
+                    }
                 }
-            }
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::NotReady("CDP endpoint did not become ready".into()));
+                    }
+                }
+            },
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

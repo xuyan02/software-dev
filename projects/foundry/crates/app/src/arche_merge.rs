@@ -970,6 +970,14 @@ impl MergeRequestService {
             if account.kind != AccountKind::Human || !account.is_active() {
                 continue;
             }
+            // The reviewer approves and merges into a protected branch, so a read-only
+            // member cannot be the candidate: `bind_task_actor` refuses a human role for
+            // a non-contributing member ("viewer_cannot_approve"), and the Git MR side
+            // requires `can_contribute` too. Picking a `Viewer` here made "viewer is
+            // read-only" false for every project that had one other human member.
+            if !member.role.can_contribute() {
+                continue;
+            }
             candidates.push((member.role, account.id));
         }
         candidates.sort_by(|left, right| right.0.cmp(&left.0));

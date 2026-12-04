@@ -789,9 +789,18 @@ impl Tool for TaskChildrenTool {
                 .parse::<Uuid>()
                 .map_err(|_| ToolError::InvalidArguments("invalid current task_id".to_string()))?,
         };
+        // The task list is ordered oldest-first (`order by t.created_at`), so a page
+        // limit truncates the *newest* children - exactly the round a verifier asks
+        // about. The tool therefore asks for the complete list: every consumer
+        // (`development_verifier`, `design_verifier`, `batch_verifier`) decides "is this
+        // round done" from this answer, and a silently shortened list made them answer
+        // about old, already-completed rounds.
         let listed = self
             .client
-            .list_tasks(None, &format!("parent_id={task_id}&limit=100"))
+            .list_tasks(
+                None,
+                &format!("parent_id={task_id}&limit={TASK_LIST_LIMIT}"),
+            )
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         let mut children = Vec::new();
@@ -812,6 +821,12 @@ impl Tool for TaskChildrenTool {
         pretty(Value::Array(children))
     }
 }
+
+/// How many tasks `task_children` asks for: all of them.
+///
+/// There is no "fetch the last round" query, and the list is oldest-first, so the only
+/// safe limit for a consumer that takes `all(...)` over the answer is "no truncation".
+const TASK_LIST_LIMIT: i64 = i64::MAX;
 
 pub struct TaskCreateFollowUpTool {
     client: Arc<FoundryClient>,

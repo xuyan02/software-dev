@@ -11,7 +11,11 @@ use tokio::process::Command;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn run(args: &[&str]) -> Result<std::process::Output> {
-    let call = Command::new("adb").args(args).output();
+    // The deadline has to end the process, not only the wait: dropping the future
+    // leaves the child running (`kill_on_drop` defaults to false), so every timed-out
+    // call would keep an adb client alive against the same serial and the caller would
+    // never see the host become quiet again.
+    let call = Command::new("adb").args(args).kill_on_drop(true).output();
     match tokio::time::timeout(CALL_TIMEOUT, call).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(Error::Unavailable(format!("adb: {error}"))),

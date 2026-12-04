@@ -4432,6 +4432,16 @@ pub async fn create_git_merge_request(
 ) -> Result<Json<foundry_domain::GitMergeRequest>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
     let _project = project_for_write(&state, &session, project_id).await?;
+    // `task_id` is request input: without this check a caller could attach a merge
+    // request to a task of another project. It was stored as given and then could never
+    // be approved - `require_human_review_stage` loads the task inside *this* project and
+    // answers `not_found` - leaving a dead row in the list that nothing can clean up.
+    if let Some(task_id) = body.task_id {
+        state
+            .tasks
+            .get(project_id, task_id, TaskViewer::system())
+            .await?;
+    }
     let request = state
         .git_merge_requests
         .create(

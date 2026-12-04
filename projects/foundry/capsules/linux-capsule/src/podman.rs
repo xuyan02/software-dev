@@ -5,6 +5,26 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 
+/// Answer `Ok` for a podman call that did its job or found nothing left to do, and
+/// carry the failure otherwise.
+///
+/// `force_remove`/`stop` used to drop the exit status, so `LinuxCapsule::close()`
+/// reported success and set `closed = true` (which disables the `Drop` fallback) while
+/// the container, its name and its published sidecar port stayed on the host.
+fn gone_or_ok(output: std::process::Output, what: &str, name: &str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    if stderr.contains("no such container") || stderr.contains("no such object") {
+        return Ok(());
+    }
+    Err(Error::Backend(format!(
+        "podman {what} {name}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
 #[derive(Clone)]
 pub struct Podman {
     program: PathBuf,
@@ -73,18 +93,20 @@ impl Podman {
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        // Idempotent: a container that already exited is fine.
-        let _ = self
+        // Idempotent for a container that is already gone, but not silent about the
+        // rest: podman answers non-zero for "no such container" (the case this has to
+        // tolerate) and for "could not stop it" (the case `close()` must report).
+        let output = self
             .output_allow_failure(&["stop".into(), "-t".into(), "2".into(), name.into()])
             .await?;
-        Ok(())
+        gone_or_ok(output, "stop", name)
     }
 
     pub async fn force_remove(&self, name: &str) -> Result<()> {
-        let _ = self
+        let output = self
             .output_allow_failure(&["rm".into(), "-f".into(), name.into()])
             .await?;
-        Ok(())
+        gone_or_ok(output, "rm -f", name)
     }
 
     pub async fn logs(&self, name: &str) -> Result<String> {
