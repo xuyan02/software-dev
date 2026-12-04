@@ -815,6 +815,87 @@ export function serializeTitle(segments: TitleSegment[]): string {
     .join('');
 }
 
+/** `MAX_TITLE_TEMPLATE_LEN` in `crates/domain/src/task/definition/title.rs`. */
+export const MAX_TITLE_TEMPLATE_LEN = 500;
+
+/** `MAX_GENERATED_TITLE_LEN` in `crates/domain/src/task/definition/title.rs`. */
+export const MAX_GENERATED_TITLE_LEN = 200;
+
+/** `MAX_TITLE_COUNT_OFFSET` in `crates/domain/src/task/definition/title.rs`. */
+export const MAX_TITLE_COUNT_OFFSET = 1000;
+
+/** The characters `TitleTemplate::parse` counts (`chars().count()`), not UTF-16 units. */
+export function titleSourceLength(segments: TitleSegment[]): number {
+  return [...serializeTitle(segments)].length;
+}
+
+/**
+ * `text` cut to the longest prefix the serialized template can still carry.
+ *
+ * The parser refuses a template longer than `MAX_TITLE_TEMPLATE_LEN` while deserializing the
+ * body, so an over-long template is not a publish error the panel could report - the save
+ * request itself fails and every other field's result is lost with it. The text segment is the
+ * only place the source can grow, hence the budget: the other segments are serialized as they
+ * are, and the braces in `text` cost two characters each (`{{` / `}}`), which is also how the
+ * server counts the source. Truncating at the limit is the same deal `maxLength` gives an input.
+ */
+export function titleTextWithinBudget(
+  segments: TitleSegment[],
+  index: number,
+  text: string,
+): string {
+  const rest = segments.map((segment, position) =>
+    position === index ? { kind: 'text' as const, text: '' } : segment,
+  );
+  let room = MAX_TITLE_TEMPLATE_LEN - titleSourceLength(rest);
+  let kept = '';
+  for (const character of text) {
+    const cost = character === '{' || character === '}' ? 2 : 1;
+    if (cost > room) break;
+    room -= cost;
+    kept += character;
+  }
+  return kept;
+}
+
+/**
+ * Why a title template cannot be saved, or cannot render, or `null`.
+ *
+ * Two different limits live in one string, and neither of them is a field of its own:
+ * `MAX_TITLE_TEMPLATE_LEN` and `MAX_TITLE_COUNT_OFFSET` are enforced by `TitleTemplate::parse`,
+ * i.e. at the request boundary, so publish validation never reports them (the body cannot be
+ * deserialized in the first place); the empty and over-long rendered title are reported by
+ * publish (`empty_title` / `title_too_long` for the part the template already decides) and
+ * refused by the renderer at every stage entry. The editor shows this on the template itself
+ * instead of leaving the author with `保存失败：Unprocessable Entity`.
+ */
+export function titleTemplateProblem(raw: string): string | null {
+  const segments = parseTitle(raw);
+  if (!segments) return null;
+  if ([...raw].length > MAX_TITLE_TEMPLATE_LEN) {
+    return `标题模板最多 ${MAX_TITLE_TEMPLATE_LEN} 个字符（当前 ${[...raw].length} 个）：服务端解析器在请求边界拒绝超限模板，这份草稿无法保存。`;
+  }
+  if (
+    segments.some(
+      (segment) => segment.kind === 'count' && segment.offset > MAX_TITLE_COUNT_OFFSET,
+    )
+  ) {
+    return `计数偏移最大 ${MAX_TITLE_COUNT_OFFSET}：服务端解析器在请求边界拒绝更大的值，这份草稿无法保存。`;
+  }
+  const text = segments
+    .filter((segment) => segment.kind === 'text')
+    .map((segment) => (segment.kind === 'text' ? segment.text : ''))
+    .join('');
+  const rendered = segments.some((segment) => segment.kind !== 'text');
+  if (!rendered && text.trim() === '') {
+    return '模板渲染出的标题为空：发布校验会以 empty_title 拒绝，运行期每次进入该 stage 也会失败。加文本、{task.title} 或计数。';
+  }
+  if ([...text].length > MAX_GENERATED_TITLE_LEN) {
+    return `模板里的固定文本已有 ${[...text].length} 个字符，超过生成标题上限 ${MAX_GENERATED_TITLE_LEN}：发布校验会以 title_too_long 拒绝。`;
+  }
+  return null;
+}
+
 /** The role kinds a role may take; the only list the two kind selects render from. */
 export const ROLE_KINDS: RoleKind[] = ['human', 'agent'];
 

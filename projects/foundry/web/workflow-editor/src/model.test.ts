@@ -4,6 +4,9 @@ import {
   END_NODE,
   MAX_DESCRIPTION_LEN,
   MAX_DISPLAY_NAME_LEN,
+  MAX_GENERATED_TITLE_LEN,
+  MAX_TITLE_COUNT_OFFSET,
+  MAX_TITLE_TEMPLATE_LEN,
   RESERVED_OPERATION_NAMES,
   START_NODE,
   SCRIPT_RESERVED_WORDS,
@@ -28,6 +31,8 @@ import {
   stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
+  titleTemplateProblem,
+  titleTextWithinBudget,
   uniqueOperationName,
   updateStage,
   variableNameProblem,
@@ -103,6 +108,44 @@ describe('title templates', () => {
     expect(parseTitle('{}')).toBeNull();
     expect(parseTitle('{count_children(iteration)}')).toBeNull();
     expect(parseTitle('unclosed {')).toBeNull();
+  });
+
+  it('reports what publish or the parser refuses', () => {
+    // `build` refuses an empty or over-long rendered title; both are publish errors for the
+    // part the template decides on its own.
+    expect(titleTemplateProblem('')).toContain('empty_title');
+    expect(titleTemplateProblem('   ')).toContain('empty_title');
+    expect(titleTemplateProblem('{task.title}')).toBeNull();
+    expect(titleTemplateProblem("{count_children('x') + 1}")).toBeNull();
+    expect(titleTemplateProblem('x'.repeat(MAX_GENERATED_TITLE_LEN))).toBeNull();
+    expect(titleTemplateProblem('x'.repeat(MAX_GENERATED_TITLE_LEN + 1))).toContain(
+      'title_too_long',
+    );
+    // The parser, not publish, bounds the source and the offset: such a body is refused while
+    // the request is deserialized, so the field has to say so itself.
+    expect(titleTemplateProblem('x'.repeat(MAX_TITLE_TEMPLATE_LEN + 1))).toContain(
+      `${MAX_TITLE_TEMPLATE_LEN} 个字符`,
+    );
+    expect(
+      titleTemplateProblem("{count_children('x') + 1001}"),
+    ).toContain(`${MAX_TITLE_COUNT_OFFSET}`);
+    expect(titleTemplateProblem('unclosed {')).toBeNull();
+  });
+
+  it('keeps the text segment inside the source limit', () => {
+    const segments = parseTitle("ab{count_children('x') + 1}")!;
+    const room = MAX_TITLE_TEMPLATE_LEN - serializeTitle(segments.slice(1)).length;
+    expect(titleTextWithinBudget(segments, 0, 'a'.repeat(room))).toHaveLength(room);
+    // The other segments keep their characters; only the one being typed gives way.
+    expect(titleTextWithinBudget(segments, 0, 'a'.repeat(room + 5))).toHaveLength(room);
+    // A literal brace is two characters of source (`{{`), so it costs two of the budget.
+    expect(titleTextWithinBudget(segments, 0, 'a'.repeat(room - 1) + '{')).toHaveLength(
+      room - 1,
+    );
+    const text = parseTitle('ab')!;
+    expect(titleTextWithinBudget(text, 0, 'a'.repeat(MAX_TITLE_TEMPLATE_LEN))).toHaveLength(
+      MAX_TITLE_TEMPLATE_LEN,
+    );
   });
 });
 

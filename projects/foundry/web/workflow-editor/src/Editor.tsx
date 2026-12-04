@@ -102,14 +102,15 @@ function timeText(value: Date): string {
 /**
  * The field a `created[j]` validation item points at.
  *
- * A `create_child` effect has two fields publish can name: the workflow id
- * (`.create_child.workflow`) and the title template, whose count segments are reported at
- * `.create_child.title.segments[k]`. Both paths used to be folded into `created-workflow`, so
- * clicking an error about the template selected the right entry effect but scrolled to and
- * focused the "子流程" input above the field that was actually wrong. `TitleEditor` renders one
- * control per segment, keyed by the same `k` the server addresses, so the segment named by the
- * issue can be focused directly; a template this editor cannot parse has no segments to address
- * and falls back to the template's own field.
+ * A `create_child` effect has three paths publish can name: the workflow id
+ * (`.create_child.workflow`), the title template itself (`.create_child.title`, `empty_title` /
+ * `title_too_long`) and that template's count segments (`.create_child.title.segments[k]`).
+ * The first two used to be folded into `created-workflow`, so clicking an error about the
+ * template selected the right entry effect but scrolled to and focused the "子流程" input above
+ * the field that was actually wrong. `TitleEditor` renders one control per segment, keyed by
+ * the same `k` the server addresses, so the segment named by the issue can be focused directly;
+ * a template this editor cannot parse has no segments to address and the template's own paths
+ * both fall back to the template's raw field.
  */
 function createdField(
   stage: WorkflowStage,

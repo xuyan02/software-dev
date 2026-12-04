@@ -194,6 +194,27 @@ fn is_workflow_id(value: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
+/// A `create_issue` title template, refused at publish when rendering it could only fail.
+///
+/// `TitleTemplate::parse` already refuses the syntax and the source-length/offset bounds;
+/// `render_problem` adds the render-time rules (`build`) that the template itself decides, so
+/// `create_issue(kind = 'bug', title = '')` is a publish error (`script_invalid_title`) instead
+/// of a workflow that fails the first time the action runs.
+fn issue_title_template(source: String, keyword: &Token) -> Result<TitleTemplate, ScriptIssue> {
+    let title = TitleTemplate::parse(source).map_err(|error| {
+        ScriptIssue::new("script_invalid_title", keyword.line, keyword.column, error)
+    })?;
+    if let Some((_, reason)) = title.render_problem() {
+        return Err(ScriptIssue::new(
+            "script_invalid_title",
+            keyword.line,
+            keyword.column,
+            reason,
+        ));
+    }
+    Ok(title)
+}
+
 // ---------------------------------------------------------------------------
 // Lexer
 // ---------------------------------------------------------------------------
@@ -849,9 +870,7 @@ impl Parser {
                 format!("unknown issue pool {pool:?}"),
             ));
         }
-        let title = TitleTemplate::parse(title).map_err(|error| {
-            ScriptIssue::new("script_invalid_title", keyword.line, keyword.column, error)
-        })?;
+        let title = issue_title_template(title, &keyword)?;
         let (task_workflow, task_title) = match (task_workflow, task_title) {
             (None, None) => (None, None),
             (Some(workflow), Some(title)) => {
@@ -863,9 +882,7 @@ impl Parser {
                         format!("workflow id {workflow:?} must match [a-z][a-z0-9_]*"),
                     ));
                 }
-                let title = TitleTemplate::parse(title).map_err(|error| {
-                    ScriptIssue::new("script_invalid_title", keyword.line, keyword.column, error)
-                })?;
+                let title = issue_title_template(title, &keyword)?;
                 (Some(workflow), Some(title))
             }
             _ => {

@@ -180,12 +180,53 @@ impl TitleTemplate {
         Ok(title)
     }
 
+    /// Why this template could only fail to render, decided without a task or a count.
+    ///
+    /// `build` refuses an empty or over-long rendered title, but both depend on `task.title`
+    /// and on the counts, which publish does not have. What the template itself already fixes
+    /// can be decided here: a template with no `{task.title}` and no count segment whose text
+    /// is blank renders an empty title every time, and one whose own text is longer than
+    /// `MAX_GENERATED_TITLE_LEN` renders a title that long whatever the task and counts are.
+    /// Both used to be reported only when a stage was entered, so a workflow could publish and
+    /// then fail at run time on every entry.
+    pub(crate) fn render_problem(&self) -> Option<(&'static str, String)> {
+        let mut text = String::new();
+        let mut fills = false;
+        for segment in &self.segments {
+            match segment {
+                Segment::Text(value) => text.push_str(value),
+                Segment::TaskTitle | Segment::Count { .. } => fills = true,
+            }
+        }
+        if !fills && text.trim().is_empty() {
+            return Some((
+                "empty_title",
+                "title template renders an empty title; add text, {task.title} or a count"
+                    .to_string(),
+            ));
+        }
+        if text.chars().count() > MAX_GENERATED_TITLE_LEN {
+            return Some((
+                "title_too_long",
+                format!(
+                    "title template's own text is longer than {MAX_GENERATED_TITLE_LEN} characters, so the rendered title is refused at run time"
+                ),
+            ));
+        }
+        None
+    }
+
     pub(crate) fn validate(
         &self,
         is_known: &dyn Fn(&str) -> bool,
         path: &str,
         errors: &mut Vec<ValidationIssue>,
     ) {
+        // The path is the template itself: the author edits it as one string, and the segment
+        // paths below address only the count segments publish can name individually.
+        if let Some((code, message)) = self.render_problem() {
+            errors.push(ValidationIssue::error(path, code, message));
+        }
         for (index, segment) in self.segments.iter().enumerate() {
             let segment_path = format!("{path}.segments[{index}]");
             match segment {

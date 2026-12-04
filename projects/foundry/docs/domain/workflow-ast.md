@@ -333,7 +333,7 @@ Issue；需要幂等时，由脚本只在只触发一次的事件或 operation �
 | `{count_children('iteration') + 1}` | 计数加偏移 |
 | `{{` / `}}` | 输出字面量 `{` / `}` |
 
-限制：模板源码最多 500 字符；生成后的标题最多 200 字符且不能为空；`count_children` 引用的 workflow id 必须可解析。
+限制：模板源码最多 500 字符；生成后的标题最多 200 字符且不能为空；`count_children` 引用的 workflow id 必须可解析。源码上限与计数偏移上限由解析器在反序列化时强制；生成标题的规则里，模板自己能决定的部分（没有任何 `{task.title}` / 计数且文本全空、固定文本本身已超过 200 字符）在发布校验时报错（`create_child.title` 报 `empty_title` / `title_too_long`，`create_issue` 的模板报 `script_invalid_title`），其余部分在运行期渲染时检查。
 
 ## 运行时管线
 

@@ -1752,6 +1752,65 @@ fn validator_rejects_unknown_references() {
 }
 
 #[test]
+fn validator_rejects_a_title_template_that_cannot_render() {
+    let body = |title: &str| -> WorkflowBody {
+        serde_json::from_str(&format!(
+            r#"{{
+                "schema_version": 1,
+                "roles": [],
+                "initial_stage": "work",
+                "stages": [{{
+                    "name": "work",
+                    "created": [{{"create_child": {{"workflow": "child", "title": {title:?}}}}}],
+                    "transitions": []
+                }}]
+            }}"#
+        ))
+        .unwrap()
+    };
+    let path = |validation: &super::definition::Validation| -> Vec<(String, String)> {
+        validation
+            .errors
+            .iter()
+            .filter(|issue| issue.path.ends_with("create_child.title"))
+            .map(|issue| (issue.path.clone(), issue.code.clone()))
+            .collect()
+    };
+
+    // `build` refuses an empty title, and no count or `{task.title}` can fill these in.
+    for title in ["", "   "] {
+        let codes = path(&validate(&body(title), &|_| true));
+        assert_eq!(
+            codes,
+            vec![(
+                "stages[0].created[0].create_child.title".to_string(),
+                "empty_title".to_string()
+            )],
+            "template {title:?} renders an empty title every time"
+        );
+    }
+    let codes = path(&validate(&body("{task.title}"), &|_| true));
+    assert!(codes.is_empty(), "{codes:?}");
+    let codes = path(&validate(&body("{count_children('child') + 1}"), &|_| true));
+    assert!(codes.is_empty(), "{codes:?}");
+
+    // Fixed text longer than the render limit decides the rendered title on its own.
+    let long = "x".repeat(crate::MAX_GENERATED_TITLE_LEN + 1);
+    let codes = path(&validate(&body(&long), &|_| true));
+    assert_eq!(
+        codes,
+        vec![(
+            "stages[0].created[0].create_child.title".to_string(),
+            "title_too_long".to_string()
+        )],
+        "text that is longer than the render limit cannot be shortened by a count"
+    );
+    let fits = "x".repeat(crate::MAX_GENERATED_TITLE_LEN);
+    let codes = path(&validate(&body(&fits), &|_| true));
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
 fn validator_requires_a_role_assignment() {
     let body: WorkflowBody = serde_json::from_str(
         r#"{
@@ -1838,6 +1897,50 @@ fn validator_reports_script_errors() {
             .errors
             .iter()
             .any(|issue| issue.code == "script_unknown_variable")
+    );
+}
+
+#[test]
+fn validator_rejects_an_issue_title_template_that_cannot_render() {
+    let body = |title: &str| -> WorkflowBody {
+        // The template is a script string literal, so it is written the way the script parser
+        // reads it: single quotes around the template source.
+        serde_json::from_str(&format!(
+            r#"{{
+                "schema_version": 1,
+                "roles": [{{"name": "actor", "kind": "agent", "assignment": "custom"}}],
+                "initial_stage": "work",
+                "stages": [{{
+                    "name": "work",
+                    "operations": [{{
+                        "name": "go",
+                        "display_name": "Go",
+                        "description": "Start working.",
+                        "roles": ["actor"],
+                        "action": "create_issue(kind = 'bug', title = '{title}')"
+                    }}]
+                }}]
+            }}"#
+        ))
+        .unwrap()
+    };
+    for title in ["", "   "] {
+        let validation = validate(&body(title), &|_| true);
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|issue| issue.code == "script_invalid_title"),
+            "create_issue template {title:?} renders an empty title at run time: {:?}",
+            validation.errors
+        );
+    }
+    let validation = validate(&body("Problem: {task.title}"), &|_| true);
+    assert!(
+        !validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_invalid_title")
     );
 }
 

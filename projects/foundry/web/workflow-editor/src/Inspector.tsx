@@ -755,8 +755,12 @@ function CreatedInspector({
   const prefix = `stages[${stageIndex(body, stage.name)}].created[${index}].create_child`;
   const reasons = new Map<number, string>();
   let workflowReason: string | null = null;
+  // The template's own rules (`empty_title` / `title_too_long`) are reported at the template,
+  // not at a segment, because the author edits it as one string.
+  let titleReason: string | null = null;
   for (const issue of validation?.errors ?? []) {
     if (issue.path === `${prefix}.workflow`) workflowReason = issue.message;
+    if (issue.path === `${prefix}.title`) titleReason = issue.message;
     const segment = /^\.title\.segments\[(\d+)\]$/.exec(
       issue.path.slice(prefix.length),
     );
@@ -888,6 +892,7 @@ function CreatedInspector({
               value={effect.create_child.title}
               workflowIds={workflowIds}
               issues={reasons}
+              problem={titleReason}
               onChange={(title) =>
                 set(
                   { create_child: { ...effect.create_child, title } },
