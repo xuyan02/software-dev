@@ -8,6 +8,33 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// Upper bounds for the free-text evidence a merge request carries.
+///
+/// `log`, `patch`, `body` and `resolution` are written verbatim by callers (CI output, a
+/// whole `git diff`, a review comment), stored in the same row as the review state and read
+/// back as a whole by `detail`. Without a bound one request can carry arbitrarily more bytes
+/// than the object it describes, and every read of the request pays for it. The numbers are
+/// generous enough for a real review round (a 16 MiB patch is far above the largest change
+/// this repository has reviewed) and small enough that one request cannot store an unbounded
+/// blob per write.
+pub const MAX_REVIEW_COMMENT_BODY: usize = 64 * 1024;
+pub const MAX_REVIEW_RESOLUTION: usize = 8 * 1024;
+pub const MAX_CHECK_SUMMARY: usize = 8 * 1024;
+pub const MAX_CHECK_COMMAND: usize = 4 * 1024;
+pub const MAX_CHECK_LOG: usize = 1024 * 1024;
+pub const MAX_GIT_REF: usize = 512;
+pub const MAX_DIFF_PATCH: usize = 16 * 1024 * 1024;
+
+fn check_length(field: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max {
+        return Err(format!(
+            "{field} is {} bytes, the limit is {max}",
+            value.len()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitMergeRequestStatus {
@@ -58,6 +85,13 @@ pub struct GitMergeRequestDAO {
     pub approved_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub merge_commit: Option<String>,
+    /// Account that executed the merge. Separate from `approved_by`: the approver names the
+    /// head it reviewed, the merger is whoever moved the branch. Dropping the caller's id made
+    /// the most consequential write of the subsystem the only one without an actor.
+    #[serde(default)]
+    pub merged_by: Option<Uuid>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub merged_at: Option<OffsetDateTime>,
     /// Review URL created upstream by Git delivery, when there is one.
     #[serde(default)]
     pub delivery_url: Option<String>,
@@ -106,6 +140,9 @@ pub struct GitMergeRequest {
     #[serde(with = "time::serde::rfc3339::option")]
     pub approved_at: Option<OffsetDateTime>,
     pub merge_commit: Option<String>,
+    pub merged_by: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub merged_at: Option<OffsetDateTime>,
     pub delivery_url: Option<String>,
 }
 
@@ -128,6 +165,8 @@ impl From<GitMergeRequestDAO> for GitMergeRequest {
             approved_by: value.approved_by,
             approved_at: value.approved_at,
             merge_commit: value.merge_commit,
+            merged_by: value.merged_by,
+            merged_at: value.merged_at,
             delivery_url: value.delivery_url,
         }
     }
@@ -233,6 +272,9 @@ impl GitReviewThreadDAO {
         if self.anchor_commit.trim().is_empty() {
             return Err("review thread needs an anchor commit".to_string());
         }
+        if let Some(resolution) = &self.resolution {
+            check_length("resolution", resolution, MAX_REVIEW_RESOLUTION)?;
+        }
         Ok(())
     }
 }
@@ -255,6 +297,7 @@ impl GitReviewCommentDAO {
         if self.body.trim().is_empty() {
             return Err("review comment body is required".to_string());
         }
+        check_length("review comment body", &self.body, MAX_REVIEW_COMMENT_BODY)?;
         Ok(())
     }
 }
@@ -282,6 +325,27 @@ pub struct GitMergeRequestCheckDAO {
     pub created_at: OffsetDateTime,
 }
 
+impl GitMergeRequestCheckDAO {
+    /// A check is evidence, not a log sink: every field carries a bound so one run cannot
+    /// store more than the review of one commit can consume.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.kind.trim().is_empty() {
+            return Err("check kind is required".to_string());
+        }
+        if self.command.trim().is_empty() {
+            return Err("check command is required".to_string());
+        }
+        if self.commit.trim().is_empty() {
+            return Err("check commit is required".to_string());
+        }
+        check_length("check commit", &self.commit, MAX_GIT_REF)?;
+        check_length("check command", &self.command, MAX_CHECK_COMMAND)?;
+        check_length("check summary", &self.summary, MAX_CHECK_SUMMARY)?;
+        check_length("check log", &self.log, MAX_CHECK_LOG)?;
+        Ok(())
+    }
+}
+
 /// Unified diff snapshot for one MR head. Foundry stores the patch as review
 /// evidence until the Git gateway can compute it directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +358,19 @@ pub struct GitMergeRequestDiffDAO {
     pub patch: String,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+}
+
+impl GitMergeRequestDiffDAO {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.base_commit.trim().is_empty() || self.head_commit.trim().is_empty() {
+            return Err("diff base and head commits are required".to_string());
+        }
+        if self.patch.trim().is_empty() {
+            return Err("diff patch is required".to_string());
+        }
+        check_length("diff patch", &self.patch, MAX_DIFF_PATCH)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +408,8 @@ mod tests {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            merged_by: None,
+            merged_at: None,
             delivery_url: None,
         }
     }
@@ -385,5 +464,53 @@ mod tests {
         let mut invalid = thread;
         invalid.anchor_commit.clear();
         assert!(invalid.validate().is_err());
+    }
+
+    /// Evidence text is bounded: a comment body, a check log and a diff patch are written
+    /// verbatim by callers, so the model refuses one that is larger than a review can read.
+    #[test]
+    fn bounds_the_evidence_text_a_request_carries() {
+        let mut comment = GitReviewCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: Uuid::now_v7(),
+            merge_request_id: Uuid::now_v7(),
+            thread_id: Uuid::now_v7(),
+            author_kind: "agent".to_string(),
+            author_id: Uuid::now_v7(),
+            body: "a".repeat(MAX_REVIEW_COMMENT_BODY + 1),
+            created_at: now(),
+        };
+        assert!(comment.validate().is_err());
+        comment.body = "a".repeat(MAX_REVIEW_COMMENT_BODY);
+        assert!(comment.validate().is_ok());
+
+        let mut check = GitMergeRequestCheckDAO {
+            id: Uuid::now_v7(),
+            project_id: Uuid::now_v7(),
+            merge_request_id: Uuid::now_v7(),
+            kind: "test".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: Some(0),
+            summary: String::new(),
+            log: "a".repeat(MAX_CHECK_LOG + 1),
+            commit: "bb".to_string(),
+            created_at: now(),
+        };
+        assert!(check.validate().is_err());
+        check.log = "a".repeat(MAX_CHECK_LOG);
+        assert!(check.validate().is_ok());
+
+        let mut diff = GitMergeRequestDiffDAO {
+            id: Uuid::now_v7(),
+            project_id: Uuid::now_v7(),
+            merge_request_id: Uuid::now_v7(),
+            base_commit: "aa".to_string(),
+            head_commit: "bb".to_string(),
+            patch: "a".repeat(MAX_DIFF_PATCH + 1),
+            created_at: now(),
+        };
+        assert!(diff.validate().is_err());
+        diff.patch = "a".repeat(MAX_DIFF_PATCH);
+        assert!(diff.validate().is_ok());
     }
 }

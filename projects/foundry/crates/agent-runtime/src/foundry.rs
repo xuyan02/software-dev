@@ -564,6 +564,23 @@ impl FoundryClient {
         .await
     }
 
+    /// The open merge request of one task, answered by the server.
+    ///
+    /// `get_for_task` used to download the project's whole list and search it for `task_id`
+    /// in memory, on every review round. The list only grows (a task keeps its merged
+    /// requests), so the cost of starting a review was the project's delivery history.
+    pub async fn find_git_merge_request_for_task(
+        &self,
+        task_id: Uuid,
+    ) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests?task_id={task_id}",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
     pub async fn update_git_merge_request_head(
         &self,
         id: Uuid,

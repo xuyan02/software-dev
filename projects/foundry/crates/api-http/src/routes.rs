@@ -4447,14 +4447,35 @@ pub struct ResolveGitReviewThreadRequest {
     pub resolution: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct ListGitMergeRequestsQuery {
+    /// Only the open merge request of this task.
+    ///
+    /// A review round starts by asking for "the request of my task"; without this filter the
+    /// only way to answer was to download every merge request of the project and search the
+    /// list in memory, so the cost of starting a review grew with the project's whole
+    /// delivery history. The list itself stays available for the project view.
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+}
+
 pub async fn list_git_merge_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
+    Query(query): Query<ListGitMergeRequestsQuery>,
 ) -> Result<Json<Vec<foundry_domain::GitMergeRequest>>, ApiError> {
     let session = auth::api_account(&state, &headers).await?;
     let _ = state.projects.detail(session.actor(), project_id).await?;
-    let requests = state.git_merge_requests.list(project_id).await?;
+    let requests = match query.task_id {
+        Some(task_id) => state
+            .git_merge_requests
+            .find_open_for_task(project_id, task_id)
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>(),
+        None => state.git_merge_requests.list(project_id).await?,
+    };
     Ok(Json(
         requests.into_iter().map(|request| request.view()).collect(),
     ))
@@ -5094,6 +5115,7 @@ pub async fn merge_git_merge_request(
                 .deliver_merge(
                     project_id,
                     merge_request_id,
+                    session.id,
                     &project.project.git_repository,
                 )
                 .await?
@@ -5252,7 +5274,12 @@ pub async fn merge_git_merge_request_form(
     }
     if let Err(error) = state
         .git_merge_requests
-        .deliver_merge(project.id, merge_request_id, &project.git_repository)
+        .deliver_merge(
+            project.id,
+            merge_request_id,
+            session.account.id,
+            &project.git_repository,
+        )
         .await
     {
         return auth::web_error(error);

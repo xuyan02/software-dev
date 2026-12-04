@@ -29,6 +29,8 @@ struct MergeRequestRow {
     approved_by: Option<Uuid>,
     approved_at: Option<OffsetDateTime>,
     merge_commit: Option<String>,
+    merged_by: Option<Uuid>,
+    merged_at: Option<OffsetDateTime>,
     delivery_url: Option<String>,
 }
 
@@ -52,6 +54,8 @@ fn merge_request(row: MergeRequestRow) -> Result<GitMergeRequestDAO, RepoError> 
         approved_by: row.approved_by,
         approved_at: row.approved_at,
         merge_commit: row.merge_commit,
+        merged_by: row.merged_by,
+        merged_at: row.merged_at,
         delivery_url: row.delivery_url,
     })
 }
@@ -211,7 +215,7 @@ impl GitMergeRequestRepository for PostgresStore {
         let row = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit, delivery_url \
+             approved_by, approved_at, merge_commit, merged_by, merged_at, delivery_url \
              from git_merge_requests where project_id = $1 and id = $2",
         )
         .bind(project_id)
@@ -222,17 +226,25 @@ impl GitMergeRequestRepository for PostgresStore {
         row.map(merge_request).transpose()
     }
 
-    async fn find_for_task(
+    async fn find_open_for_task(
         &self,
         project_id: Uuid,
         task_id: Uuid,
     ) -> Result<Option<GitMergeRequestDAO>, RepoError> {
+        // The `status = 'open'` predicate is what the partial unique index
+        // `git_merge_requests_task_open_idx` is built on: Postgres can only use a partial
+        // index for a query that proves the index predicate. Without it the plan fell back
+        // to `git_merge_requests_project_idx` and scanned every merge request of the project
+        // (ordered by `created_at desc`) to find the one row of a task - on the path every
+        // delivery round takes. It also keeps the invariant in the query instead of leaving
+        // each caller to compare `status` itself.
         let row = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit, delivery_url \
-             from git_merge_requests where project_id = $1 and task_id = $2 \
-             order by created_at desc limit 1",
+             approved_by, approved_at, merge_commit, merged_by, merged_at, delivery_url \
+             from git_merge_requests \
+             where project_id = $1 and task_id = $2 and status = 'open' \
+             limit 1",
         )
         .bind(project_id)
         .bind(task_id)
@@ -246,7 +258,7 @@ impl GitMergeRequestRepository for PostgresStore {
         let rows = sqlx::query_as::<_, MergeRequestRow>(
             "select id, project_id, task_id, title, description, source_branch, target_branch, \
              base_commit, head_commit, status, created_by, created_at, updated_at, \
-             approved_by, approved_at, merge_commit, delivery_url \
+             approved_by, approved_at, merge_commit, merged_by, merged_at, delivery_url \
              from git_merge_requests where project_id = $1 order by created_at desc",
         )
         .bind(project_id)
@@ -337,16 +349,20 @@ impl GitMergeRequestRepository for PostgresStore {
         project_id: Uuid,
         id: Uuid,
         merge_commit: &str,
+        merged_by: Uuid,
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let result = sqlx::query(
-            "update git_merge_requests set merge_commit = $3, status = 'merged', updated_at = $4 \
+            "update git_merge_requests \
+             set merge_commit = $3, status = 'merged', merged_by = $5, merged_at = $4, \
+                 updated_at = $4 \
              where project_id = $1 and id = $2 and status = 'open'",
         )
         .bind(project_id)
         .bind(id)
         .bind(merge_commit)
         .bind(now)
+        .bind(merged_by)
         .execute(self.pool())
         .await
         .map_err(map_write_error)?;
@@ -546,18 +562,24 @@ impl GitMergeRequestRepository for PostgresStore {
         Ok(())
     }
 
-    async fn checks(
+    async fn checks_at_commit(
         &self,
         project_id: Uuid,
         merge_request_id: Uuid,
+        commit: &str,
     ) -> Result<Vec<GitMergeRequestCheckDAO>, RepoError> {
+        // The commit is part of the query: the gate and the detail page ask about the current
+        // head, and reading the whole history (every run of every kind, each with its whole
+        // `log`) to discard all but that head made both cost grow with the request's age.
         let rows = sqlx::query_as::<_, CheckRow>(
             "select id, project_id, merge_request_id, kind, command, exit_code, summary, log, \
              commit, created_at from git_merge_request_checks \
-             where project_id = $1 and merge_request_id = $2 order by created_at",
+             where project_id = $1 and merge_request_id = $2 and commit = $3 \
+             order by created_at",
         )
         .bind(project_id)
         .bind(merge_request_id)
+        .bind(commit)
         .fetch_all(self.pool())
         .await
         .map_err(backend)?;
@@ -565,6 +587,21 @@ impl GitMergeRequestRepository for PostgresStore {
     }
 
     async fn save_diff(&self, diff: &GitMergeRequestDiffDAO) -> Result<(), RepoError> {
+        // One diff per merge request: the table holds the patch of the current head, which is
+        // the only row `latest_diff`/`detail` read. Inserting a new row per round kept a copy
+        // of a whole patch per review round with no reader and no retention path; the
+        // replacement happens in the same transaction as the insert so a reader never sees the
+        // request without its diff.
+        let mut tx = self.pool().begin().await.map_err(map_write_error)?;
+        sqlx::query(
+            "delete from git_merge_request_diffs \
+             where project_id = $1 and merge_request_id = $2",
+        )
+        .bind(diff.project_id)
+        .bind(diff.merge_request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
         sqlx::query(
             "insert into git_merge_request_diffs \
              (id, project_id, merge_request_id, base_commit, head_commit, patch, created_at) \
@@ -577,9 +614,10 @@ impl GitMergeRequestRepository for PostgresStore {
         .bind(&diff.head_commit)
         .bind(&diff.patch)
         .bind(diff.created_at)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
+        tx.commit().await.map_err(map_write_error)?;
         Ok(())
     }
 

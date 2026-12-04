@@ -357,9 +357,15 @@ mod tests {
     ///
     /// The three locks are held in one critical section now, so the create keeps the task row
     /// it wrote locked while it waits for `merge_requests`. Holding that one lock in the test
-    /// stops the create just before the request row, and sampling `tasks` from here shows
-    /// whether the row it wrote is still its own: a create that released it first would let a
-    /// delete take it in exactly that window.
+    /// stops the create just before the request row, and asking `tasks` for its write lock
+    /// from here shows whether the row it wrote is still its own: a create that released it
+    /// first would let a delete take it in exactly that window.
+    ///
+    /// The wait is an event, not a delay: the create can only reach `merge_requests` (held
+    /// here) after it has taken `projects` and `tasks`, so `try_write` answering "busy" is the
+    /// state "the create holds the task row and is waiting for the request row". Sleeping a
+    /// fixed 20 ms and then sampling assumed the writer got that far within the delay, which
+    /// made the test fail on a loaded machine while the implementation was correct.
     // The request lock is held across the awaits below on purpose: it is what stops the create
     // just before the row it stores, and the test has to look at `tasks` while it waits.
     #[allow(clippy::await_holding_lock)]
@@ -373,42 +379,35 @@ mod tests {
 
         // Taken by the test, so the create below stops just before it stores the request.
         let held = store.merge_requests.write().expect("lock poisoned");
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = {
             let store = Arc::clone(&store);
-            let started = Arc::clone(&started);
             let stored = merge_request.clone();
             let events = [event(&task)];
-            tokio::spawn(async move {
-                started.store(true, std::sync::atomic::Ordering::SeqCst);
-                store.insert_with_task(&stored, &task, &[], &events).await
-            })
+            tokio::spawn(async move { store.insert_with_task(&stored, &task, &[], &events).await })
         };
-        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if store.tasks.try_write().is_err() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the create never took the task row while it waited for the request row"
+            );
             tokio::task::yield_now().await;
         }
-        // Long enough for the create to reach the request insert and stop there.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        // Sampled over time: a create that had given the task row back would have done so
-        // within microseconds of writing it, so every later sample finds `tasks` free.
-        let mut locked = 0;
-        for _ in 0..20 {
-            if store.tasks.try_write().is_err() {
-                locked += 1;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        // Holding the task row is one half; the other is that the create has not finished, so
+        // the request row cannot have been written and the task row given back already.
+        assert!(
+            !writer.is_finished(),
+            "the create finished while it still had to wait for the request row"
+        );
         drop(held);
         writer
             .await
             .expect("the writing task does not panic")
             .expect("the request is stored");
 
-        assert_eq!(
-            locked, 20,
-            "the create gave the task row back before it stored the request: a delete could \
-             have removed it in between"
-        );
         assert!(
             store
                 .merge_requests

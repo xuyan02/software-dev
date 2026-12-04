@@ -68,21 +68,25 @@ impl GitMergeRequestRepository for InMemoryStore {
             .cloned())
     }
 
-    async fn find_for_task(
+    async fn find_open_for_task(
         &self,
         project_id: Uuid,
         task_id: Uuid,
     ) -> Result<Option<GitMergeRequestDAO>, RepoError> {
-        // The newest one, like the Postgres adapter's `order by created_at desc limit 1`.
-        // HashMap order is not an answer: a task can have a merged request and a newer open
-        // one, and "whichever came first out of the map" decided whether `create` refreshed
-        // the open request or tried to insert a second one (a hard `Duplicate`).
+        // The open one, like the Postgres adapter's `and status = 'open'` predicate (which is
+        // the partial unique index's predicate). A task keeps its merged requests, so "some
+        // request of this task" is not the answer: the caller is asking which request the
+        // next delivery round belongs to.
         Ok(self
             .git_merge_requests
             .read()
             .expect("lock poisoned")
             .values()
-            .filter(|request| request.project_id == project_id && request.task_id == Some(task_id))
+            .filter(|request| {
+                request.project_id == project_id
+                    && request.task_id == Some(task_id)
+                    && request.status == GitMergeRequestStatus::Open
+            })
             .max_by_key(|request| (request.created_at, request.id))
             .cloned())
     }
@@ -188,6 +192,7 @@ impl GitMergeRequestRepository for InMemoryStore {
         project_id: Uuid,
         id: Uuid,
         merge_commit: &str,
+        merged_by: Uuid,
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let mut requests = self.git_merge_requests.write().expect("lock poisoned");
@@ -201,6 +206,8 @@ impl GitMergeRequestRepository for InMemoryStore {
             return Ok(false);
         }
         request.merge_commit = Some(merge_commit.to_string());
+        request.merged_by = Some(merged_by);
+        request.merged_at = Some(now);
         request.status = GitMergeRequestStatus::Merged;
         request.updated_at = now;
         Ok(true)
@@ -372,10 +379,11 @@ impl GitMergeRequestRepository for InMemoryStore {
         Ok(())
     }
 
-    async fn checks(
+    async fn checks_at_commit(
         &self,
         project_id: Uuid,
         merge_request_id: Uuid,
+        commit: &str,
     ) -> Result<Vec<GitMergeRequestCheckDAO>, RepoError> {
         let mut checks: Vec<GitMergeRequestCheckDAO> = self
             .git_merge_request_checks
@@ -383,7 +391,9 @@ impl GitMergeRequestRepository for InMemoryStore {
             .expect("lock poisoned")
             .values()
             .filter(|check| {
-                check.project_id == project_id && check.merge_request_id == merge_request_id
+                check.project_id == project_id
+                    && check.merge_request_id == merge_request_id
+                    && check.commit == commit
             })
             .cloned()
             .collect();
@@ -397,10 +407,14 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !requests.contains_key(&diff.merge_request_id) {
             return Err(RepoError::NotFound);
         }
-        self.git_merge_request_diffs
-            .write()
-            .expect("lock poisoned")
-            .insert(diff.id, diff.clone());
+        // One diff per merge request, like the Postgres adapter's delete-and-insert: the
+        // stored diff is the current review object, and `latest_diff` is the only reader.
+        let mut diffs = self.git_merge_request_diffs.write().expect("lock poisoned");
+        diffs.retain(|_, existing| {
+            existing.project_id != diff.project_id
+                || existing.merge_request_id != diff.merge_request_id
+        });
+        diffs.insert(diff.id, diff.clone());
         Ok(())
     }
 

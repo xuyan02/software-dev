@@ -1,184 +1,25 @@
-//! Git merge-request use cases and persistence port.
+//! The Git merge-request use cases.
 //!
-//! This module is intentionally separate from `arche_merge`. Git MRs
-//! store source-repository branches and commits, anchored review threads and
-//! check evidence. Arche arche MRs keep their own tables and comments.
+//! Everything a caller may change about a review request goes through here: creating and
+//! refreshing it, approving, merging or delivering it, and the review threads, checks and
+//! diff that are its evidence. The rules that guard those writes live next to the writes
+//! (see `ensure_mergeable` for the merge gate) rather than in the HTTP handlers, so every
+//! entry point - the HTTP API, the agent tool, the web form - is gated the same way.
 
-use crate::{RepoError, ServiceError};
-use async_trait::async_trait;
+use super::ports::{
+    AddGitMergeRequestCheck, CreateGitMergeRequest, CreateGitReviewThread, GitDelivery,
+    GitMergeRequestRepository,
+};
+use crate::ServiceError;
 use foundry_domain::{
     GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDetail, GitMergeRequestDiffDAO,
-    GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO, GitReviewThread,
-    GitReviewThreadDAO, GitReviewThreadStatus,
+    GitMergeRequestStatus, GitReviewCommentDAO, GitReviewThread, GitReviewThreadDAO,
+    GitReviewThreadStatus,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
-
-#[async_trait]
-pub trait GitMergeRequestRepository: Send + Sync {
-    async fn insert(&self, merge_request: &GitMergeRequestDAO) -> Result<(), RepoError>;
-
-    async fn get(
-        &self,
-        project_id: Uuid,
-        id: Uuid,
-    ) -> Result<Option<GitMergeRequestDAO>, RepoError>;
-
-    async fn find_for_task(
-        &self,
-        project_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<Option<GitMergeRequestDAO>, RepoError>;
-
-    async fn list(&self, project_id: Uuid) -> Result<Vec<GitMergeRequestDAO>, RepoError>;
-
-    /// Write the metadata and the commits of an open merge request.
-    ///
-    /// `create` answers "this task already has an open merge request" by refreshing it,
-    /// and the caller sends the whole request every time (title, description, both branch
-    /// names, both commits). Writing only the commits kept the old title and branch names
-    /// while the head moved: delivery pushes the new head and then uses the *stored*
-    /// `target_branch` as the pull request base, so a corrected target branch was ignored
-    /// and the stored branch no longer contained the stored head.
-    async fn update_open_request(
-        &self,
-        request: &GitMergeRequestDAO,
-        now: OffsetDateTime,
-    ) -> Result<bool, RepoError>;
-
-    /// Mark file/line threads anchored to older commits as outdated. General
-    /// conversation threads stay open across head changes.
-    async fn outdate_threads(
-        &self,
-        project_id: Uuid,
-        id: Uuid,
-        head_commit: &str,
-    ) -> Result<u64, RepoError>;
-
-    async fn save_approval(
-        &self,
-        project_id: Uuid,
-        id: Uuid,
-        approved_by: Uuid,
-        now: OffsetDateTime,
-    ) -> Result<bool, RepoError>;
-
-    async fn save_merge_commit(
-        &self,
-        project_id: Uuid,
-        id: Uuid,
-        merge_commit: &str,
-        now: OffsetDateTime,
-    ) -> Result<bool, RepoError>;
-
-    /// Record the upstream review URL Git delivery created for this request.
-    async fn save_delivery_url(
-        &self,
-        project_id: Uuid,
-        id: Uuid,
-        url: &str,
-    ) -> Result<bool, RepoError>;
-
-    async fn insert_thread(
-        &self,
-        thread: &GitReviewThreadDAO,
-        comment: &GitReviewCommentDAO,
-    ) -> Result<(), RepoError>;
-
-    async fn add_comment(&self, comment: &GitReviewCommentDAO) -> Result<bool, RepoError>;
-
-    async fn threads(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-    ) -> Result<Vec<GitReviewThreadDAO>, RepoError>;
-
-    async fn comments(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-    ) -> Result<Vec<GitReviewCommentDAO>, RepoError>;
-
-    async fn thread(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-        thread_id: Uuid,
-    ) -> Result<Option<GitReviewThreadDAO>, RepoError>;
-
-    async fn resolve_thread(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-        thread_id: Uuid,
-        resolved_by: Uuid,
-        resolution: &str,
-        now: OffsetDateTime,
-    ) -> Result<bool, RepoError>;
-
-    async fn insert_check(&self, check: &GitMergeRequestCheckDAO) -> Result<(), RepoError>;
-
-    async fn checks(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-    ) -> Result<Vec<GitMergeRequestCheckDAO>, RepoError>;
-
-    async fn save_diff(&self, diff: &GitMergeRequestDiffDAO) -> Result<(), RepoError>;
-
-    async fn latest_diff(
-        &self,
-        project_id: Uuid,
-        merge_request_id: Uuid,
-    ) -> Result<Option<GitMergeRequestDiffDAO>, RepoError>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeliveryOutcome {
-    pub merge_commit: String,
-    pub url: Option<String>,
-}
-
-/// Delivers an approved Git MR to GitHub/GitLab or a plain Git remote.
-#[async_trait]
-pub trait GitDelivery: Send + Sync {
-    async fn deliver(
-        &self,
-        repository: &str,
-        merge_request: &GitMergeRequestDAO,
-    ) -> Result<DeliveryOutcome, String>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateGitMergeRequest {
-    pub task_id: Option<Uuid>,
-    pub title: String,
-    pub description: String,
-    pub source_branch: String,
-    pub target_branch: String,
-    pub base_commit: String,
-    pub head_commit: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddGitMergeRequestCheck {
-    pub kind: String,
-    pub command: String,
-    pub exit_code: Option<i32>,
-    pub summary: String,
-    pub log: String,
-    pub commit: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateGitReviewThread {
-    pub author_kind: String,
-    pub anchor: GitReviewAnchor,
-    pub body: String,
-    pub blocking: bool,
-}
 
 pub struct GitMergeRequestService {
     repository: Arc<dyn GitMergeRequestRepository>,
@@ -235,12 +76,16 @@ impl GitMergeRequestService {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            merged_by: None,
+            merged_at: None,
             delivery_url: None,
         };
         merge_request.validate().map_err(ServiceError::Validation)?;
         if let Some(task_id) = merge_request.task_id
-            && let Some(existing) = self.repository.find_for_task(project_id, task_id).await?
-            && existing.status == GitMergeRequestStatus::Open
+            && let Some(existing) = self
+                .repository
+                .find_open_for_task(project_id, task_id)
+                .await?
         {
             // The open merge request of this task is the one this delivery belongs to, so
             // it takes this request's metadata and head and the approval it no longer
@@ -276,12 +121,17 @@ impl GitMergeRequestService {
             .ok_or_else(|| ServiceError::not_found("git merge request", id))
     }
 
-    pub async fn find_for_task(
+    /// The open merge request of a task. This is what a reviewer asks for first: it names the
+    /// request a review round is about without reading the project's whole history.
+    pub async fn find_open_for_task(
         &self,
         project_id: Uuid,
         task_id: Uuid,
     ) -> Result<Option<GitMergeRequestDAO>, ServiceError> {
-        Ok(self.repository.find_for_task(project_id, task_id).await?)
+        Ok(self
+            .repository
+            .find_open_for_task(project_id, task_id)
+            .await?)
     }
 
     pub async fn list(&self, project_id: Uuid) -> Result<Vec<GitMergeRequestDAO>, ServiceError> {
@@ -299,11 +149,7 @@ impl GitMergeRequestService {
         head_commit: String,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
+        self.ensure_open(&merge_request)?;
         let base_commit = base_commit.trim().to_string();
         let head_commit = head_commit.trim().to_string();
         if base_commit.is_empty() || head_commit.is_empty() {
@@ -329,6 +175,8 @@ impl GitMergeRequestService {
         self.get(project_id, id).await
     }
 
+    /// Approve the current head. Approval is refused while any blocking thread is open or a
+    /// check recorded for this head has not passed.
     pub async fn approve(
         &self,
         project_id: Uuid,
@@ -336,31 +184,9 @@ impl GitMergeRequestService {
         approved_by: Uuid,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
-        let blocking_threads = self
-            .repository
-            .threads(project_id, id)
-            .await?
-            .into_iter()
-            .filter(|thread| thread.status == GitReviewThreadStatus::Open && thread.blocking)
-            .count();
-        if blocking_threads > 0 {
-            return Err(ServiceError::Validation(format!(
-                "{blocking_threads} blocking review threads are still open"
-            )));
-        }
-        let failed_checks = self
-            .failing_checks_at_head(project_id, &merge_request)
+        self.ensure_open(&merge_request)?;
+        self.ensure_review_evidence(project_id, &merge_request)
             .await?;
-        if failed_checks > 0 {
-            return Err(ServiceError::Validation(format!(
-                "{failed_checks} checks have not passed"
-            )));
-        }
         if !self
             .repository
             .save_approval(project_id, id, approved_by, OffsetDateTime::now_utc())
@@ -378,37 +204,19 @@ impl GitMergeRequestService {
         &self,
         project_id: Uuid,
         id: Uuid,
-        _approved_by: Uuid,
+        merged_by: Uuid,
         merge_commit: String,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
+        self.ensure_mergeable(project_id, &merge_request).await?;
         let merge_commit = merge_commit.trim().to_string();
         if merge_commit.is_empty() {
             return Err(ServiceError::Validation(
                 "merge commit is required".to_string(),
             ));
         }
-        if merge_request.approved_by.is_none() {
-            return Err(ServiceError::Validation(
-                "merge request must be approved before merging".to_string(),
-            ));
-        }
-        let now = OffsetDateTime::now_utc();
-        if !self
-            .repository
-            .save_merge_commit(project_id, id, &merge_commit, now)
-            .await?
-        {
-            return Err(ServiceError::Validation(
-                "merge request was already merged".to_string(),
-            ));
-        }
-        self.get(project_id, id).await
+        self.save_merge(project_id, id, &merge_commit, merged_by)
+            .await
     }
 
     /// Deliver an approved MR to its upstream repository and record the merge.
@@ -416,39 +224,11 @@ impl GitMergeRequestService {
         &self,
         project_id: Uuid,
         id: Uuid,
+        merged_by: Uuid,
         repository: &str,
     ) -> Result<GitMergeRequestDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
-        if merge_request.approved_by.is_none() {
-            return Err(ServiceError::Validation(
-                "merge request must be approved before delivery".to_string(),
-            ));
-        }
-        let blocking_threads = self
-            .repository
-            .threads(project_id, id)
-            .await?
-            .into_iter()
-            .filter(|thread| thread.status == GitReviewThreadStatus::Open && thread.blocking)
-            .count();
-        if blocking_threads > 0 {
-            return Err(ServiceError::Validation(format!(
-                "{blocking_threads} blocking review threads are still open"
-            )));
-        }
-        let failed_checks = self
-            .failing_checks_at_head(project_id, &merge_request)
-            .await?;
-        if failed_checks > 0 {
-            return Err(ServiceError::Validation(format!(
-                "{failed_checks} checks have not passed"
-            )));
-        }
+        self.ensure_mergeable(project_id, &merge_request).await?;
         let delivery = self.delivery.as_ref().ok_or_else(|| {
             ServiceError::Validation("Git delivery is not configured".to_string())
         })?;
@@ -467,12 +247,24 @@ impl GitMergeRequestService {
                 .save_delivery_url(project_id, id, url)
                 .await?;
         }
+        self.save_merge(project_id, id, &outcome.merge_commit, merged_by)
+            .await
+    }
+
+    async fn save_merge(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        merge_commit: &str,
+        merged_by: Uuid,
+    ) -> Result<GitMergeRequestDAO, ServiceError> {
         if !self
             .repository
             .save_merge_commit(
                 project_id,
                 id,
-                &outcome.merge_commit,
+                merge_commit,
+                merged_by,
                 OffsetDateTime::now_utc(),
             )
             .await?
@@ -484,6 +276,67 @@ impl GitMergeRequestService {
         self.get(project_id, id).await
     }
 
+    /// The one merge gate.
+    ///
+    /// `merge` and `deliver_merge` both answer "may this request land?", and they used to
+    /// answer it differently: `deliver_merge` counted blocking threads and failing checks,
+    /// `merge` only looked at `approved_by`. Approval is not the end of the evidence - a
+    /// reviewer can open a blocking thread and anyone can record a failing check while the
+    /// request is still open (`create_thread` and `add_check` only require an open request),
+    /// so the merge-commit path could land a branch with evidence against it. One function
+    /// answers for both paths now.
+    async fn ensure_mergeable(
+        &self,
+        project_id: Uuid,
+        merge_request: &GitMergeRequestDAO,
+    ) -> Result<(), ServiceError> {
+        self.ensure_open(merge_request)?;
+        if merge_request.approved_by.is_none() {
+            return Err(ServiceError::Validation(
+                "merge request must be approved before merging".to_string(),
+            ));
+        }
+        self.ensure_review_evidence(project_id, merge_request).await
+    }
+
+    fn ensure_open(&self, merge_request: &GitMergeRequestDAO) -> Result<(), ServiceError> {
+        if merge_request.status != GitMergeRequestStatus::Open {
+            return Err(ServiceError::Validation(
+                "merge request is not open".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// No blocking thread is open and every kind of check at the current head passed.
+    async fn ensure_review_evidence(
+        &self,
+        project_id: Uuid,
+        merge_request: &GitMergeRequestDAO,
+    ) -> Result<(), ServiceError> {
+        let blocking_threads = self
+            .repository
+            .threads(project_id, merge_request.id)
+            .await?
+            .into_iter()
+            .filter(|thread| thread.status == GitReviewThreadStatus::Open && thread.blocking)
+            .count();
+        if blocking_threads > 0 {
+            return Err(ServiceError::Validation(format!(
+                "{blocking_threads} blocking review threads are still open"
+            )));
+        }
+        let failed_checks = self
+            .failing_checks_at_head(project_id, merge_request)
+            .await?;
+        if failed_checks > 0 {
+            return Err(ServiceError::Validation(format!(
+                "{failed_checks} checks have not passed"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn detail(
         &self,
         project_id: Uuid,
@@ -491,7 +344,13 @@ impl GitMergeRequestService {
     ) -> Result<GitMergeRequestDetail, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
         let threads = self.threads(project_id, id).await?;
-        let checks = self.repository.checks(project_id, id).await?;
+        // The evidence of the current head, not of every head the request ever had: the page
+        // shows what a reviewer is being asked to approve, and the old runs are neither
+        // consumed nor bounded.
+        let checks = self
+            .repository
+            .checks_at_commit(project_id, id, &merge_request.head_commit)
+            .await?;
         let diff = self.repository.latest_diff(project_id, id).await?;
         Ok(GitMergeRequestDetail {
             merge_request: merge_request.view(),
@@ -504,21 +363,21 @@ impl GitMergeRequestService {
     /// Check evidence that counts against the current head: the newest check of each kind
     /// recorded for `merge_request.head_commit`. Counting every check ever recorded made a
     /// single failure permanent - a fix pushes a new commit and records a passing check of the
-    /// same kind, but the old failure stayed in the list (`checks()` does not filter by commit
-    /// and the repository has no way to retire one), so `approve` kept answering "1 checks have
-    /// not passed" and the branch could never be merged. `GitMergeRequestCheckDAO.commit`
-    /// exists precisely so this gate can tell which head a check belongs to.
+    /// same kind, but the old failure stayed in the list, so `approve` kept answering "1
+    /// checks have not passed" and the branch could never be merged.
+    /// `GitMergeRequestCheckDAO.commit` exists precisely so this gate can tell which head a
+    /// check belongs to.
     async fn failing_checks_at_head(
         &self,
         project_id: Uuid,
         merge_request: &GitMergeRequestDAO,
     ) -> Result<usize, ServiceError> {
-        let checks = self.repository.checks(project_id, merge_request.id).await?;
+        let checks = self
+            .repository
+            .checks_at_commit(project_id, merge_request.id, &merge_request.head_commit)
+            .await?;
         let mut latest: HashMap<String, GitMergeRequestCheckDAO> = HashMap::new();
         for check in checks {
-            if check.commit != merge_request.head_commit {
-                continue;
-            }
             match latest.get(&check.kind) {
                 Some(current) if current.created_at >= check.created_at => {}
                 _ => {
@@ -539,31 +398,22 @@ impl GitMergeRequestService {
         command: AddGitMergeRequestCheck,
     ) -> Result<GitMergeRequestCheckDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
-        let kind = command.kind.trim().to_string();
-        let run = command.command.trim().to_string();
-        let commit = command.commit.trim().to_string();
-        if kind.is_empty() || run.is_empty() || commit.is_empty() {
-            return Err(ServiceError::Validation(
-                "check kind, command and commit are required".to_string(),
-            ));
-        }
+        self.ensure_open(&merge_request)?;
         let check = GitMergeRequestCheckDAO {
             id: Uuid::now_v7(),
             project_id,
             merge_request_id: id,
-            kind,
-            command: run,
+            kind: command.kind.trim().to_string(),
+            command: command.command.trim().to_string(),
             exit_code: command.exit_code,
             summary: command.summary.trim().to_string(),
             log: command.log,
-            commit,
+            commit: command.commit.trim().to_string(),
             created_at: OffsetDateTime::now_utc(),
         };
+        // The check is evidence about a commit; the domain bounds each field (the log is a
+        // whole CI output) so one run cannot store an unbounded blob against the request.
+        check.validate().map_err(ServiceError::Validation)?;
         self.repository.insert_check(&check).await?;
         Ok(check)
     }
@@ -577,32 +427,19 @@ impl GitMergeRequestService {
         patch: String,
     ) -> Result<GitMergeRequestDiffDAO, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
-        if patch.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "diff patch is required".to_string(),
-            ));
-        }
-        let base_commit = base_commit.trim().to_string();
-        let head_commit = head_commit.trim().to_string();
-        if base_commit.is_empty() || head_commit.is_empty() {
-            return Err(ServiceError::Validation(
-                "base and head commits are required".to_string(),
-            ));
-        }
+        self.ensure_open(&merge_request)?;
         let diff = GitMergeRequestDiffDAO {
             id: Uuid::now_v7(),
             project_id,
             merge_request_id: id,
-            base_commit,
-            head_commit,
+            base_commit: base_commit.trim().to_string(),
+            head_commit: head_commit.trim().to_string(),
             patch,
             created_at: OffsetDateTime::now_utc(),
         };
+        diff.validate().map_err(ServiceError::Validation)?;
+        // Replaces the diff of the previous head: the table holds the review object, and
+        // every reader (`latest_diff`, `detail`) asks for the current one.
         self.repository.save_diff(&diff).await?;
         Ok(diff)
     }
@@ -639,17 +476,7 @@ impl GitMergeRequestService {
         command: CreateGitReviewThread,
     ) -> Result<GitReviewThread, ServiceError> {
         let merge_request = self.get(project_id, id).await?;
-        if merge_request.status != GitMergeRequestStatus::Open {
-            return Err(ServiceError::Validation(
-                "merge request is not open".to_string(),
-            ));
-        }
-        let body = command.body.trim().to_string();
-        if body.is_empty() {
-            return Err(ServiceError::Validation(
-                "review comment body is required".to_string(),
-            ));
-        }
+        self.ensure_open(&merge_request)?;
         let now = OffsetDateTime::now_utc();
         let thread = GitReviewThreadDAO {
             id: Uuid::now_v7(),
@@ -674,7 +501,7 @@ impl GitMergeRequestService {
             thread_id: thread.id,
             author_kind: thread.author_kind.clone(),
             author_id,
-            body,
+            body: command.body.trim().to_string(),
             created_at: now,
         };
         comment.validate().map_err(ServiceError::Validation)?;
@@ -736,6 +563,15 @@ impl GitMergeRequestService {
             return Err(ServiceError::Validation(
                 "resolution is required".to_string(),
             ));
+        }
+        // A resolution is evidence text like a comment body, and the domain bounds it; this
+        // write builds no DAO, so the bound is checked here.
+        if resolution.len() > foundry_domain::MAX_REVIEW_RESOLUTION {
+            return Err(ServiceError::Validation(format!(
+                "resolution is {} bytes, the limit is {}",
+                resolution.len(),
+                foundry_domain::MAX_REVIEW_RESOLUTION
+            )));
         }
         if !self
             .repository

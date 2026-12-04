@@ -101,22 +101,20 @@ impl Tool for GitMergeRequestTool {
                 let task_id = context.task_id.as_deref().ok_or_else(|| {
                     ToolError::InvalidArguments("missing task context".to_string())
                 })?;
-                let list = self
+                let task_id = Uuid::parse_str(task_id).map_err(|_| {
+                    ToolError::InvalidArguments(format!("task context {task_id} is not a uuid"))
+                })?;
+                let request = self
                     .client
-                    .list_git_merge_requests()
+                    .find_git_merge_request_for_task(task_id)
                     .await
-                    .map_err(|error| ToolError::Failed(error.to_string()))?;
-                let request = list
+                    .map_err(|error| ToolError::Failed(error.to_string()))?
                     .as_array()
-                    .and_then(|requests| {
-                        requests.iter().find(|request| {
-                            request.get("task_id").and_then(Value::as_str) == Some(task_id)
-                        })
-                    })
+                    .and_then(|requests| requests.first().cloned())
                     .ok_or_else(|| {
                         ToolError::Failed(format!("task {task_id} has no git merge request"))
                     })?;
-                return pretty(request.clone());
+                return pretty(request);
             }
             "list" => self.client.list_git_merge_requests().await,
             "update_head" => {

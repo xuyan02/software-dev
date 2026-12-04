@@ -7092,6 +7092,8 @@ mod git_merge_request_web_tests {
             approved_by: None,
             approved_at: None,
             merge_commit: None,
+            merged_by: None,
+            merged_at: None,
             delivery_url: None,
         };
         let thread = GitReviewThread {

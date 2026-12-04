@@ -853,6 +853,8 @@ mod delivery_tests {
             approved_by: Some(Uuid::now_v7()),
             approved_at: Some(now),
             merge_commit: None,
+            merged_by: None,
+            merged_at: None,
             delivery_url: None,
         };
         let delivery = GitDeliveryService::new(root.path().to_path_buf(), None, None);
