@@ -304,107 +304,28 @@ fi
 # Image smoke test
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_SMOKE" -eq 0 ]]; then
+    CAPSULE_DIR="$(cd "$(dirname "$0")" && pwd)"
     if ! podman image exists "$IMAGE" >/dev/null 2>&1; then
         echo "==> skipping smoke test: image $IMAGE is missing"
-    elif ! command -v curl >/dev/null 2>&1; then
-        echo "==> skipping smoke test: curl not found"
-    elif ! command -v python3 >/dev/null 2>&1; then
-        echo "==> skipping smoke test: python3 not found"
+    elif ! command -v cargo >/dev/null 2>&1; then
+        echo "==> skipping smoke test: cargo not found (the smoke test runs \`linuxcapsule demo\`)"
     else
-        PORT="$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
-        NAME="linux-capsule-smoke-$$"
-        echo "==> smoke test on 127.0.0.1:$PORT"
-        # Same limits as `build_create_args` (`src/lib.rs`: --pids-limit 512,
-        # --memory 8192m, --cpus 2). Without them this smoke test passed on a
-        # host whose rootless systemd had not delegated the cpu/memory/pids
-        # controllers, and the first real capsule failed at `podman start` -
-        # the install script is the step that is supposed to prove the
-        # documented prerequisite.
-        CID="$(podman run -d --rm --name "$NAME" \
-            --network "$NETWORK" \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --pids-limit 512 \
-            --memory 8192m \
-            --cpus 2 \
-            --tmpfs /tmp:rw,size=64m \
-            --tmpfs /run:rw,size=64m \
-            -e LINUX_CAPSULE_MODE=desktop \
-            -e LINUX_CAPSULE_TOKEN=smoke \
-            -p "127.0.0.1:${PORT}:8099" \
-            "$IMAGE" xterm -geometry 80x24)"
-        SMOKE_CONTAINERS+=("$CID")
-        READY=0
-        for _ in $(seq 1 100); do
-            if curl -fsS -H 'Authorization: Bearer smoke' \
-                "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-                READY=1
-                break
+        # The smoke test runs the library's own `create` path with the tag that was just
+        # built. A container command written here would be a second copy of
+        # `build_create_args`, and a copy is what previously let the smoke test pass while
+        # real capsules failed: the cgroup limits had been hand-copied, the `/tmp` shape and
+        # the host gateway had not.
+        for smoke_mode in desktop headless; do
+            echo "==> smoke test: linuxcapsule demo --mode $smoke_mode (image $IMAGE)"
+            if ! (
+                cd "$CAPSULE_DIR" &&
+                    cargo run --quiet --bin linuxcapsule -- demo \
+                        --mode "$smoke_mode" --image "$IMAGE" --network "$NETWORK"
+            ); then
+                echo "    $smoke_mode demo failed: the image built above is not usable" >&2
+                exit 1
             fi
-            sleep 0.1
         done
-        if [[ "$READY" -eq 1 ]]; then
-            echo "    sidecar health OK"
-        else
-            echo "    sidecar did not become healthy; logs:" >&2
-            podman logs "$CID" >&2 || true
-            podman rm -f "$CID" >/dev/null 2>&1 || true
-            exit 1
-        fi
-        podman rm -f "$CID" >/dev/null 2>&1 || true
-
-        echo "==> headless smoke test"
-        NAME_HEADLESS="${NAME}-headless"
-        CID_HEADLESS="$(podman run -d --rm --name "$NAME_HEADLESS" \
-            --network "$NETWORK" \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --pids-limit 512 \
-            --memory 8192m \
-            --cpus 2 \
-            --tmpfs /tmp:rw,size=64m \
-            --tmpfs /run:rw,size=64m \
-            -e LINUX_CAPSULE_MODE=headless \
-            "$IMAGE" sleep infinity)"
-        SMOKE_CONTAINERS+=("$CID_HEADLESS")
-        HEADLESS_READY=0
-        for _ in $(seq 1 50); do
-            if podman exec "$CID_HEADLESS" sh -c 'echo capsule > /tmp/inside.txt' \
-                >/dev/null 2>&1; then
-                HEADLESS_READY=1
-                break
-            fi
-            sleep 0.1
-        done
-        if [[ "$HEADLESS_READY" -ne 1 ]]; then
-            echo "    headless exec failed; logs:" >&2
-            podman logs "$CID_HEADLESS" >&2 || true
-            podman rm -f "$CID_HEADLESS" >/dev/null 2>&1 || true
-            exit 1
-        fi
-        podman cp "$CID_HEADLESS:/tmp/inside.txt" "$TMP_DIR/inside.txt"
-        if ! grep -q capsule "$TMP_DIR/inside.txt"; then
-            echo "    headless download returned unexpected contents" >&2
-            podman rm -f "$CID_HEADLESS" >/dev/null 2>&1 || true
-            exit 1
-        fi
-        echo "hello from host" >"$TMP_DIR/upload.txt"
-        podman cp "$TMP_DIR/upload.txt" "$CID_HEADLESS:/tmp/upload.txt"
-        podman exec "$CID_HEADLESS" cat /tmp/upload.txt >"$TMP_DIR/downloaded.txt"
-        if ! grep -q "hello from host" "$TMP_DIR/downloaded.txt"; then
-            echo "    headless upload returned unexpected contents" >&2
-            podman rm -f "$CID_HEADLESS" >/dev/null 2>&1 || true
-            exit 1
-        fi
-        echo "    headless exec + upload/download OK"
-        podman rm -f "$CID_HEADLESS" >/dev/null 2>&1 || true
     fi
 fi
 

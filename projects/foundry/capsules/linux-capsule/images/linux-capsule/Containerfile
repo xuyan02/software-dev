@@ -4,6 +4,14 @@ ARG BASE_IMAGE=docker.io/library/debian:bookworm-slim
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# Compile the dependency tree on a layer that only depends on the manifests: the placeholder
+# sources below are not the sidecar, so editing `src/` reuses the compiled dependencies
+# instead of rebuilding tokio/axum/reqwest/x11rb along with it.
+RUN mkdir -p src/bin \
+    && : > src/lib.rs \
+    && printf 'fn main() {}\n' > src/bin/sidecar.rs \
+    && cargo build --release --bin linux-capsule-sidecar \
+    && rm -rf src
 COPY src ./src
 RUN cargo build --release --bin linux-capsule-sidecar
 

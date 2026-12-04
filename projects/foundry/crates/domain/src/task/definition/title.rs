@@ -121,32 +121,35 @@ impl TitleTemplate {
             if counts.contains_key(workflow.as_str()) {
                 continue;
             }
+            // The children this mutation created are not in the table yet, so the table is
+            // asked only about the rest and the created ones are added on top.
+            //
+            // Only the created ones are counted here, never the stored snapshot: the
+            // snapshot was read before the events this run is applying, and its answer is
+            // not the table's - a child that was persisted (or changed state) in between
+            // would be counted twice or with its previous state.
+            let created: Vec<Uuid> = ctx
+                .created_children
+                .iter()
+                .filter(|child| child.workflow.as_str() == workflow)
+                .map(|child| child.task_id)
+                .collect();
             let count = if let Some(conn) = conn.as_deref_mut() {
-                let stored: Vec<Uuid> = sqlx::query_scalar(
-                    "select id from tasks where parent_id = $1 and workflow = $2",
+                let stored: i64 = sqlx::query_scalar(
+                    "select count(*) from tasks where parent_id = $1 and workflow = $2 \
+                     and not (id = any($3))",
                 )
                 .bind(ctx.task_id)
                 .bind(workflow)
-                .fetch_all(&mut *conn)
+                .bind(&created)
+                .fetch_one(&mut *conn)
                 .await
                 .map_err(|error| TaskError::Workflow(error.to_string()))?;
                 // Titles are rendered for the children one stage creates, and those rows
                 // are not in the table yet (`create_child` only adds them to the
                 // aggregate). Counting rows alone gave two children of one stage the same
                 // number, so `count_children('x') + 1` did not count.
-                //
-                // Only the created ones are added back, never the stored snapshot: the
-                // snapshot was read before the events this run is applying, and its answer is
-                // not the table's - a child that was persisted (or changed state) in between
-                // would be counted twice or with its previous state.
-                let mut ids: std::collections::BTreeSet<Uuid> = stored.into_iter().collect();
-                ids.extend(
-                    ctx.created_children
-                        .iter()
-                        .filter(|child| child.workflow.as_str() == workflow)
-                        .map(|child| child.task_id),
-                );
-                ids.len() as i64
+                stored + created.len() as i64
             } else {
                 ctx.stored_children
                     .iter()

@@ -141,7 +141,7 @@ impl AgentSupervisor {
             let _ = self.store.agent_process_stopped(*id).await;
         }
         tracing::info!(count = pids.len(), "agentd processes stopped");
-        cleanup_agent_containers();
+        cleanup_agent_containers().await;
     }
 
     /// Kill `foundry-agentd` processes recorded by an earlier control-plane
@@ -187,7 +187,7 @@ impl AgentSupervisor {
                 .agent_process_stopped(process.agent_definition_id)
                 .await;
         }
-        cleanup_agent_containers();
+        cleanup_agent_containers().await;
     }
 
     /// Start every enabled definition. Called once at control-plane startup.
@@ -506,11 +506,35 @@ where
         };
         // Write every chunk and flush it immediately. The log viewer reads the
         // file from disk, so buffering here would delay live logs.
+        let mut written: u64 = 0;
         let mut buffer = vec![0u8; 8192];
         loop {
             match reader.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(read) => {
+                    // The bound has to be applied where the file grows: checking it only in
+                    // `start()` capped the leftover of a previous run, so a long-lived
+                    // `dispatcher` filled the host disk with one file and then blocked the
+                    // child on a full pipe once its log could not be written any more.
+                    if written >= MAX_AGENT_LOG_BYTES {
+                        match rotate_open(&path).await {
+                            Ok(rotated) => {
+                                file = rotated;
+                                written = 0;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %error,
+                                    "agent log rotation failed"
+                                );
+                                // Keep draining so the child never blocks on a full buffer;
+                                // the log of this run stops at the bound.
+                                let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+                                break;
+                            }
+                        }
+                    }
                     if let Err(error) = file.write_all(&buffer[..read]).await {
                         tracing::warn!(path = %path.display(), error = %error, "agent log capture failed");
                         break;
@@ -519,6 +543,7 @@ where
                         tracing::warn!(path = %path.display(), error = %error, "agent log flush failed");
                         break;
                     }
+                    written += read as u64;
                 }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), error = %error, "agent log capture failed");
@@ -527,6 +552,19 @@ where
             }
         }
     });
+}
+
+/// Move the current log aside and open a fresh one. Used when a run reaches
+/// [`MAX_AGENT_LOG_BYTES`]: the previous content stays as `<name>.log.1`, which the log viewer
+/// reads as one file (`AgentLogFiles::tail`).
+async fn rotate_open(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let rotated = path.with_extension("log.1");
+    tokio::fs::rename(path, &rotated).await?;
+    tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
 }
 
 /// Deterministic roles need a shell or Foundry tools, not a model. They must
@@ -620,27 +658,40 @@ fn kill_force(pid: i32) {
 /// Best-effort removal of agent and service capsules left by a terminated
 /// agentd. Normal shutdown removes them through Rust Drop; this covers the
 /// SIGKILL/crash path.
-fn cleanup_agent_containers() {
-    let output = std::process::Command::new("podman")
+///
+/// Runs from async shutdown/reap paths, so it awaits the children instead of parking a tokio
+/// worker on `podman`: `podman ps` talks to the podman service and `podman rm -f` waits for
+/// the container's processes to exit, which is seconds per container.
+async fn cleanup_agent_containers() {
+    let output = tokio::process::Command::new("podman")
         .args(["ps", "-aq", "--filter", "label=foundry.agent_id"])
-        .output();
+        .output()
+        .await;
     let Ok(output) = output else {
         return;
     };
     if !output.status.success() {
         return;
     }
-    for id in String::from_utf8_lossy(&output.stdout)
+    let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+    let ids: Vec<&str> = listing
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-    {
-        let _ = std::process::Command::new("podman")
-            .args(["rm", "-f", id])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        .collect();
+    if ids.is_empty() {
+        return;
     }
+    // One `podman rm -f` for all of them: per-container invocations made the cleanup of a
+    // host with many leftovers a serial fork/exec per capsule.
+    let _ = tokio::process::Command::new("podman")
+        .arg("rm")
+        .arg("-f")
+        .args(&ids)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 #[cfg(test)]

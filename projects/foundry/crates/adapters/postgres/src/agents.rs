@@ -999,6 +999,25 @@ impl PostgresStore {
     }
 }
 
+/// Read a `jsonb` column that holds a list of strings, reporting a broken row instead of
+/// failing the whole query.
+fn string_list_column(agent_id: Uuid, column: &str, value: serde_json::Value) -> Vec<String> {
+    // `0082_value_shape_constraints.sql` keeps new writes to a JSON array, so only rows that
+    // predate it can be broken.
+    match serde_json::from_value(value) {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                column,
+                %error,
+                "agent definition column is not a list of strings"
+            );
+            Vec::new()
+        }
+    }
+}
+
 fn definition_from_row(row: DefinitionRow) -> Result<AgentDefinition, RepoError> {
     let (
         id,
@@ -1018,10 +1037,13 @@ fn definition_from_row(row: DefinitionRow) -> Result<AgentDefinition, RepoError>
         created_at,
         updated_at,
     ) = row;
-    let tools: Vec<String> =
-        serde_json::from_value(tools).map_err(|error| RepoError::Backend(error.to_string()))?;
-    let skills: Vec<String> =
-        serde_json::from_value(skills).map_err(|error| RepoError::Backend(error.to_string()))?;
+    // A row whose `tools`/`skills` is not a list of strings is repaired by the next
+    // `reconcile_platform_agent_definitions` (which writes the template's list back), so it is
+    // reported and read as an empty list here. Failing the whole conversion used to take every
+    // caller with it - the agents list, the per-project dispatcher provisioning and the
+    // reconcile loop all read through this function - because of one row.
+    let tools = string_list_column(id, "tools", tools);
+    let skills = string_list_column(id, "skills", skills);
     Ok(AgentDefinition {
         id,
         name,

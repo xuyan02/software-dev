@@ -165,8 +165,7 @@ impl PostgresStore {
     /// builtin whose body changed in the binary is published as a new version;
     /// tasks that pinned the older version keep it.
     pub async fn seed_builtin_workflows(&self) -> Result<(), RepoError> {
-        let workflows = foundry_domain::builtin_workflows();
-        for workflow in &workflows {
+        for workflow in foundry_domain::builtin_workflows() {
             let id = workflow.id();
             let title = foundry_domain::builtin_title(id).unwrap_or(id);
             sqlx::query(

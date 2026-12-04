@@ -584,14 +584,18 @@ async fn reconcile_iterations(
         else {
             continue;
         };
-        let pooled = match issues.list(project.id, IssueFilter::default()).await {
+        // Only pooled Issues can answer this question, so only they are read: the filter is
+        // what keeps this reconcile - which runs per project on start, on every issue change
+        // and every 30s - from reading the project's whole Issue history to compute a set of
+        // at most seven pool names.
+        let pooled_filter = IssueFilter {
+            status: Some(foundry_domain::IssueStatus::Pooled),
+            ..IssueFilter::default()
+        };
+        let pooled = match issues.list(project.id, pooled_filter).await {
             Ok(issues) => issues
                 .into_iter()
-                .filter_map(|issue| {
-                    (issue.status.as_str() == "pooled")
-                        .then(|| issue.pool.map(|pool| pool.as_str()))
-                        .flatten()
-                })
+                .filter_map(|issue| issue.pool.map(|pool| pool.as_str()))
                 .collect::<std::collections::BTreeSet<_>>(),
             Err(error) => {
                 tracing::warn!(project_id = %project.id, %error, "cannot list pooled Issues");

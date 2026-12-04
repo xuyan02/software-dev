@@ -13,6 +13,7 @@ use crate::{
 ///
 /// The interpreter is trusted code: a definition can only produce the effects
 /// exposed by [`WorkflowContext`], never arbitrary I/O or state mutation.
+#[derive(Debug, Clone)]
 pub struct DefinitionWorkflow {
     id: String,
     body: WorkflowBody,

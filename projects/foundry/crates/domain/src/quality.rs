@@ -14,89 +14,78 @@ use uuid::Uuid;
 pub const MAX_STORED_LEVEL: u8 = 4;
 pub const QUALITY_REVIEWERS: u8 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QualityStage {
-    Requirement,
-    Interaction,
-    Visual,
-    Architecture,
-    Detail,
-    Code,
-    Product,
+/// Every stored level must be guarded by a reviewer of its own: reaching the highest
+/// stored level has to require all of them. A level with nobody to block it would let a
+/// project climb without a review round.
+const _: () = assert!(MAX_STORED_LEVEL + 1 >= QUALITY_REVIEWERS);
+
+/// One stage dimension: the enum variant, its stored name (also the database column and
+/// the `project_quality` field) and where its level lives.
+///
+/// Everything that has to agree about a stage - the variant list, `as_str`, `parse`, the
+/// `ProjectQuality` fields and their accessors - is derived from this one list, so adding
+/// or renaming a stage cannot leave one of them behind.
+macro_rules! quality_stages {
+    ($($variant:ident => $name:literal : $field:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum QualityStage {
+            $($variant,)+
+        }
+
+        impl QualityStage {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|stage| stage.as_str() == value)
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct ProjectQuality {
+            $(pub $field: u8,)+
+        }
+
+        impl ProjectQuality {
+            pub fn level(&self, stage: QualityStage) -> u8 {
+                match stage {
+                    $(QualityStage::$variant => self.$field,)+
+                }
+            }
+
+            pub fn level_mut(&mut self, stage: QualityStage) -> &mut u8 {
+                match stage {
+                    $(QualityStage::$variant => &mut self.$field,)+
+                }
+            }
+        }
+    };
+}
+
+quality_stages! {
+    Requirement => "requirement" : requirement,
+    Interaction => "interaction" : interaction,
+    Visual => "visual" : visual,
+    Architecture => "architecture" : architecture,
+    Detail => "detail" : detail,
+    Code => "code" : code,
+    Product => "product" : product,
 }
 
 impl QualityStage {
-    pub const ALL: [Self; 7] = [
-        Self::Requirement,
-        Self::Interaction,
-        Self::Visual,
-        Self::Architecture,
-        Self::Detail,
-        Self::Code,
-        Self::Product,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Requirement => "requirement",
-            Self::Interaction => "interaction",
-            Self::Visual => "visual",
-            Self::Architecture => "architecture",
-            Self::Detail => "detail",
-            Self::Code => "code",
-            Self::Product => "product",
-        }
-    }
-
+    /// The `project_quality` column holding this stage's level.
     pub const fn column(self) -> &'static str {
         self.as_str()
     }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|stage| stage.as_str() == value)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectQuality {
-    pub requirement: u8,
-    pub interaction: u8,
-    pub visual: u8,
-    pub architecture: u8,
-    pub detail: u8,
-    pub code: u8,
-    pub product: u8,
 }
 
 impl ProjectQuality {
-    pub fn level(&self, stage: QualityStage) -> u8 {
-        match stage {
-            QualityStage::Requirement => self.requirement,
-            QualityStage::Interaction => self.interaction,
-            QualityStage::Visual => self.visual,
-            QualityStage::Architecture => self.architecture,
-            QualityStage::Detail => self.detail,
-            QualityStage::Code => self.code,
-            QualityStage::Product => self.product,
-        }
-    }
-
-    pub fn level_mut(&mut self, stage: QualityStage) -> &mut u8 {
-        match stage {
-            QualityStage::Requirement => &mut self.requirement,
-            QualityStage::Interaction => &mut self.interaction,
-            QualityStage::Visual => &mut self.visual,
-            QualityStage::Architecture => &mut self.architecture,
-            QualityStage::Detail => &mut self.detail,
-            QualityStage::Code => &mut self.code,
-            QualityStage::Product => &mut self.product,
-        }
-    }
-
     /// Set a level exactly. Callers decide whether a drop is allowed.
     pub fn set_level(&mut self, stage: QualityStage, level: u8) -> Result<(), String> {
         if level > MAX_STORED_LEVEL {

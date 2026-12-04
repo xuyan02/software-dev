@@ -1827,6 +1827,188 @@ impl Object {
         }
     }
 
+    /// Visit every hash this object refers to without copying any of it.
+    ///
+    /// `for_each_reference_mut` walks the same table with `&mut`: reading the references of a
+    /// `DocumentImage` there would copy its whole payload, and `gc`/`remove_objects` call this
+    /// once per object in the graph.
+    pub fn for_each_reference(&self, mut f: impl FnMut(&ObjectHash)) {
+        let f = &mut f;
+        match self {
+            Self::TechnicalRoot(value) => {
+                opt_ref_read(f, &value.file);
+                opt_ref_read(f, &value.directory);
+                opt_ref_read(f, &value.namespace);
+                opt_ref_read(f, &value.system);
+            }
+            Self::RequirementRoot(value) => {
+                opt_ref_read(f, &value.user);
+                opt_ref_read(f, &value.story);
+                opt_ref_read(f, &value.system);
+            }
+            Self::ConceptDirectory(value) => {
+                opt_ref_read(f, &value.directories);
+                opt_ref_read(f, &value.concepts);
+            }
+            Self::TechnicalSystem(value) => {
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.modules);
+                opt_ref_read(f, &value.layers);
+                opt_ref_read(f, &value.constants);
+                opt_ref_read(f, &value.variables);
+                opt_ref_read(f, &value.position);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalModule(value) => {
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.constants);
+                opt_ref_read(f, &value.variables);
+                opt_ref_read(f, &value.position);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::Root(value) => {
+                f(&value.technical);
+                f(&value.requirement);
+                f(&value.concept);
+                // `root.interaction` is written by `ensure_interaction_root` and
+                // readable through `arche set`/`object_attributes`; leaving it
+                // out made `arche remove interaction --recursive` delete the
+                // whole interaction space while the root kept pointing at the
+                // deleted hash, and hid those objects from the gc walk.
+                f(&value.interaction);
+            }
+            Self::ObjectList(value) => list_read(f, &value.items),
+            Self::DocumentList(value) => list_read(f, &value.items),
+            Self::DocumentParagraphList(value) => list_read(f, &value.items),
+            Self::DocumentTopic(value) => f(&value.body),
+            Self::Concept(_) => {}
+            Self::RequirementUser(_) => {}
+            Self::RequirementStory(value) => {
+                opt_ref_read(f, &value.narrative);
+            }
+            Self::RequirementSystem(value) => {
+                opt_ref_read(f, &value.modules);
+                opt_ref_read(f, &value.app_form);
+                opt_ref_read(f, &value.position);
+            }
+            Self::RequirementModule(value) => {
+                opt_ref_read(f, &value.functions);
+                opt_ref_read(f, &value.position);
+            }
+            Self::RequirementFunction(value) => {
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalDirectory(value) => {
+                opt_ref_read(f, &value.children);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalFile(value) => {
+                opt_ref_read(f, &value.entities);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalLayer(value) => {
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalNamespace(value) => {
+                opt_ref_read(f, &value.children);
+                opt_ref_read(f, &value.entities);
+                opt_ref_read(f, &value.constants);
+                opt_ref_read(f, &value.variables);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalClass(value) => {
+                opt_ref_read(f, &value.method);
+                opt_ref_read(f, &value.types);
+                opt_ref_read(f, &value.parts);
+                opt_ref_read(f, &value.constants);
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.properties);
+                opt_ref_read(f, &value.position);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalStruct(value) => {
+                opt_ref_read(f, &value.method);
+                opt_ref_read(f, &value.types);
+                opt_ref_read(f, &value.constants);
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalEnum(value) => {
+                opt_ref_read(f, &value.values);
+                opt_ref_read(f, &value.position);
+            }
+            Self::TechnicalInterface(value) => {
+                opt_ref_read(f, &value.methods);
+                opt_ref_read(f, &value.position);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalMethod(value) => {
+                opt_ref_read(f, &value.position);
+                opt_ref_read(f, &value.arguments);
+                opt_ref_read(f, &value.return_value);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalFunction(value) => {
+                opt_ref_read(f, &value.position);
+                opt_ref_read(f, &value.arguments);
+                opt_ref_read(f, &value.return_value);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalMixin(value) => {
+                opt_ref_read(f, &value.methods);
+                opt_ref_read(f, &value.types);
+                opt_ref_read(f, &value.position);
+                topic_reads(f, &value.usage);
+                topic_reads(f, &value.design_points);
+            }
+            Self::TechnicalPart(value) => {
+                opt_ref_read(f, &value.members);
+                opt_ref_read(f, &value.methods);
+                opt_ref_read(f, &value.types);
+            }
+            Self::TechnicalVariable(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalConstant(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalMember(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalProperty(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalEnumValue(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalArgument(value) => opt_ref_read(f, &value.position),
+            Self::TechnicalReturnValue(value) => opt_ref_read(f, &value.position),
+            Self::ProjectRoot(value) => opt_ref_read(f, &value.document),
+            Self::ProjectDocument(value) => opt_ref_read(f, &value.document),
+            Self::InteractionRoot(value) => {
+                opt_ref_read(f, &value.system);
+                opt_ref_read(f, &value.flow);
+            }
+            Self::InteractionSystemRoot(value) => list_read(f, &value.systems),
+            Self::InteractionFlowRoot(value) => {
+                list_read(f, &value.directories);
+                list_read(f, &value.flows);
+            }
+            Self::InteractionFlowDirectory(value) => {
+                list_read(f, &value.directories);
+                list_read(f, &value.flows);
+            }
+            Self::InteractionSystem(value) => list_read(f, &value.top_level),
+            Self::InteractionElement(value) => {
+                list_read(f, &value.common.children);
+                topic_reads(f, &value.common.ui_mockups);
+            }
+            Self::InteractionFlow(value) => list_read(f, &value.elements),
+            Self::DocumentText(_)
+            | Self::DocumentCode(_)
+            | Self::DocumentMermaid(_)
+            | Self::DocumentHtml(_)
+            | Self::DocumentImage(_) => {}
+        }
+    }
+
     pub fn replace_reference(&mut self, old: ObjectHash, new: ObjectHash) -> bool {
         let mut changed = false;
         self.for_each_reference_mut(|value| {
@@ -1894,8 +2076,7 @@ impl Object {
 
     pub fn references(&self) -> Vec<ObjectHash> {
         let mut references = Vec::new();
-        let mut copy = self.clone();
-        copy.for_each_reference_mut(|value| references.push(*value));
+        self.for_each_reference(|value| references.push(*value));
         references
     }
 
@@ -1950,6 +2131,26 @@ impl Object {
             Self::InteractionElement(value) => value.common.name,
             Self::InteractionFlow(value) => value.name,
             Self::InteractionFlowDirectory(value) => value.name,
+        }
+    }
+}
+
+fn opt_ref_read(f: &mut impl FnMut(&ObjectHash), field: &ObjectHash) {
+    if !field.is_zero() {
+        f(field);
+    }
+}
+
+fn list_read(f: &mut impl FnMut(&ObjectHash), items: &[ObjectHash]) {
+    for value in items {
+        f(value);
+    }
+}
+
+fn topic_reads(f: &mut impl FnMut(&ObjectHash), topics: &TopicList) {
+    for topic in &topics.items {
+        if let Some(image) = &topic.image {
+            f(image);
         }
     }
 }

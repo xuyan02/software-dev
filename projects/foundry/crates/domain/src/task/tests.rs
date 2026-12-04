@@ -33,8 +33,9 @@ fn apply(
 
 fn builtin(id: &str) -> DefinitionWorkflow {
     builtin_workflows()
-        .into_iter()
+        .iter()
         .find(|workflow| workflow.id() == id)
+        .cloned()
         .unwrap_or_else(|| panic!("missing builtin workflow {id}"))
 }
 
@@ -502,7 +503,7 @@ fn builtin_definitions_parse_validate_and_round_trip() {
     );
 
     let is_known = |id: &str| ids.contains(&id);
-    for workflow in &workflows {
+    for workflow in workflows {
         let body = workflow.body_ref();
         let validation = validate(body, &is_known);
         assert!(

@@ -2232,16 +2232,23 @@ async fn child_count(
     workflow: &str,
     filter: ChildFilter,
 ) -> Result<i64, RuntimeError> {
-    let stored: Vec<Uuid> = match context.conn.as_deref_mut() {
+    // The children this mutation created are not in the table yet, so the table is asked
+    // only about the rest and the created ones are added on top.
+    let created = created_children_matching(context.created_children.as_slice(), workflow, filter);
+    let stored: i64 = match context.conn.as_deref_mut() {
         Some(conn) => {
+            // A count, not the id list: the answer is a number, and the caller has no use
+            // for the rows that produce it.
             let query = format!(
-                "select id from tasks where parent_id = $1 and workflow = $2{}",
+                "select count(*) from tasks where parent_id = $1 and workflow = $2{} \
+                 and not (id = any($3))",
                 filter.state_clause()
             );
-            sqlx::query_scalar(&query)
+            sqlx::query_scalar::<_, i64>(&query)
                 .bind(context.task_id)
                 .bind(workflow)
-                .fetch_all(&mut *conn)
+                .bind(&created)
+                .fetch_one(&mut *conn)
                 .await
                 .map_err(|error| RuntimeError::Internal(error.to_string()))?
         }
@@ -2252,38 +2259,27 @@ async fn child_count(
             .stored_children
             .iter()
             .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
-            .map(|child| child.task_id)
-            .collect(),
+            .filter(|child| !created.contains(&child.task_id))
+            .count() as i64,
     };
-    Ok(counted_children(
-        stored,
-        context.created_children.as_slice(),
-        workflow,
-        filter,
-    ))
+    Ok(stored + created.len() as i64)
 }
 
-/// The number of distinct children `stored` and the created ones cover, counting each id once.
+/// The ids of the children this mutation created that `workflow` and `filter` accept.
 ///
-/// `stored` is what answered for the children that are not this mutation's, already narrowed by
-/// `workflow` and `filter`: the `tasks` rows with a connection, the snapshot without. `created`
-/// are the children no table holds yet, so they are narrowed here. Only the second half may
-/// come from the aggregate: a stored child's state in the snapshot is older than the row the
-/// same transaction can read, so counting it here would count it by a state it no longer has.
-fn counted_children(
-    stored: impl IntoIterator<Item = Uuid>,
+/// These are the children no table holds yet, so they are narrowed here; a stored child's
+/// state in the snapshot is older than the row the same transaction can read, so it is never
+/// counted from the aggregate.
+fn created_children_matching(
     created: &[ChildState],
     workflow: &str,
     filter: ChildFilter,
-) -> i64 {
-    let mut ids: BTreeSet<Uuid> = stored.into_iter().collect();
-    ids.extend(
-        created
-            .iter()
-            .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
-            .map(|child| child.task_id),
-    );
-    ids.len() as i64
+) -> Vec<Uuid> {
+    created
+        .iter()
+        .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
+        .map(|child| child.task_id)
+        .collect()
 }
 
 fn event_value(path: &str, context: &RuntimeContext<'_>) -> Result<Value, RuntimeError> {
@@ -2386,7 +2382,7 @@ fn values_equal(left: &Value, right: &Value) -> Result<bool, RuntimeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildFilter, counted_children};
+    use super::{ChildFilter, created_children_matching};
     use crate::{ChildState, TaskResult, TaskState, WorkflowId};
     use uuid::Uuid;
 
@@ -2400,10 +2396,7 @@ mod tests {
     }
 
     #[test]
-    fn a_count_adds_the_children_of_this_mutation_and_not_what_the_snapshot_says() {
-        // The child the stored answer already covers: the `tasks` table says it is running, and
-        // this is the id it answered with for the filters that select it.
-        let stored = child("group", TaskState::InProgress, None);
+    fn a_count_adds_only_the_children_this_mutation_created() {
         // What this mutation created so far: two running children, one failed, and one of a
         // workflow the count does not ask about.
         let created = [
@@ -2413,50 +2406,34 @@ mod tests {
             child("other", TaskState::Pending, None),
         ];
 
-        // The stored child plus the two created ones that are still running.
         assert_eq!(
-            counted_children([stored.task_id], &created, "group", ChildFilter::Active),
+            created_children_matching(&created, "group", ChildFilter::Active).len(),
+            2
+        );
+        assert_eq!(
+            created_children_matching(&created, "group", ChildFilter::All).len(),
             3
         );
-        // Everything the two halves hold, counted once per id.
         assert_eq!(
-            counted_children([stored.task_id], &created, "group", ChildFilter::All),
-            4
-        );
-        assert_eq!(
-            counted_children(
-                [stored.task_id, created[0].task_id],
-                &created,
-                "group",
-                ChildFilter::All
-            ),
-            4
-        );
-        // The stored child is running, so nothing answered for it here: only the created failed
-        // child counts.
-        assert_eq!(
-            counted_children(Vec::new(), &created, "group", ChildFilter::Failed),
+            created_children_matching(&created, "group", ChildFilter::Failed).len(),
             1
         );
         // A created child of another workflow is not part of this count.
         assert_eq!(
-            counted_children(Vec::new(), &created, "other", ChildFilter::All),
+            created_children_matching(&created, "other", ChildFilter::All).len(),
             1
         );
+        assert!(created_children_matching(&created, "group", ChildFilter::Abandoned).is_empty());
     }
 
     #[test]
     fn abandoned_children_are_counted_as_what_they_are() {
         let abandoned = child("group", TaskState::Completed, Some("abandoned"));
         let merged = child("group", TaskState::Completed, Some("merged"));
+        let abandoned_id = abandoned.task_id;
         assert_eq!(
-            counted_children(
-                Vec::new(),
-                &[abandoned, merged],
-                "group",
-                ChildFilter::Abandoned
-            ),
-            1
+            created_children_matching(&[abandoned, merged], "group", ChildFilter::Abandoned),
+            vec![abandoned_id]
         );
     }
 }

@@ -191,9 +191,24 @@ impl Cdp {
     pub(crate) async fn send(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+        // Reconnecting is network waiting that does not need the connection: the HTTP
+        // target lookup plus the WebSocket handshake are opened before the lock is taken, so
+        // the critical section covers one exchange instead of a whole call (a stalled page
+        // would otherwise make every queued caller pay for another handshake on top of its
+        // own timeout).
+        let opened = if self.socket.lock().await.is_none() {
+            Some(self.open_socket().await?)
+        } else {
+            None
+        };
         let mut socket = self.socket.lock().await;
         if socket.is_none() {
-            *socket = Some(self.open_socket().await?);
+            // A caller that queued behind this one may have connected in the meantime; its
+            // socket is as good as the one opened here.
+            *socket = Some(match opened {
+                Some(opened) => opened,
+                None => self.open_socket().await?,
+            });
         }
         // The socket stays locked for the whole exchange, so a timed out or
         // failed call drops it: a reply that arrives later would otherwise be

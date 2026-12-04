@@ -10,6 +10,13 @@ pub struct ScreenInfo {
     pub display: String,
 }
 
+/// Upper bound of a single `/health` attempt; `wait_ready` never lets one attempt outlast
+/// the budget it was given.
+const HEALTH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Floor of a single attempt, so a nearly expired budget still sends one request.
+const MIN_HEALTH_ATTEMPT: Duration = Duration::from_millis(1);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Clone)]
 pub struct SidecarClient {
     http: reqwest::Client,
@@ -30,27 +37,36 @@ impl SidecarClient {
         }
     }
 
+    /// Wait until the sidecar answers `/health`, for at most `timeout`.
+    ///
+    /// The caller's budget bounds each attempt as well as the whole loop: a request that
+    /// hangs on a forwarded port cannot spend the client-wide timeout and then report
+    /// `#timeout` as if the capsule had been given that long.
     pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let error = match self.health().await {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let attempt = remaining.min(HEALTH_ATTEMPT_TIMEOUT);
+            let error = match self.health(attempt.max(MIN_HEALTH_ATTEMPT)).await {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(Error::NotReady(format!(
                     "capsule did not answer /health within {timeout:?}: {error}"
                 )));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
         }
     }
 
-    async fn health(&self) -> Result<()> {
+    async fn health(&self, timeout: Duration) -> Result<()> {
         let response = self
             .http
             .get(format!("{}/health", self.base))
             .bearer_auth(&self.token)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|error| Error::Backend(error.to_string()))?;

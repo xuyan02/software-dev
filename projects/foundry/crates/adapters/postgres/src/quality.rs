@@ -169,8 +169,8 @@ impl PostgresStore {
                     id: row.get("id"),
                     project_id,
                     stage,
-                    old_level: row.get::<i16, _>("old_level") as u8,
-                    new_level: row.get::<i16, _>("new_level") as u8,
+                    old_level: stored_level(&row, "old_level")?,
+                    new_level: stored_level(&row, "new_level")?,
                     source: row.get("source"),
                     task_id: row.get("task_id"),
                     evidence: row.get("evidence"),
@@ -179,6 +179,18 @@ impl PostgresStore {
             })
             .collect()
     }
+}
+
+/// Read a stored level. The column is constrained to `0..=4` by
+/// `0082_value_shape_constraints.sql`; a value outside it is a broken row, not a level, so it
+/// is reported instead of being wrapped into `255` by a cast.
+fn stored_level(row: &sqlx::postgres::PgRow, column: &str) -> Result<u8, RepoError> {
+    let value: i16 = row.get(column);
+    u8::try_from(value).map_err(|_| {
+        RepoError::Backend(format!(
+            "project_quality_history.{column} = {value} is outside 0..={MAX_STORED_LEVEL}"
+        ))
+    })
 }
 
 #[async_trait::async_trait]

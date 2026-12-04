@@ -3,6 +3,7 @@ use super::interpreter::DefinitionWorkflow;
 use super::validate::validate;
 use crate::RoleKind;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 const PROJECT: &str = include_str!("../definitions/project.json");
 const EMPTY: &str = include_str!("../definitions/empty.json");
@@ -250,6 +251,11 @@ pub fn is_disabled_workflow(id: &str) -> bool {
 
 /// Every human identity declared by a builtin workflow role.
 pub fn human_identities() -> Vec<String> {
+    static IDENTITIES: OnceLock<Vec<String>> = OnceLock::new();
+    IDENTITIES.get_or_init(collect_human_identities).clone()
+}
+
+fn collect_human_identities() -> Vec<String> {
     let mut identities = BTreeSet::new();
     for workflow in builtin_workflows() {
         for role in &workflow.body_ref().roles {
@@ -270,10 +276,16 @@ pub fn builtin_title(id: &str) -> Option<&'static str> {
 
 /// Parse, validate and construct the platform workflows.
 ///
-/// The sources are embedded JSON owned by this crate; a parse or validation
-/// failure is a build-content error and panics at startup rather than silently
-/// running a partial catalog.
-pub fn builtin_workflows() -> Vec<DefinitionWorkflow> {
+/// The catalog is embedded JSON owned by this crate and cannot change at runtime, so it
+/// is parsed, validated and turned into ASTs once per process; callers share the result.
+/// A parse or validation failure is a build-content error and panics on the first call
+/// rather than silently running a partial catalog.
+pub fn builtin_workflows() -> &'static [DefinitionWorkflow] {
+    static CATALOG: OnceLock<Vec<DefinitionWorkflow>> = OnceLock::new();
+    CATALOG.get_or_init(build_catalog)
+}
+
+fn build_catalog() -> Vec<DefinitionWorkflow> {
     let bodies: Vec<(&str, WorkflowBody)> = SOURCES
         .iter()
         .map(|(id, _, source)| {

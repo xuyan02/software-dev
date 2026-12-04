@@ -299,7 +299,10 @@ impl TaskDAO {
             result: None,
             stage_variables: BTreeMap::new(),
             task_variables: BTreeMap::new(),
-            input: serde_json::Value::Null,
+            // The column is `jsonb not null default '{}'` and every consumer reads `input` as
+            // an object (`input["issue_id"]` and friends); a `null` here would both disagree
+            // with the column default and make those lookups miss silently.
+            input: serde_json::json!({}),
             created_at: now,
             updated_at: now,
             completed_at: None,

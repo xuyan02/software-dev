@@ -266,6 +266,11 @@ impl LinuxCapsuleSpec {
         self
     }
 
+    pub fn with_network(mut self, name: impl Into<String>) -> Self {
+        self.network.name = name.into();
+        self
+    }
+
     pub fn with_app(mut self, app: Vec<String>) -> Self {
         self.app = app;
         self
@@ -555,6 +560,12 @@ impl LinuxCapsule {
         // cloning Arche repositories or running builds there.
         tokio::fs::create_dir_all(session_dir.join("tmp")).await?;
 
+        write_private_file(
+            &session_dir.join(ENV_FILE),
+            &format!("LINUX_CAPSULE_TOKEN={token}\n"),
+        )
+        .await?;
+
         for file in &spec.files {
             let destination = session_dir.join(&file.path);
             if let Some(parent) = destination.parent() {
@@ -580,7 +591,6 @@ impl LinuxCapsule {
             let args = build_create_args(
                 &spec,
                 &name,
-                &token,
                 host_port,
                 &session_dir,
                 &id,
@@ -765,10 +775,12 @@ impl Drop for LinuxCapsule {
     }
 }
 
+/// Name of the 0600 file in the session directory that carries the sidecar token.
+const ENV_FILE: &str = "capsule.env";
+
 fn build_create_args(
     spec: &LinuxCapsuleSpec,
     name: &str,
-    token: &str,
     host_port: Option<u16>,
     session_dir: &Path,
     id: &str,
@@ -798,6 +810,13 @@ fn build_create_args(
         "/run:rw,size=64m".to_string(),
         "-e".to_string(),
         format!("LINUX_CAPSULE_MODE={}", spec.mode.as_str()),
+        // The entrypoint waits for the X socket with this budget, so the capsule cannot give
+        // up on its desktop before (or long after) the host stops waiting for it.
+        "-e".to_string(),
+        format!(
+            "LINUX_CAPSULE_STARTUP_TIMEOUT={}",
+            spec.startup_timeout.as_secs().max(1)
+        ),
     ];
 
     for (key, value) in &spec.labels {
@@ -810,8 +829,11 @@ fn build_create_args(
         args.push("DISPLAY=:99".to_string());
         args.push("-e".to_string());
         args.push(format!("LINUX_CAPSULE_SCREEN={}", spec.screen.xvfb_spec()));
-        args.push("-e".to_string());
-        args.push(format!("LINUX_CAPSULE_TOKEN={token}"));
+        // The sidecar token is the capsule's only credential, and `podman create`'s argv is
+        // world readable through `/proc/<pid>/cmdline`: it goes into a 0600 file that podman
+        // reads instead of onto the command line.
+        args.push("--env-file".to_string());
+        args.push(session_dir.join(ENV_FILE).to_string_lossy().into_owned());
         if let Some(port) = host_port {
             args.push("-p".to_string());
             args.push(format!("127.0.0.1:{port}:8099"));
@@ -863,6 +885,14 @@ fn build_create_args(
         args.extend(app);
     }
     args
+}
+
+/// Write a credential file only this user can read.
+async fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::write(path, content).await?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    Ok(())
 }
 
 async fn wait_running(podman: &podman::Podman, name: &str, timeout: Duration) -> Result<()> {
@@ -963,7 +993,6 @@ mod tests {
         let args = build_create_args(
             &spec,
             "linux-capsule-test",
-            "token",
             Some(1234),
             Path::new("/tmp/session"),
             "id",
@@ -991,7 +1020,6 @@ mod tests {
         let args = build_create_args(
             &spec,
             "linux-capsule-test",
-            "token",
             Some(1234),
             Path::new("/tmp/session"),
             "id",
@@ -1008,7 +1036,15 @@ mod tests {
         assert!(!joined.contains("/tmp:rw,size=64m"));
         assert!(joined.contains("127.0.0.1:1234:8099"));
         assert!(joined.contains("host.containers.internal:10.89.0.1"));
-        assert!(joined.contains("LINUX_CAPSULE_TOKEN=token"));
+        assert!(
+            joined.contains("--env-file /tmp/session/capsule.env"),
+            "{joined}"
+        );
+        assert!(!joined.contains("LINUX_CAPSULE_TOKEN="), "{joined}");
+        assert!(
+            joined.contains("LINUX_CAPSULE_STARTUP_TIMEOUT="),
+            "{joined}"
+        );
         assert_eq!(args.last().unwrap(), "xterm");
     }
 
@@ -1025,7 +1061,6 @@ mod tests {
         let args = build_create_args(
             &spec,
             "linux-capsule-test",
-            "token",
             None,
             Path::new("/tmp/session"),
             "id",
@@ -1044,7 +1079,6 @@ mod tests {
         let args = build_create_args(
             &spec,
             "linux-capsule-test",
-            "token",
             None,
             Path::new("/tmp/session"),
             "id",
@@ -1054,7 +1088,7 @@ mod tests {
         assert!(joined.contains("LINUX_CAPSULE_MODE=headless"));
         assert!(!joined.contains("DISPLAY="));
         assert!(!joined.contains("8099"));
-        assert!(!joined.contains("LINUX_CAPSULE_TOKEN="));
+        assert!(!joined.contains("--env-file"), "{joined}");
         assert_eq!(args.last().unwrap(), "infinity");
     }
 
@@ -1068,7 +1102,6 @@ mod tests {
         let args = build_create_args(
             &spec,
             "name",
-            "token",
             Some(1234),
             Path::new("/tmp/session"),
             "id",

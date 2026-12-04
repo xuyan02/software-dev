@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use linux_capsule::{Input, LinuxCapsule};
+use linux_capsule::{Input, LinuxCapsule, LinuxCapsuleMode, LinuxCapsuleSpec};
 use std::path::Path;
 use std::time::Instant;
 
@@ -17,12 +17,27 @@ enum Mode {
     Headless,
 }
 
+impl From<Mode> for LinuxCapsuleMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Desktop => Self::Desktop,
+            Mode::Headless => Self::Headless,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Create a capsule and exercise UI, exec and file transfer.
     Demo {
         #[arg(long, value_enum, default_value = "desktop")]
         mode: Mode,
+        /// Image to create the capsule from. Defaults to the library's default image.
+        #[arg(long)]
+        image: Option<String>,
+        /// Podman network the capsule joins. Defaults to the library's network name.
+        #[arg(long)]
+        network: Option<String>,
     },
 }
 
@@ -30,12 +45,23 @@ enum Command {
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::Demo { mode } => {
+        Command::Demo {
+            mode,
+            image,
+            network,
+        } => {
             let started = Instant::now();
-            let capsule = match mode {
-                Mode::Desktop => LinuxCapsule::desktop().await?,
-                Mode::Headless => LinuxCapsule::headless().await?,
-            };
+            // Go through `create` exactly as a caller does: the demo is what the install
+            // script runs as its smoke test, so it must not assemble a container command of
+            // its own.
+            let mut spec = LinuxCapsuleSpec::default().with_mode(mode.into());
+            if let Some(image) = image {
+                spec = spec.with_image(image);
+            }
+            if let Some(network) = network {
+                spec = spec.with_network(network);
+            }
+            let capsule = LinuxCapsule::create_with_spec(spec).await?;
             println!(
                 "created in {:.2} ms",
                 started.elapsed().as_secs_f64() * 1000.0
