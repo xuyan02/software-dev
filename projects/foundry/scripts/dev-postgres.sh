@@ -46,16 +46,19 @@ find_pg_bin() {
                     return 0
                 fi
             done
-            echo "warning: $DATA holds a PostgreSQL $want cluster and no $want binaries" >&2
-            echo "warning: set FOUNDRY_PG_PREFIX to a prefix that has PostgreSQL $want" >&2
+            # A cluster can only be read by the major version that initialised it, so
+            # "the newest binaries in the prefix" is the wrong answer here: it would start
+            # (or ask about) the cluster with an incompatible server. Refuse instead of
+            # silently falling back.
+            echo "error: $DATA holds a PostgreSQL $want cluster and $PREFIX has no $want binaries" >&2
+            echo "error: set FOUNDRY_PG_PREFIX to a prefix that has PostgreSQL $want" >&2
+            return 1
         fi
     fi
     printf '%s\n' "${versions[@]}" | sort -V | tail -n 1
 }
 
-# `|| true`: a prefix without any version directory makes the loop fail, which
-# must reach the explicit check below instead of aborting under `set -e`.
-PGBIN="$(find_pg_bin || true)"
+PGBIN="$(find_pg_bin)" || exit 1
 # Also accept a prefix that already points at the bin directory.
 if [ -z "$PGBIN" ] && [ -x "$PREFIX/bin/pg_ctl" ]; then
     PGBIN="$PREFIX/bin"

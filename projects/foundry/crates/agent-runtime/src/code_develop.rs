@@ -10,7 +10,7 @@ use crate::{AgentRunRequest, RunError, RunResult};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
     TransitionIndex,
 };
 use serde_json::{Value, json};
@@ -71,7 +71,7 @@ pub async fn run(
         task_id: Some(request.task_id.clone()),
         project_id: request.project_id.clone(),
     });
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let agent = Agent::new("code-develop", graph, llm);
     let output = agent
         .run(context, Value::String(user_input))
@@ -227,13 +227,5 @@ impl LlmNode for PromptNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }

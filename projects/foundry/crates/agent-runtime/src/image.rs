@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 use std::sync::Arc;
 
+use crate::tool_shell::quote;
 use crate::{Shell, ToolSpec};
 
 /// Longest side sent to the model. The provider downsamples large images to
@@ -327,10 +328,6 @@ async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolE
     base64::engine::general_purpose::STANDARD
         .decode(output.stdout.trim().as_bytes())
         .map_err(|error| ToolError::Failed(format!("invalid base64 from {path}: {error}")))
-}
-
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

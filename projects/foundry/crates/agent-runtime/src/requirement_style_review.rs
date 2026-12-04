@@ -11,7 +11,7 @@ use crate::{
 };
 use graph_agent::{
     Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    ModelProfileRef, NodeError, PromptTemplate, ToolRegistry,
     TransitionIndex,
 };
 use serde_json::Value;
@@ -89,7 +89,7 @@ pub async fn run(
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
 
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let mut context = Context::new();
     context
         .set_var("task_id", request.task_id.clone())
@@ -163,14 +163,6 @@ impl LlmNode for StyleReviewNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }
 

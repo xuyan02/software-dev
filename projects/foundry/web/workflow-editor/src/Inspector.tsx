@@ -56,7 +56,7 @@ import type {
   OperationSpec,
   RoleKind,
   RoleSpec,
-  TaskState,
+  SetState,
   TransitionSpec,
   Validation,
   WorkflowBody,
@@ -68,7 +68,7 @@ export type BodyUpdate = ((
   options?: EditOptions,
 ) => void);
 
-const SET_STATES: TaskState[] = ['pending', 'in_progress', 'failed'];
+const SET_STATES: SetState[] = ['pending', 'in_progress', 'failed'];
 
 /**
  * One entry of the "可用" list under a script field: the label on the button and, when they
@@ -838,7 +838,7 @@ function CreatedInspector({
             data-field="created-state"
             onChange={(event) =>
               set(
-                { set_state: event.target.value as TaskState },
+                { set_state: event.target.value as SetState },
                 { label: '修改进入效果状态' },
               )
             }

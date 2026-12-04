@@ -80,9 +80,9 @@ cargo run --bin browsercapsule -- demo --url https://example.com
 demo 会：
 
 - 创建容器并导航到页面；
-- 保存 `/tmp/browser-capsule-before.png`；
+- 保存一张截图（`--out-dir` 指定目录，默认系统临时目录；文件名带进程号与时间后缀，不会覆盖已有文件，也不会跟随预先存在的符号链接）；
 - 点击、输入文本、按 Return；
-- 保存 `/tmp/browser-capsule-after.png`；
+- 再保存一张截图（同上）；
 - 关闭并删除容器。
 
 ## 库用法

@@ -568,6 +568,18 @@ impl Issue {
         Ok(())
     }
 
+    /// Record triage on the issue.
+    ///
+    /// `version`/`updated_at` and the triage validation belong to the aggregate: callers that
+    /// wrote the field themselves had to copy `touch` by hand, so this is the only way a
+    /// triage becomes part of the issue.
+    pub fn set_triage(&mut self, triage: IssueTriage) -> Result<(), IssueValidationError> {
+        triage.validate()?;
+        self.triage = Some(triage);
+        self.touch();
+        Ok(())
+    }
+
     fn touch(&mut self) {
         self.version = self.version.saturating_add(1);
         self.updated_at = OffsetDateTime::now_utc();

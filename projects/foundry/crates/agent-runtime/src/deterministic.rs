@@ -5,6 +5,7 @@
 //! Keeping them out of the model loop makes the automation reproducible and
 //! cheaper; stages that need judgment stay on the generic LLM runtime.
 
+use crate::tool_shell::quote;
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2937,10 +2938,6 @@ fn valid_branch(branch: &str) -> bool {
         && !branch.contains("..")
         && !branch.starts_with('/')
         && !branch.ends_with('/')
-}
-
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn shell_evidence(output: &ShellOutput) -> String {

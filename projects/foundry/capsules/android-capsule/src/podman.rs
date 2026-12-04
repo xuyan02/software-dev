@@ -3,6 +3,29 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// How many trailing log lines `logs` asks podman for.
+const LOG_TAIL_LINES: &str = "200";
+/// How many bytes of a container log a failure message may carry.
+const MAX_LOG_BYTES: usize = 16 * 1024;
+
+/// Keep only the end of a log, cutting at a character and line boundary.
+fn tail_log(text: String) -> String {
+    if text.len() <= MAX_LOG_BYTES {
+        return text;
+    }
+    let mut start = text.len() - MAX_LOG_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(newline) = text[start..].find('\n') {
+        start += newline + 1;
+    }
+    format!(
+        "[log truncated to the last {MAX_LOG_BYTES} bytes]\n{}",
+        &text[start..]
+    )
+}
+
 #[derive(Clone)]
 pub struct Podman {
     program: PathBuf,
@@ -108,9 +131,21 @@ impl Podman {
         )))
     }
 
+    /// Tail of a container's log, for failure messages.
+    ///
+    /// `podman logs` has no size limit, and this is read on the failure path - the moment a
+    /// container's log is longest (a stuck build, an emulator that never booted). Reading the
+    /// whole stream into memory and copying it into the returned string made the peak memory
+    /// of a failed start depend on how much the container printed. Only the tail is useful for
+    /// diagnosis, so ask podman for the last lines and cap what is kept.
     pub async fn logs(&self, name: &str) -> Result<String> {
         let output = self
-            .output_allow_failure(&["logs".into(), name.into()])
+            .output_allow_failure(&[
+                "logs".into(),
+                "--tail".into(),
+                LOG_TAIL_LINES.to_string(),
+                name.into(),
+            ])
             .await?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -120,7 +155,7 @@ impl Podman {
             }
             text.push_str(&stderr);
         }
-        Ok(text)
+        Ok(tail_log(text))
     }
 
     /// Names of the containers this crate created and that are still on this

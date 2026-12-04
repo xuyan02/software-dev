@@ -140,9 +140,6 @@ where
         id: Uuid,
         triage: IssueTriage,
     ) -> Result<Issue, ServiceError> {
-        triage
-            .validate()
-            .map_err(|error| ServiceError::Validation(error.to_string()))?;
         let mut issue = self.get(project_id, id).await?;
         self.policy.check(&ActionContext {
             actor: actor.clone(),
@@ -150,9 +147,9 @@ where
             resource: Resource::Issue(id),
         })?;
         let previous_version = issue.version;
-        issue.triage = Some(triage);
-        issue.version = issue.version.saturating_add(1);
-        issue.updated_at = time::OffsetDateTime::now_utc();
+        issue
+            .set_triage(triage)
+            .map_err(|error| ServiceError::Validation(error.to_string()))?;
         self.repository.save(&issue, previous_version).await?;
         self.emit(DomainEventKind::IssueUpdated, &issue, actor)
             .await?;

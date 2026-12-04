@@ -9,6 +9,13 @@ export type RoleKind = 'human' | 'agent';
  */
 export type TaskState = 'pending' | 'in_progress' | 'failed' | 'completed';
 
+/**
+ * The states an entry effect may set: everything but `completed`. Keeping this as its own
+ * type means a `set_state` effect that would be refused by the server (`set_state_completed`)
+ * cannot be constructed by the editor, a template or a test fixture in the first place.
+ */
+export type SetState = Exclude<TaskState, 'completed'>;
+
 export type VarType = 'bool' | 'string' | 'int' | 'actor_set';
 
 export type EventKind =
@@ -59,7 +66,7 @@ export interface CreateChild {
 }
 
 export type CreatedEffect =
-  | { set_state: TaskState }
+  | { set_state: SetState }
   | { create_child: CreateChild };
 
 export interface TransitionSpec {

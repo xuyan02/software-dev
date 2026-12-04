@@ -5,6 +5,7 @@
 //! verification, commits, pushes and the merge request are deterministic; the
 //! model owns the design decisions and the document text.
 
+use crate::tool_shell::quote;
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput};
 use async_trait::async_trait;
 use graph_agent::{
@@ -133,7 +134,7 @@ pub async fn run(
         PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
 
     let graph = build_graph(Arc::clone(&shell), store.clone(), system.clone(), user)?;
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let agent = Agent::new("design-baseline", graph, llm);
 
     let mut context = snapshot
@@ -247,14 +248,6 @@ fn build_graph(
         .edge("verify", 1, "design")
         .build()
         .map_err(|error| RunError::Graph(error.to_string()))
-}
-
-struct NoSkills;
-
-impl graph_agent::SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, graph_agent::SkillError> {
-        Ok(None)
-    }
 }
 
 struct BaselineNode {
@@ -549,7 +542,7 @@ async fn prepare_workspace(
     branch: &str,
     stage: &str,
 ) -> Result<(), NodeError> {
-    exec(shell, format!("mkdir -p {}", q(workspace))).await?;
+    exec(shell, format!("mkdir -p {}", quote(workspace))).await?;
     let exists = arche_exists(shell, arche_workspace).await?;
 
     if !exists {
@@ -562,25 +555,25 @@ async fn prepare_workspace(
         let _ = arche(shell, arche_workspace, "reset --hard".to_owned()).await;
         let _ = arche(shell, arche_workspace, "fetch".to_owned()).await;
         let _ = arche(shell, arche_workspace, "pull".to_owned()).await;
-        let checkout = arche(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
+        let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
         if checkout.exit_code != Some(0) {
             let _ = arche(
                 shell,
                 arche_workspace,
-                format!("checkout {}", q(&project.arche_branch)),
+                format!("checkout {}", quote(&project.arche_branch)),
             )
             .await;
             arche_ok(
                 shell,
                 arche_workspace,
-                format!("branch create {}", q(branch)),
+                format!("branch create {}", quote(branch)),
             )
             .await?;
-            arche_ok(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
+            arche_ok(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
         }
     } else {
         let _ = arche(shell, arche_workspace, "pull".to_owned()).await;
-        let checkout = arche(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
+        let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
         if checkout.exit_code != Some(0) {
             return Err(NodeError::failed(format!(
                 "design baseline branch {branch} does not exist; cannot fix"
@@ -591,7 +584,7 @@ async fn prepare_workspace(
     let _ = arche_ok(
         shell,
         arche_workspace,
-        format!("source set-url {}", q(&project.git_repository)),
+        format!("source set-url {}", quote(&project.git_repository)),
     )
     .await;
     arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
@@ -602,7 +595,7 @@ async fn prepare_workspace(
     arche_source(
         shell,
         arche_workspace,
-        format!("checkout {}", q(&project.git_branch)),
+        format!("checkout {}", quote(&project.git_branch)),
     )
     .await?;
     // Only the baseline reads the source tree into design objects; a fix edits what the
@@ -621,12 +614,12 @@ async fn restore_workspace(
     branch: &str,
     stage: &str,
 ) -> Result<(), NodeError> {
-    exec(shell, format!("mkdir -p {}", q(workspace))).await?;
+    exec(shell, format!("mkdir -p {}", quote(workspace))).await?;
     let exists = arche_exists(shell, arche_workspace).await?;
 
     if !exists {
         clone_workspace(shell, arche_workspace, project, &project.arche_branch).await?;
-        arche_ok(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
+        arche_ok(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
     } else {
         let status = arche(shell, arche_workspace, "status".to_owned()).await?;
         let current = status
@@ -637,7 +630,7 @@ async fn restore_workspace(
             .unwrap_or_default()
             .to_owned();
         if current != branch {
-            let checkout = arche(shell, arche_workspace, format!("checkout {}", q(branch))).await?;
+            let checkout = arche(shell, arche_workspace, format!("checkout {}", quote(branch))).await?;
             if checkout.exit_code != Some(0) {
                 return Err(NodeError::failed(format!(
                     "cannot restore design baseline branch {branch}"
@@ -655,14 +648,14 @@ async fn restore_workspace(
     let _ = arche_ok(
         shell,
         arche_workspace,
-        format!("source set-url {}", q(&project.git_repository)),
+        format!("source set-url {}", quote(&project.git_repository)),
     )
     .await;
     arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
     arche_source(
         shell,
         arche_workspace,
-        format!("checkout {}", q(&project.git_branch)),
+        format!("checkout {}", quote(&project.git_branch)),
     )
     .await?;
     if stage == "baseline" {
@@ -677,14 +670,14 @@ async fn clone_workspace(
     project: &ProjectInfo,
     branch: &str,
 ) -> Result<(), NodeError> {
-    exec(shell, format!("rm -rf {}", q(arche_workspace))).await?;
+    exec(shell, format!("rm -rf {}", quote(arche_workspace))).await?;
     let output = exec(
         shell,
         format!(
             "arche clone {} {} --branch {}",
-            q(&project.arche_url),
-            q(arche_workspace),
-            q(branch)
+            quote(&project.arche_url),
+            quote(arche_workspace),
+            quote(branch)
         ),
     )
     .await?;
@@ -698,7 +691,7 @@ async fn clone_workspace(
     arche_source(
         shell,
         arche_workspace,
-        format!("checkout {}", q(&project.git_branch)),
+        format!("checkout {}", quote(&project.git_branch)),
     )
     .await?;
     Ok(())
@@ -713,7 +706,7 @@ async fn checkpoint(shell: &Arc<dyn Shell>, ctx: &Context, label: &str) -> Resul
         let output = arche(
             shell,
             &workspace,
-            format!("commit -m {} --author design-baseline", q(&message)),
+            format!("commit -m {} --author design-baseline", quote(&message)),
         )
         .await?;
         if output.exit_code != Some(0) {
@@ -762,7 +755,7 @@ async fn refresh_merge_request(ctx: &Context) -> Result<(), NodeError> {
 }
 
 async fn arche_exists(shell: &Arc<dyn Shell>, workspace: &str) -> Result<bool, NodeError> {
-    let output = exec(shell, format!("test -d {}/.arche", q(workspace))).await?;
+    let output = exec(shell, format!("test -d {}/.arche", quote(workspace))).await?;
     Ok(output.exit_code == Some(0))
 }
 
@@ -821,10 +814,6 @@ fn workspace(ctx: &Context) -> Result<String, NodeError> {
     Ok(ctx.var("arche_workspace")?)
 }
 
-fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
 async fn exec(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, NodeError> {
     match tokio::time::timeout(Duration::from_secs(300), shell.exec(&command)).await {
         Ok(Ok(output)) => Ok(output),
@@ -840,7 +829,7 @@ async fn arche(
     workspace: &str,
     args: String,
 ) -> Result<ShellOutput, NodeError> {
-    exec(shell, format!("cd {} && arche {}", q(workspace), args)).await
+    exec(shell, format!("cd {} && arche {}", quote(workspace), args)).await
 }
 
 async fn arche_ok(

@@ -13,7 +13,7 @@ use crate::{
 };
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, NodeError, PromptTemplate, SkillError, SkillRegistry,
+    ModelProfileRef, NodeError, PromptTemplate,
     ToolContext as GraphToolContext, TransitionIndex,
 };
 use serde::Serialize;
@@ -752,7 +752,7 @@ impl AgentRuntime {
         let llm = Arc::new(LlmRuntime::new(
             Arc::clone(&self.model),
             Arc::clone(&self.tools),
-            Arc::new(NoSkills),
+            Arc::new(crate::skills::NoSkills),
         ));
         let agent = Agent::new("foundry-agent", graph, llm);
 
@@ -828,13 +828,5 @@ impl LlmNode for FoundryLlmNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }

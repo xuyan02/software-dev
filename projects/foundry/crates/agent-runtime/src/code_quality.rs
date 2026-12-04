@@ -10,7 +10,7 @@ use crate::{AgentRunRequest, RunError, RunResult};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
     TransitionIndex,
 };
 use serde_json::{Value, json};
@@ -171,7 +171,7 @@ async fn run_review_graph(
     let mut tool_names = tools.names();
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let mut context = Context::new();
     for (name, value) in [
         ("task_id", request.task_id.clone()),
@@ -549,14 +549,6 @@ impl LlmNode for PromptNode {
     }
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }
 

@@ -4,11 +4,12 @@
 //! updates Arche design objects, reviews each summary, and verifies the staged
 //! result before committing and pushing.
 
+use crate::tool_shell::quote;
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput};
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
     TransitionIndex,
 };
 use serde::{Deserialize, Serialize};
@@ -120,7 +121,7 @@ pub async fn run(
     let shell =
         shell.ok_or_else(|| RunError::Graph("CodeSummary requires an agent shell".to_owned()))?;
     let graph = build_graph(Arc::clone(&shell))?;
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let agent = Agent::new("codesummary", graph, llm);
 
     let mut context = Context::new();
@@ -261,21 +262,9 @@ fn build_graph(shell: Arc<dyn Shell>) -> Result<Graph, RunError> {
         .map_err(|error| RunError::Graph(error.to_string()))
 }
 
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shell helpers
 // ---------------------------------------------------------------------------
-
-fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
 
 async fn exec(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, NodeError> {
     match tokio::time::timeout(Duration::from_secs(300), shell.exec(&command)).await {
@@ -292,7 +281,7 @@ async fn arche(
     workspace: &str,
     args: String,
 ) -> Result<ShellOutput, NodeError> {
-    let command = format!("cd {} && arche {}", q(workspace), args);
+    let command = format!("cd {} && arche {}", quote(workspace), args);
     exec(shell, command).await
 }
 
@@ -367,11 +356,11 @@ impl Node for PrepareNode {
         let project = project_info(ctx).await?;
         let workspace = "/home/project".to_owned();
         let arche_workspace = workspace.clone();
-        exec(&self.shell, format!("mkdir -p {}", q(&workspace))).await?;
+        exec(&self.shell, format!("mkdir -p {}", quote(&workspace))).await?;
 
         let exists = exec(
             &self.shell,
-            format!("test -d {}/.arche", q(&arche_workspace)),
+            format!("test -d {}/.arche", quote(&arche_workspace)),
         )
         .await?
         .exit_code
@@ -397,11 +386,11 @@ impl Node for PrepareNode {
             let checkout = arche(
                 &self.shell,
                 &arche_workspace,
-                format!("checkout {}", q(&base_branch)),
+                format!("checkout {}", quote(&base_branch)),
             )
             .await?;
             if reset.exit_code != Some(0) || checkout.exit_code != Some(0) {
-                exec(&self.shell, format!("rm -rf {}", q(&arche_workspace))).await?;
+                exec(&self.shell, format!("rm -rf {}", quote(&arche_workspace))).await?;
                 clone_workspace(&self.shell, &arche_workspace, &project, &base_branch).await?;
             } else {
                 let _ = arche(&self.shell, &arche_workspace, "fetch".to_owned()).await;
@@ -409,14 +398,14 @@ impl Node for PrepareNode {
                 let _ = arche_ok(
                     &self.shell,
                     &arche_workspace,
-                    format!("source set-url {}", q(&project.git_repository)),
+                    format!("source set-url {}", quote(&project.git_repository)),
                 )
                 .await;
                 arche_source(&self.shell, &arche_workspace, "fetch".to_owned()).await?;
                 arche_source(
                     &self.shell,
                     &arche_workspace,
-                    format!("checkout {}", q(&project.git_branch)),
+                    format!("checkout {}", quote(&project.git_branch)),
                 )
                 .await?;
             }
@@ -437,7 +426,7 @@ impl Node for PrepareNode {
                 arche_source(
                     &self.shell,
                     &arche_workspace,
-                    format!("checkout {}", q(&group.source_git_commit)),
+                    format!("checkout {}", quote(&group.source_git_commit)),
                 )
                 .await?;
             }
@@ -447,26 +436,26 @@ impl Node for PrepareNode {
             let checkout = arche(
                 &self.shell,
                 &arche_workspace,
-                format!("checkout {}", q(&source_branch)),
+                format!("checkout {}", quote(&source_branch)),
             )
             .await?;
             if checkout.exit_code != Some(0) {
                 let _ = arche(
                     &self.shell,
                     &arche_workspace,
-                    format!("checkout {}", q(&base_branch)),
+                    format!("checkout {}", quote(&base_branch)),
                 )
                 .await;
                 arche_ok(
                     &self.shell,
                     &arche_workspace,
-                    format!("branch create {}", q(&source_branch)),
+                    format!("branch create {}", quote(&source_branch)),
                 )
                 .await?;
                 arche_ok(
                     &self.shell,
                     &arche_workspace,
-                    format!("checkout {}", q(&source_branch)),
+                    format!("checkout {}", quote(&source_branch)),
                 )
                 .await?;
             }
@@ -720,14 +709,14 @@ async fn clone_workspace(
     project: &ProjectInfo,
     branch: &str,
 ) -> Result<(), NodeError> {
-    exec(shell, format!("rm -rf {}", q(arche_workspace))).await?;
+    exec(shell, format!("rm -rf {}", quote(arche_workspace))).await?;
     let output = exec(
         shell,
         format!(
             "arche clone {} {} --branch {}",
-            q(&project.arche_url),
-            q(arche_workspace),
-            q(branch)
+            quote(&project.arche_url),
+            quote(arche_workspace),
+            quote(branch)
         ),
     )
     .await?;
@@ -741,7 +730,7 @@ async fn clone_workspace(
     arche_source(
         shell,
         arche_workspace,
-        format!("checkout {}", q(&project.git_branch)),
+        format!("checkout {}", quote(&project.git_branch)),
     )
     .await?;
     Ok(())
@@ -889,7 +878,7 @@ impl Node for ApplyFileNode {
         );
 
         if verdict.passed {
-            arche_ok(&shell, &workspace, format!("add --file {}", q(&item.path))).await?;
+            arche_ok(&shell, &workspace, format!("add --file {}", quote(&item.path))).await?;
             return Ok(json!({"next":"select"}));
         }
 
@@ -962,7 +951,7 @@ impl Node for ApplyDirNode {
             arche_ok(
                 &shell,
                 &workspace,
-                format!("add --directory {}", q(&item.path)),
+                format!("add --directory {}", quote(&item.path)),
             )
             .await?;
             return Ok(json!({"next":"select"}));
@@ -1042,7 +1031,7 @@ impl Node for ApplyAllNode {
             arche_ok(
                 &self.shell,
                 &workspace,
-                format!("unstage --file {}", q(&item.path)),
+                format!("unstage --file {}", quote(&item.path)),
             )
             .await?;
             enqueue_rework(ctx, "file", &item.path, &item.sections)?;
@@ -1052,7 +1041,7 @@ impl Node for ApplyAllNode {
             arche_ok(
                 &self.shell,
                 &workspace,
-                format!("unstage --directory {}", q(&item.path)),
+                format!("unstage --directory {}", quote(&item.path)),
             )
             .await?;
             enqueue_rework(ctx, "directory", &item.path, &item.sections)?;
@@ -1111,7 +1100,7 @@ impl Node for VerifyNode {
             let output = arche(
                 &self.shell,
                 &workspace,
-                format!("commit -m {} --author code-summary", q(&message)),
+                format!("commit -m {} --author code-summary", quote(&message)),
             )
             .await?;
             if output.exit_code != Some(0) {
@@ -1283,7 +1272,7 @@ async fn ahead_of_target(
     workspace: &str,
     reference: &str,
 ) -> Result<bool, NodeError> {
-    let output = arche(shell, workspace, format!("diff --ref {}", q(reference))).await?;
+    let output = arche(shell, workspace, format!("diff --ref {}", quote(reference))).await?;
     if output.exit_code != Some(0) {
         let detail = if output.stderr.trim().is_empty() {
             output.stdout.trim()

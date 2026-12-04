@@ -61,9 +61,9 @@ cargo run --bin androidcapsule -- demo
 demo 会：
 
 - 创建 Android Emulator；
-- 保存 `/tmp/android-capsule-before.png`；
+- 保存一张截图（`--out-dir` 指定目录，默认系统临时目录；文件名带进程号与时间后缀，不会覆盖已有文件，也不会跟随预先存在的符号链接）；
 - 启动 `com.android.settings`；
-- 保存 `/tmp/android-capsule-after.png`；
+- 再保存一张截图（同上）；
 - 关闭并删除容器。
 
 ## 库用法

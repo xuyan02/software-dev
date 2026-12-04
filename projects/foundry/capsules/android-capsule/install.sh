@@ -223,20 +223,9 @@ fi
 if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     if ! podman image exists "$IMAGE" >/dev/null 2>&1; then
         echo "==> skipping smoke test: image $IMAGE is missing"
-    elif ! command -v python3 >/dev/null 2>&1; then
-        echo "==> skipping smoke test: python3 not found"
     else
-        PORT="$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
         NAME="android-capsule-smoke-$$"
-        SERIAL="127.0.0.1:$PORT"
-        echo "==> smoke test on $SERIAL (boot can take 1-3 minutes)"
+        echo "==> smoke test (boot can take 1-3 minutes)"
         CID="$(podman run -d --rm --name "$NAME" \
             --device /dev/kvm \
             --shm-size 2g \
@@ -247,9 +236,21 @@ PY
             --pids-limit 1024 \
             --cap-drop ALL \
             --security-opt no-new-privileges \
-            -p "127.0.0.1:${PORT}:5555" \
+            -p "127.0.0.1::5555" \
             "$IMAGE")"
         SMOKE_CONTAINERS+=("$CID")
+        # Let podman pick the host port and read it back. Probing for a free port first
+        # needed python3, and a missing python3 used to turn this whole verification into a
+        # silent skip that still exited 0; letting the container runtime assign the port also
+        # cannot lose a race to another process taking the port between probe and start.
+        PORT="$(podman port "$CID" 5555 | head -n 1 | sed 's/.*://')"
+        if [[ -z "$PORT" ]]; then
+            echo "==> smoke test: podman did not publish a host port for $CID" >&2
+            podman logs "$CID" >&2 || true
+            exit 1
+        fi
+        SERIAL="127.0.0.1:$PORT"
+        echo "    adb target $SERIAL"
         adb disconnect "$SERIAL" >/dev/null 2>&1 || true
         adb connect "$SERIAL" >/dev/null 2>&1 || true
         READY=0

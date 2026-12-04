@@ -3,6 +3,7 @@
 //! The node owns the `/home/project` checkout used by later nodes:
 //! health checking, cloning, fetching, branch selection and pull.
 
+use crate::tool_shell::quote;
 use crate::{Shell, ShellOutput};
 use async_trait::async_trait;
 use graph_agent::{Context, Node, NodeError, TransitionIndex};
@@ -93,32 +94,32 @@ async fn prepare_arche(
         format!("{}-{}", branch_prefix.trim_end_matches('-'), task_id.trim())
     };
 
-    let project_exists = command_ok(shell, format!("test -d {}", q(&workspace))).await?;
+    let project_exists = command_ok(shell, format!("test -d {}", quote(&workspace))).await?;
     let healthy = project_exists && is_healthy(shell, &arche_workspace, &project.arche_url).await?;
 
     if project_exists && !healthy {
-        run_ok(shell, format!("rm -rf {}", q(&workspace))).await?;
+        run_ok(shell, format!("rm -rf {}", quote(&workspace))).await?;
     }
 
     if !project_exists || !healthy {
-        run_ok(shell, format!("mkdir -p {}", q(&workspace))).await?;
+        run_ok(shell, format!("mkdir -p {}", quote(&workspace))).await?;
         let clone = if project.arche_branch.is_empty() {
             format!(
                 "arche clone {} {}",
-                q(&project.arche_url),
-                q(&arche_workspace)
+                quote(&project.arche_url),
+                quote(&arche_workspace)
             )
         } else {
             format!(
                 "arche clone {} {} --branch {}",
-                q(&project.arche_url),
-                q(&arche_workspace),
-                q(&project.arche_branch)
+                quote(&project.arche_url),
+                quote(&arche_workspace),
+                quote(&project.arche_branch)
             )
         };
         run_ok(shell, clone).await?;
     } else {
-        run_ok(shell, format!("cd {} && arche fetch", q(&arche_workspace))).await?;
+        run_ok(shell, format!("cd {} && arche fetch", quote(&arche_workspace))).await?;
     }
 
     let head_path = format!("{}/.arche/HEAD", arche_workspace);
@@ -126,14 +127,14 @@ async fn prepare_arche(
         shell,
         format!(
             "test \"$(cat {})\" = {}",
-            q(&head_path),
-            q(&format!("ref: refs/heads/{branch}"))
+            quote(&head_path),
+            quote(&format!("ref: refs/heads/{branch}"))
         ),
     )
     .await?;
 
     let remote_branch = format!("{}/.arche/refs/remotes/origin/{}", arche_workspace, branch);
-    let remote_exists = command_ok(shell, format!("test -f {}", q(&remote_branch))).await?;
+    let remote_exists = command_ok(shell, format!("test -f {}", quote(&remote_branch))).await?;
 
     let mut created = false;
     if remote_exists {
@@ -143,8 +144,8 @@ async fn prepare_arche(
                 shell,
                 format!(
                     "cd {} && arche checkout {}",
-                    q(&arche_workspace),
-                    q(&branch)
+                    quote(&arche_workspace),
+                    quote(&branch)
                 ),
             )
             .await?;
@@ -172,7 +173,7 @@ async fn prepare_arche(
             // whatever the workspace happened to check out last.
             run_ok(
                 shell,
-                format!("cd {} && arche reset --hard", q(&arche_workspace)),
+                format!("cd {} && arche reset --hard", quote(&arche_workspace)),
             )
             .await?;
             if !project.arche_branch.trim().is_empty() {
@@ -180,21 +181,21 @@ async fn prepare_arche(
                     shell,
                     format!(
                         "cd {} && arche checkout {}",
-                        q(&arche_workspace),
-                        q(&project.arche_branch)
+                        quote(&arche_workspace),
+                        quote(&project.arche_branch)
                     ),
                 )
                 .await?;
                 pull_before_work(shell, &arche_workspace).await?;
             }
             let local_branch = format!("{}/.arche/refs/heads/{}", arche_workspace, branch);
-            if command_ok(shell, format!("test -f {}", q(&local_branch))).await? {
+            if command_ok(shell, format!("test -f {}", quote(&local_branch))).await? {
                 run_ok(
                     shell,
                     format!(
                         "cd {} && arche branch delete {}",
-                        q(&arche_workspace),
-                        q(&branch)
+                        quote(&arche_workspace),
+                        quote(&branch)
                     ),
                 )
                 .await?;
@@ -203,18 +204,18 @@ async fn prepare_arche(
                 shell,
                 format!(
                     "cd {} && arche checkout -b {}",
-                    q(&arche_workspace),
-                    q(&branch)
+                    quote(&arche_workspace),
+                    quote(&branch)
                 ),
             )
             .await?;
             // Create the remote task branch now, at the base commit.
-            run_ok(shell, format!("cd {} && arche push", q(&arche_workspace))).await?;
+            run_ok(shell, format!("cd {} && arche push", quote(&arche_workspace))).await?;
             created = true;
         } else {
             // Already on a local-only task branch: keep the workspace, but
             // publish the branch now so later uploads can pull from it.
-            run_ok(shell, format!("cd {} && arche push", q(&arche_workspace))).await?;
+            run_ok(shell, format!("cd {} && arche push", quote(&arche_workspace))).await?;
         }
     }
 
@@ -254,18 +255,18 @@ async fn is_healthy(
     }
     if !command_ok(
         shell,
-        format!("test -d {}", q(&format!("{arche_workspace}/.arche"))),
+        format!("test -d {}", quote(&format!("{arche_workspace}/.arche"))),
     )
     .await?
     {
         return Ok(false);
     }
-    if !command_ok(shell, format!("cd {} && arche status", q(arche_workspace))).await? {
+    if !command_ok(shell, format!("cd {} && arche status", quote(arche_workspace))).await? {
         return Ok(false);
     }
     if !command_ok(
         shell,
-        format!("cd {} && arche log --limit 1", q(arche_workspace)),
+        format!("cd {} && arche log --limit 1", quote(arche_workspace)),
     )
     .await?
     {
@@ -273,7 +274,7 @@ async fn is_healthy(
     }
     if !command_ok(
         shell,
-        format!("cd {} && arche ls >/dev/null", q(arche_workspace)),
+        format!("cd {} && arche ls >/dev/null", quote(arche_workspace)),
     )
     .await?
     {
@@ -377,7 +378,7 @@ async fn arche(
     workspace: &str,
     args: String,
 ) -> Result<ShellOutput, NodeError> {
-    exec(shell, format!("cd {} && arche {}", q(workspace), args)).await
+    exec(shell, format!("cd {} && arche {}", quote(workspace), args)).await
 }
 
 async fn exec(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, NodeError> {
@@ -388,10 +389,6 @@ async fn exec(shell: &Arc<dyn Shell>, command: String) -> Result<ShellOutput, No
             "shell command timed out: {command}"
         ))),
     }
-}
-
-fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

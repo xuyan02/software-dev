@@ -1,6 +1,8 @@
 use android_capsule::AndroidCapsule;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
@@ -16,6 +18,9 @@ enum Command {
     Demo {
         #[arg(long, default_value = "com.android.settings")]
         package: String,
+        /// Directory the two screenshots are written to (default: the OS temp directory).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
 }
 
@@ -23,7 +28,8 @@ enum Command {
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::Demo { package } => {
+        Command::Demo { package, out_dir } => {
+            let out_dir = out_dir.unwrap_or_else(std::env::temp_dir);
             let started = Instant::now();
             let capsule = AndroidCapsule::create().await?;
             println!(
@@ -31,23 +37,46 @@ async fn main() -> Result<()> {
                 started.elapsed().as_secs_f64() * 1000.0
             );
 
-            let before = "/tmp/android-capsule-before.png";
             let shot = capsule.screenshot().await?;
-            std::fs::write(before, &shot).context("write before screenshot")?;
-            println!("before: {before} ({} bytes)", shot.len());
+            let before = write_screenshot(&out_dir, "android-capsule-before", &shot)?;
+            println!("before: {} ({} bytes)", before.display(), shot.len());
 
             capsule.launch(&package).await?;
             println!("launched {package}");
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-            let after = "/tmp/android-capsule-after.png";
             let shot = capsule.screenshot().await?;
-            std::fs::write(after, &shot).context("write after screenshot")?;
-            println!("after:  {after} ({} bytes)", shot.len());
+            let after = write_screenshot(&out_dir, "android-capsule-after", &shot)?;
+            println!("after:  {} ({} bytes)", after.display(), shot.len());
 
             capsule.close().await?;
             println!("android capsule closed and removed");
         }
     }
     Ok(())
+}
+
+
+/// Write one screenshot under a name that cannot collide with an existing file.
+///
+/// The demo used to write `/tmp/NAME-before.png` with `fs::write`, which follows symlinks and
+/// truncates: `/tmp` is shared by every user on the host, so another local account could
+/// pre-create that predictable path as a link into a file of the current user and the demo would
+/// overwrite it (and two concurrent demos would overwrite each other's screenshots). A unique name
+/// plus `create_new` makes the write exclusive.
+fn write_screenshot(dir: &Path, stem: &str, bytes: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("{stem}-{}-{nanos}.png", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
 }

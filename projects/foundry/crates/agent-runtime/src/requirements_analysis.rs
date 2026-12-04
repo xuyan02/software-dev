@@ -5,13 +5,14 @@
 //! the space only when `arche check` reports no problems and the requirement
 //! subtree has no open review comments.
 
+use crate::tool_shell::quote;
 use crate::{
     AgentRunRequest, ArchePrepareNode, ArcheUploadNode, RunError, RunResult, Shell, ShellOutput,
 };
 use async_trait::async_trait;
 use graph_agent::{
     Agent, Context, Graph, GraphError, LlmConfig, LlmNode, LlmParams, LlmRuntime, ModelGateway,
-    ModelProfileRef, Node, NodeError, PromptTemplate, SkillError, SkillRegistry, ToolRegistry,
+    ModelProfileRef, Node, NodeError, PromptTemplate, ToolRegistry,
     TransitionIndex,
 };
 use serde_json::{Value, json};
@@ -114,7 +115,7 @@ pub async fn run(
     let mut tool_names = tools.names();
     tool_names
         .retain(|name| !matches!(name.as_str(), "task_operation" | "task_allowed_operations"));
-    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(NoSkills)));
+    let llm = Arc::new(LlmRuntime::new(model, tools, Arc::new(crate::skills::NoSkills)));
     let mut context = Context::new();
     context
         .set_var("task_id", request.task_id.clone())
@@ -211,14 +212,6 @@ impl LlmNode for RequirementAnalysisNode {
 
     fn transition_count(&self) -> usize {
         1
-    }
-}
-
-struct NoSkills;
-
-impl SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, SkillError> {
-        Ok(None)
     }
 }
 
@@ -434,7 +427,7 @@ async fn arche(
     workspace: &str,
     args: String,
 ) -> Result<ShellOutput, NodeError> {
-    let command = format!("cd {} && arche {}", q(workspace), args);
+    let command = format!("cd {} && arche {}", quote(workspace), args);
     match tokio::time::timeout(Duration::from_secs(300), shell.exec(&command)).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(NodeError::failed(error.to_string())),
@@ -442,10 +435,6 @@ async fn arche(
             "shell command timed out: {command}"
         ))),
     }
-}
-
-fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

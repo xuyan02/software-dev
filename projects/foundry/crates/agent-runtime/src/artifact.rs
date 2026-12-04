@@ -4,6 +4,7 @@
 //! tests. These tools start a long-running process, expose its logs, stop it,
 //! and drive a headless browser while returning screenshots as images.
 
+use crate::tool_shell::quote;
 use crate::{Shell, Tool, ToolContext, ToolError, ToolImage, ToolOutput, ToolSpec};
 use async_trait::async_trait;
 use base64::Engine;
@@ -513,10 +514,6 @@ fn default_cwd(context: &ToolContext) -> String {
         .as_deref()
         .map(|_| "/home/project".to_owned())
         .unwrap_or_else(|| "/home".to_string())
-}
-
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn shell_output(output: crate::ShellOutput) -> ToolOutput {

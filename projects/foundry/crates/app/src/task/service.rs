@@ -646,7 +646,10 @@ impl TaskService {
                     .await?,
             );
         }
-        let _ = self.dispatcher.dispatch_ready().await;
+        // Each child was handed to `dispatcher.process` above; waking every ready task in every
+        // project is the scheduler loop's job (`run_task_dispatcher`), not a side effect of one
+        // HTTP request. Dropping the call also stops a full scan's cost and failure from being
+        // hidden behind `let _ =` on the request's tail latency.
         Ok(views)
     }
 
