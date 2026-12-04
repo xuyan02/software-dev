@@ -621,17 +621,19 @@ async fn remote_head(
     workspace: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let path = format!("{workspace}/.arche/refs/remotes/origin/{branch}");
-    let output = run_shell(ctx, format!("cat {}", quote(&path))).await?;
+    // Asked through the CLI, not by reading `.arche/refs/remotes/origin/<branch>`: how a fetched
+    // ref is stored is Arche's format, not something a caller outside that crate should know.
+    // Reading the file also answered two different things the same way - `cat` failing (a layout
+    // change, a permissions problem, `.arche` missing) and "the remote has no such branch" both
+    // became `None`, so a broken workspace looked like an unpushed branch.
+    let output = run_arche(ctx, workspace, "branch list --remote").await?;
     if output.exit_code != Some(0) {
-        return Ok(None);
+        return Err(command_error("arche branch list --remote", &output));
     }
-    let hash = output.stdout.trim();
-    if hash.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(hash.to_owned()))
-    }
+    Ok(output.stdout.lines().find_map(|line| {
+        let (name, hash) = line.split_once('\t')?;
+        (name.trim() == branch).then(|| hash.trim().to_owned())
+    }))
 }
 
 async fn local_history(ctx: &mut Context, workspace: &str) -> Result<Vec<String>, String> {
@@ -940,8 +942,8 @@ mod tests {
                 output(0, &clean_status("main"))
             } else if command.contains("arche log") {
                 output(0, "commit aaaa\nAuthor: test\n")
-            } else if command.contains("cat ") {
-                output(0, "aaaa\n")
+            } else if command.contains("arche branch list --remote") {
+                output(0, "main\taaaa\n")
             } else {
                 output(0, "")
             }
@@ -969,8 +971,8 @@ mod tests {
                 output(0, &clean_status("main"))
             } else if command.contains("arche log") {
                 output(0, "commit aaaa\nAuthor: test\n")
-            } else if command.contains("cat ") {
-                output(0, "aaaa\n")
+            } else if command.contains("arche branch list --remote") {
+                output(0, "main\taaaa\n")
             } else {
                 output(0, "")
             }
@@ -1034,8 +1036,8 @@ mod tests {
                 )
             } else if command.contains("arche log --limit 1") {
                 output(0, "commit bbbb\nAuthor: test\n")
-            } else if command.contains("cat ") {
-                output(0, "aaaa\n")
+            } else if command.contains("arche branch list --remote") {
+                output(0, "main\taaaa\n")
             } else {
                 output(0, "")
             }

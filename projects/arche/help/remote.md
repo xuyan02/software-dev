@@ -43,6 +43,10 @@ push：
     否则并发的 fetch/pull 会用旧清单把它覆盖回 push 之前的值、或把这条 ref 当成远端没有
     的分支删掉；
   - 非 force 要求 fast-forward；
+  - 「远端这个分支在哪个提交」用 `arche branch list --remote` 回答（每行 `<分支>\t<提交>`，
+    与本地分支清单是同一次读取）：这是 `refs/remotes/origin/*` 唯一对外的读法，调用方不需要
+    知道 ref 落在 `.arche` 的哪个路径下，`cat` 失败也不会被当成「远端没有这个分支」；
+
   - 服务端支持多 ref 的 refs.transaction；
   - 受保护分支只能由管理员更新：HTTP 带 admin token（`--admin-token`），SSH 会话由启动它的
     forced command 决定（`--admin`）；两者是同一处判定（服务端提交一次 push 的那一步），

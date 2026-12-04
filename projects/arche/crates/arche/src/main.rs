@@ -733,7 +733,18 @@ enum RequirementCreateCommand {
 #[derive(Debug, Subcommand)]
 enum BranchCommand {
     /// List branches.
-    List,
+    List {
+        /// List the branches fetched from the configured remote, with the commit each one
+        /// points at, instead of the local branches.
+        ///
+        /// "Does the remote have this branch, and at which commit" is a question Foundry asks
+        /// before every push (`crates/agent-runtime/src/arche_upload.rs`). Reading
+        /// `.arche/refs/remotes/origin/<branch>` answered it from the repository layout
+        /// instead, so the ref format was known to a caller outside this crate, and a missing
+        /// file was indistinguishable from a branch the remote does not have.
+        #[arg(long)]
+        remote: bool,
+    },
     /// Create a branch at HEAD.
     Create { name: String },
     /// Delete a branch.
@@ -885,7 +896,7 @@ fn main() -> Result<()> {
         Command::Branch { command } => {
             let repo = Repository::open(".")?;
             match command {
-                BranchCommand::List => {
+                BranchCommand::List { remote: false } => {
                     let current = repo.current_branch()?;
                     for branch in repo.branch_list()? {
                         if branch == current {
@@ -893,6 +904,14 @@ fn main() -> Result<()> {
                         } else {
                             println!("  {branch}");
                         }
+                    }
+                }
+                BranchCommand::List { remote: true } => {
+                    // One line per fetched branch, `<name>\t<commit>`: the same two values
+                    // `Repository::remote_branches` reads in one pass, so a caller asking
+                    // "which commit is `origin/main` at" does not read the ref files itself.
+                    for (branch, hash) in repo.remote_branches()? {
+                        println!("{branch}\t{}", hash.to_hex());
                     }
                 }
                 BranchCommand::Create { name } => repo.branch_create(&name)?,
