@@ -19,6 +19,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How many entries of each inventory list are handed to the model.
+///
+/// The inventory is rendered verbatim into the baseline prompt (`baseline.user.md`'s
+/// `{{inventory}}`), so every list it contains is bounded: a repository with tens of
+/// thousands of files or objects would otherwise put megabytes of JSON into a single
+/// request, and into every retry of that request. What is left out is still accounted
+/// for - `counts` carries the totals and `truncated` names the lists that were cut - so
+/// the model can ask for the details with `arche ls` / `arche search` / `arche structure`.
+const INVENTORY_LIST_LIMIT: usize = 200;
+
+/// How much of `structure unassigned` / `structure check` output is kept. Both are
+/// already summaries, but they are still proportional to the repository.
+const INVENTORY_TEXT_LIMIT: usize = 4_000;
+
 const BASELINE_STAGE_PROMPT: &str = include_str!("../prompts/design-baseline/baseline.system.md");
 
 const FIX_STAGE_PROMPT: &str = include_str!("../prompts/design-baseline/fix.system.md");
@@ -523,19 +537,68 @@ async fn build_inventory(shell: &Arc<dyn Shell>, workspace: &str) -> Result<Valu
         .cloned()
         .collect::<Vec<_>>();
 
+    let directories = directories.into_iter().collect::<Vec<_>>();
+    let counts = json!({
+        "source_files": source_files.len(),
+        "source_directories": directories.len(),
+        "file_objects": file_objects.len(),
+        "code_objects": code_objects.len(),
+        "documented": documented.len(),
+        "missing_documents": missing.len(),
+        "structure": structure.stdout.lines().filter(|line| !line.trim().is_empty()).count(),
+        "unassigned": unassigned.lines().filter(|line| !line.trim().is_empty()).count(),
+        "build_manifests": manifests.len(),
+        "readmes": readmes.len(),
+    });
+
+    let mut truncated = Vec::new();
+    let source_files = limited(source_files, "source_files", &mut truncated);
+    let directories = limited(directories, "source_directories", &mut truncated);
+    let file_objects = limited(file_objects, "file_objects", &mut truncated);
+    let code_objects = limited(code_objects, "code_objects", &mut truncated);
+    let missing = limited(missing, "missing_documents", &mut truncated);
+    let manifests = limited(manifests, "build_manifests", &mut truncated);
+    let readmes = limited(readmes, "readmes", &mut truncated);
+    let structure = limited(lines(&structure.stdout), "structure", &mut truncated);
+    let unassigned = limited(lines(&unassigned), "unassigned", &mut truncated);
+
     Ok(json!({
+        "counts": counts,
+        "truncated": truncated,
         "source_files": source_files,
-        "source_directories": directories.into_iter().collect::<Vec<_>>(),
+        "source_directories": directories,
         "file_objects": file_objects,
         "code_objects": code_objects,
         "documented_count": documented.len(),
         "missing_documents": missing,
-        "structure": lines(&structure.stdout),
-        "unassigned": lines(&unassigned),
-        "structure_problems": structure_problems,
+        "structure": structure,
+        "unassigned": unassigned,
+        "structure_problems": bounded_text(structure_problems),
         "build_manifests": manifests,
         "readmes": readmes,
     }))
+}
+
+/// Caps one inventory list at [`INVENTORY_LIST_LIMIT`] and records what was cut, so the
+/// model knows the list it got is a prefix rather than the whole repository.
+fn limited<T>(items: Vec<T>, name: &str, truncated: &mut Vec<String>) -> Vec<T> {
+    let total = items.len();
+    if total <= INVENTORY_LIST_LIMIT {
+        return items;
+    }
+    truncated.push(format!("{name}: showing {INVENTORY_LIST_LIMIT} of {total}"));
+    items.into_iter().take(INVENTORY_LIST_LIMIT).collect()
+}
+
+fn bounded_text(text: String) -> String {
+    if text.len() <= INVENTORY_TEXT_LIMIT {
+        return text;
+    }
+    let mut cut = INVENTORY_TEXT_LIMIT;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}… (truncated)", &text[..cut])
 }
 
 async fn prepare_workspace(
