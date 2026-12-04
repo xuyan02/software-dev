@@ -274,6 +274,13 @@ impl MemoryTasks {
             .is_none_or(|dependencies| self.dependencies_ready(dependencies))
     }
 
+    /// Whether this store holds the task row - what the `tasks` foreign keys of the other
+    /// tables (`task_comments.task_id`, `task_actors.task_id`, `arche_merge_requests.task_id`)
+    /// answer for a write that points at one.
+    pub(crate) fn contains(&self, task_id: Uuid) -> bool {
+        self.tasks.contains_key(&task_id)
+    }
+
     fn dependencies_ready(&self, dependencies: &[Uuid]) -> bool {
         dependencies.iter().all(|id| {
             self.tasks
@@ -783,11 +790,11 @@ impl InMemoryStore {
             return Err(RepoError::NotFound);
         }
         if let Some(parent_id) = task.parent_id
-            && !tasks.tasks.contains_key(&parent_id)
+            && !tasks.contains(parent_id)
         {
             return Err(RepoError::NotFound);
         }
-        if dependencies.iter().any(|id| !tasks.tasks.contains_key(id)) {
+        if dependencies.iter().any(|id| !tasks.contains(*id)) {
             return Err(RepoError::NotFound);
         }
         tasks.insert(task, dependencies, events)

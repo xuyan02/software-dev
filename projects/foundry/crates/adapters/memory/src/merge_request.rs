@@ -16,45 +16,70 @@ impl MergeRequestRepository for InMemoryStore {
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
-        // Everything is checked before anything is written: the task, its actors and its
-        // `TaskCreated` event used to be stored first, so a rejected merge request left a
-        // task without a request behind - and `MemoryTasks::insert` refuses the same task id
-        // a second time, so the flow could never be completed.
-        {
-            let requests = self.merge_requests.read().expect("lock poisoned");
-            if requests.contains_key(&merge_request.id) {
-                return Err(RepoError::Duplicate(format!(
-                    "merge request {}",
-                    merge_request.id
-                )));
-            }
-            if requests
-                .values()
-                .any(|existing| existing.task_id == task.id)
-            {
-                return Err(RepoError::Duplicate(format!(
-                    "merge request for task {}",
-                    task.id
-                )));
-            }
-        }
-        {
-            let projects = self.projects.read().expect("lock poisoned");
-            let mut tasks = self.tasks.write().expect("lock poisoned");
-            // The task of a merge request is a task row like any other: its project and the
-            // tasks it depends on have to be there (`tasks.project_id references projects
-            // (id)`), and it is written in the `projects` -> `tasks` order
-            // `ProjectRepository::delete` takes the same two locks in.
-            Self::write_task(&projects, &mut tasks, task, &[], events)?;
-            tasks.insert_actors(actors)?;
-        }
+        // Everything is checked before anything is written, and every row written here is one
+        // of the rows checked: the request's project, the task it belongs to (which points at
+        // the same project) and the actors are all verified under the locks that store them, in
+        // the `projects` -> `tasks` -> `merge_requests` order `ProjectRepository::delete` takes
+        // the same three locks in.
+        //
+        // These used to be two critical sections: the task and its actors were written under
+        // `projects.read()` + `tasks.write()`, both guards released with the block, and only
+        // then was `merge_requests` taken. A `DELETE /projects/{id}` in between removed the
+        // task (and found no request to remove) and the project, and the insert below stored a
+        // request whose `project_id` and `task_id` were both gone - `get`/`find_for_task`/`list`
+        // all need a live project id, and `delete` never runs twice, so nothing could reach the
+        // row again. Postgres writes task, actors and request in one transaction behind the
+        // `project_id`/`task_id` foreign keys of `migrations/0048_design_space_merge_requests.sql`
+        // (renamed to `arche_merge_requests` in 0074) and has no such state.
+        let projects = self.projects.read().expect("lock poisoned");
+        let mut tasks = self.tasks.write().expect("lock poisoned");
         let mut requests = self.merge_requests.write().expect("lock poisoned");
+        if requests.contains_key(&merge_request.id) {
+            return Err(RepoError::Duplicate(format!(
+                "merge request {}",
+                merge_request.id
+            )));
+        }
+        if requests
+            .values()
+            .any(|existing| existing.task_id == task.id)
+        {
+            return Err(RepoError::Duplicate(format!(
+                "merge request for task {}",
+                task.id
+            )));
+        }
+        // The task of a merge request is a task row like any other: its project and the
+        // tasks it depends on have to be there (`tasks.project_id references projects
+        // (id)`), and it is written in the `projects` -> `tasks` order
+        // `ProjectRepository::delete` takes the same two locks in.
+        // The request names a project of its own; it is checked before the first row is
+        // written, so a rejected call still leaves the store as it found it.
+        if !projects.contains_key(&merge_request.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        Self::write_task(&projects, &mut tasks, task, &[], events)?;
+        tasks.insert_actors(actors)?;
         requests.insert(merge_request.id, merge_request.clone());
         Ok(())
     }
 
     async fn insert(&self, merge_request: &ArcheMergeRequestDAO) -> Result<(), RepoError> {
+        // The row points at a project and a task (`arche_merge_requests.project_id` and
+        // `task_id` are foreign keys); the callers load the project and then write, so both are
+        // re-checked here, under the `projects` -> `tasks` -> `merge_requests` order `delete`
+        // takes, before the row is stored. A request stored without them is a row no entry
+        // point can read (`get`/`find_for_task`/`list` take a live project id) and that `delete`
+        // has already passed.
+        let projects = self.projects.read().expect("lock poisoned");
+        let tasks = self.tasks.read().expect("lock poisoned");
         let mut requests = self.merge_requests.write().expect("lock poisoned");
+        if !projects.contains_key(&merge_request.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if !tasks.contains(merge_request.task_id) {
+            return Err(RepoError::NotFound);
+        }
         if requests.contains_key(&merge_request.id)
             || requests
                 .values()
@@ -182,5 +207,267 @@ impl MergeRequestRepository for InMemoryStore {
         request.approved_at = Some(now);
         request.updated_at = now;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foundry_app::{MergeRequestRepository, ProjectRepository};
+    use foundry_domain::{Project, TaskState, WorkflowId};
+    use std::sync::Arc;
+
+    fn project() -> Project {
+        Project::new(
+            "Foundry",
+            None,
+            "git@example.com:test/repo.git",
+            Uuid::now_v7(),
+        )
+        .unwrap()
+    }
+
+    fn review_task(project_id: Uuid) -> TaskDAO {
+        let mut task = TaskDAO::new(
+            project_id,
+            None,
+            WorkflowId::new("arche_merge"),
+            1,
+            "merge request".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        task.state = TaskState::InProgress;
+        task
+    }
+
+    fn request(project_id: Uuid, task_id: Uuid) -> ArcheMergeRequestDAO {
+        let now = OffsetDateTime::now_utc();
+        ArcheMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            title: "title".to_string(),
+            description: String::new(),
+            source_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            source_commit: "a".repeat(64),
+            target_commit: "b".repeat(64),
+            task_id,
+            merge_commit: None,
+            approved_content_digest: None,
+            approved_source_commit: None,
+            approved_by: None,
+            approved_at: None,
+            created_by: Uuid::now_v7(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn event(task: &TaskDAO) -> DomainEvent {
+        DomainEvent::new(
+            foundry_domain::DomainEventKind::TaskCreated,
+            task.id,
+            foundry_domain::Actor::System,
+            serde_json::json!({ "title": task.title }),
+        )
+    }
+
+    /// A merge request is not written once its project and its task are gone.
+    ///
+    /// `ArcheMergeService::create` checks the project and writes the request's task, its actors
+    /// and the request itself; the task and its actors used to be written in one critical
+    /// section and the request row in a second one, so a `DELETE /projects/{id}` landing in
+    /// between left a request whose `project_id` and `task_id` both pointed at rows that no
+    /// longer existed. Postgres writes the three in one transaction behind the foreign keys of
+    /// `arche_merge_requests`.
+    #[tokio::test]
+    async fn a_merge_request_is_not_written_into_a_project_that_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .unwrap();
+
+        let task = review_task(project.id);
+        let merge_request = request(project.id, task.id);
+        assert!(matches!(
+            store
+                .insert_with_task(&merge_request, &task, &[], &[event(&task)])
+                .await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(matches!(
+            MergeRequestRepository::insert(&store, &merge_request).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            store.merge_requests.read().unwrap().is_empty(),
+            "the request of a deleted project was stored"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of a request that was refused was stored"
+        );
+    }
+
+    /// A merge request is not written for a task that is not there, even when its project is.
+    ///
+    /// `arche_merge_requests.task_id references tasks (id) on delete cascade`: a request
+    /// naming a task the store does not have is an error in Postgres, and `find_for_task`/`get`
+    /// would never answer for it here either.
+    #[tokio::test]
+    async fn a_merge_request_is_not_written_against_a_task_that_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+
+        let merge_request = request(project.id, Uuid::now_v7());
+        assert!(matches!(
+            MergeRequestRepository::insert(&store, &merge_request).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            store.merge_requests.read().unwrap().is_empty(),
+            "the request of a task that is not there was stored"
+        );
+    }
+
+    /// The request row is written while the project and task rows it points at are still
+    /// checked - one critical section, not two.
+    ///
+    /// `DELETE /projects/{id}` takes `projects` -> `tasks` -> `merge_requests`, so a create that
+    /// gives `projects`/`tasks` back before it stores the request lets a delete remove the task
+    /// (finding no request to remove) and the project in between, and the request is then stored
+    /// pointing at two rows that are gone - `get`/`find_for_task`/`list` need a live project id
+    /// and `delete` never runs twice, so nothing can reach it again.
+    ///
+    /// The three locks are held in one critical section now, so the create keeps the task row
+    /// it wrote locked while it waits for `merge_requests`. Holding that one lock in the test
+    /// stops the create just before the request row, and sampling `tasks` from here shows
+    /// whether the row it wrote is still its own: a create that released it first would let a
+    /// delete take it in exactly that window.
+    // The request lock is held across the awaits below on purpose: it is what stops the create
+    // just before the row it stores, and the test has to look at `tasks` while it waits.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_holds_the_rows_it_checks_until_the_request_is_stored() {
+        let store = Arc::new(InMemoryStore::new());
+        let project = project();
+        ProjectRepository::insert(&*store, &project).await.unwrap();
+        let task = review_task(project.id);
+        let merge_request = request(project.id, task.id);
+
+        // Taken by the test, so the create below stops just before it stores the request.
+        let held = store.merge_requests.write().expect("lock poisoned");
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let store = Arc::clone(&store);
+            let started = Arc::clone(&started);
+            let stored = merge_request.clone();
+            let events = [event(&task)];
+            tokio::spawn(async move {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                store.insert_with_task(&stored, &task, &[], &events).await
+            })
+        };
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        // Long enough for the create to reach the request insert and stop there.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Sampled over time: a create that had given the task row back would have done so
+        // within microseconds of writing it, so every later sample finds `tasks` free.
+        let mut locked = 0;
+        for _ in 0..20 {
+            if store.tasks.try_write().is_err() {
+                locked += 1;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(held);
+        writer
+            .await
+            .expect("the writing task does not panic")
+            .expect("the request is stored");
+
+        assert_eq!(
+            locked, 20,
+            "the create gave the task row back before it stored the request: a delete could \
+             have removed it in between"
+        );
+        assert!(
+            store
+                .merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&merge_request.id)
+        );
+    }
+
+    /// Whatever the interleaving of a create and a `delete_project` of the same project, no
+    /// request and no task of it is left behind.
+    ///
+    /// The two take their locks in the same order (`projects` -> `tasks` -> `merge_requests`),
+    /// so whichever reaches `projects` first decides: the other sees the rows it left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_and_a_create_of_one_project_leave_no_orphan() {
+        for _ in 0..16 {
+            let store = Arc::new(InMemoryStore::new());
+            let project = project();
+            ProjectRepository::insert(&*store, &project).await.unwrap();
+            let mut writers = Vec::new();
+            let mut written = Vec::new();
+            for _ in 0..4 {
+                let store = Arc::clone(&store);
+                let task = review_task(project.id);
+                written.push(task.id);
+                let merge_request = request(project.id, task.id);
+                writers.push(tokio::spawn(async move {
+                    store
+                        .insert_with_task(&merge_request, &task, &[], &[event(&task)])
+                        .await
+                }));
+            }
+            let deletion = {
+                let store = Arc::clone(&store);
+                let (id, version) = (project.id, project.version);
+                tokio::spawn(async move { ProjectRepository::delete(&*store, id, version).await })
+            };
+            for writer in writers {
+                if let Err(error) = writer.await.expect("the writer does not panic") {
+                    assert!(
+                        matches!(error, RepoError::NotFound),
+                        "a write of a deleted project failed for another reason: {error}"
+                    );
+                }
+            }
+            deletion
+                .await
+                .expect("the deleting thread does not panic")
+                .expect("the project is deleted");
+
+            let requests = store.merge_requests.read().unwrap();
+            let tasks = store.tasks.read().unwrap();
+            let projects = store.projects.read().unwrap();
+            for request in requests.values() {
+                assert!(
+                    projects.contains_key(&request.project_id),
+                    "a request written while its project was deleted stayed behind"
+                );
+                assert!(
+                    tasks.contains(request.task_id),
+                    "a request was left pointing at a task that was deleted"
+                );
+            }
+            for task_id in &written {
+                if tasks.contains(*task_id) {
+                    assert!(
+                        projects.contains_key(&project.id),
+                        "the task of a request that was refused stayed behind"
+                    );
+                }
+            }
+        }
     }
 }

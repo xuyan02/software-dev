@@ -239,7 +239,21 @@ impl AgentAdminUseCases for MemoryAgentAdmin {
 #[async_trait::async_trait]
 impl IssueRepository for InMemoryStore {
     async fn insert(&self, issue: &Issue) -> Result<(), RepoError> {
+        // An issue points at its project - `issues.project_id references projects (id)` in
+        // `migrations/0002_issues.sql` - so the project row is re-checked under the write that
+        // stores the issue, in the `projects` -> `issues` order `ProjectRepository::delete`
+        // takes the same two locks in. Without it, `IssueService::create` (which checks the
+        // project and the member role and then writes) let a `DELETE /projects/{id}` land in
+        // between: the issue was stored after `delete` had already run its `issues.retain`, so
+        // the row pointed at a project that no longer existed. `list` needs a live project id
+        // to reach it and `delete` does not run twice, so no entry point could read or clean it
+        // again, while `save`/`transition` kept writing to the orphan they can still find by
+        // id. Postgres answers the same request with a foreign-key error and stores nothing.
+        let projects = self.projects.read().expect("lock poisoned");
         let mut issues = self.issues.write().expect("lock poisoned");
+        if !projects.contains_key(&issue.project_id) {
+            return Err(RepoError::NotFound);
+        }
         if issues.contains_key(&issue.id) {
             return Err(RepoError::Backend(format!(
                 "issue {} already exists",
@@ -251,7 +265,15 @@ impl IssueRepository for InMemoryStore {
     }
 
     async fn save(&self, issue: &Issue, expected_version: u32) -> Result<(), RepoError> {
+        // The same re-check as `insert`, under the same locks and in the same order: an update
+        // of an issue whose project row is gone is an update of a row the project delete should
+        // have taken with it (both adapters delete a project's issues), so the issue is
+        // `NotFound` here instead of being written back as an orphan.
+        let projects = self.projects.read().expect("lock poisoned");
         let mut issues = self.issues.write().expect("lock poisoned");
+        if !projects.contains_key(&issue.project_id) {
+            return Err(RepoError::NotFound);
+        }
         let stored = issues.get(&issue.id).ok_or(RepoError::NotFound)?;
         if stored.version != expected_version {
             return Err(RepoError::Conflict {
@@ -605,15 +627,17 @@ impl InMemoryStore {
                 "quality level {level} is outside 0..=4"
             )));
         }
-        // The Postgres adapter fails on the foreign key here; both adapters answer the same
-        // way instead (`NotFound`), so a level written for a deleted project is a 404 and not
-        // a row that belongs to no project.
-        if !self
-            .projects
-            .read()
-            .expect("lock poisoned")
-            .contains_key(&project_id)
-        {
+        // The project row, the grade and the history entry are one write: the check used to be
+        // a temporary read guard that was dropped at the end of the `if`, and `quality` was
+        // taken after it, so a `ProjectRepository::delete` landing in between left a grade and
+        // a `ProjectQualityHistory` entry behind for a project that no longer existed -
+        // Postgres drops both with the project (`project_id ... on delete cascade`,
+        // `migrations/0070_project_quality.sql`). The history read does not check the project,
+        // so the leftover entry was still returned for the deleted id. The guard is kept for the
+        // whole check-and-write now, in the `projects` -> `quality` -> `quality_history` order
+        // `delete` takes the same locks in.
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&project_id) {
             return Err(RepoError::NotFound);
         }
         let mut quality = self.quality.write().expect("lock poisoned");
@@ -701,7 +725,7 @@ impl EventSink for InMemoryEventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundry_app::IssueRepository;
+    use foundry_app::{IssueRepository, ProjectRepository, QualityRepository};
     use foundry_domain::{
         AccountKind, AccountRole, Actor, IssueKind, IssueSource, IssueSourceKind, Project,
         ProjectRole,
@@ -739,6 +763,7 @@ mod tests {
     async fn issue_save_rejects_stale_version() {
         let store = InMemoryStore::new();
         let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
         let original = issue(project.id, "退款太慢");
         IssueRepository::insert(&store, &original).await.unwrap();
 
@@ -761,6 +786,7 @@ mod tests {
     async fn issue_list_filters_and_sorts_newest_first() {
         let store = InMemoryStore::new();
         let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
         let first = issue(project.id, "第一条");
         let mut second = issue(project.id, "第二条");
         second.kind = IssueKind::Bug;
@@ -779,6 +805,109 @@ mod tests {
         .unwrap();
         assert_eq!(bugs.len(), 1);
         assert_eq!(bugs[0].title, "第二条");
+    }
+
+    /// An issue is not written into a project that is no longer there, and neither is an
+    /// update of an issue the project delete took with it.
+    ///
+    /// `IssueService::create` checks the project and the member role and *then* writes, so a
+    /// `DELETE /projects/{id}` landing in between used to store the issue after
+    /// `ProjectRepository::delete` had already run its `issues.retain`: the row pointed at a
+    /// project that no longer existed, `list` needs a live project id to reach it, `delete`
+    /// does not run twice, and `save`/`transition` kept writing to the orphan they can still
+    /// find by id. Postgres refuses the same insert on `issues.project_id references projects
+    /// (id)` (`migrations/0002_issues.sql`) and deletes the issue together with its project.
+    #[tokio::test]
+    async fn an_issue_is_not_written_into_a_project_that_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let existing = issue(project.id, "退款太慢");
+        IssueRepository::insert(&store, &existing).await.unwrap();
+
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .unwrap();
+
+        let late = issue(project.id, "退款太慢");
+        assert!(matches!(
+            IssueRepository::insert(&store, &late).await,
+            Err(RepoError::NotFound)
+        ));
+        let mut updated = existing.clone();
+        updated.title = "退款很慢".to_string();
+        updated.version = 2;
+        assert!(matches!(
+            IssueRepository::save(&store, &updated, 1).await,
+            Err(RepoError::NotFound)
+        ));
+        assert_eq!(
+            store.issue_count(),
+            0,
+            "an issue of a deleted project was stored"
+        );
+    }
+
+    /// A grade is not written for a project that is no longer there.
+    ///
+    /// `POST /projects/{id}/quality` checks the project and the member role and then writes the
+    /// grade and its history entry, so a `DELETE /projects/{id}` landing in between left a
+    /// `ProjectQualityHistory` row behind for a project that was gone: `project_quality`
+    /// re-checks the project, but `project_quality_history` does not, so the entry was still
+    /// returned for the deleted id. Postgres drops both rows with the project (`project_id ...
+    /// on delete cascade`, `migrations/0070_project_quality.sql`).
+    #[tokio::test]
+    async fn a_quality_level_is_not_written_for_a_project_that_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        QualityRepository::set_project_quality(
+            &store,
+            project.id,
+            QualityStage::Code,
+            2,
+            "test",
+            None,
+            "first",
+        )
+        .await
+        .unwrap();
+
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .unwrap();
+
+        for written in [
+            QualityRepository::raise_project_quality(
+                &store,
+                project.id,
+                QualityStage::Code,
+                4,
+                "test",
+                None,
+                "late",
+            )
+            .await,
+            QualityRepository::set_project_quality(
+                &store,
+                project.id,
+                QualityStage::Product,
+                3,
+                "test",
+                None,
+                "late",
+            )
+            .await,
+        ] {
+            assert!(matches!(written, Err(RepoError::NotFound)));
+        }
+        assert!(
+            QualityRepository::project_quality_history(&store, project.id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the grade of a deleted project was stored"
+        );
     }
 
     #[tokio::test]
