@@ -9,7 +9,7 @@ import {
   renameStage,
   roleReferences,
   serializeTitle,
-  stageReferences,
+  stageIncomingReferences,
   uniqueOperationName,
   updateStage,
 } from './model';
@@ -99,8 +99,45 @@ describe('AST edits', () => {
   });
 
   it('reports the references that block deleting a stage', () => {
-    expect(stageReferences(body(), 'review')).toEqual(['start 的转移 1']);
-    expect(stageReferences(body(), 'start')).toEqual(['初始 stage']);
+    expect(stageIncomingReferences(body(), 'review')).toEqual([
+      {
+        label: 'start 的转移 1',
+        selection: { kind: 'transition', stage: 'start', index: 0 },
+      },
+    ]);
+    // The initial stage is not a reference: deleting it clears `initial_stage`.
+    expect(stageIncomingReferences(body(), 'start')).toEqual([]);
+  });
+
+  it('lists reject_to and retry_to targets held by another stage', () => {
+    const draft = updateStage(body(), 'start', (stage) => {
+      stage.reject_to = 'review';
+      stage.retry_to = 'review';
+    });
+    expect(stageIncomingReferences(draft, 'review')).toEqual([
+      {
+        label: 'start 的 reject_to（reject 时进入的 stage）',
+        selection: { kind: 'stage', stage: 'start' },
+      },
+      {
+        label: 'start 的 retry_to（retry 时进入的 stage）',
+        selection: { kind: 'stage', stage: 'start' },
+      },
+      {
+        label: 'start 的转移 1',
+        selection: { kind: 'transition', stage: 'start', index: 0 },
+      },
+    ]);
+  });
+
+  it('does not block a delete on the references the stage holds itself', () => {
+    const draft = updateStage(body(), 'review', (stage) => {
+      stage.reject_to = 'review';
+      stage.retry_to = 'review';
+      stage.transitions.push({ on: 'true', action: '', to: 'review' });
+    });
+    // They disappear with the stage, so nothing is left dangling.
+    expect(stageIncomingReferences(draft, 'review')).toEqual([]);
   });
 
   it('reports the stages and operations that use a role', () => {

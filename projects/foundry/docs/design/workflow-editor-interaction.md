@@ -634,6 +634,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
+  - 本 stage 自身的 `transition.to`、`reject_to`、`retry_to`（含自指和自转移）不算阻断引用：它们就在被删的 stage 里，随 stage 一起删除，不会留下悬空引用；若把它们列出来，引用项只是把已经选中的同一个 stage 再选一次，删除按钮却因此永久禁用。
   - 是初始 stage 但没有入边时允许删除，确认“删除后流程没有初始 stage，需要重新指定”；确认后清空 `initial_stage`。
   - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量。
   - 删除后选中清空。
@@ -765,7 +766,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 转移 | 否 | 同上 | 上移/下移 |
 | 变量 | 有脚本引用时确认 | 下一个变量 → 上一个 → 无 | 无（声明顺序不参与语义） |
 | 角色 | 被引用时禁用 | 下一个角色 → 无 | 无 |
-| stage | 有内容/是初始时确认；有入边时禁用 | 清空 | 无 |
+| stage | 有内容/是初始时确认；有其他 stage 的入边时禁用 | 清空 | 无 |
 
 共同规则：
 
@@ -1064,7 +1065,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 覆盖确认 | `用当前内容覆盖服务端草稿？服务端较新的修改会丢失，且不会自动合并。` |
 | 恢复确认 | `恢复会替换编辑器当前内容，并在随后自动保存到服务端。` |
 | 备份较旧 | `本地备份基于 revision 4，服务端已是 revision 7；恢复会覆盖较新的服务端修改。` |
-| 删除 stage 引用 | `删除前需要先移除引用：review 的转移 1；failed 的 retry_to（retry 时进入的 stage）；初始 stage。` |
+| 删除 stage 引用 | `删除前需要先移除引用：review 的转移 1；failed 的 retry_to（retry 时进入的 stage）。` |
 | 删除角色引用 | `仍在使用：review 的 active_roles；review 的操作 approve。` |
 | 删除变量 | `删除变量 approved？引用它的 action 和 on 会校验失败：review 的转移 1。` |
 | 事件上限 | `每个 stage 每种事件最多一个；四种事件都已声明。` |
@@ -1229,7 +1230,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 1. 选中 operation，Delete：删除，选中下一个；撤销恢复并选中它。
 2. 上移 operation：选中跟随该 operation，不跳到另一个。
-3. 删除被引用的 stage：入边（`transition.to`）或其它 stage 的 `reject_to` / `retry_to` 指向它时按钮禁用，引用可点击定位（转移项定位到该转移，stage 引用定位到持有字段的 stage）。
+3. 删除被引用的 stage：其它 stage 的入边（`transition.to`）或其它 stage 的 `reject_to` / `retry_to` 指向它时按钮禁用，引用可点击定位（转移项定位到该转移，stage 引用定位到持有字段的 stage）；本 stage 自己的 `transition.to` / `reject_to` / `retry_to` 不阻断删除。
 4. 删除初始 stage 且没有入边：确认后清空初始标记，校验提示重新指定。
 5. 删除被引用的变量：列出受影响的 action/on；确认后删除；校验定位。
 

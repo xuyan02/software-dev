@@ -278,22 +278,6 @@ export function roleReferences(body: WorkflowBody, name: string): string[] {
   return references;
 }
 
-/** Places a stage name is referenced from, for safe deletion. */
-export function stageReferences(body: WorkflowBody, name: string): string[] {
-  const references: string[] = [];
-  if (body.initial_stage === name) references.push('初始 stage');
-  for (const stage of body.stages) {
-    if (stage.reject_to === name) references.push(`${stage.name} 的 reject_to`);
-    if (stage.retry_to === name) references.push(`${stage.name} 的 retry_to`);
-    stage.transitions.forEach((transition, index) => {
-      if (transition.to === name) {
-        references.push(`${stage.name} 的转移 ${index + 1}`);
-      }
-    });
-  }
-  return references;
-}
-
 export function moveItem<T>(items: T[], index: number, delta: number): void {
   const target = index + delta;
   if (target < 0 || target >= items.length) return;
@@ -570,18 +554,27 @@ export interface ReferenceTarget {
   selection: Selection;
 }
 
-/** Clickable places a stage is referenced from, for the delete guard. */
+/**
+ * Clickable references that block deleting a stage: another stage's `transition.to`, or another
+ * stage's `reject_to` / `retry_to`.
+ *
+ * References the stage holds itself are not included, and `initial_stage` is not either: none of
+ * them can be left dangling by the delete. Deleting a stage removes its own transitions and its
+ * own `reject_to` / `retry_to` (and clears `initial_stage`, see `StageInspector`), so listing them
+ * would only make the stage undeletable - the self link selects the stage that is already
+ * selected, which is a dead end for the "remove the reference first" hint. Same rule for the
+ * labels of the remaining kinds: `reject_to` is where `reject` re-enters (the failure path is
+ * `retry_to`), so each field is listed under its own name instead of a shared "recovery" label.
+ * A selection carries no field, so a `reject_to` / `retry_to` link selects the owning stage,
+ * whose panel holds the reference (and the publish error focuses it there).
+ */
 export function stageIncomingReferences(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
   for (const stage of body.stages) {
-    // A stage used as a `reject_to` / `retry_to` target cannot be deleted either; the runtime
-    // would fail to enter it. These are not "recovery" references: `reject_to` is where
-    // `reject` re-enters (the failure path is `retry_to`), so each field is listed under its
-    // own name. A selection carries no field, so the link selects the owning stage, whose
-    // panel holds the reference (and the publish error focuses it there).
+    if (stage.name === name) continue;
     if (stage.reject_to === name) {
       references.push({
         label: `${stage.name} 的 reject_to（reject 时进入的 stage）`,
