@@ -210,9 +210,18 @@ impl MemoryTasks {
         // every event this partition appended above the cursor, so the next round applied
         // them a second time - a replayed `OperationReceived` fails against the stage the
         // task has already moved to, and the task never advances again.
-        if !appended.is_empty() || !carried.is_empty() {
-            self.cursors.insert(task_id, self.seq);
-        }
+        //
+        // It is written whether or not this partition appended anything, because it means
+        // "the last sequence number this partition applied", not "the last one it made".
+        // `foundry_domain::apply` returns `unchanged` on several paths that really are reached
+        // (a trigger that arrives after the task completed, an operation for another stage, a
+        // platform `DispatchRequested`, a stage that declares no handler for the event), so a
+        // partition can consume an event and append none. Skipping the write there left that
+        // event pending: `process_pending` picked the task on every tick, re-applied the same
+        // event forever, kept it in the page of `limit` ids, and a handler whose only effect is
+        // `create_issue` added an issue per tick. `PostgresTaskDispatcher::process` writes its
+        // cursor outside the event loop for the same reason.
+        self.cursors.insert(task_id, self.seq);
         for event in carried {
             self.seq += 1;
             self.events.push((self.seq, event.clone()));
@@ -986,6 +995,44 @@ mod tests {
             Some("working"),
             "the second event counted no active child and left working while code_develop was \
              still in progress"
+        );
+    }
+
+    /// A trigger that produces no event still has to move the cursor.
+    ///
+    /// `foundry_domain::apply` answers `unchanged` on several reachable paths (a trigger that
+    /// arrives after the task completed, an operation for another stage, a platform
+    /// `DispatchRequested`, a stage that declares no handler for the event), so one partition can
+    /// consume an event and append none of its own. Writing the cursor only when the partition
+    /// appended something left that event pending: `process_pending` selected the task on every
+    /// tick and applied the same event again, and a handler whose only effect is `create_issue`
+    /// added an issue per tick.
+    #[tokio::test]
+    async fn a_trigger_that_produces_no_event_still_moves_the_cursor() {
+        let store = Arc::new(InMemoryStore::new());
+        store.seed_builtin_workflows().unwrap();
+        let project_id = Uuid::now_v7();
+        let mut parent = running_task(project_id, None, "development_iteration", "working");
+        parent.state = TaskState::Completed;
+        let child = running_task(project_id, Some(parent.id), "code_develop", "work");
+        {
+            let mut state = store.tasks.write().expect("lock poisoned");
+            state.insert(&parent, &[], &[]).unwrap();
+            state.insert(&child, &[], &[]).unwrap();
+            state.append(&[child_state_changed(parent.id, &child, TaskState::Completed)]);
+        }
+
+        let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+        assert_eq!(
+            dispatcher.process_pending(100).await.unwrap(),
+            1,
+            "the trigger was pending before the first round"
+        );
+        assert_eq!(
+            dispatcher.process_pending(100).await.unwrap(),
+            0,
+            "the applied trigger appended no event of its own, so the cursor stayed behind and \
+             every round applied it again"
         );
     }
 }
