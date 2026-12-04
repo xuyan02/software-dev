@@ -96,10 +96,18 @@ impl ArcheSsh {
                     .to_string(),
             );
         }
+        let mut changed = false;
         let private_key = match self.load_key(account_id).await? {
             Some(private_key) => private_key,
             None => {
-                let (public_key, private_key) = generate_keypair(account_id)?;
+                changed = true;
+                // `ssh-keygen` is a child process: run it where blocking calls belong instead of
+                // on the runtime worker this task sits on. The credential mutex is held across it
+                // either way, so nothing queues behind it that did not already.
+                let (public_key, private_key) =
+                    tokio::task::spawn_blocking(move || generate_keypair(account_id))
+                        .await
+                        .map_err(|error| format!("generate agent SSH key: {error}"))??;
                 let fingerprint = fingerprint(&public_key);
                 let sealed = self.seal(private_key.as_bytes())?;
                 sqlx::query(
@@ -122,8 +130,14 @@ impl ArcheSsh {
                 private_key
             }
         };
-        self.write_allowlist(account_id, repo)?;
-        self.write_authorized_keys().await?;
+        changed |= self.write_allowlist(account_id, repo)?;
+        // Rewriting the host key file is only needed when this request changed what it says.
+        // It reads every key row, stats every repository and rewrites the file, and every agent
+        // that starts a shell asks for a credential: doing it unconditionally made one file
+        // rewrite per agent per start, all of them inside the one credential lock.
+        if changed {
+            self.write_authorized_keys().await?;
+        }
         Ok(ArcheSshCredential {
             url: format!("{}/{repo}", self.base),
             private_key,
@@ -182,11 +196,7 @@ impl ArcheSsh {
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("list agent SSH keys: {error}"))?;
-        // Who is the admin is a host decision and not an agent's: the list lives next to
-        // the keys this file is rewritten from, so it survives every rewrite instead of
-        // being erased by the next credential request.
-        let admins = self.admin_accounts()?;
-        let mut text = String::new();
+        let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             let account_id: Uuid = row
                 .try_get("account_id")
@@ -194,47 +204,34 @@ impl ArcheSsh {
             let public_key: String = row
                 .try_get("public_key")
                 .map_err(|error| format!("read agent public key: {error}"))?;
-            let allowlist = self
-                .server_root
-                .join("allowlists")
-                .join(account_id.to_string());
-            let repo = fs::read_to_string(&allowlist).unwrap_or_default();
-            let repo = repo.trim();
-            if !repo.is_empty() && self.repos_root.join(repo).join(".arche").is_dir() {
-                text.push_str(&authorized_keys_line(
-                    &public_key,
-                    &self.repos_root,
-                    repo,
-                    admins.contains(&account_id),
-                )?);
-            }
+            keys.push((account_id, public_key));
         }
-        let path = self.server_root.join("authorized_keys");
-        write_atomic(&path, text.as_bytes())?;
-        set_mode(&path, 0o644)
+        // Rendering the file reads one allowlist and stats one repository per key, and then
+        // rewrites the file: file work, so it belongs on a blocking thread rather than on the
+        // runtime worker that is also serving HTTP and the scheduler.
+        let server_root = self.server_root.clone();
+        let repos_root = self.repos_root.clone();
+        tokio::task::spawn_blocking(move || {
+            render_authorized_keys(&server_root, &repos_root, &keys)
+        })
+        .await
+        .map_err(|error| format!("write authorized_keys: {error}"))?
     }
 
-    /// The accounts whose Arche SSH key is the admin, from the host's list.
-    ///
-    /// The control plane rewrites `authorized_keys` from the database on every
-    /// credential request and at startup, so a third argument added by hand would be
-    /// erased by the next rewrite. The list is therefore a file of its own
-    /// (`~/.foundry/arche-sshd/admins`, one account id per line, `#` for a comment), owned
-    /// by the host: adding an account there makes its next key line the admin one, and
-    /// removing it takes the mode away again. A line that is not an account id is an
-    /// error rather than a skip - a key that silently did not become the admin would look
-    /// configured while behaving like a client.
-    fn admin_accounts(&self) -> Result<HashSet<Uuid>, String> {
-        read_admin_accounts(&self.server_root)
-    }
-
-    fn write_allowlist(&self, account_id: Uuid, repo: &str) -> Result<(), String> {
+    /// Record which repository this account may reach. The answer says whether the file
+    /// changed, which is what decides if the host key file has to be rewritten.
+    fn write_allowlist(&self, account_id: Uuid, repo: &str) -> Result<bool, String> {
         let path = self
             .server_root
             .join("allowlists")
             .join(account_id.to_string());
-        write_atomic(&path, format!("{repo}\n").as_bytes())?;
-        set_mode(&path, 0o644)
+        let wanted = format!("{repo}\n");
+        if fs::read_to_string(&path).is_ok_and(|current| current == wanted) {
+            return Ok(false);
+        }
+        write_atomic(&path, wanted.as_bytes())?;
+        set_mode(&path, 0o644)?;
+        Ok(true)
     }
 
     fn known_hosts(&self) -> Result<String, String> {
@@ -403,6 +400,40 @@ fn read_admin_accounts(server_root: &Path) -> Result<HashSet<Uuid>, String> {
         accounts.insert(account);
     }
     Ok(accounts)
+}
+
+/// Render the host `authorized_keys` file from the keys and allowlists on disk.
+///
+/// Blocking by nature - one `read_to_string` and one `stat` per account, then an atomic
+/// rewrite - so its one caller runs it through `spawn_blocking`. It was inline in the async
+/// write path, which meant every credential request did this file work on a runtime worker
+/// while holding the credential lock.
+fn render_authorized_keys(
+    server_root: &Path,
+    repos_root: &Path,
+    keys: &[(Uuid, String)],
+) -> Result<(), String> {
+    // Who is the admin is a host decision and not an agent's: the list lives next to the keys
+    // this file is rewritten from, so it survives every rewrite instead of being erased by the
+    // next credential request.
+    let admins = read_admin_accounts(server_root)?;
+    let mut text = String::new();
+    for (account_id, public_key) in keys {
+        let allowlist = server_root.join("allowlists").join(account_id.to_string());
+        let repo = fs::read_to_string(&allowlist).unwrap_or_default();
+        let repo = repo.trim();
+        if !repo.is_empty() && repos_root.join(repo).join(".arche").is_dir() {
+            text.push_str(&authorized_keys_line(
+                public_key,
+                repos_root,
+                repo,
+                admins.contains(account_id),
+            )?);
+        }
+    }
+    let path = server_root.join("authorized_keys");
+    write_atomic(&path, text.as_bytes())?;
+    set_mode(&path, 0o644)
 }
 
 fn authorized_keys_line(
