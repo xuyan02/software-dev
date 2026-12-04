@@ -7,7 +7,7 @@ interaction-progress
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --value-description   进度值的含义和范围，必填
     --label               可选，说明进度代表什么
-    --position            一句话说明进度的作用
+    --position            一句话说明进度的作用，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 
   宿主：

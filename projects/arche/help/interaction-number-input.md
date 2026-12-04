@@ -13,7 +13,7 @@ interaction-number-input
     --max            数值上限
     --step           数值步长；不填默认 1
     --validation     整数/小数规则和错误提示
-    --position       一句话说明字段让用户填写什么
+    --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

@@ -356,6 +356,12 @@ enum Command {
         /// current branch to origin/<branch>.
         #[arg(long)]
         discard: bool,
+        /// With --rebase, rebase onto the remote tip of another branch instead of
+        /// this branch's own. Merging is a fast-forward, so a branch that fell
+        /// behind its merge request's target only merges after this brings the
+        /// target's commits in.
+        #[arg(long)]
+        onto: Option<String>,
     },
     /// Source Git worktree operations.
     Source {
@@ -896,8 +902,16 @@ fn main() -> Result<()> {
             rebase,
             manual,
             discard,
+            onto,
         } => {
             let repo = Repository::open(".")?;
+            if let Some(onto) = onto {
+                if discard || manual {
+                    bail!("--onto cannot be combined with --discard or --manual");
+                }
+                arche_client::pull_onto(&repo, &onto)?;
+                return Ok(());
+            }
             if discard {
                 if rebase || manual {
                     bail!("--discard cannot be combined with --rebase or --manual");

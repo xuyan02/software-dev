@@ -10,7 +10,7 @@ interaction-file-upload
     --max-size    单文件大小上限，字节
     --multiple    是否允许多文件；不填默认 false
     --required    是否必填；不填默认 false
-    --position    一句话说明上传什么文件
+    --position    一句话说明上传什么文件，必填（`arche check interaction` 要求非空）
     --note        特殊状态说明
 
   宿主：

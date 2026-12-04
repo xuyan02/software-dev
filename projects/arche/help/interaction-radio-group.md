@@ -9,7 +9,7 @@ interaction-radio-group
     --options-description   互斥选项，必填
     --required              是否必选；不填默认 false
     --default               固定设计默认选项
-    --position              一句话说明这组选项让用户决定什么
+    --position              一句话说明这组选项让用户决定什么，必填（`arche check interaction` 要求非空）
     --note                  特殊状态说明
 
   宿主：

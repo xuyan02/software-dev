@@ -397,3 +397,58 @@ fn a_pull_completes_the_branch_from_the_whole_listing_a_server_without_a_branch_
         "the pull did not fast-forward to the tip the remote has"
     );
 }
+
+/// `pull --onto <branch>` rebases the current branch onto another branch's remote
+/// tip. Merging is a fast-forward, so a task branch that fell behind the branch its
+/// merge request targets can only merge after the target is an ancestor of it; a
+/// plain `pull --rebase` only carries the commits of the branch itself.
+#[test]
+fn a_pull_onto_brings_another_branch_into_the_current_one() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let first = origin.commit_index("on main", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+    let repo = arche_client::clone_from(&remote, &dir, Some("main")).unwrap();
+
+    // A task branch with nothing of its own yet, while the target moves on.
+    repo.branch_create("task").unwrap();
+    repo.checkout("task", false).unwrap();
+    origin.create_technical_system("later").unwrap();
+    origin.add_all().unwrap();
+    let second = origin.commit_index("later on main", false).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), first);
+
+    arche_client::pull_onto(&repo, "main").unwrap();
+
+    assert_eq!(
+        repo.head_commit().unwrap(),
+        second,
+        "the task branch did not reach the target tip, so its merge is still not a fast-forward"
+    );
+    assert_eq!(repo.ref_hash("refs/heads/task").unwrap(), Some(second));
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(second)
+    );
+
+    // A branch with its own objects and a target that added different objects: the
+    // three-way object merge reports the object it cannot merge instead of dropping
+    // one side, so the round fails on a named qname rather than silently producing a
+    // branch that still cannot be fast-forwarded.
+    repo.create_technical_system("on-task").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("on task", false).unwrap();
+    origin.create_technical_system("later-still").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("later-still on main", false).unwrap();
+
+    let error = arche_client::pull_onto(&repo, "main").unwrap_err();
+    assert!(
+        error.to_string().contains("rebase conflicts"),
+        "a rebase that cannot merge an object must name it, got: {error}"
+    );
+}

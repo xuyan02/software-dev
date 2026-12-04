@@ -38,5 +38,5 @@ mod tests;
 
 pub use clone::clone_from;
 pub use fetch::fetch;
-pub use pull::{PullOutcome, pull, pull_discard};
+pub use pull::{PullOutcome, pull, pull_discard, pull_onto};
 pub use push::push;

@@ -5,7 +5,7 @@ interaction-menu
 
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
-    --position   一句话说明菜单的用途
+    --position   一句话说明菜单的用途，必填（`arche check interaction` 要求非空）
     --note       特殊状态或边界说明
 
   宿主：

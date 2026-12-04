@@ -8,7 +8,7 @@ interaction-tree
     --data-description    树的数据范围，必填
     --node-description    每个节点显示什么，必填
     --selection           none、single 或 multiple；不填默认 none
-    --position            一句话说明树让用户查看什么
+    --position            一句话说明树让用户查看什么，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 
   宿主：

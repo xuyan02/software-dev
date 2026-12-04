@@ -483,19 +483,31 @@ impl Node for StageVerifyNode {
 
 /// Sync an existing branch before the agent starts working.
 ///
+/// `onto` is the branch this work merges into. A merge request is fast-forwarded,
+/// which needs the target to be an ancestor of the source branch; a source that
+/// fell behind the target (another task merged first) can never satisfy that, and
+/// `arche pull --rebase` alone only brings the commits of the branch itself. So the
+/// sync rebases the branch onto the remote tip of `onto`, which is what makes the
+/// next merge a fast-forward instead of a conflict round that repeats unchanged.
+///
 /// Prepared workspaces are disposable. If pulling fails for any reason, take
 /// the remote branch as-is and discard the local branch commit, index and
 /// worktree changes.
-async fn pull_before_work(ctx: &mut Context, workspace: &str) -> Result<(), String> {
-    let output = call_shell(
-        ctx,
-        &format!("cd {} && arche pull --rebase", quote(workspace)),
-    )
-    .await?;
+async fn pull_before_work(
+    ctx: &mut Context,
+    workspace: &str,
+    onto: Option<&str>,
+) -> Result<(), String> {
+    let onto = onto.map(str::trim).filter(|branch| !branch.is_empty());
+    let command = match onto {
+        Some(branch) => format!("arche pull --rebase --onto {}", quote(branch)),
+        None => "arche pull --rebase".to_owned(),
+    };
+    let output = call_shell(ctx, &format!("cd {} && {command}", quote(workspace))).await?;
     if output.exit_code == Some(0) {
         return Ok(());
     }
-    let pull_error = command_error("arche pull --rebase", &output);
+    let pull_error = command_error(&command, &output);
     let discard = call_shell(
         ctx,
         &format!("cd {} && arche pull --discard", quote(workspace)),
@@ -532,6 +544,17 @@ async fn prepare_arche(
     if url.trim().is_empty() {
         return Err("project has no Arche design remote".to_owned());
     }
+    // Only the conflict round needs the target branch in this branch: every other
+    // stage starts from it and its own commits are the design work. `--onto` walks
+    // the same three-way object merge as `pull --rebase`, so an object both sides
+    // changed still ends the round with a named conflict instead of a merge request
+    // that can never be fast-forwarded.
+    let stage = ctx.var::<String>("stage").unwrap_or_default();
+    let rebase_onto = if stage.trim() == "conflict_resolution" {
+        Some(base.clone())
+    } else {
+        None
+    };
     let branch = if branch_prefix.ends_with('/') || branch_prefix.ends_with('-') {
         format!("{}{}", branch_prefix, task_id.trim())
     } else {
@@ -593,14 +616,14 @@ async fn prepare_arche(
                 ),
             )
             .await?;
-            pull_before_work(ctx, &arche_workspace).await?;
+            pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
         } else {
             // A previous run may have left the workspace on the branch while
             // another agent advanced the remote. Fast-forward when the
             // workspace is clean; keep uncommitted work otherwise.
             let report = status(ctx, &arche_workspace).await?;
             if report.staged.is_empty() && report.unstaged.is_empty() {
-                pull_before_work(ctx, &arche_workspace).await?;
+                pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
             }
         }
     } else {
@@ -634,7 +657,7 @@ async fn prepare_arche(
                     ),
                 )
                 .await?;
-                pull_before_work(ctx, &arche_workspace).await?;
+                pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
             }
             if local_exists {
                 shell_run(

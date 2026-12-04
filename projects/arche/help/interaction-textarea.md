@@ -11,7 +11,7 @@ interaction-textarea
     --default        固定设计默认值
     --rows           可见行数；不填默认 3
     --validation     长度限制和错误提示
-    --position       一句话说明字段让用户填写什么
+    --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

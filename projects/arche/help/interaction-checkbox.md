@@ -8,7 +8,7 @@ interaction-checkbox
     --label       复选框文字，必填
     --default     true 或 false；设计默认值
     --required    是否必须勾选；不填默认 false
-    --position    一句话说明勾选的含义
+    --position    一句话说明勾选的含义，必填（`arche check interaction` 要求非空）
     --note        特殊状态说明
 
   宿主：

@@ -10,8 +10,9 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
 不要执行 arche fetch、arche checkout、arche pull、arche add、arche commit、arche push，
 也不要执行 arche clone 或创建、删除、切换分支。
 不要移动、删除或替换 /home/project 或 /home/project/.arche，不要直接读写 .arche 目录。
-工作区或 arche 命令异常时，用 `task_comment` 写下失败的命令、退出码和输出，再停止本轮；
-不要自行修复工作区。评审门禁只看「本轮新增的 open 评论」，什么都不写等于这一轮被判通过。
+工作区或 arche 命令异常时，先写一条针对根对象的 open 评论让它可见（评审门禁只看「本轮新增的
+open 评论」，什么都不写等于这一轮被判通过）：`arche comment add interaction "本轮无法审查：<失败的命令与原因>"`；
+再用 `task_comment` 写下失败的命令、退出码和输出，然后停止本轮；不要自行修复工作区。
 不要调用 task_allowed_operations 或 task_operation。
 提交、推送和阶段完成由运行时节点负责。
 

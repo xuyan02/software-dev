@@ -10,7 +10,7 @@ interaction-rich-text-editor
     --required       是否必填；不填默认 false
     --toolbar        允许的格式能力；可重复
     --validation     长度或内容限制
-    --position       一句话说明编辑什么内容
+    --position       一句话说明编辑什么内容，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

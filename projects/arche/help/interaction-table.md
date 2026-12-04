@@ -8,7 +8,7 @@ interaction-table
     --column              列名和顺序；可重复，必填
     --data-description    数据来源和范围，必填
     --selection           none、single 或 multiple；不填默认 none
-    --position            一句话说明表格让用户查看什么
+    --position            一句话说明表格让用户查看什么，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 
   宿主：

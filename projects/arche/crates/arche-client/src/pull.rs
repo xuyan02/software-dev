@@ -178,6 +178,37 @@ pub fn pull_discard(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
+/// Rebase the current branch onto another branch of the remote.
+///
+/// `pull --rebase` only carries the remote commits of the *same* branch, so a branch
+/// that fell behind the branch its merge request targets never learns about the
+/// target's commits. Merging is a fast-forward, which needs the target to be an
+/// ancestor of the source; rebasing the source onto the target is what makes that
+/// true again. The objects are merged by the same three-way merge `pull --rebase`
+/// uses (`Repository::rebase_onto`), so an object changed on both sides is an error
+/// naming the qname rather than a silent overwrite.
+pub fn pull_onto(repo: &Repository, onto: &str) -> Result<PullOutcome> {
+    let onto = onto.trim();
+    if onto.is_empty() {
+        bail!("pull --onto needs a branch name");
+    }
+    let head = repo.head_snapshot()?;
+    if repo.index_snapshot()?.as_ref() != &head || repo.worktree_snapshot()?.as_ref() != &head {
+        bail!("index or worktree has local changes; commit or reset first");
+    }
+    let progress = Progress::new("pull --onto (fetch)");
+    // The transfer is scoped to the branch being rebased onto: that is the ref this
+    // command reads, and every object it needs hangs off that tip.
+    transfer_carrying(repo, onto, "pull --onto")?;
+    let Some(upstream) = repo.ref_hash(&format!("refs/remotes/origin/{onto}"))? else {
+        bail!("pull --onto: the remote has no branch {onto} to rebase onto");
+    };
+    progress.set_phase("pull --onto (rebase)");
+    repo.rebase_onto(upstream)?;
+    repack_quiet(repo, "pull --onto");
+    Ok(PullOutcome::Normal)
+}
+
 use crate::fetch::transfer_carrying;
 use crate::local::repack_quiet;
 use crate::progress::Progress;

@@ -5,7 +5,7 @@ interaction-image
 
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
-    --position   说明显示什么图片
+    --position   说明显示什么图片，必填（`arche check interaction` 要求非空）
     --note       替代文本和没有图片时的回退
 
   宿主：

@@ -5,7 +5,7 @@ interaction-avatar
 
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
-    --position   说明显示谁的头像
+    --position   说明显示谁的头像，必填（`arche check interaction` 要求非空）
     --note       替代文本和无头像时的回退
 
   宿主：

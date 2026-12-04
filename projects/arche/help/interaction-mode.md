@@ -7,7 +7,7 @@ interaction-mode
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --prompt-text   持续等待输入时的提示，必填
     --command       可用的根 command qname；可重复
-    --position      一句话说明模式做什么
+    --position      一句话说明模式做什么，必填（`arche check interaction` 要求非空）
     --note          特殊状态说明
 
   宿主：

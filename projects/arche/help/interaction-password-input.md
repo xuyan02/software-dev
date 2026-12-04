@@ -9,7 +9,7 @@ interaction-password-input
     --placeholder    空值提示，可选
     --required       是否必填；不填默认 false
     --validation     长度或复杂度要求
-    --position       一句话说明字段让用户填写什么
+    --position       一句话说明字段让用户填写什么，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

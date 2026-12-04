@@ -11,9 +11,10 @@
 工作方式：
 
 1. Arche 工作区在 `/home/project`，平台已检出需求分支。先确认工作区：
-   `cd /home/project && arche status`；命令报错时用 `task_comment` 写下失败的命令、退出码与输出，
-   再停止本轮（不要自行修复工作区）。评审门禁只看「本轮新增的 open 评论」，什么都不写等于
-   这一轮被判通过。
+   `cd /home/project && arche status`；命令报错、或读不到需求空间全文时，先写一条针对根对象的
+   open 评论让它可见（评审门禁只看「本轮新增的 open 评论」，什么都不写等于这一轮被判通过）：
+   `arche comment add requirement "本轮无法审查：<失败的命令与原因>"`；
+   再用 `task_comment` 写下失败的命令、退出码与输出，然后停止本轮（不要自行修复工作区）。
    读取需求空间全文（`shell` 只把前 64 KiB 交给模型，超长输出会被截断且没有提示，
    所以先落盘再分块读，直到覆盖 `wc -l` 给出的全部行）：
    `arche show requirement --format md --recursive --with-qname > /tmp/requirement.md && wc -l /tmp/requirement.md`

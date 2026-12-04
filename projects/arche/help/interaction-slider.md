@@ -10,7 +10,7 @@ interaction-slider
     --max         数值上限，必填
     --step        数值步长；不填默认 1
     --default     设计默认值，整数
-    --position    一句话说明滑块让用户调整什么
+    --position    一句话说明滑块让用户调整什么，必填（`arche check interaction` 要求非空）
     --note        特殊状态说明
 
   宿主：

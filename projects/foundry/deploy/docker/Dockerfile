@@ -19,7 +19,7 @@ COPY projects/template-core ./projects/template-core
 COPY shared ./shared
 # The control plane starts `foundry-agentd` from its own directory, so both
 # binaries have to be in the runtime image (README "本地启动").
-RUN cargo build --release -p foundry-control-plane -p foundry-agentd
+RUN cargo build --release -p foundry-control-plane -p foundry-agentd -p arche
 
 # The workflow editor is a separate SPA; its dist/ is not part of cargo.
 FROM node:22-bookworm-slim AS editor
@@ -56,6 +56,10 @@ RUN printf 'foundry:100000:65536\n' >> /etc/subuid \
     && printf 'foundry:100000:65536\n' >> /etc/subgid
 COPY --from=builder /src/target/release/foundry-control-plane /usr/local/bin/foundry-control-plane
 COPY --from=builder /src/target/release/foundry-agentd /usr/local/bin/foundry-agentd
+# The shell image every `shell = true` agent runs is built from this binary, so
+# the agent and the control plane always speak the same Arche CLI.
+COPY --from=builder /src/target/release/arche /usr/local/bin/arche
+COPY projects/foundry/deploy/docker/capsule-setup.sh /usr/local/bin/foundry-capsule-setup
 COPY --from=editor /src/web/workflow-editor/dist /usr/local/share/foundry-editor
 # Both binaries read `~/.foundry/foundry.toml`; the compose file mounts a volume
 # here so the Arche repositories, agent workspaces and the credential master key

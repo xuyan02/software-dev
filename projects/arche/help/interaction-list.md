@@ -8,7 +8,7 @@ interaction-list
     --data-description    列表数据，必填
     --item-description    每一项显示什么，必填
     --selection           none、single 或 multiple；不填默认 none
-    --position            一句话说明列表让用户查看什么
+    --position            一句话说明列表让用户查看什么，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 
   宿主：

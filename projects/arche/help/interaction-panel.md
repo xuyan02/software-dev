@@ -6,7 +6,7 @@ interaction-panel
 
   字段：
     --display-name   面板控件名称，必填；如“筛选条件面板”
-    --position       一句话说明分组的作用
+    --position       一句话说明分组的作用，必填（`arche check interaction` 要求非空）
     --note           特殊状态或边界说明
 
   宿主：

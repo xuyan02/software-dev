@@ -20,13 +20,15 @@
 已实现 `projects/foundry/crates/agent-runtime` 的运行时：
 
 - 模型：`OpenAiCompatibleModel`（OpenAI/DeepSeek/Ollama/vLLM），重试、超时、工具调用、usage。
-- 工具：`ToolRegistry`、`EchoTool`、`LocalSandbox`、Foundry 需求文档工具。
+- 工具：`ToolRegistry`、`EchoTool`、`LocalSandbox` 与 Foundry 业务工具（项目、议题、任务、
+  合并请求、Arche）；没有 `document.*` 数据库文档工具（锚点文档已删除）。
 - MCP：`McpClient`（initialize/tools list/tools call）、`StdioTransport`。
-- 循环：模型 → 工具 → 观察 → 最终答案；预算、取消、轨迹。
-- 轨迹：`InMemoryTrajectory`、`PostgresTrajectorySink`、`agent_runs`/`agent_steps` 迁移。
-- 成本：`Pricing`、`Usage::cost_usd`、`RunResult.cost_usd`。
+- 循环：模型 → 工具 → 观察 → 最终答案；预算与取消。
+- 轨迹与成本：**未实现**。`agent_runs` / `agent_steps` 已由
+  `migrations/0027_drop_agent_runs.sql` 删除，`crates/agent-runtime` 没有 trajectory 模块；
+  `RunResult` 只有 `final_message`，没有 `cost_usd`。
 - 评测：`EvaluationCase`、`EvaluationReport`、`evaluate_case`、`evaluate_suite`。
-- 人类交互：`HumanInteraction`、`human.ask`（保留）；统一 Issue 讨论：`task.links.list`、`issue.get`、`issue.comment`。
+- 人类交互：`HumanInteraction`、`human.ask`；统一 Issue 讨论：`task.links.list`、`issue.get`、`issue.comment`。
 - 暂停/恢复：**未实现**。`crates/agent-runtime/src/error.rs` 只有 `RunError::Graph`，没有
   `RunOutcome`；`AgentRuntime` 没有 `resume`；仓库里也没有 checkpoint 类型。
 - Agent 进程：`services/agentd` 每个 Agent 一个常驻进程，只领取分配到该定义的 Run；控制平面 supervisor 启动/停止/重启并记录进程状态。`/agents` 管理定义、绑定和进程。
@@ -42,7 +44,8 @@
   `project/document` 对象承载）。
 - CLI：`foundry-agent demo|run|clarify`。
 
-尚未实现：AgentDefinition/版本/绑定、评测晋升、Docker/VM 沙箱、策略/审批/证据、HTTP MCP transport、上下文 token 预算、多 Agent。
+尚未实现：AgentDefinition 的版本与评测晋升（定义/绑定只有简化版）、Docker/VM 沙箱、策略/审批/证据、
+HTTP MCP transport、上下文 token 预算、多 Agent、轨迹与成本记录。
 
 ## 0. 结论
 

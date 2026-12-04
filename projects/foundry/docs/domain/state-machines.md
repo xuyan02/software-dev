@@ -98,8 +98,8 @@ stage 名，不是任务状态。
 
 `decisions` 表与 Decision 聚合已由 `migrations/0075_drop_decisions_and_links.sql` 删除
 （它从来没有仓储、用例、路由或事件生产者），`crates/domain/src/lib.rs` 里也没有
-`decision` 模块。下面这张表是 RFC 0008/0009 的设计目标，不是现行约束；决策结论目前写进
-议题处置、任务结果或设计文档，理由与证据用评论记录。
+`decision` 模块。RFC 0008/0009 里的 `Open → Decided → Reopened/Superseded` 只是设计目标，
+本文不再把它列为现行状态机；决策结论目前写进议题处置、任务结果或设计文档，理由与证据用评论记录。
 
 ## Account
 

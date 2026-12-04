@@ -6,7 +6,7 @@ interaction-text
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --content    静态文本或明确的文案模板，必填
-    --position   一句话说明这段文字的作用
+    --position   一句话说明这段文字的作用，必填（`arche check interaction` 要求非空）
     --note       特殊状态说明
 
   宿主：

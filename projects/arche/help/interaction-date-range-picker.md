@@ -9,7 +9,7 @@ interaction-date-range-picker
     --format         日期格式，例如 `YYYY-MM-DD`，必填
     --required       是否必填；不填默认 false
     --validation     范围规则和错误提示
-    --position       一句话说明字段让用户选择什么范围
+    --position       一句话说明字段让用户选择什么范围，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

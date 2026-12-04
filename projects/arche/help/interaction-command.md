@@ -7,7 +7,7 @@ interaction-command
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --parameter    位置参数或选项，JSON 对象；可重复
-    --position     一句话说明命令做什么
+    --position     一句话说明命令做什么，必填（`arche check interaction` 要求非空）
     --note         特殊状态说明
 
   宿主：

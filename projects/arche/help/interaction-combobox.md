@@ -11,7 +11,7 @@ interaction-combobox
     --required              是否必填；不填默认 false
     --default               固定设计默认值
     --placeholder           空值提示，可选
-    --position              一句话说明字段让用户选择什么
+    --position              一句话说明字段让用户选择什么，必填（`arche check interaction` 要求非空）
     --note                  特殊状态说明
 
   宿主：

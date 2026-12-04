@@ -8,7 +8,7 @@ interaction-chart
     --chart-type          line、bar、pie、area 或 scatter，必填
     --data-description    展示什么数据，必填
     --axes-description    坐标轴含义；无坐标轴时省略
-    --position            一句话说明图表的作用
+    --position            一句话说明图表的作用，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 
   宿主：

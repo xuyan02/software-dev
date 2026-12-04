@@ -622,8 +622,10 @@ foundry change approve <change-request>
 - 现有关系结构只有 `task_links`（`migrations/0013_task_links.sql`）；`links` 与 `decisions` 已由
   `migrations/0075_drop_decisions_and_links.sql` 删除，所以没有「把 links 迁移为边」这一步。
   新的 `artifact_edges`（本文提案）成为血缘真相，初始边只能从现存外键与 `task_links` 推导。
-- 现有 `documents` 表（path、git_revision、status、version）成为 Artifact 的一种类型化投影；文档内容仍在 Git。
-- 现有 `work_items` 和 `tasks` 通过 `artifact_id` 关联；不复制正文到 Artifact。
+- `documents` 元数据表已由 `migrations/0067_drop_anchor_documents.sql` 删除，不再有可直接投影的表；
+  文档（设计对象）现在只存在于 Arche 设计仓库，Artifact 只能按 commit/qname 指向它。
+- `work_items` 已由 `migrations/0028_drop_work_items.sql` 删除，`tasks` 也没有 `artifact_id` 列：
+  工作项与 Artifact 的关联需要新建，不能沿用旧结构。
 - Issue 通过 `derives_from` 或 `satisfies` 连接到 Requirement；Requirement 通过 `implements`/`verifies` 连接到架构、任务和测试。
 - 现有事件日志继续使用；新增 `artifact.created`、`artifact.versioned`、`edge.created`、`baseline.approved`、`change.approved` 等事件类型。
 - 旧数据迁移：先建 Artifact 记录并回填版本；边从现存外键和 `task_links` 推导，标记 `origin=derived`；人工确认后再提升信任。
@@ -681,7 +683,7 @@ foundry change approve <change-request>
 | 图规模 | 递归查询在大量边时变慢 | 先限制深度和关系；必要时物化视图或专用图存储 |
 | 推断边噪音 | 辅助系统建议过多，人工确认成本高 | 只建议高置信度；批量确认；门禁不接受未确认边 |
 | 版本爆炸 | 每次小改动都建版本 | 按语义版本或批准点建版本；草稿和临时产物不建正式版本 |
-| 迁移复杂 | `task_links`、`documents`、`work_items` 的映射 | 分步迁移、兼容视图、回滚脚本 |
+| 迁移复杂 | 只有 `task_links` 可映射为边（`links`/`documents`/`work_items` 均已删除） | 分步迁移、兼容视图、回滚脚本 |
 | 基线粒度 | 需求/架构/发布基线 scope 不同 | 明确 scope；跨 scope 引用用边表达，不混入基线 |
 | 外部引用失效 | commit 被 force-push、镜像被删除 | 标记无效并降级；关键证据要求不可变引用 |
 | 配置引用缺失 | 模型/提示词版本未记录 | 默认降级；关键门禁强制要求 |
@@ -693,4 +695,4 @@ foundry change approve <change-request>
 2. 基线是否支持部分批准？建议不支持，整体批准；部分范围用多个基线。
 3. 影响分析的默认关系集合是哪几类？建议 `implements/verifies/depends_on/satisfies`。
 4. 推断边是否进入基线证据？不进入，只作提示。
-5. 旧 `links` 是否保留写入口？建议只读兼容，新写入统一走 `artifact_edges`。
+5. 已无旧 `links` 表（`0075` 删除）：新关系只写 `task_links` 与将来的 `artifact_edges`，不需要兼容视图。

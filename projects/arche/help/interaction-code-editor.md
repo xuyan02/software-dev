@@ -9,7 +9,7 @@ interaction-code-editor
     --language       设计已知的语言，例如 rust、typescript；未知时省略
     --required       是否必填；不填默认 false
     --validation     语法或长度限制
-    --position       一句话说明编辑什么代码
+    --position       一句话说明编辑什么代码，必填（`arche check interaction` 要求非空）
     --note           特殊状态说明
 
   宿主：

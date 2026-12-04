@@ -1,19 +1,40 @@
 services:
   # What this deployment is responsible for: the API, the console, the workflow
   # editor and the control plane, plus Postgres. Agents and capsules run *inside*
-  # this container through rootless podman (`services/agentd` starts a capsule per
-  # agent), so the container needs `/dev/fuse` and unprivileged user namespaces
-  # from the host, and the two capsule images have to exist in the podman storage
-  # the container uses:
+  # the control-plane container through rootless podman (`services/agentd` starts a
+  # capsule per agent), so the container needs `/dev/fuse`, unprivileged user
+  # namespaces and a seccomp profile that allows `unshare` from the host, and the
+  # two capsule images and the `linux-capsule` network have to exist in the podman
+  # storage the container uses.
   #
-  #   podman build -t localhost/foundry-shell:1      projects/foundry/deploy/shell
-  #   podman build -t localhost/linux-capsule:1      projects/foundry/capsules/linux-capsule/images/linux-capsule
-  #   podman network create linux-capsule
+  # The image carries the podman toolchain (`uidmap`, `slirp4netns`,
+  # `fuse-overlayfs`) and the subordinate id range; `capsule-setup` below produces
+  # the images and the network once. Both steps are required: an image without the
+  # toolchain fails with "cannot create user namespace", and a missing capsule
+  # image or network makes `create_shell` fail for every agent.
   #
-  # `linux-capsule/install.sh` and `deploy/shell/install.sh` do exactly this (plus
-  # the subuid/subgid ranges, which the image already carries) on a host. With a
-  # non-default `FOUNDRY_SHELL_IMAGE`/`FOUNDRY_DESKTOP_IMAGE` name your images the
-  # same way, or agent tasks fail with "image ... is missing".
+  # `capsule-setup` assembles its build contexts under a temporary directory, so the
+  # repository is mounted read-only. `FOUNDRY_SHELL_IMAGE` / `FOUNDRY_DESKTOP_IMAGE`
+  # name other tags if you changed the defaults.
+  capsule-setup:
+    build:
+      context: ../../../..
+      dockerfile: projects/foundry/deploy/docker/Dockerfile
+    entrypoint: ["/usr/local/bin/foundry-capsule-setup"]
+    environment:
+      FOUNDRY_SHELL_IMAGE: ${FOUNDRY_SHELL_IMAGE:-localhost/foundry-shell:1}
+      FOUNDRY_DESKTOP_IMAGE: ${FOUNDRY_DESKTOP_IMAGE:-localhost/linux-capsule:1}
+      FOUNDRY_CAPSULE_REBUILD: ${FOUNDRY_CAPSULE_REBUILD:-0}
+    volumes:
+      - foundry-home:/home/foundry
+      - ../../../..:/src:ro
+    devices:
+      - /dev/fuse
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    restart: "no"
+
   control-plane:
     build:
       context: ../../../..
@@ -27,15 +48,28 @@ services:
       # NOT an administrator password. Ignored once accounts exist.
       FOUNDRY_BOOTSTRAP_PASSWORD: ${FOUNDRY_BOOTSTRAP_PASSWORD:?set FOUNDRY_BOOTSTRAP_PASSWORD for first-run setup}
       RUST_LOG: foundry=info,tower_http=info
+    # Agent capsules need the images and network `capsule-setup` produces; the
+    # service is idempotent, so a rebuild only re-checks both.
     depends_on:
       postgres:
         condition: service_healthy
+      capsule-setup:
+        condition: service_completed_successfully
     # `~/.foundry` holds the only copy of each project's Arche repository,
     # the agent workspaces and the master key that decrypts agent credentials.
     # Without this volume a rebuild of the container (image update, `down` then
     # `up`) throws them away while Postgres keeps the rows pointing at them.
     volumes:
       - foundry-home:/home/foundry
+    # Rootless podman inside the container creates user namespaces, mounts
+    # fuse-overlayfs and runs the capsules' own network: without the FUSE device
+    # and a seccomp profile that permits the syscalls `podman run` needs, every
+    # capsule fails at start.
+    devices:
+      - /dev/fuse
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     restart: unless-stopped
 
   postgres:
