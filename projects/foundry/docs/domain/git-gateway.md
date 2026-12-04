@@ -8,7 +8,9 @@ Foundry 可以作为代码仓库的推送入口，接收 `refs/for/*`，创建 G
 http://<foundry-host>/git/<project-id>.git
 ```
 
-认证使用 Foundry token：
+认证使用 Foundry token。读取（`git-upload-pack`）只要求账号能看到该项目；推送
+（`git-receive-pack`）与其它写入口同一判据：需要 `member` 及以上角色（平台管理员除外），
+`viewer` 推送会得到 403。推送成功后创建的 Git MR 以推送账号为作者。
 
 ```bash
 git -c http.extraHeader="Authorization: Bearer <token>" \

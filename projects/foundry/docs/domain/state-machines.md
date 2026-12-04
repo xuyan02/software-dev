@@ -154,6 +154,11 @@ stage 名，不是任务状态。
 
 成员角色偏序：`Viewer < Member < Maintainer < Owner`。
 
+下表按**人类账号**的项目角色判定。Agent 账号的处置权限不看项目角色：它是项目成员即可
+（`agent_may_advance`，`crates/api-http/src/routes.rs`），详见本节末尾「两个入口的项目角色检查
+并不相同」。也就是说把项目智能体降为 `viewer` 不会让它变成只读；需要限制它时，停用/移出成员
+或改它的工具集，而不是降级角色。
+
 | 动作 | Viewer | Member | Maintainer | Owner | 全局 Admin |
 |---|---|---|---|---|---|
 | 读取项目对象 | ✅ | ✅ | ✅ | ✅ | ✅ |

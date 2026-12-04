@@ -58,6 +58,19 @@ impl MergeRequestRepository for InMemoryStore {
         if !projects.contains_key(&merge_request.project_id) {
             return Err(RepoError::NotFound);
         }
+        // Every actor this call stores names a task (`task_actors.task_id references
+        // tasks (id)`); `MemoryTasks::insert_actors` checks that itself, but it used to run
+        // after `write_task`, so one actor naming a missing task left the task, its events and
+        // the actors before it in the store with no merge request and no way to finish the
+        // call (`MemoryTasks::insert` refuses the same task id afterwards, and `find_for_task`
+        // answers None for ever). The actors are all checked before the first row is written,
+        // so a rejected call leaves the store as it found it.
+        if actors
+            .iter()
+            .any(|actor| actor.task_id != task.id && !tasks.contains(actor.task_id))
+        {
+            return Err(RepoError::NotFound);
+        }
         Self::write_task(&projects, &mut tasks, task, &[], events)?;
         tasks.insert_actors(actors)?;
         requests.insert(merge_request.id, merge_request.clone());

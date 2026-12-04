@@ -23,7 +23,7 @@ use foundry_app::{
     AuthUseCases, CreateGitMergeRequest, GitMergeRequestService, ProjectDetail, ProjectUseCases,
     ServiceError,
 };
-use foundry_domain::Actor;
+use foundry_domain::{Actor, ProjectRole};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -113,6 +113,24 @@ async fn handle(
         Ok(project) => project,
         Err(_) => return gateway_error(StatusCode::FORBIDDEN, "project access denied"),
     };
+    // A push writes to the project repository and, through the pre-receive hook, opens a
+    // merge request as this account; it therefore needs the role the HTTP write endpoints
+    // require (`can_contribute_to_project`: `Member` and up). `project_detail` only answers
+    // "is this project visible to the account", so a `Viewer` used to be able to push
+    // `refs/for/<branch>` and author an MR while the console refused that same account every
+    // other write. Reads (`upload-pack`) keep the visibility check only.
+    if path.contains("git-receive-pack")
+        && !(account.is_admin()
+            || project
+                .project
+                .role_of(account.id)
+                .is_some_and(ProjectRole::can_contribute))
+    {
+        return gateway_error(
+            StatusCode::FORBIDDEN,
+            "project role does not allow contributions",
+        );
+    }
     let repo = match ensure_repo(&state.root, project_id).await {
         Ok(repo) => repo,
         Err(message) => return gateway_error(StatusCode::INTERNAL_SERVER_ERROR, &message),

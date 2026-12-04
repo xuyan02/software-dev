@@ -11,7 +11,19 @@ use crate::InMemoryStore;
 #[async_trait]
 impl TriggerRepository for InMemoryStore {
     async fn insert(&self, trigger: &Trigger) -> Result<(), RepoError> {
+        // A trigger names its project (`migrations/0052_triggers.sql`:
+        // `triggers.project_id ... references projects (id) on delete cascade`), so the project
+        // row is re-checked under the write that stores the trigger, in the `projects` ->
+        // `triggers` order `ProjectRepository::delete` takes the same two locks in. Without it
+        // `TriggerService::create` (which reads the project and the member role, then writes)
+        // let a `DELETE /projects/{id}` land in between: the row was stored after `delete` had
+        // already run its `triggers.retain`, stayed `enabled` with a due `next_run_at`, and
+        // every scheduler tick selected it, failed on the missing project and recorded nothing.
+        let projects = self.projects.read().expect("lock poisoned");
         let mut triggers = self.triggers.write().expect("lock poisoned");
+        if !projects.contains_key(&trigger.project_id) {
+            return Err(RepoError::NotFound);
+        }
         if triggers.iter().any(|existing| existing.id == trigger.id) {
             return Err(RepoError::Duplicate("trigger".to_string()));
         }
@@ -99,6 +111,27 @@ impl TriggerRepository for InMemoryStore {
     }
 
     async fn insert_run(&self, run: &TriggerRun) -> Result<(), RepoError> {
+        // A run names a trigger and the task that run created; both are foreign keys in
+        // `migrations/0052_triggers.sql` (`trigger_runs.trigger_id references triggers (id)`,
+        // `trigger_runs.task_id references tasks (id)`, both `on delete cascade`). The scheduler
+        // writes the run after creating the task, so a `DELETE /projects/{id}` can run in
+        // between and take the trigger, its runs and the task with it; a run stored afterwards
+        // is a row no entry point can reach (`runs` needs a live trigger) and that no sweep
+        // collects. The rows are therefore re-checked here, under the same
+        // `projects` -> `triggers` -> `trigger_runs` order `delete` takes them.
+        let projects = self.projects.read().expect("lock poisoned");
+        let triggers = self.triggers.read().expect("lock poisoned");
+        let tasks = self.tasks.read().expect("lock poisoned");
+        let trigger = triggers
+            .iter()
+            .find(|trigger| trigger.id == run.trigger_id)
+            .ok_or(RepoError::NotFound)?;
+        if !projects.contains_key(&trigger.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if !tasks.contains(run.task_id) {
+            return Err(RepoError::NotFound);
+        }
         self.trigger_runs
             .write()
             .expect("lock poisoned")

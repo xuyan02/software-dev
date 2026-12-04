@@ -4,6 +4,13 @@
 # The daemon is read-only (`git daemon` without receive-pack). Agents fetch
 # `git://<host-ip>:<port>/<repo>.git`; Arche design changes still go through
 # the ds remote, not this server.
+#
+# Only the one bare repository is mounted and therefore served: the container
+# sees `$GIT_ROOT/$REPO_NAME` at `/git/$REPO_NAME` and nothing else. Mounting
+# `$GIT_ROOT` together with `--base-path=/git --export-all` published every
+# repository under it (a developer's own clones included) on an interface the
+# whole network can reach, while the script advertises a single read-only
+# mirror.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -24,7 +31,7 @@ fi
 podman rm -f "$NAME" >/dev/null 2>&1 || true
 podman run -d --name "$NAME" --restart unless-stopped \
     -p "$PORT:$PORT" \
-    -v "$GIT_ROOT:/git:ro" \
+    -v "$GIT_ROOT/$REPO_NAME:/git/$REPO_NAME:ro" \
     "$IMAGE" \
     git daemon --reuseaddr --base-path=/git --export-all --port="$PORT" --listen=0.0.0.0
 

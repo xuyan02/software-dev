@@ -664,6 +664,33 @@ async fn visible_agent(
     }
 }
 
+/// Read `max_bytes` from the end of one agent's log.
+///
+/// The control console polls `/agents/{id}/logs/state` and `/agents/{id}/logs/content` (that
+/// is what `fingerprint` is for), and both read files synchronously: 256 KiB per request on a
+/// request thread, with `std::fs`, stalls a tokio worker and makes every other request of this
+/// process queue behind the log directory. The crate already runs its other blocking work -
+/// every arche repository and git operation - through `spawn_blocking` (`crate::arche`), so the
+/// log reads do the same.
+async fn agent_log_tail(
+    logs: Arc<foundry_shared::AgentLogFiles>,
+    key: String,
+) -> std::io::Result<String> {
+    tokio::task::spawn_blocking(move || logs.tail(&key, 256 * 1024))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// `len:mtime` of the two log files, read off the request thread for the same reason.
+async fn agent_log_fingerprint(
+    logs: Arc<foundry_shared::AgentLogFiles>,
+    key: String,
+) -> std::io::Result<String> {
+    tokio::task::spawn_blocking(move || logs.fingerprint(&key))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 pub async fn agent_logs_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -678,11 +705,10 @@ pub async fn agent_logs_page(
         Err(response) => return response,
     };
     let key = id.to_string();
-    let fingerprint = state
-        .agent_logs
-        .fingerprint(&key)
+    let fingerprint = agent_log_fingerprint(state.agent_logs.clone(), key.clone())
+        .await
         .unwrap_or_else(|_| "none".to_string());
-    match state.agent_logs.tail(&key, 256 * 1024) {
+    match agent_log_tail(state.agent_logs.clone(), key).await {
         Ok(log) => no_store(foundry_web::agent_logs_page(
             &session.context,
             &definition,
@@ -705,7 +731,7 @@ pub async fn agent_log_state(
     if let Err(response) = visible_agent(&state, &session, id).await {
         return response;
     }
-    match state.agent_logs.fingerprint(&id.to_string()) {
+    match agent_log_fingerprint(state.agent_logs.clone(), id.to_string()).await {
         Ok(fingerprint) => no_store_text(fingerprint),
         Err(error) => auth::web_internal(format!("无法读取智能体日志：{error}")),
     }
@@ -723,7 +749,7 @@ pub async fn agent_log_content(
     if let Err(response) = visible_agent(&state, &session, id).await {
         return response;
     }
-    match state.agent_logs.tail(&id.to_string(), 256 * 1024) {
+    match agent_log_tail(state.agent_logs.clone(), id.to_string()).await {
         Ok(log) => no_store_text(foundry_shared::strip_agent_log_prefixes(&log)),
         Err(error) => auth::web_internal(format!("无法读取智能体日志：{error}")),
     }

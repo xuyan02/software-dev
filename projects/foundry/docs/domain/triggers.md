@@ -10,7 +10,7 @@ Trigger
   name
   workflow_id
   input
-  schedule          # manual / every:<minutes> / daily@HH:MM (UTC)
+  schedule          # manual / continuous / every:<minutes> / daily@HH:MM (UTC)
   enabled
   title_template
   description_template
@@ -31,10 +31,20 @@ TriggerRun
 ## 行为
 
 - 定时：控制平面每 30 秒扫描 `enabled`、非 `manual` 且 `next_run_at <= now` 的触发器。
+- 连续（`continuous`）：一次运行结束后 `next_run_at` 立即回到该次运行的时间，所以它不会
+  等到下一个时钟点；上一轮没有可用工作（`continuous_run_is_idle`）时退避 60 分钟
+  （`CONTINUOUS_IDLE_BACKOFF_MINUTES`），有工作时立刻重新武装。平台默认的
+  `requirements_iteration` / `test_iteration` 触发器就是这一种。
+- `every:<minutes>` 与 `daily@HH:MM` 在成功运行后按周期推进 `next_run_at`；失败的定时运行
+  退避 15 分钟再到期（`FAILED_RUN_BACKOFF_MINUTES`）。
 - 同一触发器已有未完成任务时跳过本次运行，不并发、不排队。
 - 手动运行不改变 `next_run_at`，只记录一次 `manual` 运行。
 - 任务 input 会自动加入 `trigger_id`、`trigger_name`、`trigger_reason`。
-- 可触发的流程限制在白名单内：日常检查、检查类流程和技术设计一致性维护。
+- 可触发的流程限制在白名单内（`SCHEDULABLE_WORKFLOWS`：五个检查流程与 `daily_check`），
+  且停用流程（`DISABLED_WORKFLOWS`）一律拒绝：两者都在创建/更新时校验，命中即返回
+  `422`（`workflow cannot be triggered: …` / `workflow is disabled: …`）。白名单里的
+  `design_consistency_maintenance` 已经停用，所以它实际建不出触发器；控制台的触发器表单
+  用同一判据过滤，不列出它。
 
 ## API
 
