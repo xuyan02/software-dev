@@ -11,7 +11,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# Deleted from a generated project by `scripts/new-project.sh`.
+# `scripts/new-project.sh` deletes this block from a generated project: the exemption below
+# exists for the placeholder package name only, and a generated crate is named after its
+# directory, so it keeps the same lint policy as every other member.
 [lints.rust]
 non_snake_case = "allow"
 

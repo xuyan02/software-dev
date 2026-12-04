@@ -47,7 +47,9 @@ fn forget_owner(owner: &str) {
     live_tokens().lock().expect("lock poisoned").remove(token);
 }
 
-/// Whether a container this process did not create is still wanted by the process that did.
+/// Whether the process that created a container this process did not create is gone, i.e.
+/// whether the container is a leftover that may be reclaimed. `true` means "nobody is using
+/// it any more"; an owner that cannot be read at all counts as gone.
 fn owner_is_gone(owner: &str) -> bool {
     let Some((pid, token)) = owner.split_once(':') else {
         return true;
@@ -61,7 +63,12 @@ fn owner_is_gone(owner: &str) -> bool {
     if pid == std::process::id() {
         return !live_tokens().lock().expect("lock poisoned").contains(token);
     }
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    // The owner runs in the same pid namespace as this process, so its pid being absent is
+    // what makes the container a leftover. (`pid` reuse after the owner exited can keep a
+    // leftover alive; that is the safe direction - a container another process is using is
+    // never removed - and the alternative, treating a live pid as gone, deleted the capsule
+    // of a concurrently running process.)
+    !std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;

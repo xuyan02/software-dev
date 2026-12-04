@@ -114,6 +114,7 @@ pub async fn run(
         project_id: request.project_id.clone(),
     };
     let task_id = parse_task_id(&request)?;
+    let stage = request.stage.clone();
     let result = match mode {
         DeterministicMode::CodeMergeRequestCreator => {
             code_merge_request_creator(tools, shell, &context, &request, task_id).await
@@ -198,9 +199,52 @@ pub async fn run(
             release_observer(tools, shell, &context, &request, task_id).await
         }
     };
-    result.map(|message| RunResult {
-        final_message: Some(message),
-    })
+    match result {
+        Ok(message) => Ok(RunResult {
+            final_message: Some(message),
+        }),
+        Err(error) => {
+            // Every failure this module did not judge itself used to leave through `?`: no
+            // comment, no `{stage}:failed`, so the task stayed in that stage and was never
+            // woken again (`scan_assigned_tasks` records the fingerprint before the run, and
+            // none of stage/state/updated_at/last_human_comment_id changes when nothing is
+            // written). A `task_comment` 4xx, a capsule shell error or one timed-out tool call
+            // was therefore enough to stop a `code_develop` or
+            // `design_consistency_maintenance` task for good, with a single agentd warn as the
+            // only trace. The failure is now recorded on the task and handed to the platform
+            // before the error is returned, like the explicit branches in this file do.
+            report_failure(tools, &context, task_id, stage.as_deref(), &error).await;
+            Err(error)
+        }
+    }
+}
+
+/// Record a run failure on the task and hand the stage to the platform.
+///
+/// Best effort: the error is returned to the caller either way, and a rejection of the
+/// operation (a stage without a `{stage}:failed` operation) is reported in the comment
+/// instead of being lost.
+async fn report_failure(
+    tools: &Arc<ToolRegistry>,
+    context: &ToolContext,
+    task_id: Uuid,
+    stage: Option<&str>,
+    error: &RunError,
+) {
+    let mut body = format!("确定性运行失败：{error}");
+    if let Some(stage) = stage.map(str::trim).filter(|stage| !stage.is_empty()) {
+        let operation = format!("{stage}:failed");
+        match send(tools, context, task_id, &operation).await {
+            Ok(()) => body.push_str(&format!("\n\n已发送 `{operation}`，任务可重试。")),
+            Err(send_error) => body.push_str(&format!(
+                "\n\n`{operation}` 未能发送：{send_error}。任务停在 `{stage}` 阶段，需要人工处置。"
+            )),
+        }
+    } else {
+        body.push_str("\n\n任务没有阶段信息，未发送失败操作。");
+    }
+    let body: String = body.chars().take(MAX_EVIDENCE).collect();
+    let _ = comment(tools, context, task_id, &body).await;
 }
 
 async fn code_merge_request_creator(
@@ -1651,15 +1695,23 @@ async fn development_dispatcher(
             let id = issue_id(issue).unwrap_or_default();
             let title = issue_title(issue);
             let description = issue_description(issue);
+            // An issue that names the branch its work belongs to (the quality stages open
+            // "处理审查评论" against the branch the review read) hands it to the child: the
+            // child otherwise works on a branch derived from its own task id, which nobody
+            // reviewed.
+            let mut input = json!({
+                "issue_ids": [id],
+                "requirements": description,
+                "round": round,
+            });
+            if let Some(branch) = issue_code_branch(&description) {
+                input["code_branch"] = json!(branch);
+            }
             json!({
                 "workflow": "code_develop",
                 "title": format!("Implement: {title}"),
                 "description": description,
-                "input": {
-                    "issue_ids": [id],
-                    "requirements": description,
-                    "round": round,
-                }
+                "input": input,
             })
         })
         .collect::<Vec<_>>();
@@ -2312,6 +2364,21 @@ async fn link_child_tasks_to_issues(
         }
     }
     Ok(())
+}
+
+/// The branch an issue names for the work it asks for (`code_branch=<branch>` line).
+///
+/// A child `code_develop`/`code_develop:tester` task works on
+/// `branch_prefix` + its own task id unless its input names a branch, so an issue that
+/// asks for work on an **existing** branch (the `处理审查评论` issue of a quality stage,
+/// whose comments live on the reviewed task's branch) has to carry that branch with it.
+fn issue_code_branch(description: &str) -> Option<String> {
+    description
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("code_branch="))
+        .map(str::trim)
+        .filter(|branch| valid_branch(branch))
+        .map(str::to_string)
 }
 
 fn branch_from_input(request: &AgentRunRequest) -> Result<String, RunError> {

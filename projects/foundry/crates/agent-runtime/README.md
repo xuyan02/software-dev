@@ -26,10 +26,12 @@ LLM 节点的提示词全部位于 `prompts/` 下的 Markdown 文件，并由节
 Agent 定义新增 `shell` 字段。`shell = true` 时，agentd 为该 Agent 创建并持有一个常驻 shell，跨任务复用，进程退出时关闭；`shell = false` 时不创建。
 
 工具是白名单：`services/agentd/src/main.rs` 的 `build_tools` 先无条件注册 `project`，再按
-`definition.role == "dispatcher"` 追加 6 个调度工具，然后逐个匹配 `definition.tools` 里的名字
-（`task_get` / `task_operation` / `task_comment` / `task_history` / `task_children` /
-`task_spawn_children` / `task_create_follow_up` / `task_add_link` / `task_remove_link` /
-`task_links_list` / `issue_get` / `issue_comment` / `issue_create` / `issue_list` /
+`definition.role == "dispatcher"` 追加 8 个调度工具（`tasks_ready_list` / `agents_list` /
+`agent_templates_list` / `agent_create_for_role` / `task_assign_agent` / `task_start` / `task_get` /
+`task_bind_actor`），然后逐个匹配 `definition.tools` 里的名字
+（`task_get` / `task_allowed_operations` / `task_operation` / `task_comment` / `task_history` /
+`task_children` / `task_spawn_children` / `task_create_follow_up` / `task_add_link` /
+`task_remove_link` / `task_links_list` / `issue_get` / `issue_comment` / `issue_create` / `issue_list` /
 `issue_triage_batch` / `issue_triage_result` / `issue_transition` / `trigger_create` / `trigger_list` /
 `*_pool_batch` / `merge_request` / `git_merge_request` / `artifact_start|status|logs|stop` /
 `browser` / `desktop_screenshot` / `desktop_input` / `service_start|status|logs|stop`），末位未匹配的名字
@@ -41,8 +43,9 @@ Agent 定义新增 `shell` 字段。`shell = true` 时，agentd 为该 Agent 创
 - `issue` / `task` / `merge_request` / 池批处理等工具不是「全局禁用」：它们由平台模板
   （`services/control-plane/src/platform_agents.rs` 的 `CLARIFIER_TOOLS`、`WRITER_TOOLS`、
   `REQUIREMENTS_ANALYST_TOOLS` 等）按角色给出，模板 tools 会被 reconcile 写进 agent 定义。
-- 没有任何 `workspace_*`、`annotations_*`、`document`、`human_ask` 工具：这些能力已移除，技能与提示词里
-  不要引用它们。
+- 没有任何 `workspace_*`、`annotations_*`、`document`、`human_ask` 工具：这些能力已移除（`HumanAskTool`
+  与 `workspace` 模块都不再存在），技能、提示词与模板的工具清单里也不要引用它们；工作区里跑命令、读文件
+  由 `shell` / `read_file` / `read_image` / `write_file` / `edit_file` 承担。
 
 ## CodeSummary
 
@@ -96,7 +99,7 @@ LLM 节点的工具正是 `project`/`shell`/`read_file`/`write_file`/`edit_file`
 
 - Agent 通过 `task_links_list` 找到 Task 上的澄清 Issue。
 - Agent 用 `issue_get` 读取讨论，用 `issue_comment` 提问。
-- Agent 创建服务端草稿，用文档工具编辑，再用 `task_operation` 提交。
+- Agent 用 `shell` 调 `arche` 在 `project-document-<task-id>` 分支上读取、导入、提交和推送项目说明书（没有服务端文档草稿 API，也没有 `document` 工具：`WRITER_TOOLS` 只有 `shell` + `task_*` + `issue_get`），审查通过后由文风/内容审查者用 `merge_request` 向 `arche_branch` 提交人类审批。
 - Agent 不能批准；审批由人类完成。
 
 ## 运行

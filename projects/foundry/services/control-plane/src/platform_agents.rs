@@ -490,8 +490,6 @@ const DISCOVERY_TOOLS: &[&str] = &[
     "issue_list",
     "issue_get",
     "issue_comment",
-    "workspace_list",
-    "workspace_read",
     "shell",
 ];
 
@@ -509,24 +507,19 @@ const PROJECT_REVIEW_TOOLS: &[&str] = &[
 ];
 
 const RELEASE_MANAGER_TOOLS: &[&str] = &[
+    "shell",
     "task_get",
     "task_allowed_operations",
     "task_operation",
     "task_comment",
-    "workspace_list",
-    "workspace_read",
-    "workspace_run",
 ];
 
 const RELEASE_VERIFIER_TOOLS: &[&str] = &[
+    "shell",
     "task_get",
     "task_allowed_operations",
     "task_operation",
     "task_comment",
-    "workspace_list",
-    "workspace_read",
-    "workspace_run",
-    "workspace_diff",
 ];
 
 const RELEASE_APPROVER_TOOLS: &[&str] = &[
@@ -538,13 +531,11 @@ const RELEASE_APPROVER_TOOLS: &[&str] = &[
 ];
 
 const RELEASE_DEPLOYER_TOOLS: &[&str] = &[
+    "shell",
     "task_get",
     "task_allowed_operations",
     "task_operation",
     "task_comment",
-    "workspace_list",
-    "workspace_read",
-    "workspace_run",
 ];
 
 const RELEASE_OBSERVER_TOOLS: &[&str] = RELEASE_DEPLOYER_TOOLS;

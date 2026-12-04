@@ -2148,6 +2148,11 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("technical: {}", value.technical().get().to_hex());
             println!("requirement: {}", value.requirement().get().to_hex());
             println!("concept: {}", value.concept().get().to_hex());
+            // The interaction root is required by `commit_index_as` (`missing interaction root`)
+            // and is cleared by `arche rm interaction --force`; without this line the text
+            // projection looked exactly the same when it was zero, and only `arche commit`
+            // reported the loss.
+            println!("interaction: {}", value.interaction().get().to_hex());
         }
         Object::Concept(value) => {
             println!("display_name: {}", value.display_name());

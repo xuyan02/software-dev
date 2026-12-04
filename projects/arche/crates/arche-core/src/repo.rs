@@ -7043,9 +7043,23 @@ impl Repository {
                 // The name, not the qname: that is what `interaction_system_of`
                 // answers for an element.
                 let name = interaction_system_of(&qname).unwrap_or(qname.as_str());
-                systems_by_requirement
-                    .entry(requirement)
-                    .or_insert_with(|| name.to_string());
+                // One requirement system is realised by one interaction system. A second
+                // one used to be dropped silently by `or_insert_with`, and every Flow of
+                // the system that lost then named the surviving system in its
+                // "belongs to interaction system ..." diagnostic - a message about a
+                // system the design was not in. The duplicate is named here instead.
+                match systems_by_requirement.get(&requirement) {
+                    Some(first) if first != name => errors.push(format!(
+                        "{qname}.requirement_system: {requirement} is already realised by \
+                         interaction system {first}; a requirement system has one interaction \
+                         system"
+                    )),
+                    _ => {
+                        systems_by_requirement
+                            .entry(requirement)
+                            .or_insert_with(|| name.to_string());
+                    }
+                }
             }
         }
         for (_hash, object) in &objects {
@@ -7145,6 +7159,16 @@ impl Repository {
                                 "{qname}.requirement_system: not a RequirementSystem"
                             )),
                         }
+                        // The interaction system is named after the requirement system it
+                        // realises (`help/interaction-system.md`); a different name is what
+                        // made the one-to-one map above unreadable to the designer.
+                        let requirement_name = target.rsplit('/').next().unwrap_or("");
+                        if self.resolve(value.name())? != requirement_name {
+                            errors.push(format!(
+                                "{qname}.name: must equal the requirement system name \
+                                 {requirement_name}"
+                            ));
+                        }
                     }
                     for hash in value.top_level().as_slice() {
                         match self.read(*hash) {
@@ -7176,9 +7200,38 @@ impl Repository {
                     if value.entry().is_zero() {
                         errors.push(format!("{qname}.entry: missing"));
                     } else {
+                        // The entry is where a visitor (or `arche show`) opens this system, so
+                        // it has to be an interaction object of this same system: existence
+                        // alone accepted a Flow, a requirement object and another system's
+                        // page, all of which `help/interaction-system.md` names as errors.
                         let entry = self.resolve(value.entry())?;
-                        if self.find_by_qname(&entry).is_err() {
-                            errors.push(format!("{qname}.entry: missing {entry}"));
+                        match self.find_by_qname(&entry) {
+                            Err(_) => errors.push(format!("{qname}.entry: missing {entry}")),
+                            Ok(hash) => match self.read(hash) {
+                                Ok(Object::InteractionElement(element)) => {
+                                    let host = interaction_system_of(&qname);
+                                    let target =
+                                        self.resolve(element.qname()).ok().and_then(|qname| {
+                                            interaction_system_of(&qname).map(str::to_string)
+                                        });
+                                    match (host, target.as_deref()) {
+                                        (Some(host), Some(target)) if host == target => {}
+                                        (Some(host), Some(target)) => errors.push(format!(
+                                            "{qname}.entry: {entry} belongs to interaction system \
+                                             {target}, not {host}"
+                                        )),
+                                        (Some(_), None) => errors.push(format!(
+                                            "{qname}.entry: {entry} is not an element of an \
+                                             interaction system"
+                                        )),
+                                        (None, _) => {}
+                                    }
+                                }
+                                Ok(_) => errors.push(format!(
+                                    "{qname}.entry: {entry} is not an interaction element"
+                                )),
+                                Err(_) => errors.push(format!("{qname}.entry: missing {entry}")),
+                            },
                         }
                     }
                 }
@@ -7353,7 +7406,16 @@ impl Repository {
                             ) => {
                                 errors.push(format!("{qname}.elements: structural reference"));
                             }
-                            Ok(_) => {}
+                            // Every target of `elements` has to be an interaction object of
+                            // this Flow's system. Anything else (a requirement object, a
+                            // Root, an object list, ...) used to pass unmentioned here while
+                            // `show --recursive` and every other consumer read it as one of
+                            // this Flow's interaction objects.
+                            Ok(other) => errors.push(format!(
+                                "{qname}.elements: {} is a {}, not an interaction element",
+                                self.resolve(other.qname())?,
+                                other.kind().name()
+                            )),
                             Err(_) => errors.push(format!("{qname}.elements: dangling reference")),
                         }
                     }

@@ -7,7 +7,7 @@ interaction-number-input
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --label          字段标签，必填
     --placeholder    空值提示，可选
-    --required       是否必填；不填默认 false（记录里是 null，没有消费者把 null 当 false）
+    --required       是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
     --default        固定设计默认值
     --min            数值下限
     --max            数值上限

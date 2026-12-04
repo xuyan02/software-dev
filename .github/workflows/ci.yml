@@ -24,6 +24,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # `cargo deny check` cannot report a member its layer lists never mention, so
+      # "every member is named in deny.toml, and nothing else is" is checked on its own.
+      # `scripts/check-all.sh` runs the same script; docs/conventions.md says the CI jobs
+      # cover the same gates as the local script, so this is its CI entry point.
+      - name: Deny coverage
+        run: scripts/check-deny-coverage.sh
       # deny.toml states the license/advisory/dependency-direction policy; it is
       # only a gate when something runs it.
       - uses: taiki-e/install-action@v2

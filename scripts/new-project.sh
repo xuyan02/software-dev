@@ -50,14 +50,21 @@ MEMBER_MARKER="# new projects: insert member below this line"
 CARGO_BACKUP="$(mktemp)"
 DENY_BACKUP="$(mktemp)"
 REGISTRY_BACKUP="$(mktemp)"
+# `mktemp` creates the backups empty, so a rollback that copies them before the real content
+# was written would replace the three files with nothing. Each flag records that the backup
+# of that one file has been written; the rollback restores only those, and leaves the others
+# exactly as they are.
+CARGO_BACKED_UP=0
+DENY_BACKED_UP=0
+REGISTRY_BACKED_UP=0
 cleanup() {
   rm -f "$CARGO_BACKUP" "$DENY_BACKUP" "$REGISTRY_BACKUP"
 }
 rollback() {
   [[ -d "$ROOT/$PROJECT_DIR" ]] && rm -rf "$ROOT/$PROJECT_DIR"
-  cp "$CARGO_BACKUP" "$CARGO_TOML"
-  cp "$DENY_BACKUP" "$DENY_TOML"
-  cp "$REGISTRY_BACKUP" "$REGISTRY"
+  if [[ "$CARGO_BACKED_UP" == 1 ]]; then cp "$CARGO_BACKUP" "$CARGO_TOML"; fi
+  if [[ "$DENY_BACKED_UP" == 1 ]]; then cp "$DENY_BACKUP" "$DENY_TOML"; fi
+  if [[ "$REGISTRY_BACKED_UP" == 1 ]]; then cp "$REGISTRY_BACKUP" "$REGISTRY"; fi
   cleanup
 }
 trap rollback EXIT
@@ -67,9 +74,12 @@ fail() {
   exit 1
 }
 
-cp "$CARGO_TOML" "$CARGO_BACKUP"
-cp "$DENY_TOML" "$DENY_BACKUP"
-cp "$REGISTRY" "$REGISTRY_BACKUP"
+cp "$CARGO_TOML" "$CARGO_BACKUP" || fail "cannot back up $CARGO_TOML"
+CARGO_BACKED_UP=1
+cp "$DENY_TOML" "$DENY_BACKUP" || fail "cannot back up $DENY_TOML"
+DENY_BACKED_UP=1
+cp "$REGISTRY" "$REGISTRY_BACKUP" || fail "cannot back up $REGISTRY"
+REGISTRY_BACKED_UP=1
 
 if ! grep -qF "$MEMBER_MARKER" "$CARGO_TOML"; then
   fail "$CARGO_TOML has no member marker; add \"$CRATE_DIR\" to its members by hand"

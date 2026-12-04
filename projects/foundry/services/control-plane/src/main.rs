@@ -395,6 +395,9 @@ async fn main() -> anyhow::Result<()> {
         gateway_projects,
         Arc::clone(&git_merge_requests),
     );
+    // The task dispatcher loop writes what it cannot do back to the task, so it needs the
+    // task use cases as well; `tasks` itself moves into the API state below.
+    let task_use_cases: Arc<dyn TaskUseCases> = Arc::clone(&tasks) as Arc<dyn TaskUseCases>;
     let state = AppState {
         issues,
         accounts,
@@ -429,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
         task_dispatcher,
         Arc::clone(&store),
         Arc::clone(&merge_requests),
+        task_use_cases,
     ));
 
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
@@ -785,10 +789,27 @@ fn arche_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
     }
 }
 
+/// How often the reconciliation below retries a task it cannot open a merge request for
+/// before it gives up and says so on the task.
+const MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS: u32 = 20;
+
 /// Every task that changes the Arche repository must have a merge request before
 /// a human can approve it. Reviewers normally create it; this reconciliation
 /// closes the gap when an LLM reviewer forgets.
-async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &MergeRequestService) {
+///
+/// The failures `create_for_task` reports here are validation failures that do not heal on
+/// their own (`源分支不存在`, `source branch has no new commit`, `rebase before opening the
+/// merge request`, `当前账号不是这个任务的活动 actor`) - exactly the cases this function
+/// exists for. It runs once per second, so an unconditional retry hammered the gateway and
+/// wrote one `warn` per second per stuck task, and the person waiting on the task saw only
+/// "waiting for approval with nothing to approve". Attempts are counted per task, and the
+/// final failure is recorded on the task itself.
+async fn ensure_arche_merge_requests(
+    store: &PostgresStore,
+    merge_requests: &MergeRequestService,
+    tasks: &Arc<dyn TaskUseCases>,
+    attempts: &mut std::collections::HashMap<uuid::Uuid, u32>,
+) {
     let rows = match store.arche_human_review_tasks().await {
         Ok(rows) => rows,
         Err(error) => {
@@ -796,6 +817,10 @@ async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &Mer
             return;
         }
     };
+    // Only tasks that are still waiting need a count: one that got its merge request (or
+    // left `human_review`) starts from zero if it ever comes back.
+    let waiting: Vec<uuid::Uuid> = rows.iter().map(|row| row.0).collect();
+    attempts.retain(|id, _| waiting.contains(id));
     for (task_id, project_id, workflow, acceptor_id) in rows {
         let Ok(Some(project)) = ProjectRepository::get(store, project_id).await else {
             continue;
@@ -814,6 +839,12 @@ async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &Mer
         let Some(source_branch) = arche_branch(&workflow, task_id) else {
             continue;
         };
+        if attempts
+            .get(&task_id)
+            .is_some_and(|count| *count >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS)
+        {
+            continue;
+        }
         let title = format!("Arche repository change: {}", project.name);
         let description = format!("{workflow} 任务的设计空间修改，等待人类审批合入。");
         if let Err(error) = merge_requests
@@ -824,19 +855,59 @@ async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &Mer
                 CreateArcheMergeRequest {
                     title,
                     description,
-                    source_branch,
+                    source_branch: source_branch.clone(),
                     target_branch: project.arche_branch.clone(),
                 },
             )
             .await
         {
-            tracing::warn!(
-                %error,
-                %task_id,
-                workflow,
-                "cannot create missing arche merge request"
-            );
+            let attempt = {
+                let count = attempts.entry(task_id).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
+                tracing::error!(
+                    %error,
+                    %task_id,
+                    workflow,
+                    attempt,
+                    "cannot create the missing arche merge request; no longer retrying it"
+                );
+                let notice = format!(
+                    "无法为这个任务创建设计空间合并请求（已尝试 {attempt} 次，最后一次原因：{error}）。\n\
+                     任务停在 `human_review`，但没有可审批的合并请求；请在项目里检查源分支 `{source_branch}` \
+                     是否存在、是否包含目标分支 `{target}` 的最新提交，处理后重新运行审批。",
+                    target = project.arche_branch,
+                );
+                if let Err(comment_error) = tasks
+                    .add_comment(
+                        project_id,
+                        task_id,
+                        acceptor_id,
+                        notice,
+                        TaskViewer::system(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %comment_error,
+                        %task_id,
+                        "cannot record the missing arche merge request on the task"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    %error,
+                    %task_id,
+                    workflow,
+                    attempt,
+                    "cannot create missing arche merge request; retrying"
+                );
+            }
+            continue;
         }
+        attempts.remove(&task_id);
     }
 }
 
@@ -851,6 +922,7 @@ async fn run_task_dispatcher(
     dispatcher: Arc<dyn TaskDispatcher>,
     store: Arc<PostgresStore>,
     merge_requests: Arc<MergeRequestService>,
+    tasks: Arc<dyn TaskUseCases>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     // Some failures never heal on their own: the source branch moved after the merge
@@ -862,9 +934,18 @@ async fn run_task_dispatcher(
     // auto-merge is visible and stops hammering the repository.
     let mut merge_attempts: std::collections::HashMap<uuid::Uuid, u32> =
         std::collections::HashMap::new();
+    // Same reason as `merge_attempts`, for the reconciliation above.
+    let mut missing_merge_requests: std::collections::HashMap<uuid::Uuid, u32> =
+        std::collections::HashMap::new();
     loop {
         interval.tick().await;
-        ensure_arche_merge_requests(store.as_ref(), merge_requests.as_ref()).await;
+        ensure_arche_merge_requests(
+            store.as_ref(),
+            merge_requests.as_ref(),
+            &tasks,
+            &mut missing_merge_requests,
+        )
+        .await;
         match store.pending_auto_design_merges().await {
             Ok(rows) => {
                 let pending: Vec<uuid::Uuid> = rows.iter().map(|row| row.1).collect();

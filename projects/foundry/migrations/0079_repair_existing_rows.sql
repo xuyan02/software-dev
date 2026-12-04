@@ -30,17 +30,25 @@ where body::text like '%awaiting_acceptance%';
 -- same idempotent statement belongs here, after the bodies were rewritten.
 update tasks set stage = 'human_review' where stage = 'awaiting_acceptance';
 
--- 0047 makes `project_id` mandatory and allows one dispatcher per project; 0061
--- renamed platform-wide dispatchers in place without collapsing duplicates, so
--- two of them can point at the same project. The unique index from 0047 makes
--- this a no-op on databases that already have it, and doing it again is what
--- keeps a database where the index is missing from failing later.
-delete from agent_definitions d
-using agent_definitions k
-where d.role = 'dispatcher'
-  and k.role = 'dispatcher'
-  and d.project_id = k.project_id
-  and (k.created_at, k.id) < (d.created_at, d.id);
+-- Two dispatchers in one project were previously collapsed here. The statement is gone
+-- because it cannot reach the case it was written for and would damage the case it can:
+--
+-- * `0047_agent_project_required.sql` creates
+--   `agent_definitions_one_dispatcher on agent_definitions (project_id) where role =
+--   'dispatcher'` after pointing every platform-wide definition at one project. A database
+--   with two dispatchers in one project therefore failed 0047, and `sqlx::migrate!` stops at
+--   the first failing version (`PostgresStore::migrate` runs before the control plane serves
+--   anything), so such a database never reaches this file; a database that does reach it
+--   already has the index, and the delete matches zero rows.
+-- * If it did run, `agent_processes`, `agent_bindings` and `task_agent_assignments` all
+--   reference `agent_definitions` with `on delete cascade`: deleting the duplicate would
+--   take the process registration with it, and `Supervisor::reap_orphans` (which runs after
+--   the migrations) only walks the registered rows, so the process itself would keep
+--   running and keep dispatching for that project with no way to stop it.
+--
+-- A database that is stuck on 0047 needs the duplicate resolved by hand (pick the surviving
+-- row, re-point its dependent rows, delete the other) before the migrator can continue;
+-- that repair cannot be expressed from a version above 0047.
 
 -- 0071 renamed the issue pool on the `pool` column only; an Issue is read from
 -- its `body` snapshot, and `IssuePool` no longer knows `ui_design`, so every

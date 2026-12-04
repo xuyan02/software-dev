@@ -347,9 +347,17 @@ async fn run_finalize_steps(
                 json!({
                     "kind": "task_request",
                     "title": "处理审查评论",
+                    // The branch is part of the issue, not just of its prose: the child
+                    // `code_develop` task derives its working branch from **its own** task id
+                    // (`prepare_arche`: `branch_prefix` + task id) unless the issue names one,
+                    // so an issue without this line sent the follow-up work to an empty
+                    // branch - the comments it was created for were never read, and the
+                    // resulting merge request merged nothing. `code_branch=<branch>` is the
+                    // same key the child workflow already accepts, and the dispatcher
+                    // forwards it (`deterministic::issue_code_branch`).
                     "description": format!(
-                        "本轮{}存在审查评论，请处理任务 {} 分支上的 open 评论。",
-                        spec.label, request.task_id
+                        "本轮{}存在审查评论，请处理任务 {} 分支上的 open 评论。\ncode_branch={}{}\n",
+                        spec.label, request.task_id, spec.branch_prefix, request.task_id
                     ),
                     "pool": spec.pool,
                 }),

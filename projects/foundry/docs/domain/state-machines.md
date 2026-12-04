@@ -158,7 +158,11 @@ stage 名，不是任务状态。
 
 这张表是 `crates/adapters/policy` 中的演示策略，生产环境应替换为 OPA/Cedar 策略，并把“谁有权批准”绑定到项目角色、风险等级和变更影响面。
 
-请求必须先通过项目角色检查，再进入这张策略表；两层都通过才执行转换。因此一个 `member` 智能体即使策略允许某些 Issue 转换，也不能执行处置（`Rejected`/`Closed` 之外的处置需要更高项目角色）。全局 admin 只覆盖项目角色检查，不会绕过 DemoPolicy 的业务限制。
+请求必须先通过项目角色检查，再进入这张策略表；两层都通过才执行转换。两个入口的项目角色检查并不相同：
+
+- 控制台表单 `transition_issue_form` 要求 `session.can_dispose()`（`maintainer` 及以上，`crates/api-http/src/routes.rs`），所以 `viewer`/`member` 角色的人在页面上做不了任何处置；
+- JSON 接口 `POST /api/v1/issues/{id}/transitions` 对「项目成员 agent」走 `agent_may_advance`（账号是 agent 且是项目成员，不看项目角色），因此 viewer/member 角色的项目智能体在 API 上可以完成 `Open → Pooled`、`Pooled → InProgress`、`InProgress → Resolved`、`Resolved → Closed`、`→ Duplicate` 等转换；
+- 两层之后的 `DemoPolicy` 对智能体只硬拒 `→ Rejected` 与重开（`agent_issue_transition_allowed`：`Resolved → Closed` 允许，`任意 → Rejected` 禁止），全局 admin 只覆盖项目角色检查，不会绕过 DemoPolicy 的业务限制。
 
 ## 生命周期对象状态机（设计稿，RFC 0008–0019）
 

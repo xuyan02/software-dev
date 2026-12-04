@@ -4,7 +4,9 @@
     {"name": "dispatcher", "kind": "agent", "assignment": "development_iteration"},
     {"name": "verifier", "kind": "agent", "assignment": "development_iteration"}
   ],
-  "vars": {},
+  "vars": {
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified"}
+  },
   "initial_stage": "dispatch",
   "stages": [
     {
@@ -89,20 +91,25 @@
           "display_name": "本轮可交付",
           "description": "本轮代码已合入、测试通过，相关议题可以关闭或进入验收。",
           "roles": ["verifier"],
-          "action": "ready = true"
+          "action": "ready = true\nblocked_rounds = 0"
         },
         {
           "name": "blocked",
           "display_name": "本轮存在阻塞",
           "description": "部分开发未完成或未通过验证，相关议题回池。",
           "roles": ["verifier"],
-          "action": "blocked = true"
+          "action": "blocked = true\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
         {"on": "ready", "to": "dispatch"},
         {"on": "blocked", "to": "waiting"}
       ]
+    },
+    {
+      "name": "failed",
+      "active_roles": [],
+      "retry_to": "dispatch"
     }
   ]
 }

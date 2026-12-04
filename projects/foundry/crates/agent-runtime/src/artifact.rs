@@ -321,13 +321,15 @@ impl Tool for BrowserTool {
             for path in screenshots.iter().filter_map(Value::as_str) {
                 let local =
                     std::env::temp_dir().join(format!("foundry-shot-{}.png", uuid::Uuid::now_v7()));
-                self.shell.download(path, &local).await.map_err(|error| {
-                    ToolError::Failed(format!("cannot download screenshot {path}: {error}"))
-                })?;
-                let bytes = tokio::fs::read(&local)
-                    .await
-                    .map_err(|error| ToolError::Failed(error.to_string()))?;
+                // The local file exists from the moment `download` creates it, and both a
+                // failed download (which can leave a half-written file) and a failed read
+                // (full disk, permissions, truncation) used to return early and leave it in
+                // the host's temporary directory: the name carries a fresh uuid, so nothing
+                // would ever find or remove it, and a browser step takes one screenshot per
+                // call. The file is therefore removed on every path out of this loop.
+                let bytes = self.download_screenshot(path, &local).await;
                 let _ = tokio::fs::remove_file(&local).await;
+                let bytes = bytes?;
                 images.push(ToolImage {
                     media_type: "image/png".to_string(),
                     data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -340,6 +342,22 @@ impl Tool for BrowserTool {
             format!("{}\n{} screenshot(s)", text, images.len())
         };
         Ok(ToolOutput::success(content).with_images(images))
+    }
+}
+
+impl BrowserTool {
+    /// Download one screenshot into `local` and read it back; the caller removes `local`.
+    async fn download_screenshot(
+        &self,
+        path: &str,
+        local: &std::path::Path,
+    ) -> Result<Vec<u8>, ToolError> {
+        self.shell.download(path, local).await.map_err(|error| {
+            ToolError::Failed(format!("cannot download screenshot {path}: {error}"))
+        })?;
+        tokio::fs::read(local)
+            .await
+            .map_err(|error| ToolError::Failed(format!("cannot read screenshot {path}: {error}")))
     }
 }
 

@@ -2374,8 +2374,12 @@ arche structure check     # 成员清单与父对象的对应关系；不检查�
 
 `arche check requirement` 实际执行的规则见 `crates/arche-core/src/requirement_check.rs`
 （必填字段、类型、列表非空、引用指向正确种类、protagonist 不在 supporters 中……），
-`arche check interaction` 的规则见 `check_interaction_space`（qname 结构、父对象类型、
-容器与 medium 的匹配、entry 非空、elements 属于本系统、mockup topic 有图……）。
+`arche check interaction` 的规则见 `check_interaction_space`（父对象类型、容器与 medium 的匹配、
+一个需求系统只对应一个交互系统、交互系统名与需求系统同名、entry 存在且是本系统的交互对象、
+elements 非空且都是本系统的交互对象、mockup topic 有图、flow 目录成环……）。**qname 段结构不在其中**：
+`create` 生成的是 `interaction/system/<s>/<kind>/<name>` 一类形状，但从对端 push 进来的对象集只受记录
+校验（名字↔内容），`arche check` 不会因为它把 `panel` 放在 `command` 下或让子命令多一层而报诊断
+（见 §23.2 D）。
 有诊断时两者都以非零退出（`<n> problems found`），成功时无输出。
 
 ## 17. CLI
@@ -2841,6 +2845,9 @@ forced command（`foundry-arche-stdio`）、allowlist 与 admin key 区分，见
 
 - `arche log` 展示提交快照；
 - `arche check` 的完整 schema 校验（当前只校验需求与交互两个空间）；
+- `arche check interaction` 的 qname 段结构校验：现在只校验父对象类型与引用种类，`create` 之外的
+  形状（`panel` 不在 `page` 下、`command` 子命令不是父命令的直接子段、顶层元素不是 `command`/`mode`）
+  没有诊断；从对端 push 进来的对象集因此可以带着与层级不符的 qname 通过检查；
 - tag 和更多 ref 操作；
 - 概念空间的写入口：`concept set/show/ls/mv/rm`、`feature`/`relation`/`alias`、`concept check`；
 - `arche create` 对七类技术子对象（Variable/Constant/Member/Property/EnumValue/Argument/

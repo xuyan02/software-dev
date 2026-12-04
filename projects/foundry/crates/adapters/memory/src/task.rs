@@ -719,27 +719,40 @@ impl InMemoryStore {
             }
         }
         state.cursors.insert(task_id, last_seq);
+        let appended: Vec<(u64, DomainEvent)> = state.events[events_before..].to_vec();
         // The task, the children it created, the events it appended and the issues it asked for
         // are written back; anything else in the live store (a comment, a freshly bound actor,
         // the `dispatch_requested` event of another task) is left untouched. Assigning `state`
         // back wholesale rolled those writes away.
-        for (issue, _) in &new_issues {
-            self.issues
-                .write()
-                .expect("lock poisoned")
-                .insert(issue.id, issue.clone());
+        //
+        // The issues and links belong to the same write: `delete_project` takes the project
+        // and every task of it out of the store while this partition is still computing (it
+        // does not wait for the partition), and an issue whose project is gone or a link
+        // whose task is gone is a row no entry point can read or clean. The Postgres adapter
+        // cannot have that state at all (`task_id references tasks(id) on delete cascade`,
+        // `project_id` foreign key), so the check that keeps the two adapters equal has to
+        // run before the first of these rows is written, not after them.
+        let mut store = self.tasks.write().expect("lock poisoned");
+        if !store.tasks.contains_key(&task_id) {
+            return Ok(());
         }
-        for (_, link) in &new_issues {
-            self.task_links
-                .write()
-                .expect("lock poisoned")
-                .insert_link(link)?;
+        // Links are inserted first: `insert_link` is the only step here that can fail
+        // (`RepoError::Duplicate`), and a failure has to leave none of this partition's rows
+        // behind - a retry rebuilds the issues with fresh ids, so a leftover copy would be
+        // added to rather than replaced (`build_task_issues`).
+        {
+            let mut links = self.task_links.write().expect("lock poisoned");
+            for (_, link) in &new_issues {
+                links.insert_link(link)?;
+            }
         }
-        let appended: Vec<(u64, DomainEvent)> = state.events[events_before..].to_vec();
-        self.tasks
-            .write()
-            .expect("lock poisoned")
-            .merge_partition(&state, task_id, &appended);
+        {
+            let mut issues = self.issues.write().expect("lock poisoned");
+            for (issue, _) in &new_issues {
+                issues.insert(issue.id, issue.clone());
+            }
+        }
+        store.merge_partition(&state, task_id, &appended);
         Ok(())
     }
 

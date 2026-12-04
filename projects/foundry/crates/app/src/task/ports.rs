@@ -135,6 +135,15 @@ pub enum TaskDispatchError {
 /// Implementations lock the consumer cursor before the Task row, append any
 /// command event, apply all pending triggers, and commit effects, events and
 /// the cursor together.
+///
+/// The project setting `skip_human_review` ("跳过所有人工审批") is applied by the
+/// Postgres dispatcher: after a partition leaves a task in `human_review` it
+/// reads the project setting and sends the review operation itself
+/// (`PostgresTaskDispatcher::try_auto_approve_human_review`). The in-memory
+/// dispatcher, which exists for local development, tests and demos, does not
+/// implement it, so a task in a `skip_human_review` project stops in
+/// `human_review` there and only moves on when something sends the operation.
+/// A test that needs to cover the setting has to run against Postgres.
 #[async_trait::async_trait]
 pub trait TaskDispatcher: Send + Sync {
     async fn process(

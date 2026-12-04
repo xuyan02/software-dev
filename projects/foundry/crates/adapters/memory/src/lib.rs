@@ -3,6 +3,12 @@
 //! These are deliberately simple. They implement the same optimistic
 //! concurrency contract as the Postgres adapter so the same tests can run
 //! against both.
+//!
+//! One project setting is not implemented here: `skip_human_review` ("跳过所有
+//! 人工审批"). The Postgres dispatcher auto-approves a task that lands in
+//! `human_review` (`try_auto_approve_human_review`); the in-memory dispatcher
+//! leaves the task there, so a test that needs that behaviour has to use
+//! Postgres. See the `TaskDispatcher` contract in `foundry-app`.
 
 use foundry_app::{
     AccountFilter, AccountRepository, AgentAdminUseCases, EventError, EventSink, IssueFilter,

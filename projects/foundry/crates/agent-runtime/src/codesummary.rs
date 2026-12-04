@@ -450,7 +450,9 @@ impl Node for PrepareNode {
                 format!("checkout {}", q(&source_branch)),
             )
             .await?;
+            let mut created_branch = false;
             if checkout.exit_code != Some(0) {
+                created_branch = true;
                 let _ = arche(
                     &self.shell,
                     &arche_workspace,
@@ -490,6 +492,15 @@ impl Node for PrepareNode {
             ctx.set_var("group_pending", group.files.clone())?;
             ctx.set_var("group_target_branch", group.target_branch.clone())?;
             ctx.set_var("group_source_branch", source_branch.clone())?;
+            // Whether this run created the group branch or found it. A branch that was
+            // already there means an earlier round of this group committed and pushed its
+            // design, so "nothing staged now" is not the same answer as "nothing to
+            // submit" - the earlier round's branch and merge request still have to be
+            // carried through the merge stage.
+            ctx.set_var(
+                "group_branch_existed",
+                checkout.exit_code == Some(0) && !created_branch,
+            )?;
             ctx.set_var("design_branch", source_branch.clone())?;
         } else {
             ctx.set_var("design_branch", project.arche_branch.clone())?;
@@ -1129,7 +1140,27 @@ impl Node for VerifyNode {
         // `design-consistency-groups/<task>` was never pushed and creating a
         // merge request would fail the platform's source-branch check and take
         // the whole run down with it.
-        if has_staged && ctx.var::<Vec<String>>("group_files").is_ok() {
+        //
+        // "Nothing staged" is only "nothing to submit" for a group whose branch does not
+        // exist yet. The summary stage is re-entered (a style/content review sends it back,
+        // and `failed` retries into it), and on re-entry `prepare` checks the group branch
+        // out again: the design that was committed and pushed last round is already in the
+        // worktree, so the model re-summarising the same files stages nothing. Answering
+        // `unchanged` then ends the group as "NothingToSubmit" and the branch and merge
+        // request of the previous round are never merged (the group's own cleanup is only
+        // reachable through `merge`). Submitting the same branch again reuses its merge
+        // request instead (`merge_request create_for_task`).
+        let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
+        let branch_waiting = group_mode
+            && match ctx.var::<bool>("group_branch_existed") {
+                Ok(existed) => existed,
+                Err(_) => match ctx.var::<String>("group_source_branch") {
+                    Ok(branch) => branch_exists(&self.shell, &workspace, &branch).await,
+                    Err(_) => false,
+                },
+            };
+        let submit = group_mode && (has_staged || branch_waiting);
+        if submit {
             let registry = ctx.tool_registry()?.clone();
             let task_id = ctx.var::<String>("task_id")?;
             let source_branch = ctx.var::<String>("group_source_branch")?;
@@ -1152,10 +1183,7 @@ impl Node for VerifyNode {
                     NodeError::failed(format!("merge request creation failed: {}", error.message))
                 })?;
         }
-        let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
-        Ok(
-            json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": has_staged && group_mode}),
-        )
+        Ok(json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": submit}))
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
@@ -1170,6 +1198,20 @@ impl Node for VerifyNode {
 
     fn transition_count(&self) -> usize {
         2
+    }
+}
+
+/// Whether the workspace already carries `branch`. Used when the summary stage is re-entered
+/// without `prepare` having published whether it found the group branch or created it: a
+/// branch that is there means an earlier round pushed the group's design.
+async fn branch_exists(shell: &Arc<dyn Shell>, workspace: &str, branch: &str) -> bool {
+    match arche(shell, workspace, "branch list".to_owned()).await {
+        Ok(output) if output.exit_code == Some(0) => output
+            .stdout
+            .lines()
+            .map(|line| line.trim_start_matches(['*', ' ']).trim())
+            .any(|name| name == branch),
+        _ => false,
     }
 }
 

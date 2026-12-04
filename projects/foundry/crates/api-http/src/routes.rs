@@ -2829,10 +2829,28 @@ pub async fn list_issues(
     Query(query): Query<IssueListQuery>,
 ) -> Result<Json<Vec<foundry_domain::Issue>>, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
+    // `?project=<id>` used to be parsed and then never read: every request answered with
+    // the session project's issues, so a caller that asked for another project either got
+    // the wrong list (no filtering) or, for a project it cannot see, another project's data
+    // instead of a 403/404. The parameter now selects the project and is checked against the
+    // account's visible projects (`ProjectService::get` answers not-found/forbidden).
+    let project_id = match query.project.as_deref() {
+        Some(preferred) => {
+            let id = Uuid::parse_str(preferred).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_project",
+                    format!("project {preferred} is not a project id"),
+                )
+            })?;
+            state.projects.get(session.account.actor(), id).await?.id
+        }
+        None => session.project.id,
+    };
     let issues = state
         .issues
         .list(
-            session.project.id,
+            project_id,
             IssueFilter {
                 status: query.status,
                 kind: query.kind,

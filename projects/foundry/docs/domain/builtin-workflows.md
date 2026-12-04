@@ -37,7 +37,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `product_audit` | Product audit | 产品试用反馈审计叶子流程 | 已实现 |
 | `maintenance_development` | Maintenance development | 长期运行的维护根流程；创建分诊子任务，适合已经完成生命周期、只需要持续维护的项目 | 已实现 |
 | `autonomous_software_development` | Autonomous software development | 早期完整生命周期根流程：目标澄清 → 需求 → 交互设计 → 架构 → 详细设计 → 测试计划 → 迭代开发 → 测试执行 → 设计基线 → 发布 → 长期运行 | 已停用（与它创建的子流程 `test_planning`/`iteration` 一起停用） |
-| `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后进入六个 Issue 池 | 已实现 |
+| `daily_check` | Daily check | 并行创建需求设计检查、技术设计检查、代码检查、日常测试，汇总后分流到七个 Issue 池（requirements / interaction / visual / architecture_design / detailed_design / development / tests） | 已实现 |
 | `goal_clarification` | 项目文档撰写 | 澄清并撰写项目文档；Clarifier → Writer → 文风 Reviewer → 内容 Reviewer → 人类合并请求审批 | 已实现 |
 | `requirements_discovery` | Requirements discovery | 发现初始需求池（独立流程；项目主流程已跳过） | 已停用 |
 | `requirements_analysis` | Requirements analysis | 在设计空间 requirement 空间中工作；Analyst → Definition/Content/Style Reviewer → 合并请求审批 | 已实现 |
@@ -86,11 +86,14 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
   - 设计空间合并请求由平台自动审批并执行快进合入；缺少 MR 时先自动创建；
   - 任何 `merge` 审批都只在合并请求服务完成审批并按 source commit 快进目标分支后发出；任务引擎不会把 `merge` 直接送给工作流；
   - 目标澄清、项目文档、需求分析、设计、代码变更、路线图、需求发现、项目复盘等人工审批都由平台自动完成。
+  - 执行这一项的是 Postgres 后端的 `TaskDispatcher`（`try_auto_approve_human_review`：读项目设置、按阶段选
+    操作、绑定审批角色后发 `SendOperation`）。memory 后端（本地开发、测试、demo）只在任务进入
+    `human_review` 后停下，不会自动审批；需要覆盖这个设置的用例必须跑在 Postgres 上。
 - 发布约定：Agent 在项目工作区执行 `scripts/release.sh`、`scripts/verify.sh`、`scripts/deploy.sh`、`scripts/observe.sh`（存在时）；缺失时使用项目构建/测试，部署和观察必须由项目提供脚本，避免伪造成功。
 
 ## 技术设计一致性维护
 
-`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 作为可被触发器或子任务调用的流程保留。`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组，并创建 `code_summary_group` 子任务。子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 仍会创建它的子任务）。`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组，并创建 `code_summary_group` 子任务。子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
 
 所有组完成后，模块架构师依次执行 `structure_survey`（盘点系统和元素）和 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个阶段把关。通过后创建集成分支到 DS 主分支的最终 MR，进行集成内容审查和人类审批；合入前清理设计评论，合入后删除集成分支。
 
@@ -282,7 +285,8 @@ pooled Issue。`issue_triage` 是已停用的流程，只在历史任务上存�
 
 ## 代码检查任务
 
-项目页的“代码检查”表单会创建独立的检查任务。每类检查使用自己的角色和智能体：
+每个检查类型都是从 `POST /api/v1/projects/{project}/inspections`（JSON 接口，需要项目贡献权限）启动的独立任务，
+MCP/REST 客户端直接调这个接口；控制台上还没有对应的检查表单（`create_inspection_form` 这条 HTML 路由没有页面入口）。每类检查使用自己的角色和智能体：
 
 | 流程 | 角色 | 检查重点 |
 |---|---|---|
@@ -323,7 +327,7 @@ setup（project_setup 智能体）
 3. `code_audit`：代码检查；
 4. `test_audit`：日常测试。
 
-四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/架构设计池/详细设计池/开发池/测试池。任一审计失败时本轮检查结果为 `failed`。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
+四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体（`daily_check:synthesizer`，提示词与 `feedback_cycle` 共用 `FEEDBACK_SYNTHESIS_PROMPT`）读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/视觉池/架构设计池/详细设计池/开发池/测试池（七个池：requirements、interaction、visual、architecture_design、detailed_design、development、tests）。任一审计失败时本轮检查结果为 `failed`。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
 
 触发器在创建任务前检查自己上一轮的任务：只要该任务还不是 `Completed`（包括 `Pending`、`InProgress` 和待重试的 `Failed`），本轮就跳过，避免同一触发器重叠运行。
 

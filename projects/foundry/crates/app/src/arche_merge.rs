@@ -397,6 +397,30 @@ impl MergeRequestService {
             .await
     }
 
+    /// Approve the request and, when the review task reached the `merge` stage, merge it.
+    ///
+    /// `skip_human_review` projects have no human to do either step, so this is what makes
+    /// the setting true for merge requests. The caller decides what a failure means.
+    async fn auto_approve(
+        &self,
+        project: &Project,
+        merge_request_id: Uuid,
+        reviewer: Uuid,
+    ) -> Result<(), ServiceError> {
+        self.approve(project, merge_request_id, reviewer).await?;
+        let updated = self.load(project.id, merge_request_id).await?;
+        if updated.merge_commit.is_none() {
+            let review = self
+                .tasks
+                .get(project.id, updated.task_id, TaskViewer::member(reviewer))
+                .await?;
+            if review.stage.as_ref().map(|stage| stage.as_str()) == Some("merge") {
+                self.merge(project, merge_request_id, reviewer).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create(
         &self,
         project: &Project,
@@ -445,6 +469,45 @@ impl MergeRequestService {
                 "source branch does not contain the target branch; rebase before opening the merge request"
                     .to_string(),
             ));
+        }
+
+        // The same request can arrive twice: the console form and
+        // `POST /api/v1/projects/{id}/merge-requests` are both reachable by a double
+        // submit or a client retry, and this entry point has no task to hang an
+        // idempotency key on. A second request used to create a second review task and a
+        // second merge request for one change; once the first merged, it deleted the
+        // source branch, so the second could never be approved or merged (`源分支不存在`)
+        // and its review task stayed in `human_review` with a bound reviewer forever.
+        // Reusing the request that is still open for the same two branches is what
+        // `create_for_task` already does per task.
+        if let Some(existing) =
+            self.repository
+                .list(project.id)
+                .await?
+                .into_iter()
+                .find(|request| {
+                    request.merge_commit.is_none()
+                        && request.source_branch == source_branch
+                        && request.target_branch == target_branch
+                })
+        {
+            self.repository
+                .update_commits(
+                    project.id,
+                    existing.id,
+                    &MergeRequestHead {
+                        source_branch: source_branch.clone(),
+                        target_branch: target_branch.clone(),
+                        source_commit: source_commit.clone(),
+                        target_commit: target_commit.clone(),
+                    },
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+            let request = self.load(project.id, existing.id).await?;
+            return self
+                .view(project, &request, TaskViewer::member(account_id))
+                .await;
         }
 
         let reference = match self
@@ -530,18 +593,54 @@ impl MergeRequestService {
             );
         }
         if project.skip_human_review {
-            self.approve(project, merge_request_id, reviewer).await?;
-            let mut updated = self.load(project.id, merge_request_id).await?;
-            if updated.merge_commit.is_none() {
-                let task = self
+            // Auto-approval is a step on a request that is already committed, so it must not
+            // turn a successful create into an error that leaves rows nobody can reach.
+            // `approve` only accepts an operation the review task currently allows, and the
+            // task is still `pending` until the dispatcher has applied `TaskCreated`; a
+            // `MergeConflict` is the other legitimate failure. Both used to be returned with
+            // `?`, so the caller saw 403/409 while the database kept a `reviewing` request
+            // and a review task that nothing would ever approve (auto-approval exists only
+            // here), and a retry created a second pair. The failure is recorded on the
+            // review task and the dispatcher is given another chance to advance it; the
+            // request is returned in whatever state it reached, which is what makes it
+            // visible (and approvable) instead of orphaned.
+            if let Err(error) = self.auto_approve(project, merge_request_id, reviewer).await {
+                tracing::warn!(
+                    merge_request_id = %merge_request_id,
+                    task_id = %task.id,
+                    error = %error,
+                    "merge request created but skip_human_review auto-approval failed"
+                );
+                let notice = format!(
+                    "项目开启了「跳过所有人工审批」，但自动审批失败：{error}\n合并请求 {merge_request_id} 已创建（源分支 `{}` → 目标分支 `{}`），评审任务停在待审批状态，需要人工审批或重试。",
+                    merge_request.source_branch, merge_request.target_branch
+                );
+                if let Err(comment_error) = self
                     .tasks
-                    .get(project.id, updated.task_id, TaskViewer::member(reviewer))
-                    .await?;
-                if task.stage.as_ref().map(|stage| stage.as_str()) == Some("merge") {
-                    self.merge(project, merge_request_id, reviewer).await?;
-                    updated = self.load(project.id, merge_request_id).await?;
+                    .add_comment(
+                        project.id,
+                        task.id,
+                        reviewer,
+                        notice,
+                        TaskViewer::member(reviewer),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        error = %comment_error,
+                        "cannot record the failed auto-approval on the review task"
+                    );
+                }
+                if let Err(dispatch_error) = self.dispatcher.process(task.id, None).await {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        error = %dispatch_error,
+                        "cannot advance the review task after a failed auto-approval"
+                    );
                 }
             }
+            let updated = self.load(project.id, merge_request_id).await?;
             return self
                 .view(project, &updated, TaskViewer::member(account_id))
                 .await;

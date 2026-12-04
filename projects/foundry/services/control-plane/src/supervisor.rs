@@ -244,6 +244,25 @@ impl AgentSupervisor {
         }
         let log_path = self.agent_logs.path(&agent_key);
 
+        // A `stop()` that arrived while this start was in flight marked the agent as stopping
+        // and found no pid to terminate (the process did not exist yet), so without this
+        // check both of its branches did nothing: the spawn went ahead, the marker stayed
+        // behind, and the operator's stop was silently ignored (`POST /agents/{id}/stop`
+        // answered 200). Honouring the marker here makes the start a cancellation: the state
+        // the stop wrote stays, the session minted for a process that will not exist is
+        // revoked, and `restart()` - which stops and starts - actually runs the new
+        // definition instead of short-circuiting on the in-flight start's slot and running
+        // the old one.
+        if self.stopping.lock().await.remove(&id) {
+            let _ = self
+                .store
+                .revoke_account_sessions(definition.account_id)
+                .await;
+            self.running.lock().await.remove(&id);
+            tracing::info!(agent_id = %id, "agent start cancelled by a stop");
+            return Ok(());
+        }
+
         let binary = agentd_binary();
         let mut command = tokio::process::Command::new(&binary);
         command
@@ -295,6 +314,14 @@ impl AgentSupervisor {
             return Err(error.to_string());
         }
         tracing::info!(agent_id = %id, pid, "agentd started");
+
+        // The stop may have arrived after the check above and before the spawn: it read no
+        // pid, so it left its marker and reported success. Now that there is a pid, the
+        // process is terminated and the marker stays for the exit task, which records the
+        // exit as a deliberate stop rather than a crash.
+        if self.stopping.lock().await.contains(&id) {
+            terminate(pid);
+        }
 
         let supervisor = Arc::clone(self);
         let account_id = definition.account_id;

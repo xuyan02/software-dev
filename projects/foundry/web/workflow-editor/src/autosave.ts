@@ -247,7 +247,12 @@ export class DraftSaver {
   }
 
   private fail(snapshot: Snapshot, error: unknown): void {
-    this.callbacks.onFailure?.(error, snapshot.body);
+    // The callback is typed `string` and the consumer compares it with the editor's current
+    // body, which it stores as `JSON.stringify(body)` (`Editor.tsx`: `validationBody`). Handing
+    // over the `WorkflowBody` object itself made `tsc --noEmit` fail and, worse, made
+    // `validationBody !== JSON.stringify(body)` always true - so the server's verdict on a
+    // failed save was never counted as fresh and its errors were never shown.
+    this.callbacks.onFailure?.(error, JSON.stringify(snapshot.body));
     if (error instanceof ApiError && error.status === 409) {
       this.pending = snapshot;
       this.setState('conflict');

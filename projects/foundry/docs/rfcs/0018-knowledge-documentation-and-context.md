@@ -111,7 +111,10 @@ Agent 的产出质量很大程度上取决于上下文质量。知识管理不�
 ### 3.2 Document
 
 - 文档类型：需求、设计、ADR、指南、runbook、发布说明、复盘、README。
-- 正文在 Git；元数据在 `documents`/Artifact。
+- 正文在 Git。元数据**没有现成的落点**：`documents` 表（`migrations/0001_init.sql`）除项目删除的清理
+  路径外没有读写方，`documents.kind` 也只允许 `design/adr/contract/rfc`，不覆盖知识条目与 runbook；
+  `Artifact` 只是 RFC 0009 的提案（仓库里没有 `artifacts` 迁移）。因此本节的元数据要在 §13 说的
+  「新建表，或在 Arche 对象上扩展」中二选一，不能按 `documents` 实现。
 - 状态：Draft → InReview → Approved → Superseded；过期标记 stale。
 - 文档与代码/对象通过血缘边关联；同步检查发现漂移。
 
@@ -350,8 +353,12 @@ create table memory_entries (
 GET/POST /api/v1/projects/{project}/knowledge
 GET      /api/v1/knowledge/{id}
 POST     /api/v1/knowledge/{id}/verify
-GET      /api/v1/projects/{project}/documents
-POST     /api/v1/documents/{id}/review
+# 下面两个 documents 端点不存在，也没有可以承载它们的表：
+#   `crates/api-http` 的路由表里没有 `documents` 端点，`documents.kind` 只允许
+#   design/adr/contract/rfc，不覆盖知识条目/runbook；按 §13 的现状对照，文档元数据需要
+#   新建表或在 Arche 对象上扩展，端点随之一并设计。
+# GET      /api/v1/projects/{project}/documents
+# POST     /api/v1/documents/{id}/review
 POST     /api/v1/projects/{project}/context/assemble
 GET      /api/v1/context/{bundle}
 GET/POST /api/v1/projects/{project}/memory

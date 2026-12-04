@@ -4,7 +4,9 @@
     {"name": "dispatcher", "kind": "agent", "assignment": "design_iteration"},
     {"name": "verifier", "kind": "agent", "assignment": "design_iteration"}
   ],
-  "vars": {},
+  "vars": {
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified"}
+  },
   "initial_stage": "dispatch",
   "stages": [
     {
@@ -87,20 +89,26 @@
           "display_name": "本轮验收通过",
           "description": "本轮计划的设计任务全部完成且质量合格，轮次议题已写验收结论并关闭。",
           "roles": ["verifier"],
-          "action": "outcome = 'ready'"
+          "action": "outcome = 'ready'\nblocked_rounds = 0"
         },
         {
           "name": "blocked",
           "display_name": "本轮存在无法完成项",
           "description": "存在无法完成的设计，相关议题已退回议题池，轮次议题已写结论并关闭。",
           "roles": ["verifier"],
-          "action": "outcome = 'blocked'"
+          "action": "outcome = 'blocked'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "outcome == 'blocked' and blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'ready'", "to": "dispatch"},
         {"on": "outcome == 'blocked'", "to": "waiting"}
       ]
+    },
+    {
+      "name": "failed",
+      "active_roles": [],
+      "retry_to": "dispatch"
     }
   ]
 }

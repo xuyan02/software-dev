@@ -446,9 +446,18 @@ impl<'a> WorkflowContext<'a> {
         // back and the same failure event was replayed for as long as the task existed. The
         // requirement stays for every other result: a task may only report success once its
         // children are done.
-        let failing_result = result
-            .as_ref()
-            .is_some_and(|result| matches!(result.as_str(), "failed" | "infeasible" | "obsolete"));
+        //
+        // `abandoned` is the same give-up exit (`docs/domain/state-machines.md`: `failed` ->
+        // `abandon` completes the task with `abandoned`), and it is the *only* way to close a
+        // task whose child is `Failed` - a failed child is not terminal either, so the parent
+        // was refused with `ChildrenNotCompleted` and could not be closed at all. It is listed
+        // with the failing results.
+        let failing_result = result.as_ref().is_some_and(|result| {
+            matches!(
+                result.as_str(),
+                "failed" | "infeasible" | "obsolete" | "abandoned"
+            )
+        });
         if !failing_result && !self.children.iter().all(|child| child.state.is_terminal()) {
             return Err(TaskError::ChildrenNotCompleted);
         }

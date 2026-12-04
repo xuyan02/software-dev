@@ -67,7 +67,7 @@ impl GitDelivery for GitDeliveryService {
                     Some((&credential.username, &credential.token)),
                 )
                 .await?;
-                let number = self
+                let (number, already_merged) = self
                     .github_pull_request(
                         github.api_base(),
                         &credential.token,
@@ -78,29 +78,49 @@ impl GitDelivery for GitDeliveryService {
                         &merge_request.title,
                     )
                     .await?;
-                let merge_commit = self
-                    .github_merge(github.api_base(), &credential.token, &owner, &name, number)
-                    .await?;
+                let merge_commit = match already_merged {
+                    // The pull request is already merged: this is a retry of a delivery whose
+                    // local record of it was not written. Merging again would be refused, and
+                    // its merge commit is the answer the caller needs.
+                    Some(commit) => Some(commit),
+                    None => {
+                        self.github_merge(
+                            github.api_base(),
+                            &credential.token,
+                            &owner,
+                            &name,
+                            number,
+                        )
+                        .await?
+                    }
+                };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
                     url: Some(format!("https://github.com/{owner}/{name}/pull/{number}")),
                 })
             }
-            Provider::GitLab { base, path } => {
+            Provider::GitLab { base, path, url } => {
                 let token = self
                     .gitlab_token
                     .as_ref()
                     .ok_or_else(|| "FOUNDRY_GITLAB_TOKEN is not configured".to_string())?;
+                // The credential reaches git as an `http.extraHeader`, which only an http(s)
+                // transport sends: pushing the configured `git@gitlab.com:group/repo.git` would
+                // go over SSH, where the token cannot be presented, so the same project
+                // delivered when configured as https and failed to authenticate when configured
+                // as SSH - although `provider()` accepts both. The https URL of the same
+                // repository is what the credential can be used on (the GitHub branch does the
+                // same through `credential.url`).
                 push(
                     &repo,
-                    repository,
+                    &url,
                     &merge_request.head_commit,
                     &branch,
                     true,
                     Some(("oauth2", token)),
                 )
                 .await?;
-                let iid = self
+                let (iid, already_merged) = self
                     .gitlab_merge_request(
                         &base,
                         token,
@@ -110,7 +130,10 @@ impl GitDelivery for GitDeliveryService {
                         &merge_request.title,
                     )
                     .await?;
-                let merge_commit = self.gitlab_merge(&base, token, &path, iid).await?;
+                let merge_commit = match already_merged {
+                    Some(commit) => Some(commit),
+                    None => self.gitlab_merge(&base, token, &path, iid).await?,
+                };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
                     url: Some(format!("{base}/{path}/-/merge_requests/{iid}")),
@@ -152,7 +175,7 @@ impl GitDeliveryService {
         head: &str,
         base: &str,
         title: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, Option<String>), String> {
         let response = self
             .client
             .post(format!("{api}/repos/{owner}/{repo}/pulls"))
@@ -172,14 +195,22 @@ impl GitDeliveryService {
             return value
                 .get("number")
                 .and_then(Value::as_u64)
+                .map(|number| (number, None))
                 .ok_or_else(|| "GitHub pull request has no number".to_string());
         }
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
+        // Delivery is retried when the merge went through but the local record of it did not
+        // (`deliver_merge` writes `merge_commit` after `deliver` returns), and git refused to
+        // create a second pull request for a head that is already merged. Asking only for
+        // `state=open` therefore answered "failed" for a change that is already on the target
+        // branch, so the merge request stayed open forever with its commits merged. `state=all`
+        // finds the request whichever state it reached: an open one is resumed, a merged one
+        // answers with its merge commit.
         let response = self
             .client
             .get(format!(
-                "{api}/repos/{owner}/{repo}/pulls?head={owner}:{head}&base={base}&state=open"
+                "{api}/repos/{owner}/{repo}/pulls?head={owner}:{head}&base={base}&state=all"
             ))
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
@@ -188,13 +219,33 @@ impl GitDeliveryService {
             .map_err(|error| error.to_string())?;
         if response.status().is_success() {
             let value: Value = response.json().await.map_err(|error| error.to_string())?;
-            if let Some(number) = value
-                .as_array()
-                .and_then(|items| items.first())
-                .and_then(|item| item.get("number"))
-                .and_then(Value::as_u64)
-            {
-                return Ok(number);
+            if let Some(found) = value.as_array().and_then(|items| {
+                let number = |item: &Value| item.get("number").and_then(Value::as_u64);
+                let merged = |item: &Value| {
+                    item.get("merged_at")
+                        .map(|at| !at.is_null())
+                        .unwrap_or(false)
+                };
+                items
+                    .iter()
+                    .find(|item| !merged(item) && number(item).is_some())
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .find(|item| merged(item) && number(item).is_some())
+                    })
+                    .and_then(|item| {
+                        Some((
+                            number(item)?,
+                            merged(item).then(|| {
+                                item.get("merge_commit_sha")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })?,
+                        ))
+                    })
+            }) {
+                return Ok(found);
             }
         }
         Err(format!("GitHub pull request failed ({status}): {body}"))
@@ -236,7 +287,7 @@ impl GitDeliveryService {
         source: &str,
         target: &str,
         title: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, Option<String>), String> {
         let project = encode_path(path);
         let response = self
             .client
@@ -256,14 +307,18 @@ impl GitDeliveryService {
             return value
                 .get("iid")
                 .and_then(Value::as_u64)
+                .map(|iid| (iid, None))
                 .ok_or_else(|| "GitLab merge request has no iid".to_string());
         }
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
+        // Same retry as the GitHub path: `state=opened` alone answered "failed" for a merge
+        // request whose change is already on the target branch. `state=all` finds both the
+        // opened one to resume and the merged one to report.
         let response = self
             .client
             .get(format!(
-                "{base}/api/v4/projects/{project}/merge_requests?source_branch={source}&target_branch={target}&state=opened"
+                "{base}/api/v4/projects/{project}/merge_requests?source_branch={source}&target_branch={target}&state=all"
             ))
             .header("PRIVATE-TOKEN", token)
             .send()
@@ -271,13 +326,34 @@ impl GitDeliveryService {
             .map_err(|error| error.to_string())?;
         if response.status().is_success() {
             let value: Value = response.json().await.map_err(|error| error.to_string())?;
-            if let Some(iid) = value
-                .as_array()
-                .and_then(|items| items.first())
-                .and_then(|item| item.get("iid"))
-                .and_then(Value::as_u64)
-            {
-                return Ok(iid);
+            if let Some(found) = value.as_array().and_then(|items| {
+                let iid = |item: &Value| item.get("iid").and_then(Value::as_u64);
+                let state = |item: &Value| {
+                    item.get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                items
+                    .iter()
+                    .find(|item| state(item) == "opened" && iid(item).is_some())
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .find(|item| state(item) == "merged" && iid(item).is_some())
+                    })
+                    .and_then(|item| {
+                        Some((
+                            iid(item)?,
+                            (state(item) == "merged").then(|| {
+                                item.get("merge_commit_sha")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })?,
+                        ))
+                    })
+            }) {
+                return Ok(found);
             }
         }
         Err(format!("GitLab merge request failed ({status}): {body}"))
@@ -377,8 +453,16 @@ fn encode_path(path: &str) -> String {
 }
 
 enum Provider {
-    GitHub { owner: String, repo: String },
-    GitLab { base: String, path: String },
+    GitHub {
+        owner: String,
+        repo: String,
+    },
+    GitLab {
+        base: String,
+        path: String,
+        /// `{base}/{path}.git`: the coordinates the injected http credential works on.
+        url: String,
+    },
     Direct,
 }
 
@@ -411,6 +495,9 @@ fn provider(repository: &str) -> Provider {
             "https"
         };
         return Provider::GitLab {
+            // The https coordinates are what `push` can authenticate to; the configured
+            // repository may be the SSH form of the same repository.
+            url: format!("{scheme}://{host}/{path}.git"),
             base: format!("{scheme}://{host}"),
             path,
         };

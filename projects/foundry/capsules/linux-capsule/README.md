@@ -39,7 +39,7 @@ Headless:
 
 ```
 capsules/linux-capsule/
-  Cargo.toml                     # 独立 workspace，不属于 Foundry 主 workspace
+  Cargo.toml                     # 根 workspace 的成员（依赖版本、Cargo.lock、target/ 都由仓库根统一管）
   src/lib.rs                     # LinuxCapsule / Input / ExecOutput
   src/podman.rs                  # Podman CLI 后端
   src/sidecar_client.rs          # 宿主侧 HTTP 客户端

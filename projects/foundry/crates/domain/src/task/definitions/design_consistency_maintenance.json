@@ -95,12 +95,12 @@
       ],
       "transitions": [
         {
-          "on": "abandoned > 0 and finished == expected",
+          "on": "count_active_children('code_summary_group') == 0 and (abandoned > 0 or count_failed_children('code_summary_group') > 0)",
           "action": "result = 'failed'",
           "to": "ended"
         },
         {
-          "on": "expected > 0 and finished == expected",
+          "on": "count_children('code_summary_group') > 0 and count_active_children('code_summary_group') == 0",
           "to": "structure_survey"
         }
       ]

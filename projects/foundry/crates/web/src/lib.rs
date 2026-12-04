@@ -4228,6 +4228,22 @@ pub fn merge_request_page(
             markdown_to_html(&request.description)
         )
     };
+    // The submit route requires contribution permission
+    // (`merge_request_comment_form` answers 403 to a Viewer), so the form is rendered on
+    // the same condition as every other comment form in this module (`comment_form` for
+    // issues and for git merge requests). A Viewer used to get a form that could only fail.
+    let comment_form = if ctx.can_contribute() {
+        format!(
+            r#"<form class="card" method="post" action="/projects/{project}/merge-requests/{id}/comments">
+  <div class="field"><label for="mr-comment">评论</label><textarea id="mr-comment" name="body" required></textarea></div>
+  <button type="submit">发表评论</button>
+</form>"#,
+            project = project.id,
+            id = request.id,
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
         r#"<p><a href="/projects/{project}/merge-requests">← 返回设计空间合并请求</a></p>
 <h1>{title}</h1>
@@ -4246,12 +4262,8 @@ pub fn merge_request_page(
 {changes_lazy}
 <h2>评论</h2>
 {comments}
-<form class="card" method="post" action="/projects/{project}/merge-requests/{id}/comments">
-  <div class="field"><label for="mr-comment">评论</label><textarea id="mr-comment" name="body" required></textarea></div>
-  <button type="submit">发表评论</button>
-</form>"#,
+{comment_form}"#,
         project = project.id,
-        id = request.id,
         title = escape(&request.title),
         status = merge_request_status_label(review.status),
         stage = task
@@ -4273,6 +4285,7 @@ pub fn merge_request_page(
         created_by = request.created_by,
         description = description,
         actions = actions,
+        comment_form = comment_form,
         changes_lazy = changes_lazy,
         comments = comments,
     );

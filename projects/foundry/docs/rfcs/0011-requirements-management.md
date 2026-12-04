@@ -147,7 +147,11 @@
 
 类型影响审批层级和验证强度；高风险/合规需求不能只靠自动化测试。
 
-### 3.4 状态机
+### 3.4 状态机（随 RFC 0020 失效，保留为迁移前设计记录）
+
+> 本节描述的是「每个需求一行 + 自己的状态机」的模型，已被 RFC 0020 取代，也没有任何实现：
+> 需求是 Arche `requirement` 空间的对象，评审状态就是需求空间合并请求的状态（见 §11 的现状对照与
+> 真实起点）。下面的转换图与门禁表**不是当前设计**，只在阅读历史提案时使用。
 
 沿用现有主干：
 
@@ -336,7 +340,12 @@ Goal / ProjectBrief
 - 覆盖缺口在需求页和发布门禁中显示。
 - 追溯边可以由辅助系统建议，但关键边必须确认。
 
-## 8. 数据模型
+## 8. 数据模型（随 RFC 0020 失效，保留为迁移前设计记录）
+
+> 下面四张表和「基线用 `baselines`（`scope = requirements`）」都只是提案：`migrations/` 里没有
+> `requirements`、`requirement_scenarios`、`requirement_holdouts`、`requirement_baseline_items`，
+> `baselines` 也只是 RFC 0009 的提案；`0067_drop_anchor_documents.sql` 之后需求真相在 Arche
+> `requirement` 空间对象上（见 §11）。按本节建表会造出与 RFC 0020 不兼容的第二份可写副本。
 
 ```sql
 create table requirements (
@@ -531,6 +540,11 @@ foundry requirement coverage <project>
 - 出口标准：需求变更能影响分析到架构/任务/测试/发布。
 
 ## 13. 验收标准
+
+> 第 1–9 条按 §3.4/§8 的「每需求一行 + 状态机 + 四张表」写，随 RFC 0020 失效，不能作为当前验收依据
+> （其中「创建 Requirement 时 problem/users/acceptance 必填」「批准时 holdout 检查通过」「需求状态转换
+> 的门禁在界面上显示」都要求一个不存在的需求创建入口、状态机和界面）。当前有效的验收项是第 10 条
+> 与 §12 各阶段的出口标准；下面 1–9 条保留为历史提案。
 
 1. Issue 不能直接变成 Requirement；必须经过显式处置和分析。
 2. 创建 Requirement 时 `problem/users/acceptance` 必填；批准时 `non_goals` 必填。
