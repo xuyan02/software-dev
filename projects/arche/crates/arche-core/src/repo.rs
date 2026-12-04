@@ -9191,5 +9191,5 @@ impl Store for Repository {
 }
 
 #[cfg(test)]
-#[path = "repo_tests.rs"]
+#[path = "repo_tests/mod.rs"]
 mod tests;
