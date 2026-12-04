@@ -583,6 +583,44 @@ fn parse_status(stdout: &str) -> Vec<StatusEntry> {
         .collect()
 }
 
+/// The work one `status` pass offers, in the order it must be done.
+///
+/// Directories first, shallowest first: nested files attach their sections under the directory
+/// design tree, so parent directory sections must exist and be summarized before their children.
+/// A changed concept under a file still belongs to that file, so anything that is neither a
+/// directory nor a file is summarized as the file it belongs to.
+fn pending_items(entries: &[StatusEntry]) -> Vec<WorkItem> {
+    let live = |entry: &&StatusEntry| entry.status != 'D' && !entry.source.is_empty();
+    let mut directories: Vec<&StatusEntry> = entries
+        .iter()
+        .filter(|entry| entry.kind == "directory" && live(entry))
+        .collect();
+    directories.sort_by(|left, right| {
+        left.source
+            .matches('/')
+            .count()
+            .cmp(&right.source.matches('/').count())
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    let mut items: Vec<WorkItem> = directories
+        .into_iter()
+        .map(|entry| WorkItem::directory(entry.source.clone()))
+        .collect();
+    items.extend(
+        entries
+            .iter()
+            .filter(|entry| entry.kind == "file" && live(entry))
+            .map(|entry| WorkItem::file(entry.source.clone())),
+    );
+    items.extend(
+        entries
+            .iter()
+            .filter(|entry| entry.kind != "directory" && entry.kind != "file" && live(entry))
+            .map(|entry| WorkItem::file(entry.source.clone())),
+    );
+    items
+}
+
 fn rework_sections_for(ctx: &Context, path: &str) -> Vec<String> {
     ctx.var::<std::collections::BTreeMap<String, Vec<String>>>("rework_sections")
         .unwrap_or_default()
@@ -683,48 +721,39 @@ impl Node for SelectItemNode {
             tracing::info!(kind = %item.kind, path = %item.path, "selected group work item");
             return json_result(&item);
         }
+        // One `status` per pass, not one per work item. `status --porcelain --detail` answers
+        // "what is still pending" by diffing the whole index/worktree against HEAD and listing
+        // every changed object, so re-running it before each item made a round cost
+        // O(items x objects): a repository with 5,000 source files paid a full diff for every
+        // file it summarized. Consuming the pending set does not change it - `apply_file` and
+        // `apply_dir` only remove the item they just finished - so it is computed once, kept in
+        // `pending_items`, and recomputed only when that queue runs out.
+        if let Ok(mut pending) = ctx.var::<Vec<WorkItem>>("pending_items") {
+            let Some(mut item) = (!pending.is_empty()).then(|| pending.remove(0)) else {
+                ctx.set_var("current_item", Value::Null)?;
+                return Ok(json!({"next":"review_all"}));
+            };
+            ctx.set_var("pending_items", pending)?;
+            item.sections = rework_sections_for(ctx, &item.path);
+            ctx.set_var("current_item", item.clone())?;
+            tracing::info!(kind = %item.kind, path = %item.path, "selected work item");
+            return json_result(&item);
+        }
+
         let status = arche_ok(
             &self.shell,
             &workspace,
             "status --porcelain --detail".to_owned(),
         )
         .await?;
-        let entries = parse_status(&status);
-
-        // Directories first, shallowest first: nested files attach their
-        // sections under the directory design tree, so parent directory
-        // sections must exist and be summarized before their children.
-        let directory = entries
-            .iter()
-            .filter(|entry| {
-                entry.kind == "directory" && entry.status != 'D' && !entry.source.is_empty()
-            })
-            .min_by(|left, right| {
-                left.source
-                    .matches('/')
-                    .count()
-                    .cmp(&right.source.matches('/').count())
-                    .then_with(|| left.source.cmp(&right.source))
-            });
-        let file = entries
-            .iter()
-            .find(|entry| entry.kind == "file" && entry.status != 'D' && !entry.source.is_empty());
-        let item = if let Some(entry) = directory {
-            WorkItem::directory(entry.source.clone())
-        } else if let Some(entry) = file {
-            WorkItem::file(entry.source.clone())
-        } else if let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.status != 'D' && !entry.source.is_empty())
-        {
-            // A changed concept under a file still belongs to that file.
-            WorkItem::file(entry.source.clone())
-        } else {
+        let mut pending = pending_items(&parse_status(&status));
+        if pending.is_empty() {
+            ctx.set_var("pending_items", Vec::<WorkItem>::new())?;
             ctx.set_var("current_item", Value::Null)?;
             return Ok(json!({"next":"review_all"}));
-        };
-
-        let mut item = item;
+        }
+        let mut item = pending.remove(0);
+        ctx.set_var("pending_items", pending)?;
         item.sections = rework_sections_for(ctx, &item.path);
         ctx.set_var("current_item", item.clone())?;
         tracing::info!(kind = %item.kind, path = %item.path, "selected work item");
@@ -1528,6 +1557,66 @@ mod tests {
         assert_eq!(file.sections, vec!["docs/main"]);
 
         assert!(take_rework_item(&mut ctx).unwrap().is_none());
+    }
+
+    /// Answers `arche status --porcelain --detail` and counts how often it was asked.
+    struct StatusShell {
+        rows: &'static str,
+        status_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Shell for StatusShell {
+        async fn upload(
+            &self,
+            _local: &std::path::Path,
+            _container_path: &str,
+        ) -> Result<(), ToolError> {
+            Ok(())
+        }
+
+        async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
+            if command.contains(" status ") {
+                self.status_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(ShellOutput {
+                exit_code: Some(0),
+                stdout: self.rows.to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_status_pass_answers_every_work_item_in_the_round() {
+        // Two pending items, three selections: directory, file, then `review_all`. The second
+        // and third must be answered from `pending_items`, not by another `arche status` - a
+        // round used to pay a full `status --porcelain --detail` per item.
+        let shell = Arc::new(StatusShell {
+            rows: "M\tTechnicalDirectory\tsrc\tdocs/src\nM\tTechnicalFile\tsrc/main.rs\tdocs/main\n",
+            status_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let node = SelectItemNode {
+            shell: Arc::clone(&shell) as Arc<dyn Shell>,
+        };
+        let mut ctx = Context::new();
+        ctx.set_var("arche_workspace", "/home/project").unwrap();
+
+        let directory = node.run(Value::Null, &mut ctx).await.unwrap();
+        assert_eq!(directory["kind"], "directory");
+        assert_eq!(directory["path"], "src");
+
+        let file = node.run(Value::Null, &mut ctx).await.unwrap();
+        assert_eq!(file["kind"], "file");
+        assert_eq!(file["path"], "src/main.rs");
+
+        let done = node.run(Value::Null, &mut ctx).await.unwrap();
+        assert_eq!(done["next"], "review_all");
+        assert_eq!(
+            shell.status_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
