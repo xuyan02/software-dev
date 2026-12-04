@@ -68,6 +68,15 @@ const SPECIAL_MAX: u64 = 7;
 const SMI_MIN: i64 = -(1 << 53);
 const SMI_MAX: i64 = 1 << 53;
 
+/// The deepest nesting [`Value::from_json`] and [`Value::to_json`] will walk.
+///
+/// Both methods recurse through arrays and objects, and the recursion depth is the
+/// nesting depth of the value, which comes from the input and not from this crate.
+/// `serde_json` parses at most 128 levels deep, so a deeper value can only be built
+/// by hand (`Value::array`, `Value::object`, `Path`), and the persistence boundary is
+/// where that must be refused rather than converting a stack overflow into an abort.
+pub const MAX_DEPTH: usize = 128;
+
 const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
 const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
 
@@ -280,7 +289,19 @@ impl Value {
         Some(current)
     }
 
+    /// The JSON form of this value.
+    ///
+    /// Fails for a value nested deeper than [`MAX_DEPTH`], which is the bound that
+    /// keeps the recursion in this method and in [`Value::from_json`] from ending
+    /// in a stack overflow (an abort, not an error a caller can handle).
     pub fn to_json(&self) -> Result<JsonValue, ValueError> {
+        self.to_json_at(0)
+    }
+
+    fn to_json_at(&self, depth: usize) -> Result<JsonValue, ValueError> {
+        if depth > MAX_DEPTH {
+            return Err(ValueError::TooDeep(MAX_DEPTH));
+        }
         if self.is_null() {
             return Ok(JsonValue::Null);
         }
@@ -303,21 +324,31 @@ impl Value {
             HeapKind::Array(values) => {
                 let values = values
                     .iter()
-                    .map(Value::to_json)
+                    .map(|value| value.to_json_at(depth + 1))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(JsonValue::Array(values))
             }
             HeapKind::Object(object) => {
                 let mut map = Map::new();
                 for (key, value) in object.iter() {
-                    map.insert(key.to_string(), value.to_json()?);
+                    map.insert(key.to_string(), value.to_json_at(depth + 1)?);
                 }
                 Ok(JsonValue::Object(map))
             }
         }
     }
 
+    /// Build a value from its JSON form.
+    ///
+    /// Fails for input nested deeper than [`MAX_DEPTH`]; see [`Value::to_json`].
     pub fn from_json(value: &JsonValue) -> Result<Value, ValueError> {
+        Self::from_json_at(value, 0)
+    }
+
+    fn from_json_at(value: &JsonValue, depth: usize) -> Result<Value, ValueError> {
+        if depth > MAX_DEPTH {
+            return Err(ValueError::TooDeep(MAX_DEPTH));
+        }
         match value {
             JsonValue::Null => Ok(Value::null()),
             JsonValue::Bool(value) => Ok(Value::bool(*value)),
@@ -345,14 +376,14 @@ impl Value {
             JsonValue::Array(values) => {
                 let values = values
                     .iter()
-                    .map(Value::from_json)
+                    .map(|value| Value::from_json_at(value, depth + 1))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Value::array(values))
             }
             JsonValue::Object(map) => {
                 let mut object = Object::new();
                 for (key, value) in map {
-                    object.set(key.as_str(), Value::from_json(value)?);
+                    object.set(key.as_str(), Value::from_json_at(value, depth + 1)?);
                 }
                 Ok(Value::object(object))
             }

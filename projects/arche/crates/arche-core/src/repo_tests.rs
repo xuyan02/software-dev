@@ -2497,17 +2497,24 @@ fn a_gc_collects_the_temporary_file_of_a_killed_writer() {
         "a write that was given up left its file behind"
     );
 
-    // Opening a repository is the other recovery point, for one no `gc` has run
-    // on since the write was killed.
+    // Opening is not a sweep point: a server opens the repository to answer one
+    // request, and the sweep takes the lock every publish takes, so what a killed
+    // writer left waits for maintenance (`gc`, and the sweep an initialisation does
+    // before it claims).
     let leftover = crate::util::unique_tmp_path(&tmp, crate::util::TEMPORARY_PREFIX);
     fs::write(&leftover, b"another pack that was never published").unwrap();
     drop(repo);
     let repo = Repository::open(temp.path()).unwrap();
     assert!(
-        !leftover.exists(),
-        "opening the repository kept the file of a killed writer"
+        leftover.exists(),
+        "opening the repository swept the file of a killed writer"
     );
     assert!(repo.dir().join("tmp").is_dir());
+    repo.gc().unwrap();
+    assert!(
+        !leftover.exists(),
+        "gc kept the file of a killed writer that opening left alone"
+    );
 }
 
 /// A publication is one change of the record set, whatever it carries.

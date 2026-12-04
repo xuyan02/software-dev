@@ -259,7 +259,7 @@ impl SnapshotName {
 /// silently, and the check costs one fixed-size read instead of a full read plus
 /// decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SnapshotStamp {
+pub(crate) enum SnapshotStamp {
     /// Written with a generation header.
     Stamped(SnapshotGeneration),
     /// Written before the header carried a generation. Its content cannot be
@@ -409,14 +409,29 @@ pub struct SnapshotCache {
 }
 
 /// One cached decode together with the stamp it was read under.
-type SnapshotEntry = (SnapshotStamp, Arc<Snapshot>);
+pub(crate) type SnapshotEntry = (SnapshotStamp, Arc<Snapshot>);
 
 /// Cached decodes, shared by every clone of a [`SnapshotCache`].
-type SharedSnapshotEntries = Arc<Mutex<HashMap<SnapshotName, SnapshotEntry>>>;
+pub(crate) type SharedSnapshotEntries = Arc<Mutex<HashMap<SnapshotName, SnapshotEntry>>>;
 
 impl SnapshotCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The entries this cache decodes into, for a second handle of the same tables.
+    ///
+    /// A generation is a digest of the encoded entries ([`SnapshotGeneration`]), so
+    /// two handles may share these entries even when they reached the file through
+    /// different [`Repository`](crate::repo::Repository) instances: a cached decode
+    /// is used only while the generation in the file is the one it was decoded under.
+    pub(crate) fn shared(&self) -> SharedSnapshotEntries {
+        Arc::clone(&self.entries)
+    }
+
+    /// A cache over entries another handle decoded into.
+    pub(crate) fn over(entries: SharedSnapshotEntries) -> Self {
+        Self { entries }
     }
 
     /// Decoded snapshot at `path`, shared with every other read-only caller.

@@ -230,3 +230,33 @@ fn an_integer_and_a_float_are_equal_only_when_the_conversion_is_exact() {
     let exact_float = Value::number((1u64 << 53) as f64);
     assert_eq!(exact, exact_float);
 }
+
+#[test]
+fn values_nested_past_the_depth_bound_are_refused_instead_of_overflowing() {
+    // The nesting depth of an input is not something this crate controls, and both
+    // conversions walk it recursively: a stack overflow there is an abort, not an
+    // error a caller can turn into a message.
+    let mut deep = json!(0);
+    for _ in 0..=data_core::MAX_DEPTH {
+        deep = json!([deep]);
+    }
+    let error = Value::from_json(&deep).unwrap_err();
+    assert!(matches!(error, data_core::ValueError::TooDeep(_)));
+
+    // The same bound holds on the way out, so a value built by hand through the
+    // public constructors cannot walk deeper either.
+    let mut value = Value::integer(0);
+    for _ in 0..=data_core::MAX_DEPTH {
+        value = Value::array(vec![value]);
+    }
+    let error = value.to_json().unwrap_err();
+    assert!(matches!(error, data_core::ValueError::TooDeep(_)));
+
+    // Just inside the bound still round-trips.
+    let mut nested = json!(0);
+    for _ in 0..data_core::MAX_DEPTH {
+        nested = json!([nested]);
+    }
+    let value = Value::from_json(&nested).unwrap();
+    assert_eq!(value.to_json().unwrap(), nested);
+}

@@ -44,7 +44,7 @@ use crate::protocol::{
 };
 use crate::records;
 use crate::refs::StringRefList;
-use crate::snapshot::{Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
+use crate::snapshot::{SharedSnapshotEntries, Snapshot, SnapshotCache, SnapshotEdit, SnapshotName};
 use crate::source::SourceSpan;
 use crate::store::{CommitStore, LooseObjectStore, Store, check_record_content};
 use crate::symbol::SymbolStore;
@@ -1245,6 +1245,41 @@ impl Drop for WriteGuard {
     }
 }
 
+/// The snapshot caches of the repositories this process has opened, one per root.
+///
+/// A cache per [`Repository`] never hits in a server: `open` builds a new value for
+/// every request (`arche-server` opens the repository to answer one), so the worktree
+/// table was read and decoded once per request, and `open` decodes it again itself
+/// ([`Repository::open`] calls [`ensure_interaction_root`](Repository::ensure_interaction_root)).
+///
+/// Sharing the decodes is safe because a generation is a digest of the encoded
+/// entries ([`crate::snapshot::SnapshotGeneration`]): an entry is used only while the
+/// file still carries the generation it was decoded under, so a table written by
+/// another process - or a repository re-created under the same path - is decoded
+/// again rather than served from here. The list is bounded because a cache is an
+/// accelerator and not state a caller can observe: dropping one costs a decode.
+static SNAPSHOT_CACHES: std::sync::Mutex<Vec<(PathBuf, SharedSnapshotEntries)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The cache of the snapshots under `root`, shared with the handles already open on it.
+fn snapshots_under(root: &Path) -> SnapshotCache {
+    /// Enough for the repositories one control plane or one test binary has open; a
+    /// miss only costs a decode.
+    const MAX_CACHES: usize = 256;
+    let mut caches = SNAPSHOT_CACHES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, entries)) = caches.iter().find(|(cached, _)| cached == root) {
+        return SnapshotCache::over(Arc::clone(entries));
+    }
+    if caches.len() >= MAX_CACHES {
+        caches.clear();
+    }
+    let cache = SnapshotCache::new();
+    caches.push((root.to_path_buf(), cache.shared()));
+    cache
+}
+
 impl Repository {
     /// A repository whose stores point at `dir`, with no history.
     ///
@@ -1529,7 +1564,7 @@ impl Repository {
             commits: CommitStore::new(dir.join("commits"), tmp.clone(), Arc::clone(&records)),
             records,
             comments: CommentStore::new(&dir, tmp.clone()),
-            snapshots: SnapshotCache::new(),
+            snapshots: snapshots_under(&root),
             root,
             dir,
             tmp,
@@ -1549,15 +1584,13 @@ impl Repository {
         crate::records::retire_legacy_lease(&repo.dir);
         // A writer killed inside a whole-file publish leaves what it was filling
         // under `tmp/` - a pack is the largest thing one operation writes - and
-        // nothing else looks there. A file that still has a writer is held, so
-        // only what has no writer left is removed: see `util::sweep_temporary`.
-        //
-        // Sweeping is maintenance, not part of opening, so it is best effort here: a
-        // repository mounted or checked out read-only - the source of a local
-        // `arche clone`, a shared mirror - cannot take the sweep lock or remove what
-        // it finds, and neither may make the repository unreadable. `gc` runs the
-        // same sweep and is where a sweep that fails is reported.
-        let _ = crate::util::sweep_temporary(&repo.tmp);
+        // nothing else looks there. Sweeping it is maintenance, not a step of opening:
+        // this method is the first line of every request a server answers
+        // ([`Repository::open`] in `arche-server`), so a sweep here would take the
+        // sweep lock and walk `tmp/` for every read, in a queue with every publish
+        // (`util::lock_temporary` takes the same lock). `gc` sweeps
+        // (`util::sweep_temporary`) and is where a sweep that fails is reported, and an
+        // initialisation sweeps before it claims (`lifecycle::Initialisation::claim`).
         Ok(repo)
     }
 

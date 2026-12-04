@@ -644,9 +644,6 @@ dependencies = [
 [[package]]
 name = "foundry-adapter-git"
 version = "0.1.0"
-dependencies = [
- "foundry-domain",
-]
 
 [[package]]
 name = "foundry-adapter-memory"

@@ -14,4 +14,4 @@ mod value;
 
 pub use error::ValueError;
 pub use path::{Path, PathSegment};
-pub use value::{Object, Value, ValueType};
+pub use value::{MAX_DEPTH, Object, Value, ValueType};
