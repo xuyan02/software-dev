@@ -421,6 +421,32 @@ impl MergeRequestService {
         Ok(())
     }
 
+    /// Whether `request` can still be reviewed and merged.
+    ///
+    /// `merge_commit.is_none()` is not the same thing as "open": `arche_merge.json` ends a
+    /// review as `result = 'rejected'` (`review_rejected`) or `result = 'closed'` (`merge`'s
+    /// `close` operation) and neither writes a merge commit, so a rejected or closed request
+    /// keeps `merge_commit = NULL` for ever while `approve` and `merge` refuse it with
+    /// `合并请求已经结束`. Reusing such a request would hand the caller a request nobody can
+    /// approve and leave the branch pair with no way to open another one - the same double
+    /// submit this reuse exists for, on the other side.
+    async fn is_open(
+        &self,
+        project: &Project,
+        request: &ArcheMergeRequestDAO,
+        viewer: TaskViewer,
+    ) -> bool {
+        if request.merge_commit.is_some() {
+            return false;
+        }
+        match self.tasks.get(project.id, request.task_id, viewer).await {
+            Ok(task) => task.state != TaskState::Completed,
+            // A request whose review task cannot be read has no reviewer left to approve it;
+            // treat it as ended instead of failing the whole create.
+            Err(_) => false,
+        }
+    }
+
     pub async fn create(
         &self,
         project: &Project,
@@ -480,17 +506,19 @@ impl MergeRequestService {
         // and its review task stayed in `human_review` with a bound reviewer forever.
         // Reusing the request that is still open for the same two branches is what
         // `create_for_task` already does per task.
-        if let Some(existing) =
-            self.repository
-                .list(project.id)
-                .await?
-                .into_iter()
-                .find(|request| {
-                    request.merge_commit.is_none()
-                        && request.source_branch == source_branch
-                        && request.target_branch == target_branch
-                })
-        {
+        let mut reusable = None;
+        for request in self.repository.list(project.id).await? {
+            if request.source_branch == source_branch
+                && request.target_branch == target_branch
+                && self
+                    .is_open(project, &request, TaskViewer::member(account_id))
+                    .await
+            {
+                reusable = Some(request);
+                break;
+            }
+        }
+        if let Some(existing) = reusable {
             self.repository
                 .update_commits(
                     project.id,

@@ -102,6 +102,7 @@
         }
       ],
       "transitions": [
+        {"on": "blocked and blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "ready", "to": "dispatch"},
         {"on": "blocked", "to": "waiting"}
       ]

@@ -2252,6 +2252,294 @@ fn design_baseline_failure_keeps_the_stage_and_retry_resumes_it() {
 }
 
 #[test]
+fn abandon_refuses_a_child_that_is_still_running() {
+    // `abandoned` is exempt from the "children are terminal" gate only because a `failed`
+    // child is not terminal and can never become terminal on its own. A child that is still
+    // `pending` or `in_progress` is work in flight: the console offers "放弃任务" on every
+    // non-terminal task, so completing the parent would leave that child - and the agent
+    // running it - under a task that already has no allowed operations.
+    let workflow = builtin("design_consistency_maintenance");
+    let task = task(
+        "design_consistency_maintenance",
+        TaskState::InProgress,
+        Some("waiting"),
+    );
+    let state = aggregate(
+        task,
+        vec![],
+        vec![],
+        vec![ChildState {
+            task_id: Uuid::now_v7(),
+            workflow: WorkflowId::new("code_summary_group"),
+            state: TaskState::InProgress,
+            result: None,
+        }],
+    );
+    let error = apply(
+        &workflow,
+        state,
+        TaskEvent::Operation {
+            operation: OperationName::new("abandon"),
+            actor_id: Uuid::now_v7(),
+        },
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(error, TaskError::ChildrenNotCompleted);
+}
+
+#[test]
+fn abandon_closes_a_task_whose_child_failed() {
+    let workflow = builtin("design_consistency_maintenance");
+    let task = task(
+        "design_consistency_maintenance",
+        TaskState::InProgress,
+        Some("waiting"),
+    );
+    let state = aggregate(
+        task,
+        vec![],
+        vec![],
+        vec![ChildState {
+            task_id: Uuid::now_v7(),
+            workflow: WorkflowId::new("code_summary_group"),
+            state: TaskState::Failed,
+            result: Some(TaskResult::new("failed")),
+        }],
+    );
+    let abandoned = operation(&workflow, state, "abandon", Uuid::now_v7());
+    assert_eq!(abandoned.task.state, TaskState::Completed);
+    assert_eq!(
+        abandoned.task.result.as_ref().map(TaskResult::as_str),
+        Some("abandoned")
+    );
+}
+
+#[test]
+fn development_iteration_gives_up_after_three_blocked_rounds() {
+    // `blocked` sends the round back to `waiting`, and the dispatcher there wakes on any
+    // pooled Issue - including the ones the verifier just returned - so the same batch was
+    // dispatched again and again. Nothing in the workflow bounded that loop and the task was
+    // never `failed`, so it never escalated to a human. Three blocked rounds land in the
+    // `failed` stage, whose `retry_to` keeps the round retryable.
+    let workflow = builtin("development_iteration");
+    let verifier = Uuid::now_v7();
+    let mut parent = with_vars(
+        &workflow,
+        task(
+            "development_iteration",
+            TaskState::InProgress,
+            Some("verify"),
+        ),
+    );
+    parent
+        .task_variables
+        .insert("blocked_rounds".to_string(), VariableValue::Int(2));
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "verifier", verifier, true)],
+        vec![],
+        vec![],
+    );
+    let mutation = operation(&workflow, state, "blocked", verifier);
+    assert_eq!(mutation.task.stage.as_deref(), Some("failed"));
+
+    // The first two rounds still go back to the pool; only the third gives up.
+    let parent = with_vars(
+        &workflow,
+        task(
+            "development_iteration",
+            TaskState::InProgress,
+            Some("verify"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "verifier", verifier, true)],
+        vec![],
+        vec![],
+    );
+    let mutation = operation(&workflow, state, "blocked", verifier);
+    assert_eq!(mutation.task.stage.as_deref(), Some("waiting"));
+}
+
+/// `task` with its variables as a running task has them: the `created` event initializes the
+/// task variables and `enter_stage` the stage variables, and an action that reads one
+/// (`finished = finished + 1`, `ready` in a transition) needs that default value.
+fn with_vars(workflow: &DefinitionWorkflow, mut task: TaskDAO) -> TaskDAO {
+    task.task_variables = workflow
+        .body_ref()
+        .vars
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.initial_value()))
+        .collect();
+    let stage = task.stage.clone();
+    if let Some(spec) =
+        workflow.body_ref().stages.iter().find(|stage_spec| {
+            Some(stage_spec.name.as_str()) == stage.as_ref().map(|key| key.as_str())
+        })
+    {
+        task.stage_variables = spec
+            .vars
+            .iter()
+            .map(|(name, var)| (name.clone(), var.initial_value()))
+            .collect();
+    }
+    task
+}
+
+/// A `code_summary_group` child of `design_consistency_maintenance` in `state`.
+fn group(task_id: Uuid, state: TaskState, result: &str) -> ChildState {
+    ChildState {
+        task_id,
+        workflow: WorkflowId::new("code_summary_group"),
+        state,
+        result: Some(TaskResult::new(result)),
+    }
+}
+
+fn group_reported(
+    workflow: &dyn TaskWorkflow,
+    state: TaskAggregate,
+    child_id: Uuid,
+    child_state: TaskState,
+    result: &str,
+) -> TaskMutation {
+    apply(
+        workflow,
+        state,
+        TaskEvent::ChildStateChanged {
+            child_id,
+            child_workflow: WorkflowId::new("code_summary_group"),
+            child_state,
+            result: Some(TaskResult::new(result)),
+        },
+        now(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn code_summary_group_gives_up_after_two_resubmissions_of_the_same_content() {
+    // `resubmitted` is the round that submitted a branch the review stages had already
+    // reviewed: a rejection the summariser answers with "nothing to change" re-entered
+    // `summary` with the same head, ran the whole LLM graph again, and came back with the
+    // same content - for as long as the task existed, with the maintenance task above
+    // waiting on it. Two rounds in a row land the group in `failed` instead, which is visible
+    // and retryable (`retry_to: summary`); any round that submits new content resets the
+    // count.
+    let workflow = builtin("code_summary_group");
+    let summarizer = Uuid::now_v7();
+    let mut parent = with_vars(
+        &workflow,
+        task("code_summary_group", TaskState::InProgress, Some("summary")),
+    );
+    parent
+        .task_variables
+        .insert("resubmit_rounds".to_string(), VariableValue::Int(1));
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "summarizer", summarizer, true)],
+        vec![],
+        vec![],
+    );
+    let mutation = operation(&workflow, state, "resubmitted", summarizer);
+    assert_eq!(mutation.task.stage.as_deref(), Some("failed"));
+
+    // The first resubmission still goes back to the reviews.
+    let parent = with_vars(
+        &workflow,
+        task("code_summary_group", TaskState::InProgress, Some("summary")),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "summarizer", summarizer, true)],
+        vec![],
+        vec![],
+    );
+    let mutation = operation(&workflow, state, "resubmitted", summarizer);
+    assert_eq!(mutation.task.stage.as_deref(), Some("style_review"));
+}
+
+#[test]
+fn design_consistency_maintenance_fails_when_a_group_is_abandoned() {
+    // An abandoned group is `completed` with `result = 'abandoned'`: `count_children` counts
+    // it as a finished group and `count_failed_children` does not see it, so the "all groups
+    // finished" exit moved on to `structure_survey` and reported success for a group whose
+    // design never landed. The event-time counter had the same hole from the other side: an
+    // abandon that arrives while the parent is in another stage is dropped, because only the
+    // current stage's event handler runs.
+    let workflow = builtin("design_consistency_maintenance");
+    let merged = Uuid::now_v7();
+    let abandoned = Uuid::now_v7();
+    let state = aggregate(
+        with_vars(
+            &workflow,
+            task(
+                "design_consistency_maintenance",
+                TaskState::InProgress,
+                Some("waiting"),
+            ),
+        ),
+        vec![],
+        vec![],
+        vec![
+            group(merged, TaskState::Completed, "merged"),
+            group(abandoned, TaskState::Completed, "abandoned"),
+        ],
+    );
+    let mutation = group_reported(
+        &workflow,
+        state,
+        abandoned,
+        TaskState::Completed,
+        "abandoned",
+    );
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(
+        mutation.task.result.as_ref().map(TaskResult::as_str),
+        Some("failed")
+    );
+}
+
+#[test]
+fn design_consistency_maintenance_fails_on_a_failed_group_before_later_groups_start() {
+    // Groups are created with `sequential: true`, so the groups behind a failed one stay
+    // `pending`: their dependency is not terminal and never becomes terminal on its own.
+    // Waiting for `count_active_children(...) == 0` therefore never held for a failure in the
+    // middle of the run - and with every group already reported, no further event arrived to
+    // re-evaluate the stage, so the round sat in `waiting` for ever.
+    let workflow = builtin("design_consistency_maintenance");
+    let failed = Uuid::now_v7();
+    let state = aggregate(
+        with_vars(
+            &workflow,
+            task(
+                "design_consistency_maintenance",
+                TaskState::InProgress,
+                Some("waiting"),
+            ),
+        ),
+        vec![],
+        vec![],
+        vec![
+            group(failed, TaskState::Failed, "failed"),
+            group(Uuid::now_v7(), TaskState::Pending, ""),
+        ],
+    );
+    let mutation = group_reported(&workflow, state, failed, TaskState::Failed, "failed");
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(
+        mutation.task.result.as_ref().map(TaskResult::as_str),
+        Some("failed")
+    );
+}
+
+#[test]
 fn disabled_workflows_stay_resolvable_but_are_marked_disabled() {
     let ids = builtin_workflows()
         .iter()

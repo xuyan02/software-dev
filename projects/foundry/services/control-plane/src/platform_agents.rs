@@ -493,7 +493,22 @@ const DISCOVERY_TOOLS: &[&str] = &[
     "shell",
 ];
 
-const ROADMAP_TOOLS: &[&str] = DISCOVERY_TOOLS;
+// `roadmap-planner` is `shell: false`: agentd only registers the shell tool for a
+// definition that asks for it, so a `"shell"` entry here would be silently dropped and
+// the stored definition (rewritten from this list on every reconcile) would keep
+// advertising a capability the process does not have. The list therefore mirrors the
+// discovery tools without the shell entry instead of aliasing the whole array.
+const ROADMAP_TOOLS: &[&str] = &[
+    "task_get",
+    "task_allowed_operations",
+    "task_operation",
+    "task_comment",
+    "task_links_list",
+    "issue_create",
+    "issue_list",
+    "issue_get",
+    "issue_comment",
+];
 
 const PROJECT_REVIEW_TOOLS: &[&str] = &[
     "task_get",

@@ -450,9 +450,7 @@ impl Node for PrepareNode {
                 format!("checkout {}", q(&source_branch)),
             )
             .await?;
-            let mut created_branch = false;
             if checkout.exit_code != Some(0) {
-                created_branch = true;
                 let _ = arche(
                     &self.shell,
                     &arche_workspace,
@@ -492,15 +490,11 @@ impl Node for PrepareNode {
             ctx.set_var("group_pending", group.files.clone())?;
             ctx.set_var("group_target_branch", group.target_branch.clone())?;
             ctx.set_var("group_source_branch", source_branch.clone())?;
-            // Whether this run created the group branch or found it. A branch that was
-            // already there means an earlier round of this group committed and pushed its
-            // design, so "nothing staged now" is not the same answer as "nothing to
-            // submit" - the earlier round's branch and merge request still have to be
-            // carried through the merge stage.
-            ctx.set_var(
-                "group_branch_existed",
-                checkout.exit_code == Some(0) && !created_branch,
-            )?;
+            // Whether this run created the group branch or found it is deliberately not
+            // recorded: "the branch is here" does not mean "an earlier round published it"
+            // (a failed `arche push` leaves the same local branch behind) and it does not
+            // mean "this round has content to review" either. `VerifyNode` asks the
+            // platform's merge-request record for this task instead.
             ctx.set_var("design_branch", source_branch.clone())?;
         } else {
             ctx.set_var("design_branch", project.arche_branch.clone())?;
@@ -1135,31 +1129,50 @@ impl Node for VerifyNode {
                 )));
             }
         }
-        // A group only reaches the review stage through a pushed branch. When
-        // the group's sources already match the design nothing is staged, so
-        // `design-consistency-groups/<task>` was never pushed and creating a
-        // merge request would fail the platform's source-branch check and take
-        // the whole run down with it.
+        // A group only reaches the review stage through a published branch. "Nothing staged"
+        // means "nothing to submit" only for a group that never submitted anything: the
+        // summary stage is re-entered (a style/content review sends it back, `failed` retries
+        // into it, conflict resolution re-enters it), and `prepare` checks the group branch
+        // out again, so the design committed last round is already in the branch and the
+        // model re-summarising the same sources stages nothing.
         //
-        // "Nothing staged" is only "nothing to submit" for a group whose branch does not
-        // exist yet. The summary stage is re-entered (a style/content review sends it back,
-        // and `failed` retries into it), and on re-entry `prepare` checks the group branch
-        // out again: the design that was committed and pushed last round is already in the
-        // worktree, so the model re-summarising the same files stages nothing. Answering
-        // `unchanged` then ends the group as "NothingToSubmit" and the branch and merge
-        // request of the previous round are never merged (the group's own cleanup is only
-        // reachable through `merge`). Submitting the same branch again reuses its merge
-        // request instead (`merge_request create_for_task`).
+        // What the local worktree cannot answer is whether that branch ever reached the
+        // platform: a local branch is here whether or not the round that created it managed
+        // to `arche push` (a failed push fails the run and retries into this stage with the
+        // commit already in the branch). The merge-request record for this task is the one
+        // witness of "an earlier round handed this branch over", so it is what decides.
         let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
-        let branch_waiting = group_mode
-            && match ctx.var::<bool>("group_branch_existed") {
-                Ok(existed) => existed,
-                Err(_) => match ctx.var::<String>("group_source_branch") {
-                    Ok(branch) => branch_exists(&self.shell, &workspace, &branch).await,
-                    Err(_) => false,
-                },
-            };
-        let submit = group_mode && (has_staged || branch_waiting);
+        let submitted_before = if group_mode {
+            submitted_merge_request(ctx).await?
+        } else {
+            None
+        };
+        // A group branch with no merge request and nothing staged is a branch whose push
+        // never landed. `arche push` is idempotent, so publishing it here is what makes the
+        // retry converge; without it the retry asked the platform for a merge request on a
+        // branch the remote does not have (`分支不存在`) and failed the same way for ever.
+        let mut publish = false;
+        if group_mode && !has_staged && submitted_before.is_none() {
+            let source_branch = ctx.var::<String>("group_source_branch")?;
+            publish = branch_exists(&self.shell, &workspace, &source_branch).await;
+            if publish {
+                let pushed = arche(&self.shell, &workspace, "push".to_owned()).await?;
+                if pushed.exit_code != Some(0) {
+                    return Err(NodeError::failed(format!(
+                        "arche push failed:\n{}",
+                        pushed.stderr
+                    )));
+                }
+            }
+        }
+        // Whether this round put new content into the branch. It is what tells a resubmission
+        // (`submitted` with the same head the review already saw, which re-reviews the same
+        // design) apart from a submission, and the task caps the resubmissions on it: without
+        // that, a rejection the summariser answers with "nothing to change" loops
+        // `summary -> review -> summary` for as long as the task exists - one LLM run per
+        // round, and the maintenance task above waiting on a group that never ends.
+        let submit = group_mode && (has_staged || publish || submitted_before.is_some());
+        let changed = has_staged || publish;
         if submit {
             let registry = ctx.tool_registry()?.clone();
             let task_id = ctx.var::<String>("task_id")?;
@@ -1183,7 +1196,13 @@ impl Node for VerifyNode {
                     NodeError::failed(format!("merge request creation failed: {}", error.message))
                 })?;
         }
-        Ok(json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": submit}))
+        Ok(json!({
+            "next": "done",
+            "commit": commit,
+            "staged": has_staged,
+            "changed": changed,
+            "submitted": submit,
+        }))
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
@@ -1201,9 +1220,43 @@ impl Node for VerifyNode {
     }
 }
 
-/// Whether the workspace already carries `branch`. Used when the summary stage is re-entered
-/// without `prepare` having published whether it found the group branch or created it: a
-/// branch that is there means an earlier round pushed the group's design.
+/// The merge request the platform already recorded for this group task, if there is one.
+///
+/// The tool answers `{"merge_request": null}` for a task without a request; any other failure
+/// means the record could not be read, which is a different thing and fails the run.
+async fn submitted_merge_request(ctx: &Context) -> Result<Option<Value>, NodeError> {
+    let registry = ctx.tool_registry()?.clone();
+    let task_id = ctx.var::<String>("task_id")?;
+    let output = registry
+        .call(
+            "merge_request",
+            json!({"action": "get_for_task", "task_id": task_id}),
+            ctx.tool_context(),
+        )
+        .await
+        .map_err(|error| {
+            NodeError::failed(format!(
+                "cannot read the group merge request: {}",
+                error.message
+            ))
+        })?;
+    if output.is_error {
+        return Err(NodeError::failed(format!(
+            "cannot read the group merge request: {}",
+            output.content
+        )));
+    }
+    let value: Value = serde_json::from_str(&output.content)
+        .map_err(|error| NodeError::failed(format!("merge request answer is not JSON: {error}")))?;
+    Ok(value
+        .get("merge_request")
+        .filter(|request| !request.is_null())
+        .cloned())
+}
+
+/// Whether the workspace carries `branch`. A local branch says nothing about the remote - a
+/// failed `arche push` leaves exactly the same branch behind - so it only answers "is there a
+/// commit to publish".
 async fn branch_exists(shell: &Arc<dyn Shell>, workspace: &str, branch: &str) -> bool {
     match arche(shell, workspace, "branch list".to_owned()).await {
         Ok(output) if output.exit_code == Some(0) => output

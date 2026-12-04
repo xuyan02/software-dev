@@ -5153,6 +5153,7 @@ impl Repository {
     ) -> Result<CodeTypeOwner> {
         if let Some(parent) = parent_qname {
             let parent_symbol = self.intern(parent)?;
+            self.require_container(parent, parent_symbol, inner_field, "code type")?;
             Ok((
                 parent.to_owned(),
                 inner_field,
@@ -5162,6 +5163,12 @@ impl Repository {
             ))
         } else if let Some(namespace) = namespace_qname {
             let namespace_symbol = self.intern(namespace)?;
+            self.require_kind(
+                namespace,
+                namespace_symbol,
+                |object| matches!(object, Object::TechnicalNamespace(_)),
+                "a technical namespace",
+            )?;
             Ok((
                 namespace.to_owned(),
                 "entities",
@@ -5172,6 +5179,59 @@ impl Repository {
         } else {
             bail!("code type requires --parent or --namespace")
         }
+    }
+
+    /// Refuse a container that has no `field` list, before the child object is written.
+    ///
+    /// `append_to_list` runs *after* `save_object`, and a failed edit is not published: the
+    /// child record stayed in `objects/` with nothing referencing it (only `arche gc` reclaims
+    /// it), while the command answered with a message about a missing list field instead of
+    /// naming the parent the caller chose. `arche check technical` does not exist (design §16),
+    /// so a parent/child kind mismatch can only be refused here.
+    fn require_container(
+        &self,
+        container_qname: &str,
+        container: SymbolHash,
+        field: &str,
+        child: &str,
+    ) -> Result<()> {
+        let object = self.stored_object(container_qname, container)?;
+        if object_list_field(&object, field).is_err() {
+            bail!(
+                "{container_qname} is a {} and cannot contain a {child}",
+                object.kind().name()
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse a container of the wrong kind, before the child object is written. The same
+    /// reason as [`Self::require_container`], for the lists whose shape is not enough to
+    /// describe the rule.
+    fn require_kind(
+        &self,
+        container_qname: &str,
+        container: SymbolHash,
+        expected: impl Fn(&Object) -> bool,
+        expected_text: &str,
+    ) -> Result<()> {
+        let object = self.stored_object(container_qname, container)?;
+        if !expected(&object) {
+            bail!(
+                "{container_qname} is a {} and not {expected_text}",
+                object.kind().name()
+            );
+        }
+        Ok(())
+    }
+
+    /// The object `container` currently names in the worktree snapshot.
+    fn stored_object(&self, container_qname: &str, container: SymbolHash) -> Result<Object> {
+        let snapshot = self.worktree_snapshot()?;
+        let hash = snapshot
+            .get(container)
+            .with_context(|| format!("{container_qname} not found"))?;
+        self.read(hash)
     }
 
     pub fn create_technical_struct(
@@ -5338,6 +5398,12 @@ impl Repository {
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
         let namespace = self.intern(namespace_qname)?;
+        self.require_kind(
+            namespace_qname,
+            namespace,
+            |object| matches!(object, Object::TechnicalNamespace(_)),
+            "a technical namespace",
+        )?;
         let qname_text = format!("{namespace_qname}/{name}");
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
@@ -5362,7 +5428,11 @@ impl Repository {
             design_points: TopicList::default(),
         });
         let hash = self.save_object(&object)?;
-        self.append_to_list(&mut snapshot, namespace_qname, "children", hash)?;
+        // A function is a direct member of the namespace, like the other code types
+        // (`code_type_owner` lists them in `entities`): `children` holds the *sub*
+        // namespaces, so a function written there was read back as one - a reader walking
+        // `children` descended into a function and one enumerating `entities` never found it.
+        self.append_to_list(&mut snapshot, namespace_qname, "entities", hash)?;
         snapshot.insert(qname, hash);
         self.write_snapshot(SnapshotName::Worktree, &snapshot)?;
         Ok((qname, hash))
@@ -5386,6 +5456,7 @@ impl Repository {
             bail!("method prototype must not include visibility modifier {visibility}");
         }
         let parent = self.intern(parent_qname)?;
+        self.require_container(parent_qname, parent, "method", "method")?;
         let name = self.intern(prototype)?;
         let qname_text = format!("{parent_qname}/{prototype}");
         let mut snapshot = self.editable_worktree_snapshot()?;
@@ -5445,6 +5516,7 @@ impl Repository {
         if source_path.trim().is_empty() {
             bail!("part source must not be empty");
         }
+        self.require_container(parent_qname, self.intern(parent_qname)?, "parts", "part")?;
         let source = self.parse_source_span(source_path)?;
         let object = Object::new_technical_part(
             self,
@@ -6112,8 +6184,17 @@ impl Repository {
         ) {
             bail!("{parent_qname} is not a flow root or directory");
         }
-        if snapshot.get(function).is_none() {
-            bail!("{function_qname} not found");
+        // A flow's system is the requirement system of its function (`flow_system` in the
+        // interaction checker), so "the function exists" is not enough: a flow whose
+        // `--function` names a technical object, a concept or a persona keeps the same
+        // `not a RequirementFunction` diagnostic in `arche check interaction`, where it also
+        // silences that check's "elements belong to this system" half, and no display name.
+        // The kind is part of what the caller has to get right, like the anchor of a tooltip.
+        let function_hash = snapshot
+            .get(function)
+            .with_context(|| format!("{function_qname} not found"))?;
+        if !matches!(self.read(function_hash)?, Object::RequirementFunction(_)) {
+            bail!("{function_qname} is not a requirement function");
         }
         let object = Object::InteractionFlow(InteractionFlow {
             qname,

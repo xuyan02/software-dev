@@ -32,7 +32,7 @@ use foundry_domain::{OperationName, StageKey, TaskState, WorkflowId};
 use foundry_shared::{AgentLogFiles, Config};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod agent_admin;
 mod agent_credentials;
@@ -789,9 +789,25 @@ fn arche_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
     }
 }
 
-/// How often the reconciliation below retries a task it cannot open a merge request for
-/// before it gives up and says so on the task.
+/// How often the reconciliation below retries a task it cannot open a merge request for at
+/// the loop's own rate (once per second) before it slows down and says so on the task.
 const MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS: u32 = 20;
+
+/// Once the fast retries are used up, how long the reconciliation waits before trying the
+/// same task again. The failures it reports need a human to change the repository (create
+/// the source branch, push a commit, rebase), so giving up for good would leave the task in
+/// `human_review` with no merge request and no path back: the person fixes the branch, and
+/// the next back-off tick picks the task up. `agentd` and this process can restart at any
+/// time, which would otherwise be the only way to re-arm the count.
+const ARCHIVE_MERGE_REQUEST_BACKOFF: Duration = Duration::from_secs(300);
+
+/// One task's attempts at getting its missing merge request created: the count picks the
+/// log level, the timestamp provides the back-off above.
+#[derive(Default)]
+struct MissingMergeRequestAttempts {
+    attempts: u32,
+    last_attempt: Option<Instant>,
+}
 
 /// Every task that changes the Arche repository must have a merge request before
 /// a human can approve it. Reviewers normally create it; this reconciliation
@@ -802,13 +818,14 @@ const MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS: u32 = 20;
 /// merge request`, `当前账号不是这个任务的活动 actor`) - exactly the cases this function
 /// exists for. It runs once per second, so an unconditional retry hammered the gateway and
 /// wrote one `warn` per second per stuck task, and the person waiting on the task saw only
-/// "waiting for approval with nothing to approve". Attempts are counted per task, and the
-/// final failure is recorded on the task itself.
+/// "waiting for approval with nothing to approve". Attempts are counted per task, the fast
+/// retries stop after `MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS`, and both the slow retries and the
+/// final failure are recorded on the task itself.
 async fn ensure_arche_merge_requests(
     store: &PostgresStore,
     merge_requests: &MergeRequestService,
     tasks: &Arc<dyn TaskUseCases>,
-    attempts: &mut std::collections::HashMap<uuid::Uuid, u32>,
+    attempts: &mut std::collections::HashMap<uuid::Uuid, MissingMergeRequestAttempts>,
 ) {
     let rows = match store.arche_human_review_tasks().await {
         Ok(rows) => rows,
@@ -839,9 +856,14 @@ async fn ensure_arche_merge_requests(
         let Some(source_branch) = arche_branch(&workflow, task_id) else {
             continue;
         };
-        if attempts
-            .get(&task_id)
-            .is_some_and(|count| *count >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS)
+        // Slow down instead of stopping: the whole point of the notice below is that a
+        // person changes the repository, and this is the only path that creates the missing
+        // merge request, so it has to keep looking.
+        if let Some(previous) = attempts.get(&task_id)
+            && previous.attempts >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS
+            && previous
+                .last_attempt
+                .is_some_and(|last| last.elapsed() < ARCHIVE_MERGE_REQUEST_BACKOFF)
         {
             continue;
         }
@@ -862,9 +884,10 @@ async fn ensure_arche_merge_requests(
             .await
         {
             let attempt = {
-                let count = attempts.entry(task_id).or_insert(0);
-                *count += 1;
-                *count
+                let state = attempts.entry(task_id).or_default();
+                state.attempts += 1;
+                state.last_attempt = Some(Instant::now());
+                state.attempts
             };
             if attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
                 tracing::error!(
@@ -872,13 +895,15 @@ async fn ensure_arche_merge_requests(
                     %task_id,
                     workflow,
                     attempt,
-                    "cannot create the missing arche merge request; no longer retrying it"
+                    "cannot create the missing arche merge request; retrying slowly"
                 );
                 let notice = format!(
                     "无法为这个任务创建设计空间合并请求（已尝试 {attempt} 次，最后一次原因：{error}）。\n\
                      任务停在 `human_review`，但没有可审批的合并请求；请在项目里检查源分支 `{source_branch}` \
-                     是否存在、是否包含目标分支 `{target}` 的最新提交，处理后重新运行审批。",
+                     是否存在、是否包含目标分支 `{target}` 的最新提交。控制面每 {seconds} 秒会再试一次，\
+                     修好分支后不需要重启服务，也不需要重新运行审批。",
                     target = project.arche_branch,
+                    seconds = ARCHIVE_MERGE_REQUEST_BACKOFF.as_secs(),
                 );
                 if let Err(comment_error) = tasks
                     .add_comment(
@@ -935,8 +960,10 @@ async fn run_task_dispatcher(
     let mut merge_attempts: std::collections::HashMap<uuid::Uuid, u32> =
         std::collections::HashMap::new();
     // Same reason as `merge_attempts`, for the reconciliation above.
-    let mut missing_merge_requests: std::collections::HashMap<uuid::Uuid, u32> =
-        std::collections::HashMap::new();
+    let mut missing_merge_requests: std::collections::HashMap<
+        uuid::Uuid,
+        MissingMergeRequestAttempts,
+    > = std::collections::HashMap::new();
     loop {
         interval.tick().await;
         ensure_arche_merge_requests(

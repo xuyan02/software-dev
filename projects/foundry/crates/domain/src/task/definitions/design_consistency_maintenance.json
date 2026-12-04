@@ -95,7 +95,7 @@
       ],
       "transitions": [
         {
-          "on": "count_active_children('code_summary_group') == 0 and (abandoned > 0 or count_failed_children('code_summary_group') > 0)",
+          "on": "count_failed_children('code_summary_group') > 0 or (count_abandoned_children('code_summary_group') > 0 and count_active_children('code_summary_group') == 0)",
           "action": "result = 'failed'",
           "to": "ended"
         },

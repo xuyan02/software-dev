@@ -176,6 +176,22 @@ impl AgentSupervisor {
         }
     }
 
+    /// Give back the slot claimed by `start` and forget a `stop` that raced it.
+    ///
+    /// A `stop` that arrives while a start is in flight finds no pid (the process does not
+    /// exist yet) and finds the id in `running`, so it does neither of its two jobs and
+    /// leaves its marker behind. Only the child-exit task consumes that marker, and a start
+    /// that fails never spawns a child - so the marker has to go with the slot here, or the
+    /// next legitimate `start(id)` reads it as a cancellation of its own, revokes the session
+    /// it just wrote and returns `Ok(())` with no Agent running.
+    async fn abort_start(&self, id: Uuid) {
+        // `running` first: a `stop` that runs between the two removals then takes its own
+        // marker back (it sees "not running" and records the stop), instead of leaving a
+        // marker that has no owner left to consume it.
+        self.running.lock().await.remove(&id);
+        self.stopping.lock().await.remove(&id);
+    }
+
     pub async fn start(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
         let definition = self
             .store
@@ -205,7 +221,7 @@ impl AgentSupervisor {
                 role = %definition.role,
                 "agent start rejected: model API key is not configured"
             );
-            self.running.lock().await.remove(&id);
+            self.abort_start(id).await;
             return Err(
                 "model API key is not configured in the Foundry config file or environment"
                     .to_string(),
@@ -227,12 +243,12 @@ impl AgentSupervisor {
             self.session_ttl_hours,
         );
         if let Err(error) = SessionRepository::insert(self.store.as_ref(), &session).await {
-            self.running.lock().await.remove(&id);
+            self.abort_start(id).await;
             return Err(error.to_string());
         }
 
         if let Err(error) = self.agent_logs.ensure_dir() {
-            self.running.lock().await.remove(&id);
+            self.abort_start(id).await;
             return Err(format!("cannot create agent log directory: {error}"));
         }
         let agent_key = id.to_string();
@@ -293,7 +309,7 @@ impl AgentSupervisor {
                     .store
                     .revoke_account_sessions(definition.account_id)
                     .await;
-                self.running.lock().await.remove(&id);
+                self.abort_start(id).await;
                 return Err(message);
             }
         };
@@ -310,7 +326,10 @@ impl AgentSupervisor {
                 .store
                 .revoke_account_sessions(definition.account_id)
                 .await;
-            self.running.lock().await.remove(&id);
+            // The process exists but nothing recorded it: stop it here, or it keeps running
+            // with a session that was just revoked.
+            terminate(pid);
+            self.abort_start(id).await;
             return Err(error.to_string());
         }
         tracing::info!(agent_id = %id, pid, "agentd started");

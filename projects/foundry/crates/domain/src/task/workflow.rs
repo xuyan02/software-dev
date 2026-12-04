@@ -446,19 +446,26 @@ impl<'a> WorkflowContext<'a> {
         // back and the same failure event was replayed for as long as the task existed. The
         // requirement stays for every other result: a task may only report success once its
         // children are done.
-        //
-        // `abandoned` is the same give-up exit (`docs/domain/state-machines.md`: `failed` ->
-        // `abandon` completes the task with `abandoned`), and it is the *only* way to close a
-        // task whose child is `Failed` - a failed child is not terminal either, so the parent
-        // was refused with `ChildrenNotCompleted` and could not be closed at all. It is listed
-        // with the failing results.
-        let failing_result = result.as_ref().is_some_and(|result| {
-            matches!(
-                result.as_str(),
-                "failed" | "infeasible" | "obsolete" | "abandoned"
-            )
-        });
-        if !failing_result && !self.children.iter().all(|child| child.state.is_terminal()) {
+        let failing_result = result
+            .as_ref()
+            .is_some_and(|result| matches!(result.as_str(), "failed" | "infeasible" | "obsolete"));
+        // `abandoned` is the give-up exit (`docs/domain/state-machines.md`: `failed` ->
+        // `abandon` completes the task with `abandoned`), and it is the only way to close a
+        // task whose child is `Failed`: a failed child is not terminal either, so the parent
+        // was refused with `ChildrenNotCompleted` and could not be closed at all. That reason
+        // only covers children that already failed - a `Pending` or `InProgress` child is work
+        // in flight, and completing the parent under it would leave an agent editing code,
+        // opening merge requests or merging them under a task that is already `Completed`
+        // (`abandon` is offered on every non-terminal task, parents included, and nothing
+        // cascades to the children). Those children still have to be finished, failed or
+        // abandoned first, so the gate below keeps refusing them.
+        let abandoned = result
+            .as_ref()
+            .is_some_and(|result| result.as_str() == "abandoned");
+        let child_finished = |child: &ChildState| {
+            child.state.is_terminal() || (abandoned && child.state == TaskState::Failed)
+        };
+        if !failing_result && !self.children.iter().all(child_finished) {
             return Err(TaskError::ChildrenNotCompleted);
         }
 

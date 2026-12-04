@@ -91,21 +91,16 @@ cp -R "$ROOT/shared/templates/rust-service" "$DEST" ||
 
 # Rewriting the placeholder is where a template change is noticed; it is also
 # the only step between "directory copied" and "member inserted", so a failure
-# here is reported and rolled back like the steps below.
-grep -rqZ '__PROJECT__' "$DEST" ||
-  fail "the template at shared/templates/rust-service has no __PROJECT__ placeholder"
-grep -rlZ '__PROJECT__' "$DEST" | xargs -0 -r sed -i "s/__PROJECT__/$NAME/g" ||
-  fail "failed to rewrite the __PROJECT__ placeholder under $CRATE_DIR"
-
-# The template's `[lints.rust] non_snake_case = "allow"` exists for the placeholder package
-# name only. Copied into a generated project it silences the lint for the whole crate, while
-# every other member keeps it on under `clippy -D warnings`; the crate name is valid by the
-# time this point is reached, so the exemption is removed with the placeholder.
-sed -i -e '/^# `scripts\/new-project\.sh` deletes this block/,/^non_snake_case *= *"allow"$/d' \
-       -e '/^\[lints\.rust\]$/d' "$DEST/Cargo.toml" ||
-  fail "failed to drop the template's placeholder lint exemption from $CRATE_DIR/Cargo.toml"
-if grep -q 'non_snake_case *= *"allow"' "$DEST/Cargo.toml"; then
-  fail "$CRATE_DIR/Cargo.toml still carries non_snake_case = \"allow\" for a renamed package"
+# here is reported and rolled back like the steps below. The template's
+# placeholder is a valid, snake case package name, so nothing else in
+# `Cargo.toml` has to be edited here: the generated project inherits the same
+# lint policy as every other member with no exemption to strip.
+grep -rqZ '__project__' "$DEST" ||
+  fail "the template at shared/templates/rust-service has no __project__ placeholder"
+grep -rlZ '__project__' "$DEST" | xargs -0 -r sed -i "s/__project__/$NAME/g" ||
+  fail "failed to rewrite the __project__ placeholder under $CRATE_DIR"
+if grep -rqZ '__project__' "$DEST"; then
+  fail "$CRATE_DIR still mentions the __project__ placeholder"
 fi
 
 # Cargo forbids nested workspaces, so every Rust crate is a member of the root

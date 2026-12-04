@@ -33,6 +33,20 @@ impl GitDeliveryService {
     }
 }
 
+/// What the provider reports for a (source, target) branch pair it already knows.
+///
+/// "Merged" cannot be encoded as `Option<merge commit>`: a fast-forward merge leaves
+/// `merge_commit_sha` empty on GitLab, so `Some(commit)` / `None` would report the merged
+/// request as "still open", the delivery would merge it a second time, the provider would
+/// refuse (405/406) and the change that is already on the target branch would be recorded
+/// as a failure - retried once per second by the control plane.
+enum BranchPairRequest {
+    /// Open and resumable: the merge still has to be performed on this number.
+    Open(u64),
+    /// Already merged, with the commit the provider recorded for the merge (if any).
+    Merged(u64, Option<String>),
+}
+
 #[async_trait]
 impl GitDelivery for GitDeliveryService {
     async fn deliver(
@@ -67,7 +81,7 @@ impl GitDelivery for GitDeliveryService {
                     Some((&credential.username, &credential.token)),
                 )
                 .await?;
-                let (number, already_merged) = self
+                let (number, merge_commit) = match self
                     .github_pull_request(
                         github.api_base(),
                         &credential.token,
@@ -77,22 +91,26 @@ impl GitDelivery for GitDeliveryService {
                         &merge_request.target_branch,
                         &merge_request.title,
                     )
-                    .await?;
-                let merge_commit = match already_merged {
-                    // The pull request is already merged: this is a retry of a delivery whose
-                    // local record of it was not written. Merging again would be refused, and
-                    // its merge commit is the answer the caller needs.
-                    Some(commit) => Some(commit),
-                    None => {
-                        self.github_merge(
-                            github.api_base(),
-                            &credential.token,
-                            &owner,
-                            &name,
-                            number,
-                        )
-                        .await?
+                    .await?
+                {
+                    BranchPairRequest::Open(number) => {
+                        let commit = self
+                            .github_merge(
+                                github.api_base(),
+                                &credential.token,
+                                &owner,
+                                &name,
+                                number,
+                            )
+                            .await?;
+                        (number, commit)
                     }
+                    // The pull request is already merged: this is a retry of a delivery whose
+                    // local record of it was not written. Merging it again would be refused,
+                    // so the delivery ends here with the commit the provider recorded - or,
+                    // when it recorded none, with the commit whose change is on the target
+                    // branch.
+                    BranchPairRequest::Merged(number, commit) => (number, commit),
                 };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
@@ -120,7 +138,7 @@ impl GitDelivery for GitDeliveryService {
                     Some(("oauth2", token)),
                 )
                 .await?;
-                let (iid, already_merged) = self
+                let (iid, merge_commit) = match self
                     .gitlab_merge_request(
                         &base,
                         token,
@@ -129,10 +147,16 @@ impl GitDelivery for GitDeliveryService {
                         &merge_request.target_branch,
                         &merge_request.title,
                     )
-                    .await?;
-                let merge_commit = match already_merged {
-                    Some(commit) => Some(commit),
-                    None => self.gitlab_merge(&base, token, &path, iid).await?,
+                    .await?
+                {
+                    BranchPairRequest::Open(iid) => {
+                        let commit = self.gitlab_merge(&base, token, &path, iid).await?;
+                        (iid, commit)
+                    }
+                    // Already merged: GitLab reports `merge_commit_sha: null` for a
+                    // fast-forward merge, which is the shape this delivery produces, so the
+                    // missing sha must not turn into a second merge call.
+                    BranchPairRequest::Merged(iid, commit) => (iid, commit),
                 };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
@@ -175,7 +199,7 @@ impl GitDeliveryService {
         head: &str,
         base: &str,
         title: &str,
-    ) -> Result<(u64, Option<String>), String> {
+    ) -> Result<BranchPairRequest, String> {
         let response = self
             .client
             .post(format!("{api}/repos/{owner}/{repo}/pulls"))
@@ -195,7 +219,7 @@ impl GitDeliveryService {
             return value
                 .get("number")
                 .and_then(Value::as_u64)
-                .map(|number| (number, None))
+                .map(BranchPairRequest::Open)
                 .ok_or_else(|| "GitHub pull request has no number".to_string());
         }
         let status = response.status();
@@ -235,14 +259,17 @@ impl GitDeliveryService {
                             .find(|item| merged(item) && number(item).is_some())
                     })
                     .and_then(|item| {
-                        Some((
-                            number(item)?,
-                            merged(item).then(|| {
+                        let number = number(item)?;
+                        Some(if merged(item) {
+                            BranchPairRequest::Merged(
+                                number,
                                 item.get("merge_commit_sha")
                                     .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })?,
-                        ))
+                                    .map(str::to_owned),
+                            )
+                        } else {
+                            BranchPairRequest::Open(number)
+                        })
                     })
             }) {
                 return Ok(found);
@@ -287,7 +314,7 @@ impl GitDeliveryService {
         source: &str,
         target: &str,
         title: &str,
-    ) -> Result<(u64, Option<String>), String> {
+    ) -> Result<BranchPairRequest, String> {
         let project = encode_path(path);
         let response = self
             .client
@@ -307,7 +334,7 @@ impl GitDeliveryService {
             return value
                 .get("iid")
                 .and_then(Value::as_u64)
-                .map(|iid| (iid, None))
+                .map(BranchPairRequest::Open)
                 .ok_or_else(|| "GitLab merge request has no iid".to_string());
         }
         let status = response.status();
@@ -343,14 +370,17 @@ impl GitDeliveryService {
                             .find(|item| state(item) == "merged" && iid(item).is_some())
                     })
                     .and_then(|item| {
-                        Some((
-                            iid(item)?,
-                            (state(item) == "merged").then(|| {
+                        let iid = iid(item)?;
+                        Some(if state(item) == "merged" {
+                            BranchPairRequest::Merged(
+                                iid,
                                 item.get("merge_commit_sha")
                                     .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })?,
-                        ))
+                                    .map(str::to_owned),
+                            )
+                        } else {
+                            BranchPairRequest::Open(iid)
+                        })
                     })
             }) {
                 return Ok(found);

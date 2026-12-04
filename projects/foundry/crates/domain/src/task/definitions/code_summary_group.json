@@ -7,6 +7,9 @@
     {"name": "merger", "kind": "agent", "assignment": "code_summary_group"},
     {"name": "conflict_resolver", "kind": "agent", "assignment": "code_summary_group"}
   ],
+  "vars": {
+    "resubmit_rounds": {"type": "int", "display_name": "Rounds that resubmitted unchanged content"}
+  },
   "initial_stage": "summary",
   "stages": [
     {
@@ -14,6 +17,7 @@
       "active_roles": ["summarizer"],
       "vars": {
         "submitted": {"type": "bool", "display_name": "Submitted"},
+        "resubmitted": {"type": "bool", "display_name": "Resubmitted"},
         "failed": {"type": "bool", "display_name": "Failed"},
         "skipped": {"type": "bool", "display_name": "Skipped"}
       },
@@ -23,7 +27,14 @@
           "display_name": "提交组 MR",
           "description": "本组设计总结已提交到组分支并创建 MR。",
           "roles": ["summarizer"],
-          "action": "submitted = true"
+          "action": "submitted = true\nresubmit_rounds = 0"
+        },
+        {
+          "name": "resubmitted",
+          "display_name": "重新提交未改动的组 MR",
+          "description": "本轮没有产生新的设计改动，提交的仍是上一轮已审查过的那份内容。",
+          "roles": ["summarizer"],
+          "action": "resubmitted = true\nresubmit_rounds = resubmit_rounds + 1"
         },
         {
           "name": "failed",
@@ -41,6 +52,8 @@
         }
       ],
       "transitions": [
+        {"on": "resubmitted and resubmit_rounds >= 2", "to": "failed"},
+        {"on": "resubmitted", "to": "style_review"},
         {"on": "submitted", "to": "style_review"},
         {"on": "skipped", "action": "result = 'unchanged'", "to": "ended"},
         {"on": "failed", "to": "failed"}

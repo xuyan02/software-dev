@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "__PROJECT__"
+name = "__project__"
 version = "0.1.0"
 dependencies = [
  "tokio",

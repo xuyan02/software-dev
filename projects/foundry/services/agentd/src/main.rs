@@ -1117,6 +1117,9 @@ async fn execute_task(
 enum GroupSummary {
     /// The group staged design changes, pushed its branch and created its merge request.
     Submitted,
+    /// The group submitted a branch whose content it did not change this round: the review
+    /// stages would review exactly what they reviewed last time.
+    Resubmitted,
     /// The group's design already matched the code: nothing was staged, no branch was
     /// pushed and no merge request was created.
     NothingToSubmit,
@@ -1127,11 +1130,18 @@ enum GroupSummary {
 /// Read the summary graph's answer.
 ///
 /// `VerifyNode` - the last node of the CodeSummary graph - answers
-/// `{"next":"done","commit":…,"staged":…,"submitted":…}`, and that JSON is what the run
-/// returns. The `submitted` flag had no reader: the finishing step answered `submitted` for
-/// every successful run, so a group with nothing to publish entered the review stages for a
-/// branch that does not exist, and the merge stage then failed with "no merge request" and
-/// retried `summary` for as long as the task existed.
+/// `{"next":"done","commit":…,"staged":…,"changed":…,"submitted":…}`, and that JSON is what
+/// the run returns. The `submitted` flag had no reader: the finishing step answered
+/// `submitted` for every successful run, so a group with nothing to publish entered the review
+/// stages for a branch that does not exist, and the merge stage then failed with "no merge
+/// request" and retried `summary` for as long as the task existed.
+///
+/// `changed` is what separates a submission from a resubmission. `submitted` alone cannot: a
+/// group that re-enters `summary` for a merge retry, or after a review rejection its
+/// summariser answers with "nothing to change", submits the branch the review already saw -
+/// and reviewing that again is a loop, not progress. The workflow counts those rounds and
+/// gives up on the group in its `failed` stage; a run that does not report `changed` (an older
+/// runtime) keeps the old, uncounted behaviour.
 fn group_summary_outcome(message: Option<&str>) -> GroupSummary {
     let Some(text) = message else {
         return GroupSummary::Unknown;
@@ -1140,7 +1150,10 @@ fn group_summary_outcome(message: Option<&str>) -> GroupSummary {
         return GroupSummary::Unknown;
     };
     match value.get("submitted").and_then(serde_json::Value::as_bool) {
-        Some(true) => GroupSummary::Submitted,
+        Some(true) => match value.get("changed").and_then(serde_json::Value::as_bool) {
+            Some(false) => GroupSummary::Resubmitted,
+            _ => GroupSummary::Submitted,
+        },
         Some(false) => GroupSummary::NothingToSubmit,
         None => GroupSummary::Unknown,
     }
@@ -1180,6 +1193,7 @@ async fn finish_codesummary(
         "code_summary_group" => match (succeeded, group_summary_outcome(final_message)) {
             (false, _) => "failed",
             (true, GroupSummary::Submitted | GroupSummary::Unknown) => "submitted",
+            (true, GroupSummary::Resubmitted) => "resubmitted",
             (true, GroupSummary::NothingToSubmit) => "skipped",
         },
         _ => return,
@@ -2088,6 +2102,36 @@ mod tests {
             "git clone https://github.com/o/r /home/project"
         );
         assert_eq!(redact_credentials("no url here"), "no url here");
+    }
+
+    /// `submitted` alone cannot say whether the review stages have anything new to look at:
+    /// a group that re-enters `summary` without changing its branch submits the design the
+    /// review already saw, and the workflow counts those rounds on `resubmitted`.
+    #[test]
+    fn a_resubmission_is_told_apart_from_a_submission() {
+        let answer = |changed: &str| {
+            Some(format!(
+                r#"{{"next":"done","staged":false,"changed":{changed},"submitted":true}}"#
+            ))
+        };
+        assert_eq!(
+            group_summary_outcome(answer("true").as_deref()),
+            GroupSummary::Submitted
+        );
+        assert_eq!(
+            group_summary_outcome(answer("false").as_deref()),
+            GroupSummary::Resubmitted
+        );
+        // A runtime that does not report `changed` keeps the old behaviour.
+        assert_eq!(
+            group_summary_outcome(Some(r#"{"next":"done","submitted":true}"#)),
+            GroupSummary::Submitted
+        );
+        assert_eq!(
+            group_summary_outcome(Some(r#"{"next":"done","submitted":false}"#)),
+            GroupSummary::NothingToSubmit
+        );
+        assert_eq!(group_summary_outcome(None), GroupSummary::Unknown);
     }
 
     #[test]

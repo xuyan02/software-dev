@@ -1,4 +1,4 @@
-# __PROJECT__
+# __project__
 
 Minimal Rust service template.
 

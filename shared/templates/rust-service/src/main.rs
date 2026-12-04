@@ -1,4 +1,4 @@
 #[tokio::main]
 async fn main() {
-    println!("__PROJECT__ starting");
+    println!("__project__ starting");
 }

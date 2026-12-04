@@ -99,6 +99,13 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 组任务失败进入 `failed` 阶段，可由项目维护者重试或放弃；重试复用同一 Task 和同一 MR。
 
+`waiting` 阶段的判据读组任务**当前状态**，不用事件累加：`count_failed_children('code_summary_group') > 0`
+立即以 `result = 'failed'` 结束本轮（失败的组不是终态，串行排在它后面的组因为依赖未满足不会启动，
+所以没有可等的东西；维护者重试失败组后它们才会继续），`count_abandoned_children('code_summary_group') > 0`
+且没有活跃组时同样结束为失败——被放弃的组是 `completed` + `result = 'abandoned'`，`count_children` 会把
+它当成功、`count_failed_children` 看不到它，只有这个判据能发现「这一组设计从未合入」。任务变量
+`finished` / `merged` / `abandoned` 只用于展示，不参与判定。
+
 ## Code summary group
 
 `code_summary_group` 处理一个约 50 个文件的组：
@@ -114,6 +121,18 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `failed` | 无 | 人类重试或放弃 |
 
 组 MR 合入集成分支不需要人类审批。
+
+`summary` 阶段是否「已经有东西在等审查/合入」由平台记录回答（`merge_request get_for_task`），
+不看本地分支：本地有同名分支既不代表它推送成功（上一轮 `arche push` 失败时重试就停在这种形状），
+也不代表这一轮有内容要评审。因此：本轮暂存了改动 → 提交、推送、提交 MR；没有暂存改动但本地有组分支
+且平台还没有 MR → 重新 `arche push`（幂等）后再提交 MR，这样一次失败的推送能在重试中收敛；其余情况
+复用平台已记录的 MR。
+
+`submitted` 与 `resubmitted` 分开表达「这一轮有没有新内容」：summary 节点把本轮是否产生改动写成
+`changed` 交给 agentd，`submitted + changed` 发 `submitted`（新内容，`resubmit_rounds` 归零），
+`submitted + !changed` 发 `resubmitted`（提交的仍是上一轮审查过的那份内容）。`resubmit_rounds >= 2`
+时直接进入可重试的 `failed` 阶段，不再把同一份内容送进审查——否则「打回 + 模型认为无需改动」会形成
+`summary → review → summary` 的无界回路（每轮一次完整 LLM 运行，父任务永远等不到这一组结束）。
 
 ## Arche merge
 

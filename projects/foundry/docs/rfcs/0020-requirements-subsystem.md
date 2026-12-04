@@ -5,7 +5,7 @@
 - 关联：[ADR 0004 Issue 是问题空间，Requirement 是承诺空间](../adr/0004-issue-vs-requirement.md)、[RFC 0008 软件生命周期模型](0008-software-lifecycle-model.md)、[RFC 0009 产物血缘、基线与变更管理](0009-artifact-lineage-baselines-and-change.md)、[RFC 0010 辅助系统注册与产物契约](0010-auxiliary-systems-and-evidence.md)、[RFC 0011 需求管理与需求分析](0011-requirements-management.md)、[RFC 0012 架构与设计管理](0012-architecture-and-design-management.md)
 - 取代：本 RFC 取代 RFC 0011 中以 Requirement 聚合为中心的需求管理模型、“需求文档为自由文本”的假设，以及 RFC 0017 中独立的 ProjectBrief 聚合。
 
-> 2026-11-11 修订：项目层不再并入需求文档。项目文档（定位、背景、目标、非目标、分期计划、约束、风险、术语表）与需求文档（当前结构以《需求文档写作说明书》为准）是两个独立聚合，各自有草案、版本和审批。本文下面描述“合并为一份文档”的章节保留为设计历史；实现与 API 以 `docs/api/README.md`、`docs/design/project-document-writing-guide.md` 和迁移 `0034`、`0035` 为准。
+> 2026-11-11 修订：项目层不再并入需求文档。项目文档（定位、背景、目标、非目标、分期计划、约束、风险、术语表）与需求文档（当前结构以《需求文档写作说明书》为准）是两个独立聚合，各自有草案、版本和审批。本文下面描述“合并为一份文档”的章节保留为设计历史；实现与 API 以 `docs/api/README.md` 的「需求与技术设计」小节和 `docs/design/project-document-writing-guide.md` 为准（迁移 `0034`、`0035` 建的表已被 `0067_drop_anchor_documents.sql` 删除，见下「实现状态」与 §13）。
 
 ## 实现状态（2026-12 更新）
 

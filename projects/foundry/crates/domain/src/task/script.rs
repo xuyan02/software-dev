@@ -179,6 +179,7 @@ pub const RESERVED: &[&str] = &[
     "count_children",
     "count_active_children",
     "count_failed_children",
+    "count_abandoned_children",
     "create_issue",
     "result",
 ];
@@ -218,6 +219,7 @@ enum TokenKind {
     CountChildren,
     CountActiveChildren,
     CountFailedChildren,
+    CountAbandonedChildren,
     CreateIssue,
     LParen,
     RParen,
@@ -314,6 +316,7 @@ fn lex(source: &str) -> Result<Vec<Token>, ScriptIssue> {
                 "count_children" => TokenKind::CountChildren,
                 "count_active_children" => TokenKind::CountActiveChildren,
                 "count_failed_children" => TokenKind::CountFailedChildren,
+                "count_abandoned_children" => TokenKind::CountAbandonedChildren,
                 "create_issue" => TokenKind::CreateIssue,
                 _ => TokenKind::Ident(text),
             };
@@ -478,6 +481,7 @@ enum ExpressionKind {
     CountChildren(String),
     CountActiveChildren(String),
     CountFailedChildren(String),
+    CountAbandonedChildren(String),
     Not(Box<Expression>),
     And(Box<Expression>, Box<Expression>),
     Or(Box<Expression>, Box<Expression>),
@@ -1079,12 +1083,14 @@ impl Parser {
             TokenKind::ActiveActors
             | TokenKind::CountChildren
             | TokenKind::CountActiveChildren
-            | TokenKind::CountFailedChildren => {
+            | TokenKind::CountFailedChildren
+            | TokenKind::CountAbandonedChildren => {
                 let kind = match token.kind {
                     TokenKind::ActiveActors => 0,
                     TokenKind::CountChildren => 1,
                     TokenKind::CountActiveChildren => 2,
                     TokenKind::CountFailedChildren => 3,
+                    TokenKind::CountAbandonedChildren => 4,
                     _ => unreachable!(),
                 };
                 self.next();
@@ -1105,7 +1111,8 @@ impl Parser {
                         0 => ExpressionKind::ActiveActors(argument_value),
                         1 => ExpressionKind::CountChildren(argument_value),
                         2 => ExpressionKind::CountActiveChildren(argument_value),
-                        _ => ExpressionKind::CountFailedChildren(argument_value),
+                        3 => ExpressionKind::CountFailedChildren(argument_value),
+                        _ => ExpressionKind::CountAbandonedChildren(argument_value),
                     },
                     line: token.line,
                     column: token.column,
@@ -1504,7 +1511,8 @@ impl<'a> Checker<'a> {
             }
             ExpressionKind::CountChildren(workflow)
             | ExpressionKind::CountActiveChildren(workflow)
-            | ExpressionKind::CountFailedChildren(workflow) => {
+            | ExpressionKind::CountFailedChildren(workflow)
+            | ExpressionKind::CountAbandonedChildren(workflow) => {
                 if !(self.scope.known_workflow)(workflow) {
                     self.issues.push(ScriptIssue::new(
                         "script_unknown_workflow",
@@ -1974,6 +1982,9 @@ async fn evaluate(
         ExpressionKind::CountFailedChildren(workflow) => {
             Value::Int(child_count(context, workflow, ChildFilter::Failed).await?)
         }
+        ExpressionKind::CountAbandonedChildren(workflow) => {
+            Value::Int(child_count(context, workflow, ChildFilter::Abandoned).await?)
+        }
         ExpressionKind::Not(operand) => {
             match Box::pin(evaluate(operand, variables, context)).await? {
                 Value::Bool(value) => Value::Bool(!value),
@@ -2060,6 +2071,12 @@ enum ChildFilter {
     /// Children that ended in the platform failure state and are waiting to be retried or
     /// abandoned. They are not terminal, so a parent cannot complete while one exists.
     Failed,
+    /// Children a human gave up on: `completed` with `result = 'abandoned'`. They are
+    /// terminal, but they are neither a success nor a failure of the work they were created
+    /// for, so neither `count_children` nor `count_failed_children` can express them: an
+    /// abandoned child would otherwise look like a finished one and the parent would report
+    /// success for a change that never landed.
+    Abandoned,
 }
 
 impl ChildFilter {
@@ -2068,14 +2085,24 @@ impl ChildFilter {
             ChildFilter::All => "",
             ChildFilter::Active => " and state in ('pending', 'in_progress')",
             ChildFilter::Failed => " and state = 'failed'",
+            ChildFilter::Abandoned => " and state = 'completed' and result = 'abandoned'",
         }
     }
 
-    fn accepts(self, state: TaskState) -> bool {
+    fn accepts(self, child: &ChildState) -> bool {
         match self {
             ChildFilter::All => true,
-            ChildFilter::Active => matches!(state, TaskState::Pending | TaskState::InProgress),
-            ChildFilter::Failed => matches!(state, TaskState::Failed),
+            ChildFilter::Active => {
+                matches!(child.state, TaskState::Pending | TaskState::InProgress)
+            }
+            ChildFilter::Failed => matches!(child.state, TaskState::Failed),
+            ChildFilter::Abandoned => {
+                child.state == TaskState::Completed
+                    && child
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.as_str() == "abandoned")
+            }
         }
     }
 }
@@ -2112,7 +2139,7 @@ async fn child_count(
             context
                 .children
                 .iter()
-                .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child.state))
+                .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
                 .map(|child| child.task_id),
         );
         return Ok(ids.len() as i64);
@@ -2120,7 +2147,7 @@ async fn child_count(
     Ok(context
         .children
         .iter()
-        .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child.state))
+        .filter(|child| child.workflow.as_str() == workflow && filter.accepts(child))
         .count() as i64)
 }
 

@@ -42,7 +42,7 @@ multiple-versions = "warn"
 # new package name into every layer list below when it adds the member.
 crates = [
   { name = "foundry-domain", deny = [
-      { name = "__PROJECT__" },
+      { name = "__project__" },
       { name = "arche" },
       { name = "arche-client" },
       { name = "arche-core" },
@@ -69,7 +69,7 @@ crates = [
       { name = "xtask" },
   ] },
   { name = "foundry-app", deny = [
-      { name = "__PROJECT__" },
+      { name = "__project__" },
       { name = "arche" },
       { name = "arche-client" },
       { name = "arche-core" },

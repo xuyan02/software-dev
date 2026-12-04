@@ -22,7 +22,7 @@ impl Tool for MergeRequestTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "merge_request".to_string(),
-            description: "Create, read, merge or clean up an Arche merge request. create_for_task attaches the MR to the current task and reuses the existing MR on retry."
+            description: "Create, read, merge or clean up an Arche merge request. create_for_task attaches the MR to the current task and reuses the existing MR on retry. get_for_task answers {\"merge_request\": null} when the task has none."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -64,7 +64,20 @@ impl Tool for MergeRequestTool {
             }
             "get_for_task" => {
                 let task_id = parse_uuid(&arguments, "task_id")?;
-                self.client.get_merge_request_for_task(task_id).await
+                match self.client.get_merge_request_for_task(task_id).await {
+                    Ok(value) => Ok(value),
+                    // "This task has no merge request" (the route answers 404) is an answer,
+                    // not a failure: a caller that cannot tell the two apart has to guess
+                    // whether a branch was ever submitted, and guessing it wrong is what
+                    // made a re-entered summary stage resubmit the same commit for ever.
+                    Err(FoundryError::Status { status: 404, .. }) => {
+                        return pretty(json!({
+                            "merge_request": Value::Null,
+                            "status": Value::Null,
+                        }));
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "merge" => {
                 let merge_request_id = parse_uuid(&arguments, "merge_request_id")?;
