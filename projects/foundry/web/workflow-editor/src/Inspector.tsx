@@ -35,6 +35,7 @@ import {
   stageCopies,
   stageCopySummary,
   stageIncomingReferences,
+  stageIndex,
   stageNameProblem,
   taskStateLabel,
   updateEvent,
@@ -724,23 +725,49 @@ function EventInspector({
 }
 
 function CreatedInspector({
+  body,
   stage,
   index,
   effect,
   update,
   readOnly,
   workflowIds,
+  validation,
   onSelect,
 }: {
+  body: WorkflowBody;
   stage: WorkflowStage;
   index: number;
   effect: CreatedEffect;
   update: BodyUpdate;
   readOnly: boolean;
   workflowIds: string[];
+  validation: Validation | null;
   onSelect(selection: Selection | null): void;
 }) {
   const kind = effectKind(effect);
+  // `validate.rs` names two fields of a `create_child` effect: the workflow id at
+  // `.create_child.workflow` (`invalid_workflow_id` / `unknown_child_workflow`) and each count
+  // segment at `.create_child.title.segments[k]` (`invalid_workflow_id` / `unknown_workflow`).
+  // Both are values a draft saves as they are - only publish refuses them - so neither field
+  // said anything while the error sat in the validation panel. Each reason is kept next to the
+  // id it names (`reasonFor`), so it disappears as soon as the author changes that id.
+  const prefix = `stages[${stageIndex(body, stage.name)}].created[${index}].create_child`;
+  const reasons = new Map<number, string>();
+  let workflowReason: string | null = null;
+  for (const issue of validation?.errors ?? []) {
+    if (issue.path === `${prefix}.workflow`) workflowReason = issue.message;
+    const segment = /^\.title\.segments\[(\d+)\]$/.exec(
+      issue.path.slice(prefix.length),
+    );
+    if (segment) reasons.set(Number(segment[1]), issue.message);
+  }
+  const reasonFor = (reason: string | null, carried: string) =>
+    reason !== null && reason.includes(`"${carried}"`) ? reason : null;
+  const workflowProblem =
+    'create_child' in effect
+      ? reasonFor(workflowReason, effect.create_child.workflow)
+      : null;
   const set = (next: CreatedEffect, options?: EditOptions) =>
     update(
       (current) =>
@@ -835,6 +862,7 @@ function CreatedInspector({
               value={effect.create_child.workflow}
               list="workflow-ids"
               data-field="created-workflow"
+              aria-invalid={workflowProblem !== null || undefined}
               onChange={(event) =>
                 set(
                   {
@@ -850,12 +878,16 @@ function CreatedInspector({
                 )
               }
             />
+            {workflowProblem !== null && (
+              <span className="error-text">{workflowProblem}</span>
+            )}
           </label>
           <div className="field">
             <span className="field-label">标题模板</span>
             <TitleEditor
               value={effect.create_child.title}
               workflowIds={workflowIds}
+              issues={reasons}
               onChange={(title) =>
                 set(
                   { create_child: { ...effect.create_child, title } },
@@ -2533,12 +2565,14 @@ export function Inspector({
     const effect = stage.created[selection.index];
     content = effect ? (
       <CreatedInspector
+        body={body}
         stage={stage}
         index={selection.index}
         effect={effect}
         update={onChange}
         readOnly={readOnly}
         workflowIds={workflowIds}
+        validation={validation}
         onSelect={onSelect}
       />
     ) : (

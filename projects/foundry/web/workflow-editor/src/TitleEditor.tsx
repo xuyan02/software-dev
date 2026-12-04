@@ -2,14 +2,33 @@ import { parseTitle, serializeTitle, type TitleSegment } from './model';
 
 const FIELD_OPTIONS = ['task.title'] as const;
 
+/**
+ * A title template, one control per segment.
+ *
+ * The template is the half of a `create_child` effect that a draft saves as it stands while
+ * publish still refuses it: `validate.rs` reports a count segment at
+ * `stages[i].created[j].create_child.title.segments[k]` (`unknown_workflow` /
+ * `invalid_workflow_id`), and the segments are the only place that can say so. Every count
+ * segment therefore carries `data-field="created-title-segment:<k>"` - the same `k` the server
+ * addresses - and the reason validation gave for it (`issues`), so the segment that is wrong is
+ * locatable and explains itself instead of leaving the whole template looking fine. A template
+ * this editor cannot parse has no segments to address, hence the one raw field.
+ */
 export function TitleEditor({
   value,
   onChange,
   workflowIds,
+  issues,
 }: {
   value: string;
   onChange(value: string): void;
   workflowIds: string[];
+  /**
+   * Why publish refuses a count segment, by segment index. The caller passes the server's own
+   * message only while the segment still carries the id that message names, so an issue from
+   * the last saved version cannot sit under a value the author has already changed.
+   */
+  issues?: ReadonlyMap<number, string>;
 }) {
   const segments = parseTitle(value);
   if (!segments) {
@@ -20,6 +39,8 @@ export function TitleEditor({
         </p>
         <input
           value={value}
+          data-field="created-title"
+          aria-invalid
           onChange={(event) => onChange(event.target.value)}
           aria-label="标题模板"
         />
@@ -27,83 +48,99 @@ export function TitleEditor({
     );
   }
   const update = (next: TitleSegment[]) => onChange(serializeTitle(next));
+  // The reason for this segment, kept only while it still carries the id the message names.
+  const reasonFor = (segment: TitleSegment, index: number): string | null => {
+    if (segment.kind !== 'count') return null;
+    const reason = issues?.get(index);
+    return reason !== undefined && reason.includes(`"${segment.workflow}"`)
+      ? reason
+      : null;
+  };
   return (
-    <div className="title-editor">
-      {segments.map((segment, index) => (
-        <div className="title-segment" key={index}>
-          {segment.kind === 'text' && (
-            <input
-              value={segment.text}
-              placeholder="文本"
-              onChange={(event) => {
-                const copy = [...segments];
-                copy[index] = { kind: 'text', text: event.target.value };
-                update(copy);
-              }}
-            />
-          )}
-          {segment.kind === 'field' && (
-            <select
-              value={segment.field}
-              onChange={(event) => {
-                const copy = [...segments];
-                copy[index] = {
-                  kind: 'field',
-                  field: event.target.value as (typeof FIELD_OPTIONS)[number],
-                };
-                update(copy);
-              }}
-            >
-              {FIELD_OPTIONS.map((field) => (
-                <option key={field} value={field}>
-                  {field}
-                </option>
-              ))}
-            </select>
-          )}
-          {segment.kind === 'count' && (
-            <>
-              <span className="hint">count_children(</span>
+    <div className="title-editor" data-field="created-title">
+      {segments.map((segment, index) => {
+        const reason = reasonFor(segment, index);
+        return (
+          <div className="title-segment" key={index}>
+            {segment.kind === 'text' && (
               <input
-                value={segment.workflow}
-                list="workflow-ids"
-                aria-label="子流程 id"
+                value={segment.text}
+                placeholder="文本"
                 onChange={(event) => {
                   const copy = [...segments];
-                  copy[index] = { ...segment, workflow: event.target.value };
+                  copy[index] = { kind: 'text', text: event.target.value };
                   update(copy);
                 }}
               />
-              <span className="hint">) +</span>
-              {segment.workflow === '' && (
-                <span className="error-text">请填写流程 id</span>
-              )}
-              <input
-                type="number"
-                min={0}
-                value={segment.offset}
-                aria-label="偏移"
+            )}
+            {segment.kind === 'field' && (
+              <select
+                value={segment.field}
                 onChange={(event) => {
                   const copy = [...segments];
                   copy[index] = {
-                    ...segment,
-                    offset: Math.max(0, Number(event.target.value) || 0),
+                    kind: 'field',
+                    field: event.target.value as (typeof FIELD_OPTIONS)[number],
                   };
                   update(copy);
                 }}
-              />
-            </>
-          )}
-          <button
-            type="button"
-            className="icon"
-            title="删除片段"
-            onClick={() => update(segments.filter((_, i) => i !== index))}
-          >
-            ×
-          </button>
-        </div>
-      ))}
+              >
+                {FIELD_OPTIONS.map((field) => (
+                  <option key={field} value={field}>
+                    {field}
+                  </option>
+                ))}
+              </select>
+            )}
+            {segment.kind === 'count' && (
+              <>
+                <span className="hint">count_children(</span>
+                <input
+                  value={segment.workflow}
+                  list="workflow-ids"
+                  aria-label="子流程 id"
+                  data-field={`created-title-segment:${index}`}
+                  aria-invalid={reason !== null || undefined}
+                  onChange={(event) => {
+                    const copy = [...segments];
+                    copy[index] = { ...segment, workflow: event.target.value };
+                    update(copy);
+                  }}
+                />
+                <span className="hint">) +</span>
+                {segment.workflow === '' && (
+                  <span className="error-text">请填写流程 id</span>
+                )}
+                {segment.workflow !== '' && reason !== null && (
+                  <span className="error-text">{reason}</span>
+                )}
+                <input
+                  type="number"
+                  min={0}
+                  value={segment.offset}
+                  aria-label="偏移"
+                  onChange={(event) => {
+                    const copy = [...segments];
+                    copy[index] = {
+                      ...segment,
+                      offset: Math.max(0, Number(event.target.value) || 0),
+                    };
+                    update(copy);
+                  }}
+                />
+              </>
+            )}
+            <button
+              type="button"
+              className="icon"
+              title="删除片段"
+              onClick={() => update(segments.filter((_, i) => i !== index))}
+            >
+              ×
+            </button>
+          </div>
+        );
+      })}
       <div className="title-add">
         <button
           type="button"

@@ -21,6 +21,7 @@ import {
   addTransition,
   declaredStages,
   findStage,
+  parseTitle,
   roleReferenceTargets,
   selectionAfterRoleDelete,
   selectionAfterRowDelete,
@@ -37,6 +38,7 @@ import {
   type Validation,
   type WorkflowBody,
   type WorkflowDefinition,
+  type WorkflowStage,
   type WorkflowVersionInfo,
 } from './types';
 
@@ -95,6 +97,39 @@ function timeText(value: Date): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+/**
+ * The field a `created[j]` validation item points at.
+ *
+ * A `create_child` effect has two fields publish can name: the workflow id
+ * (`.create_child.workflow`) and the title template, whose count segments are reported at
+ * `.create_child.title.segments[k]`. Both paths used to be folded into `created-workflow`, so
+ * clicking an error about the template selected the right entry effect but scrolled to and
+ * focused the "子流程" input above the field that was actually wrong. `TitleEditor` renders one
+ * control per segment, keyed by the same `k` the server addresses, so the segment named by the
+ * issue can be focused directly; a template this editor cannot parse has no segments to address
+ * and falls back to the template's own field.
+ */
+function createdField(
+  stage: WorkflowStage,
+  index: number,
+  property: string,
+): string {
+  const effect = stage.created[index];
+  if (!effect || !('create_child' in effect)) return 'created-state';
+  if (property === 'create_child.workflow') return 'created-workflow';
+  if (!property.startsWith('create_child.title')) return 'created-state';
+  const segmentIndex = /^create_child\.title\.segments\[(\d+)\]$/.exec(
+    property,
+  )?.[1];
+  const segment =
+    segmentIndex === undefined
+      ? undefined
+      : parseTitle(effect.create_child.title)?.[Number(segmentIndex)];
+  return segmentIndex !== undefined && segment?.kind === 'count'
+    ? `created-title-segment:${segmentIndex}`
+    : 'created-title';
 }
 
 function selectionExists(
@@ -756,9 +791,7 @@ export function Editor({ workflow }: { workflow: string }) {
                 ? 'action'
                 : null
             : kind === 'created'
-              ? property.startsWith('create_child')
-                ? 'created-workflow'
-                : 'created-state'
+              ? createdField(stage, index, property)
               : property === 'on'
                 ? 'on'
                 : property === 'to'
