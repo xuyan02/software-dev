@@ -7,7 +7,7 @@ use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::PostgresStore;
+use crate::{PostgresStore, map_write_error};
 
 #[derive(Debug, FromRow)]
 struct TriggerRow {
@@ -258,13 +258,4 @@ fn run_from_row(row: RunRow) -> Result<TriggerRun, RepoError> {
 
 fn backend(error: impl std::fmt::Display) -> RepoError {
     RepoError::Backend(error.to_string())
-}
-
-fn map_write_error(error: sqlx::Error) -> RepoError {
-    match error {
-        sqlx::Error::Database(database) if database.is_unique_violation() => {
-            RepoError::Duplicate("trigger".to_string())
-        }
-        other => RepoError::Backend(other.to_string()),
-    }
 }
