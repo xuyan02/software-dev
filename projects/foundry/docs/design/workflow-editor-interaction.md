@@ -546,8 +546,8 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 
 ### 12.5.1 stage 引用（`reject_to` / `retry_to`）
 
-- stage 检查器里是两个下拉：「未设置」+ 其它已声明 stage。`reject_to` 不设置时 `reject` 回到初始 stage；`retry_to` 不设置时 `retry` 留在原 stage。
-- 下拉必须能把定义里已有的值显示出来，即使它不在选项里：目标已被删除/改名（发布校验 `unknown_reject_stage` / `unknown_retry_stage`）、指向本 stage 自己（`reject_to` 自指合法，`retry_to` 自指是原地重入）、或者是空字符串（API / CLI 写进来的 `""` / 纯空白：它同样不在已声明 stage 里，发布校验用同一个码拒绝）。这类值作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
+- stage 检查器里是两个下拉：「未设置」+ 全部已声明 stage（含本 stage，与 `to` 下拉列出当前 stage 支持自转移一致）。`reject_to` 不设置时 `reject` 回到初始 stage；`retry_to` 不设置时 `retry` 留在原 stage。自指是独立于「未设置」的设计：`reject_to` 自指时 `reject` 原地重入（合法），`retry_to` 自指时 `retry` 原地重入并重新执行进入效果（stage 变量重置、`created` 重跑）；缺省值不会重跑进入效果。选项上标注「（本 stage：reject / retry 原地重入）」，选中时下方再说明一次语义与 `retry_to_failure_stage` 的限制。
+- 下拉必须能把定义里已有的值显示出来：自指本身就是候选之一（见上一条，选项后标注「本 stage」）；不可选的原值（目标已被删除/改名、发布校验 `unknown_reject_stage` / `unknown_retry_stage`；或 API / CLI 写进来的 `""` / 纯空白，它同样不是已声明的 stage，发布校验用同一个码拒绝）作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
 - 校验面板点到 `stages[i].reject_to` / `stages[i].retry_to` 时聚焦对应的下拉（`data-field="reject_to"` / `"retry_to"`），而不是只选中 stage。
 
 ### 12.6 角色
@@ -629,15 +629,16 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
 - 移除一个被 operation 引用的 active role 时，先确认并列出受影响的 operation；确认后 operation 的 roles 中保留该名称并显示为无效标签，由用户逐个移除或重新加回角色。
+- `reject_to` / `retry_to`：两个下拉（见 12.5.1），候选是「未设置」+ 全部已声明 stage（含本 stage）+ 定义里已有但不可选的额外值（已删除/改名的目标、空字符串）。它们是 stage 的强引用：改名由 `renameStage` 同步重写，被指向的 stage 受删除守卫保护。`reject_to` 是 `reject` 进入的 stage，`retry_to` 是 `retry` 进入的 stage，两者语义不同，不要混写成「失败恢复」。
 - stage 变量：见 12.7；在 stage 检查器里编辑。
 - 进入效果：列表项可点击选中；“+ set_state”“+ create_child”；上移/下移。
 - 删除 stage：
-  - 被其他 stage 的 transition 指向时禁用删除，列出引用（可点击定位到对应转移）。
+  - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。
   - 是初始 stage 但没有入边时允许删除，确认“删除后流程没有初始 stage，需要重新指定”；确认后清空 `initial_stage`。
   - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量。
   - 删除后选中清空。
 
-**只读。** 名称、初始状态、角色、变量、进入效果都以文档形式展示；不显示删除。
+**只读。** 名称、初始状态、`reject_to` / `retry_to`（空字符串等不可表示的值按原值展示，见 12.5.1）、角色、变量、进入效果都以文档形式展示；不显示删除。
 
 ### 13.3 operation
 
@@ -803,6 +804,7 @@ RFC 0007 §11 规定的目标编辑器：
    - `stages[i].operations[j].action` → operation 的 action 输入框。
    - `stages[i].transitions[j].on` → 转移的 `on` 输入框。
    - `stages[i].transitions[j].to` → `to` 下拉。
+   - `stages[i].reject_to` / `stages[i].retry_to` → 对应的 stage 引用下拉（`data-field="reject_to"` / `"retry_to"`）。
    - `stages[i].vars.<name>` → 变量行。
    - `roles[i]` → 角色检查器。
    - `vars.<name>` → 任务变量面板中的变量行（滚动并高亮，不改变选中类型）。
@@ -1062,7 +1064,7 @@ RFC 0007 §11 规定的目标编辑器：
 | 覆盖确认 | `用当前内容覆盖服务端草稿？服务端较新的修改会丢失，且不会自动合并。` |
 | 恢复确认 | `恢复会替换编辑器当前内容，并在随后自动保存到服务端。` |
 | 备份较旧 | `本地备份基于 revision 4，服务端已是 revision 7；恢复会覆盖较新的服务端修改。` |
-| 删除 stage 引用 | `删除前需要先移除引用：review 的转移 1；初始 stage。` |
+| 删除 stage 引用 | `删除前需要先移除引用：review 的转移 1；failed 的 retry_to（retry 时进入的 stage）；初始 stage。` |
 | 删除角色引用 | `仍在使用：review 的 active_roles；review 的操作 approve。` |
 | 删除变量 | `删除变量 approved？引用它的 action 和 on 会校验失败：review 的转移 1。` |
 | 事件上限 | `每个 stage 每种事件最多一个；四种事件都已声明。` |
@@ -1227,7 +1229,7 @@ RFC 0007 §11 规定的目标编辑器：
 
 1. 选中 operation，Delete：删除，选中下一个；撤销恢复并选中它。
 2. 上移 operation：选中跟随该 operation，不跳到另一个。
-3. 删除被入边引用的 stage：按钮禁用，引用可点击定位。
+3. 删除被引用的 stage：入边（`transition.to`）或其它 stage 的 `reject_to` / `retry_to` 指向它时按钮禁用，引用可点击定位（转移项定位到该转移，stage 引用定位到持有字段的 stage）。
 4. 删除初始 stage 且没有入边：确认后清空初始标记，校验提示重新指定。
 5. 删除被引用的变量：列出受影响的 action/on；确认后删除；校验定位。
 

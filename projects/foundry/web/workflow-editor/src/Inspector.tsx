@@ -1067,15 +1067,21 @@ const BLANK_TARGET = '__blank__';
 /**
  * A stage reference field (`reject_to` / `retry_to`).
  *
- * The options are "未设置" plus every other declared stage, but the definition's own value
- * stays visible even when it is not among them: a target that was renamed or deleted
- * (`unknown_reject_stage` / `unknown_retry_stage`), the stage itself (`reject_to` is legal
- * there, `retry_to` re-enters the stage), or an empty / whitespace-only string written through
- * the API or the CLI (that one is in neither list and would otherwise render as "未设置").
- * Filtering the value out used to render the select as "未设置" while the AST still carried it,
- * so the publish error pointed at a field that looked empty and its real target could not be
- * read - or cleared in one step. Same idea as the `set_state` select keeping a state the
- * editor does not know.
+ * The options are "未设置" plus every declared stage - the stage itself included, because a
+ * self reference is a real design here: `reject_to` on its own stage is legal (`reject`
+ * re-enters it) and `retry_to` on its own stage re-enters it too, running the entry effects
+ * again (stage variables reset, `created` replayed) - something "未设置" cannot express, since
+ * the default `retry` only resets the stage variables of the stage it resumes in. The `to`
+ * select of a transition lists the current stage for the same reason. Filtering it out left
+ * the write path unable to create a value the read path explains, and a draft that carried one
+ * (written through the API / the CLI) could not get it back once cleared.
+ *
+ * The definition's own value also stays visible when it is not a declared stage: a target that
+ * was renamed or deleted (`unknown_reject_stage` / `unknown_retry_stage`), or an empty /
+ * whitespace-only string written through the API or the CLI (that one would otherwise render
+ * as "未设置"). Rendering it as "未设置" made the publish error point at a field that looked
+ * empty while its real target could not be read - or cleared in one step. Same idea as the
+ * `set_state` select keeping a state the editor does not know.
  */
 function StageTargetField({
   label,
@@ -1097,39 +1103,42 @@ function StageTargetField({
   const carried = value ?? undefined;
   const blank = carried !== undefined && carried.trim() === '';
   const current = blank ? undefined : carried;
-  const offered = stageNames.filter((name) => name !== currentStage);
   const options =
-    current === undefined || offered.includes(current)
-      ? offered
-      : [...offered, current];
+    current === undefined || stageNames.includes(current)
+      ? stageNames
+      : [...stageNames, current];
+  const selfTarget = current !== undefined && current === currentStage;
+  const undeclared = current !== undefined && !stageNames.includes(current);
   return (
     <>
-      <div className="field-label">{label}</div>
-      <select
-        value={blank ? BLANK_TARGET : (current ?? '')}
-        data-field={label}
-        onChange={(event) => {
-          const next = event.target.value;
-          onChange(next === '' || next === BLANK_TARGET ? undefined : next);
-        }}
-      >
-        <option value="">未设置</option>
-        {blank && (
-          <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串）`}</option>
-        )}
-        {options.map((name) => (
-          <option key={name} value={name}>
-            {name}
-            {name !== currentStage
-              ? stageNames.includes(name)
-                ? ''
-                : '（未声明的 stage）'
-              : label === 'retry_to'
-                ? '（本 stage：retry 原地重入）'
-                : '（本 stage：reject 原地重入）'}
-          </option>
-        ))}
-      </select>
+      <label className="field">
+        {label}
+        <select
+          value={blank ? BLANK_TARGET : (current ?? '')}
+          data-field={label}
+          onChange={(event) => {
+            const next = event.target.value;
+            onChange(next === '' || next === BLANK_TARGET ? undefined : next);
+          }}
+        >
+          <option value="">未设置</option>
+          {blank && (
+            <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串）`}</option>
+          )}
+          {options.map((name) => (
+            <option key={name} value={name}>
+              {name}
+              {name !== currentStage
+                ? stageNames.includes(name)
+                  ? ''
+                  : '（未声明的 stage）'
+                : label === 'retry_to'
+                  ? '（本 stage：retry 原地重入）'
+                  : '（本 stage：reject 原地重入）'}
+            </option>
+          ))}
+        </select>
+      </label>
       <p className="hint">{hint}</p>
       {blank && (
         <p className="hint">
@@ -1137,14 +1146,14 @@ function StageTargetField({
           stage。选中新的目标或「未设置」即可清除。
         </p>
       )}
-      {current !== undefined && !offered.includes(current) && (
+      {(selfTarget || undeclared) && (
         <p className="hint">
           当前值 {current}
-          {current === currentStage
+          {selfTarget
             ? label === 'retry_to'
-              ? ' 是本 stage，retry 会原地重入；本 stage 是失败 stage 时发布校验以 retry_to_failure_stage 拒绝它。'
+              ? ' 是本 stage，retry 会原地重入（stage 变量重置、进入效果重新执行）；本 stage 是失败 stage 时发布校验以 retry_to_failure_stage 拒绝它。'
               : ' 是本 stage，reject 会原地重入本 stage（这是合法的）。'
-            : ` 不是可选的其它 stage（可能已删除或改名），发布校验会以 ${unknownCode} 定位它。`}
+            : ` 不是已声明的 stage（可能已删除或改名），发布校验会以 ${unknownCode} 定位它。`}
           选中新的目标或「未设置」即可清除。
         </p>
       )}

@@ -404,9 +404,14 @@ pinned 版本保留。
   重置（`reset_stage_variables`），并对它求值一次（`Reevaluate`）：
   - 停在 `verify`：`outcome` 清空，没有转移可用，verifier 重新发 `ready` / `blocked` —— 发 `blocked`
     回到 `waiting`，池在下一次有新 Issue 时被唤醒；发 `ready` 直接回到 `dispatch`。
-  - 停在 `dispatch`：`attempted` / `no_work` 清空，但池里若仍有活动子任务，求值会立刻按
-    `count_active_children(...) > 0` 跳到 `working` 等它们结束；没有活动子任务时留在 `dispatch`，等
-    dispatcher 重新发 `dispatched` / `nothing`。
+  - 停在 `dispatch`：只有 stage 变量 `attempted` 清空；`no_work` 是 task 变量、没有声明
+    `reset_on_retry`（`definitions/requirements_iteration.json` 顶层的 `vars`），`begin_retried_round`
+    只清 `result` 和声明了 `reset_on_retry` 的 task 变量，所以 `retry` 不回滚它。恢复结果因此由
+    `no_work` 和活动子任务数共同决定：池里仍有活动子任务时按 `count_active_children(...) > 0` 立刻跳到
+    `working` 等它们结束；没有活动子任务时，`no_work` 仍为 true（上一轮发过 `nothing`，之后被
+    `waiting:work_arrived` 唤醒回到 `dispatch` 才失败）就直接按 `no_work` 那条转移进 `waiting`，等控制
+    平面下一次唤醒；只有 `no_work` 为 false 时才留在 `dispatch`，等 dispatcher 重新发 `dispatched` /
+    `nothing`。
   - 停在 `waiting`：`woken` 清空，求值不产生转移，任务在 `waiting` 等控制平面的
     `waiting:work_arrived`——此时 state 已不是 `Failed`，`authorize_operation` 不再拒绝。
   这五个池没有「`retry` 就重新分派」那条捷径。

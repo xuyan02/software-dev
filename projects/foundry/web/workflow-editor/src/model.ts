@@ -225,7 +225,7 @@ export function addTransition(
 
 /**
  * Renames a stage and every reference to it: `initial_stage`, transition
- * targets and the per-stage `reject_to` / `retry_to` recovery targets.
+ * targets and the per-stage `reject_to` / `retry_to` references.
  */
 export function renameStage(
   body: WorkflowBody,
@@ -577,12 +577,20 @@ export function stageIncomingReferences(
 ): ReferenceTarget[] {
   const references: ReferenceTarget[] = [];
   for (const stage of body.stages) {
-    // A stage referenced by a recovery target cannot be deleted either; the
-    // runtime would fail to re-enter it. The editor has no field selection for
-    // those, so point at the owning stage.
-    if (stage.reject_to === name || stage.retry_to === name) {
+    // A stage used as a `reject_to` / `retry_to` target cannot be deleted either; the runtime
+    // would fail to enter it. These are not "recovery" references: `reject_to` is where
+    // `reject` re-enters (the failure path is `retry_to`), so each field is listed under its
+    // own name. A selection carries no field, so the link selects the owning stage, whose
+    // panel holds the reference (and the publish error focuses it there).
+    if (stage.reject_to === name) {
       references.push({
-        label: `${stage.name} 的失败恢复目标`,
+        label: `${stage.name} 的 reject_to（reject 时进入的 stage）`,
+        selection: { kind: 'stage', stage: stage.name },
+      });
+    }
+    if (stage.retry_to === name) {
+      references.push({
+        label: `${stage.name} 的 retry_to（retry 时进入的 stage）`,
         selection: { kind: 'stage', stage: stage.name },
       });
     }
