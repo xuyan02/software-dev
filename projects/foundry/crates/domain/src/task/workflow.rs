@@ -520,57 +520,31 @@ impl<'a> WorkflowContext<'a> {
     }
 
     fn complete(&mut self, result: Option<TaskResult>) -> Result<(), TaskError> {
-        // A dependency that stopped in `failed` is not terminal (it can be retried), so it
-        // used to refuse *every* exit of this task: `start` and the stage operations answered
-        // `DependencyBlocked`, `retry` is only offered to a `Failed` task, and `abandon` - the
-        // one operation a human has on a task that is stuck - goes through this same gate.
-        // The dependent was left with no usable operation at all, and a chain of sequential
-        // children (a `failed` group, the groups behind it) stayed `pending` for ever.
+        // Both gates below refuse to end this task while a dependency or a child is still in
+        // flight, and both exempt one that already stopped in `failed`. `TaskState::Failed` is
+        // not terminal (it can be retried), so demanding a terminal dependency or child made
+        // every exit impossible: `start` and the stage operations answered `DependencyBlocked`,
+        // `retry` is only offered to a `Failed` task, and `abandon` - the one operation a human
+        // has on a stuck task - goes through this same gate. A chain of sequential children (a
+        // failed group, the groups behind it) then stayed `pending` for ever.
         //
-        // The exits below that end the task *because* of what its dependencies are - the
-        // failing results and `abandoned` - are exempt here, the same way the child gate is:
-        // the dependent reports the failure or is closed. It still cannot start on a
-        // dependency that never delivered: `set_state(Pending -> InProgress)` keeps refusing
-        // that, because working under a failed dependency is the one thing that must not
-        // happen.
-        let ends_because_of_what_is_not_there = result.as_ref().is_some_and(|result| {
-            matches!(
-                result.as_str(),
-                "failed" | "infeasible" | "obsolete" | "abandoned"
-            )
-        });
+        // The exemption covers exactly the results that say the task ended *because* of what
+        // could not be done ([`FAILURE_RESULTS`]) together with a dependency or child that
+        // *already* failed - never one that is `pending` or `in_progress`: completing the
+        // parent under it would leave an agent editing code, opening merge requests or merging
+        // them under a task that is already `Completed`, and nothing cascades to the children.
+        // Working under a failed dependency stays refused by `set_state(Pending ->
+        // InProgress)`, which is the one thing that must not happen.
+        let ends_in_failure = result.as_ref().is_some_and(TaskResult::ends_in_failure);
         let dependency_finished = |dependency: &DependencyState| {
             dependency.state.is_terminal()
-                || (ends_because_of_what_is_not_there && dependency.state == TaskState::Failed)
+                || (ends_in_failure && dependency.state == TaskState::Failed)
         };
         if !self.dependencies.iter().all(dependency_finished) {
             return Err(TaskError::DependencyBlocked);
         }
-        // A task that ends as a failure ends *because* of what its children are: the stage
-        // that delegated the work and found the child failed completes with
-        // `result = 'failed'`, and `TaskState::Failed` is not terminal (it can be retried), so
-        // requiring every child to be terminal made that exit impossible - the mutation rolled
-        // back and the same failure event was replayed for as long as the task existed.
-        // `abandoned` is the give-up exit (`docs/domain/state-machines.md`: `failed` ->
-        // `abandon` completes the task with `abandoned`), and it is the only way to close a
-        // task whose child is `Failed`.
-        //
-        // Both exemptions cover a child that *already failed*, and nothing else: a `Pending`
-        // or `InProgress` child is work in flight, and completing the parent under it would
-        // leave an agent editing code, opening merge requests or merging them under a task
-        // that is already `Completed` (nothing cascades to the children). The exit is granted
-        // because of the failure that already happened, not as a way out from under the
-        // children that are still running - so the gate keeps refusing those, exactly like
-        // the dependency gate above only exempts a dependency that is `failed`.
-        let ends_because_of_a_failed_child = result.as_ref().is_some_and(|result| {
-            matches!(
-                result.as_str(),
-                "failed" | "infeasible" | "obsolete" | "abandoned"
-            )
-        });
         let child_finished = |child: &ChildState| {
-            child.state.is_terminal()
-                || (ends_because_of_a_failed_child && child.state == TaskState::Failed)
+            child.state.is_terminal() || (ends_in_failure && child.state == TaskState::Failed)
         };
         if !self.children.iter().all(child_finished) {
             return Err(TaskError::ChildrenNotCompleted);

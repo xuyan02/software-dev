@@ -5,9 +5,7 @@
     {"name": "verifier", "kind": "agent", "assignment": "visual_design_iteration"}
   ],
   "vars": {
-    "done": {"type": "int", "display_name": "Completed visual design tasks"},
-    "failed": {"type": "int", "display_name": "Failed visual design tasks"},
-    "no_work": {"type": "bool", "display_name": "No work"}
+    "blocked_rounds": {"type": "int", "display_name": "Rounds that could not be verified", "reset_on_retry": true}
   },
   "initial_stage": "dispatch",
   "stages": [
@@ -15,7 +13,8 @@
       "name": "dispatch",
       "active_roles": ["dispatcher"],
       "vars": {
-        "attempted": {"type": "bool", "display_name": "Dispatch attempted"}
+        "attempted": {"type": "bool", "display_name": "Dispatch attempted"},
+        "no_work": {"type": "bool", "display_name": "No work"}
       },
       "events": [
         {"event": "child.created", "action": "no_work = false"}
@@ -26,7 +25,7 @@
           "display_name": "视觉设计任务已创建",
           "description": "已从 视觉设计池选批，并创建 视觉设计任务。",
           "roles": ["dispatcher"],
-          "action": "done = 0\nfailed = 0\nno_work = false\nattempted = true"
+          "action": "no_work = false\nattempted = true"
         },
         {
           "name": "nothing",
@@ -54,7 +53,7 @@
           "display_name": "有新的可调度 Issue",
           "description": "新的 Issue 已进入 视觉设计池，重新分派。",
           "roles": ["dispatcher"],
-          "action": "woken = true\nno_work = false"
+          "action": "woken = true"
         }
       ],
       "transitions": [
@@ -65,13 +64,17 @@
     {
       "name": "working",
       "active_roles": [],
+      "vars": {
+        "children_changed": {"type": "bool", "display_name": "Children changed"}
+      },
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'visual_design' and event.child.state == 'completed' { done = done + 1 } if event.child.workflow == 'visual_design' and event.child.state == 'failed' { failed = failed + 1 }"
+          "action": "children_changed = true"
         }
       ],
       "transitions": [
+        {"on": "children_changed and count_active_children('visual_design') == 0", "to": "verify"},
         {"on": "count_active_children('visual_design') == 0", "to": "verify"}
       ]
     },
@@ -87,20 +90,26 @@
           "display_name": "本轮 视觉设计验收通过",
           "description": "视觉效果图已更新、审批并合入。",
           "roles": ["verifier"],
-          "action": "outcome = 'ready'"
+          "action": "outcome = 'ready'\nblocked_rounds = 0"
         },
         {
           "name": "blocked",
           "display_name": "本轮存在无法完成项",
           "description": "视觉效果图未能完成，相关议题退回 视觉设计池。",
           "roles": ["verifier"],
-          "action": "outcome = 'blocked'"
+          "action": "outcome = 'blocked'\nblocked_rounds = blocked_rounds + 1"
         }
       ],
       "transitions": [
+        {"on": "outcome == 'blocked' and blocked_rounds >= 3", "action": "result = 'failed'", "to": "failed"},
         {"on": "outcome == 'ready'", "to": "dispatch"},
         {"on": "outcome == 'blocked'", "to": "waiting"}
       ]
+    },
+    {
+      "name": "failed",
+      "active_roles": [],
+      "retry_to": "dispatch"
     }
   ]
 }

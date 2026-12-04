@@ -260,6 +260,9 @@ fn iteration_with_active_child_reevaluates_to_working() {
     iteration
         .stage_variables
         .insert("attempted".to_string(), VariableValue::Bool(false));
+    iteration
+        .stage_variables
+        .insert("no_work".to_string(), VariableValue::Bool(true));
     let task_id = iteration.id;
     let dispatcher = Uuid::now_v7();
     let verifier = Uuid::now_v7();
@@ -279,8 +282,8 @@ fn iteration_with_active_child_reevaluates_to_working() {
         vec![child],
     );
 
-    // Restarting must not treat a stale `no_work` as permission to dispatch
-    // again while a child is still active.
+    // Restarting must not treat a stale `no_work` as permission to wait while a
+    // child is still active: the child is the state the stage acts on.
     let mutation = apply(&workflow, state, TaskEvent::Reevaluate, now()).unwrap();
     assert_eq!(mutation.task.stage.as_deref(), Some("working"));
 }

@@ -137,6 +137,30 @@ pub fn is_reserved_operation(name: &str) -> bool {
     RESERVED_OPERATIONS.contains(&name)
 }
 
+/// The `result` values the platform gives a meaning of its own.
+///
+/// A workflow's `result` is otherwise a free-form label ([`TaskResult`]): any string
+/// is a legal terminal label and `completed` never implies success. These four are
+/// different - they say *why* the task stopped: the work failed (`failed`), it could
+/// not be done at all (`infeasible`), it became pointless (`obsolete`), or someone
+/// gave up on it (`abandoned`).
+///
+/// `WorkflowContext::complete` exempts a dependency or a child that stopped in
+/// `failed` only for these results, and the abandoned-children count in workflow
+/// scripts asks for `abandoned`. The vocabulary therefore lives here, so the gates
+/// that read it cannot drift apart.
+pub const FAILURE_RESULTS: [&str; 4] = ["failed", "infeasible", "obsolete", "abandoned"];
+
+impl TaskResult {
+    /// Whether this result says the task ended because of a failure.
+    ///
+    /// See [`FAILURE_RESULTS`]. A workflow may complete a task with any label; only
+    /// these four mean "the work stopped because it could not go on".
+    pub fn ends_in_failure(&self) -> bool {
+        FAILURE_RESULTS.contains(&self.as_str())
+    }
+}
+
 impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {

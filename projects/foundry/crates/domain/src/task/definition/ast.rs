@@ -37,6 +37,34 @@ pub struct WorkflowBody {
     pub stages: Vec<WorkflowStage>,
 }
 
+impl WorkflowBody {
+    /// The stage with this name, when the body declares it.
+    pub fn stage(&self, name: &str) -> Option<&WorkflowStage> {
+        self.stages.iter().find(|stage| stage.name == name)
+    }
+
+    /// The stage `retry` returns to from `current`: that stage's `retry_to`.
+    ///
+    /// `None` means the workflow does not name a stage to go back to (a platform
+    /// `failed`), and `retry` keeps the current stage. A stage name is never
+    /// invented here: a target the body does not declare is an error, not a
+    /// default.
+    pub fn retry_target(&self, current: Option<&str>) -> Option<&str> {
+        current
+            .and_then(|current| self.stage(current))
+            .and_then(|stage| stage.retry_to.as_deref())
+    }
+
+    /// The stage a platform-level `reject` returns to from `current`: that
+    /// stage's `reject_to`, or the initial stage when the stage does not name one.
+    pub fn reject_target(&self, current: Option<&str>) -> Option<&str> {
+        current
+            .and_then(|current| self.stage(current))
+            .and_then(|stage| stage.reject_to.as_deref())
+            .or(self.initial_stage.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowStage {

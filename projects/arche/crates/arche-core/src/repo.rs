@@ -1737,6 +1737,13 @@ impl Repository {
     /// A name that is neither is answered `false`: it is not a name this repository serves, so a
     /// transfer asks the other end for it.
     pub fn serves_listed(&self, relative: &str) -> Result<bool> {
+        // The name is external input (a `LIST`/`GET` line, a listing from the other end), and
+        // it is about to become a path under this repository. Calling it here means every
+        // caller is held to the same answer: `objects/../../config` is not a record this
+        // repository serves, whatever the caller checked first.
+        if !valid_record_path(relative) {
+            return Ok(false);
+        }
         let path = self.dir.join(relative);
         if let Some(stem) = relative
             .strip_prefix("packs/")
@@ -1797,6 +1804,13 @@ impl Repository {
         relative: &str,
         into: &mut dyn FnMut(&[u8]) -> Result<bool>,
     ) -> Result<bool> {
+        // `relative` is the name the request came in with, and it becomes a path under
+        // `.arche`: the trust boundary between "a name" and "a path" belongs here, not in the
+        // one caller that happens to validate first. A name that is not a record name is
+        // absent, so it cannot read `.arche` outside the record trees (or a symlink's target).
+        if !valid_record_path(relative) {
+            return Ok(false);
+        }
         match File::open(self.dir.join(relative)) {
             Ok(mut file) => {
                 let mut piece = vec![0u8; LOOSE_PIECE];

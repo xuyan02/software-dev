@@ -47,15 +47,15 @@
       "name": "merge_request",
       "active_roles": ["merge_request_creator"],
       "vars": {
-        "created": {"type": "bool", "display_name": "Created"}
+        "outcome": {"type": "string", "display_name": "Outcome"}
       },
       "operations": [
-        {"name": "created", "display_name": "Create merge request", "description": "Create or refresh the Git merge request.", "roles": ["merge_request_creator"], "action": "created = true"},
-        {"name": "failed", "display_name": "Merge request failed", "description": "The merge request could not be created; return to development.", "roles": ["merge_request_creator"], "action": "created = false"}
+        {"name": "created", "display_name": "Create merge request", "description": "Create or refresh the Git merge request.", "roles": ["merge_request_creator"], "action": "outcome = 'created'"},
+        {"name": "failed", "display_name": "Merge request failed", "description": "The merge request could not be created; return to development.", "roles": ["merge_request_creator"], "action": "outcome = 'failed'"}
       ],
       "transitions": [
-        {"on": "created", "to": "review_l2"},
-        {"on": "not created", "to": "develop"}
+        {"on": "outcome == 'created'", "to": "review_l2"},
+        {"on": "outcome == 'failed'", "to": "develop"}
       ]
     },
     {
@@ -145,15 +145,15 @@
       "name": "merge",
       "active_roles": ["merger"],
       "vars": {
-        "merged": {"type": "bool", "display_name": "Merged"}
+        "outcome": {"type": "string", "display_name": "Outcome"}
       },
       "operations": [
-        {"name": "merged", "display_name": "Merged", "description": "The code was merged into the target branch.", "roles": ["merger"], "action": "merged = true"},
-        {"name": "failed", "display_name": "Merge failed", "description": "The merge failed and needs conflict resolution.", "roles": ["merger"], "action": "merged = false"}
+        {"name": "merged", "display_name": "Merged", "description": "The code was merged into the target branch.", "roles": ["merger"], "action": "outcome = 'merged'"},
+        {"name": "failed", "display_name": "Merge failed", "description": "The merge failed and needs conflict resolution.", "roles": ["merger"], "action": "outcome = 'conflict'"}
       ],
       "transitions": [
-        {"on": "merged", "to": "finalize"},
-        {"on": "not merged", "to": "conflict_resolution"}
+        {"on": "outcome == 'merged'", "to": "finalize"},
+        {"on": "outcome == 'conflict'", "to": "conflict_resolution"}
       ]
     },
     {

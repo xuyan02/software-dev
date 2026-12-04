@@ -115,12 +115,10 @@ pub async fn apply(
                     "only a failed task can be retried".to_string(),
                 ));
             }
-            let target = workflow.body().and_then(|body| {
-                body.stages
-                    .iter()
-                    .find(|stage| Some(stage.name.as_str()) == task.stage.as_deref())
-                    .and_then(|stage| stage.retry_to.clone())
-            });
+            let target = workflow
+                .body()
+                .and_then(|body| body.retry_target(task.stage.as_deref()))
+                .map(str::to_owned);
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
             // Nothing of the attempt that failed survives into the new round: the result it
             // wrote, and the task-level progress counters declared `reset_on_retry` that a
@@ -152,11 +150,10 @@ pub async fn apply(
             // Whether this entry is itself what failed the task is a property of the target
             // stage, asked before entering it: the task is already `Failed` here, so its state
             // afterwards cannot tell the two apart.
-            let entry_fails = workflow.body().is_some_and(|body| {
-                body.stages
-                    .iter()
-                    .any(|stage| stage.name == target && stage.fails_on_entry())
-            });
+            let entry_fails = workflow
+                .body()
+                .and_then(|body| body.stage(&target))
+                .is_some_and(|stage| stage.fails_on_entry());
             ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
             // Entering the stage decides the state as well, and `retry` used to overwrite it
             // unconditionally. A `retry_to` that points at a failure stage then left the task
@@ -195,16 +192,19 @@ pub async fn apply(
             // Platform-level rejection from a human review: return to the
             // workflow's initial stage (the drafting stage). Annotations carry
             // the concrete revision feedback.
-            let target = workflow
+            // The definition owns stage navigation: the stage's `reject_to`, or the
+            // workflow's initial stage. A body that declares neither (a definition pinned
+            // before `initial_stage` became required) has no stage to return to, and saying
+            // so beats entering a stage name the body never declared.
+            let Some(target) = workflow
                 .body()
-                .and_then(|body| {
-                    body.stages
-                        .iter()
-                        .find(|stage| Some(stage.name.as_str()) == task.stage.as_deref())
-                        .and_then(|stage| stage.reject_to.clone())
-                        .or_else(|| body.initial_stage.clone())
-                })
-                .unwrap_or_else(|| "work".to_string());
+                .and_then(|body| body.reject_target(task.stage.as_deref()))
+            else {
+                return Err(TaskError::Workflow(
+                    "this workflow declares no stage to reject to".to_string(),
+                ));
+            };
+            let target = target.to_string();
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
             ctx.enter_stage(&target, reborrow_conn(&mut conn)).await?;
             return Ok(ctx.into_mutation());
