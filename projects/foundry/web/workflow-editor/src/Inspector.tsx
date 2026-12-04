@@ -338,29 +338,20 @@ function OperationInspector({
     workflowIds,
     'program',
   );
-  const [nameError, setNameError] = useState<string | null>(null);
-  const rename = (next: string): boolean => {
-    if (next === operation.name) {
-      setNameError(null);
-      return true;
-    }
+  const rename = (next: string): string | null => {
+    if (next === operation.name) return null;
     if (!isKey(next)) {
-      setNameError(
-        '操作 name 必须以小写字母开头，只能包含小写字母、数字和下划线。',
-      );
-      return false;
+      return '操作 name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
     }
     if (
       stage.operations.some(
         (item, itemIndex) => itemIndex !== index && item.name === next,
       )
     ) {
-      setNameError('同一 stage 内操作 name 不能重复。');
-      return false;
+      return '同一 stage 内操作 name 不能重复。';
     }
-    setNameError(null);
     mutate((value) => (value.name = next), { label: `${label} 名称` });
-    return true;
+    return null;
   };
 
   if (readOnly) {
@@ -393,7 +384,6 @@ function OperationInspector({
         field="operation-name"
         onCommit={rename}
       />
-      {nameError && <p className="error-text">{nameError}</p>}
       <label className="field">
         显示名
         <input
@@ -1256,7 +1246,6 @@ function StageInspector({
   onFocusField?(field: string, stage?: string): void;
   onStageRenamed?(from: string, to: string): void;
 }) {
-  const [error, setError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [approvalRole, setApprovalRole] = useState(
     stage.active_roles[0] ?? '',
@@ -1267,27 +1256,23 @@ function StageInspector({
 
   const isInitial = body.initial_stage === stage.name;
   const incoming = stageIncomingReferences(body, stage.name);
-  const rename = (next: string): boolean => {
-    if (next === stage.name) return true;
+  const rename = (next: string): string | null => {
+    if (next === stage.name) return null;
     if (!isKey(next)) {
-      setError('stage name 必须以小写字母开头，只能包含小写字母、数字和下划线。');
-      return false;
+      return 'stage name 必须以小写字母开头，只能包含小写字母、数字和下划线。';
     }
     if (next === ENDED_STAGE) {
-      setError(`${ENDED_STAGE} 是保留的虚拟 stage，不能用作 stage name。`);
-      return false;
+      return `${ENDED_STAGE} 是保留的虚拟 stage，不能用作 stage name。`;
     }
     if (findStage(body, next)) {
-      setError(`stage ${next} 已存在。`);
-      return false;
+      return `stage ${next} 已存在。`;
     }
-    setError(null);
     onChange((current) => renameStage(current, stage.name, next), {
       label: `重命名 stage ${stage.name}`,
     });
     onStageRenamed?.(stage.name, next);
     onSelect({ kind: 'stage', stage: next });
-    return true;
+    return null;
   };
 
   const addEffect = (effect: CreatedEffect) => {
@@ -1420,7 +1405,6 @@ function StageInspector({
         field="stage-name"
         onCommit={rename}
       />
-      {error && <p className="error-text">{error}</p>}
       <label className="checkbox">
         <input
           type="checkbox"
@@ -1826,7 +1810,6 @@ function RoleInspector({
   onSelect(selection: Selection | null): void;
 }) {
   const references = roleReferenceTargets(body, role.name);
-  const [assignmentError, setAssignmentError] = useState<string | null>(null);
   // A draft written through the API or copied from an older definition can already carry an
   // assignment publish refuses; the field has to show that too, not only a rejected edit.
   const storedProblem = isKey(role.assignment) ? null : ASSIGNMENT_HINT;
@@ -1838,17 +1821,16 @@ function RoleInspector({
     }, options);
   // The create path (`panels.tsx` `add()`) refuses an assignment that does not match
   // `[a-z][a-z0-9_]*`, and publish does too (`missing_assignment` / `invalid_assignment`). The
-  // edit path has to reject the same values instead of writing them into the draft.
-  const rename = (next: string): boolean => {
-    if (!isKey(next)) {
-      setAssignmentError(ASSIGNMENT_HINT);
-      return false;
-    }
-    setAssignmentError(null);
+  // edit path has to reject the same values instead of writing them into the draft. The refusal
+  // is answered to `KeyInput`, which shows it under this field only: the panel itself is reused
+  // when the selection moves to another role, so a message kept here described the previous
+  // role's value.
+  const rename = (next: string): string | null => {
+    if (!isKey(next)) return ASSIGNMENT_HINT;
     set((value) => (value.assignment = next), {
       label: `修改角色 ${role.name} assignment`,
     });
-    return true;
+    return null;
   };
 
   if (readOnly) {
@@ -1894,12 +1876,9 @@ function RoleInspector({
         label="assignment"
         readOnly={false}
         field="role-assignment"
-        invalid={storedProblem !== null}
+        invalid={storedProblem}
         onCommit={rename}
       />
-      {(assignmentError ?? storedProblem) && (
-        <p className="error-text">{assignmentError ?? storedProblem}</p>
-      )}
       <p className="hint">智能体角色填 workflow，人类角色填身份；不能为空。</p>
       <div className="row-actions">
         <button

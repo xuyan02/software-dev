@@ -595,7 +595,7 @@ export function Editor({ workflow }: { workflow: string }) {
       return;
     }
 
-    const taskVar = /^vars\.([a-z][a-z0-9_]*)/.exec(path);
+    const taskVar = /^vars\.([a-z][a-z0-9_]*)(?:\.(.+))?$/.exec(path);
     if (taskVar) {
       const name = taskVar[1];
       if (!(name in current.vars)) {
@@ -603,7 +603,12 @@ export function Editor({ workflow }: { workflow: string }) {
         return;
       }
       setSelection({ kind: 'taskvar', name });
-      focusField(`var:${name}`);
+      // `vars.<name>.display_name` is a field of its own: focus it instead of the row, which
+      // took the focus to the name input and left the display name that publish refused
+      // unmarked. Anything else (`vars.<name>`, and the row's other fields) keeps the row.
+      focusField(
+        taskVar[2] === 'display_name' ? `var-display:${name}` : `var:${name}`,
+      );
       sidebarRef.current
         ?.querySelector('[data-panel="taskvars"]')
         ?.scrollIntoView({
@@ -706,7 +711,7 @@ export function Editor({ workflow }: { workflow: string }) {
       return;
     }
 
-    const stageVar = /^\.vars\.([a-z][a-z0-9_]*)/.exec(rest);
+    const stageVar = /^\.vars\.([a-z][a-z0-9_]*)(?:\.(.+))?$/.exec(rest);
     if (stageVar) {
       if (!(stageVar[1] in stage.vars)) {
         missing();
@@ -714,7 +719,12 @@ export function Editor({ workflow }: { workflow: string }) {
       }
       setSelection({ kind: 'stage', stage: stage.name });
       centerStage(stage.name);
-      focusField(`var:${stageVar[1]}`, stage.name);
+      focusField(
+        stageVar[2] === 'display_name'
+          ? `var-display:${stageVar[1]}`
+          : `var:${stageVar[1]}`,
+        stage.name,
+      );
       return;
     }
 

@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { isKey, RESULT_VARIABLE, type EditOptions } from './model';
+import {
+  displayNameProblem,
+  variableNameProblem,
+  type EditOptions,
+} from './model';
 import type { InitialValue, VarSpec, VarType } from './types';
 
 export const VAR_TYPES: VarType[] = ['bool', 'string', 'int', 'actor_set'];
@@ -48,24 +52,45 @@ export function initialMismatch(spec: VarSpec): string | null {
   return null;
 }
 
+/**
+ * A single-line field that is committed on blur/Enter and abandoned on Escape.
+ *
+ * `onCommit` answers with the reason a value was refused (`null` when it was applied), and that
+ * message is shown under the field with `aria-invalid` on the input (`docs/design/
+ * workflow-editor-interaction.md` §13.1). The refusal stays inside the field, not in the panel
+ * that renders it: a panel component is reused when the selection moves to another object
+ * (`RoleInspector` for one role, `StageInspector` for one stage), so a message held there was
+ * shown under the *next* object's field, describing a value that was fine. `invalid` carries
+ * the same message for a value that is already stored and would fail publish, so a draft
+ * written through the API is marked in place too.
+ */
 export function KeyInput({
   value,
   onCommit,
   label,
   readOnly,
   field,
-  invalid: storedInvalid = false,
+  invalid: storedProblem = null,
+  fallback,
+  placeholder,
+  ariaLabel,
 }: {
   value: string;
-  onCommit(value: string): boolean;
+  /** Applies `next`; returns why it was refused, or `null` when it was applied. */
+  onCommit(next: string): string | null;
   label: string;
   readOnly: boolean;
   field?: string;
-  /** Whether the committed `value` already fails the caller's check, e.g. an old draft. */
-  invalid?: boolean;
+  /** Why the stored `value` cannot be kept, or `null` (a draft written through the API). */
+  invalid?: string | null;
+  /** Committed instead of an empty draft; a display name falls back to the variable name. */
+  fallback?: string;
+  placeholder?: string;
+  /** Used when `label` is empty, e.g. inside the compact variable row. */
+  ariaLabel?: string;
 }) {
   const [draft, setDraft] = useState(value);
-  const [rejected, setRejected] = useState(false);
+  const [rejected, setRejected] = useState<string | null>(null);
   // Escape has to *cancel*, and it cannot do that by setting the draft back to `value`: the
   // `setState` above only schedules a render, while the `blur()` right after it dispatches
   // `focusout` synchronously - so `onBlur` still sees this render's closure, where `draft` is
@@ -77,8 +102,11 @@ export function KeyInput({
   const cancelled = useRef(false);
   useEffect(() => {
     setDraft(value);
-    setRejected(false);
+    setRejected(null);
   }, [value]);
+  // `storedProblem` describes `value`, so it only applies while the field shows that value; a
+  // draft the user is still editing is described by the refusal of its own commit.
+  const problem = rejected ?? (draft.trim() === value ? storedProblem : null);
   return (
     <label className="field">
       {label}
@@ -86,31 +114,42 @@ export function KeyInput({
         value={draft}
         readOnly={readOnly}
         data-field={field}
-        aria-invalid={storedInvalid || rejected || undefined}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        aria-invalid={problem !== null || undefined}
         onChange={(event) => {
           cancelled.current = false;
           setDraft(event.target.value);
-          setRejected(false);
+          setRejected(null);
         }}
         onBlur={() => {
           if (cancelled.current) {
             cancelled.current = false;
             return;
           }
-          if (draft.trim() === value) return;
-          const ok = onCommit(draft.trim());
-          setRejected(!ok);
+          const trimmed = draft.trim();
+          const next =
+            trimmed === '' && fallback !== undefined ? fallback : trimmed;
+          if (next === value) {
+            setDraft(next);
+            setRejected(null);
+            return;
+          }
+          const message = onCommit(next);
+          setRejected(message);
+          if (message === null) setDraft(next);
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter') event.currentTarget.blur();
           if (event.key === 'Escape') {
             cancelled.current = true;
             setDraft(value);
-            setRejected(false);
+            setRejected(null);
             event.currentTarget.blur();
           }
         }}
       />
+      {problem !== null && <span className="error-text">{problem}</span>}
     </label>
   );
 }
@@ -194,26 +233,21 @@ export function VariablesEditor({
   const entries = Object.entries(vars);
 
   const validName = (candidate: string, from?: string): string | null => {
-    if (!isKey(candidate)) {
-      return '变量名必须以小写字母开头，只能包含小写字母、数字和下划线。';
-    }
-    if (candidate === RESULT_VARIABLE) {
-      return 'result 是内置任务级 string 变量，不能声明为变量。';
-    }
+    // The rules publish enforces (`invalid_variable_name`, `script_reserved_name`) live in one
+    // place and are also applied to every existing row, so a reserved word cannot be typed here
+    // and cannot stay unmarked in a draft written through the API.
+    const problem = variableNameProblem(candidate);
+    if (problem) return problem;
     if (candidate !== from && (candidate in vars || existing.includes(candidate))) {
       return `变量 ${candidate} 已存在。`;
     }
     return null;
   };
 
-  const rename = (from: string, to: string): boolean => {
-    if (from === to) return true;
+  const rename = (from: string, to: string): string | null => {
+    if (from === to) return null;
     const problem = validName(to, from);
-    if (problem) {
-      setError(problem);
-      return false;
-    }
-    setError(null);
+    if (problem) return problem;
     const remaining = references?.(from).length ?? 0;
     setNotice(
       remaining > 0
@@ -228,7 +262,7 @@ export function VariablesEditor({
       ),
       { coalesce: true, label: `重命名变量 ${from}` },
     );
-    return true;
+    return null;
   };
 
   const add = () => {
@@ -236,6 +270,13 @@ export function VariablesEditor({
     const problem = validName(variableName);
     if (problem) {
       setError(problem);
+      return;
+    }
+    // The create path has always fallen back to the name (§12.7) and the edit path now does the
+    // same; a display name that is too long would still be a draft publish refuses.
+    const displayProblem = displayNameProblem(displayName || variableName);
+    if (displayProblem) {
+      setError(displayProblem);
       return;
     }
     setError(null);
@@ -318,8 +359,10 @@ export function VariablesEditor({
               key={key}
               value={key}
               label=""
+              ariaLabel={`${key} 变量名`}
               readOnly={false}
               field={`var-name:${key}`}
+              invalid={variableNameProblem(key)}
               onCommit={(next) => rename(key, next)}
             />
             <select
@@ -345,19 +388,30 @@ export function VariablesEditor({
                 </option>
               ))}
             </select>
-            <input
+            {/* `display_name` is committed on blur/Enter like the name: publish requires it to be
+                non-empty and at most 100 characters (`invalid_display_name`), so writing every
+                keystroke into the draft let one Delete produce a draft that could never publish.
+                An emptied field falls back to the variable name - the same rule the create form
+                and §12.7 use - so the fallback and the field-level error are the field's own
+                business, and `vars.<name>.display_name` can locate it. */}
+            <KeyInput
               value={spec.display_name}
+              label=""
               placeholder="显示名"
-              aria-label={`${key} display_name`}
-              onChange={(event) =>
+              ariaLabel={`${key} display_name`}
+              readOnly={false}
+              field={`var-display:${key}`}
+              invalid={displayNameProblem(spec.display_name)}
+              fallback={key}
+              onCommit={(next) => {
+                const problem = displayNameProblem(next);
+                if (problem) return problem;
                 onChange(
-                  {
-                    ...vars,
-                    [key]: { ...spec, display_name: event.target.value },
-                  },
-                  { coalesce: true, label: `修改变量 ${key} 显示名` },
-                )
-              }
+                  { ...vars, [key]: { ...spec, display_name: next } },
+                  { label: `修改变量 ${key} 显示名` },
+                );
+                return null;
+              }}
             />
             {/* An `initial` the controls cannot represent is a draft the API/CLI can write:
                 `actor_set` with any `initial`, or a value of another JSON type. Publish refuses

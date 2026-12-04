@@ -34,6 +34,81 @@ export const ENDED_STAGE = 'ended';
 /** Built-in task-level string variable, written on completion. */
 export const RESULT_VARIABLE = 'result';
 
+/**
+ * The script language's reserved words: `RESERVED` in `crates/domain/src/task/script.rs`.
+ *
+ * The lexer turns every one of them into a keyword token, so a variable with such a name can
+ * never be read or written from a script, and publish refuses it with `script_reserved_name`
+ * (`crates/domain/src/task/definition/validate.rs`). The reference walker in this module reads
+ * the same language, so the list has to stay in step with the compiler's.
+ */
+export const SCRIPT_RESERVED_WORDS: readonly string[] = [
+  'if',
+  'else',
+  'add',
+  'to',
+  'and',
+  'or',
+  'not',
+  'true',
+  'false',
+  'null',
+  'task',
+  'event',
+  'active_actors',
+  'count_children',
+  'count_active_children',
+  'count_failed_children',
+  'count_abandoned_children',
+  'create_issue',
+  RESULT_VARIABLE,
+];
+
+export function isReservedScriptWord(value: string): boolean {
+  return SCRIPT_RESERVED_WORDS.includes(value);
+}
+
+/** `MAX_DISPLAY_NAME_LEN` in `crates/domain/src/task/definition/validate.rs`. */
+export const MAX_DISPLAY_NAME_LEN = 100;
+
+/**
+ * Why a `display_name` would fail publish (`invalid_display_name`), or `null` when it is fine.
+ *
+ * The check counts characters the way the server does (`chars().count()`), so a 101-character
+ * name is refused here as well instead of being written into a draft that can never publish.
+ */
+export function displayNameProblem(value: string): string | null {
+  if (value.trim() === '') {
+    return '显示名不能为空（发布校验会以 invalid_display_name 拒绝）。';
+  }
+  if ([...value].length > MAX_DISPLAY_NAME_LEN) {
+    return `显示名不能超过 ${MAX_DISPLAY_NAME_LEN} 个字符（当前 ${[...value].length} 个）。`;
+  }
+  return null;
+}
+
+/**
+ * The name rules a variable must satisfy wherever it is declared, i.e. the ones publish
+ * enforces through `validate_var` (`invalid_variable_name`, `script_reserved_name`) plus the
+ * built-in `result`.
+ *
+ * Every panel that creates or renames a variable (task scope, stage scope) and every existing
+ * row uses this, so a name that can be saved but never published cannot be produced - or, for
+ * a draft written through the API, stay unmarked.
+ */
+export function variableNameProblem(candidate: string): string | null {
+  if (!isKey(candidate)) {
+    return '变量名必须以小写字母开头，只能包含小写字母、数字和下划线。';
+  }
+  if (candidate === RESULT_VARIABLE) {
+    return 'result 是内置任务级 string 变量，不能声明为变量。';
+  }
+  if (isReservedScriptWord(candidate)) {
+    return `${candidate} 是脚本语言的保留字，脚本里无法引用它；发布校验会以 script_reserved_name 拒绝。`;
+  }
+  return null;
+}
+
 export const EVENT_KINDS: EventKind[] = [
   'task.created',
   'task.state_changed',

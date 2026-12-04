@@ -512,7 +512,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 新建时名称自动生成 `operation_N`，保证同一 stage 内唯一；`roles` 初始为空，检查器聚焦角色复选框。勾选角色后角色同时加入 `active_roles`。
 - 没有声明任何角色时，检查器提示先去右侧「角色」面板添加角色；此时 operation 保持无角色并显示校验错误。
 - display_name 为空时画布上的 operation 标签回退显示 name；不建议留空，检查器显示“建议填写显示名”的轻提示。
-- 名称在失焦/Enter 时提交；非法或重复时保留输入内容，标红并显示“未应用”，按 Escape 恢复原值。
+- 名称在失焦/Enter 时提交；非法或重复时保留输入内容，输入框标红（`aria-invalid`）并在字段下方显示具体原因，按 Escape 恢复原值。
 - 删除 operation 不询问；可撤销。删除后选中下一个 operation，没有则上一个，再没有则 stage。
 - 角色授权只在检查器勾选；勾选和取消各产生一条撤销记录。
 
@@ -562,7 +562,9 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 
 - 任务变量面板和 stage 变量面板共用同一个编辑器。
 - 添加表单：name、类型、显示名；display_name 为空时回退 name。
-- name 校验：小写字母开头，只含小写字母、数字、下划线；不能重复；不能是 `result`；任务变量不能与任何 stage 变量重名，stage 变量不能与任务变量重名。两个 stage 之间可以有同名变量，互不影响（RFC 0006 §3.1），所以 stage 变量面板只把 task 变量名当成已占用。
+- name 校验：小写字母开头，只含小写字母、数字、下划线；不能重复；不能是 `result`；不能是脚本语言的保留字（`if`、`else`、`add`、`to`、`and`、`or`、`not`、`true`、`false`、`null`、`task`、`event`、`active_actors`、`count_children`、`count_active_children`、`count_failed_children`、`count_abandoned_children`、`create_issue`、`result`，即 `crates/domain/src/task/script.rs` 的 `RESERVED`；发布校验按 `script_reserved_name` 拒绝，脚本里也无法引用）；任务变量不能与任何 stage 变量重名，stage 变量不能与任务变量重名。两个 stage 之间可以有同名变量，互不影响（RFC 0006 §3.1），所以 stage 变量面板只把 task 变量名当成已占用。保留字清单只存在于 `model.ts`（`SCRIPT_RESERVED_WORDS` / `variableNameProblem`），新增和改名、以及面板里已有的变量行都用同一份判断。
+- name 行的字段级反馈：新增/改名被拒时保留输入、标红并在字段下方显示原因；草稿里已有的保留字名（API / CLI 写入）同样就地标红提示，不用点校验面板才知道。
+- display_name 校验：非空且不超过 100 字符（`invalid_display_name`，`MAX_DISPLAY_NAME_LEN`）。编辑路径与创建路径同口径：失焦/Enter 提交，清空时回退 name，超长时保留输入、字段下方报错并 `aria-invalid`；草稿里已有的空/超长 display_name 同样就地提示。校验错误 `vars.<name>.display_name` / `stages[i].vars.<name>.display_name` 定位到该输入框（`data-field="var-display:<name>"`），不再落到 name 输入框。
 - `result` 是内置任务级 string 变量，**不在任务变量面板中列出**（RFC 0006 §7.2）；在脚本补全和 `to = ended` 的提示中出现。用户尝试声明 `result` 时直接拒绝并解释“内置变量，不能声明”。
 - 类型切换会清空初始值；初始值字段紧邻类型，清空是可见的，并且可撤销，不弹确认。
 - `actor_set` 不显示初始值字段；但 API / CLI 写进来的 `initial`（`actor_set` 的任何初始值，或与声明类型不符的值）不能隐藏：发布校验会以 `initial_variable_type` 拒绝它，所以这一行显示成一条勾选项「清除初始值 …（与类型不符）」，取消勾选即清除，同时只读视图标注「与类型不符，发布会被拒绝」。
@@ -624,7 +626,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 
 **字段。**
 
-- `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入并标红“未应用”，Escape 恢复。
+- `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。
 - 改名会同步更新 `initial_stage` 和所有 `transition.to`；图形位置保持不变（迁移布局 key，不重新自动布局）。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
@@ -691,7 +693,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 - `name`：只读，创建后不可改（原因见 12.6）。
 - 类型：人类/智能体。
 - `assignment`：智能体角色填 workflow，人类角色填身份；不能为空。
-- `assignment` 按与新增角色相同的规则校验（`[a-z][a-z0-9_]*`）：不匹配时不写入草稿，字段下方显示错误、输入框 `aria-invalid`；草稿里已有的非法值同样就地提示。校验错误 `roles[i].assignment` 定位到该字段。
+- `assignment` 按与新增角色相同的规则校验（`[a-z][a-z0-9_]*`）：不匹配时不写入草稿，字段下方显示错误、输入框 `aria-invalid`；草稿里已有的非法值同样就地提示。校验错误 `roles[i].assignment` 定位到该字段。被拒的提示属于这次输入本身（由字段组件持有，字段以角色名重挂载），切换到另一个角色不会把上一个角色的错误显示到它的字段下方。
 - 删除：被 `active_roles`、operation.roles 或 `active_actors('<name>')` 脚本引用时禁用，列出引用（可点击定位）。删除不可用时不弹确认。
 - 脚本引用按 token 判断：`active_actors` 与参数之间可有任意空白和 `//` 注释（RFC 0007 §2.1），`active_actors ( 'owner' )`、跨行写法同样算引用；注释或其它字符串字面量里出现的同名文本不算。
 - 只读：文档式展示。

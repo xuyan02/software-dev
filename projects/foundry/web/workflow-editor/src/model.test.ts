@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { autoLayout } from './layout';
 import {
   END_NODE,
+  MAX_DISPLAY_NAME_LEN,
   START_NODE,
+  SCRIPT_RESERVED_WORDS,
   deriveEdges,
+  displayNameProblem,
   moveItem,
   parseTitle,
   renameStage,
@@ -12,6 +15,7 @@ import {
   stageIncomingReferences,
   uniqueOperationName,
   updateStage,
+  variableNameProblem,
   variableReferences,
 } from './model';
 import type { WorkflowBody } from './types';
@@ -357,5 +361,34 @@ describe('operation names', () => {
       action: '',
     });
     expect(uniqueOperationName(stage)).toBe('operation_2');
+  });
+});
+
+describe('variable names and display names', () => {
+  it('refuses the words the script lexer turns into keywords', () => {
+    expect(SCRIPT_RESERVED_WORDS).toContain('result');
+    for (const word of SCRIPT_RESERVED_WORDS) {
+      expect(variableNameProblem(word)).not.toBeNull();
+    }
+    // `result` keeps its own explanation: it is a built-in variable, not just a keyword.
+    expect(variableNameProblem('result')).toContain('内置任务级');
+    expect(variableNameProblem('event')).toContain('script_reserved_name');
+  });
+
+  it('accepts a name that only looks like a keyword', () => {
+    expect(variableNameProblem('events')).toBeNull();
+    expect(variableNameProblem('task_state')).toBeNull();
+    expect(variableNameProblem('Event')).not.toBeNull();
+    expect(variableNameProblem('')).not.toBeNull();
+  });
+
+  it('holds a display name to the publish rule', () => {
+    expect(displayNameProblem('尝试次数')).toBeNull();
+    expect(displayNameProblem('')).toContain('invalid_display_name');
+    expect(displayNameProblem('   ')).toContain('invalid_display_name');
+    expect(displayNameProblem('a'.repeat(MAX_DISPLAY_NAME_LEN))).toBeNull();
+    expect(
+      displayNameProblem('a'.repeat(MAX_DISPLAY_NAME_LEN + 1)),
+    ).toContain('100');
   });
 });
