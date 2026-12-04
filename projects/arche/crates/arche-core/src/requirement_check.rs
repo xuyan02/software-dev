@@ -1149,6 +1149,11 @@ impl Checker<'_> {
         message: &str,
         topic: &str,
     ) {
+        // What is required of this kind of function is that the field says something. Whether
+        // each item is a single non-empty paragraph is the same rule for every function type,
+        // and it is judged once where the field is read (`text_list`, called by the caller
+        // before this): running it again here reported one empty item twice, with identical
+        // wording, in the same check.
         if values.is_empty() {
             self.error(
                 qname,
@@ -1160,9 +1165,7 @@ impl Checker<'_> {
                 "未设置",
                 topic,
             );
-            return;
         }
-        self.text_list(qname, kind, field, values, false, true, topic);
     }
 
     fn forbid_text_list(

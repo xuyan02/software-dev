@@ -246,9 +246,26 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// What one name costs besides its bytes: the `String` header that owns it.
 const NAME_COST: usize = std::mem::size_of::<String>();
 
-/// What a name list is charged against [`CACHE_BYTES`].
-fn cost_of(names: &[String]) -> usize {
-    std::mem::size_of::<Vec<String>>()
+/// The most entries the cache keeps, whatever the budget allows.
+///
+/// A name list is charged as the bytes it holds, and a list of no names holds none - so the
+/// budget alone would let an unbounded number of empty (or nearly empty) entries exist, one
+/// per branch of every repository the server has answered for. Each entry also carries the
+/// repository path and the branch it was computed for, and every lookup and every write walks
+/// the entries: this is the count that keeps that walk and that fixed cost bounded.
+const MAX_ENTRIES: usize = 4096;
+
+/// What a name list is charged against [`CACHE_BYTES`]: the names, and the entry that keeps
+/// them.
+fn cost_of(repo: &Repository, part: &Part, names: &[String]) -> usize {
+    let branch = match part.scope() {
+        ListingScope::Branch(branch) => branch.len(),
+        ListingScope::All => 0,
+    };
+    std::mem::size_of::<CacheEntry>()
+        + repo.dir().as_os_str().len()
+        + branch
+        + std::mem::size_of::<Vec<String>>()
         + names
             .iter()
             .map(|name| name.len() + NAME_COST)
@@ -296,7 +313,7 @@ impl Cache {
     /// bound a suggestion, and what it costs is exactly what the bound is for - a size
     /// chosen by the other end, kept for as long as this process runs.
     fn put(&mut self, repo: &Repository, part: Part, version: Version, names: Arc<Vec<String>>) {
-        let cost = cost_of(&names);
+        let cost = cost_of(repo, &part, &names);
         let mut bytes = self.bytes;
         self.entries.retain(|entry| {
             let replace = entry.repo == repo.dir() && entry.part == part;
@@ -309,7 +326,10 @@ impl Cache {
         if cost > self.budget {
             return;
         }
-        while self.bytes + cost > self.budget {
+        while self.bytes + cost > self.budget || self.entries.len() >= MAX_ENTRIES {
+            if self.entries.is_empty() {
+                break;
+            }
             let evicted = self.entries.remove(0);
             self.bytes -= evicted.cost;
         }
@@ -644,8 +664,16 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = Repository::init(temp.path()).unwrap();
         let name = |index: usize| format!("objects/{index:02x}/00/{}", "a".repeat(40));
-        let one = cost_of(&[name(1)]);
-        let mut cache = Cache::with_budget(one * 2);
+        let symbols = Part::Symbols;
+        let all = Part::Scope(ListingScope::All);
+        let branch = Part::Scope(ListingScope::Branch("main".into()));
+        // Each entry as `put` charges it: its names plus the entry, the repository path and
+        // the branch it is computed for.
+        let symbols_cost = cost_of(&repo, &symbols, &[name(1)]);
+        let all_cost = cost_of(&repo, &all, &[name(2)]);
+        let branch_cost = cost_of(&repo, &branch, &[name(3)]);
+        // Room for two of the three entries, so storing the third makes the oldest go.
+        let mut cache = Cache::with_budget(symbols_cost + all_cost + branch_cost - 1);
 
         let first = Arc::new(vec![name(1)]);
         cache.put(
@@ -685,9 +713,17 @@ mod tests {
         );
         assert!(cache.bytes <= cache.budget);
 
+        // An entry costs what it holds besides its names too: a listing of no names is
+        // charged, so a server that has answered for many branches cannot keep an unbounded
+        // number of them within one budget.
+        assert!(
+            cost_of(&repo, &branch, &[]) > std::mem::size_of::<Vec<String>>(),
+            "an empty listing was charged its names only"
+        );
+
         // A listing larger than the whole budget is not kept: the bound is not a
         // suggestion, whatever the other end's repository holds.
-        let mut over = Cache::with_budget(one);
+        let mut over = Cache::with_budget(symbols_cost);
         let big = Arc::new(vec![name(1), name(2)]);
         over.put(&repo, Part::Symbols, version.clone(), big);
         assert!(over.get(&repo, &Part::Symbols, &version).is_none());

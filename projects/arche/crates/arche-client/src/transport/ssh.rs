@@ -408,12 +408,57 @@ fn parse_ssh_url(url: &str) -> Result<(String, Option<String>, String)> {
     if path.is_empty() {
         bail!("ssh url has an empty path");
     }
-    let (authority, port) = if let Some((host, port)) = authority.rsplit_once(':') {
-        (host.to_owned(), Some(port.to_owned()))
-    } else {
-        (authority.to_owned(), None)
+    let (authority, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port.to_owned())),
+        None => (authority, None),
     };
-    Ok((authority, port, format!("/{path}")))
+    if let Some(port) = &port {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!("ssh url has an invalid port {port:?}");
+        }
+        if port.parse::<u16>().is_err() {
+            bail!("ssh url has a port outside 1..=65535: {port:?}");
+        }
+    }
+    check_ssh_authority(authority)?;
+    Ok((authority.to_owned(), port, format!("/{path}")))
+}
+
+/// Refuse an authority that is not a host name, because it becomes `ssh`'s first argument.
+///
+/// `ssh` parses its arguments with getopt, which treats anything starting with `-` as an
+/// option and reorders positional arguments, so `ssh://-oProxyCommand=<command>/repo` would
+/// make `ssh` run that command as the transport. The URL comes from the command line and
+/// from `remote=` in a workspace's config, so the check has to be here, on the way from
+/// text to the child process's argv.
+fn check_ssh_authority(authority: &str) -> Result<()> {
+    if authority.is_empty() {
+        bail!("ssh url has an empty host");
+    }
+    // `user@host`, and no more than one `@`.
+    let mut parts = authority.split('@');
+    let user = parts.next().unwrap_or_default();
+    let host = parts.next().unwrap_or(user);
+    if parts.next().is_some() {
+        bail!("ssh url host {authority:?} is not a host name");
+    }
+    // A name is made of what a host name and an account name are made of: no leading `-`
+    // (which `ssh` would read as an option), no whitespace, no `%`, nothing that ends up in
+    // an error message as a second thing.
+    let named = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    };
+    if host.is_empty() || !named(host) {
+        bail!("ssh url host {authority:?} is not a host name");
+    }
+    if !user.is_empty() && !named(user) {
+        bail!("ssh url user in {authority:?} is not an account name");
+    }
+    Ok(())
 }
 
 use crate::fetch::FetchTransfer;
@@ -483,6 +528,57 @@ fn read_ssh_line(stdout: &mut impl BufRead, limit: usize, what: &str) -> Result<
                 line.pop();
             }
             return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ssh_url;
+
+    #[test]
+    fn an_ssh_url_names_a_host_and_a_path() {
+        let (host, port, path) = parse_ssh_url("ssh://foundry@example.test:2222/repos/a").unwrap();
+        assert_eq!(host, "foundry@example.test");
+        assert_eq!(port.as_deref(), Some("2222"));
+        assert_eq!(path, "/repos/a");
+
+        let (host, port, path) = parse_ssh_url("ssh://example.test/repos/a").unwrap();
+        assert_eq!(host, "example.test");
+        assert!(port.is_none());
+        assert_eq!(path, "/repos/a");
+    }
+
+    /// `ssh` reads its arguments with getopt, so an authority starting with `-` would be
+    /// taken as an option and run whatever it names as the transport.
+    #[test]
+    fn an_authority_that_is_an_ssh_option_is_refused() {
+        for url in [
+            "ssh://-oProxyCommand=sh -c id/repo",
+            "ssh://-F/etc/ssh/ssh_config/repo",
+            "ssh://user@-oProxyCommand=id/repo",
+            "ssh://host name/repo",
+            "ssh://host%20name/repo",
+            "ssh://user@@host/repo",
+        ] {
+            let error = parse_ssh_url(url)
+                .expect_err(&format!("{url} should not reach ssh"))
+                .to_string();
+            assert!(error.contains("ssh url"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_port_that_is_not_a_number_is_refused() {
+        for url in [
+            "ssh://host:/repo",
+            "ssh://host:22a/repo",
+            "ssh://host:70000/repo",
+        ] {
+            let error = parse_ssh_url(url)
+                .expect_err("a port must be a number")
+                .to_string();
+            assert!(error.contains("port"), "{url}: {error}");
         }
     }
 }

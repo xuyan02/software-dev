@@ -1377,12 +1377,16 @@ impl ObjectCodec for DocumentImage {
     }
 
     fn save(&mut self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        let object_hash = self.compute_object_hash(output.version());
+        // The payload is encoded once: the name is computed over the same bytes the record
+        // carries, and an image is the largest field any record has, so encoding twice means
+        // two copies of it and two places that decide how it is written.
+        let encoded = self.encoded_data();
+        let object_hash = self.compute_object_hash_of(output.version(), &encoded);
         output.symbol(self.qname);
         output.symbol(self.name);
         output.symbol(self.parent);
         output.text(&self.media_type);
-        output.text(&self.encoded_data());
+        output.text(&encoded);
         Ok(object_hash)
     }
 }
@@ -1405,12 +1409,20 @@ impl DocumentImage {
     }
 
     fn compute_object_hash(&self, version: u8) -> Hash32 {
+        self.compute_object_hash_of(version, &self.encoded_data())
+    }
+
+    /// The name of the record whose payload is already `encoded`.
+    ///
+    /// [`ObjectCodec::save`] encodes the payload once and hands the same text to both, so the
+    /// name and the record can never be derived from two different encodings.
+    fn compute_object_hash_of(&self, version: u8, encoded: &str) -> Hash32 {
         let mut object = ObjectHasher::new(ObjectKind::DocumentImage, version);
         object.symbol(self.qname);
         object.symbol(self.name);
         object.symbol(self.parent);
         object.text(&self.media_type);
-        object.text(&self.encoded_data());
+        object.text(encoded);
         object.finish()
     }
 }

@@ -166,15 +166,20 @@ fn http_record_listing(
             return Ok(RecordListing::MissingBranch);
         }
         // The server does not know `?branch=` at all: it answers the path as
-        // unknown, without a body. Older than branch-scoped listing, and older
-        // than paged listing as well - the whole listing is what it answers.
-        let response = send_with_busy_retry(client.get(format!("{base}/files")), "fetch files")?;
+        // unknown, without a body. Older than branch-scoped listing - and possibly
+        // older than paged listing as well, which is why the answer is read the same
+        // way as any other page: a `MORE` marker means this server does page its
+        // listing, and the walk follows the cursor it names, rather than taking the
+        // first page for the whole listing. An answer with no marker is the whole
+        // listing, which is what the oldest server gives.
+        let response =
+            send_with_busy_retry(client.get(listing_path(base, None, after)), "fetch files")?;
         if !response.status().is_success() {
             bail!("fetch files: HTTP {}", response.status());
         }
         let listing = read_http_text(response, MAX_LISTING_BODY, "fetch files")?;
         return Ok(RecordListing::Names {
-            next: None,
+            next: listing_cursor(&listing),
             listing,
             scoped: false,
         });

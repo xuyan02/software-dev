@@ -280,12 +280,16 @@ impl CommentStore {
     /// checkout.
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
-        let (current, _) = self.load_bytes()?;
+        let (current, before) = self.load_bytes()?;
         let (merged, changed) = merge_comments(current, &incoming, remote_authoritative);
-        let encoded = encode_comments(&merged);
         if !changed {
-            return Ok(encoded);
+            // The table the merge produced is the one the file already holds, so the bytes
+            // that were read are its answer: encoding it again is the whole table, and the
+            // caller that matters (`fetch`, importing a remote store that already matches)
+            // drops the answer.
+            return Ok(before.unwrap_or_else(|| encode_comments(&merged)));
         }
+        drop(merged);
         self.update(|comments| {
             let (merged, _) =
                 merge_comments(std::mem::take(comments), &incoming, remote_authoritative);

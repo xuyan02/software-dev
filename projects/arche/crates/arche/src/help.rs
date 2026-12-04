@@ -194,9 +194,11 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         Some("source") => print!("{SOURCE}"),
         Some("remote") => print!("{REMOTE}"),
         Some("examples") => print!("{EXAMPLES}"),
-        Some(topic) if topic.starts_with("technical") => print!("{FIELDS}"),
-        Some(topic) if topic.starts_with("requirement") => print!("{REQUIREMENT}"),
-        Some(topic) if topic.starts_with("concept") => print!("{CONCEPT}"),
+        // A topic that names no document above is an unknown topic, whichever prefix it
+        // shares with one: answering with another topic's document tells the reader that a
+        // misspelt name exists. `arche help technical-modul` used to print the field table
+        // and answer 0, so a reader could not tell "there is no such topic" from "this is
+        // the topic, and it is the field table".
         Some(other) => bail!("unknown help topic {other}"),
     }
     Ok(())

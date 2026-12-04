@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use arche_core::Repository;
 use arche_core::pack::decode_bundle;
-use arche_core::protocol::BRANCH_NOT_FOUND;
+use arche_core::protocol::{BRANCH_NOT_FOUND, valid_record_path};
 
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
@@ -496,6 +496,16 @@ pub(crate) fn run_stdio(
                     return Ok(());
                 }
             };
+            // The name is judged here, as the read path judges it and as HTTP's
+            // `PUT files/<record>` judges it (`valid_record_path`, [`INVALID_RECORD_NAME`]):
+            // "this is not a record path" is the request's own answer, not a failure of this
+            // server, and it must not be the staging area's defence that says so - that one
+            // speaks about staging and is classified as this server failing.
+            if !valid_record_path(relative) {
+                write_error(output, &anyhow!(INVALID_RECORD_NAME))?;
+                output.flush()?;
+                continue;
+            }
             // Same as the HTTP write path: a record written outside a push
             // session is made reachable by a later refs command, and no guard
             // covers the window between the two.

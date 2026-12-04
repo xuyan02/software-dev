@@ -211,11 +211,31 @@ pub(crate) struct ServeContext {
 }
 
 impl ServeContext {
+    /// Whether `presented` is `token`'s bearer credential.
+    ///
+    /// The comparison runs over every byte of the expected answer whatever the presented
+    /// value is, and over a value whose length differs too: `==` on strings returns at the
+    /// first byte that differs, so the time a refused request takes says how much of the
+    /// token the peer has guessed. This is the one place a token is compared - `admin` and
+    /// `permitted` both ask it - so the property holds for both credentials.
+    fn bears(presented: Option<&str>, token: &str) -> bool {
+        let Some(presented) = presented else {
+            return false;
+        };
+        let expected = b"Bearer ".len() + token.len();
+        let mut difference = (presented.len() ^ expected) as u8;
+        let mut presented = presented.bytes();
+        for expected_byte in b"Bearer ".iter().copied().chain(token.bytes()) {
+            difference |= expected_byte ^ presented.next().unwrap_or(0);
+        }
+        difference == 0
+    }
+
     /// Whether the request may move a protected branch.
     pub(crate) fn admin(&self, authorization: Option<&str>) -> bool {
         self.admin_token
             .as_deref()
-            .is_some_and(|token| authorization == Some(&format!("Bearer {token}")))
+            .is_some_and(|token| Self::bears(authorization, token))
     }
 
     /// What a route answers from: the repositories, the sessions and the branch rule.
@@ -226,7 +246,7 @@ impl ServeContext {
     /// Whether the request may be served at all.
     pub(crate) fn permitted(&self, authorization: Option<&str>, admin: bool) -> bool {
         match &self.token {
-            Some(token) => authorization == Some(&format!("Bearer {token}")) || admin,
+            Some(token) => admin || Self::bears(authorization, token),
             None => true,
         }
     }
@@ -594,17 +614,36 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
     let mut first_parts = first.split_whitespace();
     let method = first_parts.next().context("missing method")?.to_owned();
     let path = first_parts.next().context("missing path")?.to_owned();
-    let mut content_length = 0usize;
-    let mut authorization = None;
+    let mut content_length: Option<usize> = None;
+    let mut authorization: Option<String> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value
+                let declared: usize = value
                     .trim()
                     .parse()
                     .with_context(|| format!("invalid Content-Length {:?}", value.trim()))?;
+                // Two `Content-Length` fields are two answers to "how long is the body", and
+                // everything the session reads after this head is framed by the one this
+                // reads. A second value that disagrees with the first makes that boundary
+                // ambiguous between this server and whatever sits in front of it - the shape
+                // a request is smuggled in - so it is refused like the other bodies this
+                // server cannot frame.
+                if content_length.is_some_and(|earlier| earlier != declared) {
+                    bail!("conflicting Content-Length fields");
+                }
+                content_length = Some(declared);
             } else if name.eq_ignore_ascii_case("authorization") {
-                authorization = Some(value.trim().to_owned());
+                let presented = value.trim().to_owned();
+                // Likewise for identity: which credential a request carries must not be
+                // decided by the order of the headers.
+                if authorization
+                    .as_deref()
+                    .is_some_and(|earlier| earlier != presented)
+                {
+                    bail!("conflicting Authorization fields");
+                }
+                authorization = Some(presented);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 // This server reads a body by its `Content-Length` and implements no other
                 // framing. Ignoring the header would make the request one with an empty body
@@ -619,6 +658,8 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
             }
         }
     }
+    // A request that carries no `Content-Length` has no body to read.
+    let content_length = content_length.unwrap_or(0);
     // The bound is the one this kind of request carries: the method and the path are
     // known here, so a record cannot declare a bundle's worth of bytes, and the answer
     // names which bound it was.
