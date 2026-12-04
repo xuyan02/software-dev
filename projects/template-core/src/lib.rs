@@ -104,8 +104,16 @@ impl Template {
             if raw.is_empty() {
                 return Err(TemplateError::EmptyVariable);
             }
+            // `Parse { position }` is reported against the template text as a whole, like
+            // `UnclosedVariable`, so a caller that holds the prompt file can point at the
+            // character that failed. The expression is parsed from its trimmed text, so the
+            // parser has to be told where that text starts.
+            let trimmed_start = after[..end].len() - after[..end].trim_start().len();
+            let expression_offset = absolute_start + 2 + trimmed_start;
 
-            parts.push(TemplatePart::Expression(ExprParser::new(raw).parse()?));
+            parts.push(TemplatePart::Expression(
+                ExprParser::new_at(raw, expression_offset).parse()?,
+            ));
             rest = &after[end + 2..];
         }
 
@@ -479,15 +487,31 @@ struct ExprParser {
     chars: Vec<char>,
     pos: usize,
     depth: usize,
+    /// Byte offset of the parsed expression inside the template it came from. Errors are
+    /// reported against the template, not against the expression fragment: `pos` is a
+    /// character index into `chars`, which is neither the template's byte offset nor its
+    /// character offset, so "parse error at character N" used to point at the wrong place as
+    /// soon as the template had a prefix or the expression contained multi-byte characters.
+    offset: usize,
 }
 
 impl ExprParser {
-    fn new(input: &str) -> Self {
+    fn new_at(input: &str, offset: usize) -> Self {
         Self {
             chars: input.chars().collect(),
             pos: 0,
             depth: 0,
+            offset,
         }
+    }
+
+    /// Byte offset inside the template of the character the parser stopped at.
+    fn template_position(&self) -> usize {
+        self.offset
+            + self.chars[..self.pos]
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
     }
 
     fn parse(mut self) -> Result<Expr, TemplateError> {
@@ -902,7 +926,7 @@ impl ExprParser {
 
     fn error(&self, message: &str) -> TemplateError {
         TemplateError::Parse {
-            position: self.pos,
+            position: self.template_position(),
             message: message.to_owned(),
         }
     }
@@ -916,7 +940,9 @@ pub enum TemplateError {
     #[error("empty variable")]
     EmptyVariable,
 
-    #[error("parse error at character {position}: {message}")]
+    /// `position` is a byte offset into the template text, the same coordinate
+    /// `UnclosedVariable` uses, so a caller can map it straight onto the file it read.
+    #[error("parse error at byte {position}: {message}")]
     Parse { position: usize, message: String },
 
     #[error("missing variable: {0}")]

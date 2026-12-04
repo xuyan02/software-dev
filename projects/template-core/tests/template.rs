@@ -160,6 +160,33 @@ fn fails_on_invalid_expression() {
 }
 
 #[test]
+fn a_parse_error_names_a_byte_offset_in_the_template() {
+    // The offset has to index the template the caller holds, not the trimmed expression
+    // fragment: with a prefix (and multi-byte text in it) the old character index pointed at
+    // a different place.
+    let error = Template::parse("前缀 {{ a..b }}").unwrap_err();
+    let TemplateError::Parse { position, .. } = error else {
+        panic!("expected a parse error, got {error:?}");
+    };
+    // `前缀 ` is 7 bytes, `{{ ` two more, then `a` - the second `.` of `..` is at byte 12.
+    assert_eq!(
+        position, 12,
+        "position {position} does not name the rejected dot"
+    );
+    assert_eq!(&"前缀 {{ a..b }}"[position..position + 1], ".");
+
+    let error = Template::parse("{{ \"中文\".x!1 }}").unwrap_err();
+    let TemplateError::Parse { position, .. } = error else {
+        panic!("expected a parse error, got {error:?}");
+    };
+    assert_eq!(
+        &"{{ \"中文\".x!1 }}"[position..position + 1],
+        "!",
+        "position {position} is not the rejected character"
+    );
+}
+
+#[test]
 fn field_access_on_a_non_object_is_a_type_error() {
     let error = Template::parse("{{ task.foo }}")
         .unwrap()
