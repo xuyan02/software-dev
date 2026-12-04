@@ -57,6 +57,7 @@ cargo test --workspace
 ```
 
 或 `./scripts/check-all.sh`：它依次执行上面三条、`cargo deny check`（license/advisory/依赖方向策略，
-见 `deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test。CI 的 `check`、
+见 `deny.toml`），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
+`cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们。CI 的 `check`、
 `standalone`、`editor` 三个作业覆盖同一组门禁；`editor` 跑的是 workflow-editor SPA 的
 `npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分）。
