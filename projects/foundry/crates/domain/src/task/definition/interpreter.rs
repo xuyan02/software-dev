@@ -253,6 +253,18 @@ fn store_values(
     *ctx.stage_variables_mut() = stage_values;
 }
 
+/// The runtime does not resolve workflow references.
+///
+/// Which workflow ids exist is a property of the published catalog at publish time, and the
+/// runtime only has the definition the task pinned (`TaskWorkflow` exposes no catalog), so this
+/// predicate answers "yes" for every id. The consequence is deliberate and stated rather than
+/// accidental: an id that no longer exists counts as 0 children in `count_children(...)` and
+/// fails when the child or issue is created, instead of failing to compile. Publish validation
+/// (`validate` with the live catalog, `validate.rs`) is where a missing reference is reported.
+fn references_are_not_checked(_workflow: &str) -> bool {
+    true
+}
+
 async fn run_script(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
@@ -262,7 +274,7 @@ async fn run_script(
     event: Option<EventData<'_>>,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let known = |_: &str| true;
+    let known = references_are_not_checked;
     let script_names = body.script_scope(stage);
     let compiled = {
         let scope = script_names.scope(&known, access);
@@ -302,7 +314,7 @@ async fn evaluate_transitions(
     stage: &WorkflowStage,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let known = |_: &str| true;
+    let known = references_are_not_checked;
     let script_names = body.script_scope(stage);
     let values = merged_values(ctx);
     let mut matched: Option<usize> = None;
