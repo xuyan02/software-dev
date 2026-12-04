@@ -101,10 +101,14 @@ impl Temporary {
                 self.file.take();
                 Ok(())
             }
-            // Naming the file took its content, and the target is already a
-            // directory: what was written is not published, and is collected.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("publish {}", path.display())),
+            // A publish that did not happen is a failure, whatever the reason:
+            // the guard drops with content that never reached `path`, so
+            // answering `Ok` here would report a write that lost its bytes. The
+            // rename error carries the reason (`AlreadyExists` when the target is
+            // a non-empty directory, `EISDIR`/`ENOTDIR`/`EXDEV` otherwise).
+            Err(error) => Err(error).with_context(|| {
+                format!("publish {} (the temporary file is dropped)", path.display())
+            }),
         }
     }
 }

@@ -153,7 +153,9 @@ qname 示例：
     - function 存在且是 RequirementFunction
     - 每个有交互的功能恰好一个 Flow
     - elements 非空，至少一个非容器基本元素
-    - elements 引用存在且属于当前系统
+    - elements 引用存在且属于本 Flow 的交互系统：Flow 自己的 qname 在 interaction/flow 下，
+      所属系统由 function 的 RequirementSystem 决定（该系统对应的 InteractionSystem 的
+      requirement_system 字段），elements 必须落在同一个系统里
     - description 非空
     - Flow 和 FlowDirectory 不形成循环
     - 同一父节点下 Flow 名和 Directory 名不重复
@@ -178,6 +180,11 @@ qname 示例：
     --parent interaction/system/task/page/task-list \
     --name start --display-name "启动按钮" \
     --position "启动选中的任务" --text "启动"
+
+  # entry 必填：不设入口时 `arche check interaction` 报
+  # interaction/system/task.entry: missing
+  arche update interaction/system/task \
+    --entry interaction/system/task/page/task-list
 
   arche create interaction-flow --parent interaction/flow \
     --function requirement/system/task/task/start \

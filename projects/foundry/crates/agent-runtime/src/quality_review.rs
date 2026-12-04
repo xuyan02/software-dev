@@ -71,24 +71,20 @@ impl Node for CommentSnapshotNode {
     }
 }
 
-/// Comment ids in `arche comment list` output. Each comment starts a line with
-/// its id, followed by tab-separated state, target and body; indented lines are
-/// annotations.
+/// Comment ids in `arche comment list` output.
+///
+/// `arche comment list` prints one line per comment, `{id}\t{state}\t{target}\t{body}`
+/// (`projects/arche/crates/arche/src/main.rs`), and the id is the comment store's
+/// counter - a `u64`, not a UUID. A line whose first field is not all digits (or
+/// that has no second field at all) is not a comment line.
 fn open_comment_ids(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .filter_map(|line| {
-            let id = line.split('\t').next()?.trim();
-            let bytes = id.as_bytes();
-            let shape_ok = bytes.len() == 36
-                && bytes.iter().enumerate().all(|(index, byte)| {
-                    if matches!(index, 8 | 13 | 18 | 23) {
-                        *byte == b'-'
-                    } else {
-                        byte.is_ascii_hexdigit()
-                    }
-                });
-            shape_ok.then(|| id.to_owned())
+            let (id, rest) = line.split_once('\t')?;
+            let id = id.trim();
+            let numbered = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+            (numbered && rest.contains('\t')).then(|| id.to_owned())
         })
         .collect()
 }
@@ -250,4 +246,38 @@ fn workspace(ctx: &Context) -> Result<String, NodeError> {
     ctx.var::<String>("arche_workspace")
         .or_else(|_| ctx.var::<String>("workspace"))
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_comment_ids;
+
+    /// The ids come from `arche comment list` as it really prints them: the
+    /// store's `u64` counter first, tab-separated fields after it.
+    #[test]
+    fn comment_ids_are_the_numbers_arche_prints() {
+        let stdout = "1\topen\ttechnical/app\t补充错误码\n\
+                      2\topen\trequirement/story/checkout\t缺少失败路径\n";
+        assert_eq!(open_comment_ids(stdout), vec!["1", "2"]);
+    }
+
+    /// Text that is not a comment line does not become a comment id: the old
+    /// UUID-shaped filter dropped every real line, so a non-empty listing read
+    /// as "no comments at all" and every reviewer passed.
+    #[test]
+    fn lines_that_are_not_comments_are_not_ids() {
+        assert!(open_comment_ids("").is_empty());
+        assert!(open_comment_ids("listing comments on requirement\n").is_empty());
+        assert!(open_comment_ids("42\n").is_empty());
+        assert_eq!(open_comment_ids(" 7\topen\tx\ty\n"), vec!["7"]);
+    }
+
+    /// A run that only wrote comment lines is seen as "the reviewer wrote
+    /// something", which is what the gate is for.
+    #[test]
+    fn a_new_comment_is_a_comment_the_snapshot_did_not_have() {
+        let before = open_comment_ids("1\topen\ta\tb\n");
+        let after = open_comment_ids("1\topen\ta\tb\n2\topen\tc\td\n");
+        assert!(after.iter().any(|id| !before.contains(id)));
+    }
 }

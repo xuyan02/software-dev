@@ -22,12 +22,35 @@ PORT="${FOUNDRY_PG_PORT:-5432}"
 # One version per prefix is the normal layout, but a prefix can hold several
 # (the distro package plus a local install).  Pasting every glob match into one
 # variable produced "<path1> <path2>", and the `-x` test then rejected an
-# installed PostgreSQL; pick the highest version instead.
+# installed PostgreSQL; the list is built first, then one version is chosen.
+#
+# Which one is chosen is decided by the data directory, not by the prefix: a
+# cluster is readable only by the major version that initialised it, and
+# `$DATA/PG_VERSION` is the only record of which one that is. "The newest" is
+# the right answer only when there is no cluster yet.
 find_pg_bin() {
-    local dir
+    local versions=()
+    local dir want
     for dir in "$PREFIX"/usr/lib/postgresql/*/bin; do
-        [ -x "$dir/pg_ctl" ] && printf '%s\n' "$dir"
-    done | sort -V | tail -n 1
+        [ -x "$dir/pg_ctl" ] && versions+=("$dir")
+    done
+    if [ "${#versions[@]}" -eq 0 ]; then
+        return 0
+    fi
+    if [ -f "$DATA/PG_VERSION" ]; then
+        want="$(cat "$DATA/PG_VERSION" 2>/dev/null || true)"
+        if [ -n "$want" ]; then
+            for dir in "${versions[@]}"; do
+                if [ "$(basename "$(dirname "$dir")")" = "$want" ]; then
+                    printf '%s\n' "$dir"
+                    return 0
+                fi
+            done
+            echo "warning: $DATA holds a PostgreSQL $want cluster and no $want binaries" >&2
+            echo "warning: set FOUNDRY_PG_PREFIX to a prefix that has PostgreSQL $want" >&2
+        fi
+    fi
+    printf '%s\n' "${versions[@]}" | sort -V | tail -n 1
 }
 
 # `|| true`: a prefix without any version directory makes the loop fail, which

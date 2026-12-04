@@ -314,19 +314,40 @@ requirement  字符串列表
         needs 通常由多个故事共同覆盖；本故事只写自己承担的部分。找不到对应条目
         时补故事或补条目。
 
-完整示例：
+完整示例（整段执行后 `arche check` 无输出）：
 
-  arche create requirement-user --name platform-admin --display-name 张伟 --occupation 平台管理员
-  arche create requirement-user --name invited-admin --display-name 李娜 --occupation 受邀管理员
-  arche create requirement-system --name governance --display-name "治理平台"
+  # 每个用户都要带 priority(1..=4)、至少一条 situation 和至少一条 need
+  arche create requirement-user --name platform-admin --display-name 张伟 \
+    --occupation 平台管理员 --priority core \
+    --situation "首次部署平台，没有可用的管理员账户" \
+    --need "完成初始化并进入工作台"
+  arche create requirement-user --name invited-admin --display-name 李娜 \
+    --occupation 受邀管理员 --priority primary \
+    --situation "收到邀请但还没有账户" \
+    --need "接受邀请后立即登录"
+
+  # RequirementSystem 的 position / app_form / users 都是必填
+  arche create requirement-system --name governance --display-name "治理平台" \
+    --position "面向管理员和受邀管理员的账户治理应用" \
+    --app-form "网页应用" \
+    --user requirement/user/platform-admin \
+    --user requirement/user/invited-admin
   arche create requirement-module --name initialization \
-    --parent requirement/system/governance --display-name "初始化"
+    --parent requirement/system/governance --display-name "初始化" \
+    --position "首次部署时的账户初始化"
+
+  # type = operation 的功能必须说明 outputs 与 effects
   arche create requirement-function --name create-first-admin --parent \
     requirement/system/governance/initialization --display-name "创建首个账户" --type operation \
-    --position "创建第一个管理员账户"
+    --position "创建第一个管理员账户" \
+    --output "创建结果与新账户编号" \
+    --effect "系统中出现第一个管理员账户"
   arche create requirement-function --name invite-admin --parent \
     requirement/system/governance/initialization --display-name "邀请管理员" --type operation \
-    --position "邀请其他管理员加入"
+    --position "邀请其他管理员加入" \
+    --output "邀请链接与邀请结果" \
+    --effect "被邀请的账户进入待激活状态"
+
   arche create requirement-story --name first-time-setup --display-name "首次初始化"
 
   arche update requirement/story/first-time-setup \
@@ -334,6 +355,10 @@ requirement  字符串列表
     --supporter requirement/user/invited-admin \
     --function requirement/system/governance/initialization/create-first-admin \
     --function requirement/system/governance/initialization/invite-admin
+
+  # 用户的 stories 是独立字段，故事引用用户不会反向补上它
+  arche update requirement/user/platform-admin --story requirement/story/first-time-setup
+  arche update requirement/user/invited-admin --story requirement/story/first-time-setup
 
 narrative 和 requirement 用 `arche update --json` 一次写入（普通段落）：
 

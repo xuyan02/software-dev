@@ -6,9 +6,10 @@
 - 根 `Cargo.toml` 是唯一的 workspace 根；Rust crate 默认都是它的成员，只有一个根
   `Cargo.lock` 和一个根 `target/`。
 - Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。唯一的例外是
-  `docs/projects.md` 里登记为「独立 workspace」的工程（`data-core`、`template-core`、
+  `docs/projects.md` 里登记为「独立 workspace」的工程（当前是
   `capsules/{android,browser}-capsule`）；它们必须同时列在 `scripts/check-all.sh` 的
-  `STANDALONE` 与 CI 的 `standalone` 作业里，否则它们的测试不会在任何门禁里执行。
+  `STANDALONE` 与 CI 的 `standalone` 作业里，否则它们的测试、lint 与 `cargo deny check`
+  不会在任何门禁里执行。其它工程（含 `data-core`、`template-core`）一律是根 workspace 成员。
 
 ## 目录
 
@@ -24,7 +25,7 @@
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
 - 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml` 也在根目录。
-- 采用六边形架构：`domain` 不依赖 I/O、async 和 Web 框架；`app` 定义用例和端口；`adapters` 实现端口；`api-*` 是入站适配器。
+- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向由 `deny.toml` 的 `[bans] crates` 强制执行。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 

@@ -235,6 +235,30 @@ impl Config {
         if let Some(value) = text("FOUNDRY_DESKTOP_IMAGE") {
             self.desktop_image = value;
         }
+        // The GitHub App credentials have the same environment form as every other
+        // key: a container carries no `~/.foundry/foundry.toml`, so without these
+        // `GitHubApp::from_config` always answered `None` and the short-lived
+        // repository tokens were unavailable in every deployment.
+        if let Some(value) = text("FOUNDRY_GITHUB_APP_ID") {
+            self.github_app_id = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| ConfigError::InvalidGithubAppId(value.clone()))?,
+            );
+        }
+        if let Some(value) = text("FOUNDRY_GITHUB_APP_PRIVATE_KEY_FILE") {
+            let path = PathBuf::from(value);
+            // Same check the file path goes through: a path that cannot be read is
+            // reported at load time, not when the first token is requested.
+            std::fs::read(&path).map_err(|source| ConfigError::GithubPrivateKey {
+                path: path.display().to_string(),
+                source,
+            })?;
+            self.github_app_private_key_file = Some(path);
+        }
+        if let Some(value) = text("FOUNDRY_GITHUB_API_BASE") {
+            self.github_api_base = value.trim_end_matches('/').to_string();
+        }
         Ok(())
     }
 
@@ -621,6 +645,65 @@ mod tests {
         // Keys nobody set keep the file/default values.
         assert_eq!(config.session_ttl_hours, 168);
         assert_eq!(config.desktop_image, "localhost/linux-capsule:1");
+    }
+
+    /// A key the file can set must also be settable from the environment: a
+    /// container has no `~/.foundry/foundry.toml`, so a key with no variable is a
+    /// capability the deployment cannot switch on at all.
+    #[test]
+    fn every_file_key_has_an_environment_variable() {
+        let dir = std::env::temp_dir().join(format!(
+            "foundry-config-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("github-app.pem");
+        std::fs::write(&key, "-----BEGIN RSA PRIVATE KEY-----").unwrap();
+        let key_text = key.display().to_string();
+
+        let config = resolve_with_env(
+            ConfigFile::default(),
+            &[
+                ("DATABASE_URL", "postgres://foundry@postgres/foundry"),
+                ("FOUNDRY_GITHUB_APP_ID", "123456"),
+                ("FOUNDRY_GITHUB_APP_PRIVATE_KEY_FILE", &key_text),
+                ("FOUNDRY_GITHUB_API_BASE", "https://git.example.com/api/v3/"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.github_app_id, Some(123456));
+        assert_eq!(
+            config.github_app_private_key_file.as_deref(),
+            Some(key.as_path())
+        );
+        assert_eq!(config.github_api_base, "https://git.example.com/api/v3");
+
+        // A key file that cannot be read is refused at load time, like the file
+        // form of the same key.
+        let error = resolve_with_env(
+            ConfigFile::default(),
+            &[
+                ("DATABASE_URL", "postgres://foundry@postgres/foundry"),
+                (
+                    "FOUNDRY_GITHUB_APP_PRIVATE_KEY_FILE",
+                    "/definitely/missing/github-app.pem",
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::GithubPrivateKey { .. }));
+
+        let error = resolve_with_env(
+            ConfigFile::default(),
+            &[
+                ("DATABASE_URL", "postgres://foundry@postgres/foundry"),
+                ("FOUNDRY_GITHUB_APP_ID", "not-a-number"),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidGithubAppId(_)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

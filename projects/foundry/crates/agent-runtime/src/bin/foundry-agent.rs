@@ -125,13 +125,11 @@ async fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     // the run works against a project (project/task/issue tools registered) or
     // it is a plain local agent with no Foundry access.
     let client = match (&args.foundry_url, &args.foundry_token, &args.project_id) {
-        (Some(url), Some(token), Some(project_id)) => {
-            Some(Arc::new(FoundryClient::new(
-                url.clone(),
-                token.clone(),
-                project_id.clone(),
-            )))
-        }
+        (Some(url), Some(token), Some(project_id)) => Some(Arc::new(FoundryClient::new(
+            url.clone(),
+            token.clone(),
+            project_id.clone(),
+        ))),
         (None, None, None) => None,
         _ => {
             return Err(

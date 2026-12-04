@@ -54,5 +54,9 @@ TechnicalFunction / TechnicalMethod / TechnicalPart
 
 TechnicalStruct / TechnicalEnum 自身没有方法；字段与枚举变体是独立对象
 （TechnicalMember / TechnicalEnumValue，分别由 members / values 列表引用），
-方法是挂在类型下的 TechnicalMethod。当前 CLI 没有这三类子对象的 create 入口，
-它们只出现在已有记录里。
+方法是挂在类型下的 TechnicalMethod。方法有创建入口：
+
+  arche create technical-method --parent <type> --prototype "<签名>"
+
+当前 CLI 没有 TechnicalMember / TechnicalEnumValue 的 create 入口，字段与枚举变体
+只出现在已有记录里（objects.md 里点名的那七类技术子对象同理）。

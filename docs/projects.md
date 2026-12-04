@@ -11,10 +11,13 @@
 | foundry/capsules/browser-capsule | `projects/foundry/capsules/browser-capsule` | Rust | 独立 workspace | TBD | CDP 浏览器胶囊；`[workspace]` 自成一格，同上 |
 | arche（`arche`/`ds`） | `projects/arche` | Rust | 根 workspace | TBD | 对象模型、loose store、pack、分支/工作状态、HTTP/SSH 远端同步、clone 租约与维护已实现；**不解析源码 AST**（`source sync` 只维护 `TechnicalDirectory`/`TechnicalFile`，见 `projects/arche/help/source.md`），见 `docs/design.md` |
 | graph-agent | `projects/graph-agent` | Rust | 根 workspace | TBD | 节点图、LLM 工具循环与 OpenAI 兼容 provider 已实现，见 `docs/tool-runtime.md` |
-| data-core | `projects/data-core` | Rust | 独立 workspace | TBD | 值/路径/JSON 基础类型库，带 `tests/value.rs`；由 `standalone` 门禁校验 |
-| template-core | `projects/template-core` | Rust | 独立 workspace | TBD | 模板渲染库（`{{ }}` 表达式），带 `tests/template.rs`；由 `standalone` 门禁校验 |
+| data-core | `projects/data-core` | Rust | 根 workspace | TBD | 值/路径/JSON 基础类型库，带 `tests/value.rs`；随根 `cargo test --workspace` 一起跑 |
+| template-core | `projects/template-core` | Rust | 根 workspace | TBD | 模板渲染库（`{{ }}` 表达式），带 `tests/template.rs`；同上 |
 | code-reader-agent | `projects/code-reader-agent` | 文档 | — | TBD | 只有 `docs/design.md`（设计稿，未实现） |
 
 新增工程后在 `scripts/new-project.sh` 创建，并在这里登记。「构建单元」列说明该工程是否属于根
-workspace：独立 workspace 的工程不会被根 `cargo test --workspace` 覆盖，必须列在
-`scripts/check-all.sh` 的 `STANDALONE` 里，否则它的测试不会在任何环节执行。
+workspace：默认是「根 workspace」，随 `cargo test --workspace` 一起被门禁覆盖。只有确实不能并进
+根 workspace 的工程才登记为「独立 workspace」（它们在自己的 `Cargo.toml` 里带 `[workspace]`），
+这些工程不会被根 `cargo test --workspace` 覆盖，必须同时列在 `scripts/check-all.sh` 的
+`STANDALONE` 与 CI 的 `standalone` 作业里，否则它们的测试、lint 与许可证检查不会在任何环节执行。
+当前只有两个 capsule 属于这一类。

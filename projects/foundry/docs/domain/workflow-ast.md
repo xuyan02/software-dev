@@ -241,7 +241,7 @@ count_children('iteration') >= 2
 - 类型只有 `bool`、`string`、`int`、`actor_set`，以及只在 event 上下文出现的 `actor` 和 `string?`。
 - action 可以执行受控副作用（目前是 `create_issue`），但不能改变 task state/stage、不能完成任务；这些仍由 transition 和进入效果负责。
 - `on` 必须是纯 boolean 表达式，没有副作用。
-- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children`、`count_active_children` 和 `count_failed_children` 是唯一的受控读取：Postgres 适配器直接在调用方事务里查询 `tasks` 表，不使用聚合快照；没有数据库的适配器（内存适配器、单元测试）使用其内存中的子任务。标题模板中的 `count_children` 在运行期同样优先按数据库计数。
+- 没有隐式转换、循环、函数定义、任意 I/O 或时钟。`count_children`、`count_active_children` 和 `count_failed_children` 是唯一的受控读取，两者口径一致（`crates/domain/src/task/script.rs` 的 `child_count`）：带数据库连接时先查调用方事务里的 `tasks` 表，再并入本次 mutation 已 `create_child` 出来、还没落库的子任务，按 id 去重后计数；没有数据库的适配器（内存适配器、单元测试）直接数聚合快照。也就是说两条路径都把「同一次 action 里刚建出来的子任务」算进去，结果相同。标题模板中的 `count_children` 在运行期同样优先按数据库计数。
 - `count_children` 统计所有 state 的直接子 Task；`count_active_children` 只统计 `pending` 和 `in_progress`，用于判断“还有没有未结束的子任务”；`count_failed_children` 只统计 `failed`，用于判断“有没有子任务停在平台失败态、还等着 retry 或 abandon”。三者都按 `parent_id` 和 workflow 精确匹配，不递归。`failed` 不是终态，父任务在它存在时无法 `complete_task`，所以“本轮结束”的判据要用 `count_active_children(...) == 0 and count_failed_children(...) == 0`，而不是只看活跃子任务。
 - 发布时完成语法、类型、变量、role、workflow 引用和事件字段检查；运行期只可能发生整数溢出或子任务查询失败。
 - 源文本上限 16 KiB，嵌套深度 32，语句数 1024。

@@ -46,9 +46,9 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 # GitHub App used to mint short-lived repository tokens. The private key stays
 # in this file's directory (or wherever this path points) and is never sent to
 # agents.
-# github_app_id = 5785762
-# github_app_private_key_file = "/home/me/.foundry/github-app.pem"
-# github_api_base = "https://api.github.com"
+# github_app_id = 5785762                              # FOUNDRY_GITHUB_APP_ID
+# github_app_private_key_file = "/home/me/.foundry/github-app.pem"  # FOUNDRY_GITHUB_APP_PRIVATE_KEY_FILE
+# github_api_base = "https://api.github.com"           # FOUNDRY_GITHUB_API_BASE
 
 # Arche repositories. New projects are created under this root; each project is
 # one Arche repository. Agents reach them through the SSH address below, served

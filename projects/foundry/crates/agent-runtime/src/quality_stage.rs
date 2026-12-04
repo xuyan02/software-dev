@@ -241,10 +241,7 @@ pub async fn run_finalize(
             // task parked in the stage forever. Report the failure on the task
             // and use the platform-level `failed` operation so it becomes
             // visible and retryable.
-            let reason = match &error {
-                RunError::Graph(message) => message.clone(),
-                other => other.to_string(),
-            };
+            let RunError::Graph(reason) = &error;
             let _ = tool_json(
                 &tools,
                 &context,

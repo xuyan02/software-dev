@@ -316,6 +316,13 @@ fn numeric_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, Te
     let left = exact_f64(left).ok_or_else(|| arithmetic_error(left))?;
     let right = exact_f64(right).ok_or_else(|| arithmetic_error(right))?;
 
+    // Division by zero is reported as such whatever the operands are: letting the
+    // float path produce `inf`/`NaN` surfaced it later as "number is not finite",
+    // an answer about the result's range instead of the expression's error.
+    if matches!(op, BinaryOp::Div | BinaryOp::Rem) && right == 0.0 {
+        return Err(TemplateError::Type("division by zero".into()));
+    }
+
     let result = match op {
         BinaryOp::Add => left + right,
         BinaryOp::Sub => left - right,
@@ -810,6 +817,16 @@ impl ExprParser {
         }
 
         let text: String = self.chars[start..self.pos].iter().collect();
+        // An integer literal stays an integer: going through `f64` would round
+        // anything above 2^53 (ids, timestamps) to a different number, silently
+        // and before any arithmetic could notice.
+        let integral = !text.contains(['.', 'e', 'E']);
+        if integral {
+            return match text.parse::<i64>() {
+                Ok(value) => Ok(Value::integer(value)),
+                Err(_) => Err(self.error("integer literal is too large")),
+            };
+        }
         let value = text
             .parse::<f64>()
             .map_err(|_| self.error("invalid number"))?;

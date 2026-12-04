@@ -18,6 +18,13 @@
 >   范围内全部数据（`docs/api/README.md`、`docs/adr/0006-project-isolation.md`），`ProjectPurger` 负责
 >   清理宿主上的仓库与工作区。
 > - 第 2、4、9 条仍然成立（Issue 属于项目；决策讨论用 Issue 跟踪；不引入组合级新对象）。
+> - 本文第 270 行起的「需求文档模型」**已被取代**：`RequirementsDocument` 及其
+>   `user.add` / `function.update` / `story.set_operations` / `document.*` 操作随
+>   `migrations/0067_drop_anchor_documents.sql` 删除，服务端也没有 `document.*` 工具。需求现在是
+>   设计空间 `requirement` 空间里的对象（`RequirementUser` / `RequirementStory` /
+>   `RequirementSystem` / `RequirementModule` / `RequirementFunction`），在
+>   `requirements/<task-id>` 分支上写入，经合并请求审批后合入；见 `docs/domain/model.md` 与
+>   `docs/api/README.md` 的需求一节。本节保留为历史讨论，不要按它实现。
 
 1. **不单独设计 Opportunity。** 取消“机会”对象、机会列表和机会详情。
 2. **项目是唯一容器。** Issue 必须属于项目；没有项目就没有 Issue。
@@ -267,9 +274,14 @@
 - Agent 可以发现、起草、在同项目建草稿；不能创建项目；不能替人接受外部依赖。
 - 新系统/新产品由人类决定；当前项目不管理其他项目的需求。
 
-## 需求文档模型（用户确定）
+## 需求文档模型（用户确定；已被删除的锚点文档取代，见文首对照）
 
-系统为每个项目维护**唯一的“需求文档”**。它是需求分析阶段的结构化真相。
+> 本节描述的对象与操作已不存在（`0067_drop_anchor_documents.sql` 删除了
+> `requirements_documents*`，`crates/domain/src/lib.rs` 没有 requirement 模块，服务端也没有
+> `document.*` 入口）。现行载体是设计空间里的 `requirement` 空间对象 + 合并请求审批，
+> 见 `docs/domain/model.md`。
+
+系统为每个项目维护**唯一的“需求文档”**（历史设计）。它是需求分析阶段的结构化真相。
 
 ### 结构
 

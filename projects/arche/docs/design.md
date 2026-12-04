@@ -2343,29 +2343,32 @@ arche ls
 
 ## 16. 校验
 
-`arche check` 统一检查：
+`arche check` 有两个空间参数，都没有第三个：
 
-- qname 唯一；
-- 父对象类型正确；
-- 文件、命名空间、模块引用存在；
-- 方法签名不可变；
-- Part 必须有行范围；
-- object hash 与记录键一致；
-- 依赖目标存在，依赖允许循环；
-- 继承、接口、混入、extends、on 不能成环；
-- 结构关系自动计入显式依赖；
-- 字段目标类型符合 schema；
-- 设计对象缺少设计字段；
-- 单段文本和 topic 标题不含换行；
-- `DocumentList` 项类型正确；
-- `DocumentTopic.body` 必须是 `DocumentParagraphList`；
-- 概念引用能解析；
-- 需求层级完整；
-- 交互是显式对象；
-- 流程图是 Mermaid；
-- 文档 HTML/Mermaid 格式合法。
+```bash
+arche check                     # 需求空间（缺省）与交互空间（--require-ui-mockups 时）
+arche check requirement         # 需求空间：用户、故事、系统、模块、功能
+arche check interaction         # 交互空间：系统、界面、元素、Flow
+arche check --require-ui-mockups  # 需求空间 + 交互空间（含 mockup 要求）
+```
 
-`arche check` 保留参数、返回值、字段格式等规则检查。
+**技术空间没有检查器**：`arche check technical` 是 clap 的 invalid value（`CheckSpace`
+只有 `Requirement` 与 `Interaction`），下面这些规则目前**没有被任何入口执行**，不要当成
+现有能力：qname 唯一、文件/命名空间/模块引用存在、方法签名不可变、Part 的行范围、
+object hash 与记录键一致、依赖目标存在、继承/接口/混入/extends/on 成环、结构关系计入
+显式依赖、字段目标类型符合 schema。`docs/domain` 与 §23.2 的「剩余工作」同样记着这一点。
+
+结构归属（对象挂在哪个父对象下）另有一个入口，它只做成员关系：
+
+```bash
+arche structure check     # 成员清单与父对象的对应关系；不检查字段与引用
+```
+
+`arche check requirement` 实际执行的规则见 `crates/arche-core/src/requirement_check.rs`
+（必填字段、类型、列表非空、引用指向正确种类、protagonist 不在 supporters 中……），
+`arche check interaction` 的规则见 `check_interaction_space`（qname 结构、父对象类型、
+容器与 medium 的匹配、entry 非空、elements 属于本系统、mockup topic 有图……）。
+有诊断时两者都以非零退出（`<n> problems found`），成功时无输出。
 
 ## 17. CLI
 
@@ -2482,11 +2485,16 @@ arche concept list
 ```bash
 arche comment add <target> <text>
 arche comment resolve <id> --conclusion <text> --agent <agent>
-arche comment list [<target>] [--subtree] [--open] [--cleared] [--format text|json]
+arche comment list [<target>] [--subtree] [--open] [--cleared]
 arche comment clear [<target>] [--agent <agent>]
 arche comment restore <id> [--agent <agent>]
-arche comment check
 ```
+
+- 每行输出 `{id}\t{state}\t{target}\t{body}`，`id` 是评论存储的自增 `u64`（不是 UUID），
+  `resolve`/`restore` 接受的就是这个数字；
+- `comment list` 没有 `--format`：它只有一种文本输出（`CommentCommand::List`）；
+- 以下命令**尚未实现**：`arche comment check`（没有入口能列出 `target` 已不在对象图里的
+  孤儿评论，§11.2 与 §22.5 的「孤儿评论可报告」因此还缺一个入口）、`arche verify`。
 
 ### 17.8 暂存和源码
 
@@ -2501,12 +2509,15 @@ arche reset --hard
 arche status [--porcelain] [--detail]
 arche diff
 arche diff --staged
-arche verify
 arche commit -m <message> [--allow-empty]
-arche source fetch/checkout/worktree/status/ls/cat/log/sync/changes
+arche source fetch/checkout/worktree/status/ls/cat/sync/changes/set-url
 arche gc
 arche repack
 ```
+
+`arche verify` 与 `arche source log` **都不存在**（`Command` 枚举里没有 `Verify`，
+`SourceCommand` 只有上面这些，且 `Cat` 只接受路径）；要看某个提交，用
+`arche source checkout <commit>` 切过去再 `arche source cat <path>`。
 
 ## 18. v1 功能覆盖对照
 

@@ -6,22 +6,28 @@ Foundry 的核心命题：**工作项不是便签，而是可执行契约。**
 
 ## 对象
 
+下表是**当前实现**里的聚合与记录（`crates/domain/src/lib.rs` 的模块、`migrations/`
+里真实存在的表）。设计目标对象在文末「生命周期对象（设计目标）」一节。
+
 | 对象 | 回答的问题 | 生命周期 |
 |---|---|---|
 | Account | 谁在操作 | 活跃 → 停用 |
 | Session | 谁在什么时间内代表账户 | 活跃 → 过期 / 撤销 |
 | Project | 这是哪个隔离边界 | 活跃 → 归档 |
-| Initiative | 为什么现在做这件事 | 提案 → 立项 → 完成 / 取消 |
 | Issue | 世界上发生了什么、谁想要什么、哪里需要讨论 | 待处理 → 处理中 → 待确认 → 已关闭 / 不处理 / 重复 |
-| ProjectDocument（项目文档） | 为什么做、边界是什么 | 草案 → 发布版本（不可变） |
-| RequirementsDocument（需求文档） | 为谁做、做什么 | 草案 → 发布版本（不可变） |
-| DesignDoc | 打算怎么实现，权衡是什么 | 草稿 → 评审 → 接受 / 被取代 |
-| ADR | 为什么做出某个长期架构决定 | 提议 → 接受 / 拒绝 → 被取代 / 废弃 |
-| Contract | 系统之间约定什么接口 | 草稿 → 生效 → 废弃 |
 | Task | 谁在什么时候做什么 | 待办 → 进行中 → 评审 → 完成 |
-| Review | 谁在什么标准下检查过 | 待评审 → 通过 / 要求修改 |
-| Release | 哪些变更一起上线 | 计划 → 构建 → 验证 → 发布 → 回滚 |
+| TaskLink | 任务与议题/其他任务的关系 | 建立 → 退休 |
+| GitMergeRequest | 代码合并请求 | 打开 → 已合并 / 关闭 |
+| Trigger | 定时或连续地创建任务 | 启用 → 停用 |
+| Workflow | 流程定义与版本 | 草稿 → 发布版本（不可变） |
+| ProjectQuality | 项目质量等级与历史 | 每次变更追加一条历史 |
 | Event | 发生过什么 | 只追加，不修改 |
+
+项目文档、需求、技术设计的内容**不在数据库里**：它们分别由 `goal_clarification`
+阶段写入设计空间的 `project/document` 对象、需求空间的 `Requirement*` 对象、技术空间的
+`Technical*` 对象，经合并请求审批后合入。`ProjectDocument`、`RequirementsDocument`、
+`Initiative`、`DesignDoc`、`ADR`、`Contract`、`Review`、`Release` 都只是设计目标
+（见文末一节），`migrations/0067_drop_anchor_documents.sql` 删掉了前两者的表。
 
 ## 账户、会话与项目
 
@@ -80,7 +86,12 @@ Issue 是问题空间的对象：客户反馈、缺陷、问题、想法、任�
 
 ### 分类与处置
 
-分类（`kind`、`severity`、`impact`、`area`、`labels`、`assignee`）在创建议题时确定，没有独立的分诊步骤。处置通过状态转换和链接表达：
+创建议题时只确定 intake 字段（`kind`、`severity`、`impact`、`area`、`labels`、`assignee`，
+`IssueService::create` 只写 Issue 与 `IssueCreated` 事件）。分类与处置结论是一次独立的
+分诊：`POST /api/v1/issues/{id}/triage`（取活用 `GET /api/v1/issues/triage-batch`）
+写入 `IssueTriage`（`classification`、`root_cause`、`confidence`、`decision`），由项目里
+常驻的 `triage` 任务执行，并据 `decision` 创建 `design_change` / `code_develop` 等后续
+任务。处置通过状态转换和链接表达：
 
 | 处置 | 结果 |
 |---|---|
@@ -97,9 +108,16 @@ Bug 有额外字段（环境、影响版本、复现步骤、预期、实际）�
 
 事故同理，是 `IssueKind::Incident`；响应过程用评论和状态历史记录，复盘结论用文档承载，不再维护第二套事故状态机。
 
-## 项目文档（Project Document）
+## 项目文档
 
-每个项目维护一份唯一的项目文档，它回答“为什么做、边界是什么”。文档包含定位（是什么、不是什么）、背景（现状、问题）、目标、非目标、分期计划、约束、风险和术语表；人类看到渲染结果，Agent 通过锚点操作编辑草案。已发布版本不可变。
+每个项目维护一份唯一的项目文档，它回答“为什么做、边界是什么”。它现在是设计空间里的
+`project/document` 对象（Arche），由根流程的 `goal_clarification` 阶段撰写、评审后在
+`project/<task-id>` 分支上提合并请求，人类审批后合入 `arche_branch`。内容包含定位（是什么、
+不是什么）、背景（现状、问题）、目标、非目标、分期计划、约束、风险和术语表。
+
+数据库里的锚点文档（`project_documents` 表）与锚点编辑已随
+`migrations/0067_drop_anchor_documents.sql` 删除：没有草案行、没有发布版本行、没有
+`document.*` 操作；版本就是设计仓库里的提交。
 
 ### 为什么批准要求定位、背景、目标和非目标
 

@@ -23,6 +23,15 @@ use std::time::Duration;
 /// misconfigured) rather than a wait.
 const MAX_RATE_LIMIT_RETRIES: u32 = 30;
 
+/// Longest single wait a `429` may ask for.
+///
+/// `Retry-After` is the provider's number, and providers give it in units of
+/// quota windows - `3600` is an ordinary answer. Thirty retries of that is
+/// about thirty hours, which is "the run never ends" again, so the wait is
+/// capped: a longer window is indistinguishable from `insufficient_quota`
+/// arriving, and the retry budget above is what bounds the whole call.
+const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleConfig {
     pub base_url: String,
@@ -186,7 +195,8 @@ impl ModelGateway for OpenAiCompatibleModel {
                             .unwrap_or_else(|| backoff(rate_limit_attempt))
                             // `Retry-After: 0` is a legal answer, and `sleep(0)` turns the
                             // loop into a busy retry against a provider that is refusing.
-                            .max(Duration::from_millis(250));
+                            .max(Duration::from_millis(250))
+                            .min(MAX_RATE_LIMIT_DELAY);
                         let body = response.text().await.unwrap_or_default();
                         tracing::warn!(
                             attempt = rate_limit_attempt + 1,

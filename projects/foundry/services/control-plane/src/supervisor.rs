@@ -518,11 +518,7 @@ mod tests {
 
     #[test]
     fn deterministic_roles_start_without_a_model_key() {
-        for role in [
-            "dispatcher",
-            "code_develop:tester",
-            "release:observer",
-        ] {
+        for role in ["dispatcher", "code_develop:tester", "release:observer"] {
             assert!(role_can_start_without_model(role), "{role}");
         }
         for role in [

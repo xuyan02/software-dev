@@ -6,11 +6,14 @@ interaction-page
 
   字段：
     --display-name   页面控件名称，必填；如“任务列表页面”
-    --position       一句话说明页面让用户完成什么任务
+    --position       一句话说明页面让用户完成什么任务，必填（`arche check interaction`
+                     要求非空）
     --note           特殊状态或边界说明
 
   宿主：
-    InteractionSystem；page 是顶层对象，自动进入系统 top_level。
+    InteractionSystem，且该系统必须是 medium = ui：ui 系统的 top_level 只允许 page 与
+    dialog，在 medium = cli 的系统下建 page 会被 `arche check interaction` 判为
+    「与 medium 不匹配」。page 是顶层对象，自动进入系统 top_level。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

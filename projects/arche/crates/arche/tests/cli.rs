@@ -3485,3 +3485,110 @@ fn a_cleared_comment_is_restored() {
         "a restored comment is still a tombstone"
     );
 }
+
+/// A Flow lives at `interaction/flow/...`, so nothing in its own qname says which
+/// interaction system it describes. `arche check interaction` promises that every
+/// element belongs to the Flow's system; without deriving the system from the
+/// function it compared `None` with the element's system and reported nothing.
+#[test]
+fn a_flow_naming_another_systems_element_is_reported() {
+    let temp = TempDir::new().unwrap();
+    let init = arche().arg("init").arg(temp.path()).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let run = |args: &[&str]| {
+        let output = arche()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for system in ["platform", "admin"] {
+        run(&[
+            "create",
+            "requirement-system",
+            "--name",
+            system,
+            "--display-name",
+            system,
+        ]);
+        run(&[
+            "create",
+            "interaction-system",
+            "--name",
+            system,
+            "--requirement-system",
+            &format!("requirement/system/{system}"),
+            "--medium",
+            "ui",
+        ]);
+        run(&[
+            "create",
+            "interaction-page",
+            "--parent",
+            &format!("interaction/system/{system}"),
+            "--name",
+            "home",
+            "--display-name",
+            "首页",
+            "--position",
+            "显示首页",
+        ]);
+        run(&[
+            "update",
+            &format!("interaction/system/{system}"),
+            "--entry",
+            &format!("interaction/system/{system}/page/home"),
+        ]);
+    }
+    run(&[
+        "create",
+        "requirement-module",
+        "--parent",
+        "requirement/system/platform",
+        "--name",
+        "task",
+        "--display-name",
+        "任务",
+    ]);
+    run(&[
+        "create",
+        "requirement-function",
+        "--parent",
+        "requirement/system/platform/task",
+        "--name",
+        "start",
+        "--display-name",
+        "启动",
+        "--type",
+        "operation",
+    ]);
+    run(&[
+        "create",
+        "interaction-flow",
+        "--parent",
+        "interaction/flow",
+        "--function",
+        "requirement/system/platform/task/start",
+        "--description",
+        "用户点击平台首页。",
+    ]);
+    // The functional system `task` is realised by the `platform` system, so a Flow
+    // of `task` describes `platform`; this one names an element of `admin`.
+    run(&[
+        "update",
+        "interaction/flow/start",
+        "--element",
+        "interaction/system/admin/page/home",
+    ]);
+
+    let reported = check(temp.path(), &["check", "interaction"]);
+    assert!(
+        reported.contains("interaction/flow/start.elements")
+            && reported.contains("interaction/system/admin"),
+        "a cross-system element was accepted: {reported}"
+    );
+}

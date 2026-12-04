@@ -923,6 +923,17 @@ pub(crate) fn interaction_system_of(qname: &str) -> Option<&str> {
         .filter(|system| !system.is_empty())
 }
 
+/// The `requirement/system/<name>` a qname lives under, if any.
+///
+/// A Flow lives at `interaction/flow/...`, so `interaction_system_of` answers
+/// nothing for it: the system a Flow belongs to is the one realising its
+/// function's requirement system.
+pub(crate) fn requirement_system_of(qname: &str) -> Option<String> {
+    let rest = qname.strip_prefix("requirement/system/")?;
+    let name = rest.split('/').next()?;
+    (!name.is_empty()).then(|| format!("requirement/system/{name}"))
+}
+
 pub fn interaction_element_required(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "button" | "link" | "badge" => &["text"],
@@ -6954,6 +6965,22 @@ impl Repository {
         // structure prevents it (a pushed set can carry any shape), and every walk over
         // the space - `show --recursive`, the flow listing - would then never terminate.
         let mut directory_parents: HashMap<String, String> = HashMap::new();
+        // Which interaction system realises which requirement system: this is what
+        // tells a Flow (which lives under `interaction/flow/`) which system its
+        // elements have to belong to.
+        let mut systems_by_requirement: HashMap<String, String> = HashMap::new();
+        for (_hash, object) in &objects {
+            if let Object::InteractionSystem(value) = object {
+                let qname = self.resolve(object.qname())?;
+                let requirement = self.resolve(value.requirement_system())?;
+                // The name, not the qname: that is what `interaction_system_of`
+                // answers for an element.
+                let name = interaction_system_of(&qname).unwrap_or(qname.as_str());
+                systems_by_requirement
+                    .entry(requirement)
+                    .or_insert_with(|| name.to_string());
+            }
+        }
         for (_hash, object) in &objects {
             let qname = self.resolve(object.qname())?;
             match object {
@@ -7220,6 +7247,14 @@ impl Repository {
                         errors.push(format!("{qname}.description: must not be empty"));
                     }
                     let mut has_element = false;
+                    // The system this Flow belongs to comes from its function's
+                    // requirement system, not from its own qname: a Flow is never
+                    // inside an InteractionSystem, so comparing
+                    // `interaction_system_of(flow qname)` answered `None` and every
+                    // cross-system element passed.
+                    let flow_system = requirement_system_of(&function)
+                        .and_then(|system| systems_by_requirement.get(&system).cloned());
+                    let mut element_systems: Vec<String> = Vec::new();
                     for hash in value.elements().as_slice() {
                         match self.read(*hash) {
                             Ok(Object::InteractionElement(element)) => {
@@ -7229,16 +7264,18 @@ impl Repository {
                                 // describing behaviour that belongs to a different system,
                                 // and `arche check interaction` said nothing about it.
                                 if let Ok(element_qname) = self.resolve(element.qname())
-                                    && let (Some(flow_system), Some(element_system)) = (
-                                        interaction_system_of(&qname),
-                                        interaction_system_of(&element_qname),
-                                    )
-                                    && flow_system != element_system
+                                    && let Some(element_system) =
+                                        interaction_system_of(&element_qname)
                                 {
-                                    errors.push(format!(
-                                        "{qname}.elements: {element_qname} belongs to another \
-                                         interaction system"
-                                    ));
+                                    element_systems.push(element_system.to_string());
+                                    if let Some(flow_system) = &flow_system
+                                        && flow_system.as_str() != element_system
+                                    {
+                                        errors.push(format!(
+                                            "{qname}.elements: {element_qname} belongs to \
+                                             interaction system {element_system}, not {flow_system}"
+                                        ));
+                                    }
                                 }
                                 if !element.kind().is_container() {
                                     has_element = true;
@@ -7252,6 +7289,15 @@ impl Repository {
                             Ok(_) => {}
                             Err(_) => errors.push(format!("{qname}.elements: dangling reference")),
                         }
+                    }
+                    // Whatever the function says, one Flow describes one system.
+                    if let Some(first) = element_systems.first()
+                        && element_systems.iter().any(|system| system != first)
+                    {
+                        errors.push(format!(
+                            "{qname}.elements: names elements of more than one interaction \
+                             system ({first} and another)"
+                        ));
                     }
                     if !has_element {
                         errors.push(format!("{qname}.elements: must include a basic element"));

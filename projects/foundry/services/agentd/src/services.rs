@@ -175,22 +175,28 @@ impl ServiceCapsules {
 
     async fn stop(&self, name: &str) -> Result<String, String> {
         let handle = service_handle(name)?;
-        let mut services = self.services.lock().await;
-        let capsule = services
-            .remove(&handle)
-            .ok_or_else(|| format!("unknown service {handle}"))?;
-        let container = capsule.name().to_string();
-        // `close` consumes the capsule; a concurrent `status`/`logs` clone is
-        // short-lived, so give it a moment rather than leaking the container.
-        let capsule = match Arc::try_unwrap(capsule) {
-            Ok(capsule) => capsule,
-            Err(shared) => {
-                services.insert(handle.clone(), shared);
-                return Err(format!(
-                    "service {handle} is being inspected right now; retry stop"
-                ));
+        let capsule = {
+            let mut services = self.services.lock().await;
+            let capsule = services
+                .remove(&handle)
+                .ok_or_else(|| format!("unknown service {handle}"))?;
+            // `close` consumes the capsule; a concurrent `status`/`logs` clone is
+            // short-lived, so give it a moment rather than leaking the container.
+            match Arc::try_unwrap(capsule) {
+                Ok(capsule) => capsule,
+                Err(shared) => {
+                    services.insert(handle.clone(), shared);
+                    return Err(format!(
+                        "service {handle} is being inspected right now; retry stop"
+                    ));
+                }
             }
         };
+        let container = capsule.name().to_string();
+        // `close` runs `podman stop` and `podman rm -f`, neither of which has a
+        // deadline on this side: holding the lock across it would block
+        // `service_start`/`status`/`logs` - and the retry this function tells the
+        // caller to make - behind a container that is stuck.
         capsule.close().await.map_err(|error| error.to_string())?;
         Ok(format!("stopped service {handle} ({container})"))
     }
@@ -230,10 +236,21 @@ impl Tool for ServiceStartTool {
     async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
         let name = required(&arguments, "name")?;
         let command = required(&arguments, "command")?;
-        let port = arguments
-            .get("port")
-            .and_then(Value::as_u64)
-            .map(|port| port as u16);
+        let port = match arguments.get("port") {
+            None | Some(Value::Null) => None,
+            // `as u16` truncates: `70000` became 4464 and the tool answered
+            // "started" with a URL on a port nothing listens on. The schema's
+            // bounds are a hint to the model, not a check - the registry hands
+            // the arguments over as they are.
+            Some(value) => match value.as_u64() {
+                Some(port) if (1..=65535).contains(&port) => Some(port as u16),
+                _ => {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "port must be an integer between 1 and 65535, got {value}"
+                    )));
+                }
+            },
+        };
         let cwd = arguments.get("cwd").and_then(Value::as_str);
         let image = arguments.get("image").and_then(Value::as_str);
         let value = self

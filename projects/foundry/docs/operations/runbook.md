@@ -157,16 +157,22 @@ agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential`
 
 ## 项目删除
 
-删除项目是不可恢复的操作。控制平面会：
+删除项目是不可恢复的操作。控制平面（`services/control-plane/src/project_purge.rs` 的
+`PurgeCleanup`）会：
 
 1. 停止该项目所有 agentd 进程；
 2. 删除带 `foundry.agent_id` 标签的胶囊；
-3. 删除每个 agent 的 `<workspace>/<project-id>` 工作区；
-4. 删除 agent 日志文件和 `source-cache/<project-id>-*`；
+3. 删除每个 agent 的**整个** home（`~/.foundry/workspaces/<agent-definition-id>`，不只是本项目的
+   子目录）：agent 是项目作用域的，留在 home 根上的 clone 或配置文件同样不再属于任何项目；
+4. 删除 agent 日志（`{id}.log` 与轮转后的 `{id}.log.1`）和 `source-cache/<project-id>-*`；
 5. 删除 `~/.foundry/arche/<project-id>` 设计空间仓库（包括 `arche init` 创建的骨架对象、所有提交和分支）；
-6. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户、SSH key、allowlist，刷新 `authorized_keys`。
+6. 删除 **Git 网关裸仓库** `$FOUNDRY_GIT_GATEWAY_ROOT/<project-id>.git`（默认
+   `<arche_root>/git`，见上面的配置表）以及一小时之前的 `$FOUNDRY_GIT_GATEWAY_ROOT/tmp/*.spool`；
+   这里存着用户为该项目推送过的每一个 ref，是源码的另一份完整副本，不随第 5 步一起消失；
+7. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户、SSH key、allowlist，刷新 `authorized_keys`。
 
-删除前确认没有仍需保留的设计空间或工作区数据。
+删除前请把需要的源码从 Git 网关仓库（第 6 步，非默认 `FOUNDRY_GIT_GATEWAY_ROOT` 时要按实际值
+核对）里取走：删除之后网关仓库、工作区与设计空间仓库都不可恢复。
 
 ## 更新 agent shell 镜像
 

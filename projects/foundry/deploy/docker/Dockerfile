@@ -6,9 +6,17 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 # The workspace cargo config is versioned (the `xtask` alias);
 # without this COPY the builder failed before compiling anything.
 COPY .cargo ./.cargo
+# Every workspace member has to be in the build context: cargo loads the whole
+# root manifest (members listed in Cargo.toml) before compiling anything, and
+# fails with "failed to load manifest for workspace member" if one directory is
+# missing. `projects/data-core`, `projects/template-core` and
+# `shared/templates/rust-service` are members too.
 COPY projects/arche ./projects/arche
 COPY projects/graph-agent ./projects/graph-agent
 COPY projects/foundry ./projects/foundry
+COPY projects/data-core ./projects/data-core
+COPY projects/template-core ./projects/template-core
+COPY shared ./shared
 # The control plane starts `foundry-agentd` from its own directory, so both
 # binaries have to be in the runtime image (README "本地启动").
 RUN cargo build --release -p foundry-control-plane -p foundry-agentd

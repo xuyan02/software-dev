@@ -261,21 +261,27 @@ pub struct InteractionTooltip {
 pub struct InteractionElement {
     qname,
     name,
-    kind,                    // 31 种之一，kebab-case
+    kind,                    // 37 种之一（29 基本元素 + 6 容器 + command/mode），kebab-case
     position: String,        // 一句话说明元素作用
     notes: Vec<String>,      // 特殊状态、替代文本、回退、边界说明
     properties,              // 按 kind 定义，键为 snake_case
 }
 ```
 
-- `kind` 必须是 31 种之一。
+- `kind` 必须是合法的 element kind。**§6.1 与 §6.2 的「31 种」已被 §11 取代**：page / panel /
+  dialog / menu / notification / tooltip 也是 element kind，`InteractionElementKind::ALL` 现在是
+  37 种（29 个基本元素 + 6 个容器 + command / mode），`arche create interaction-page|dialog|
+  panel|menu|notification|tooltip` 产生的就是这些 kind。
 - `properties` 的键必须与该 kind 的 schema 完全匹配。
 - `position` 必填且非空。
 - `notes` 可选；每条非空。
-- UI 元素没有 `children`。
-- command 元素通过 `subcommands` 拥有子 command，这是唯一例外。
+- 只有容器 kind 有 `children`；基本元素没有。
+- command 元素通过 `subcommands` 拥有子 command。
 
-### 6.2 31 种 kind
+### 6.2 基本 element kind（29 种；容器 kind 见 §11）
+
+> 下表只列基本元素。容器（page / panel / dialog / menu / notification / tooltip）与
+> command / mode 见 §11，同样是 element kind。
 
 `?` 表示可选。不填表示默认值、无约束或不适用。
 
@@ -386,7 +392,7 @@ CLI 字段：
 
 ### 6.5 校验
 
-1. `kind` 必须是 31 种之一。
+1. `kind` 必须是 37 种之一（29 个基本元素 + 6 个容器 + command / mode，见 §11）。
 2. `properties` 的键必须与 kind 的 schema 一致；未定义字段报错。
 3. 必填字段必须存在且非空。
 4. 不允许 `source`、URL、API、查询语句或实际数据值。
@@ -396,7 +402,7 @@ CLI 字段：
 8. `position` 非空；`notes` 中每条非空。
 9. 不允许表达式、脚本、代码或条件 DSL。
 10. 元素上不允许 `action`、`target`、`operation`、`visible_when`、`enabled_when`、`busy_when`。
-11. UI 元素不能出现在系统顶层；必须在视觉容器中。
+11. ui(medium) 系统的 top_level 只允许 page 与 dialog；其余 UI 元素必须在视觉容器中。
 12. CLI 的 command、mode 直接挂在 `InteractionSystem` 顶层。
 13. command 的子命令通过 `subcommands` 挂在父 command 下，不进入系统 `top_level`。
 

@@ -241,3 +241,54 @@ fn deeply_nested_expressions_are_rejected_instead_of_overflowing() {
         TemplateError::Parse { .. }
     ));
 }
+
+#[test]
+fn integer_literals_are_not_rounded_through_f64() {
+    let set = Value::object(Object::new());
+
+    // Above 2^53 an `f64` cannot hold every integer: a literal that was parsed
+    // as one would silently become a different number.
+    assert_eq!(
+        Template::parse("{{ 9007199254740993 }}")
+            .unwrap()
+            .render(&set)
+            .unwrap(),
+        "9007199254740993"
+    );
+    assert_eq!(
+        Template::parse("{{ 1700000000000000123 + 1 }}")
+            .unwrap()
+            .render(&set)
+            .unwrap(),
+        "1700000000000000124"
+    );
+
+    // A literal that does not fit in `i64` is reported, not rounded.
+    let error = Template::parse("{{ 99999999999999999999 }}").unwrap_err();
+    assert!(
+        matches!(error, TemplateError::Parse { .. }),
+        "expected a parse error, got {error:?}"
+    );
+
+    // Fractional and exponent literal stay floating point.
+    assert_eq!(
+        Template::parse("{{ 1.5 }}").unwrap().render(&set).unwrap(),
+        "1.5"
+    );
+}
+
+#[test]
+fn division_by_zero_is_reported_the_same_way_for_floats() {
+    let set = Value::object(Object::new());
+
+    for expression in ["{{ 1 / 0 }}", "{{ 0.5 / 0 }}", "{{ 1.5 % 0 }}"] {
+        let error = Template::parse(expression)
+            .unwrap()
+            .render(&set)
+            .unwrap_err();
+        assert!(
+            matches!(error, TemplateError::Type(_)),
+            "expected a type error for {expression}, got {error:?}"
+        );
+    }
+}

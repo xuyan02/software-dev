@@ -12,7 +12,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 IMAGE="${1:-localhost/foundry-shell:1}"
 PROFILE="${PROFILE:-release}"
 ROOT="$(cd ../../../.. && pwd)"
-ARCH=$( if [ "$PROFILE" = "release" ]; then echo release; else echo debug; fi )
+# cargo puts each profile under `target/<dir>`, where the directory is the
+# profile name except for the built-ins: `dev` builds into `debug`, `release`
+# into `release`. Anything else (`dist`, `production`) lands in
+# `target/<profile>`, so "not release means debug" sent `PROFILE=dist` looking
+# for a file the suggested build command creates somewhere else.
+case "$PROFILE" in
+  dev) ARCH=debug ;;
+  release) ARCH=release ;;
+  *) ARCH="$PROFILE" ;;
+esac
 
 if [ ! -x "$ROOT/target/${ARCH}/arche" ]; then
   echo "error: $ROOT/target/${ARCH}/arche is missing" >&2

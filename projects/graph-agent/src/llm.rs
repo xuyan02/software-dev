@@ -213,7 +213,13 @@ impl<N: LlmNode + 'static> Node for LlmNodeAdapter<N> {
         // The node's user prompt is fully rendered from context and input; the
         // previous node's JSON is not appended separately.
         let user_text = fixed_user.trim().to_owned();
-        let fixed_tokens = estimate_tokens(&system) + estimate_tokens(&user_text);
+        // Everything that goes out with every request counts against the budget:
+        // the tool definitions travel with the body (name, description and the
+        // whole `input_schema`), so leaving them out let a large tool set push the
+        // real request over the provider's limit while the budget said there was
+        // room.
+        let fixed_tokens =
+            estimate_tokens(&system) + estimate_tokens(&user_text) + estimate_tool_tokens(&tools);
         let _ = compress_history(&runtime, &model, history_budget, fixed_tokens, 0, ctx).await?;
 
         ctx.history_mut().push(LlmMessage::user(user_text));
@@ -522,7 +528,13 @@ async fn compress_history(
     let older = &ctx.history().messages()[..keep_from];
     let transcript = render_transcript(older);
     let summary = match summarize_history(runtime, model, &transcript).await {
-        Ok(summary) => summary,
+        Ok((summary, usage)) => {
+            // The summary request is a request like any other: leaving its usage
+            // out made the run's token count depend on whether a compression
+            // happened, and compression sessions are the expensive ones.
+            ctx.add_usage(usage);
+            summary
+        }
         Err(_) => format!("[{} earlier messages omitted]", older.len()),
     };
     ctx.history_mut().replace_with_summary(keep_from, summary);
@@ -533,7 +545,7 @@ async fn summarize_history(
     runtime: &LlmRuntime,
     model: &ModelProfileRef,
     transcript: &str,
-) -> Result<String, ModelError> {
+) -> Result<(String, Usage), ModelError> {
     let response = runtime
         .models
         .complete(LlmRequest {
@@ -550,7 +562,7 @@ async fn summarize_history(
             tools: Vec::new(),
         })
         .await?;
-    Ok(response.message.content)
+    Ok((response.message.content, response.usage))
 }
 
 fn estimate_history_tokens(messages: &[LlmMessage]) -> usize {
@@ -587,6 +599,19 @@ fn trailing_tool_batch_start(messages: &[LlmMessage]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Tokens the tool definitions add to every request body: `openai::tool_json`
+/// sends the name, the description and the whole `input_schema`.
+fn estimate_tool_tokens(tools: &[ToolDefinition]) -> usize {
+    tools
+        .iter()
+        .map(|tool| {
+            estimate_tokens(&tool.name)
+                + estimate_tokens(&tool.description)
+                + estimate_tokens(&serde_json::to_string(&tool.input_schema).unwrap_or_default())
+        })
+        .sum()
 }
 
 fn estimate_tokens(text: &str) -> usize {

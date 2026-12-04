@@ -6,11 +6,13 @@ cd "$ROOT"
 
 # Workspaces that are deliberately not members of the root workspace: each one
 # carries `[workspace]` in its own Cargo.toml (see docs/projects.md). Because
-# `--workspace` below never reaches them, their fmt/clippy/test has to be run
-# here explicitly, or their tests would never execute in any gate.
+# `--workspace` below never reaches them, their fmt/clippy/test and their
+# licence/advisory/dependency check has to be run here explicitly, or nothing
+# in any gate would look at them. Every directory listed here must carry a
+# `[workspace]` of its own; a member crate does not belong in this list (the
+# root `--workspace` above already covers it, and `cargo` would climb up to the
+# root workspace and re-run everything).
 STANDALONE=(
-  projects/data-core
-  projects/template-core
   projects/foundry/capsules/android-capsule
   projects/foundry/capsules/browser-capsule
 )
@@ -29,6 +31,10 @@ for dir in "${STANDALONE[@]}"; do
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
+    # Same policy as the root: these crates ship, and their dependency trees
+    # are not part of the root lock file, so `cargo deny check` above never
+    # looks at them.
+    cargo deny check
   )
 done
 

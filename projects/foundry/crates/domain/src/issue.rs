@@ -1,5 +1,5 @@
-use crate::state_machine::StateMachine;
 use crate::Actor;
+use crate::state_machine::StateMachine;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;

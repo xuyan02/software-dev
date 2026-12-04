@@ -255,8 +255,20 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
                 if let Some(root_id) = project.root_task_id {
+                    // Same trap as `ensure_iteration_task`: the default filter leaves `limit`
+                    // unset, which the Postgres adapter binds as `limit 100` over
+                    // `order by created_at` - the *oldest* hundred tasks. The persistent triage
+                    // task of a project with more history than that is invisible, so every
+                    // restart created another one and several triage agents worked the same
+                    // pool. Ask for the triage tasks of this project and take the newest
+                    // unfinished one.
+                    let filter = TaskFilter {
+                        workflow: Some(WorkflowId::new("triage")),
+                        limit: Some(i64::MAX),
+                        ..TaskFilter::default()
+                    };
                     match task_use_cases
-                        .list(project.id, TaskFilter::default(), TaskViewer::system())
+                        .list(project.id, filter, TaskViewer::system())
                         .await
                     {
                         Ok(tasks) => {

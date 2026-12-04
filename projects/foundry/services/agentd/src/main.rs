@@ -1195,7 +1195,16 @@ fn redact_credentials(command: &str) -> String {
                 out.push_str("***@");
                 rest = &after[at + 1..];
             }
-            _ => {
+            // A URL with no credentials: keep it as written and keep looking.
+            // Returning here ended the redaction at the first ordinary URL, so a
+            // command like `git clone https://github.com/o/r && git push
+            // https://x-access-token:<token>@github.com/o/r` was logged with its
+            // token intact.
+            Some(end) => {
+                out.push_str(&after[..end]);
+                rest = &after[end..];
+            }
+            None => {
                 out.push_str(after);
                 return out;
             }
@@ -1278,13 +1287,21 @@ async fn sweep_stale_credentials() {
         .checked_sub(std::time::Duration::from_secs(60 * 60))
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     while let Ok(Some(entry)) = entries.next_entry().await {
-        if !entry.file_name().to_string_lossy().starts_with("foundry-cred-") {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("foundry-cred-")
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata().await else {
             continue;
         };
-        if metadata.modified().map(|time| time > cutoff).unwrap_or(true) {
+        if metadata
+            .modified()
+            .map(|time| time > cutoff)
+            .unwrap_or(true)
+        {
             continue;
         }
         let _ = tokio::fs::remove_file(entry.path()).await;
@@ -1955,6 +1972,29 @@ fn build_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command line is logged, and only the credential parts may differ from
+    /// what the agent typed.
+    #[test]
+    fn a_credential_is_redacted_even_behind_a_plain_url() {
+        assert_eq!(
+            redact_credentials(
+                "git -C /tmp clone https://github.com/o/r && git push https://x-access-token:s3cret@github.com/o/r"
+            ),
+            "git -C /tmp clone https://github.com/o/r && git push https://***@github.com/o/r"
+        );
+        // Several credentialed URLs in one line are all redacted.
+        assert_eq!(
+            redact_credentials("a https://u:1@h/x b https://u:2@h/y c"),
+            "a https://***@h/x b https://***@h/y c"
+        );
+        // Nothing to redact stays as it is.
+        assert_eq!(
+            redact_credentials("git clone https://github.com/o/r /home/project"),
+            "git clone https://github.com/o/r /home/project"
+        );
+        assert_eq!(redact_credentials("no url here"), "no url here");
+    }
 
     #[test]
     fn mechanical_roles_do_not_use_the_llm_runtime() {

@@ -480,7 +480,8 @@ foundry requirement coverage <project>
 2. 现有字段映射：`problem`、`users`、`acceptance`、`non_goals`、`constraints`、`priority`、`risk`、`owner`。
 3. 现有状态机保留；新增门禁先以告警模式运行，再阻塞。
 4. 现有验收场景如果是自由文本，迁移为初始 Scenario；无法结构化的保留为 `legacy` 场景，要求后续补齐。
-5. 现有 `links` 迁移为 `artifact_edges`，标记 `origin=derived`。
+5. 现有 `task_links` 映射为 `artifact_edges`，标记 `origin=derived`（通用 `links` 表已由
+   `migrations/0075_drop_decisions_and_links.sql` 删除，没有可迁移的内容）。
 6. 新老版本并存期间，API 返回统一视图；旧客户端可以继续使用旧字段。
 7. 迁移脚本幂等、可重放，带校验和回滚说明。
 

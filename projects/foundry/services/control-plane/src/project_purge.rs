@@ -200,7 +200,11 @@ impl PurgeCleanup {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            if !metadata.is_file() || metadata.modified().map(|time| time > cutoff).unwrap_or(true)
+            if !metadata.is_file()
+                || metadata
+                    .modified()
+                    .map(|time| time > cutoff)
+                    .unwrap_or(true)
             {
                 continue;
             }

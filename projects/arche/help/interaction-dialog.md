@@ -6,12 +6,17 @@ interaction-dialog
 
   字段：
     --display-name   对话框控件名称，必填；如“确认删除对话框”
-    --position       一句话说明对话框让用户完成什么
+    --position       一句话说明对话框让用户完成什么，必填（`arche check interaction`
+                     要求非空）
     --modal          可选：true 模态（缺省），false 非模态
     --note           特殊状态或边界说明
 
   宿主：
-    InteractionSystem；dialog 是顶层对象，自动进入系统 top_level。
+    InteractionSystem，且该系统必须是 medium = ui：ui 系统的 top_level 只允许 page 与
+    dialog（cli 系统只允许 command 与 mode），在 medium = cli 的系统下建 dialog 会被
+    `arche check interaction` 判为「与 medium 不匹配」。先确认系统：
+    `arche show interaction/system/<system>` 的 medium。
+    dialog 是顶层对象，自动进入系统 top_level。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

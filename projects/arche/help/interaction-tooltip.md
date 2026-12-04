@@ -6,7 +6,7 @@ interaction-tooltip
   字段：
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --anchor     被解释元素的 qname，必填
-    --position   一句话说明提示的内容
+    --position   一句话说明提示的内容，必填（`arche check interaction` 要求非空）
     --note       触发方式、显示时机或边界说明
 
   宿主：

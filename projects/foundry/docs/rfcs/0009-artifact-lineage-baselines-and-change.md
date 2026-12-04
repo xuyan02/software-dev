@@ -615,16 +615,18 @@ foundry change approve <change-request>
 > 但三者都不在仓库里：`work_items` 已由 `migrations/0028_drop_work_items.sql` 删除；`tasks` 建表
 > （`migrations/0006_tasks.sql`）与任务仓储行结构（`crates/adapters/postgres/src/task.rs`）都没有
 > artifact 字段；`artifacts` / `artifact_edges` 只是本文 §9 的提案，`migrations/` 里没有任何迁移创建
-> 它们。现有与血缘相关的结构只有 `links`（`migrations/0001_init.sql`）与 `task_links`
-> （`migrations/0013_task_links.sql`）。因此 §13 阶段 0 的「映射现有对象为 Artifact」与「从现有外键和
-> links 推导边」需要以这些真实结构为起点重新设计，不能假定已有 artifact 行可回填。
+> 它们。现有与血缘相关的结构只有 `task_links`（`migrations/0013_task_links.sql`）：`links`
+> 已由 `migrations/0075_drop_decisions_and_links.sql` 删除。因此 §13 阶段 0 的「映射现有对象为 Artifact」与「从现有外键和
+> `task_links` 推导边」需要以这些真实结构为起点重新设计，不能假定已有 artifact 行可回填。
 
-- 现有 `links` 表保留为兼容视图；新的 `artifact_edges` 成为血缘真相。迁移时把 `links` 转换为边，保留原 id 和备注。
+- 现有关系结构只有 `task_links`（`migrations/0013_task_links.sql`）；`links` 与 `decisions` 已由
+  `migrations/0075_drop_decisions_and_links.sql` 删除，所以没有「把 links 迁移为边」这一步。
+  新的 `artifact_edges`（本文提案）成为血缘真相，初始边只能从现存外键与 `task_links` 推导。
 - 现有 `documents` 表（path、git_revision、status、version）成为 Artifact 的一种类型化投影；文档内容仍在 Git。
 - 现有 `work_items` 和 `tasks` 通过 `artifact_id` 关联；不复制正文到 Artifact。
 - Issue 通过 `derives_from` 或 `satisfies` 连接到 Requirement；Requirement 通过 `implements`/`verifies` 连接到架构、任务和测试。
 - 现有事件日志继续使用；新增 `artifact.created`、`artifact.versioned`、`edge.created`、`baseline.approved`、`change.approved` 等事件类型。
-- 旧数据迁移：先建 Artifact 记录并回填版本；边从现有外键和 links 推导，标记 `origin=derived`；人工确认后再提升信任。
+- 旧数据迁移：先建 Artifact 记录并回填版本；边从现存外键和 `task_links` 推导，标记 `origin=derived`；人工确认后再提升信任。
 
 ## 13. 实施计划
 
@@ -632,7 +634,7 @@ foundry change approve <change-request>
 
 - 建表、迁移脚本、事件类型。
 - 把 Project/Issue/Requirement/Task/Document 映射为 Artifact 和初始版本。
-- `links` 转换为 `artifact_edges` 的兼容迁移。
+- `task_links` 与新 `artifact_edges` 之间的映射（没有可转换的 `links`：它已随 0075 删除）。
 - 出口标准：任意现有对象可查询版本和基本血缘。
 
 ### 阶段 1：版本与基线
@@ -669,7 +671,7 @@ foundry change approve <change-request>
 6. 外部 commit/CI run 只存引用；引用失效时标记无效，不静默使用。
 7. 未记录配置/模型/提示词版本的证据降低信任等级，并在门禁中可见。
 8. 跨项目血缘写入被拒绝；查询按项目隔离。
-9. 迁移后旧 `links` 数据可查询，原备注和关系保留。
+9. 迁移后 `task_links` 里的关系可映射为边，原备注保留。
 10. 全局搜索能按产物类型、状态、负责人、标签和版本过滤。
 
 ## 15. 风险与待决问题
@@ -679,7 +681,7 @@ foundry change approve <change-request>
 | 图规模 | 递归查询在大量边时变慢 | 先限制深度和关系；必要时物化视图或专用图存储 |
 | 推断边噪音 | 辅助系统建议过多，人工确认成本高 | 只建议高置信度；批量确认；门禁不接受未确认边 |
 | 版本爆炸 | 每次小改动都建版本 | 按语义版本或批准点建版本；草稿和临时产物不建正式版本 |
-| 迁移复杂 | 旧 links、documents、work_items 映射 | 分步迁移、兼容视图、回滚脚本 |
+| 迁移复杂 | `task_links`、`documents`、`work_items` 的映射 | 分步迁移、兼容视图、回滚脚本 |
 | 基线粒度 | 需求/架构/发布基线 scope 不同 | 明确 scope；跨 scope 引用用边表达，不混入基线 |
 | 外部引用失效 | commit 被 force-push、镜像被删除 | 标记无效并降级；关键证据要求不可变引用 |
 | 配置引用缺失 | 模型/提示词版本未记录 | 默认降级；关键门禁强制要求 |

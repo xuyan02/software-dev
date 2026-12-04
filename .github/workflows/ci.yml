@@ -33,15 +33,14 @@ jobs:
         run: cargo deny check
 
   # Workspaces that are not members of the root workspace (they carry their own
-  # `[workspace]`); `--workspace` above never reaches them.
+  # `[workspace]`); `--workspace` above never reaches them. Only repositories
+  # whose Cargo.toml has a `[workspace]` belong here.
   standalone:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         workspace:
-          - projects/data-core
-          - projects/template-core
           - projects/foundry/capsules/android-capsule
           - projects/foundry/capsules/browser-capsule
     steps:
@@ -61,6 +60,12 @@ jobs:
         working-directory: ${{ matrix.workspace }}
       - name: Test
         run: cargo test --workspace
+        working-directory: ${{ matrix.workspace }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Policy
+        run: cargo deny check
         working-directory: ${{ matrix.workspace }}
 
   # The workflow editor is a real deliverable (its dist/ is copied into the

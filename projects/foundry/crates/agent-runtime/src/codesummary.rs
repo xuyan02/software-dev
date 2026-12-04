@@ -1153,7 +1153,9 @@ impl Node for VerifyNode {
                 })?;
         }
         let group_mode = ctx.var::<Vec<String>>("group_files").is_ok();
-        Ok(json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": has_staged && group_mode}))
+        Ok(
+            json!({"next":"done", "commit": commit, "staged": has_staged, "submitted": has_staged && group_mode}),
+        )
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {

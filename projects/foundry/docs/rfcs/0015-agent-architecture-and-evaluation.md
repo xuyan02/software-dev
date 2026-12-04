@@ -27,12 +27,19 @@
 - 成本：`Pricing`、`Usage::cost_usd`、`RunResult.cost_usd`。
 - 评测：`EvaluationCase`、`EvaluationReport`、`evaluate_case`、`evaluate_suite`。
 - 人类交互：`HumanInteraction`、`human.ask`（保留）；统一 Issue 讨论：`task.links.list`、`issue.get`、`issue.comment`。
-- 暂停/恢复：`RunOutcome::WaitingForIssueComment`、`AgentCheckpoint`、`AgentRuntime::resume`。
+- 暂停/恢复：**未实现**。`crates/agent-runtime/src/error.rs` 只有 `RunError::Graph`，没有
+  `RunOutcome`；`AgentRuntime` 没有 `resume`；仓库里也没有 checkpoint 类型。
 - Agent 进程：`services/agentd` 每个 Agent 一个常驻进程，只领取分配到该定义的 Run；控制平面 supervisor 启动/停止/重启并记录进程状态。`/agents` 管理定义、绑定和进程。
-- 事件驱动恢复：agentd 消费 `IssueCommented` 事件；只有人类评论会把等待中的 Run 重新置为 queued。
+- 事件驱动恢复：**已改为「通知 + 扫描」**：`agent_runs`/`agent_steps` 已由
+  `migrations/0027_drop_agent_runs.sql` 删除，agentd 用 `listen_foundry_changes` /
+  `listen_task_changes` 收到 `NOTIFY` 后扫描「自己是 active actor 的任务」并执行，没有 Run 队列，
+  也没有「重新置为 queued」这一步。
 - `services/worker` 已弃用。
-- 澄清 Issue 由 `goal_clarification` 的 `task.created` action 创建；`clarifier` 声明为 agent 角色，任务池调度器为未绑定的 agent 角色创建 AgentRun。
-- ProjectBrief 工具：`project.brief.get/get_draft/save_draft/submit`。
+- 澄清 Issue 由 `goal_clarification` 的 `task.created` action 创建；`clarifier` 声明为 agent 角色，
+  分派器为未绑定的 agent 角色创建 **AgentDefinition 并 `task_start`**（不是 AgentRun）。
+- 项目工具：只有一个 `project` 工具（action：`get` / `members` / `quality_get` / `quality_set`）；
+  `project.brief.*` 不存在，ProjectBrief 聚合已由 RFC 0020 取消（项目文档改由设计空间的
+  `project/document` 对象承载）。
 - CLI：`foundry-agent demo|run|clarify`。
 
 尚未实现：AgentDefinition/版本/绑定、评测晋升、Docker/VM 沙箱、策略/审批/证据、HTTP MCP transport、上下文 token 预算、多 Agent。

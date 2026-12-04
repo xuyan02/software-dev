@@ -59,12 +59,20 @@
 共享/文档对象：
 
   interaction                            InteractionRoot
-    interaction/system/<name>            InteractionSystem
-    interaction/system/<system>/page/<name>        InteractionPage
-    interaction/system/<system>/<container>/<name> 其余交互元素（panel / dialog /
-                                        menu / notification / tooltip / command / mode …）
-    interaction/system                                        .../element/<name>
-                                         交互元素下的子元素
+    interaction/system/<root>            InteractionSystemRoot
+    interaction/system/<system>          InteractionSystem
+      interaction/system/<system>/page/<name>        InteractionPage
+      interaction/system/<system>/dialog/<name>      InteractionDialog
+      interaction/system/<system>/command/<name>     InteractionCommand
+      interaction/system/<system>/mode/<name>        InteractionMode
+    # 嵌套容器接在宿主后面，宿主必须是 page / panel / dialog；下面以 page 为例：
+    interaction/system/<system>/page/<page>/panel/<name>          InteractionPanel
+    interaction/system/<system>/page/<page>/dialog/<name>         InteractionDialog
+    interaction/system/<system>/page/<page>/menu/<name>           InteractionMenu
+    interaction/system/<system>/page/<page>/notification/<name>   InteractionNotification
+    interaction/system/<system>/page/<page>/tooltip/<name>        InteractionTooltip
+    # 交互元素下的子元素，宿主可以是 page/panel/dialog/menu/notification/tooltip：
+    interaction/system/<system>/page/<page>/element/<name>        InteractionElement
     interaction/flow                     InteractionFlowRoot
     interaction/flow/<dir>               InteractionFlowDirectory
     interaction/flow/<name>              InteractionFlow

@@ -1241,9 +1241,9 @@ Issue / 来源
 - 现有 Workflow 的“AST 真相 + 草案 revision + 冲突不自动合并”模式可直接复用。
 - 交互设计和 UI 设计并入同一需求文档，不另建文档；阶段评审和版本链复用同一套机制。
 - 外部设计工具（Figma、设计系统、原型、资源）作为 `DesignRef` 接入；Foundry 不复制像素数据。
-- 追溯使用现有的 `links`（`migrations/0001_init.sql`）与 `task_links`
-  （`migrations/0013_task_links.sql`）；`artifact_edges` 从未被创建（见 RFC 0009 §12 的现状对照），
-  不能作为追溯来源。
+- 追溯使用现有的 `task_links`（`migrations/0013_task_links.sql`）：通用 `links` 表已由
+  `migrations/0075_drop_decisions_and_links.sql` 删除，`artifact_edges` 也从未被创建
+  （见 RFC 0009 §12 的现状对照），两者都不能作为追溯来源。
 - 现有权限模型扩展为文档编辑/评审/批准。
 - 迁移策略：先只读导入现有 Requirement；人工确认后再切换为文档模型；旧数据保留。
 

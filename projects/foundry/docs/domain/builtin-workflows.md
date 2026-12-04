@@ -4,7 +4,11 @@
 
 RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响应和项目退役；下表后半部分是尚未实现的计划项，落地时必须按“新增流程”更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和本文档。
 
-内置流程由平台随应用发布：启动时如果代码中的内置定义与数据库 v1 不一致，会以代码定义更新 v1（`crates/adapters/postgres/src/workflow.rs` 的 `seed_builtin_workflows` 打印一条 `builtin workflow v1 changed; updating it from the embedded definition` 后执行 `update workflow_versions set body = $2 where workflow_id = $1 and version = 1`），不会因为它不一致而拒绝启动。用户发布的流程版本仍然不可变；旧 Task 固定原版本继续运行。
+内置流程由平台随应用发布，但**已发布的版本不可变**：启动时 `seed_builtin_workflows`
+（`crates/adapters/postgres/src/workflow.rs`）只在 v1 不存在时插入它；如果代码中的内置定义
+与已发布的 v1 不同，就把改动后的定义发布成 `max(version)+1` 的新版本（打一条
+`builtin workflow changed; publishing it as a new version`），v1 保持原样。pin 到 v1 的
+存量任务继续按旧 AST 运行，新任务使用最新可见版本；内置定义与数据库不一致不会拒绝启动。
 
 `DISABLED_WORKFLOWS`（`builtin.rs`）中的流程仍保留在目录里，以便已存在的任务能解析自己 pin 的版本，但它们不出现在流程列表里、也不接受新建任务；下表中标为「已停用」。
 
@@ -253,19 +257,24 @@ design (designer)
 ## 修改内置流程
 
 - **发布新版本**：平台管理员在「流程」页创建平台流程或编辑已有平台流程，发布后项目创建和新的子 Task 使用新版本；已有 Task 不受影响。
-- **改内置定义会发生什么**：启动时 `seed_builtin_workflows` 会把 `workflow_versions` 中 v1 的 body 就地覆盖成嵌入 JSON（打一条 `builtin workflow v1 changed; updating it from the embedded definition` 警告），不拒绝启动。因此直接改 `crates/domain/src/task/definitions/*.json` 会改写线上已发布的 v1：同一次运行期内 `PostgresWorkflowCatalog::pinned` 缓存的旧 AST 与新 v1 会并存，重启后所有 pin 到 v1 的任务按新定义执行。需要保留历史语义时应发布新版本并在发版说明里写明 v1 被改写。
+- **改内置定义会发生什么**：`seed_builtin_workflows` 发现嵌入的定义与最新已发布版本的 body 不同时，**发布一个新版本**（`max(version)+1`），已发布的旧版本（含 v1）原样保留，`PostgresWorkflowCatalog::pinned` 对旧版本的缓存因此仍然有效。所以直接改 `crates/domain/src/task/definitions/*.json` 不会改写线上已有的任何版本：pin 到旧版本的任务继续跑旧 AST，新建任务拿到新版本。需要让存量任务换语义时，必须显式迁移它们的 pin。
 - **会拒绝启动的两种情况**：内置 id 已被账户定义占用，以及已有 Task pin 的 `(workflow, version)` 找不到已发布版本。二者都与 body 是否变化无关；出现时按错误信息处理对应数据（解除占用，或发布缺失版本 / 修正任务的 pin）。
 - 新增内置流程需要同时更新 `definitions/`、`builtin.rs` 的 `SOURCES` 和文档；`builtin_workflows()` 在启动与测试里断言内置目录校验无 error。
 
 ## Issue 分诊与变更闭环
 
-Issue 是问题的唯一记录；Issue 创建后自动生成 `issue_triage` 任务。分诊智能体读取 Issue、代码和设计证据，判断是代码缺陷、设计缺陷、需求缺陷、测试缺陷、重复、不是问题或需要补充信息。
+Issue 是问题的唯一记录。创建议题只写 Issue 本身（`IssueService::create` 只发
+`IssueCreated` 事件），不创建任何 Task；分诊是一个独立入口：`POST /api/v1/issues/{id}/triage`
+（取活用 `GET /api/v1/issues/triage-batch`），由每个项目在启动时确保的那条常驻
+`triage` 任务（`services/control-plane/src/main.rs` 为一个项目里没有未完成 `triage` 任务时创建它）从池里领取
+pooled Issue。`issue_triage` 是已停用的流程，只在历史任务上存在。分诊智能体读取 Issue、
+代码和设计证据，判断是代码缺陷、设计缺陷、需求缺陷、测试缺陷、重复、不是问题或需要补充信息。
 
 - 纯代码问题：创建 `code_develop` 任务，input 包含 `issue_id`、`code_branch` 和 `fix_plan`；
 - 设计问题：按顺序创建 `design_change` 和依赖它的 `code_develop`；
 - 不需要修改：写分诊报告，建议拒绝或补充信息，由人类处置。
 
-`design_change` 经过 `analysis → design → design_review`，设计修改直接提交到设计空间 `main` 分支。`code_develop` 经过 `develop → test → merge_request → review_l2..l5 → human_review → merge → finalize → cleanup`，代码在 `code/<issue-id>` 分支开发，Git MR 评审和测试通过后合入目标分支，并把 Issue 推进到 `resolved`。
+`design_change` 经过 `analysis → design → design_review`，设计修改直接提交到设计空间 `main` 分支。`code_develop` 经过 `develop → test → merge_request → review_l2..l5 → human_review → merge → finalize → cleanup`，代码在 `code/<task-id>` 分支开发（分支名由 `code/` 前缀加 task id 拼出，一个 Issue 可能对应多个任务），Git MR 评审和测试通过后合入目标分支，并把 Issue 推进到 `resolved`。
 
 ## 代码检查任务
 
@@ -279,7 +288,7 @@ Issue 是问题的唯一记录；Issue 创建后自动生成 `issue_triage` 任�
 | `consistency_inspection` | `consistency_inspector` | 代码与设计空间的一致性 |
 | `design_inspection` | `design_inspector` | 设计文档、系统/模块边界、接口、依赖 |
 
-检查智能体不修改代码或设计；发现问题通过 `issue_create` 上报。Issue 创建后自动进入 `issue_triage`，由分诊智能体决定生成设计或开发任务。
+检查智能体不修改代码或设计；发现问题通过 `issue_create` 上报。Issues 进入项目池，由常驻的 `triage` 任务领取并分诊（`issue_triage` 流程已停用），再由分诊智能体决定生成设计或开发任务。
 
 ## 软件开发根流程
 

@@ -38,8 +38,9 @@ Open ──► Pooled ──► InProgress ──► Resolved ──► Closed
   离开 `Pooled` 时 pool 必须为空（数据库约束，见 `migrations/0062_issue_pools.sql`）。
 - Bug 在创建时必须提供 `severity`。
 - 分诊是独立一步，不在创建时完成：`IssueTriage`（`root_cause` / `decision` 必填）通过
-  `POST /api/v1/issues/{id}/triage` 或 `issue_triage` / `triage` 工作流写入；创建时可以带 `pool`
-  直接进入 `Pooled`，否则停在 `Open` 等分诊。
+  `POST /api/v1/issues/{id}/triage`（取活用 `GET /api/v1/issues/triage-batch`）写入，由项目里
+  常驻的 `triage` 工作流执行；`issue_triage` 流程已停用（`DISABLED_WORKFLOWS`），只为历史任务
+  保留 pinned 版本。创建时可以带 `pool` 直接进入 `Pooled`，否则停在 `Open` 等分诊。
 
 ## Task
 
@@ -93,14 +94,12 @@ stage 名，不是任务状态。
 | Active | Deprecated |
 | Deprecated | — |
 
-## Decision
+## Decision（设计目标，未实现）
 
-| From | To |
-|---|---|
-| Open | Decided, Superseded |
-| Decided | Reopened, Superseded |
-| Reopened | Decided, Superseded |
-| Superseded | — |
+`decisions` 表与 Decision 聚合已由 `migrations/0075_drop_decisions_and_links.sql` 删除
+（它从来没有仓储、用例、路由或事件生产者），`crates/domain/src/lib.rs` 里也没有
+`decision` 模块。下面这张表是 RFC 0008/0009 的设计目标，不是现行约束；决策结论目前写进
+议题处置、任务结果或设计文档，理由与证据用评论记录。
 
 ## Account
 
