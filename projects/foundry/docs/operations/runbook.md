@@ -496,18 +496,12 @@ export DATABASE_URL=postgres://foundry:foundry@localhost:5432/foundry
 - 任何 Task 的 `(workflow, workflow_version)` 没有对应已发布版本 → 拒绝启动。
 - `projects.root_task_id` 为空、或项目下不只有一个无父 Task 时不会自动修改，只打印警告；需要人工确认后设置。
 
-**不会**拒绝启动、但会写入新版本的情况：`seed_builtin_workflows` 先确认 v1 是否存在，然后把嵌入定义
-与**最新已发布版本**比较（`crates/adapters/postgres/src/workflow.rs:196-245`；v1 不可变，和它比较会让
-每次启动都以为有变化）。两者不同时不再改写 v1，而是发布一个新版本：
+发布/升级语义（比较对象、为什么不改写已发布版本、`DISABLED_WORKFLOWS` 的行为、内置流程与停用清单的数量）
+以 `docs/domain/builtin-workflows.md` 的「修改内置流程」一节为准；本节只列运维步骤与要核对的日志，
+不再重复那份描述。
 
-```text
-builtin workflow changed; publishing it as a new version
-insert ... select $1, coalesce(max(version), 0) + 1, $2
-```
-
-所以升级二进制不会覆盖任何已发布版本：pin 到旧版本（含 v1）的存量任务继续跑旧 AST，只有新任务用
-新版本。`DISABLED_WORKFLOWS` 里的 11 个流程仍播种，但不出现在列表中、也不接受从外部新建任务（工作流
-内部阶段创建的子任务不受这条限制）。
+运维只需要记住一条结论：升级二进制不会覆盖任何已发布版本，pin 到旧版本的存量任务继续跑旧 AST，
+只有新任务用新版本。
 
 升级步骤：
 
@@ -516,8 +510,8 @@ insert ... select $1, coalesce(max(version), 0) + 1, $2
 3. 启动并检查日志：除缺少唯一根 Task 的警告外，不应出现版本固定或外键相关错误；出现时按下面的故障处理。
    如果某个内置定义被改动过，日志里会出现 `builtin workflow changed; publishing it as a new version`
    ——先确认这是本次发版预期的改动，再继续（它意味着库里多了一个版本，旧任务仍跑旧版本）。
-4. 打开 `/workflows` 确认平台流程存在且可进入编辑器（可见数量 = `SOURCES` 总数减去 `DISABLED_WORKFLOWS`
-   中的 11 个；当前是 50 − 11 = 39）。
+4. 打开 `/workflows` 确认平台流程存在且可进入编辑器（可见数量 = `SOURCES` 总数减去
+   `DISABLED_WORKFLOWS` 的个数，当前清单见 `docs/domain/builtin-workflows.md`）。
 
 故障处理：
 

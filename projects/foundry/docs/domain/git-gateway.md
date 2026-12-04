@@ -67,8 +67,29 @@ Git MR 批准后，`POST /api/v1/projects/{project}/git-merge-requests/{mr}/merg
 
 ## 当前限制
 
-- `refs/for/*` 保留在 bare repository 中，后续需要定期清理；
+- `refs/for/*` 在成功推送后保留在 bare repository 中，合并/关闭不会删除它（见下一节）；
 - 大 pack 目前先缓冲到内存，受 256 MB 限制。
+
+## `refs/for/*` 的生命周期与清理
+
+网关只在**失败**路径删除 ref：`fetch_target` 失败、目标分支不存在、MR 创建失败（`git_gateway.rs`
+的 `delete_ref`，并同时删掉 spool）。成功推送、以及之后的批准/合并/关闭都不删，因此每个开发轮次都会在
+bare repository 里留下一个 `refs/for/<target>` 及其独占的对象，`git gc` 在 ref 存在时无法回收这些对象。
+
+删除是安全的判据只有一条：这条 ref 对应的 Git MR 已不再是 `open`（合并、关闭或已删除）。按这个判据可以
+用手工步骤清理，例如对每个项目仓库执行：
+
+```bash
+# 列出仍存在的 ref 及其 tip
+git -C <gateway-root>/<project-id>.git for-each-ref --format='%(refname) %(objectname)' refs/for
+
+# 仅删除对应 MR 已不再是 open 的那些（用 platform API 确认状态：GET /api/v1/projects/{p}/git-merge-requests）
+git -C <gateway-root>/<project-id>.git update-ref -d refs/for/<target>
+git -C <gateway-root>/<project-id>.git gc --prune=now --quiet
+```
+
+不要在 MR 仍是 `open` 时删除它的 ref：评审与合入都以它为 head。自动化清理的落点是「MR 状态变为非 open
+时删除对应 ref」，目前没有实现，运维按上面的步骤处理即可。
 
 网关会在创建 MR 前尽力从项目 `git_repository` fetch 目标分支，并用
 `git diff base head` 自动写入 MR diff。上游不可访问时 base 退化为 head，

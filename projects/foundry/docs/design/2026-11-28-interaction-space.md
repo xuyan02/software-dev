@@ -5,6 +5,19 @@
 - 整理版本：`2026-11-28-interaction-space-v1.md`
 - 参与：用户 + Claude
 
+> **本文件是讨论记录，不是现行模型。** 它按时间追加，多组数字与形态在正文里互相否定，读它的人无法
+> 从任何一段确认当前设计。现行答案以这三个地方为准：
+>
+> | 主题 | 现行答案 | 权威位置 |
+> | --- | --- | --- |
+> | 对象清单与总数 | `ObjectKind` 的变体（当前 49 种，其中交互 7 种、项目 2 种） | `projects/arche/docs/design.md` §4、`ObjectKind` |
+> | element kind | `InteractionElementKind::ALL`（当前 37 种：29 基本元素 + 6 容器 + command / mode），page / panel / dialog / menu / notification / tooltip 都是 element kind | `docs/design.md` §4.6、`arche help interaction` |
+> | Flow | 独立的 `InteractionFlow` 对象（`interaction/system/<system>/flow/<name>`），内容在它的 `description`；`InteractionFlowRoot` 只作为入口容器 | `docs/design.md` §4.6 |
+> | System 入口 | 单个 `entry: SymbolHash`，可指向任意交互对象；没有 `entries` / `entry_points` 列表 | `docs/design.md` §6.3 |
+> | InteractionElement 字段 | `common` + 按 kind 拆分的 `data`，没有 `properties` | `2026-11-28-interaction-space-v1.md` §11 |
+>
+> 下面各节的数字、旧字段形状与「取代」关系保留为历史；需要引用时请引用上表指向的位置。
+
 ## 背景
 
 现有 Arche 把 `RequirementInteraction` 放在功能下面，只有 `description` 和 `ui` 两个字段。它的定义是“功能内部的一次操作、观察、展示或提示”，但实际使用时既像 UI 步骤，又带 HTML，又没有和故事建立追溯，导致：

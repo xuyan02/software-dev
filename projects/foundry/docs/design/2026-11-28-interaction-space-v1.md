@@ -257,6 +257,11 @@ pub struct InteractionTooltip {
 
 ### 6.1 公共字段
 
+> **§6.1 / §6.3 / §6.5 的 `properties` 模型已被 §11「每个 Element kind 一个独立 Rust 类型」取代。**
+> 两节不能同时实现：定稿是 `common: InteractionElementCommon` + `data: InteractionElementData`，
+> 按 kind 拆分到具体 data 结构体、不再有 `properties`，解析/写入也不再校验「properties 的键与
+> schema 一致」。实现按 §11 走；本节与 §6.5 保留为迁移前的设计记录。
+
 ```rust
 pub struct InteractionElement {
     qname,
