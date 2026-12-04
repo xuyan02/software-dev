@@ -29,7 +29,7 @@ use foundry_agent_runtime::{
 use foundry_domain::{AgentDefinition, CapsuleProfile};
 use graph_agent::{
     LlmMessage, LlmParams, LlmRequest, ModelGateway, ModelProfileRef, OpenAiCompatibleConfig,
-    OpenAiCompatibleModel,
+    OpenAiCompatibleModel, ProviderProfile,
 };
 use linux_capsule::{Input as CapsuleInput, LinuxCapsule};
 
@@ -141,11 +141,19 @@ async fn main() -> anyhow::Result<()> {
     if !definition.enabled {
         anyhow::bail!("agent definition {} is disabled", definition.name);
     }
-    let model = Arc::new(OpenAiCompatibleModel::new(OpenAiCompatibleConfig::new(
+    // Which vendor extensions the endpoint speaks is decided here, where the
+    // agent's model configuration is read, and carried in the config: the wire
+    // layer does not guess it from the URL or the model name.
+    let model_config = OpenAiCompatibleConfig::new(
         definition.model_base_url.clone(),
         config.api_key.clone(),
         definition.model_name.clone(),
-    ))?);
+    )
+    .with_provider(ProviderProfile::for_endpoint(
+        &definition.model_base_url,
+        &definition.model_name,
+    ));
+    let model = Arc::new(OpenAiCompatibleModel::new(model_config)?);
     let _ = store.agent_process_idle(config.agent_id).await;
 
     let heartbeat_store = Arc::clone(&store);

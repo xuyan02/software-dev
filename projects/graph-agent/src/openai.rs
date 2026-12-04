@@ -32,6 +32,45 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 30;
 /// arriving, and the retry budget above is what bounds the whole call.
 const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
 
+/// Which vendor extensions the endpoint speaks on top of the shared
+/// chat-completions format.
+///
+/// The wire format is common to OpenAI, DeepSeek, Ollama and vLLM, but a few
+/// request fields are not (`thinking`, `reasoning_effort`) and DeepSeek answers
+/// with `reasoning_content`. That is a property of the deployment, so it is
+/// stated in the configuration and read per request; it is not inferred from the
+/// spelling of `base_url` or the model name at request time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProviderProfile {
+    /// Only the documented OpenAI fields.
+    #[default]
+    OpenAi,
+    /// DeepSeek's extensions on top of the OpenAI format.
+    DeepSeek,
+}
+
+impl ProviderProfile {
+    /// The profile an endpoint with this URL and model speaks.
+    ///
+    /// This is the only place the spelling is interpreted: the process that reads
+    /// the agent's model configuration calls it once and stores the answer in
+    /// [`OpenAiCompatibleConfig::provider`], so a gateway whose path happens to
+    /// contain `deepseek` cannot change the request shape on its own.
+    pub fn for_endpoint(base_url: &str, model: &str) -> Self {
+        let base_url = base_url.to_ascii_lowercase();
+        let model = model.to_ascii_lowercase();
+        let deepseek = base_url.contains("deepseek")
+            || model.starts_with("deepseek")
+            || model == "deepseek-chat"
+            || model == "deepseek-reasoner";
+        if deepseek {
+            ProviderProfile::DeepSeek
+        } else {
+            ProviderProfile::OpenAi
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleConfig {
     pub base_url: String,
@@ -41,7 +80,14 @@ pub struct OpenAiCompatibleConfig {
     pub context_window: Option<usize>,
     pub timeout: Duration,
     pub max_retries: u32,
-    /// Enable provider-native reasoning for DeepSeek-compatible endpoints.
+    /// Which vendor extensions this endpoint speaks.
+    pub provider: ProviderProfile,
+    /// Ask the endpoint for a JSON object reply.
+    ///
+    /// Every graph node parses the final message as JSON, so the request states it
+    /// for every provider instead of only for the one branch that used to set it.
+    pub json_output: bool,
+    /// Enable provider-native reasoning for [`ProviderProfile::DeepSeek`].
     pub thinking: bool,
     /// DeepSeek reasoning effort: "low", "high" or "max".
     pub reasoning_effort: Option<String>,
@@ -62,6 +108,8 @@ impl OpenAiCompatibleConfig {
             context_window,
             timeout: Duration::from_secs(120),
             max_retries: 3,
+            provider: ProviderProfile::OpenAi,
+            json_output: true,
             thinking: true,
             reasoning_effort: Some("high".to_string()),
         }
@@ -70,6 +118,20 @@ impl OpenAiCompatibleConfig {
     /// Override the inferred context window for a model.
     pub fn with_context_window(mut self, context_window: usize) -> Self {
         self.context_window = Some(context_window);
+        self
+    }
+
+    /// State which vendor extensions the endpoint speaks
+    /// ([`ProviderProfile::for_endpoint`] answers that for a known deployment).
+    pub fn with_provider(mut self, provider: ProviderProfile) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Turn the JSON-object reply requirement on or off for an endpoint that
+    /// cannot take `response_format`.
+    pub fn with_json_output(mut self, json_output: bool) -> Self {
+        self.json_output = json_output;
         self
     }
 }
@@ -289,11 +351,13 @@ fn request_body(config: &OpenAiCompatibleConfig, request: &LlmRequest) -> Value 
     if let Some(max_tokens) = request.params.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if is_deepseek(&config.base_url, model) {
+    if config.json_output {
+        body["response_format"] = json!({ "type": "json_object" });
+    }
+    if config.provider == ProviderProfile::DeepSeek {
         body["thinking"] = json!({
             "type": if config.thinking { "enabled" } else { "disabled" }
         });
-        body["response_format"] = json!({ "type": "json_object" });
         if config.thinking
             && let Some(effort) = &config.reasoning_effort
         {
@@ -301,18 +365,6 @@ fn request_body(config: &OpenAiCompatibleConfig, request: &LlmRequest) -> Value 
         }
     }
     body
-}
-
-fn is_deepseek(base_url: &str, model: &str) -> bool {
-    let base_url = base_url.to_ascii_lowercase();
-    if base_url.contains("deepseek") {
-        return true;
-    }
-    let model = model.to_ascii_lowercase();
-    model == "deepseek-chat"
-        || model == "deepseek-reasoner"
-        || model == "deepseek-flash"
-        || model.starts_with("deepseek-v")
 }
 
 fn message_json(message: &LlmMessage) -> Value {
@@ -771,7 +823,9 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["tools"][0]["function"]["name"], "echo");
         assert!(body.get("thinking").is_none());
-        assert!(body.get("response_format").is_none());
+        // The JSON-object reply requirement is the node contract, so it is stated
+        // for every profile; `thinking` stays DeepSeek's.
+        assert_eq!(body["response_format"]["type"], "json_object");
     }
 
     #[tokio::test]
@@ -835,12 +889,12 @@ mod tests {
             "choices": [{ "message": { "role": "assistant", "content": "done" } }]
         }))
         .await;
-        let model = OpenAiCompatibleModel::new(OpenAiCompatibleConfig::new(
-            base_url,
-            "test-key",
-            "deepseek-chat",
-        ))
-        .unwrap();
+        // The endpoint's spelling says nothing here: the profile is stated in the
+        // configuration, which is what the composition root does for a deployment
+        // that really is DeepSeek.
+        let config = OpenAiCompatibleConfig::new(base_url, "test-key", "deepseek-chat")
+            .with_provider(ProviderProfile::DeepSeek);
+        let model = OpenAiCompatibleModel::new(config).unwrap();
         let mut request = request();
         request.model = ModelProfileRef::new("deepseek-chat");
         model.complete(request).await.unwrap();
@@ -849,6 +903,42 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["response_format"]["type"], "json_object");
         assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn openai_profile_sends_no_vendor_fields() {
+        let (base_url, captured) = mock_server(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "done" } }]
+        }))
+        .await;
+        // A model that is called `deepseek-*` is not a DeepSeek endpoint by
+        // itself: the request shape follows the configured profile, not the model
+        // or the URL spelling.
+        let config = OpenAiCompatibleConfig::new(base_url, "test-key", "deepseek-chat");
+        let model = OpenAiCompatibleModel::new(config).unwrap();
+        let mut request = request();
+        request.model = ModelProfileRef::new("deepseek-chat");
+        model.complete(request).await.unwrap();
+
+        let body = captured.lock().unwrap().first().cloned().unwrap();
+        assert_eq!(body["thinking"], serde_json::Value::Null);
+        assert_eq!(body["reasoning_effort"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn names_the_profile_of_a_known_endpoint() {
+        assert_eq!(
+            ProviderProfile::for_endpoint("https://api.deepseek.com/v1", "deepseek-chat"),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_endpoint("http://localhost:11434/v1", "qwen2.5-coder"),
+            ProviderProfile::OpenAi
+        );
+        assert_eq!(
+            ProviderProfile::for_endpoint("https://api.openai.com/v1", "gpt-4o"),
+            ProviderProfile::OpenAi
+        );
     }
 
     #[tokio::test]

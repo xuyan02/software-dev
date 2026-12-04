@@ -51,7 +51,9 @@ pub use llm::{
 };
 pub use message::{LlmImage, LlmMessage, LlmRole, LlmToolCall, Usage};
 pub use node::{Node, NodeError};
-pub use openai::{OpenAiCompatibleConfig, OpenAiCompatibleModel, context_window_for_model};
+pub use openai::{
+    OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile, context_window_for_model,
+};
 pub use scripted::{MAX_RECORDED_REQUESTS, ScriptedModel};
 pub use template::{PromptTemplate, TemplateError};
 pub use tool::{
