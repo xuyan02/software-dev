@@ -5,6 +5,7 @@
 //! binary on PATH and stops with `error: no such command: xtask`. `cargo
 //! run -p xtask -- <command>` always works as well.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -34,13 +35,23 @@ fn main() {
     }
 }
 
-/// Run one repository script with the repository root as its working directory.
-fn run_script(relative: &str) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// The workspace every task runs in.
+///
+/// `cargo` resolves the workspace from its working directory, so running `fmt`/`lint`/`test`
+/// wherever the caller happens to stand made `cargo xtask test` run only a nested workspace
+/// (for example a capsule that declares its own `[workspace]`) while `cargo xtask check`
+/// covered the whole repository. Both now start from this one root.
+fn repository_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
         .expect("xtask lives at projects/<project>/xtask")
-        .to_path_buf();
+        .to_path_buf()
+}
+
+/// Run one repository script with the repository root as its working directory.
+fn run_script(relative: &str) {
+    let root = repository_root();
     let path = root.join(relative);
     println!("> {}", path.display());
     let status = Command::new("bash")
@@ -57,9 +68,11 @@ fn run_script(relative: &str) {
 }
 
 fn run(args: &[&str]) {
-    println!("> cargo {}", args.join(" "));
+    let root = repository_root();
+    println!("> cargo {} (in {})", args.join(" "), root.display());
     let status = Command::new("cargo")
         .args(args)
+        .current_dir(&root)
         .status()
         .unwrap_or_else(|error| {
             eprintln!("failed to run cargo: {error}");

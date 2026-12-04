@@ -460,43 +460,52 @@ impl AgentLogFiles {
         self.dir.join(format!("{agent_id}.log"))
     }
 
+    /// The file `rotate_if_larger` moved the previous process's output to.
+    pub fn rotated_path(&self, agent_id: &str) -> PathBuf {
+        self.path(agent_id).with_extension("log.1")
+    }
+
     pub fn ensure_dir(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)
     }
 
     /// Cheap change detector for the log viewer: size and mtime.
+    ///
+    /// The rotated file is part of what the viewer shows (`tail` reads it), so a rotation has
+    /// to move the fingerprint: without it the page kept the previous body and only the new
+    /// process's first lines ever appeared.
     pub fn fingerprint(&self, agent_id: &str) -> std::io::Result<String> {
-        match std::fs::metadata(self.path(agent_id)) {
-            Ok(metadata) => {
-                let modified = metadata
-                    .modified()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                Ok(format!("{}:{}", metadata.len(), modified.as_nanos()))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("none".to_string()),
-            Err(error) => Err(error),
-        }
+        let current = describe(&self.path(agent_id))?;
+        let rotated = describe(&self.rotated_path(agent_id))?;
+        Ok(format!("{current}|{rotated}"))
     }
 
     /// Read at most `max_bytes` from the end of the log. A partial first line
     /// is dropped so the viewer starts on a line boundary.
+    ///
+    /// `rotate_if_larger` keeps the previous process's output as `<id>.log.1`, and that file is
+    /// where the reason a process stopped is written - a crash and its restart is exactly when
+    /// the viewer is opened. Reading only `<id>.log` showed the few lines the new process had
+    /// written so far, and the next rotation renamed over the file that nobody had read. The
+    /// newest `max_bytes` are taken across both files, so what the page shows is one continuous
+    /// history rather than one process's lifetime.
     pub fn tail(&self, agent_id: &str, max_bytes: u64) -> std::io::Result<String> {
-        let mut file = match std::fs::File::open(self.path(agent_id)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(error) => return Err(error),
-        };
-        let len = file.metadata()?.len();
-        let start = len.saturating_sub(max_bytes);
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))?;
+        let (current, current_cut) = read_to_end(&self.path(agent_id), max_bytes)?;
+        let mut buffer = current;
+        let mut cut = current_cut;
+        if (buffer.len() as u64) < max_bytes {
+            let (older, older_cut) = read_to_end(
+                &self.rotated_path(agent_id),
+                max_bytes - buffer.len() as u64,
+            )?;
+            if !older.is_empty() {
+                let mut combined = older;
+                combined.extend_from_slice(&buffer);
+                buffer = combined;
+                cut = older_cut;
+            }
         }
-        let mut buffer = Vec::new();
-        file.take(max_bytes).read_to_end(&mut buffer)?;
-        if start > 0
-            && let Some(index) = buffer.iter().position(|byte| *byte == b'\n')
-        {
+        if cut && let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
             buffer.drain(..=index);
         }
         Ok(String::from_utf8_lossy(&buffer).into_owned())
@@ -516,6 +525,40 @@ impl AgentLogFiles {
             Err(error) => Err(error),
         }
     }
+}
+
+/// `len:mtime` of one log file, `none` when it is not there.
+fn describe(path: &Path) -> std::io::Result<String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            Ok(format!("{}:{}", metadata.len(), modified.as_nanos()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("none".to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+/// At most `max_bytes` from the end of one file, and whether the start was cut.
+fn read_to_end(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false));
+        }
+        Err(error) => return Err(error),
+    };
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buffer = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buffer)?;
+    Ok((buffer, start > 0))
 }
 
 /// Initialize tracing once. Safe to call from tests.
