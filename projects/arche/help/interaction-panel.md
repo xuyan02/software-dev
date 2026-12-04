@@ -10,7 +10,8 @@ interaction-panel
     --note           特殊状态或边界说明
 
   宿主：
-    page、dialog 或另一个 panel。
+    page、dialog 或另一个 panel（这是设计约定，不是检查项：`arche create` 和
+    `arche check interaction` 都不按种类限制普通元素的宿主；放之前自己确认宿主种类）。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

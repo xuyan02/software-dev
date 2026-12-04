@@ -2214,7 +2214,9 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
 - 非 force 要求 fast-forward；
 - 管理员可移动受保护分支（HTTP 携带 admin token；SSH 会话由 forced command 以 `--admin` 启动），
   普通客户端在两条传输上都被拒成同一句话；
-- `repo.toml` 不进入 push。
+- 仓库元数据（`.arche/config`）不进入 push：它由服务端 `bootstrap` 与客户端的
+  `set_source_url` 各自写，不是仓库内容的一部分（§14.5）。历史上这里写的是 `repo.toml`，
+  实现里没有这个文件。
 
 ### 14.4 认证
 

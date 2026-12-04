@@ -9,7 +9,8 @@ interaction-menu
     --note       特殊状态或边界说明
 
   宿主：
-    page、panel 或 dialog；不进入 top_level。
+    page、panel 或 dialog；不进入 top_level。`arche check interaction` 会检查这一条
+    （menu/notification/tooltip 的宿主必须是 page/panel/dialog），挂错宿主会被报出来。
 
   写法：
     - display_name 写控件名称，如“更多操作菜单”；菜单里显示的标题仍用 text 子元素。

@@ -49,7 +49,10 @@ TechnicalClass / TechnicalStruct / TechnicalEnum / TechnicalInterface / Technica
 TechnicalFunction / TechnicalMethod / TechnicalPart
 
   TechnicalFunction：不属于类型，挂在 TechnicalNamespace 下。
-  TechnicalMethod：定义在 TechnicalClass / TechnicalInterface / TechnicalMixin 内部。
+  TechnicalMethod：挂在 TechnicalClass / TechnicalStruct 下。TechnicalInterface 与
+        TechnicalMixin 的 `methods` 列表目前没有创建入口（`arche create
+        technical-method` 只接受带 `method` 列表的父对象，接口/混入的 methods 只能
+        由将来的入口写入），所以不要先建接口/混入再试图给它们加方法。
   TechnicalPart：没有独立名字、但需要说明的代码片段，parent 必须是 TechnicalClass。
 
 TechnicalStruct / TechnicalEnum 自身没有方法；字段与枚举变体是独立对象

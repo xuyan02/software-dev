@@ -69,14 +69,15 @@ position  DocumentText
 
 functions  ObjectList<RequirementFunction>（自动）
   含义：这个模块包含的需求功能。
-  写法：用 `arche create requirement-function --name <name> --parent <module>
-        --display-name <功能名称> --type <operation|action|display|notification>
-        --position "<功能定位>"` 创建，不手工写这个字段；按功能在概念闭环中的
-        先后或重要性排列。
+  写法：用 `arche create requirement-function --parent <module>` 创建，不手工写这个
+        字段；按功能在概念闭环中的先后或重要性排列。创建命令的完整参数形状与按
+        type 的 inputs/outputs/effects 必填矩阵见 `arche help requirement-function`
+        （operation 必须带 `--output` 与 `--effect`，否则过不了 `arche check`）。
   正例：
     arche create requirement-function --name create-account \
       --parent requirement/system/warehouse-android/account-management \
-      --display-name "创建账户" --type operation --position "创建一个新账户"
+      --display-name "创建账户" --type operation --position "创建一个新账户" \
+      --output "创建账户是否成功" --effect "产生一条新账户"
   反例：手工把功能 qname 写进字段；把交互建在模块下；一个功能横跨多个模块。
   约束：每个功能必须属于一个模块，并至少被一个故事覆盖；模块的功能合起来应能
         完成 position 描述的概念闭环。

@@ -108,12 +108,15 @@ users  Vec<SymbolHash>
 
 modules  ObjectList<RequirementModule>（自动）
   含义：这个系统包含的需求模块。
-  写法：用 `arche create requirement-module --name <name> --parent <system>
-        --display-name <模块名称>` 创建，不手工写这个字段；创建顺序按模块在用户
-        旅程中的重要性或先后排列。
+  写法：用 `arche create requirement-module --parent <system>` 创建，不手工写这个
+        字段；创建顺序按模块在用户旅程中的重要性或先后排列。`RequirementModule` 的
+        display_name、position 与 functions 都是必填项，创建时要一次给全（字段与写法
+        见 `arche help requirement-module`），只传 `--display-name` 会被
+        `arche check requirement` 判为缺少 position。
   正例：
     arche create requirement-module --name account-management \
-      --parent requirement/system/warehouse-android --display-name "账户管理"
+      --parent requirement/system/warehouse-android --display-name "账户管理" \
+      --position "围绕账户概念，完成账户全生命周期管理"
   反例：手工把模块 qname 写进字段；把代码目录或技术模块建成需求模块。
   约束：每个模块围绕一个需求概念，并挂在本系统下；模块的功能组成该系统的能力。
 

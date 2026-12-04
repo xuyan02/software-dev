@@ -5,9 +5,16 @@
 账号；禁止把真实人物的姓名、年龄、身份、联系方式或其他个人信息写进需求用户。
 用户的所有字段都是设计假设，不是采集到的个人数据。
 
-创建：
+必填字段（`arche check requirement` 逐项检查）：
 
-  arche create requirement-user --name <role-id> --display-name <假想角色姓名>
+  display_name、occupation、priority、situations（至少一条）、needs（至少一条）、
+  stories（至少一个故事 qname）。可省略的只有 age 与 hobbies。
+
+创建（最小可过检查）：
+
+  arche create requirement-user --name <role-id> --display-name <假想角色姓名> \
+    --occupation <角色/职位> --priority <core|primary|secondary|peripheral> \
+    --situation "<处境/困难>" --need "<用户目标>" --story <故事-qname>
 
 修改：
 
@@ -40,7 +47,7 @@
     --need "<另一个用户目标>" \
     --story <故事-qname>
 
-`--situation`、`--hobby`、`--need`、`--story` 可以重复传入；不需要的字段省略。
+`--situation`、`--hobby`、`--need`、`--story` 可以重复传入；只有 age、hobbies 可以省略，其余字段不写会被 `arche check requirement` 报缺失。
 
 JSON 创建和更新：
 

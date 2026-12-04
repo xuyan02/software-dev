@@ -128,7 +128,7 @@
 
   --name          qname 的本地 key，小写 kebab-case；必填
   --parent        宿主对象 qname；除系统级对象外必填
-  --position      一句话说明对象在界面上的作用
+  --position      一句话说明对象在界面上的作用；所有交互元素必填，`arche check interaction` 要求非空
   --note          特殊状态、替代文本、回退、边界说明；可重复，整体替换
   --display-name  控件名称；所有交互元素（InteractionElement）必填；Flow、System 没有此字段
 
@@ -140,7 +140,9 @@
     不写可执行条件或表达式。
   - 子元素的顺序就是界面上的顺序；创建子对象时自动维护，不手工写 hash。
   - 类型专属字段只写该类型允许的字段；不属于该类型的字段会报错。
-  - 可省略的类型字段表示默认值、无约束或不适用。
+  - 可省略的类型字段省略即「未记录」：记录里是 `null`，不是某个默认值。需要表达
+    「明确为 false / none / 0」时必须写出来，默认值不会写进记录，消费者不能把
+    `null` 当成 false/none/0。
   - 交互对象不设 source、alt、style、color、size、icon、action、target、operation、
     visible_when、enabled_when、busy_when。
   - 图片的替代文本写在 `--note`；运行时数据、实际选项、实际表格数据不写。

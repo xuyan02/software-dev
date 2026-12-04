@@ -214,8 +214,9 @@ outputs  字符串列表
     展示：单据编号。单据创建时间。单据状态。
     通知：库存不足的商品。当前库存。建议补货数量。
   反例：订单表记录。系统日志。数据库行。按钮点击（这是交互）。动作填写输出信息。
-  约束：action 必须为空；operation、display、notification 的 outputs 要与 type
-        和 effects 一致；不写实现字段名。
+  约束：action 必须为空；operation、display、notification 必须非空（检查器分别报
+        「操作功能必须说明完成后向用户展示的输出」「展示功能必须说明向用户显示的信息」
+        「通知功能必须说明向用户显示的信息」）；不写实现字段名。
 
 effects  字符串列表
   含义：操作或动作导致的系统状态改变。
@@ -227,8 +228,18 @@ effects  字符串列表
     动作：订单状态变为关闭。库存数量减少 1。
   反例：显示订单详情。用户看到创建成功提示。发送库存不足通知。写入一条系统
         日志。点击“提交”按钮（这是交互）。
-  约束：operation 和 action 可以填写；display 和 notification 必须为空；只列
-        状态改变本身。
+  约束：display 和 notification 必须为空；operation 和 action 必须非空（检查器分别报
+        「操作功能必须说明导致的系统状态改变」「动作必须说明导致的系统状态改变」）；
+        只列状态改变本身。
+
+按 type 的 inputs / outputs / effects 矩阵（`arche check requirement` 的唯一判据，
+本页是这张表的 owner）：
+
+  type          inputs        outputs       effects
+  operation     可填          必填          必填
+  action        必须为空      必须为空      必填
+  display       可填          必填          必须为空
+  notification  必须为空      必填          必须为空
 
 功能如何被故事覆盖、如何闭环以及异常完整性要求，见 `arche help requirement`。
 
@@ -236,8 +247,7 @@ effects  字符串列表
 
   arche create requirement-function --name create-document \
     --parent requirement/system/warehouse-android/account-management \
-    --display-name "创建单据" --type operation --position "创建一个新单据"
-  arche update requirement/system/warehouse-android/account-management/create-document \
+    --display-name "创建单据" --type operation --position "创建一个新单据" \
     --input "单据类型" --input "单头信息" \
     --output "创建单据是否成功" --output "新单据编号" \
     --effect "产生一条新单据"

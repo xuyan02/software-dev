@@ -1,6 +1,8 @@
 对象共同规则：
 
-  qname    全局唯一，格式 <parent>/<name>
+  qname    全局唯一。技术、需求、概念对象的格式是 <parent>/<name>；交互对象的 qname
+           不能由 parent + name 推导——创建命令会在 parent 与 name 之间插入类型段
+           （page/panel/menu/dialog/tooltip/element 等），见下文交互目录
   name     本地 key，不能含空格、/、.（技术方法的本地 key 是例外：见下）
   parent   父对象 qname；Root 没有 parent
 
@@ -71,7 +73,6 @@ add` 都找不到对象。要让 qname 好拼，就把原型写成不带多余�
       interaction/system/<system>/mode/<name>        InteractionMode
     # 嵌套容器接在宿主后面，宿主必须是 page / panel / dialog；下面以 page 为例：
     interaction/system/<system>/page/<page>/panel/<name>          InteractionPanel
-    interaction/system/<system>/page/<page>/dialog/<name>         InteractionDialog
     interaction/system/<system>/page/<page>/menu/<name>           InteractionMenu
     interaction/system/<system>/page/<page>/notification/<name>   InteractionNotification
     interaction/system/<system>/page/<page>/tooltip/<name>        InteractionTooltip

@@ -10,7 +10,9 @@ interaction-pagination
     --note        特殊状态说明
 
   宿主：
-    page 或 panel，通常放在 table 或 list 附近。
+    page 或 panel（这是设计约定，不是检查项：`arche create` 和 `arche check interaction`
+    都不按种类限制普通元素的宿主，pagination 挂在 menu、dialog 或 tooltip 下也会被接受；
+    放之前自己确认宿主种类）。通常放在 table 或 list 附近。
 
   写法：
     - display_name 写控件名称（业务限定 + 控件类型），不能用控件文案代替。

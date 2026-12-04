@@ -90,10 +90,10 @@ entry  SymbolHash
   含义：用户启动系统时进入的那个交互对象。
   写法：写一个当前系统中的用户可感知交互对象 qname。它不必是 top_level 对象，
         可以指向嵌套元素；但不能指向 Flow、FlowDirectory、Root、System 等结构对象。
-  正例：
+  正例（系统名段与 RequirementSystem 同名，没有固定的 `cli` 段）：
     interaction/system/task/page/task-list
-    interaction/system/cli/command/task
-    interaction/system/cli/mode/shell
+    interaction/system/command-line/command/task
+    interaction/system/command-line/mode/shell
   反例：interaction/flow/start（Flow 不是交互对象）；空值；系统外对象。
   约束：一个交互系统只有一个 entry；entry 必须存在；entry 指向的对象必须属于当前
         系统。多入口场景不再结构化，其他启动方式写在 Flow 的 description 中。

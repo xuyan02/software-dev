@@ -7,7 +7,7 @@ interaction-tree
     --display-name   控件名称，必填；格式：业务限定+控件类型
     --data-description    树的数据范围，必填
     --node-description    每个节点显示什么，必填
-    --selection           none、single 或 multiple；不填默认 none
+    --selection           none、single 或 multiple；省略时记录里是 `null`（没有消费者把 null 当 none），不可选中时要显式写 --selection none
     --position            一句话说明树让用户查看什么，必填（`arche check interaction` 要求非空）
     --note                特殊状态说明
 

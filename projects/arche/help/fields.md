@@ -18,7 +18,10 @@
   usage, design_points, ui_mockups, ...       内联 topic 列表
   explanation                                 内联段落列表（JSON 字符串数组）
   narrative, document                         DocumentParagraphList
-  flow                                        DocumentMermaid
+
+没有任何对象带 `flow` 文档字段：流程图是独立的 `InteractionFlow` 对象
+（`interaction/flow/<name>`），内容是它的 `description` 字符串，不是
+`DocumentMermaid`，也不能用 `--json '{"flow": ...}'` 写。
 
 内联 topic 列表的 JSON 形状：
 
