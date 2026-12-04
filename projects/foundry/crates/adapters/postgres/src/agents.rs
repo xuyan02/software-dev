@@ -4,6 +4,7 @@ use foundry_domain::{
     AgentBinding, AgentDefinition, AgentProcess, AssignedAgentView, CreateAgentBinding,
     CreateAgentDefinition, ReadyTaskRoleView, ReadyTaskView, RoleKind, WorkflowBody,
 };
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -155,6 +156,37 @@ type ProcessRow = (
     Option<OffsetDateTime>,
     Option<OffsetDateTime>,
 );
+
+/// The columns `ProcessRow` is built from; kept next to the tuple so the two orders cannot
+/// drift apart.
+const PROCESS_SELECT: &str = "select d.id, d.name, coalesce(p.status, 'stopped'), p.pid, \
+     p.heartbeat_at, p.last_error, p.started_at, p.stopped_at \
+     from agent_definitions d \
+     left join agent_processes p on p.agent_definition_id = d.id \
+     order by d.name";
+
+fn process_from_row(row: ProcessRow) -> AgentProcess {
+    let (
+        agent_definition_id,
+        agent_name,
+        status,
+        pid,
+        heartbeat_at,
+        last_error,
+        started_at,
+        stopped_at,
+    ) = row;
+    AgentProcess {
+        agent_definition_id,
+        agent_name,
+        status,
+        pid,
+        heartbeat_at,
+        last_error,
+        started_at,
+        stopped_at,
+    }
+}
 
 type AssignedTaskRow = (
     Uuid,
@@ -663,7 +695,15 @@ impl PostgresStore {
     }
 
     /// Roles active in the task's current stage.
-    async fn current_stage_roles(&self, task_id: Uuid) -> Result<Vec<String>, RepoError> {
+    ///
+    /// Read through the caller's connection, not the pool: `assign_task` computes the actor
+    /// state inside the transaction that holds the `agent_definitions` row, and a read on a
+    /// second connection would answer from a different snapshot - a concurrent stage change
+    /// would make it write `task_actors.active` for a stage the task is no longer in.
+    async fn current_stage_roles(
+        conn: &mut PgConnection,
+        task_id: Uuid,
+    ) -> Result<Vec<String>, RepoError> {
         let row: Option<(Option<String>, serde_json::Value)> = sqlx::query_as(
             "select t.stage, v.body from tasks t \
              join workflow_versions v \
@@ -671,7 +711,7 @@ impl PostgresStore {
              where t.id = $1",
         )
         .bind(task_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(backend)?;
         let Some((Some(stage_name), body)) = row else {
@@ -703,8 +743,11 @@ impl PostgresStore {
         // the assignment and the actor binding are committed together, so a failure in any
         // of them leaves no assignment without its actor.
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        let _locked: Option<Uuid> =
-            sqlx::query_scalar("select id from agent_definitions where id = $1 for update")
+        // The locked row is also the read: the account this definition runs as is part of the
+        // same row, so it has to come from the `for update` read rather than a second query -
+        // locking the row only proves it exists if the value used afterwards is the locked one.
+        let account_id: Option<Uuid> =
+            sqlx::query_scalar("select account_id from agent_definitions where id = $1 for update")
                 .bind(agent_definition_id)
                 .fetch_optional(&mut *tx)
                 .await
@@ -744,17 +787,10 @@ impl PostgresStore {
         // roles active in the current stage start active; later-stage roles are
         // bound now but activated when their stage is entered.
         let role_key = role.split_once(':').map(|(_, role)| role).unwrap_or(role);
-        let active = self
-            .current_stage_roles(task_id)
+        let active = PostgresStore::current_stage_roles(&mut tx, task_id)
             .await?
             .iter()
             .any(|role| role == role_key);
-        let account_id: Option<Uuid> =
-            sqlx::query_scalar("select account_id from agent_definitions where id = $1")
-                .bind(agent_definition_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(backend)?;
         if let Some(account_id) = account_id {
             // A task role has exactly one actor (`task_actors_one_per_role`,
             // 0059). Reassigning the role has to retire the previous account's
@@ -854,41 +890,35 @@ impl PostgresStore {
             .map(|spec| spec.kind))
     }
 
+    /// Every agent with its process row, for the agents page.
+    ///
+    /// The join is over every definition, so this is the "list them all" answer: callers that
+    /// have one id want [`PostgresStore::agent_process`] instead, which asks the same question
+    /// about one row. `Supervisor::process_pid` used this list to answer "what is the pid of
+    /// this agent", so stopping one agent read the whole table - and `auto_start` read it once
+    /// per enabled definition.
     pub async fn list_agent_processes(&self) -> Result<Vec<AgentProcess>, RepoError> {
-        let rows: Vec<ProcessRow> = sqlx::query_as(
+        let rows: Vec<ProcessRow> = sqlx::query_as(PROCESS_SELECT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?;
+        Ok(rows.into_iter().map(process_from_row).collect())
+    }
+
+    /// One agent's process row, or `None` when the definition does not exist.
+    pub async fn agent_process(&self, id: Uuid) -> Result<Option<AgentProcess>, RepoError> {
+        let row: Option<ProcessRow> = sqlx::query_as(
             "select d.id, d.name, coalesce(p.status, 'stopped'), p.pid, p.heartbeat_at, \
              p.last_error, p.started_at, p.stopped_at \
              from agent_definitions d \
              left join agent_processes p on p.agent_definition_id = d.id \
-             order by d.name",
+             where d.id = $1",
         )
-        .fetch_all(&self.pool)
+        .bind(id)
+        .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(
-                    agent_definition_id,
-                    agent_name,
-                    status,
-                    pid,
-                    heartbeat_at,
-                    last_error,
-                    started_at,
-                    stopped_at,
-                )| AgentProcess {
-                    agent_definition_id,
-                    agent_name,
-                    status,
-                    pid,
-                    heartbeat_at,
-                    last_error,
-                    started_at,
-                    stopped_at,
-                },
-            )
-            .collect())
+        Ok(row.map(process_from_row))
     }
 
     /// Revoke every live session of an agent account. A process gets a fresh

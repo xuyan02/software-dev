@@ -12,16 +12,24 @@ impl PostgresStore {
         // A read is a read: it must not create the row it is reading (that turned a deleted
         // project into a foreign-key violation answered as `500`), and a project that is not
         // there is `NotFound` (404) - the answer `QualityService::get` documents.
-        self.require_project(project_id).await?;
+        //
+        // Both statements share one transaction and the project row is held `for share`
+        // while it is open. Checking on one connection and reading on another let a
+        // concurrent `ProjectRepository::delete` (which locks the project `for update`)
+        // commit in between: the read then answered the default grade for a project that
+        // had just been removed instead of `NotFound`.
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        require_project(&mut tx, project_id).await?;
         let row = sqlx::query(
             "select requirement, interaction, visual, architecture, \
                     detail, code, product \
              from project_quality where project_id = $1",
         )
         .bind(project_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
         let Some(row) = row else {
             // A project that has never had a level written has no row; its grade is the
             // default one, and reading it does not write it.
@@ -67,23 +75,6 @@ impl PostgresStore {
             .await
     }
 
-    /// Fail with `NotFound` unless the project exists.
-    ///
-    /// `project_quality.project_id` references `projects (id)`, so writing or reading the
-    /// row of a project that does not exist is a foreign key violation - a backend error,
-    /// answered `500`, while the caller asked about a project that is not there.
-    async fn require_project(&self, project_id: Uuid) -> Result<(), RepoError> {
-        let exists: Option<i32> = sqlx::query_scalar("select 1 from projects where id = $1")
-            .bind(project_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(backend)?;
-        if exists.is_none() {
-            return Err(RepoError::NotFound);
-        }
-        Ok(())
-    }
-
     // The grade, its source and the evidence are one write; the flag says whether a
     // lower grade may replace a higher one. Splitting them into a struct would move the
     // same list to the two call sites.
@@ -103,8 +94,13 @@ impl PostgresStore {
                 "quality level {level} is outside 0..=4"
             )));
         }
-        self.require_project(project_id).await?;
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        // The existence check has to hold the project row for as long as the write does.
+        // `ProjectRepository::delete` locks the project `for update`, so a check made on
+        // another connection could pass and the delete commit before `ensure_row` ran -
+        // which is exactly the foreign-key violation answered as `500` the check is here
+        // to prevent. Same transaction, same connection, `for share`.
+        require_project(&mut tx, project_id).await?;
         ensure_row(&mut tx, project_id).await?;
         let column = stage.column();
         let old: i16 = sqlx::query_scalar(&format!(
@@ -243,5 +239,28 @@ async fn ensure_row(tx: &mut Transaction<'_, Postgres>, project_id: Uuid) -> Res
         .execute(&mut **tx)
         .await
         .map_err(backend)?;
+    Ok(())
+}
+
+/// Fail with `NotFound` unless the project exists, holding the project row for the rest of
+/// the transaction.
+///
+/// `project_quality.project_id` references `projects (id)`, so writing the row of a project
+/// that does not exist is a foreign key violation - a backend error answered `500`, while the
+/// caller asked about a project that is not there. `for share` conflicts with the `for update`
+/// that `ProjectRepository::delete` takes, so the check cannot pass and the delete commit
+/// underneath it.
+async fn require_project(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> Result<(), RepoError> {
+    let exists: Option<i32> = sqlx::query_scalar("select 1 from projects where id = $1 for share")
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(backend)?;
+    if exists.is_none() {
+        return Err(RepoError::NotFound);
+    }
     Ok(())
 }

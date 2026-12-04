@@ -246,33 +246,63 @@ fn select_project(projects: &[Project], preferred: Option<&str>) -> Option<Proje
         .cloned()
 }
 
-pub fn session_cookie(token: &str, expires_at: OffsetDateTime) -> String {
+/// The attributes every console cookie carries.
+///
+/// `HttpOnly` keeps script from reading the token and `SameSite=Lax` keeps it off cross-site
+/// requests; neither keeps it off a plaintext one. `Secure` is what does, and it is opt-in
+/// because the shipped deployments serve the console over HTTP (`127.0.0.1:8080` in the quick
+/// start, `8080:8080` in `deploy/compose`) - see `Config::secure_cookies`.
+fn cookie_attributes(secure: bool) -> &'static str {
+    if secure {
+        "; Path=/; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "; Path=/; HttpOnly; SameSite=Lax"
+    }
+}
+
+pub fn session_cookie(token: &str, expires_at: OffsetDateTime, secure: bool) -> String {
     let max_age = (expires_at - OffsetDateTime::now_utc())
         .whole_seconds()
         .max(0);
-    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")
-}
-
-pub fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
-}
-
-pub fn setup_cookie(token: &str) -> String {
     format!(
-        "{SETUP_COOKIE}={token}; Path=/setup; HttpOnly; SameSite=Lax; Max-Age={SETUP_TICKET_TTL_SECONDS}"
+        "{SESSION_COOKIE}={token}{}; Max-Age={max_age}",
+        cookie_attributes(secure)
     )
 }
 
-pub fn clear_setup_cookie() -> String {
-    format!("{SETUP_COOKIE}=; Path=/setup; HttpOnly; SameSite=Lax; Max-Age=0")
+/// Clearing has to repeat the attributes the cookie was set with: a browser only removes a
+/// cookie when name, path (and, for a `Secure` cookie, scheme) match.
+pub fn clear_session_cookie(secure: bool) -> String {
+    format!("{SESSION_COOKIE}={}; Max-Age=0", cookie_attributes(secure))
 }
 
-pub fn project_cookie(project_id: &str) -> String {
-    format!("{PROJECT_COOKIE}={project_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+pub fn setup_cookie(token: &str, secure: bool) -> String {
+    let path = if secure {
+        "; Path=/setup; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "; Path=/setup; HttpOnly; SameSite=Lax"
+    };
+    format!("{SETUP_COOKIE}={token}{path}; Max-Age={SETUP_TICKET_TTL_SECONDS}")
 }
 
-pub fn clear_project_cookie() -> String {
-    format!("{PROJECT_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+pub fn clear_setup_cookie(secure: bool) -> String {
+    let path = if secure {
+        "; Path=/setup; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "; Path=/setup; HttpOnly; SameSite=Lax"
+    };
+    format!("{SETUP_COOKIE}={path}; Max-Age=0")
+}
+
+pub fn project_cookie(project_id: &str, secure: bool) -> String {
+    format!(
+        "{PROJECT_COOKIE}={project_id}{}; Max-Age=31536000",
+        cookie_attributes(secure)
+    )
+}
+
+pub fn clear_project_cookie(secure: bool) -> String {
+    format!("{PROJECT_COOKIE}={}; Max-Age=0", cookie_attributes(secure))
 }
 
 pub fn safe_next(next: &str) -> String {
@@ -330,5 +360,37 @@ pub fn web_error(error: ServiceError) -> Response {
             (StatusCode::CONFLICT, other.to_string()).into_response()
         }
         other => web_internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_cookie_carries_the_attributes_that_do_not_need_tls() {
+        let cookie = session_cookie("token", OffsetDateTime::now_utc(), false);
+        assert!(cookie.starts_with("foundry_session=token; Path=/; HttpOnly; SameSite=Lax"));
+        assert!(!cookie.contains("Secure"));
+        assert!(!clear_session_cookie(false).contains("Secure"));
+        assert!(!project_cookie("id", false).contains("Secure"));
+        assert!(!setup_cookie("ticket", false).contains("Secure"));
+    }
+
+    #[test]
+    fn a_secure_cookie_and_its_clear_carry_the_same_attributes() {
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let cookie = session_cookie("token", expires_at, true);
+        assert!(cookie.contains("; Secure"));
+        assert!(cookie.contains("; Path=/; HttpOnly; SameSite=Lax"));
+        // A browser only removes a cookie whose attributes match the ones it was set with.
+        assert!(clear_session_cookie(true).contains("; Secure"));
+        assert!(project_cookie("id", true).contains("; Secure"));
+        assert!(clear_project_cookie(true).contains("; Secure"));
+        // The setup ticket keeps its narrowed path either way.
+        assert!(
+            setup_cookie("ticket", true).contains("; Path=/setup; HttpOnly; SameSite=Lax; Secure")
+        );
+        assert!(clear_setup_cookie(true).contains("; Path=/setup; HttpOnly; SameSite=Lax; Secure"));
     }
 }

@@ -188,6 +188,8 @@ pub struct AppState {
     pub git_merge_requests: Arc<foundry_app::GitMergeRequestService>,
     /// Deletes a project and its agent/arche resources.
     pub project_purger: Option<Arc<dyn ProjectPurger>>,
+    /// Send `Secure` on the console cookies; see `foundry_shared::Config::secure_cookies`.
+    pub secure_cookies: bool,
 }
 
 #[async_trait::async_trait]
@@ -354,7 +356,7 @@ pub async fn setup_login_submit(
     tracing::info!("first-run setup authorized with the configured initial identity");
     with_cookie(
         Redirect::to("/setup").into_response(),
-        &auth::setup_cookie(&ticket),
+        &auth::setup_cookie(&ticket, state.secure_cookies),
     )
 }
 
@@ -449,9 +451,9 @@ pub async fn setup_admin_submit(
     let mut response = Redirect::to("/projects").into_response();
     response = with_cookie(
         response,
-        &auth::session_cookie(&login.token, login.expires_at),
+        &auth::session_cookie(&login.token, login.expires_at, state.secure_cookies),
     );
-    with_cookie(response, &auth::clear_setup_cookie())
+    with_cookie(response, &auth::clear_setup_cookie(state.secure_cookies))
 }
 
 /// Adds a `Set-Cookie` header without dropping any already present there.
@@ -492,7 +494,8 @@ pub async fn login_submit(State(state): State<AppState>, Form(form): Form<LoginF
     let next = auth::safe_next(&form.next);
     match state.auth.login(form.handle.trim(), &form.password).await {
         Ok(result) => {
-            let cookie = auth::session_cookie(&result.token, result.expires_at);
+            let cookie =
+                auth::session_cookie(&result.token, result.expires_at, state.secure_cookies);
             let mut response = Redirect::to(&next).into_response();
             if let Ok(value) = HeaderValue::from_str(&cookie) {
                 response.headers_mut().insert(header::SET_COOKIE, value);
@@ -517,7 +520,7 @@ pub async fn logout_submit(State(state): State<AppState>, headers: HeaderMap) ->
         let _ = state.auth.logout(&token).await;
     }
     let mut response = Redirect::to("/login").into_response();
-    if let Ok(value) = HeaderValue::from_str(&auth::clear_session_cookie()) {
+    if let Ok(value) = HeaderValue::from_str(&auth::clear_session_cookie(state.secure_cookies)) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
@@ -1121,7 +1124,9 @@ pub async fn select_project_form(
         return Redirect::to("/projects").into_response();
     }
     let mut response = Redirect::to("/").into_response();
-    if let Ok(value) = HeaderValue::from_str(&auth::project_cookie(&form.project)) {
+    if let Ok(value) =
+        HeaderValue::from_str(&auth::project_cookie(&form.project, state.secure_cookies))
+    {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
@@ -2011,7 +2016,8 @@ pub async fn delete_project_form(
         Ok(()) => {
             let mut response = Redirect::to("/projects").into_response();
             if session.project.id == id
-                && let Ok(value) = HeaderValue::from_str(&auth::clear_project_cookie())
+                && let Ok(value) =
+                    HeaderValue::from_str(&auth::clear_project_cookie(state.secure_cookies))
             {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }

@@ -137,6 +137,7 @@ openai_model = "deepseek-chat"
 | `bootstrap_name` | `Administrator` | 新建管理员表单预填的显示名 |
 | `bootstrap_password` | 无 | 与初始账号配对的初始密码；账户表为空时必填，用于登录 `/setup`；不是管理员密码，账户表非空后忽略 |
 | `session_ttl_hours` | `168` | 登录会话有效期 |
+| `secure_cookies` | `false` | 控制台会话 cookie 是否带 `Secure`。默认的明文部署（`127.0.0.1:8080`、compose 的端口映射）必须留 `false`，否则浏览器不会保存 cookie；凡是前置 TLS 终止或自身走 TLS 的部署都必须设为 `true`，否则会话 cookie 在链路上就是可重放的登录凭据 |
 | `openai_api_key` | 无 | 平台智能体模型 key；不落库 |
 | `openai_base_url` | 平台默认 `http://127.0.0.1:11434/v1` | 平台智能体模型 base URL |
 | `openai_model` | 平台默认 `qwen2.5-coder` | 平台智能体模型名 |

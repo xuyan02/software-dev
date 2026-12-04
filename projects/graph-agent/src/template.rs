@@ -1,4 +1,4 @@
-use crate::variable::{Variable, traverse};
+use crate::variable::traverse_value;
 use crate::{Context, VariableError, VariablePath};
 use serde_json::Value;
 
@@ -88,19 +88,24 @@ impl PromptTemplate {
     /// traverse it like any other variable. Other roots still resolve from the
     /// context.
     pub fn render_with_input(&self, ctx: &Context, input: &Value) -> Result<String, TemplateError> {
-        let input = Variable::new("input", input.clone())?;
         let mut output = String::with_capacity(self.source.len());
 
         for part in &self.parts {
             match part {
                 TemplatePart::Literal(text) => output.push_str(text),
                 TemplatePart::Variable(path) => {
-                    let variable = if path.segments().first().map(String::as_str) == Some("input") {
-                        traverse(&input, &path.segments()[1..], &path.to_string())?
+                    // `input` is walked in place. Building a `Variable` for it copied the
+                    // whole previous-node value and inferred a type tree for every field, on
+                    // every render - including the renders whose template never mentions
+                    // `input` at all, and this runs once per prompt per node run.
+                    let segments = path.segments();
+                    if segments.first().map(String::as_str) == Some("input") {
+                        let value = traverse_value(input, &segments[1..], &path.to_string())?;
+                        output.push_str(&render_value(value)?);
                     } else {
-                        ctx.resolve_variable(path)?
-                    };
-                    output.push_str(&render_value(variable.value())?);
+                        let variable = ctx.resolve_variable(path)?;
+                        output.push_str(&render_value(variable.value())?);
+                    }
                 }
             }
         }

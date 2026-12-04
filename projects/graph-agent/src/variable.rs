@@ -198,6 +198,34 @@ pub(crate) fn traverse(
     Ok(current)
 }
 
+/// Walk `value` along `path` without copying it or building a type tree.
+///
+/// This is what rendering a `{{input...}}` reference needs: the value at the end of the path
+/// and nothing else. `traverse` answers the same question for a [`Variable`], but it clones
+/// the root, clones each level it passes through and infers a `VariableType` for every one of
+/// them - work the caller throws away, and work that ran three times per node run (the system,
+/// shared-system and user prompts are rendered separately) on inputs that are routinely tens
+/// of kilobytes.
+pub(crate) fn traverse_value<'v>(
+    value: &'v Value,
+    path: &[String],
+    full_path: &str,
+) -> Result<&'v Value, VariableError> {
+    let mut current = value;
+    for segment in path {
+        let object = current
+            .as_object()
+            .ok_or_else(|| VariableError::NotObject {
+                path: full_path.to_owned(),
+                segment: segment.clone(),
+            })?;
+        current = object
+            .get(segment)
+            .ok_or_else(|| VariableError::Unknown(full_path.to_owned()))?;
+    }
+    Ok(current)
+}
+
 pub(crate) fn is_identifier(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {

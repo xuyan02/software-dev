@@ -45,6 +45,7 @@ mod workflow;
 pub use task::*;
 pub use workflow::*;
 
+pub use agent_runs::REVIEW_SCAN_LIMIT;
 pub use agents::{
     AssignedTask, FoundryChange, listen_foundry_changes, listen_issue_changes, listen_task_changes,
 };
@@ -97,11 +98,24 @@ impl PostgresStore {
         sqlx::migrate!("../../../migrations").run(&self.pool).await
     }
 
-    async fn cas_error(&self, table: &str, id: Uuid, expected: u32) -> RepoError {
+    /// Turn a zero-row CAS update into the error the caller can act on.
+    ///
+    /// The version is read through the caller's own connection: every call site is either
+    /// inside a transaction that already holds the row lock (the aggregate `save`s) or on a
+    /// standalone write (`TriggerRepository::save`/`delete`, `AccountRepository::save`).
+    /// Reading it from the pool while the transaction is still open would take a second
+    /// connection from a pool this store caps at 10, so a burst of optimistic conflicts -
+    /// which is the normal path, not an error path - could exhaust the pool and answer
+    /// `500 Backend` instead of `409 Conflict`; on the transactional call sites it could
+    /// also report a version another transaction had already replaced.
+    async fn cas_error<'e, E>(executor: E, table: &str, id: Uuid, expected: u32) -> RepoError
+    where
+        E: sqlx::Executor<'e, Database = Postgres>,
+    {
         let sql = format!("select version from {table} where id = $1");
         match sqlx::query_scalar::<_, i32>(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await
         {
             Ok(Some(actual)) => RepoError::Conflict {
@@ -292,7 +306,9 @@ impl IssueRepository for PostgresStore {
         .await
         .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(self.cas_error("issues", issue.id, expected_version).await);
+            return Err(
+                PostgresStore::cas_error(&mut *tx, "issues", issue.id, expected_version).await,
+            );
         }
         sync_comments(&mut tx, issue).await?;
         tx.commit().await.map_err(backend)?;
@@ -407,9 +423,13 @@ impl AccountRepository for PostgresStore {
         .await
         .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(self
-                .cas_error("accounts", account.id, expected_version)
-                .await);
+            return Err(PostgresStore::cas_error(
+                &self.pool,
+                "accounts",
+                account.id,
+                expected_version,
+            )
+            .await);
         }
         Ok(())
     }
@@ -557,9 +577,13 @@ impl ProjectRepository for PostgresStore {
         .await
         .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(self
-                .cas_error("projects", project.id, expected_version)
-                .await);
+            return Err(PostgresStore::cas_error(
+                &mut *tx,
+                "projects",
+                project.id,
+                expected_version,
+            )
+            .await);
         }
         sqlx::query("delete from project_members where project_id = $1")
             .bind(project.id)

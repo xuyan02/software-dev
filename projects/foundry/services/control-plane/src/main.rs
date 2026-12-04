@@ -17,7 +17,7 @@
 use foundry_adapter_policy::DemoPolicy;
 use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
-    listen_issue_changes,
+    REVIEW_SCAN_LIMIT, listen_issue_changes,
 };
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
@@ -59,6 +59,17 @@ async fn main() -> anyhow::Result<()> {
             ),
             None => tracing::info!("no config file found; using environment and defaults"),
         },
+    }
+    if !config.secure_cookies {
+        // The session cookie is the only identity a browser holds, and it is handed out
+        // without `Secure`: anything that sees the request can replay it for up to
+        // `session_ttl_hours`. Say so once at startup, because nothing else in the system
+        // can tell whether this deployment is behind TLS.
+        tracing::warn!(
+            "secure_cookies is disabled: console session cookies travel without `Secure`; \
+             enable it (foundry.toml `secure_cookies = true` or FOUNDRY_SECURE_COOKIES=1) \
+             wherever the console is reached over TLS"
+        );
     }
     let store =
         Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 5).await?);
@@ -418,6 +429,7 @@ async fn main() -> anyhow::Result<()> {
         merge_requests: Arc::clone(&merge_requests),
         git_merge_requests: Arc::clone(&git_merge_requests),
         project_purger: Some(project_purger),
+        secure_cookies: config.secure_cookies,
     };
     let credentials = agent_credentials::CredentialState {
         auth: credential_auth,
@@ -834,7 +846,7 @@ async fn ensure_arche_merge_requests(
     tasks: &Arc<dyn TaskUseCases>,
     attempts: &mut std::collections::HashMap<uuid::Uuid, MissingMergeRequestAttempts>,
 ) {
-    let rows = match store.arche_human_review_tasks().await {
+    let rows = match store.arche_human_review_tasks(REVIEW_SCAN_LIMIT).await {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "cannot list arche human review tasks");
@@ -999,7 +1011,7 @@ async fn run_task_dispatcher(
             &mut missing_merge_requests,
         )
         .await;
-        match store.pending_auto_design_merges().await {
+        match store.pending_auto_design_merges(REVIEW_SCAN_LIMIT).await {
             Ok(rows) => {
                 let pending: Vec<uuid::Uuid> = rows.iter().map(|row| row.1).collect();
                 merge_attempts.retain(|id, _| pending.contains(id));

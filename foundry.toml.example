@@ -69,6 +69,15 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 # Desktop capsule image used when a project's test capsule is `desktop`.
 # desktop_image = "localhost/linux-capsule:1"           # FOUNDRY_DESKTOP_IMAGE
 
+# Send `Secure` on the console's session cookies. Leave it off only for the
+# plain-HTTP deployments this file's defaults describe (`127.0.0.1:8080`, or the
+# compose port mapping): a browser does not store a Secure cookie for a
+# non-loopback host over http, so the console could no longer log anyone in.
+# Every deployment that terminates TLS in front of the control plane, or serves
+# it over TLS, must set this - the session cookie is otherwise a login anybody
+# on the wire can replay for `session_ttl_hours`.
+# secure_cookies = true                                 # FOUNDRY_SECURE_COOKIES
+
 # Read straight from the environment by the control plane (no file key):
 #   FOUNDRY_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
 #                             (default `<arche_root>/git`)

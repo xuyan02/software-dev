@@ -74,6 +74,12 @@ impl AgentSupervisor {
             }
         };
         let mut pids = Vec::new();
+        // The list above already names every agent's pid, so the `running` loop below reuses
+        // it instead of asking the store once per id.
+        let known: std::collections::HashMap<Uuid, i32> = processes
+            .iter()
+            .filter_map(|process| process.pid.map(|pid| (process.agent_definition_id, pid)))
+            .collect();
         for process in &processes {
             if let Some(pid) = process.pid
                 && process_alive(pid)
@@ -90,7 +96,7 @@ impl AgentSupervisor {
             .copied()
             .collect::<Vec<_>>()
         {
-            if let Some(pid) = self.process_pid(id).await
+            if let Some(pid) = known.get(&id).copied()
                 && process_alive(pid)
                 // The same question the loop above asks. `agent_processes.pid` is written by
                 // the child's exit task and every one of those writes is best effort, so the
@@ -463,13 +469,16 @@ impl AgentSupervisor {
         }
     }
 
+    /// The pid recorded for one agent.
+    ///
+    /// Asked per agent, so it reads that agent's row: this used to list every agent and scan
+    /// the result, which made start, stop, restart and `shutdown_all` cost O(agents) queries
+    /// (and `shutdown_all` O(agents²) - it had already read the list it needed).
     async fn process_pid(&self, id: Uuid) -> Option<i32> {
         self.store
-            .list_agent_processes()
+            .agent_process(id)
             .await
             .ok()?
-            .into_iter()
-            .find(|process| process.agent_definition_id == id)
             .and_then(|process| process.pid)
     }
 }

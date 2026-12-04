@@ -261,6 +261,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: Some(project_purger),
+        secure_cookies: false,
     });
 
     let token = login(&router, "admin", "admin-password").await;
@@ -1833,6 +1834,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: None,
+        secure_cookies: false,
     });
 
     // Every route is blocked and API calls get a 503.

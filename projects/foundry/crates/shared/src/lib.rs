@@ -57,6 +57,21 @@ pub struct Config {
     pub shell_image: String,
     /// Desktop capsule image used by desktop final-artifact tests.
     pub desktop_image: String,
+    /// Whether the browser cookies the console hands out carry `Secure`.
+    ///
+    /// The console cookie is the only identity this system gives a browser, so a copy of it
+    /// taken off the wire is a 7-day login for the account that owned it. `HttpOnly` stops
+    /// script from reading it and `SameSite=Lax` stops it riding a cross-site request; neither
+    /// stops a plaintext request from carrying it.
+    ///
+    /// It is a setting rather than a constant because the shipped deployments are plain HTTP:
+    /// the quick start listens on `127.0.0.1:8080` and `deploy/compose/docker-compose.yml`
+    /// publishes `8080:8080` with no TLS, and a `Secure` cookie is not stored over `http` for a
+    /// host other than loopback - the console would stop being able to log anyone in. A
+    /// deployment that terminates TLS in front (or serves the console over TLS itself) sets
+    /// this to true; the control plane warns at startup while it is false, because that is the
+    /// only signal that session cookies are travelling in the clear.
+    pub secure_cookies: bool,
     /// The file that was loaded, if any. `None` means defaults only.
     pub config_file: Option<PathBuf>,
 }
@@ -90,6 +105,8 @@ struct ConfigFile {
     github_api_base: Option<String>,
     shell_image: Option<String>,
     desktop_image: Option<String>,
+    /// Send the console's cookies with `Secure`; see [`Config::secure_cookies`].
+    secure_cookies: Option<bool>,
     /// Deprecated: human-review skipping is a project setting on the project
     /// page. Accepted and ignored so an older config file still starts.
     #[serde(default)]
@@ -243,6 +260,9 @@ impl Config {
         if let Some(value) = text("FOUNDRY_DESKTOP_IMAGE") {
             self.desktop_image = value;
         }
+        if let Some(value) = text("FOUNDRY_SECURE_COOKIES") {
+            self.secure_cookies = parse_bool("secure_cookies", &value)?;
+        }
         // The GitHub App credentials have the same environment form as every other
         // key: a container carries no `~/.foundry/foundry.toml`, so without these
         // `GitHubApp::from_config` always answered `None` and the short-lived
@@ -369,6 +389,7 @@ impl Config {
             github_api_base,
             shell_image,
             desktop_image,
+            secure_cookies: file.secure_cookies.unwrap_or(false),
             config_file,
         })
     }
@@ -383,6 +404,19 @@ pub fn default_config_path() -> Option<PathBuf> {
 /// A session TTL the login path can add to "now" without leaving the range
 /// `time` can represent; `AuthService` adds it to `OffsetDateTime::now_utc()`
 /// and panics on an out-of-range result, which would make every login fail.
+/// Parse a configuration flag. Accepts the spellings TOML, shells and container
+/// environments actually use instead of leaving `1`/`yes` to fail at a later layer.
+fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidNumber {
+            name,
+            value: value.to_string(),
+        }),
+    }
+}
+
 fn checked_session_ttl(hours: i64, value: &str) -> Result<i64, ConfigError> {
     const MAX_TTL_HOURS: i64 = 87600; // ten years
     if (1..=MAX_TTL_HOURS).contains(&hours) {

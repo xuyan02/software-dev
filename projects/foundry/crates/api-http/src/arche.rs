@@ -6,6 +6,7 @@
 //! project's Git repository supplies source snippets. No source code is
 //! executed.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,7 +31,15 @@ const SOURCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub struct ArcheAccess {
     root: PathBuf,
     cache_root: Option<PathBuf>,
-    git_lock: Arc<Mutex<()>>,
+    /// One lock per source-cache key (`<project>-<url hash>`).
+    ///
+    /// The clone and every fetch are network calls, so a single process-wide lock put every
+    /// project's source view behind whichever one was slowest - one unreachable remote stalled
+    /// the console for all of them, for as long as git's own timeout. The state being
+    /// protected is one cache directory, so the lock is per directory: two requests for the
+    /// same clone still serialize (they would otherwise both write `.git`), and different
+    /// projects proceed in parallel.
+    git_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl ArcheAccess {
@@ -40,8 +49,22 @@ impl ArcheAccess {
         Self {
             root: root.into(),
             cache_root,
-            git_lock: Arc::new(Mutex::new(())),
+            git_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// The lock for one cache key. The outer map is only held long enough to clone the `Arc`,
+    /// so taking a per-key lock never blocks on another key's clone.
+    fn cache_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .git_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     pub async fn branches(&self, project: &Project) -> Result<Vec<String>, String> {
@@ -192,12 +215,24 @@ impl ArcheAccess {
             project.id,
             short_hash(project.git_repository.trim())
         );
-        let dir = cache_root.join(key);
-        let _guard = self.git_lock.lock().map_err(|error| error.to_string())?;
+        let dir = cache_root.join(&key);
+        // The common case - the clone exists and already holds this commit - answers without
+        // taking a lock at all.
+        if dir.join("HEAD").is_file() && has_commit(&dir, commit) {
+            return Ok(dir);
+        }
+        let lock = self.cache_lock(&key);
+        let _guard = lock.lock().map_err(|error| error.to_string())?;
+        // Another request may have finished the same clone while this one waited.
+        if dir.join("HEAD").is_file() && has_commit(&dir, commit) {
+            return Ok(dir);
+        }
 
         // A project that changed its `git_repository` gets a different cache
         // key. Drop the clones of the previous URLs: they belong to this
-        // project and no request can ever resolve to them again.
+        // project and no request can ever resolve to them again. Only the clone path does
+        // this: the cleanup belongs to "a new directory is about to appear", not to every
+        // source request, so a cache hit never scans the cache root.
         if let Ok(entries) = fs::read_dir(cache_root) {
             let prefix = format!("{}-", project.id);
             for entry in entries.flatten() {
@@ -555,6 +590,16 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<std::process::Output, String
     if let Some(cwd) = cwd {
         command.arg("-C").arg(cwd);
     }
+    // Bound how long a transfer may stall. Without this, a remote that accepts the connection
+    // and then trickles (or stops) keeps `clone`/`fetch` alive for as long as the kernel keeps
+    // the socket open, which is minutes - and this runs inside `spawn_blocking`, holding the
+    // cache lock for that project.
+    command.args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+    ]);
     command
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -568,7 +613,10 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<std::process::Output, String
         .env("GIT_ALLOW_PROTOCOL", "https:ssh")
         .env("GIT_PROTOCOL_FROM_USER", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        command.env(
+            "GIT_SSH_COMMAND",
+            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=15 -oServerAliveCountMax=4",
+        );
     }
     command
         .output()
