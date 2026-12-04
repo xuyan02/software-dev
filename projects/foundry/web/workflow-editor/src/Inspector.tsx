@@ -1141,14 +1141,43 @@ function TransitionInspector({
 }
 
 /**
- * Sentinel option value for a reference the definition carries as the empty string.
+ * Base values for the two options of a stage reference select that no declared stage stands for:
+ * "未设置" (`UNSET_TARGET`) and the option that keeps an empty / whitespace-only target visible
+ * (`BLANK_TARGET`).
  *
- * `""` cannot be the option's `value`: the select already uses `""` for "未设置", so a carried
- * `""` would render as "未设置" (`value=""` matches that option) — the AST keeps `Some("")`,
- * `unknown_reject_stage` / `unknown_retry_stage` point at it, and the current value cannot be
- * cleared in one step (choosing "未设置" is a no-op when the select's value already is `''`).
+ * Neither can be the literal `""`: the select needs `""` for "未设置", so a carried `""` would
+ * render as "未设置" (`value=""` matches that option) — the AST keeps `Some("")`,
+ * `unknown_reject_stage` / `unknown_retry_stage` point at it, and the current value could not be
+ * cleared in one step (choosing "未设置" would be a no-op when the select's value already is `''`).
+ *
+ * They are only bases: neither may be a fixed string, because `PUT .../draft` checks nothing but
+ * the structure and a stage name is judged only at publish, so any name - `""` or `__blank__`
+ * included - can be one of the candidates. A fixed value would then share one option `value` with
+ * that candidate: choosing the stage would be read as clearing the field (the author's target
+ * silently replaced by "未设置"), and a carried `""` could not be told apart from a stage named
+ * like the sentinel. `stageTargetOptionValues` derives both from the candidates at hand, so every
+ * candidate writes its own name into `reject_to` / `retry_to` and only "未设置" clears the field.
  */
+const UNSET_TARGET = '__unset__';
 const BLANK_TARGET = '__blank__';
+
+/**
+ * The option values "未设置" and the carried-blank option get for the candidates `taken`.
+ *
+ * Both are chosen so they are not in `taken` and not equal to each other; the empty target is only
+ * ever produced by the "未设置" option, never by a stage that happens to be named like a sentinel.
+ */
+function stageTargetOptionValues(taken: readonly string[]): { unset: string; blank: string } {
+  const names = new Set(taken);
+  const unused = (base: string): string => {
+    let value = base;
+    while (names.has(value)) value = `${value}_`;
+    return value;
+  };
+  const unset = unused(UNSET_TARGET);
+  names.add(unset);
+  return { unset, blank: unused(BLANK_TARGET) };
+}
 
 /**
  * A stage reference field (`reject_to` / `retry_to`).
@@ -1195,21 +1224,22 @@ function StageTargetField({
       : [...stageNames, current];
   const selfTarget = current !== undefined && current === currentStage;
   const undeclared = current !== undefined && !stageNames.includes(current);
+  const { unset, blank: blankOption } = stageTargetOptionValues(options);
   return (
     <>
       <label className="field">
         {label}
         <select
-          value={blank ? BLANK_TARGET : (current ?? '')}
+          value={blank ? blankOption : (current ?? unset)}
           data-field={label}
           onChange={(event) => {
             const next = event.target.value;
-            onChange(next === '' || next === BLANK_TARGET ? undefined : next);
+            onChange(next === unset || next === blankOption ? undefined : next);
           }}
         >
-          <option value="">未设置</option>
+          <option value={unset}>未设置</option>
           {blank && (
-            <option value={BLANK_TARGET}>{`${JSON.stringify(carried)}（空字符串或纯空白）`}</option>
+            <option value={blankOption}>{`${JSON.stringify(carried)}（空字符串或纯空白）`}</option>
           )}
           {options.map((name) => (
             <option key={name} value={name}>
