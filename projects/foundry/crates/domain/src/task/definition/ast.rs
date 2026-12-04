@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::title::TitleTemplate;
-use crate::script::{EventFieldSet, VarType, VariableValue};
+use crate::script::{EventAccess, EventFieldSet, ScriptScope, VarType, VariableValue};
 
 /// The only AST schema version this interpreter understands.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -62,6 +62,90 @@ impl WorkflowBody {
             .and_then(|current| self.stage(current))
             .and_then(|stage| stage.reject_to.as_deref())
             .or(self.initial_stage.as_deref())
+    }
+
+    /// The variable types this workflow declares at task level. Task variables
+    /// are initialized when the task is created and survive stage changes, so a
+    /// script sees them in every stage.
+    pub fn var_types(&self) -> BTreeMap<String, VarType> {
+        self.vars
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.var_type))
+            .collect()
+    }
+
+    /// The names of the roles this workflow declares, in declaration order.
+    ///
+    /// A script names a role by name, so this is the list a script scope is
+    /// built from.
+    pub fn role_names(&self) -> Vec<String> {
+        self.roles.iter().map(|role| role.name.clone()).collect()
+    }
+
+    /// The names one script of `stage` can see, and the scope built from them.
+    pub fn script_scope<'a>(&self, stage: &'a WorkflowStage) -> StageScriptScope<'a> {
+        StageScriptScope::new(&self.var_types(), &self.role_names(), stage)
+    }
+}
+
+/// The names a script that runs in one stage can see, and the scope compiled and
+/// evaluated against them.
+///
+/// The visible variable types (the task's variables, the reserved `result`
+/// variable and the stage's own) and the role list must be the same set for the
+/// publish-time validator and the runtime interpreter: a definition that
+/// publishes must not be refused, or silently read a different name, at runtime.
+/// Building the scope here keeps that one list in one place, so a new visible
+/// name only has to be added once.
+pub struct StageScriptScope<'a> {
+    variables: BTreeMap<String, VarType>,
+    roles: Vec<String>,
+    stage: &'a WorkflowStage,
+}
+
+impl<'a> StageScriptScope<'a> {
+    /// The names visible in `stage`.
+    ///
+    /// `task_var_types` are the workflow's task variables and `roles` the role
+    /// names it declares; a caller that already has them (`validate` computes
+    /// both while checking the body) passes them rather than recomputing.
+    pub fn new(
+        task_var_types: &BTreeMap<String, VarType>,
+        roles: &[String],
+        stage: &'a WorkflowStage,
+    ) -> Self {
+        let mut variables = task_var_types.clone();
+        variables.insert(RESULT_VARIABLE.to_string(), VarType::String);
+        for (name, spec) in &stage.vars {
+            variables.insert(name.clone(), spec.var_type);
+        }
+        Self {
+            variables,
+            roles: roles.to_vec(),
+            stage,
+        }
+    }
+
+    /// The variable types a script may read and write in this stage.
+    pub fn variables(&self) -> &BTreeMap<String, VarType> {
+        &self.variables
+    }
+
+    /// The scope [`compile_action`](crate::script::compile_action),
+    /// [`compile_condition`](crate::script::compile_condition) and the runtime
+    /// evaluator take.
+    pub fn scope<'b>(
+        &'b self,
+        known_workflow: &'b dyn Fn(&str) -> bool,
+        event: EventAccess,
+    ) -> ScriptScope<'b> {
+        ScriptScope {
+            variables: &self.variables,
+            roles: &self.roles,
+            active_roles: &self.stage.active_roles,
+            known_workflow,
+            event,
+        }
     }
 }
 

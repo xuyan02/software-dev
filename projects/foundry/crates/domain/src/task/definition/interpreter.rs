@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::ast::{ENDED_STAGE, EventKind, RESULT_VARIABLE, WorkflowBody};
 use crate::script::{
-    EventAccess, EventData, RuntimeContext, ScriptIssue, ScriptScope, VarType, VariableValue,
-    compile_action, compile_condition, eval_condition, run_action,
+    EventAccess, EventData, RuntimeContext, ScriptIssue, VariableValue, compile_action,
+    compile_condition, eval_condition, run_action,
 };
 use crate::{
     TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext, WorkflowStage,
@@ -222,21 +222,6 @@ fn event_action(stage: &WorkflowStage, kind: EventKind) -> Option<&str> {
         .map(|event| event.action.as_str())
 }
 
-/// Variable types visible to a script: task variables, the reserved `result`
-/// variable and the current stage's variables.
-fn script_variables(body: &WorkflowBody, stage: &WorkflowStage) -> BTreeMap<String, VarType> {
-    let mut variables: BTreeMap<String, VarType> = body
-        .vars
-        .iter()
-        .map(|(name, spec)| (name.clone(), spec.var_type))
-        .collect();
-    variables.insert(RESULT_VARIABLE.to_string(), VarType::String);
-    for (name, spec) in &stage.vars {
-        variables.insert(name.clone(), spec.var_type);
-    }
-    variables
-}
-
 fn merged_values(ctx: &WorkflowContext<'_>) -> BTreeMap<String, VariableValue> {
     let mut values = ctx.task_variables().clone();
     for (name, value) in ctx.stage_variables() {
@@ -277,17 +262,10 @@ async fn run_script(
     event: Option<EventData<'_>>,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let variables = script_variables(body, stage);
-    let roles = role_names(ctx.workflow());
     let known = |_: &str| true;
+    let script_names = body.script_scope(stage);
     let compiled = {
-        let scope = ScriptScope {
-            variables: &variables,
-            roles: &roles,
-            active_roles: &stage.active_roles,
-            known_workflow: &known,
-            event: access,
-        };
+        let scope = script_names.scope(&known, access);
         compile_action(source, &scope).map_err(compile_error)?
     };
 
@@ -324,9 +302,8 @@ async fn evaluate_transitions(
     stage: &WorkflowStage,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let variables = script_variables(body, stage);
-    let roles = role_names(ctx.workflow());
     let known = |_: &str| true;
+    let script_names = body.script_scope(stage);
     let values = merged_values(ctx);
     let mut matched: Option<usize> = None;
     // A condition creates no children, but it counts the same list an action sees - the mutation's
@@ -334,13 +311,7 @@ async fn evaluate_transitions(
     let mut created_children = ctx.created_children().to_vec();
     for (index, transition) in stage.transitions.iter().enumerate() {
         let compiled = {
-            let scope = ScriptScope {
-                variables: &variables,
-                roles: &roles,
-                active_roles: &stage.active_roles,
-                known_workflow: &known,
-                event: EventAccess::Condition,
-            };
+            let scope = script_names.scope(&known, EventAccess::Condition);
             compile_condition(&transition.on, &scope).map_err(compile_error)?
         };
         let active = |role: &str| ctx.active_actors(role);
@@ -389,14 +360,6 @@ async fn evaluate_transitions(
         return ctx.complete_task(result);
     }
     ctx.enter_stage(&transition.to, reborrow(&mut conn)).await
-}
-
-fn role_names(workflow: &dyn TaskWorkflow) -> Vec<String> {
-    workflow
-        .roles()
-        .iter()
-        .map(|role| role.name.clone())
-        .collect()
 }
 
 fn compile_error(issues: Vec<ScriptIssue>) -> TaskError {

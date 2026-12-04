@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::Serialize;
 
 use super::ast::{
-    CreatedEffect, ENDED_STAGE, InitialValue, OperationSpec, RESULT_VARIABLE, SCHEMA_VERSION,
+    CreatedEffect, ENDED_STAGE, InitialValue, OperationSpec, SCHEMA_VERSION, StageScriptScope,
     VarSpec, WorkflowBody, WorkflowStage,
 };
 use crate::script::{
-    EventAccess, ScriptIssue, ScriptScope, VarType, compile_action, compile_condition, is_reserved,
+    EventAccess, ScriptIssue, VarType, compile_action, compile_condition, is_reserved,
 };
 use crate::{
     ABANDON_OPERATION, ACCEPT_OPERATION, REJECT_OPERATION, RETRY_OPERATION, START_OPERATION,
@@ -354,7 +354,7 @@ fn validate_stage(
             );
         }
     }
-    let variables = script_variables(task_var_types, stage);
+    let script_scope = StageScriptScope::new(task_var_types, declared_roles, stage);
 
     let mut scripts = StageScripts::default();
     let mut operation_names = HashSet::new();
@@ -396,9 +396,7 @@ fn validate_stage(
         }
         if let Some(compiled) = compile_stage_action(
             &operation.action,
-            stage,
-            &variables,
-            declared_roles,
+            &script_scope,
             is_known,
             EventAccess::Operation,
             format!("{operation_path}.action"),
@@ -424,9 +422,7 @@ fn validate_stage(
         }
         if let Some(compiled) = compile_stage_action(
             &event.action,
-            stage,
-            &variables,
-            declared_roles,
+            &script_scope,
             is_known,
             EventAccess::Event(event.event.field_set()),
             format!("{event_path}.action"),
@@ -487,9 +483,7 @@ fn validate_stage(
             );
         } else if let Some(reads) = compile_stage_condition(
             &transition.on,
-            stage,
-            &variables,
-            declared_roles,
+            &script_scope,
             is_known,
             format!("{transition_path}.on"),
             validation,
@@ -500,9 +494,7 @@ fn validate_stage(
         if !transition.action.trim().is_empty()
             && let Some(compiled) = compile_stage_action(
                 &transition.action,
-                stage,
-                &variables,
-                declared_roles,
+                &script_scope,
                 is_known,
                 EventAccess::Condition,
                 format!("{transition_path}.action"),
@@ -611,20 +603,6 @@ fn var_type_name(var_type: VarType) -> &'static str {
     }
 }
 
-/// Variable types visible to a script: task variables, the reserved `result`
-/// variable and the stage's variables.
-fn script_variables(
-    task_var_types: &BTreeMap<String, VarType>,
-    stage: &WorkflowStage,
-) -> BTreeMap<String, VarType> {
-    let mut variables = task_var_types.clone();
-    variables.insert(RESULT_VARIABLE.to_string(), VarType::String);
-    for (name, spec) in &stage.vars {
-        variables.insert(name.clone(), spec.var_type);
-    }
-    variables
-}
-
 fn validate_operation(
     operation: &OperationSpec,
     path: &str,
@@ -673,26 +651,16 @@ fn validate_operation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_stage_action(
     source: &str,
-    stage: &WorkflowStage,
-    variables: &BTreeMap<String, VarType>,
-    roles: &[String],
+    script_scope: &StageScriptScope<'_>,
     is_known: &dyn Fn(&str) -> bool,
     event: EventAccess,
     path: String,
     validation: &mut Validation,
 ) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     let known = |workflow: &str| is_known(workflow);
-    let scope = ScriptScope {
-        variables,
-        roles,
-        active_roles: &stage.active_roles,
-        known_workflow: &known,
-        event,
-    };
-    match compile_action(source, &scope) {
+    match compile_action(source, &script_scope.scope(&known, event)) {
         Ok(compiled) => Some((compiled.reads, compiled.writes)),
         Err(issues) => {
             report_script_issues(issues, path, validation);
@@ -701,24 +669,15 @@ fn compile_stage_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_stage_condition(
     source: &str,
-    stage: &WorkflowStage,
-    variables: &BTreeMap<String, VarType>,
-    roles: &[String],
+    script_scope: &StageScriptScope<'_>,
     is_known: &dyn Fn(&str) -> bool,
     path: String,
     validation: &mut Validation,
 ) -> Option<BTreeSet<String>> {
     let known = |workflow: &str| is_known(workflow);
-    let scope = ScriptScope {
-        variables,
-        roles,
-        active_roles: &stage.active_roles,
-        known_workflow: &known,
-        event: EventAccess::Condition,
-    };
+    let scope = script_scope.scope(&known, EventAccess::Condition);
     match compile_condition(source, &scope) {
         Ok(compiled) => Some(compiled.reads),
         Err(issues) => {
