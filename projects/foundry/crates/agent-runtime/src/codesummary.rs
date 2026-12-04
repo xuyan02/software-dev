@@ -1147,14 +1147,21 @@ impl Node for VerifyNode {
         } else {
             None
         };
-        // A group branch with no merge request and nothing staged is a branch whose push
-        // never landed. `arche push` is idempotent, so publishing it here is what makes the
-        // retry converge; without it the retry asked the platform for a merge request on a
-        // branch the remote does not have (`分支不存在`) and failed the same way for ever.
+        // A group branch with no merge request and nothing staged may be a branch whose push
+        // never landed (the commit is in the branch, the platform never saw it), or a branch
+        // that carries nothing to submit at all - `prepare` creates it from the target branch
+        // when the group has no design change to make, or when an earlier group already
+        // summarised its files. The local branch cannot tell the two apart: it exists in both
+        // cases. What separates them is the content the branch holds *relative to the target
+        // branch*: publishing the second kind pushed a branch whose head equals the target's
+        // and then asked for a merge request, which the platform refuses
+        // (`source branch has no new commit`), failing the group - and with it the whole
+        // maintenance round - every round, and making the `skipped` exit (`result =
+        // 'unchanged'`) unreachable.
         let mut publish = false;
         if group_mode && !has_staged && submitted_before.is_none() {
-            let source_branch = ctx.var::<String>("group_source_branch")?;
-            publish = branch_exists(&self.shell, &workspace, &source_branch).await;
+            let target_branch = ctx.var::<String>("group_target_branch")?;
+            publish = ahead_of_target(&self.shell, &workspace, &target_branch).await;
             if publish {
                 let pushed = arche(&self.shell, &workspace, "push".to_owned()).await?;
                 if pushed.exit_code != Some(0) {
@@ -1254,16 +1261,19 @@ async fn submitted_merge_request(ctx: &Context) -> Result<Option<Value>, NodeErr
         .cloned())
 }
 
-/// Whether the workspace carries `branch`. A local branch says nothing about the remote - a
-/// failed `arche push` leaves exactly the same branch behind - so it only answers "is there a
-/// commit to publish".
-async fn branch_exists(shell: &Arc<dyn Shell>, workspace: &str, branch: &str) -> bool {
-    match arche(shell, workspace, "branch list".to_owned()).await {
-        Ok(output) if output.exit_code == Some(0) => output
-            .stdout
-            .lines()
-            .map(|line| line.trim_start_matches(['*', ' ']).trim())
-            .any(|name| name == branch),
+/// Whether the checked-out branch holds design content `reference` does not - i.e. whether
+/// there is anything to publish. `arche diff --ref` compares the worktree, which equals the
+/// branch head once the round has committed, against the reference branch's snapshot, and
+/// prints one row per differing object after its two header lines.
+///
+/// This is the question the publish decision needs: "the branch exists" is true both for a
+/// branch left by a round whose push failed and for the branch `prepare` just created from
+/// the target, and only the first one has something to submit. A reference the workspace
+/// cannot resolve, or a diff that fails, answers "nothing to publish": the caller then takes
+/// the `skipped` exit instead of failing on a merge request the platform would refuse.
+async fn ahead_of_target(shell: &Arc<dyn Shell>, workspace: &str, reference: &str) -> bool {
+    match arche(shell, workspace, format!("diff --ref {}", q(reference))).await {
+        Ok(output) if output.exit_code == Some(0) => output.stdout.lines().count() > 2,
         _ => false,
     }
 }
@@ -1300,6 +1310,56 @@ mod tests {
 
     struct NoopShell;
 
+    /// Answers `arche diff --ref <branch>` the way the CLI does: two header lines, then one
+    /// row per differing object.
+    struct DiffShell {
+        rows: usize,
+        exit_code: i32,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl DiffShell {
+        fn with_rows(rows: usize) -> Arc<Self> {
+            Arc::new(Self {
+                rows,
+                exit_code: 0,
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn failing() -> Arc<Self> {
+            Arc::new(Self {
+                rows: 0,
+                exit_code: 128,
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Shell for DiffShell {
+        async fn upload(
+            &self,
+            _local: &std::path::Path,
+            _container_path: &str,
+        ) -> Result<(), ToolError> {
+            Ok(())
+        }
+
+        async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
+            self.seen.lock().unwrap().push(command.to_owned());
+            let mut stdout = String::from("--- design-consistency/1\n+++ worktree\n");
+            for _ in 0..self.rows {
+                stdout.push_str("M arche/requirement-system/shop\n");
+            }
+            Ok(ShellOutput {
+                exit_code: Some(self.exit_code),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
     #[async_trait]
     impl Shell for NoopShell {
         async fn upload(
@@ -1317,6 +1377,32 @@ mod tests {
                 stderr: String::new(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_branch_with_nothing_relative_to_the_target_has_nothing_to_publish() {
+        // The shape `prepare` leaves behind when the group has no design change: the branch
+        // was just created from the target, so the comparison is empty and the group takes
+        // the `skipped` exit instead of pushing a branch and asking for a merge request the
+        // platform refuses (`source branch has no new commit`).
+        let shell = DiffShell::with_rows(0);
+        assert!(
+            !ahead_of_target(&(shell.clone() as Arc<dyn Shell>), "/home/project", "base").await
+        );
+        assert_eq!(
+            shell.seen.lock().unwrap().as_slice(),
+            ["cd '/home/project' && arche diff --ref 'base'"]
+        );
+
+        // A branch a round committed to but whose `arche push` failed differs from the
+        // target, so there is something to publish.
+        let ahead = DiffShell::with_rows(1);
+        assert!(ahead_of_target(&(ahead as Arc<dyn Shell>), "/home/project", "base").await);
+
+        // A comparison that cannot be made says "nothing to publish": the group ends as
+        // unchanged rather than failing on a publish that would not converge either.
+        let failing = DiffShell::failing();
+        assert!(!ahead_of_target(&(failing as Arc<dyn Shell>), "/home/project", "base").await);
     }
 
     #[test]

@@ -432,11 +432,30 @@ impl<'a> WorkflowContext<'a> {
     }
 
     fn complete(&mut self, result: Option<TaskResult>) -> Result<(), TaskError> {
-        if !self
-            .dependencies
-            .iter()
-            .all(|dependency| dependency.state.is_terminal())
-        {
+        // A dependency that stopped in `failed` is not terminal (it can be retried), so it
+        // used to refuse *every* exit of this task: `start` and the stage operations answered
+        // `DependencyBlocked`, `retry` is only offered to a `Failed` task, and `abandon` - the
+        // one operation a human has on a task that is stuck - goes through this same gate.
+        // The dependent was left with no usable operation at all, and a chain of sequential
+        // children (a `failed` group, the groups behind it) stayed `pending` for ever.
+        //
+        // The exits below that end the task *because* of what its dependencies are - the
+        // failing results and `abandoned` - are exempt here, the same way the child gate is:
+        // the dependent reports the failure or is closed. It still cannot start on a
+        // dependency that never delivered: `set_state(Pending -> InProgress)` keeps refusing
+        // that, because working under a failed dependency is the one thing that must not
+        // happen.
+        let ends_because_of_what_is_not_there = result.as_ref().is_some_and(|result| {
+            matches!(
+                result.as_str(),
+                "failed" | "infeasible" | "obsolete" | "abandoned"
+            )
+        });
+        let dependency_finished = |dependency: &DependencyState| {
+            dependency.state.is_terminal()
+                || (ends_because_of_what_is_not_there && dependency.state == TaskState::Failed)
+        };
+        if !self.dependencies.iter().all(dependency_finished) {
             return Err(TaskError::DependencyBlocked);
         }
         // A task that ends as a failure ends *because* of what its children are: the stage

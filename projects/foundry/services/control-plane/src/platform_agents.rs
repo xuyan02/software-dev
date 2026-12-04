@@ -2027,7 +2027,6 @@ const DESIGN_ITERATION_VERIFIER_TOOLS: &[&str] = &[
 ];
 
 const DEVELOPMENT_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
-    "shell",
     "development_pool_batch",
     "task_spawn_children",
     "task_children",
@@ -2042,7 +2041,6 @@ const DEVELOPMENT_ITERATION_DISPATCHER_TOOLS: &[&str] = &[
 ];
 
 const DEVELOPMENT_ITERATION_VERIFIER_TOOLS: &[&str] = &[
-    "shell",
     "task_get",
     "task_children",
     "task_allowed_operations",
@@ -3021,6 +3019,25 @@ mod tests {
             assert!(
                 !template.skills.contains(&"design-writing"),
                 "{id} must not load the content writing guide"
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_that_does_not_ask_for_the_shell_does_not_declare_it() {
+        // agentd registers the shell tools only for a definition whose `shell` is true, and
+        // `reconcile_platform_agent_definitions` writes this list back into
+        // `agent_definitions.tools` on every start: a `"shell"` entry under `shell: false`
+        // is dropped by the process while the stored definition keeps advertising the
+        // capability to everything that reads it (the agents page, `agents_list`).
+        for template in TEMPLATES {
+            if template.shell {
+                continue;
+            }
+            assert!(
+                !template.tools.contains(&"shell"),
+                "{} is shell: false but declares the shell tool",
+                template.id
             );
         }
     }

@@ -40,7 +40,12 @@ scripts/new-project.sh <name>
 
 脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`、把新包名写进
 `deny.toml` 每一层 `[bans] crates` 列表、在 `docs/projects.md`（唯一的工程登记处）追加一行。任何一步
-失败都会把目录与这三个文件恢复到运行前，因此失败后可以直接重试。同一规则由
+失败都会把目录与这三个文件恢复到运行前，因此失败后可以直接重试。
+
+`<name>` 是 kebab-case，而且必须是 cargo 能当包名、换算出的 crate 名能过 lint 门禁的名称：不能有首尾或
+连续连字符（`demo--app` 的 crate 名 `demo__app` 不是 snake case，`clippy -D warnings` 直接失败），不能以
+数字开头，也不能是 Rust 关键字（`self`、`type`、`match` 等 cargo 会直接拒绝）。脚本在落盘前就拒绝这些
+形态，而不是等下一次 `scripts/check-all.sh` 在根 `Cargo.toml` 上报错。同一规则由
 `scripts/check-deny-coverage.sh` 在门禁里复核：根 `Cargo.toml` 的每个 member 都必须在 `deny.toml`
 里被点名，`deny.toml` 里的每个名字也必须是 member。
 

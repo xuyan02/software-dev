@@ -101,7 +101,7 @@ impl AgentSupervisor {
             return;
         }
         for (_, pid) in &pids {
-            terminate(*pid);
+            terminate_agentd(*pid);
         }
         for _ in 0..50 {
             if pids.iter().all(|(_, pid)| !process_alive(*pid)) {
@@ -131,8 +131,10 @@ impl AgentSupervisor {
             }
         };
         for process in processes {
-            let Some(pid) = process.pid else { continue };
-            if process_alive(pid) && is_agentd(pid) {
+            if let Some(pid) = process.pid
+                && process_alive(pid)
+                && is_agentd(pid)
+            {
                 tracing::warn!(
                     agent_id = %process.agent_definition_id,
                     pid,
@@ -145,10 +147,17 @@ impl AgentSupervisor {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if process_alive(pid) {
+                if process_alive(pid) && is_agentd(pid) {
                     kill_force(pid);
                 }
             }
+            // The row is what an earlier generation left behind, and its agentd exited with
+            // that process (`PR_SET_PDEATHSIG`), so the exit task that revokes the token never
+            // ran: the session it was minted with keeps working as the agent account for the
+            // rest of its TTL while `/agents` reports the agent as stopped. Reaping is the
+            // only code that runs after that generation, so it is where the credential is
+            // handed back - whether or not the process was still alive.
+            self.revoke_sessions_of(process.agent_definition_id).await;
             let _ = self
                 .store
                 .agent_process_stopped(process.agent_definition_id)
@@ -228,12 +237,19 @@ impl AgentSupervisor {
             );
         }
 
-        // A previous control-plane process may have left an agentd behind.
-        if let Some(pid) = self.process_pid(id).await
-            && process_alive(pid)
-        {
-            terminate(pid);
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        // A previous control-plane process may have left an agentd behind. Its token was
+        // minted by that process, whose exit task - the only place that revokes it - never
+        // ran, so the session is still valid and nothing but this takeover will retire it.
+        // The revoke happens before the new session is minted, so it cannot take the token
+        // this start is about to hand out.
+        if let Some(pid) = self.process_pid(id).await {
+            if process_alive(pid) && is_agentd(pid) {
+                terminate_agentd(pid);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            // Signalling is not enough: the token of that process is only retired by the
+            // account-wide revoke.
+            self.revoke_sessions_of(id).await;
         }
 
         let token = new_session_token();
@@ -371,7 +387,7 @@ impl AgentSupervisor {
     pub async fn stop(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
         self.stopping.lock().await.insert(id);
         if let Some(pid) = self.process_pid(id).await {
-            terminate(pid);
+            terminate_agentd(pid);
         }
         if !self.running.lock().await.contains(&id) {
             // The child-exit task writes the terminal state and then removes
@@ -403,7 +419,22 @@ impl AgentSupervisor {
     /// removes the database rows first, so the pid is captured beforehand.
     pub async fn stop_pid(&self, id: Uuid, pid: i32) {
         self.stopping.lock().await.insert(id);
-        terminate(pid);
+        terminate_agentd(pid);
+    }
+
+    /// Retire the session an earlier agentd of `id` was minted with. The account is what the
+    /// session belongs to, so the lookup is the one every other session write here makes.
+    async fn revoke_sessions_of(&self, id: Uuid) {
+        let Ok(Some(definition)) = self.store.agent_definition(id).await else {
+            return;
+        };
+        if let Err(error) = self
+            .store
+            .revoke_account_sessions(definition.account_id)
+            .await
+        {
+            tracing::warn!(agent_id = %id, %error, "cannot revoke the sessions of a replaced agentd");
+        }
     }
 
     async fn process_pid(&self, id: Uuid) -> Option<i32> {
@@ -529,6 +560,21 @@ fn is_agentd(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|comm| comm.trim() == "foundry-agentd")
         .unwrap_or(false)
+}
+
+/// Signal a pid the supervisor still believes is its agentd, after asking the same question
+/// `shutdown_all` and `reap_orphans` ask: `agent_processes.pid` is written by the child's exit
+/// task, and every one of those writes is best effort (`let _ = ...`), so a row can name a
+/// pid which has since exited and been handed to an unrelated process of the host - the same
+/// machine runs Postgres, podman and everything else. Only the processes this supervisor
+/// spawned (`terminate`/`kill_force` at the spawn and takeover sites) may be signalled
+/// unguarded.
+fn terminate_agentd(pid: i32) {
+    if process_alive(pid) && is_agentd(pid) {
+        terminate(pid);
+    } else {
+        tracing::debug!(pid, "not signalling a pid that is no longer an agentd");
+    }
 }
 
 fn terminate(pid: i32) {

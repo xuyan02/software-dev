@@ -100,11 +100,15 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 组任务失败进入 `failed` 阶段，可由项目维护者重试或放弃；重试复用同一 Task 和同一 MR。
 
 `waiting` 阶段的判据读组任务**当前状态**，不用事件累加：`count_failed_children('code_summary_group') > 0`
-立即以 `result = 'failed'` 结束本轮（失败的组不是终态，串行排在它后面的组因为依赖未满足不会启动，
-所以没有可等的东西；维护者重试失败组后它们才会继续），`count_abandoned_children('code_summary_group') > 0`
-且没有活跃组时同样结束为失败——被放弃的组是 `completed` + `result = 'abandoned'`，`count_children` 会把
-它当成功、`count_failed_children` 看不到它，只有这个判据能发现「这一组设计从未合入」。任务变量
-`finished` / `merged` / `abandoned` 只用于展示，不参与判定。
+时本轮进入 `waiting_failed`（失败的组不是终态，串行排在它后面的组因为依赖未满足不会启动，所以没有可等
+的东西；维护者重试失败组后它们才会继续），`count_abandoned_children('code_summary_group') > 0` 且没有
+活跃组时同样进入 `waiting_failed`——被放弃的组是 `completed` + `result = 'abandoned'`，`count_children`
+会把它当成功、`count_failed_children` 看不到它，只有这个判据能发现「这一组设计从未合入」。
+`waiting_failed` 是带 `retry_to: waiting` 的失败阶段：本轮停在可重试的 `Failed`，重试失败的组（复用同一
+Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组继续执行、集成分支照常审查合入并清理。它不用
+`ended` + `result = 'failed'` 结束，因为那是终态：父任务 `Completed` 之后，仍然 `pending` 的组和已经建好
+的集成分支都再没有阶段能收口（这些组也只能被人工逐个放弃）。`waiting` 的 `child.state_changed` 事件不写
+任何变量，它只是让阶段在组报告状态时重新判定 transition。
 
 ## Code summary group
 
@@ -124,9 +128,12 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 `summary` 阶段是否「已经有东西在等审查/合入」由平台记录回答（`merge_request get_for_task`），
 不看本地分支：本地有同名分支既不代表它推送成功（上一轮 `arche push` 失败时重试就停在这种形状），
-也不代表这一轮有内容要评审。因此：本轮暂存了改动 → 提交、推送、提交 MR；没有暂存改动但本地有组分支
-且平台还没有 MR → 重新 `arche push`（幂等）后再提交 MR，这样一次失败的推送能在重试中收敛；其余情况
-复用平台已记录的 MR。
+也不代表这一轮有内容要评审（`prepare` 在没有改动时也会从目标分支建出这个分支）。因此：本轮暂存了改动
+→ 提交、推送、提交 MR；没有暂存改动、平台还没有 MR、但分支相对 `group_target_branch` 有内容
+（`arche diff --ref`）→ 重新 `arche push`（幂等）后再提交 MR，这样一次失败的推送能在重试中收敛；
+没有内容可提交 → 走 `skipped`（`result = 'unchanged'`），不推送也不创建 MR——推送一个 head 等于目标
+分支的分支只会换来平台的 `source branch has no new commit`，让本组每轮都 `failed`；其余情况复用平台
+已记录的 MR。
 
 `submitted` 与 `resubmitted` 分开表达「这一轮有没有新内容」：summary 节点把本轮是否产生改动写成
 `changed` 交给 agentd，`submitted + changed` 发 `submitted`（新内容，`resubmit_rounds` 归零），

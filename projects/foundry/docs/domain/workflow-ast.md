@@ -200,7 +200,13 @@
 - 一次触发器至多执行一条 transition；进入新 stage 后不会再次求值。
 - 自转移按一次新的进入处理：stage 变量重置为初始值、task 变量保留、`active_roles` 重新激活、`created` 重新执行。
 - `to` 为 `ended` 时任务完成：若内置 `result` 非空则写入 `task.result`，写入 `completed_at`，清空 active actors；`task.stage` 保持为转移前的 stage。
-- 若 Task 仍有未完成依赖或未终止的直接子任务，完成被拒绝。
+- 完成要求依赖与直接子任务都已就位，但两处闸门都带同一组例外：`result` 为 `failed` / `infeasible` /
+  `obsolete` / `abandoned` 时，停在这一刻的「失败」依赖或子任务不再阻挡——这些出口正是因为依赖或子任务
+  没送达才发生，而 `failed` 不是终态，要求它先终态会让出口永远不可达。仍在 `pending` / `in_progress`
+  的依赖和子任务照样拒绝（工作还在进行，不能在它下面收尾）。所以内置流程可以在子任务 `failed` 时进入
+  `ended` 并设置 `result = 'failed'`，也可以在放弃时关掉一个还有失败子任务/失败依赖的任务。规则细节见
+  `crates/domain/src/task/workflow.rs` 的 `complete`，状态口径见
+  [state-machines](state-machines.md#task)。
 - transition 不能创建子任务或设置 `task.state`。
 - 没有任何 `on` 为 true 时，stage 不变，变量保留。
 

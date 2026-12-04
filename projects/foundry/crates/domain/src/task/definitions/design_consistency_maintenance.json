@@ -15,21 +15,9 @@
       "type": "int",
       "display_name": "Expected groups"
     },
-    "merged": {
-      "type": "int",
-      "display_name": "Merged groups"
-    },
-    "abandoned": {
-      "type": "int",
-      "display_name": "Abandoned groups"
-    },
     "no_changes": {
       "type": "bool",
       "display_name": "No changes"
-    },
-    "finished": {
-      "type": "int",
-      "display_name": "Finished groups"
     }
   },
   "initial_stage": "dispatch",
@@ -90,14 +78,14 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'code_summary_group' and event.child.state == 'completed' {\n  finished = finished + 1\n  if event.child.result == 'merged' { merged = merged + 1 }\n  if event.child.result == 'abandoned' { abandoned = abandoned + 1 }\n}"
+          "action": ""
         }
       ],
       "transitions": [
         {
           "on": "count_failed_children('code_summary_group') > 0 or (count_abandoned_children('code_summary_group') > 0 and count_active_children('code_summary_group') == 0)",
           "action": "result = 'failed'",
-          "to": "ended"
+          "to": "waiting_failed"
         },
         {
           "on": "count_children('code_summary_group') > 0 and count_active_children('code_summary_group') == 0",
@@ -714,6 +702,11 @@
       "name": "structure_failed",
       "active_roles": [],
       "retry_to": "structure_synthesis"
+    },
+    {
+      "name": "waiting_failed",
+      "active_roles": [],
+      "retry_to": "waiting"
     },
     {
       "name": "dispatch_failed",

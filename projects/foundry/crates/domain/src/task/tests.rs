@@ -902,6 +902,83 @@ fn dependencies_gate_the_start_transition() {
 }
 
 #[test]
+fn a_failed_dependency_still_blocks_the_start_but_not_the_exit() {
+    // `failed` is not terminal - it can be retried - so a dependency in that state used to
+    // refuse every operation of the dependent task: `started` and the stage operations
+    // answered `DependencyBlocked`, `retry` is only offered to a `Failed` task, and `abandon`
+    // went through the same gate in `complete()`. A downstream task of a failed one (the
+    // groups a failed `code_summary_group` never let start) could neither run nor be closed.
+    let workflow = builtin("goal_clarification");
+    let leaf = task(
+        "goal_clarification",
+        TaskState::Pending,
+        Some("clarification"),
+    );
+    let task_id = leaf.id;
+    let clarifier = Uuid::now_v7();
+    let state = aggregate(
+        leaf,
+        vec![actor(task_id, "clarifier", clarifier, true)],
+        vec![DependencyState {
+            task_id: Uuid::now_v7(),
+            state: TaskState::Failed,
+            result: Some(TaskResult::new("failed")),
+        }],
+        vec![],
+    );
+
+    // Working under a dependency that never delivered is still refused.
+    let error = apply(
+        &workflow,
+        state.clone(),
+        TaskEvent::Operation {
+            operation: OperationName::new("started"),
+            actor_id: clarifier,
+        },
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(error, TaskError::DependencyBlocked);
+
+    // Closing it is not: `abandoned` is the exit a human has on a task that cannot proceed,
+    // and the reason it cannot proceed is the dependency this exemption covers.
+    let abandoned = operation(&workflow, state, "abandon", Uuid::now_v7());
+    assert_eq!(abandoned.task.state, TaskState::Completed);
+    assert_eq!(
+        abandoned.task.result.as_ref().map(TaskResult::as_str),
+        Some("abandoned")
+    );
+
+    // A dependency that is still work in flight keeps blocking that exit: nothing may report
+    // failure or give up on a task whose dependency is still being worked on.
+    let running = aggregate(
+        task(
+            "goal_clarification",
+            TaskState::Pending,
+            Some("clarification"),
+        ),
+        vec![],
+        vec![DependencyState {
+            task_id: Uuid::now_v7(),
+            state: TaskState::InProgress,
+            result: None,
+        }],
+        vec![],
+    );
+    let error = apply(
+        &workflow,
+        running,
+        TaskEvent::Operation {
+            operation: OperationName::new("abandon"),
+            actor_id: Uuid::now_v7(),
+        },
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(error, TaskError::DependencyBlocked);
+}
+
+#[test]
 fn parent_cannot_complete_above_an_active_child() {
     let workflow = builtin("goal_clarification");
     let leaf = task(
@@ -2499,11 +2576,60 @@ fn design_consistency_maintenance_fails_when_a_group_is_abandoned() {
         TaskState::Completed,
         "abandoned",
     );
-    assert_eq!(mutation.task.state, TaskState::Completed);
-    assert_eq!(
-        mutation.task.result.as_ref().map(TaskResult::as_str),
-        Some("failed")
+    // A group that never landed is not a round that ended: the round goes to its failure
+    // stage instead of `ended`, so `retry` re-enters `waiting` after the group has been dealt
+    // with and the remaining stages (integration, human review, cleanup) still run. Ending
+    // the round here left the integration branch - and the groups behind the failed one -
+    // with no stage left to collect them.
+    // The round stops in a retryable failure stage, not in `ended`: its state is `Failed`
+    // (so `retry` is offered) and the stage says where the retry re-enters.
+    assert_eq!(mutation.task.stage.as_deref(), Some("waiting_failed"));
+    assert_eq!(mutation.task.state, TaskState::Failed);
+}
+
+#[test]
+fn a_round_stopped_by_a_failed_group_retries_back_into_waiting() {
+    // The failure stage declares `retry_to: waiting`, so the round a failed group stopped is
+    // not over: once the maintainer has retried the group (the documented recovery - it reuses
+    // the same Task and the same merge request), retrying the round re-enters `waiting`, the
+    // groups behind the failed one start, and the integration branch the round already
+    // produced is still reviewed, merged and cleaned up by the stages after it.
+    let workflow = builtin("design_consistency_maintenance");
+    let failed = Uuid::now_v7();
+    let state = aggregate(
+        with_vars(
+            &workflow,
+            task(
+                "design_consistency_maintenance",
+                TaskState::InProgress,
+                Some("waiting"),
+            ),
+        ),
+        vec![],
+        vec![],
+        vec![group(failed, TaskState::Failed, "failed")],
     );
+    let stopped = group_reported(&workflow, state, failed, TaskState::Failed, "failed");
+    assert_eq!(stopped.task.stage.as_deref(), Some("waiting_failed"));
+
+    let retried = operation(
+        &workflow,
+        aggregate_of(stopped),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("waiting"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+
+    // With the group delivered, the same round moves on instead of failing again.
+    let resumed = aggregate(
+        retried.task,
+        retried.actors,
+        retried.dependencies,
+        vec![group(failed, TaskState::Completed, "merged")],
+    );
+    let mutation = group_reported(&workflow, resumed, failed, TaskState::Completed, "merged");
+    assert_eq!(mutation.task.stage.as_deref(), Some("structure_survey"));
 }
 
 #[test]
@@ -2532,11 +2658,15 @@ fn design_consistency_maintenance_fails_on_a_failed_group_before_later_groups_st
         ],
     );
     let mutation = group_reported(&workflow, state, failed, TaskState::Failed, "failed");
-    assert_eq!(mutation.task.state, TaskState::Completed);
-    assert_eq!(
-        mutation.task.result.as_ref().map(TaskResult::as_str),
-        Some("failed")
-    );
+    // The round stops in the `waiting_failed` stage rather than `ended`: the group behind the
+    // failed one is still `pending`, and a `Completed` parent has no operation left that
+    // could retry it, abandon it or merge the integration branch the round already produced.
+    // From here `retry` (after the group is retried) re-enters `waiting` and the round
+    // finishes the same run.
+    // The round stops in a retryable failure stage, not in `ended`: its state is `Failed`
+    // (so `retry` is offered) and the stage says where the retry re-enters.
+    assert_eq!(mutation.task.stage.as_deref(), Some("waiting_failed"));
+    assert_eq!(mutation.task.state, TaskState::Failed);
 }
 
 #[test]

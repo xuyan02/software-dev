@@ -45,6 +45,95 @@ enum BranchPairRequest {
     Open(u64),
     /// Already merged, with the commit the provider recorded for the merge (if any).
     Merged(u64, Option<String>),
+    /// The provider still lists a request for this pair, but it was closed without being
+    /// merged. It cannot be merged as it is and cannot be created a second time either, so the
+    /// delivery reopens it. Treating it as `Open` (anything not merged used to be `Open`) sent
+    /// `merge` at a closed request, which the provider refuses with 405 - and the local record
+    /// stayed `Open` for ever, with the provider's real answer (a request that was closed, not
+    /// a merge that failed) nowhere in the error.
+    Closed(u64),
+}
+
+/// What a listed request says about the change the (source, target) pair asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairState {
+    Open,
+    Merged,
+    Closed,
+}
+
+/// The request that answers for the pair. An open one is resumable and wins; a merged one
+/// means the change is already delivered; a closed one is the leftover of an earlier delivery
+/// and is the last resort - it is listed so that it is not mistaken for either of the others.
+fn select_request(
+    requests: impl IntoIterator<Item = (u64, PairState, Option<String>)>,
+) -> Option<BranchPairRequest> {
+    let requests: Vec<(u64, PairState, Option<String>)> = requests.into_iter().collect();
+    let find = |state: PairState| {
+        requests
+            .iter()
+            .find(|(_, candidate, _)| *candidate == state)
+    };
+    if let Some((number, _, _)) = find(PairState::Open) {
+        return Some(BranchPairRequest::Open(*number));
+    }
+    if let Some((number, _, commit)) = find(PairState::Merged) {
+        return Some(BranchPairRequest::Merged(*number, commit.clone()));
+    }
+    find(PairState::Closed).map(|(number, _, _)| BranchPairRequest::Closed(*number))
+}
+
+/// GitHub's view of one listed pull request. `merged_at` is set for a merged request, and a
+/// request that is neither merged nor open was closed without merging.
+fn github_request(item: &Value) -> Option<(u64, PairState, Option<String>)> {
+    let number = item.get("number").and_then(Value::as_u64)?;
+    let merged = item
+        .get("merged_at")
+        .map(|at| !at.is_null())
+        .unwrap_or(false);
+    let closed = item
+        .get("closed_at")
+        .map(|at| !at.is_null())
+        .unwrap_or(false)
+        || item.get("state").and_then(Value::as_str) == Some("closed");
+    let state = if merged {
+        PairState::Merged
+    } else if closed {
+        PairState::Closed
+    } else {
+        PairState::Open
+    };
+    Some((
+        number,
+        state,
+        item.get("merge_commit_sha")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
+}
+
+/// GitLab's view of one listed merge request. `locked` is a merged request whose discussions
+/// were locked, so it is `Merged`; a state a delivery has nothing to say about (`synchronizing`
+/// on an older instance) is skipped rather than guessed at.
+fn gitlab_request(item: &Value) -> Option<(u64, PairState, Option<String>)> {
+    let iid = item.get("iid").and_then(Value::as_u64)?;
+    let state = match item
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "opened" => PairState::Open,
+        "merged" | "locked" => PairState::Merged,
+        "closed" => PairState::Closed,
+        _ => return None,
+    };
+    Some((
+        iid,
+        state,
+        item.get("merge_commit_sha")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
 }
 
 #[async_trait]
@@ -111,6 +200,29 @@ impl GitDelivery for GitDeliveryService {
                     // when it recorded none, with the commit whose change is on the target
                     // branch.
                     BranchPairRequest::Merged(number, commit) => (number, commit),
+                    // Closed without being merged: neither resumable nor replaceable, so the
+                    // request the provider already has is put back to `open` and completed,
+                    // instead of failing every delivery from here on.
+                    BranchPairRequest::Closed(number) => {
+                        self.github_reopen(
+                            github.api_base(),
+                            &credential.token,
+                            &owner,
+                            &name,
+                            number,
+                        )
+                        .await?;
+                        let commit = self
+                            .github_merge(
+                                github.api_base(),
+                                &credential.token,
+                                &owner,
+                                &name,
+                                number,
+                            )
+                            .await?;
+                        (number, commit)
+                    }
                 };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
@@ -157,6 +269,11 @@ impl GitDelivery for GitDeliveryService {
                     // fast-forward merge, which is the shape this delivery produces, so the
                     // missing sha must not turn into a second merge call.
                     BranchPairRequest::Merged(iid, commit) => (iid, commit),
+                    BranchPairRequest::Closed(iid) => {
+                        self.gitlab_reopen(&base, token, &path, iid).await?;
+                        let commit = self.gitlab_merge(&base, token, &path, iid).await?;
+                        (iid, commit)
+                    }
                 };
                 Ok(DeliveryOutcome {
                     merge_commit: merge_commit.unwrap_or_else(|| merge_request.head_commit.clone()),
@@ -243,39 +360,43 @@ impl GitDeliveryService {
             .map_err(|error| error.to_string())?;
         if response.status().is_success() {
             let value: Value = response.json().await.map_err(|error| error.to_string())?;
-            if let Some(found) = value.as_array().and_then(|items| {
-                let number = |item: &Value| item.get("number").and_then(Value::as_u64);
-                let merged = |item: &Value| {
-                    item.get("merged_at")
-                        .map(|at| !at.is_null())
-                        .unwrap_or(false)
-                };
-                items
-                    .iter()
-                    .find(|item| !merged(item) && number(item).is_some())
-                    .or_else(|| {
-                        items
-                            .iter()
-                            .find(|item| merged(item) && number(item).is_some())
-                    })
-                    .and_then(|item| {
-                        let number = number(item)?;
-                        Some(if merged(item) {
-                            BranchPairRequest::Merged(
-                                number,
-                                item.get("merge_commit_sha")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                            )
-                        } else {
-                            BranchPairRequest::Open(number)
-                        })
-                    })
-            }) {
+            let listed = value.as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(found) = select_request(listed.iter().filter_map(github_request)) {
                 return Ok(found);
             }
         }
         Err(format!("GitHub pull request failed ({status}): {body}"))
+    }
+
+    /// Put a pull request GitHub closed back into `open`. The delivery reopens rather than
+    /// creates: GitHub refuses a second pull request for a head that already has one, so
+    /// "closed" would otherwise be a state no delivery can leave - and the reopened request
+    /// keeps the provider's own number and discussion attached to the change.
+    async fn github_reopen(
+        &self,
+        api: &str,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<(), String> {
+        let response = self
+            .client
+            .patch(format!("{api}/repos/{owner}/{repo}/pulls/{number}"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(&json!({ "state": "open" }))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "GitHub pull request {number} is closed and cannot be reopened ({}): {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            ));
+        }
+        Ok(())
     }
 
     async fn github_merge(
@@ -353,40 +474,41 @@ impl GitDeliveryService {
             .map_err(|error| error.to_string())?;
         if response.status().is_success() {
             let value: Value = response.json().await.map_err(|error| error.to_string())?;
-            if let Some(found) = value.as_array().and_then(|items| {
-                let iid = |item: &Value| item.get("iid").and_then(Value::as_u64);
-                let state = |item: &Value| {
-                    item.get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                items
-                    .iter()
-                    .find(|item| state(item) == "opened" && iid(item).is_some())
-                    .or_else(|| {
-                        items
-                            .iter()
-                            .find(|item| state(item) == "merged" && iid(item).is_some())
-                    })
-                    .and_then(|item| {
-                        let iid = iid(item)?;
-                        Some(if state(item) == "merged" {
-                            BranchPairRequest::Merged(
-                                iid,
-                                item.get("merge_commit_sha")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                            )
-                        } else {
-                            BranchPairRequest::Open(iid)
-                        })
-                    })
-            }) {
+            let listed = value.as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(found) = select_request(listed.iter().filter_map(gitlab_request)) {
                 return Ok(found);
             }
         }
         Err(format!("GitLab merge request failed ({status}): {body}"))
+    }
+
+    /// Same as `github_reopen`: a closed merge request is reopened instead of replaced.
+    async fn gitlab_reopen(
+        &self,
+        base: &str,
+        token: &str,
+        path: &str,
+        iid: u64,
+    ) -> Result<(), String> {
+        let project = encode_path(path);
+        let response = self
+            .client
+            .put(format!(
+                "{base}/api/v4/projects/{project}/merge_requests/{iid}"
+            ))
+            .header("PRIVATE-TOKEN", token)
+            .json(&json!({ "state_event": "reopen" }))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "GitLab merge request {iid} is closed and cannot be reopened ({}): {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            ));
+        }
+        Ok(())
     }
 
     async fn gitlab_merge(
@@ -565,6 +687,83 @@ mod tests {
             Provider::GitLab { .. }
         ));
         assert!(matches!(provider("file:///tmp/repo.git"), Provider::Direct));
+    }
+
+    #[test]
+    fn a_request_closed_without_a_merge_is_its_own_state() {
+        // `state=all` lists three different things for one branch pair, and they must not be
+        // collapsed: an open request is resumed, a merged one means the change is delivered,
+        // and a closed one is neither - merging it is refused by the provider and so is
+        // creating a second request for the same head, so it has to be reopened.
+        let closed = json!({
+            "number": 7,
+            "state": "closed",
+            "closed_at": "2024-01-01T00:00:00Z",
+            "merged_at": null,
+            "merge_commit_sha": null,
+        });
+        let open = json!({
+            "number": 8,
+            "state": "open",
+            "closed_at": null,
+            "merged_at": null,
+        });
+        let merged = json!({
+            "number": 9,
+            "state": "closed",
+            "closed_at": "2024-01-02T00:00:00Z",
+            "merged_at": "2024-01-02T00:00:00Z",
+            "merge_commit_sha": "abc123",
+        });
+        assert_eq!(github_request(&closed), Some((7, PairState::Closed, None)));
+        assert_eq!(github_request(&open), Some((8, PairState::Open, None)));
+        assert_eq!(
+            github_request(&merged),
+            Some((9, PairState::Merged, Some("abc123".to_string())))
+        );
+
+        // Only the closed request exists: the delivery reopens that number instead of
+        // reporting "open" and merging something the provider has already closed.
+        assert!(matches!(
+            select_request([github_request(&closed).unwrap()]),
+            Some(BranchPairRequest::Closed(7))
+        ));
+        // An open request wins over both, and a merged one wins over a closed one.
+        assert!(matches!(
+            select_request([7, 8].into_iter().filter_map(|number| match number {
+                7 => github_request(&closed),
+                _ => github_request(&open),
+            })),
+            Some(BranchPairRequest::Open(8))
+        ));
+        assert!(matches!(
+            select_request([
+                github_request(&closed).unwrap(),
+                github_request(&merged).unwrap()
+            ]),
+            Some(BranchPairRequest::Merged(9, _))
+        ));
+
+        // GitLab: `locked` is a merged request whose discussions were locked, and a state a
+        // delivery knows nothing about is skipped rather than read as open.
+        let gitlab_closed = json!({"iid": 3, "state": "closed"});
+        let gitlab_locked = json!({"iid": 4, "state": "locked", "merge_commit_sha": null});
+        assert_eq!(
+            gitlab_request(&gitlab_closed),
+            Some((3, PairState::Closed, None))
+        );
+        assert_eq!(
+            gitlab_request(&gitlab_locked),
+            Some((4, PairState::Merged, None))
+        );
+        assert_eq!(
+            gitlab_request(&json!({"iid": 5, "state": "synchronizing"})),
+            None
+        );
+        assert!(matches!(
+            select_request([gitlab_request(&gitlab_closed).unwrap()]),
+            Some(BranchPairRequest::Closed(3))
+        ));
     }
 
     #[test]

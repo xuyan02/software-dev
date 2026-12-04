@@ -801,8 +801,9 @@ const MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS: u32 = 20;
 /// time, which would otherwise be the only way to re-arm the count.
 const ARCHIVE_MERGE_REQUEST_BACKOFF: Duration = Duration::from_secs(300);
 
-/// One task's attempts at getting its missing merge request created: the count picks the
-/// log level, the timestamp provides the back-off above.
+/// One task's attempts at getting its missing merge request created: the count decides when
+/// the failure is recorded on the task (once, at the cap), the timestamp provides the
+/// back-off above.
 #[derive(Default)]
 struct MissingMergeRequestAttempts {
     attempts: u32,
@@ -819,8 +820,10 @@ struct MissingMergeRequestAttempts {
 /// exists for. It runs once per second, so an unconditional retry hammered the gateway and
 /// wrote one `warn` per second per stuck task, and the person waiting on the task saw only
 /// "waiting for approval with nothing to approve". Attempts are counted per task, the fast
-/// retries stop after `MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS`, and both the slow retries and the
-/// final failure are recorded on the task itself.
+/// retries stop after `MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS`, the retries then continue at
+/// `ARCHIVE_MERGE_REQUEST_BACKOFF`, and the failure is recorded on the task itself *once* -
+/// on the attempt that reaches the cap - so the notice stays the first thing a reader sees
+/// instead of one of hundreds of identical copies.
 async fn ensure_arche_merge_requests(
     store: &PostgresStore,
     merge_requests: &MergeRequestService,
@@ -883,13 +886,22 @@ async fn ensure_arche_merge_requests(
             )
             .await
         {
-            let attempt = {
+            // The count stops at the cap, and the notice below is tied to *reaching* it
+            // rather than to every attempt: the slow retries go on for as long as the task
+            // stays in `human_review` (that is the point of the back-off), so writing the
+            // same comment on each of them grew the task's comment list without bound
+            // (one every 300 s, ~288 a day) and buried the first failure - the one that
+            // names the branch a person has to fix - under hundreds of copies. Now the
+            // notice (and the `error` line) appears exactly once per task, on the attempt
+            // that reaches the cap, and a later successful creation re-arms it.
+            let (attempt, reached_cap_now) = {
                 let state = attempts.entry(task_id).or_default();
-                state.attempts += 1;
                 state.last_attempt = Some(Instant::now());
-                state.attempts
+                let before = state.attempts;
+                state.attempts = (state.attempts + 1).min(MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS);
+                (state.attempts, before < MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS)
             };
-            if attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
+            if reached_cap_now && attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
                 tracing::error!(
                     %error,
                     %task_id,
@@ -921,6 +933,16 @@ async fn ensure_arche_merge_requests(
                         "cannot record the missing arche merge request on the task"
                     );
                 }
+            } else if attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
+                // Already at the cap: the task carries the notice, and a retry every
+                // `ARCHIVE_MERGE_REQUEST_BACKOFF` is not news.
+                tracing::debug!(
+                    %error,
+                    %task_id,
+                    workflow,
+                    attempt,
+                    "cannot create missing arche merge request; retrying slowly"
+                );
             } else {
                 tracing::warn!(
                     %error,

@@ -57,8 +57,12 @@ workflow 中的字符串，两者刻意分开：
 `abandon`（`POST /tasks/{id}/abandon`，控制台「放弃任务」）是卡住的活跃任务的人工出口，所以
 `in_progress` 也能用它离开。完成前仍然要求没有「在跑」的子任务：`pending` / `in_progress` 的子任务
 会让 `abandon` 以 `ChildrenNotCompleted` 拒绝，只有已经 `failed` 的子任务被豁免（`failed` 不是终态，
-放弃卡住的父任务时它不可能先变成 `completed`）。实现见 `crates/domain/src/task/workflow.rs` 的
-`complete`。
+放弃卡住的父任务时它不可能先变成 `completed`）。
+
+依赖与子任务同一口径：`pending` / `in_progress` 的依赖让完成以 `DependencyBlocked` 拒绝，而停在
+`failed` 的依赖在 `result` 为 `failed` / `infeasible` / `obsolete` / `abandoned` 时被豁免——否则串行
+链条里「依赖失败」既不能开工（`start` 仍然拒绝），也不能放弃（`abandon` 原本走同一处闸门），会把整条链
+锁在 `pending`。实现见 `crates/domain/src/task/workflow.rs` 的 `complete`。
 
 `Blocked` / `Ready` / `Running` / `Failed` / `Closed` 只是只读调度视图
 `TaskDispatchState`，由 `TaskState` 与依赖是否就绪派生，不能由工作流设置。`review_l2` 之类是

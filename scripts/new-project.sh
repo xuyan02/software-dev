@@ -9,10 +9,34 @@ if [[ -z "$NAME" ]]; then
   exit 1
 fi
 
-if [[ ! "$NAME" =~ ^[a-z][a-z0-9-]*$ ]]; then
-  echo "error: name must be kebab-case (got '$NAME')" >&2
+# The name is not only a directory: it becomes the package name in Cargo.toml, and cargo
+# turns a package name into a crate name by replacing `-` with `_`, that name being an
+# identifier the compiler lints. So the check below is "cargo can use this name and the crate
+# name it produces passes this repository's lint gate" (`cargo clippy --workspace
+# --all-targets -- -D warnings`), not "it looks like kebab-case":
+#
+# - every dash has a lowercase alphanumeric segment on both sides, so `demo--app` (crate name
+#   `demo__app`, `non_snake_case` = warning = error) and `demo-` are refused;
+# - it does not start with a digit, which cargo refuses as a package name;
+# - it is not a Rust keyword: cargo refuses `self`, `type`, `match` and friends outright
+#   ("cannot be used as a package name, it is a Rust keyword").
+# Without the two, the script reported success for a project whose very first
+# `scripts/check-all.sh` (or CI Lint) failed, pointing at the root Cargo.toml rather than at
+# what had just been generated.
+if [[ ! "$NAME" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]]; then
+  echo "error: name must be kebab-case, without leading/trailing/repeated dashes (got '$NAME')" >&2
   exit 1
 fi
+
+case "$NAME" in
+  as|break|const|continue|crate|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|\
+  mod|move|mut|pub|ref|return|self|static|struct|super|trait|true|type|unsafe|use|where|\
+  while|async|await|abstract|become|box|do|final|macro|override|priv|try|typeof|unsized|\
+  virtual|yield)
+    echo "error: '$NAME' is a Rust keyword; cargo refuses it as a package name" >&2
+    exit 1
+    ;;
+esac
 
 # Cargo requires package names to be unique inside one workspace. Most existing
 # packages live at projects/<project>/crates/<crate>, so the target path check
