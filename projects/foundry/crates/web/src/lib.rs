@@ -2968,12 +2968,6 @@ pub fn projects_page(
             matches!(workflow.owner, WorkflowOwner::Platform)
                 && workflow.id.as_str() == "software_development"
         })
-        .or_else(|| {
-            root_workflows.iter().find(|workflow| {
-                matches!(workflow.owner, WorkflowOwner::Platform)
-                    && workflow.id.as_str() == "project"
-            })
-        })
         .or_else(|| root_workflows.first())
         .map(|workflow| workflow.id.as_str().to_string())
         .unwrap_or_default();

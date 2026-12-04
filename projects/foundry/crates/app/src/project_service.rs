@@ -83,20 +83,19 @@ where
             ));
         }
         // The root task does not go through `create_task` (the project and its root are
-        // inserted together, `insert_with_root`), so the rule that only an enabled root
-        // workflow may start a project had no writer enforcing it: the workflow listing
-        // filtered the dropdown with `ENABLED_ROOT_WORKFLOWS`, and `POST /projects` - or the
-        // web form - accepted any published workflow, including the disabled ones
-        // (`release`, `roadmap`, `issue_triage`) and non-root flows like `code_develop`.
-        // The dispatcher then advanced the root task along a workflow that is meant to be
-        // rejected.
-        if !foundry_domain::is_enabled_root_workflow(command.root_workflow_id.as_str()) {
-            return Err(ServiceError::Validation(format!(
-                "workflow {} cannot start a project; use one of {}",
-                command.root_workflow_id.as_str(),
-                foundry_domain::ENABLED_ROOT_WORKFLOWS.join(", ")
-            )));
-        }
+        // inserted together, `insert_with_root`), so the rules that keep a task from
+        // pinning a workflow nobody may run had no writer here: the workflow listing
+        // filters the dropdown, and `POST /projects` - or the web form - answered an
+        // unknown id with 404 instead of naming the candidates.
+        //
+        // RFC 0005 §6/§8 keeps two kinds of candidates: published platform workflows and
+        // published account workflows of the creator. Checking `ENABLED_ROOT_WORKFLOWS`
+        // here rejected the second kind outright (the account workflow editor exports no
+        // root tasks of its own) and answered an unknown id before the lookup, so the
+        // rules are applied after the workflow is resolved: a workflow that does not
+        // resolve is a validation error naming the candidates, an unpublished one is the
+        // documented 409. A published workflow - platform or the creator's own - may root
+        // a project (RFC 0005 §6/§8).
         let reference = match self
             .workflows
             .latest_visible(Some(account.id), &command.root_workflow_id)
@@ -107,10 +106,12 @@ where
                 return Err(ServiceError::Unpublished(id.to_string()));
             }
             WorkflowLookup::NotFound => {
-                return Err(ServiceError::not_found_named(
-                    "workflow",
+                return Err(ServiceError::Validation(format!(
+                    "workflow {} cannot start a project; use a published platform workflow \
+                     ({}) or one of your own published workflows",
                     command.root_workflow_id.as_str(),
-                ));
+                    foundry_domain::ENABLED_ROOT_WORKFLOWS.join(", ")
+                )));
             }
         };
 

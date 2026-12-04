@@ -220,6 +220,12 @@ pub const DISABLED_WORKFLOWS: &[&str] = &[
     // workflow nobody can run to the end. Disabled with the siblings it depends on; it
     // stays in the catalog so a task pinned to it still resolves.
     "autonomous_software_development",
+    // The other copy of that lifecycle: `project` is not a root workflow
+    // (`ENABLED_ROOT_WORKFLOWS`) and nothing creates it - not another stage, not a
+    // trigger, not the console - so an enabled entry only offered a lifecycle whose
+    // children (`test_planning`/`iteration`) are themselves disabled. It stays in the
+    // catalog so a task pinned to it still resolves.
+    "project",
     "code_summary_group",
     "design_consistency_maintenance",
     "issue_triage",

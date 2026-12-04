@@ -20,7 +20,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | id | 标题 | 用途 | 状态 |
 |---|---|---|---|
 | `empty` | Empty (no-op) | 不声明阶段和角色；用于测试和空 Task | 已实现 |
-| `project` | Project lifecycle | 旧项目生命周期模板：不再是根流程（`ENABLED_ROOT_WORKFLOWS` 只有 `software_development`），但仍是普通任务，阶段里用工作流内部的 `create_child` 创建 `test_planning`/`iteration` 子任务 | 已实现 |
+| `project` | Project lifecycle | 旧项目生命周期模板：不是根流程（`ENABLED_ROOT_WORKFLOWS` 只有 `software_development`），也没有任何生产者会创建它；它的阶段还会用 `create_child` 创建同样已停用的 `test_planning`/`iteration` 子任务 | 已停用（与它创建的子流程 `test_planning`/`iteration` 一起停用） |
 | `software_development` | Software development | 迭代式根流程：创建项目澄清、需求设计/交互设计/视觉设计/架构设计/详细设计/开发/测试七个长期迭代和分诊；阶段验收通过时自动创建下一阶段池内 Issue，测试通过后创建 release 子任务 | 已实现 |
 | `feedback_cycle` | Continuous feedback cycle | 并行审计需求、技术设计、代码、测试和产品试用，去重后转成后续 Issue | 已实现 |
 | `requirements_iteration` | Requirements design iteration | 从需求池选批，创建 `requirement_design` 任务；任务 finalizer 向下游交互池交 Issue | 已实现 |

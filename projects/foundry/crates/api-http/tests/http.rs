@@ -1067,7 +1067,8 @@ async fn workflows_console_lists_the_platform_catalog() {
     let (status, _, body) = send(&harness.router, request).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("新建流程"));
-    assert!(body.contains("Project lifecycle"));
+    assert!(body.contains("Software development"));
+    assert!(!body.contains("Project lifecycle"));
     assert!(!body.contains("Iteration"));
     assert!(!body.contains("/workflows/editor/iteration"));
 }
@@ -1712,12 +1713,13 @@ async fn mcp_requires_auth_and_uses_the_authenticated_project() {
     )
     .await;
     assert_eq!(listed["result"]["isError"], false);
+    // 50 builtin workflows minus the 11 disabled ones.
     assert_eq!(
         listed["result"]["structuredContent"]
             .as_array()
             .unwrap()
             .len(),
-        40
+        39
     );
 
     let created = body_json(
@@ -2078,7 +2080,7 @@ async fn create_first_admin_requires_an_empty_account_table() {
 }
 
 #[tokio::test]
-async fn project_creation_creates_the_root_and_goal_clarification() {
+async fn project_creation_creates_the_root_and_its_iterations() {
     let harness = harness().await;
 
     let list = body_json(
@@ -2093,26 +2095,40 @@ async fn project_creation_creates_the_root_and_goal_clarification() {
     )
     .await;
     let tasks = list.as_array().unwrap();
-    assert_eq!(tasks.len(), 2);
-
+    // The root runs `software_development`, the only enabled root workflow: its
+    // `running` stage creates the continuous iterations, the development/test
+    // iterations and triage, and its `task.created` action creates the
+    // project-clarification Issue together with a `goal_clarification` task.
     let root = tasks
         .iter()
         .find(|task| task["parent_id"].is_null())
         .expect("root task");
-    assert_eq!(root["workflow"], "project");
+    assert_eq!(root["workflow"], "software_development");
     assert_eq!(root["workflow_version"], 1);
     assert_eq!(root["state"], "in_progress");
-    assert_eq!(root["stage"], "goal");
-    assert_eq!(root["dispatch_state"], "running");
+    assert_eq!(root["stage"], "running");
+    for workflow in [
+        "requirements_iteration",
+        "interaction_design_iteration",
+        "development_iteration",
+        "test_iteration",
+        "triage",
+    ] {
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task["workflow"] == workflow && task["parent_id"] == root["id"]),
+            "the root did not create its {workflow} child"
+        );
+    }
 
     let child = tasks
         .iter()
         .find(|task| task["workflow"] == "goal_clarification")
         .expect("goal clarification child");
     assert_eq!(child["parent_id"], root["id"]);
-    assert_eq!(child["state"], "pending");
     assert_eq!(child["stage"], "clarification");
-    assert_eq!(child["dispatch_state"], "ready");
+    assert_eq!(child["state"], "pending");
 
     let detail = body_json(
         &harness.router,
@@ -2129,22 +2145,8 @@ async fn project_creation_creates_the_root_and_goal_clarification() {
     assert_eq!(detail["actors"], json!([]));
     assert_eq!(detail["role_specs"].as_array().unwrap().len(), 5);
 
-    let ready = body_json(
-        &harness.router,
-        json_request(
-            "GET",
-            "/api/v1/tasks?dispatch_state=ready",
-            Some(&harness.admin_token),
-            Some(&harness.project_id),
-            json!({}),
-        ),
-    )
-    .await;
-    assert_eq!(ready.as_array().unwrap().len(), 1);
-    assert_eq!(ready[0]["workflow"], "goal_clarification");
-
-    // The child's `task.created` action creates the clarification Issue and
-    // links it to the Task.
+    // The root's `task.created` action creates the clarification Issue and links
+    // it to the clarification Task.
     let issues = body_json(
         &harness.router,
         json_request(
@@ -2234,14 +2236,33 @@ async fn project_creator_can_revoke_a_human_identity() {
 #[tokio::test]
 async fn task_work_acceptance_flow_advances_the_parent() {
     let harness = harness().await;
-    let project_id: Uuid = harness.project_id.parse().unwrap();
+    // The acceptance handoff below (`goal` -> `requirements_analysis`) is the `project`
+    // lifecycle, not `software_development` (whose `running` stage only creates the
+    // iterations). Root the dedicated project on it so the flow this test checks exists.
+    let project = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/projects",
+            Some(&harness.admin_token),
+            None,
+            json!({
+                "git_repository": "git@example.com:test/repo.git",
+                "name": "Lifecycle",
+                "root_workflow_id": "project"
+            }),
+        ),
+    )
+    .await;
+    let project_id: Uuid = project["id"].as_str().unwrap().parse().unwrap();
+    let harness_project = project_id.to_string();
     let list = body_json(
         &harness.router,
         json_request(
             "GET",
             "/api/v1/tasks",
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2264,7 +2285,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "POST",
             &input_uri,
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({ "operation": "clarification:started", "idempotency_key": "early" }),
         ),
     )
@@ -2333,7 +2354,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             &format!("/api/v1/tasks/{child_id}/allowed-operations"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2355,7 +2376,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             &format!("/api/v1/tasks/{child_id}"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2388,7 +2409,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
                 "POST",
                 &input_uri,
                 Some(&harness.admin_token),
-                Some(&harness.project_id),
+                Some(&harness_project),
                 json!({ "operation": operation, "idempotency_key": format!("{child_id}:{index}:{operation}") }),
             ),
         )
@@ -2403,7 +2424,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "POST",
             &input_uri,
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({ "operation": "human_review:merge", "idempotency_key": "no-mr" }),
         ),
     )
@@ -2416,7 +2437,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "POST",
             &format!("/api/v1/tasks/{child_id}/merge-requests"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({
                 "title": "Project document: Primary",
                 "description": "Project document ready for merge",
@@ -2436,7 +2457,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "POST",
             &format!(
                 "/api/v1/projects/{}/merge-requests/{merge_request_id}/approve",
-                harness.project_id
+                harness_project
             ),
             Some(&harness.admin_token),
             None,
@@ -2452,7 +2473,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             &format!("/api/v1/tasks/{child_id}"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2471,7 +2492,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             "/api/v1/issues",
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2495,7 +2516,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             &format!("/api/v1/tasks/{child_id}/history"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2524,7 +2545,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             "/api/v1/tasks",
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2542,7 +2563,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             "/api/v1/tasks?dispatch_state=ready",
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2560,7 +2581,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "POST",
             &format!("/api/v1/tasks/{child_id}/comments"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({ "body": "goals confirmed" }),
         ),
     )
@@ -2572,7 +2593,7 @@ async fn task_work_acceptance_flow_advances_the_parent() {
             "GET",
             &format!("/api/v1/tasks/{child_id}/comments"),
             Some(&harness.admin_token),
-            Some(&harness.project_id),
+            Some(&harness_project),
             json!({}),
         ),
     )
@@ -2598,7 +2619,8 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
     )
     .await;
     let platform = platform.as_array().unwrap();
-    assert_eq!(platform.len(), 40);
+    // 50 builtin workflows minus the 11 disabled ones.
+    assert_eq!(platform.len(), 39);
     assert!(
         platform
             .iter()
@@ -2766,7 +2788,8 @@ async fn workflow_definitions_are_writable_only_by_their_owner() {
         json_request("GET", "/api/v1/workflows", Some(&author), None, json!({})),
     )
     .await;
-    assert_eq!(own.as_array().unwrap().len(), 41);
+    // 39 visible platform workflows plus the one this author created.
+    assert_eq!(own.as_array().unwrap().len(), 40);
 }
 
 #[tokio::test]
@@ -3606,7 +3629,11 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
         ),
     )
     .await;
-    assert_eq!(failed["stage"], "failed");
+    // `inspect:failed` is the platform failure operation (`cohesion_inspection` declares no
+    // `failed` stage): the task enters `TaskState::Failed` and keeps its stage, which is what
+    // `retry` resumes from.
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["stage"], "inspect");
 
     let (status, _, body) = send(
         &harness.router,

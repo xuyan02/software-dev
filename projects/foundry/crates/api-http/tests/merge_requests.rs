@@ -176,7 +176,7 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
                 description: None,
                 git_repository: "git@example.com:test/repo.git".to_string(),
                 git_branch: None,
-                root_workflow_id: WorkflowId::new("project"),
+                root_workflow_id: WorkflowId::new("software_development"),
             },
         )
         .await
