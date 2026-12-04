@@ -71,8 +71,10 @@ pub async fn run(
     let shell = shell.ok_or_else(|| {
         RunError::Graph("requirement content review requires an agent shell".to_owned())
     })?;
-    let system = PromptTemplate::parse(CONTENT_REVIEW_SYSTEM_PROMPT)
-        .map_err(|error| RunError::Graph(error.to_string()))?;
+    let system = PromptTemplate::parse(crate::prompts::requirement_review_system(
+        CONTENT_REVIEW_SYSTEM_PROMPT,
+    ))
+    .map_err(|error| RunError::Graph(error.to_string()))?;
     let user = PromptTemplate::parse(CONTENT_REVIEW_USER_PROMPT)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = RequirementContentReviewAgent::new(Arc::clone(&shell), system, user)
@@ -178,5 +180,18 @@ mod tests {
         assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("requirement-definition-review"));
         assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("字段级判据不在"));
         assert!(CONTENT_REVIEW_SYSTEM_PROMPT.contains("requirement-style-review"));
+    }
+
+    /// The protocol both of the other requirement reviews share (workspace
+    /// discipline, the two-step failure exit that keeps "did not read it" out of
+    /// the pass path, reading the whole space, the output contract) is written
+    /// once and composed here; the stage file only carries the content criteria.
+    #[test]
+    fn the_content_review_gets_the_shared_protocol() {
+        let prompt = crate::prompts::requirement_review_system(CONTENT_REVIEW_SYSTEM_PROMPT);
+        assert!(prompt.contains("本轮无法审查"));
+        assert!(prompt.contains("只返回这个 JSON 对象"));
+        assert!(!CONTENT_REVIEW_SYSTEM_PROMPT.contains("本轮无法审查"));
+        graph_agent::PromptTemplate::parse(prompt).expect("valid prompt");
     }
 }

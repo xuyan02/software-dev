@@ -69,8 +69,10 @@ pub async fn run(
     let shell = shell.ok_or_else(|| {
         RunError::Graph("requirement style review requires an agent shell".to_owned())
     })?;
-    let system = PromptTemplate::parse(STYLE_REVIEW_SYSTEM_PROMPT)
-        .map_err(|error| RunError::Graph(error.to_string()))?;
+    let system = PromptTemplate::parse(crate::prompts::requirement_review_system(
+        STYLE_REVIEW_SYSTEM_PROMPT,
+    ))
+    .map_err(|error| RunError::Graph(error.to_string()))?;
     let user = PromptTemplate::parse(STYLE_REVIEW_USER_PROMPT)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = StyleReviewAgent::new(Arc::clone(&shell), system, user)
@@ -164,5 +166,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![DONE_EXIT, FAILED_EXIT]
         );
+    }
+
+    /// See `requirement_content_review`: the shared protocol is composed once
+    /// here too, and the failure exit is not repeated in the stage file.
+    #[test]
+    fn the_style_review_gets_the_shared_protocol() {
+        let prompt = crate::prompts::requirement_review_system(STYLE_REVIEW_SYSTEM_PROMPT);
+        assert!(prompt.contains("本轮无法审查"));
+        assert!(prompt.contains("只返回这个 JSON 对象"));
+        assert!(!STYLE_REVIEW_SYSTEM_PROMPT.contains("本轮无法审查"));
+        graph_agent::PromptTemplate::parse(prompt).expect("valid prompt");
     }
 }
