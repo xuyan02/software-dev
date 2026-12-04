@@ -4363,6 +4363,7 @@ fn batch_create_node(
             serde_json::Value::String(parent.to_owned()),
         );
     }
+    validate_flat_create_fields(kind, object)?;
     let (qname, _) = batch_create_flat(repo, &serde_json::Value::Object(flat))?;
 
     batch_apply_node_fields(repo, &qname, kind, node, true)?;
@@ -4480,6 +4481,26 @@ const FLAT_CREATE_FIELDS: &[&str] = &[
     "needs",
     "stories",
 ];
+
+/// Refuse a plan entry whose flat field the kind cannot hold, **before** it is written.
+///
+/// `arche create` runs the same judgement through `validate_create_flags`, and
+/// `batch_apply_node_fields` runs it for the fields it writes after the object exists - so
+/// a plan carrying `display_name` for a `technical-system` used to reach `create_object`,
+/// which writes nothing for a field the kind has no property for, and the refusal came
+/// only afterwards, leaving the object behind. `kind_accepts_field` stays the one place
+/// that decides the combination; this helper only says when the batch path asks it.
+fn validate_flat_create_fields(
+    kind: &str,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    for key in object.keys() {
+        if FLAT_CREATE_FIELDS.contains(&key.as_str()) {
+            check_field_applies(kind, key)?;
+        }
+    }
+    Ok(())
+}
 
 fn batch_apply_node_fields(
     repo: &Repository,

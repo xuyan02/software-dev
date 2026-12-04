@@ -565,6 +565,15 @@ fn a_batch_plan_cannot_carry_a_field_its_kind_has_no_place_for() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("--display-name only applies"), "{stderr}");
 
+    // The refusal happens before the first record is written: a plan the kind cannot
+    // take used to create the object first and refuse afterwards, leaving it behind.
+    let shown = arche()
+        .current_dir(temp.path())
+        .args(["show", "technical/app"])
+        .output()
+        .unwrap();
+    assert!(!shown.status.success(), "{shown:?}");
+
     // The same plan without the field the kind cannot hold is accepted, so the
     // refusal above is about the field and not about the plan shape.
     fs::write(&plan, r#"[{"kind":"technical-system","name":"app"}]"#).unwrap();
