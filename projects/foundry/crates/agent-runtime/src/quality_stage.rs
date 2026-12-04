@@ -41,6 +41,49 @@ pub(crate) fn review_stage(level: u8) -> String {
     format!("review_l{}", level + 1)
 }
 
+/// The `arche comment` command that lists this stage's open comments.
+///
+/// The gate, the comment snapshot and the prompt all have to name the same
+/// scope; they derive it from `StageSpec::comment_target` through this one
+/// function.
+fn comment_command(spec: &StageSpec) -> String {
+    match spec.comment_target {
+        Some(target) => format!("comment list {target} --subtree --open"),
+        None => "comment list --open".to_owned(),
+    }
+}
+
+/// Rules that hold for every quality stage, in one authoritative text.
+///
+/// Each `*-quality/{design,review}.user.md` used to repeat them; the copies had
+/// already drifted (only `interaction-quality` asked for no duplicate open
+/// reviews, and `requirement-quality` had lost the workspace/task-branch
+/// lines, so its agents were never told where the workspace is). The stage
+/// files now only say what is specific to their own space, and the parts that
+/// differ between stages are filled in from `StageSpec` here.
+const DESIGN_RULES: &str = include_str!("../prompts/quality/design.rules.md");
+const REVIEW_RULES: &str = include_str!("../prompts/quality/review.rules.md");
+
+/// Fill the `StageSpec`-derived placeholders of a shared rules text.
+///
+/// `{{workspace}}`, `{{task_branch}}`, `{{design_input}}` and
+/// `{{review_input}}` are left untouched: they are context variables that the
+/// graph run fills in.
+fn stage_rules(rules: &str, spec: &StageSpec) -> String {
+    let checks = spec
+        .checks
+        .iter()
+        .map(|check| format!("`{}`", check.command))
+        .collect::<Vec<_>>()
+        .join("、");
+    rules
+        .replace("{{stage_label}}", spec.label)
+        .replace("{{comment_command}}", &comment_command(spec))
+        .replace("{{check_commands}}", &checks)
+        .trim_end()
+        .to_owned()
+}
+
 /// One shell check run before upload.
 #[derive(Clone, Copy)]
 pub struct CheckSpec {
@@ -126,10 +169,7 @@ impl StageReviewAgent {
         user: PromptTemplate,
     ) -> Result<Self, GraphError> {
         let stage = review_stage(level);
-        let comment_command = match spec.comment_target {
-            Some(target) => format!("comment list {target} --subtree --open"),
-            None => "comment list --open".to_owned(),
-        };
+        let comment_command = comment_command(spec);
         let graph = Graph::builder(format!("{}-{}", spec.workflow, stage))
             .entry(PREPARE_NODE)
             .exit(DONE_EXIT)
@@ -179,8 +219,11 @@ pub async fn run_design(
 ) -> Result<RunResult, RunError> {
     let system =
         PromptTemplate::parse(system_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
-    let user =
-        PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let user = PromptTemplate::parse(format!(
+        "{}\n\n{user_prompt}",
+        stage_rules(DESIGN_RULES, spec)
+    ))
+    .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = StageDesignAgent::new(spec, system, user)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     run_graph(
@@ -204,8 +247,11 @@ pub async fn run_review(
 ) -> Result<RunResult, RunError> {
     let system =
         PromptTemplate::parse(system_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
-    let user =
-        PromptTemplate::parse(user_prompt).map_err(|error| RunError::Graph(error.to_string()))?;
+    let user = PromptTemplate::parse(format!(
+        "{}\n\n{user_prompt}",
+        stage_rules(REVIEW_RULES, spec)
+    ))
+    .map_err(|error| RunError::Graph(error.to_string()))?;
     let agent = StageReviewAgent::new(spec, level, system, user)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     run_graph(
@@ -1051,11 +1097,72 @@ impl LlmNode for PromptNode {
 
 #[cfg(test)]
 mod tests {
-    use super::review_stage;
+    use super::{DESIGN_RULES, REVIEW_RULES, StageSpec, review_stage, stage_rules};
+    use crate::{
+        architecture_quality, detail_quality, interaction_quality, requirement_quality,
+        visual_quality,
+    };
+    use graph_agent::PromptTemplate;
+
+    fn specs() -> Vec<(&'static str, &'static StageSpec)> {
+        vec![
+            ("architecture", &architecture_quality::SPEC),
+            ("detail", &detail_quality::SPEC),
+            ("interaction", &interaction_quality::SPEC),
+            ("visual", &visual_quality::SPEC),
+            ("requirement", &requirement_quality::SPEC),
+        ]
+    }
 
     #[test]
     fn reviewer_indices_map_to_workflow_stages() {
         assert_eq!(review_stage(1), "review_l2");
         assert_eq!(review_stage(4), "review_l5");
+    }
+
+    /// The rules every stage shares are written once; a stage only supplies its
+    /// own checks, comment scope and label. A placeholder that is not filled in
+    /// would reach the model as a literal `{{...}}`, and a stage that lost one
+    /// of its checks would silently stop being told to run it.
+    #[test]
+    fn the_shared_rules_are_filled_in_from_the_stage_spec() {
+        for (name, spec) in specs() {
+            let design = stage_rules(DESIGN_RULES, spec);
+            for placeholder in [
+                "{{stage_label}}",
+                "{{comment_command}}",
+                "{{check_commands}}",
+            ] {
+                assert!(
+                    !design.contains(placeholder),
+                    "{name} design rules left {placeholder}"
+                );
+            }
+            // Context variables stay as template variables for the run.
+            assert!(design.contains("{{workspace}}"));
+            assert!(design.contains("{{task_branch}}"));
+            for check in spec.checks {
+                assert!(
+                    design.contains(check.command),
+                    "{name} design rules lost `{}`",
+                    check.command
+                );
+            }
+            PromptTemplate::parse(format!("{design}\n\n{{{{design_input}}}}")).expect(name);
+
+            let review = stage_rules(REVIEW_RULES, spec);
+            assert!(
+                review.contains(spec.label),
+                "{name} review rules lost its label"
+            );
+            assert!(
+                review.contains(&format!(
+                    "comment list {}",
+                    spec.comment_target.unwrap_or("")
+                )),
+                "{name} review rules lost the comment command"
+            );
+            PromptTemplate::parse(format!("{review}\n\n{{{{review_input}}}}")).expect(name);
+        }
     }
 }

@@ -97,10 +97,21 @@ sed -n '1,800p' /tmp/space.md   # 再用下一段继续，直到覆盖 wc -l 给
 - 阶段提示词没有说明时不要推送，以阶段提示词为准。
 
 ```bash
-arche comment add <qname> '<问题>'
-arche comment list [--open]
-arche comment resolve <id> --conclusion '<结论>' --agent <agent>
+arche comment add <qname> -            # 正文从 stdin 读
+arche comment list [<target>] [--subtree] [--open]
+arche comment resolve <id> --conclusion - --agent <agent>
 ```
+
+评论正文一律用带引号的 heredoc 从 stdin 读（`-`），不要拼进单引号参数：正文里的 `'` 会截断命令，
+后半句被 shell 当成新命令执行。
+
+```bash
+arche comment add <qname> - <<'EOF'
+问题正文，可以包含单引号 ' 与反引号 `。
+EOF
+```
+
+写评论前先 `arche comment list --open` 查重，不重复已有 open 评论。
 
 `arche comment clear [<qname>]` 不是整理命令：不给 target 时它会把**当前分支上所有**评论写成
 tombstone（`CommentStore::clear` 在 target 为 `None` 时不比较对象），tombstone 随后从所有 `--open`

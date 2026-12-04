@@ -33,6 +33,13 @@ const INVENTORY_LIST_LIMIT: usize = 200;
 /// already summaries, but they are still proportional to the repository.
 const INVENTORY_TEXT_LIMIT: usize = 4_000;
 
+/// Rules both stages share: the modelling invariants and the workspace
+/// discipline do not change between `baseline` and `fix`, and the fix round is
+/// where most objects get added, given a `position` or re-assigned. Keeping one
+/// copy means a rule cannot be in force in one stage and silently missing in
+/// the other.
+const SHARED_RULES: &str = include_str!("../prompts/design-baseline/shared.rules.md");
+
 const BASELINE_STAGE_PROMPT: &str = include_str!("../prompts/design-baseline/baseline.system.md");
 
 const FIX_STAGE_PROMPT: &str = include_str!("../prompts/design-baseline/fix.system.md");
@@ -141,7 +148,10 @@ pub async fn run(
     } else {
         BASELINE_USER_PROMPT
     };
-    let composed_system = compose_stage_prompt(&request.system_prompt, stage_prompt);
+    let composed_system = compose_stage_prompt(
+        &request.system_prompt,
+        &format!("{SHARED_RULES}\n\n{stage_prompt}"),
+    );
     let system = PromptTemplate::parse(&composed_system)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     let user =
@@ -1097,6 +1107,41 @@ mod tests {
         assert!(composed.starts_with("skills"));
         assert!(composed.contains("## 当前阶段任务"));
         assert!(composed.ends_with("stage"));
+    }
+
+    /// The modelling invariants and the workspace discipline are written once and
+    /// reach both stages; a stage file that restates them is the drift this
+    /// composition removes (the fix stage used to be missing every modelling rule).
+    #[test]
+    fn both_stages_receive_the_shared_rules() {
+        for (stage, prompt) in [
+            ("baseline", BASELINE_STAGE_PROMPT),
+            ("fix", FIX_STAGE_PROMPT),
+        ] {
+            let composed = compose_stage_prompt("", &format!("{SHARED_RULES}\n\n{prompt}"));
+            assert!(
+                composed.contains("至少要写 position 等文档字段"),
+                "{stage} lost the position rule"
+            );
+            assert!(
+                composed.contains("不执行 arche source sync"),
+                "{stage} lost the upload boundary"
+            );
+            assert!(
+                composed.contains("arche structure check"),
+                "{stage} lost the self-check"
+            );
+            assert!(
+                composed.contains("{{arche_workspace}}") && composed.contains("{{git_branch}}"),
+                "{stage} lost the workspace variables"
+            );
+            PromptTemplate::parse(composed).expect(stage);
+            // The stage files only carry what is specific to that stage.
+            assert!(
+                !prompt.contains("position 等文档字段"),
+                "{stage} repeats the rules"
+            );
+        }
     }
 
     #[test]

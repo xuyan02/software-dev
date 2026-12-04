@@ -246,11 +246,16 @@ mod tests {
         assert!(prompt.contains("用户提示词"));
         assert!(prompt.contains("文件总结"));
         assert!(prompt.contains("目录总结"));
-        assert!(prompt.contains("修改工作项"));
+        assert!(prompt.contains("文件或目录修改"));
         assert!(prompt.contains("文件 Review"));
         assert!(prompt.contains("目录 Review"));
         assert!(prompt.contains("整体 Review"));
         assert!(prompt.contains("修改阶段"));
+        // Which task a call is comes from what the runtime put in the prompt
+        // (`sections`, `kind`, the review scope), not from a copy of the prompt
+        // text kept in the skill: a copy drifts as soon as a prompt is reworded.
+        assert!(prompt.contains("`sections`"));
+        assert!(!prompt.contains("当前工作项：kind="));
     }
 
     #[test]
