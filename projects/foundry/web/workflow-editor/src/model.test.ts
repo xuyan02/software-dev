@@ -24,6 +24,7 @@ import {
   renameStage,
   roleReferenceTargets,
   serializeTitle,
+  stageContents,
   stageCopySummary,
   stageIncomingReferences,
   stageNameProblem,
@@ -908,6 +909,58 @@ describe('a draft that declares one stage name twice', () => {
       contents: ['第 2 份同名声明：没有内容'],
       references: [],
     });
+  });
+
+  it('counts a blank stage target as content, because publish refuses it', () => {
+    // A blank value is a carried value, not an unset one: the field shows it as it is
+    // (`StageTargetField`), publish refuses it with `unknown_reject_stage` / `unknown_retry_stage`
+    // (`/docs` 12.5.1), and `removeStageCopies` deletes it with the copy. Folding it into "unset"
+    // made the only list of what gets deleted report the copy as "没有内容".
+    const draft = doubled();
+    draft.stages[2].operations = [];
+    draft.stages[2].transitions = [];
+    draft.stages[2].reject_to = '';
+    expect(stageCopySummary(draft, 'review').contents).toEqual([
+      '第 2 份同名声明：reject_to → ""（空字符串或纯空白）',
+    ]);
+    // The row shows the value the draft carries, so a whitespace-only target stays readable.
+    draft.stages[2].reject_to = '  ';
+    expect(stageCopySummary(draft, 'review').contents).toEqual([
+      '第 2 份同名声明：reject_to → "  "（空字符串或纯空白）',
+    ]);
+    // `null` / `undefined` is the only unset form: that is the one with nothing to delete.
+    draft.stages[2].reject_to = null;
+    expect(stageCopySummary(draft, 'review').contents).toEqual([
+      '第 2 份同名声明：没有内容',
+    ]);
+  });
+
+  it('lists every field of a stage for the delete confirmation', () => {
+    // Both destructive deletes drop the same fields, so both list them from `stageContents`.
+    // Counting only operations / events / created / transitions let a stage that carries stage
+    // variables, active roles and a stage target read as empty - and the delete then ran without
+    // any confirmation, silently dropping all of them.
+    const stage = body().stages[0];
+    stage.operations = [];
+    stage.events = [];
+    stage.created = [];
+    stage.transitions = [];
+    stage.active_roles = ['owner'];
+    stage.reject_to = 'review';
+    expect(stageContents(stage)).toEqual([
+      '1 个 stage 变量',
+      '1 个 active role',
+      'reject_to → review',
+    ]);
+    // The same list the "同名声明" notice prints for a copy.
+    const draft = doubled();
+    draft.stages[2].operations = [];
+    draft.stages[2].transitions = [];
+    draft.stages[2].active_roles = ['owner'];
+    draft.stages[2].vars.approved = { type: 'bool', display_name: '已批准' };
+    expect(stageCopySummary(draft, 'review').contents).toEqual([
+      `第 2 份同名声明：${stageContents(draft.stages[2]).join('、')}`,
+    ]);
   });
 
   it('draws the transitions of the declaration the canvas shows, once per name', () => {

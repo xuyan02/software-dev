@@ -1351,9 +1351,10 @@ export interface StageCopyReference {
  * targets they had never seen - and the guard that sent them there is exactly about such a
  * reference.
  *
- * `contents` is one line per extra declaration with every field that disappears with it (the two
- * stage targets included, with the target), `references` are the guard items those declarations
- * hold (so the panel can say which blocked delete this repair clears), and `count` is
+ * `contents` is one line per extra declaration with every field that disappears with it
+ * (`model.ts::stageContents`, the same list the delete-stage confirmation uses, so the two
+ * destructive deletes cannot count different fields), `references` are the guard items those
+ * declarations hold (so the panel can say which blocked delete this repair clears), and `count` is
  * `stageCopies`.
  */
 export interface StageCopySummary {
@@ -1366,19 +1367,54 @@ export interface StageCopySummary {
 }
 
 /**
- * One row of a copy's content list for its `reject_to` / `retry_to`, with the target it enters.
+ * One row of a stage's content list for its `reject_to` / `retry_to`, with the target it enters.
  *
  * Both fields are stage references like a transition's `to`, and the guard that sent the author to
- * this notice can be exactly one of them (`stageIncomingReferences` counts them), so a copy that
- * carries only one of them is not "没有内容". Unset (or blank) is not a row: there is nothing to
- * delete.
+ * this notice can be exactly one of them (`stageIncomingReferences` counts them), so a stage that
+ * carries only one of them is not "没有内容".
+ *
+ * A blank value (`""` / whitespace only) is a carried value, not an unset one: `StageTargetField`
+ * shows it as the value it is (`""` / `" "`), and publish refuses it (`unknown_reject_stage` /
+ * `unknown_retry_stage`, `/docs` 12.5.1) - it is also what the validation error the author
+ * followed here about. Worded like the field (`JSON.stringify` of the value), so the list and the
+ * select cannot disagree about what is in the draft. Only `null` / `undefined` is unset.
  */
 function stageTargetRow(
   label: string,
   target: string | null | undefined,
 ): string {
-  if (target === null || target === undefined || target.trim() === '') return '';
+  if (target === null || target === undefined) return '';
+  if (target.trim() === '') {
+    return `${label} → ${JSON.stringify(target)}（空字符串或纯空白）`;
+  }
   return `${label} → ${target}`;
+}
+
+/**
+ * Every field a stage carries, as one list, so both destructive deletes say the same thing.
+ *
+ * `removeStage` (one declaration) and `removeStageCopies` (the declarations nothing addresses)
+ * drop exactly the same fields, so they have to answer "what disappears with it" from one place:
+ * the six row counts plus both stage targets, with the target each one enters. Counting only
+ * operations / events / created / transitions silently dropped stage variables, active roles and
+ * `reject_to` / `retry_to` - a draft whose stage carries only those (API / CLI written, see
+ * `/docs` 12.5.1) produced an empty list, so the confirmation did not fire at all and one click
+ * deleted all of them with no notice.
+ */
+export function stageContents(stage: WorkflowStage): string[] {
+  const variables = Object.keys(stage.vars).length;
+  return [
+    stage.operations.length > 0 ? `${stage.operations.length} 个操作` : '',
+    stage.events.length > 0 ? `${stage.events.length} 个事件` : '',
+    stage.created.length > 0 ? `${stage.created.length} 个进入效果` : '',
+    stage.transitions.length > 0 ? `${stage.transitions.length} 条转移` : '',
+    variables > 0 ? `${variables} 个 stage 变量` : '',
+    stage.active_roles.length > 0
+      ? `${stage.active_roles.length} 个 active role`
+      : '',
+    stageTargetRow('reject_to', stage.reject_to),
+    stageTargetRow('retry_to', stage.retry_to),
+  ].filter(Boolean);
 }
 
 export function stageCopySummary(
@@ -1417,19 +1453,7 @@ export function stageCopySummary(
   };
   body.stages.forEach((stage, at) => {
     if (at === addressed || stage.name !== name) return;
-    const variables = Object.keys(stage.vars).length;
-    const rows = [
-      stage.operations.length > 0 ? `${stage.operations.length} 个操作` : '',
-      stage.events.length > 0 ? `${stage.events.length} 个事件` : '',
-      stage.created.length > 0 ? `${stage.created.length} 个进入效果` : '',
-      stage.transitions.length > 0 ? `${stage.transitions.length} 条转移` : '',
-      variables > 0 ? `${variables} 个 stage 变量` : '',
-      stage.active_roles.length > 0
-        ? `${stage.active_roles.length} 个 active role`
-        : '',
-      stageTargetRow('reject_to', stage.reject_to),
-      stageTargetRow('retry_to', stage.retry_to),
-    ].filter(Boolean);
+    const rows = stageContents(stage);
     contents.push(
       `第 ${declarationOrdinal(body, at)} 份同名声明：${
         rows.length > 0 ? rows.join('、') : '没有内容'

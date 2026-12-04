@@ -31,6 +31,7 @@ import {
   selectionAfterRoleDelete,
   selectionAfterRowDelete,
   selectionAfterRowMove,
+  stageContents,
   stageCopies,
   stageCopySummary,
   stageIncomingReferences,
@@ -2060,18 +2061,12 @@ function StageInspector({
               : '删除 stage'
           }
           onClick={() => {
-            const counts = [
-              stage.operations.length > 0
-                ? `${stage.operations.length} 个操作`
-                : '',
-              stage.events.length > 0 ? `${stage.events.length} 个事件` : '',
-              stage.created.length > 0
-                ? `${stage.created.length} 个进入效果`
-                : '',
-              stage.transitions.length > 0
-                ? `${stage.transitions.length} 条转移`
-                : '',
-            ].filter(Boolean);
+            // Everything the stage carries, not only its rows: `removeStage` also drops stage
+            // variables, active roles and `reject_to` / `retry_to`, so counting four kinds let a
+            // stage carrying only those read as empty and delete with no confirmation at all.
+            // `stageContents` is the same list `stageCopySummary` puts in the "同名声明" notice,
+            // so the two destructive deletes cannot answer this question two ways.
+            const counts = stageContents(stage);
             const detail =
               counts.length > 0 ? `将一起删除：${counts.join('、')}。` : '';
             const initialNote = isInitial

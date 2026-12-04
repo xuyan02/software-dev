@@ -547,7 +547,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 ### 12.5.1 stage 引用（`reject_to` / `retry_to`）
 
 - stage 检查器里是两个下拉：「未设置」+ 全部已声明 stage（含本 stage，与 `to` 下拉列出当前 stage 支持自转移一致）。`reject_to` 不设置时 `reject` 回到初始 stage；`retry_to` 不设置时 `retry` 留在原 stage。自指是独立于「未设置」的设计：`reject_to` 自指时 `reject` 原地重入（合法），`retry_to` 自指时 `retry` 原地重入并重新执行进入效果（stage 变量重置、`created` 重跑）；缺省值不会重跑进入效果。选项上标注「（本 stage：reject / retry 原地重入）」，选中时下方再说明一次语义与 `retry_to_failure_stage` 的限制。
-- 下拉必须能把定义里已有的值显示出来：自指本身就是候选之一（见上一条，选项后标注「本 stage」）；不可选的原值（目标已被删除/改名、发布校验 `unknown_reject_stage` / `unknown_retry_stage`；或 API / CLI 写进来的 `""` / 纯空白，它同样不是已声明的 stage，发布校验用同一个码拒绝）作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
+- 下拉必须能把定义里已有的值显示出来：自指本身就是候选之一（见上一条，选项后标注「本 stage」）；不可选的原值（目标已被删除/改名、发布校验 `unknown_reject_stage` / `unknown_retry_stage`；或 API / CLI 写进来的 `""` / 纯空白，它同样不是已声明的 stage，发布校验用同一个码拒绝）作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。`""` / 纯空白是携带值而不是未设置：删除该 stage、或删除多余的同名声明时，内容清单（`model.ts::stageContents`，见 13.2 / 13.12）同样按原值把它们列出来，不会报成「没有内容」。
 - 校验面板点到 `stages[i].reject_to` / `stages[i].retry_to` 时聚焦对应的下拉（`data-field="reject_to"` / `"retry_to"`），而不是只选中 stage。
 
 ### 12.6 角色
@@ -619,7 +619,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - `name`：唯一的 stage 标识；没有 display_name。失焦/Enter 提交；非法、重复、`ended` 时保留输入、标红（`aria-invalid`）并在字段下方显示原因，Escape 恢复。草稿里已有的非法名（API / CLI 写入，`validate.rs` 的 `invalid_stage_name` / `reserved_stage_name` / `duplicate_stage_name`）同样就地标红并在字段下方说明，不用点校验面板才知道：改名路径与已有值共用 `model.ts::stageNameProblem`。
 - name 不是唯一的 key，所以编辑器只承认「第一份」：画布节点、布局位置、`Selection` 和所有 stage 级写路径（`updateStage` / `renameStage` / 删除 / `add*`）都按 name 定位，而 `PUT .../draft` 只检查结构，草稿可以声明同名 stage 两次（`validate.rs` 报 `duplicate_stage_name` 并拒绝发布）。`model.ts::stageIndex` 把这层歧义收在一处——第一份就是 name 指向的 stage——因此一次编辑、改名或删除只会作用于一份，不会同时落在两份上；画布、stage 导航列表和检查器也都只画/列一份（`model.ts::declaredStages`）：节点、节点上的 operation 标签（`canvas.tsx` 的 `measure`）和转移边（`model.ts::deriveEdges`）都按 `declaredStages(body)` 枚举，所以同名第二份的 operation 不会画在第一份节点上、也不会产生重复的 `operation:<stage>:<index>` key 或撞同一个 `t:<stage>:<index>` 边 id。按 name 渲染的候选列表同样每个 name 一条：转移的 `to`、`reject_to` / `retry_to`、模板的目标与角色（否则同名两份渲染出两个 `value` 和 React key 完全相同的选项，作者无法分辨哪一条是第一份）。引用枚举则按 `body.stages` 全量枚举（`model.ts::stageIncomingReferences` / `roleReferenceTargets`），同名第二份持有的引用同样计入删除守卫：第二份的内容不是死内容——被定位的那一份改名（`renameStage` 在旧 name 仍被声明时不重写引用）或删掉（`removeStage` 只删被定位的一份）之后，第二份就是 name 指向的那一份，它的 `transition.to` / `reject_to` / `retry_to`、`active_roles` / `operation.roles` / `active_actors(...)` 随即生效；漏掉它会让作者删掉一个其实已被指向的 stage 或角色，直到发布才报 `unknown_transition_stage` / `unknown_role`。第二份的引用列成警告项（`model.ts::ReferenceTarget` 的 `kind: 'declaration'`，形如“review 的第 2 份同名声明的转移 1”），后面注明在哪个 stage 的“同名声明 ×N”里清除，不做成链接：同名第二份的行在任何 `Selection` 里都不存在，链接只会打开另一份的同名对象。校验项落在第二份的字段上时（`stages[i]…` 的 `i` 是原始下标），定位到“同名声明”那一组而不是另一份的同名行（见 14.3）。
 - 同名声明多于一份时，name 字段下方列出“同名声明 ×N”和原因（面板只作用于第一份，其余不可编辑，发布会被 `duplicate_stage_name` 拒绝），并提供“只保留这一份”的确认删除（`removeStageCopies`）；删除按钮本身一次只删一份（`removeStage`），确认里统计的就是那一份的操作/事件/进入效果/转移。
-- 清除多余声明是唯一会删掉“谁都看不到的内容”的破坏性操作，也是删除守卫指向的修复入口（第二份持有的引用以 `kind: 'declaration'` 计入，见上文），所以它必须说清删的是什么：`model.ts::stageCopySummary` 为每一份多余声明给出内容清单，覆盖副本的全部字段——操作/事件/进入效果/转移/stage 变量/active role 的条数，以及 `reject_to` / `retry_to` 和它们进入的目标（未设置时不列）；只有所有字段都是默认值时才显示“没有内容”，因为 `removeStageCopies` 会连同这两个 stage 引用一起删掉，而删除守卫指向这里的理由往往正是其中一条。它同时列出这些声明持有、正阻止其他 stage / 角色被删除的引用，每条都带被阻止的对象（stage name / role name）：`stageCopySummary` 的 label 借用 `referenceTarget` 的措辞（与删除守卫逐字一致），但 label 是按被阻止对象的范围写的（副本的每个 `active_roles` 条目都是同一句“review 的第 2 份同名声明的 active_roles”，转移也不含目标 stage），只聚合 label 会让一份报告里出现两条无法分辨的同一行，作者看不出删掉副本能解除哪个 stage / 角色的删除守卫。同一份清单既显示在“同名声明 ×N”那一组里（只读，每行形如“阻止删除角色 owner：review 的第 2 份同名声明的 active_roles”），也写进确认框；口径与“删除 stage”的确认一致，不再只报份数。清单只在 name 确实有多份声明时计算（先用 `stageCopies` 判断），单份声明与只读视图不付这份枚举的开销。
+- 清除多余声明是唯一会删掉“谁都看不到的内容”的破坏性操作，也是删除守卫指向的修复入口（第二份持有的引用以 `kind: 'declaration'` 计入，见上文），所以它必须说清删的是什么：`model.ts::stageCopySummary` 为每一份多余声明给出内容清单，覆盖副本的全部字段——操作/事件/进入效果/转移/stage 变量/active role 的条数，以及 `reject_to` / `retry_to` 和它们进入的目标。字段清单本身来自 `model.ts::stageContents`，与“删除 stage”的确认共用一份，两个删除入口不会对同一批字段给出两套口径。只有所有字段都是默认值时才显示“没有内容”：`null` / 未定义（`reject_to` / `retry_to`）才不算内容，API / CLI 写进来的 `""` / 纯空白要按原值列出并标注“空字符串或纯空白”，因为它们不是默认值，正是 `unknown_reject_stage` / `unknown_retry_stage` 报的值（见 12.5.1），而 `removeStageCopies` 会连同它们一起删掉。它同时列出这些声明持有、正阻止其他 stage / 角色被删除的引用，每条都带被阻止的对象（stage name / role name）：`stageCopySummary` 的 label 借用 `referenceTarget` 的措辞（与删除守卫逐字一致），但 label 是按被阻止对象的范围写的（副本的每个 `active_roles` 条目都是同一句“review 的第 2 份同名声明的 active_roles”，转移也不含目标 stage），只聚合 label 会让一份报告里出现两条无法分辨的同一行，作者看不出删掉副本能解除哪个 stage / 角色的删除守卫。同一份清单既显示在“同名声明 ×N”那一组里（只读，每行形如“阻止删除角色 owner：review 的第 2 份同名声明的 active_roles”），也写进确认框；口径与“删除 stage”的确认一致，不再只报份数。清单只在 name 确实有多份声明时计算（先用 `stageCopies` 判断），单份声明与只读视图不付这份枚举的开销。
 - 改名只改被定位的那一份，并且仅当旧 name 不再被任何 stage 声明时才重写 `initial_stage`、`transition.to`、`reject_to` / `retry_to`：旧 name 仍有一份时引用本来就还能解析，重写反而会把指向它的引用偷偷改到改名后的那一份。改名后图形位置保持不变（迁移布局 key，不重新自动布局，只有这一对 key 变化）：被改名的那张卡保留旧坐标，旧 key 仅在没有任何 stage 再声明旧 name 时删除；旧 name 仍被另一份声明时保留旧 key（那一份还在画布上，删掉它会把节点丢到原点），但两份不能共用同一个坐标——重合的一张会被另一张完全盖住、既点不到也拖不动，也照样会被保存下去——所以留在旧 name 上的那一份拿到布局为它算出的位置，必要时再下移一行（`layout.ts::layoutAfterRename`）。删除旧 key 的判据与重写引用的判据是同一个：旧 name 是否还有人声明。
 - `初始 stage` 复选框：同一时间只有一个；取消勾选后允许草稿暂时没有初始 stage，校验报错。也可以用 Start 拉线设置。
 - `active roles`：复选框列表；没有角色时显示“尚未声明角色”+“去添加角色”链接，滚动到角色面板。
@@ -634,7 +634,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
   - 被其他 stage 的 transition 指向（`transition.to`）或被其他 stage 的 `reject_to` / `retry_to` 指向时禁用删除，列出引用（可点击定位到对应转移或持有该字段的 stage）。两类引用分开标注：`X 的转移 N`、`X 的 reject_to（reject 时进入的 stage）`、`X 的 retry_to（retry 时进入的 stage）`。同名第二份持有的引用同样阻断删除，并标成不可点击的“X 的第 N 份同名声明的……”（见上文）。
   - 本 stage 自身的 `transition.to`、`reject_to`、`retry_to`（含自指和自转移）不算阻断引用：它们就在被删的 stage 里，随 stage 一起删除，不会留下悬空引用；若把它们列出来，引用项只是把已经选中的同一个 stage 再选一次，删除按钮却因此永久禁用。
   - 是初始 stage 但没有入边时允许删除，确认“删除后流程没有初始 stage，需要重新指定”；确认后清空 `initial_stage`。
-  - 删除有内容的 stage 时确认，列出将一起删除的 operation/event/进入效果/转移数量；统计的是被删的那一份（`removeStage` 只删被 name 定位的一份），同名声明还有别的份时确认里说明初始 stage 由剩下那份承担。
+  - 删除有内容的 stage 时确认，列出将一起删除的全部字段（`model.ts::stageContents`：operation/event/进入效果/转移/stage 变量/active role 的条数，以及 `reject_to` / `retry_to` 和它们进入的目标）；统计的是被删的那一份（`removeStage` 只删被 name 定位的一份），同名声明还有别的份时确认里说明初始 stage 由剩下那份承担。“有内容”按同一份清单判断，所以只带 stage 变量、active roles 或 stage 引用的 stage 也会确认，不会被一次点击静默删掉。
   - 删除后选中清空。
 
 **只读。** 名称、初始状态、`reject_to` / `retry_to`（空字符串等不可表示的值按原值展示，见 12.5.1）、角色、变量、进入效果都以文档形式展示；不显示删除。
@@ -771,6 +771,8 @@ RFC 0007 §11 规定的目标编辑器：
 | 变量 | 有脚本引用时确认 | 下一个变量 → 上一个 → 无 | 无（声明顺序不参与语义） |
 | 角色 | 被引用时禁用 | 下一个角色 → 无 | 无 |
 | stage | 有内容/是初始时确认；有其他 stage 的入边时禁用；同名声明还有别的份时只删被定位的那一份 | 清空 | 无 |
+
+“有内容”指 stage 的任一字段不是默认值，判据是 `model.ts::stageContents`（操作/事件/进入效果/转移/stage 变量/active role 的条数与 `reject_to` / `retry_to`，空字符串/纯空白也算内容）；“删除 stage”与“删除多余同名声明”的确认都用这份清单，避免两个入口对同一批字段给出两套口径。
 
 共同规则：
 
