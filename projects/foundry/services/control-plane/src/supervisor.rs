@@ -6,6 +6,7 @@
 //! `agent_processes`. The agentd process itself owns the run loop and
 //! heartbeats.
 
+use crate::platform_agents::role_needs_model;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_app::{SessionRepository, hash_token, new_session_token};
 use foundry_domain::Session;
@@ -254,7 +255,7 @@ impl AgentSupervisor {
         if !self.running.lock().await.insert(id) {
             return Ok(());
         }
-        if self.api_key.is_empty() && !role_can_start_without_model(&definition.role) {
+        if self.api_key.is_empty() && role_needs_model(&definition.role) {
             tracing::warn!(
                 agent_id = %id,
                 role = %definition.role,
@@ -576,53 +577,6 @@ async fn rotate_open(path: &Path) -> std::io::Result<tokio::fs::File> {
         .await
 }
 
-/// Deterministic roles need a shell or Foundry tools, not a model. They must
-/// still start when the operator has not configured an API key yet, so a new
-/// project can reach assessment and create the human clarification Issue.
-fn role_can_start_without_model(role: &str) -> bool {
-    matches!(
-        role,
-        "dispatcher"
-            | "code_develop:merge_request_creator"
-            | "code_develop:tester"
-            | "code_develop:merger"
-            | "code_develop:finalizer"
-            | "integration_test:finalizer"
-            | "code_summary_group:merger"
-            | "design_consistency_maintenance:scanner"
-            | "design_iteration:dispatcher"
-            | "design_iteration:verifier"
-            | "architecture_design_iteration:dispatcher"
-            | "architecture_design_iteration:verifier"
-            | "detailed_design_iteration:dispatcher"
-            | "detailed_design_iteration:verifier"
-            | "development_iteration:dispatcher"
-            | "development_iteration:verifier"
-            | "interaction_design_iteration:dispatcher"
-            | "interaction_design_iteration:verifier"
-            | "visual_design_iteration:dispatcher"
-            | "visual_design_iteration:verifier"
-            | "architecture_design:finalizer"
-            | "architecture_design:merge_request_creator"
-            | "detailed_design:finalizer"
-            | "detailed_design:merge_request_creator"
-            | "interaction_design:finalizer"
-            | "interaction_design:merge_request_creator"
-            | "visual_design:finalizer"
-            | "visual_design:merge_request_creator"
-            | "requirement_design:finalizer"
-            | "requirement_design:merge_request_creator"
-            | "requirements_iteration:dispatcher"
-            | "requirements_iteration:verifier"
-            | "test_iteration:dispatcher"
-            | "test_iteration:verifier"
-            | "release:release_manager"
-            | "release:verifier"
-            | "release:deployer"
-            | "release:observer"
-    )
-}
-
 fn process_alive(pid: i32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -708,17 +662,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deterministic_roles_start_without_a_model_key() {
-        for role in ["dispatcher", "code_develop:tester", "release:observer"] {
-            assert!(role_can_start_without_model(role), "{role}");
-        }
-        for role in [
-            "goal_clarification:clarifier",
-            "goal_clarification:writer",
-            "code_develop:developer",
-            "triage:triage",
-        ] {
-            assert!(!role_can_start_without_model(role), "{role}");
-        }
+    fn a_start_without_a_model_key_asks_the_role_catalog() {
+        // The list itself and its membership checks live in `platform_agents`, next to the
+        // templates that declare the roles; this only pins that `start` asks it.
+        assert!(!role_needs_model("dispatcher"));
+        assert!(!role_needs_model("code_develop:tester"));
+        assert!(role_needs_model("code_develop:developer"));
     }
 }

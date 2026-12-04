@@ -2672,6 +2672,55 @@ pub fn template(id: &str) -> Option<&'static PlatformTemplate> {
     TEMPLATES.iter().find(|template| template.id == id)
 }
 
+/// Roles that run no LLM node: deterministic stages and the per-project Task Dispatcher.
+///
+/// They have to start when the operator has not configured a model key yet, otherwise a
+/// new project cannot reach assessment and open the human clarification Issue.
+///
+/// The list lives next to [`TEMPLATES`] because a role exists here only as a template -
+/// the dispatcher is the one role this binary creates itself (`ensure_project_dispatcher`).
+/// A name no template declares belongs to a capability that was removed: on start,
+/// `reconcile_platform_agent_definitions` disables such a definition, so it can never need
+/// a model. Keeping the list in the supervisor let it name eight roles that no template
+/// had declared any more, and nothing failed when a role was renamed.
+const ROLES_WITHOUT_MODEL: &[&str] = &[
+    DISPATCHER_ROLE,
+    "code_develop:merge_request_creator",
+    "code_develop:tester",
+    "code_develop:merger",
+    "code_develop:finalizer",
+    "integration_test:finalizer",
+    "code_summary_group:merger",
+    "design_consistency_maintenance:scanner",
+    "design_iteration:dispatcher",
+    "design_iteration:verifier",
+    "architecture_design_iteration:dispatcher",
+    "architecture_design_iteration:verifier",
+    "detailed_design_iteration:dispatcher",
+    "detailed_design_iteration:verifier",
+    "development_iteration:dispatcher",
+    "development_iteration:verifier",
+    "interaction_design_iteration:dispatcher",
+    "interaction_design_iteration:verifier",
+    "visual_design_iteration:dispatcher",
+    "visual_design_iteration:verifier",
+    "requirements_iteration:dispatcher",
+    "requirements_iteration:verifier",
+    "test_iteration:dispatcher",
+    "test_iteration:verifier",
+    "requirement_design:finalizer",
+    "requirement_design:merge_request_creator",
+    "release:release_manager",
+    "release:verifier",
+    "release:deployer",
+    "release:observer",
+];
+
+/// Whether an agent started for `role` needs a model API key.
+pub fn role_needs_model(role: &str) -> bool {
+    !ROLES_WITHOUT_MODEL.contains(&role)
+}
+
 pub async fn ensure_project_agents(
     store: Arc<PostgresStore>,
     supervisor: Arc<AgentSupervisor>,
@@ -3003,6 +3052,41 @@ mod tests {
         }
         missing.sort();
         assert!(missing.is_empty(), "missing agent templates: {missing:?}");
+    }
+
+    #[test]
+    fn a_role_that_starts_without_a_model_is_a_declared_role() {
+        // `role_needs_model` answers a question about a role that exists. A name left here
+        // after its template went away is not harmless: it keeps saying "this capability
+        // still runs", and it was exactly how eight removed workflow roles stayed in the
+        // supervisor's copy of this list. The dispatcher is the only role without a
+        // template - `ensure_project_dispatcher` creates it.
+        let declared = TEMPLATES
+            .iter()
+            .map(|template| template.role)
+            .collect::<std::collections::HashSet<_>>();
+        for role in ROLES_WITHOUT_MODEL {
+            assert!(
+                *role == DISPATCHER_ROLE || declared.contains(role),
+                "{role} starts without a model but no template declares it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_role_with_a_model_stage_needs_a_model_key() {
+        // The complement: the roles whose workflow has an LLM stage must not be in the list,
+        // or an unconfigured deployment would start them and every model call would fail.
+        for role in [
+            "code_develop:developer",
+            "goal_clarification:clarifier",
+            "triage:triage",
+            "design:designer",
+        ] {
+            assert!(role_needs_model(role), "{role} needs a model");
+        }
+        assert!(!role_needs_model("code_develop:tester"));
+        assert!(!role_needs_model(DISPATCHER_ROLE));
     }
 
     #[test]
