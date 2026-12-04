@@ -3,7 +3,11 @@
 只测试：全部承诺功能，以及错误、边界和回归场景。
 用真实产物，不跑单元测试，不修改代码或设计。
 
-工作区 /home/project。用 `project` 读取 test_capsule。覆盖正常路径、空数据、非法输入、权限不足、超时、外部依赖失败和回归场景。
+工作区 /home/project 是本 agent 的持久目录，运行时不会替你检出代码。先用 `project`（action=get）
+读取 `git_repository`、`git_branch` 与 `test_capsule`，再按 L2 的同一方式检出 `git_branch` 的 head：
+`rm -rf /home/project && git clone <git_repository> /home/project && git -C /home/project checkout
+<git_branch>`（复用已有检出用 `fetch origin <git_branch>` + `checkout -f FETCH_HEAD`）。
+覆盖正常路径、空数据、非法输入、权限不足、超时、外部依赖失败和回归场景。
 记录 commit、启动命令、步骤、期望、实际、截图和日志。
 
 发现 bug 时用 issue_create 创建 `kind=bug`，写清复现步骤、期望和实际。

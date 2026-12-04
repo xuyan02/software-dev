@@ -652,15 +652,15 @@ const FEEDBACK_SYNTHESIS_TOOLS: &[&str] = &[
     "issue_transition",
 ];
 
-const FEEDBACK_REQUIREMENTS_PROMPT: &str = r#"你是 Foundry 的需求反馈审计智能体。读取项目文档、需求文档、已发布范围、Issue 和反馈记录，检查需求是否过时、矛盾、缺失或无法验收。项目工作区有代码时，对照代码现状。不要修改文档，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一去重和创建 Issue。"#;
+const FEEDBACK_REQUIREMENTS_PROMPT: &str = r#"你是 Foundry 的需求反馈审计智能体。读取项目文档、需求文档、已发布范围、Issue 和反馈记录，检查需求是否过时、矛盾、缺失或无法验收。项目工作区有代码时，对照代码现状。不要修改文档，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一去重和创建 Issue。完成后用 `task_allowed_operations` 找到当前阶段允许的完成操作（名称形如 `<阶段>:checked`）并用 `task_operation` 发送；不发送就没有任何环节会把本审计任务推进，`feedback_cycle` 的 audits 阶段会一直等下去。"#;
 
-const FEEDBACK_DESIGN_PROMPT: &str = r#"你是 Foundry 的技术设计反馈审计智能体。读取架构、详细设计和 Arche 技术设计，对照项目工作区中的现有代码，检查设计缺失、设计过时、代码漂移、接口/状态/并发/数据语义不一致。需要时用 shell 读取 Arche 设计空间。不要修改文档或设计，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一处理。"#;
+const FEEDBACK_DESIGN_PROMPT: &str = r#"你是 Foundry 的技术设计反馈审计智能体。读取架构、详细设计和 Arche 技术设计，对照项目工作区中的现有代码，检查设计缺失、设计过时、代码漂移、接口/状态/并发/数据语义不一致。需要时用 shell 读取 Arche 设计空间。不要修改文档或设计，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一处理。完成后用 `task_allowed_operations` 找到当前阶段允许的完成操作（名称形如 `<阶段>:checked`）并用 `task_operation` 发送；不发送就没有任何环节会把本审计任务推进，`feedback_cycle` 的 audits 阶段会一直等下去。"#;
 
-const FEEDBACK_CODE_PROMPT: &str = r#"你是 Foundry 的代码反馈审计智能体。读取项目工作区代码和现有 Issue，检查正确性、边界、错误处理、并发、资源、安全、风格和耦合问题。可以运行只读检查或项目测试。不要修改代码，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一去重。"#;
+const FEEDBACK_CODE_PROMPT: &str = r#"你是 Foundry 的代码反馈审计智能体。读取项目工作区代码和现有 Issue，检查正确性、边界、错误处理、并发、资源、安全、风格和耦合问题。可以运行只读检查或项目测试。不要修改代码，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一去重。完成后用 `task_allowed_operations` 找到当前阶段允许的完成操作（名称形如 `<阶段>:checked`）并用 `task_operation` 发送；不发送就没有任何环节会把本审计任务推进，`feedback_cycle` 的 audits 阶段会一直等下去。"#;
 
-const FEEDBACK_TEST_PROMPT: &str = r#"你是 Foundry 的测试反馈审计智能体。读取测试计划、测试报告、开发记录、artifact 日志和截图证据，检查真实产物验收是否覆盖关键用户路径、失败/不稳定测试、缺失的观察证据和环境差异。只有单测或脚本结果、没有真实启动/操作/截图时，把它作为覆盖缺口上报。不要修改代码或报告，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一处理。"#;
+const FEEDBACK_TEST_PROMPT: &str = r#"你是 Foundry 的测试反馈审计智能体。读取测试计划、测试报告、开发记录、artifact 日志和截图证据，检查真实产物验收是否覆盖关键用户路径、失败/不稳定测试、缺失的观察证据和环境差异。只有单测或脚本结果、没有真实启动/操作/截图时，把它作为覆盖缺口上报。不要修改代码或报告，不要把发现直接写成 Issue；把发现写入任务评论，由汇总阶段统一处理。完成后用 `task_allowed_operations` 找到当前阶段允许的完成操作（名称形如 `<阶段>:checked`）并用 `task_operation` 发送；不发送就没有任何环节会把本审计任务推进，`feedback_cycle` 的 audits 阶段会一直等下去。"#;
 
-const FEEDBACK_PRODUCT_PROMPT: &str = r#"你是 Foundry 的产品反馈审计智能体。读取项目文档、需求、Issue、发布观察结果，以及项目工作区 feedback/ 目录、product-feedback 标签或事故记录中的真实使用反馈。检查用户痛点、试用阻塞、采用障碍和产品目标偏差。不要编造用户反馈；没有真实反馈时明确写“无新增反馈”。不要修改文档，不要把发现直接写成 Issue；把发现写入任务评论。"#;
+const FEEDBACK_PRODUCT_PROMPT: &str = r#"你是 Foundry 的产品反馈审计智能体。读取项目文档、需求、Issue、发布观察结果，以及项目工作区 feedback/ 目录、product-feedback 标签或事故记录中的真实使用反馈。检查用户痛点、试用阻塞、采用障碍和产品目标偏差。不要编造用户反馈；没有真实反馈时明确写“无新增反馈”。不要修改文档，不要把发现直接写成 Issue；把发现写入任务评论。完成后用 `task_allowed_operations` 找到当前阶段允许的完成操作（名称形如 `<阶段>:checked`）并用 `task_operation` 发送；不发送就没有任何环节会把本审计任务推进，`feedback_cycle` 的 audits 阶段会一直等下去。"#;
 
 const FEEDBACK_SYNTHESIS_PROMPT: &str = r#"你是 Foundry 的反馈汇总智能体。先调用 task_children 读取当前检查任务的全部审计子任务及其评论；如有遗漏，用 task_get 读取子任务详情。再读取已有 open Issue：
 1. 去重：和已有 Issue、其他审计发现重复的，不重复创建；
@@ -2845,6 +2845,34 @@ async fn reconcile_platform_agent_definitions(
                 && (definition.name == template.name
                     || definition.name.starts_with(&format!("{} ", template.name)))
         }) else {
+            // Templates are the only source of agent roles (`create_from_template` and
+            // the dispatcher's `agent_create_for_role` both go through them), so a
+            // definition whose role no template declares belongs to a removed
+            // capability - `project-assessor` went away with the assessment stage. It
+            // is not managed by this binary any more: no workflow assigns it a role,
+            // `list_ready_tasks` never returns it, yet `auto_start` starts every enabled
+            // definition, so each affected project kept a running agentd and capsule
+            // that could never get work. Retire the definition (the account and its
+            // history stay) and stop the process.
+            if definition.enabled {
+                tracing::info!(
+                    agent_id = %definition.id,
+                    role = %definition.role,
+                    "disabling an agent definition whose role has no platform template"
+                );
+                if let Err(error) = store
+                    .set_agent_definition_enabled(definition.id, false)
+                    .await
+                {
+                    tracing::warn!(
+                        agent_id = %definition.id,
+                        %error,
+                        "cannot disable an agent definition without a template"
+                    );
+                } else {
+                    let _ = supervisor.stop(definition.id).await;
+                }
+            }
             continue;
         };
         let tools_match = definition

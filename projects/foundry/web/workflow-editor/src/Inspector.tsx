@@ -1247,6 +1247,63 @@ function StageInspector({
         />
         初始 stage
       </label>
+      {/*
+        `reject_to` / `retry_to` are hard references: `validate.rs` refuses to
+        publish a body whose target is not a declared stage, `stageIncomingReferences`
+        keeps a stage from being deleted while it is a target, and the runtime
+        enters the target on reject/retry. They were only shown in the read-only
+        view, so a draft that carried one (a copied platform workflow does) had no
+        way to see or clear it, and a publish error about an unknown target could
+        not be fixed from this panel.
+      */}
+      <div className="field-label">reject_to</div>
+      <select
+        value={stage.reject_to ?? ''}
+        onChange={(event) => {
+          const target = event.target.value;
+          onChange(
+            (current) =>
+              updateStage(current, stage.name, (value) => {
+                value.reject_to = target === '' ? undefined : target;
+              }),
+            { label: `修改 ${stage.name} reject_to` },
+          );
+        }}
+      >
+        <option value="">未设置</option>
+        {body.stages
+          .filter((item) => item.name !== stage.name)
+          .map((item) => (
+            <option key={item.name} value={item.name}>
+              {item.name}
+            </option>
+          ))}
+      </select>
+      <p className="hint">收到 reject 操作时进入的 stage；不设置时回到初始 stage。</p>
+      <div className="field-label">retry_to</div>
+      <select
+        value={stage.retry_to ?? ''}
+        onChange={(event) => {
+          const target = event.target.value;
+          onChange(
+            (current) =>
+              updateStage(current, stage.name, (value) => {
+                value.retry_to = target === '' ? undefined : target;
+              }),
+            { label: `修改 ${stage.name} retry_to` },
+          );
+        }}
+      >
+        <option value="">未设置</option>
+        {body.stages
+          .filter((item) => item.name !== stage.name)
+          .map((item) => (
+            <option key={item.name} value={item.name}>
+              {item.name}
+            </option>
+          ))}
+      </select>
+      <p className="hint">failed 任务被 retry 时进入的 stage；不设置时原地恢复。</p>
       <div className="field-label">active roles</div>
       <div className="role-checks">
         {body.roles.length === 0 && (

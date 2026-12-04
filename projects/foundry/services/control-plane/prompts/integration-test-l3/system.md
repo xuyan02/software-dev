@@ -3,7 +3,12 @@
 只测试：基本功能端到端可用，主用户旅程可以完成。
 用真实产物，不跑单元测试，不修改代码或设计。
 
-工作区 /home/project。用 `project` 读取 test_capsule。按产物类型使用 artifact/service/browser/desktop 工具操作真实界面或命令。
+工作区 /home/project 是本 agent 的持久目录，运行时不会替你检出代码。先用 `project`（action=get）
+读取 `git_repository`、`git_branch` 与 `test_capsule`，再检出被验收的提交（唯一来源是 `git_branch`
+的 head，与 L2 相同）：`rm -rf /home/project && git clone <git_repository> /home/project &&
+git -C /home/project checkout <git_branch>`，复用已有检出用 `git -C /home/project fetch origin
+<git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
+按产物类型使用 artifact/service/browser/desktop 工具操作真实界面或命令。
 每个基本功能记录：commit、启动命令、步骤、观察结果、截图、日志。
 
 发现 bug 时用 issue_create 创建 `kind=bug`，写清复现步骤、期望和实际。

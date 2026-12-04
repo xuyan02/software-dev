@@ -1073,12 +1073,26 @@ export function Editor({ workflow }: { workflow: string }) {
   async function flushDraft(): Promise<boolean> {
     const saver = saverRef.current;
     if (!saver) return true;
+    // A publish owns the server revision for its round-trip. `flush()` answers
+    // `false` there, and reporting that as a save error sent the user looking
+    // for a conflict or a failed save that do not exist.
+    if (saver.isSuspended()) {
+      setMessage({ kind: 'ok', text: '正在发布，请等待发布完成。' });
+      return false;
+    }
     const ok = await saver.flush();
     if (!ok) setMessage({ kind: 'error', text: '保存未完成，请检查冲突或错误。' });
     return ok;
   }
 
   async function leaveTo(href: string): Promise<void> {
+    const saver = saverRef.current;
+    if (saver?.isSuspended()) {
+      // Navigating now cancels the in-flight publish fetch: the server may have
+      // committed the version while the client never learns the outcome.
+      setMessage({ kind: 'ok', text: '正在发布，请等待发布完成再离开。' });
+      return;
+    }
     const ok = await flushDraft();
     if (!ok) {
       const leave = window.confirm('仍有未保存修改，仍要离开？');
@@ -1188,7 +1202,10 @@ export function Editor({ workflow }: { workflow: string }) {
       }
       setRevision(result.revision);
       setValidation({ errors: [], warnings: result.warnings });
-      setValidationBody(JSON.stringify(bodyRef.current));
+      // The server validated `bodyAtPublish`, not `bodyRef.current`: anything
+      // typed during the round-trip is re-queued above and has not been checked
+      // yet, so the result has to stay stale until its own validation runs.
+      setValidationBody(JSON.stringify(bodyAtPublish));
       const warningText =
         result.warnings.length > 0
           ? `（${result.warnings.length} 个警告）`

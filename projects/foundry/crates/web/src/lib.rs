@@ -3253,14 +3253,7 @@ pub fn project_page(
   <div class="grid">
     <div class="field"><label for="trigger-name">名称</label><input id="trigger-name" name="name" required placeholder="例如 每日设计检查"></div>
     <div class="field"><label for="trigger-workflow">流程</label><select id="trigger-workflow" name="workflow_id">
-      <option value="daily_check">日常检查</option>
-      <option value="design_inspection">设计检查</option>
-      <option value="consistency_inspection">代码-设计一致性检查</option>
-      <option value="style_inspection">代码风格检查</option>
-      <option value="logic_inspection">代码逻辑检查</option>
-      <option value="cohesion_inspection">逻辑聚合度检查</option>
-      <option value="design_consistency_maintenance">技术设计一致性维护</option>
-    </select></div>
+{workflow_options}    </select></div>
     <div class="field"><label for="trigger-schedule">计划</label><input id="trigger-schedule" name="schedule" required placeholder="manual / continuous / every:60 / daily@09:00"></div>
     <div class="field"><label for="trigger-scope">范围（可选）</label><input id="trigger-scope" name="scope" placeholder="例如 src 或 design/app"></div>
   </div>
@@ -3268,6 +3261,7 @@ pub fn project_page(
   <div class="actions"><button type="submit">创建触发器</button></div>
 </form>"#,
             id = project.id,
+            workflow_options = trigger_workflow_options(),
         )
     } else {
         String::new()
@@ -6842,18 +6836,52 @@ fn render_git_diff(
     diff: &GitMergeRequestDiffDAO,
     can_comment: bool,
 ) -> String {
-    let mut path: Option<String> = None;
+    // A line anchor is "this line of this file object": the path is the file on
+    // the line's own side (a deleted file has no head path), and the blob is the
+    // `index <old>..<new>` pair of the file's patch. The form used to send the
+    // commit id as `blob_sha`, so every anchor of one merge request stored the
+    // same commit and nothing could relate an anchor to the content it was
+    // written against.
+    let mut base_path: Option<String> = None;
+    let mut head_path: Option<String> = None;
+    let mut blobs: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut current_paths: (Option<String>, Option<String>) = (None, None);
     let mut old_line = 0u32;
     let mut new_line = 0u32;
     let mut in_hunk = false;
     let mut rows = Vec::new();
     for line in diff.patch.lines() {
-        if let Some(value) = line.strip_prefix("+++ b/") {
-            path = Some(value.to_string());
+        if let Some(value) = line.strip_prefix("diff --git ") {
+            base_path = None;
+            head_path = None;
+            let mut parts = value.split_whitespace();
+            let old = parts.next().and_then(|path| diff_side_path(path, "a/"));
+            let new = parts.next().and_then(|path| diff_side_path(path, "b/"));
+            current_paths = (old, new);
             in_hunk = false;
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
+        if let Some(value) = line.strip_prefix("index ") {
+            // `index a1b2c3d..e4f5a6b 100644`
+            let mut sides = value.split_whitespace().next().unwrap_or("").split("..");
+            let old = sides.next().filter(|blob| !blob.is_empty());
+            let new = sides.next().filter(|blob| !blob.is_empty());
+            if let (Some(old), Some(new)) = (old, new) {
+                if let Some(path) = current_paths.1.as_ref().or(current_paths.0.as_ref()) {
+                    blobs.insert(path.clone(), (Some(old.to_string()), Some(new.to_string())));
+                }
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("--- ") {
+            base_path = diff_side_path(value, "a/");
+            in_hunk = false;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("+++ ") {
+            head_path = diff_side_path(value, "b/");
+            in_hunk = false;
             continue;
         }
         if let Some(header) = line.strip_prefix("@@ ") {
@@ -6894,16 +6922,26 @@ fn render_git_diff(
         } else {
             continue;
         };
-        let Some(path) = path.as_deref() else {
+        // Each side keeps its own path: a deleted file has no `+++ b/` line, so
+        // reusing the previous file's path recorded its removed lines against a
+        // file that never had them.
+        let side_path = if side == "base" {
+            base_path.as_deref()
+        } else {
+            head_path.as_deref()
+        };
+        let Some(path) = side_path else {
             continue;
         };
-        let comment = if can_comment {
-            let blob = if side == "base" {
-                &diff.base_commit
+        let blob_sha = blobs.get(path).and_then(|(old, new)| {
+            if side == "base" {
+                old.clone()
             } else {
-                &diff.head_commit
-            };
-            format!(
+                new.clone()
+            }
+        });
+        let comment = match (can_comment, blob_sha) {
+            (true, Some(blob)) => format!(
                 r#"<details class="diff-comment"><summary>评论</summary>
 <form method="post" action="/projects/{project}/git-merge-requests/{request}/threads">
 <input type="hidden" name="path" value="{path}">
@@ -6919,10 +6957,12 @@ fn render_git_diff(
                 path = escape(path),
                 number = number,
                 side = side,
-                blob = escape(blob),
-            )
-        } else {
-            String::new()
+                blob = escape(&blob),
+            ),
+            // No blob for this line (a patch without an `index` line, or a side
+            // the file does not have): there is no file object to anchor to, so
+            // no comment form is offered instead of one that stores a wrong id.
+            _ => String::new(),
         };
         rows.push(format!(
             r#"<tr class="diff-{class}"><td class="diff-line-no">{number}</td><td class="diff-code"><pre>{text}</pre></td><td>{comment}</td></tr>"#,
@@ -6939,6 +6979,18 @@ fn render_git_diff(
         r#"<table class="diff-table"><tbody>{}</tbody></table>"#,
         rows.join("\n")
     )
+}
+
+/// One side of a `--- a/<path>` / `+++ b/<path>` pair. `/dev/null` (an added or
+/// deleted file) has no path on that side.
+fn diff_side_path(token: &str, prefix: &str) -> Option<String> {
+    let token = token.trim();
+    let token = token.strip_prefix('"').unwrap_or(token);
+    let token = token.strip_suffix('"').unwrap_or(token);
+    if token == "/dev/null" {
+        return None;
+    }
+    Some(token.strip_prefix(prefix).unwrap_or(token).to_string())
 }
 
 fn git_review_anchor_label(anchor: &GitReviewAnchor) -> String {
@@ -7068,7 +7120,9 @@ mod git_merge_request_web_tests {
                 merge_request_id: request.id,
                 base_commit: request.base_commit.clone(),
                 head_commit: request.head_commit.clone(),
-                patch: "diff --git a/src/login.rs b/src/login.rs\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1 @@\n-old\n+fixed\n".to_string(),
+                // A real `git diff` carries the file's blob pair; the line anchor
+                // must use it (`2222222` here), not the commit id.
+                patch: "diff --git a/src/login.rs b/src/login.rs\nindex 1111111..2222222 100644\n--- a/src/login.rs\n+++ b/src/login.rs\n@@ -1 +1 @@\n-old\n+fixed\n".to_string(),
                 created_at: now,
             }),
         };
@@ -7081,6 +7135,32 @@ mod git_merge_request_web_tests {
         assert!(html.contains("fixed"));
         assert!(html.contains(r#"name="path" value="src/login.rs""#));
         assert!(html.contains(r#"name="line" value="1""#));
+        assert!(html.contains(r#"name="blob_sha" value="2222222""#));
         assert!(html.contains("未解决"));
     }
+}
+
+/// The workflows the trigger form may offer.
+///
+/// The form listed `design_consistency_maintenance` unconditionally, while
+/// `TriggerService::create` refuses every workflow in `DISABLED_WORKFLOWS` - so that
+/// option was a menu entry whose submission always answered
+/// `422 workflow is disabled`. The list is derived from the same predicate the service
+/// uses, so the two cannot drift again.
+fn trigger_workflow_options() -> String {
+    [
+        ("daily_check", "日常检查"),
+        ("design_inspection", "设计检查"),
+        ("consistency_inspection", "代码-设计一致性检查"),
+        ("style_inspection", "代码风格检查"),
+        ("logic_inspection", "代码逻辑检查"),
+        ("cohesion_inspection", "逻辑聚合度检查"),
+        ("design_consistency_maintenance", "技术设计一致性维护"),
+    ]
+    .into_iter()
+    .filter(|(workflow, _)| !foundry_domain::is_disabled_workflow(workflow))
+    .map(|(workflow, label)| format!(r#"      <option value="{workflow}">{label}</option>"#))
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n"
 }

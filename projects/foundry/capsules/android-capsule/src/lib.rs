@@ -18,6 +18,9 @@ const ADB_PORT: u16 = 5555;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
+/// Label every container this crate creates carries. `Podman::managed_containers`
+/// reads it back to reclaim capsules an earlier run left running.
+const MANAGED_LABEL: &str = "android-capsule.managed=true";
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -80,6 +83,26 @@ impl AndroidCapsule {
     pub async fn create_with_image(image: &str) -> Result<Self> {
         let podman = podman::Podman::discover()?;
         podman.ensure_image(image).await?;
+        // Reclaim containers an earlier run left behind. Every capsule carries
+        // `android-capsule.managed=true`, and until something read the label a
+        // capsule whose process died before its `Drop` thread finished (the
+        // thread is not joined, and the process exits right after `main`) kept a
+        // running emulator on a fixed host port: the next `create()` could pick
+        // that port, `podman start` failed with a port conflict, and the label
+        // that exists to identify these containers had no consumer at all.
+        match podman.managed_containers().await {
+            Ok(leftovers) => {
+                for name in leftovers {
+                    let _ = podman.force_remove(&name).await;
+                }
+            }
+            Err(error) => {
+                // This crate has no logging dependency of its own; a failure to
+                // list leftovers must not stop the create, but it must not be
+                // silent either.
+                eprintln!("warning: cannot list leftover android capsules: {error}");
+            }
+        }
 
         let mut last_error = None;
         for _ in 0..PORT_ATTEMPTS {
@@ -198,7 +221,7 @@ fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
         "--name".to_string(),
         name.to_string(),
         "--label".to_string(),
-        "android-capsule.managed=true".to_string(),
+        MANAGED_LABEL.to_string(),
         "--device".to_string(),
         "/dev/kvm".to_string(),
         "--shm-size".to_string(),

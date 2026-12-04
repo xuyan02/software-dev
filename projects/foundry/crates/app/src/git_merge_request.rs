@@ -454,6 +454,17 @@ impl GitMergeRequestService {
             .deliver(repository, &merge_request)
             .await
             .map_err(ServiceError::Validation)?;
+        // The delivery reference is written before the status moves. `save_merge_commit` is
+        // what makes the request `merged`, and a `save_delivery_url` that failed afterwards
+        // could never be retried: the request is no longer open, and the URL only exists in
+        // this `DeliveryOutcome` (the caller answered `500`, but the merge had happened and
+        // the GitHub PR / GitLab MR number was lost). Writing it first keeps a failure
+        // recoverable: the request stays open and `deliver_merge` can be called again.
+        if let Some(url) = outcome.url.as_deref() {
+            self.repository
+                .save_delivery_url(project_id, id, url)
+                .await?;
+        }
         if !self
             .repository
             .save_merge_commit(
@@ -467,11 +478,6 @@ impl GitMergeRequestService {
             return Err(ServiceError::Validation(
                 "merge request was already merged".to_string(),
             ));
-        }
-        if let Some(url) = outcome.url.as_deref() {
-            self.repository
-                .save_delivery_url(project_id, id, url)
-                .await?;
         }
         self.get(project_id, id).await
     }

@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_IMAGE: &str = "localhost/linux-capsule:1";
 /// Default Podman network created by `install.sh`.
 const DEFAULT_NETWORK: &str = "linux-capsule";
+/// How often a desktop capsule retries the port probe + `podman start` pair when
+/// the host port it picked is taken before podman binds it.
+const PORT_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -531,55 +534,85 @@ impl LinuxCapsule {
             tokio::fs::write(&destination, &file.content).await?;
         }
 
-        let host_port = if spec.mode.has_desktop() {
-            Some(free_port()?)
-        } else {
-            None
-        };
-        let args = build_create_args(
-            &spec,
-            &name,
-            &token,
-            host_port,
-            &session_dir,
-            &id,
-            gateway.as_deref(),
-        );
-
-        if let Err(error) = podman.create(&args).await {
-            let _ = tokio::fs::remove_dir_all(&session_dir).await;
-            return Err(error);
-        }
-        if let Err(error) = podman.start(&name).await {
-            let _ = podman.force_remove(&name).await;
-            let _ = tokio::fs::remove_dir_all(&session_dir).await;
-            return Err(error);
-        }
-
-        let sidecar = if spec.mode.has_desktop() {
-            let client = sidecar_client::SidecarClient::new(
-                host_port.expect("desktop capsule has a sidecar port"),
-                token,
+        // The host port a desktop capsule publishes is probed with `free_port()`
+        // and only bound later, by `podman start`: the two steps are not atomic,
+        // so the port can be taken in between - by another capsule created at the
+        // same moment (`services/agentd` creates one per agent, concurrently), or
+        // by any process on the host. Retrying with a fresh port keeps that race
+        // from failing the capsule; `browser-capsule` retries for the same reason.
+        let mut attempt = 0u32;
+        let sidecar = loop {
+            attempt += 1;
+            let host_port = if spec.mode.has_desktop() {
+                Some(free_port()?)
+            } else {
+                None
+            };
+            let args = build_create_args(
+                &spec,
+                &name,
+                &token,
+                host_port,
+                &session_dir,
+                &id,
+                gateway.as_deref(),
             );
-            if let Err(error) = client.wait_ready(spec.startup_timeout).await {
-                let logs = podman.logs(&name).await.unwrap_or_default();
-                let _ = podman.force_remove(&name).await;
+
+            if let Err(error) = podman.create(&args).await {
                 let _ = tokio::fs::remove_dir_all(&session_dir).await;
-                return Err(Error::NotReady(format!(
-                    "{error}\n--- container logs ---\n{logs}"
-                )));
+                return Err(error);
             }
-            Some(client)
-        } else {
-            if let Err(error) = wait_running(&podman, &name, spec.startup_timeout).await {
-                let logs = podman.logs(&name).await.unwrap_or_default();
+            if let Err(error) = podman.start(&name).await {
                 let _ = podman.force_remove(&name).await;
+                if attempt < PORT_ATTEMPTS && is_port_conflict(&error.to_string()) {
+                    continue;
+                }
                 let _ = tokio::fs::remove_dir_all(&session_dir).await;
-                return Err(Error::NotReady(format!(
-                    "{error}\n--- container logs ---\n{logs}"
-                )));
+                return Err(error);
             }
-            None
+
+            let sidecar = if spec.mode.has_desktop() {
+                let client = sidecar_client::SidecarClient::new(
+                    host_port.expect("desktop capsule has a sidecar port"),
+                    token.clone(),
+                );
+                if let Err(error) = client.wait_ready(spec.startup_timeout).await {
+                    let logs = podman.logs(&name).await.unwrap_or_default();
+                    let _ = podman.force_remove(&name).await;
+                    let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                    return Err(Error::NotReady(format!(
+                        "{error}\n--- container logs ---\n{logs}"
+                    )));
+                }
+                // `/api/info` used to have no reader at all: the sidecar
+                // published the geometry of its display and nothing on the host
+                // side ever asked. Reading it once here records what the
+                // screenshots and input coordinates refer to.
+                match client.info().await {
+                    Ok(info) => tracing::info!(
+                        width = info.width,
+                        height = info.height,
+                        display = %info.display,
+                        "desktop capsule ready"
+                    ),
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        "desktop capsule did not report its screen geometry"
+                    ),
+                }
+                Some(client)
+            } else {
+                if let Err(error) = wait_running(&podman, &name, spec.startup_timeout).await {
+                    let logs = podman.logs(&name).await.unwrap_or_default();
+                    let _ = podman.force_remove(&name).await;
+                    let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                    return Err(Error::NotReady(format!(
+                        "{error}\n--- container logs ---\n{logs}"
+                    )));
+                }
+                None
+            };
+            break sidecar;
         };
 
         // The entrypoint starts the sidecar before the app command, so the
@@ -826,6 +859,15 @@ async fn wait_running(podman: &podman::Podman, name: &str, timeout: Duration) ->
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Whether a `podman start` failure is the host port being taken between this
+/// capsule's probe and podman's bind; only that failure is worth another port.
+fn is_port_conflict(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("port is already allocated")
+        || message.contains("address already in use")
+        || message.contains("bind: address already in use")
 }
 
 fn free_port() -> Result<u16> {

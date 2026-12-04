@@ -187,7 +187,16 @@ impl AgentSupervisor {
             tracing::warn!(agent_id = %id, "agent start rejected: disabled");
             return Err("agent is disabled".to_string());
         }
-        if self.running.lock().await.contains(&id) {
+        // Claim the slot before the first `await`: the check and the insert used to be
+        // separated by the session write, the spawn and the `agent_process_started`
+        // update, so two concurrent `start(id)` calls (the dispatcher waking an agent
+        // while a project is created, `assign_task`, `restart`) both saw "not running"
+        // and both spawned an agentd. Only the later pid was recorded, so `stop` and
+        // `shutdown_all` could never terminate the other process - and when the
+        // recorded one exited it revoked the account's sessions, leaving the surviving
+        // one running with an invalid token. Every early return below gives the slot
+        // back.
+        if !self.running.lock().await.insert(id) {
             return Ok(());
         }
         if self.api_key.is_empty() && !role_can_start_without_model(&definition.role) {
@@ -216,13 +225,15 @@ impl AgentSupervisor {
             hash_token(&token),
             self.session_ttl_hours,
         );
-        SessionRepository::insert(self.store.as_ref(), &session)
-            .await
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = SessionRepository::insert(self.store.as_ref(), &session).await {
+            self.running.lock().await.remove(&id);
+            return Err(error.to_string());
+        }
 
-        self.agent_logs
-            .ensure_dir()
-            .map_err(|error| format!("cannot create agent log directory: {error}"))?;
+        if let Err(error) = self.agent_logs.ensure_dir() {
+            self.running.lock().await.remove(&id);
+            return Err(format!("cannot create agent log directory: {error}"));
+        }
         let agent_key = id.to_string();
         if let Err(error) = self
             .agent_logs
@@ -262,6 +273,7 @@ impl AgentSupervisor {
                     .store
                     .revoke_account_sessions(definition.account_id)
                     .await;
+                self.running.lock().await.remove(&id);
                 return Err(message);
             }
         };
@@ -278,9 +290,9 @@ impl AgentSupervisor {
                 .store
                 .revoke_account_sessions(definition.account_id)
                 .await;
+            self.running.lock().await.remove(&id);
             return Err(error.to_string());
         }
-        self.running.lock().await.insert(id);
         tracing::info!(agent_id = %id, pid, "agentd started");
 
         let supervisor = Arc::clone(self);

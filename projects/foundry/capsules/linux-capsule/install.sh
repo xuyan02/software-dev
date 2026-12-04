@@ -35,7 +35,8 @@ usage() {
     cat <<EOF
 Usage: ./install.sh [options]
 
-  --image NAME        Base image tag (default: $IMAGE)
+  --image NAME        Tag for the capsule image this script builds (default: $IMAGE);
+                      the base image is BASE_IMAGE/RUST_IMAGE
   --network NAME      Podman network (default: $NETWORK)
   --rebuild           Rebuild the image even if it exists
   --skip-packages     Do not install Podman/uidmap
@@ -299,10 +300,19 @@ PY
 )"
         NAME="linux-capsule-smoke-$$"
         echo "==> smoke test on 127.0.0.1:$PORT"
+        # Same limits as `build_create_args` (`src/lib.rs`: --pids-limit 512,
+        # --memory 8192m, --cpus 2). Without them this smoke test passed on a
+        # host whose rootless systemd had not delegated the cpu/memory/pids
+        # controllers, and the first real capsule failed at `podman start` -
+        # the install script is the step that is supposed to prove the
+        # documented prerequisite.
         CID="$(podman run -d --rm --name "$NAME" \
             --network "$NETWORK" \
             --cap-drop ALL \
             --security-opt no-new-privileges \
+            --pids-limit 512 \
+            --memory 8192m \
+            --cpus 2 \
             --tmpfs /tmp:rw,size=64m \
             --tmpfs /run:rw,size=64m \
             -e LINUX_CAPSULE_MODE=desktop \
@@ -335,6 +345,9 @@ PY
             --network "$NETWORK" \
             --cap-drop ALL \
             --security-opt no-new-privileges \
+            --pids-limit 512 \
+            --memory 8192m \
+            --cpus 2 \
             --tmpfs /tmp:rw,size=64m \
             --tmpfs /run:rw,size=64m \
             -e LINUX_CAPSULE_MODE=headless \
@@ -380,6 +393,12 @@ fi
 if [[ "$ENABLE_LINGER" -eq 1 ]]; then
     echo "==> enabling systemd lingering for $USER_NAME"
     sudo loginctl enable-linger "$USER_NAME"
+fi
+
+if [[ "$IMAGE" != "localhost/linux-capsule:1" ]]; then
+    echo "note: the library's default image is localhost/linux-capsule:1, so the built tag"
+    echo "      $IMAGE is used only when you ask for it: create_with_spec(...).with_image(\"$IMAGE\")"
+    echo "      or headless_with_image / desktop_with_image."
 fi
 
 cat <<EOF

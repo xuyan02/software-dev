@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Result, MANAGED_LABEL};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -121,6 +121,38 @@ impl Podman {
             text.push_str(&stderr);
         }
         Ok(text)
+    }
+
+    /// Names of the containers this crate created and that are still on this
+    /// host, found by the label `build_create_args` puts on every one of them.
+    ///
+    /// The label is what makes a container left behind recognisable: a capsule
+    /// that dies by a signal, or a process that exits before its `Drop` thread
+    /// finished, leaves a running container on a fixed host port, and nothing
+    /// else on the host records that it belongs to this capsule.
+    pub async fn managed_containers(&self) -> Result<Vec<String>> {
+        let output = self
+            .output_allow_failure(&[
+                "ps".into(),
+                "-a".into(),
+                "--filter".into(),
+                format!("label={MANAGED_LABEL}"),
+                "--format".into(),
+                "{{.Names}}".into(),
+            ])
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Backend(format!(
+                "podman ps: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
     pub async fn ensure_image(&self, image: &str) -> Result<()> {

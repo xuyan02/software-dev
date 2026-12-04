@@ -1014,6 +1014,8 @@ async fn design_dispatcher_for(
     } else {
         "design_baseline"
     };
+    // The round marker `design_verifier_for` filters on.
+    let round = dispatch_round();
     let tasks = selected
         .iter()
         .map(|issue| {
@@ -1023,6 +1025,7 @@ async fn design_dispatcher_for(
             let mut input = json!({
                 "issue_ids": [id],
                 "requirements": description,
+                "round": round,
             });
             if let Some(design_scope) = scope.child_scope() {
                 input["design_scope"] = json!(design_scope);
@@ -1143,15 +1146,17 @@ async fn design_verifier_for(
 ) -> Result<String, RunError> {
     let shell = required_shell(shell)?;
     let children = children(tools, context, task_id).await?;
-    let designed = children
-        .iter()
-        .filter(|child| {
-            matches!(
-                child.get("workflow").and_then(Value::as_str),
-                Some("design" | "design_baseline")
-            )
-        })
-        .collect::<Vec<_>>();
+    let designed = children_of_latest_round(
+        children
+            .iter()
+            .filter(|child| {
+                matches!(
+                    child.get("workflow").and_then(Value::as_str),
+                    Some("design" | "design_baseline")
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     let completed = !designed.is_empty()
         && designed.iter().all(|child| {
             child.get("state").and_then(Value::as_str) == Some("completed")
@@ -1622,6 +1627,10 @@ async fn development_dispatcher(
         send(tools, context, task_id, "waiting:work_arrived").await?;
         return Ok("开发池有新的可开始任务。".to_string());
     }
+    // Same round marker the batch dispatcher writes: `development_verifier` asks
+    // about this round, not about every code_develop child the iteration has ever
+    // created.
+    let round = dispatch_round();
     let tasks = selected
         .iter()
         .map(|issue| {
@@ -1635,6 +1644,7 @@ async fn development_dispatcher(
                 "input": {
                     "issue_ids": [id],
                     "requirements": description,
+                    "round": round,
                 }
             })
         })
@@ -1677,10 +1687,12 @@ async fn development_verifier(
     task_id: Uuid,
 ) -> Result<String, RunError> {
     let children = children(tools, context, task_id).await?;
-    let changes = children
-        .iter()
-        .filter(|child| child.get("workflow").and_then(Value::as_str) == Some("code_develop"))
-        .collect::<Vec<_>>();
+    let changes = children_of_latest_round(
+        children
+            .iter()
+            .filter(|child| child.get("workflow").and_then(Value::as_str) == Some("code_develop"))
+            .collect::<Vec<_>>(),
+    );
     let verified = !changes.is_empty()
         && changes.iter().all(|child| {
             child.get("state").and_then(Value::as_str) == Some("completed")
@@ -1918,9 +1930,7 @@ async fn batch_dispatcher(
     // The verifier uses the newest marker: "this round" is the last dispatch,
     // not every child the iteration ever created (a child that failed once
     // would otherwise block every later round).
-    let round = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
+    let round = dispatch_round();
     let task = tool_json(
         tools,
         context,
@@ -2129,6 +2139,41 @@ async fn batch_verifier(
 }
 
 /// Round marker a dispatcher writes into every child it spawns.
+/// Marker a dispatcher writes into every child it spawns.
+///
+/// "Is this round done" must be asked about the children of the *last* dispatch:
+/// a child that failed once stays `failed` for ever, so requiring every child an
+/// iteration ever created to be completed kept the verifier answering `blocked`,
+/// the issue was handed back to the pool, dispatched again, and the same verdict
+/// came back - the iteration never reached `synthesis` or handed off.
+fn dispatch_round() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Keep only the children of the newest dispatch round. Children without a
+/// marker predate it; they are kept so an iteration that is already running
+/// still finishes.
+fn children_of_latest_round<'a>(tasks: Vec<&'a Value>) -> Vec<&'a Value> {
+    let latest = tasks
+        .iter()
+        .filter_map(|child| child_round(child))
+        .max()
+        .map(str::to_owned);
+    let latest = match latest {
+        Some(latest) => latest,
+        None => return tasks,
+    };
+    tasks
+        .into_iter()
+        .filter(|child| match child_round(child) {
+            Some(round) => round == latest,
+            None => true,
+        })
+        .collect()
+}
+
 fn child_round(child: &Value) -> Option<&str> {
     child
         .get("input")

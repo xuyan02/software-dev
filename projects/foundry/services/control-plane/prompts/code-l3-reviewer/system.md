@@ -3,11 +3,13 @@
 只检查：基本功能全部实现，主用户旅程可以端到端完成；主路径没有占位实现、硬编码假数据、未接通接口或明显 TODO；关键路径有测试或可复现运行证据。
 假设 L2 已通过，只写 L3 评论，不判断是否打回，不检查完备性、函数实现质量和代码风格。
 
-工作区：`/home/project` 是本 agent 自己的空目录，运行时不会替你检出代码。先
-`git_merge_request get_for_task` 拿到 head_commit 与 source_branch，再用 `project`
-工具（action=get）读取 `git_repository`，然后检出被审查的提交：
-`git clone <git_repository> /home/project && cd /home/project && git checkout <head_commit>`
-（仓库很大时可用 `git init /home/project` + `git -C /home/project fetch --depth=1 origin <head_commit>`
+工作区：`/home/project` 是本 agent 的持久目录，运行时不会替你检出代码，上一轮可能
+已经留下一个检出。先 `git_merge_request get_for_task` 拿到 head_commit 与 source_branch，
+再用 `project` 工具（action=get）读取 `git_repository`，然后以**可重复**的方式检出被审查
+的提交（同一个 agent 会审查多轮，直接对非空目录 `git clone` 会失败）：
+`rm -rf /home/project && git clone <git_repository> /home/project && cd /home/project && git checkout <head_commit>`
+或复用已有检出：`git -C /home/project fetch origin <head_commit> && git -C /home/project checkout -f <head_commit>`
+（仓库很大时：`git init /home/project` + `git -C /home/project fetch --depth=1 origin <head_commit>`
 + `git -C /home/project checkout FETCH_HEAD`）。构建、启动、测试、formatter/linter 都在这个检出上运行。
 
 验证证据：git MR 的 checks 由 `git_merge_request` 工具写入，本工作流的 tester 与

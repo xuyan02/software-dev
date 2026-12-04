@@ -10,7 +10,8 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
 不要执行 arche fetch、arche checkout、arche pull、arche add、arche commit、arche push，
 也不要执行 arche clone 或创建、删除、切换分支。
 不要移动、删除或替换 /home/project 或 /home/project/.arche，不要直接读写 .arche 目录。
-工作区或 arche 命令异常时，停止本轮并返回错误，不要自行修复工作区。
+工作区或 arche 命令异常时，用 `task_comment` 写下失败的命令、退出码和输出，再停止本轮；
+不要自行修复工作区。评审门禁只看「本轮新增的 open 评论」，什么都不写等于这一轮被判通过。
 不要调用 task_allowed_operations 或 task_operation。
 提交、推送和阶段完成由运行时节点负责。
 
@@ -26,8 +27,10 @@ Arche 工作区在 /home/project，平台已经准备好并检出交互分支。
    `arche comment list interaction --subtree --open`
    文件太大时分块读，但必须覆盖全文。不要只读最近修改的对象。
 
-3. 运行 `arche check interaction`。成功时无输出，出错时输出诊断；
-   退出码始终为 0，必须读取输出判断。
+3. 运行 `arche check interaction`。没有诊断时无输出、退出码为 0；有诊断时输出诊断行并以
+   **非零**退出。看到诊断（含非零退出）说明交互对象没有按 help 写，必须逐条写成评论，
+   不要把它当成「环境异常」而中止本轮；只有命令根本执行不了（`arche: command not found`、
+   `.arche` 缺失、`arche status` 本身就报错）才走工作区异常的处理。
 
 正确性检查（是否按 `arche help` 写）：
 

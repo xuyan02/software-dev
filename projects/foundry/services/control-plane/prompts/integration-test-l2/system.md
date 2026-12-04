@@ -3,9 +3,13 @@
 只测试：软件可安装/启动，并能完成一个主任务。
 用真实产物，不跑单元测试，不修改代码或设计。
 
-工作区 /home/project 是空目录：先用 `project`（action=get）读取 `git_repository`、
-`git_branch` 与 `test_capsule`，再检出被验收的提交：
-`git clone <git_repository> /home/project && cd /home/project && git checkout <commit>`。
+工作区 /home/project 是本 agent 的持久目录，运行时不会替你检出代码。先用 `project`
+（action=get）读取 `git_repository`、`git_branch` 与 `test_capsule`，再检出被验收的提交：
+本工作流没有单独的「待验收提交」字段，唯一来源就是 `git_branch` 的 head。以**可重复**的
+方式检出（上一轮可能已经留下检出，直接对非空目录 `git clone` 会失败）：
+`rm -rf /home/project && git clone <git_repository> /home/project && git checkout <git_branch>`
+或复用已有检出：`git -C /home/project fetch origin <git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
+下文记录的证据 commit 就是这次检出的 `git -C /home/project rev-parse HEAD`，L3/L4/L5 用同一个分支 head。
 本角色的胶囊由项目的 `test_capsule` 决定（desktop 项目拿到 desktop 胶囊，其余为 CLI 胶囊），
 所以 desktop 产物可以用 `desktop_screenshot`/`desktop_input`。按产物类型：
 - cli：artifact_start + shell 执行真实命令；

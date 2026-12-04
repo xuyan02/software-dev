@@ -201,7 +201,11 @@ async fn main() -> linux_capsule::Result<()> {
 - 同一网络内的容器可以用容器名互访（Podman 4.x 的 aardvark-dns 最稳；Podman 3.4 需先验证）；
 - 访问宿主：`host.containers.internal`；
 - 出站默认走 Podman 的 NAT；
-- 最小 API 不发布应用端口到宿主；需要宿主访问容器内服务时，需要扩展 API 或自行用 `podman` 操作。
+- 端口发布与网络都是公开参数：`LinuxCapsuleSpec.ports` 是 `Vec<PortSpec>`（`PortSpec::new(host, container)`，
+  用 `create_with_spec(...).with_port(...)` 写入，渲染成 `-p 127.0.0.1:<host>:<container>`）；
+  `LinuxCapsuleSpec.network` 是 `NetworkSpec { name, host_access }`，`build_create_args` 用它拼 `--network`，
+  `create()` 还会对 `spec.network.name` 调 `ensure_network`。`desktop()`/`headless()` 这两个便捷入口用默认值，
+  需要别的端口/网络时用 `create_with_spec`。
 
 注意：如果宿主服务只监听 `127.0.0.1`，容器通过 bridge gateway 是连不上的；需要让服务监听 bridge IP/`0.0.0.0`，或走 Unix socket/代理。
 
@@ -223,6 +227,6 @@ async fn main() -> linux_capsule::Result<()> {
 - 默认设置 8192 MB 内存、2 CPU、512 pids；rootless 下要求 systemd 已委派 cpu/memory/pids 控制器，否则容器启动会报 `cgroup controller ... is not available`。
 - Desktop sidecar 的键盘映射按 Xvfb 默认的 US 布局；文本输入只支持可打印 ASCII。
 - Headless 模式不启动 Xvfb，因此 `screenshot()` / `input()` 返回 `Error::NoDesktop`；`exec`、`upload/download` 仍然可用。
-- `desktop()` 默认启动 xterm；`headless()` 默认 `sleep infinity`。`*_with_image*` 构造器可以指定镜像、持久 `/home` 和标签；`LinuxCapsuleSpec` 里的 `app`、`env`、`files`、`setup`、`ports`、`screen`、`settle` 目前还没有公开写入口（见 `src/lib.rs` 的 `LinuxCapsuleSpec`），网络与资源限额固定。
+- `desktop()` 默认启动 xterm；`headless()` 默认 `sleep infinity`。`*_with_image*` 构造器可以指定镜像、持久 `/home` 和标签；`LinuxCapsuleSpec` 里的 `app`、`env`、`files`、`setup`、`screen`、`settle` 目前还没有公开写入口（见 `src/lib.rs` 的 `LinuxCapsuleSpec`）；`ports` 与 `network` 通过 `create_with_spec` 设置，资源限额（内存/CPU/pids）固定。
 - 镜像同时包含桌面依赖；Headless 运行时不会启动 X，但镜像体积仍然较大。
 - 每次创建都会重新启动容器；需要毫秒级启动可在此基础上加预热池。

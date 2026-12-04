@@ -346,7 +346,27 @@ impl Project {
             if arche_url.is_empty() {
                 errors.push("arche_url cannot be empty".to_string());
             } else {
-                self.arche_url = arche_url;
+                // `arche_url` is a location key, not a display field: `ArcheAccess::repo_path`
+                // resolves the design repository from its last path segment, and every
+                // design-space read, merge request and branch delete goes through it. Taking
+                // any other name let a project point its design space at *another* project's
+                // directory (the reads only check that the directory exists, not who owns it)
+                // or at one that was never provisioned (every read fails and the provisioned
+                // directory becomes unreachable). The provisioner always names the directory
+                // after the project id, so that is the only value this may hold.
+                let name = arche_url
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                if name != self.id.to_string() {
+                    errors.push(format!(
+                        "arche_url must point at this project's design repository (…/{}), got {arche_url}",
+                        self.id
+                    ));
+                } else {
+                    self.arche_url = arche_url;
+                }
             }
         }
         if let Some(git_repository) = git_repository {

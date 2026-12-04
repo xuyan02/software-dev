@@ -732,7 +732,17 @@ async fn migrate_arche_repositories(store: &PostgresStore, root: &Path) -> anyho
                 "renamed arche branch source -> main"
             ),
             Ok(false) => {}
-            Err(error) => return Err(anyhow::anyhow!(error)),
+            // One project's repository must not keep the whole control plane from
+            // starting: a repository whose initialisation was interrupted
+            // (`Occupancy::Unfinished`) or damaged is reported here and skipped, so every
+            // other project keeps being served and the provisioning retry (the only path
+            // that can finish the initialisation) stays reachable.
+            Err(error) => tracing::warn!(
+                project_id = %project.id,
+                path = %path.display(),
+                %error,
+                "cannot migrate the arche branch of this project; skipping it"
+            ),
         }
         match arche::migrate_interaction_skeleton(&path) {
             Ok(true) => tracing::info!(
@@ -741,7 +751,12 @@ async fn migrate_arche_repositories(store: &PostgresStore, root: &Path) -> anyho
                 "committed the interaction space skeleton to main"
             ),
             Ok(false) => {}
-            Err(error) => return Err(anyhow::anyhow!(error)),
+            Err(error) => tracing::warn!(
+                project_id = %project.id,
+                path = %path.display(),
+                %error,
+                "cannot commit the interaction skeleton of this project; skipping it"
+            ),
         }
     }
     Ok(())
@@ -819,6 +834,10 @@ async fn ensure_arche_merge_requests(store: &PostgresStore, merge_requests: &Mer
     }
 }
 
+/// How often the automatic design merge is retried before it gives up (and
+/// leaves the merge request open for a human).
+const MAX_AUTO_MERGE_ATTEMPTS: u32 = 20;
+
 /// Advances task workflows and reconciles durable state into agent
 /// activations. Notifications are not persisted; this loop rebuilds missed
 /// ones from task state, assignments and Issue comments.
@@ -828,36 +847,66 @@ async fn run_task_dispatcher(
     merge_requests: Arc<MergeRequestService>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+    // Some failures never heal on their own: the source branch moved after the merge
+    // request was recorded, the target branch is no longer the expected head, or the
+    // approved content changed. The loop retries once per second, so these used to be
+    // retried for ever at `debug!` - which this process filters out - and the task
+    // stayed in `human_review` with nothing anywhere saying why. Attempts are counted
+    // per merge request and reported at `warn` (then once at `error`), so a stuck
+    // auto-merge is visible and stops hammering the repository.
+    let mut merge_attempts: std::collections::HashMap<uuid::Uuid, u32> =
+        std::collections::HashMap::new();
     loop {
         interval.tick().await;
         ensure_arche_merge_requests(store.as_ref(), merge_requests.as_ref()).await;
         match store.pending_auto_design_merges().await {
             Ok(rows) => {
+                let pending: Vec<uuid::Uuid> = rows.iter().map(|row| row.1).collect();
+                merge_attempts.retain(|id, _| pending.contains(id));
                 for (project_id, merge_request_id, owner_id) in rows {
+                    let attempts = merge_attempts.entry(merge_request_id).or_insert(0);
+                    if *attempts >= MAX_AUTO_MERGE_ATTEMPTS {
+                        continue;
+                    }
+                    *attempts += 1;
+                    let attempt = *attempts;
                     let Ok(Some(project)) =
                         ProjectRepository::get(store.as_ref(), project_id).await
                     else {
                         continue;
                     };
+                    let mut failed: Option<String> = None;
                     if let Err(error) = merge_requests
                         .approve(&project, merge_request_id, owner_id)
                         .await
                     {
-                        tracing::debug!(
-                            %error,
-                            merge_request_id = %merge_request_id,
-                            "auto merge approval deferred"
-                        );
+                        failed = Some(format!("approval: {error}"));
                     }
-                    if let Err(error) = merge_requests
-                        .merge(&project, merge_request_id, owner_id)
-                        .await
+                    if failed.is_none()
+                        && let Err(error) = merge_requests
+                            .merge(&project, merge_request_id, owner_id)
+                            .await
                     {
-                        tracing::debug!(
-                            %error,
-                            merge_request_id = %merge_request_id,
-                            "auto merge deferred"
-                        );
+                        failed = Some(format!("merge: {error}"));
+                    }
+                    if let Some(reason) = failed {
+                        if attempt >= MAX_AUTO_MERGE_ATTEMPTS {
+                            tracing::error!(
+                                project_id = %project_id,
+                                merge_request_id = %merge_request_id,
+                                attempt,
+                                reason,
+                                "auto design merge keeps failing; no longer retrying it"
+                            );
+                        } else {
+                            tracing::warn!(
+                                project_id = %project_id,
+                                merge_request_id = %merge_request_id,
+                                attempt,
+                                reason,
+                                "auto design merge failed; retrying"
+                            );
+                        }
                     }
                 }
             }

@@ -30,8 +30,8 @@ use foundry_app::{
     new_session_token,
 };
 use foundry_domain::{
-    AccountRole, AllowedOperation, MergeRequestStatus, OperationName, Project, ProjectRole, Task,
-    TaskLinkKind, TaskLinkRelation, WorkflowId, WorkflowLayout,
+    AccountRole, Actor, AllowedOperation, MergeRequestStatus, OperationName, Project, ProjectRole,
+    Task, TaskLinkKind, TaskLinkRelation, WorkflowId, WorkflowLayout,
 };
 use foundry_web::MemberInfo;
 use serde_json::{Value, json};
@@ -5136,17 +5136,28 @@ async fn require_human_review_stage(
         .tasks
         .get(project_id, task_id, TaskViewer::manager(account_id))
         .await?;
-    if task.stage.as_deref() != Some(HUMAN_REVIEW_STAGE) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "invalid_transition",
-            format!(
-                "task {task_id} is in stage {}; human review is approved in {HUMAN_REVIEW_STAGE}",
-                task.stage.as_deref().unwrap_or("-")
-            ),
-        ));
+    if task.stage.as_deref() == Some(HUMAN_REVIEW_STAGE) {
+        return Ok(());
     }
-    Ok(())
+    // `skip_human_review` projects never stop in `human_review`: the dispatcher
+    // auto-approves the stage (migration 0054, `PostgresTaskDispatcher`) and the
+    // task moves on, so requiring the stage here made every merge request of such
+    // a project impossible to approve. `approved_by` is what `deliver_merge` and
+    // `merge` require, so the merge request could never be delivered either.
+    // The Arche merge request path handles the same switch the same way
+    // (`MergeRequestService::create` self-approves in these projects).
+    let project = state.projects.get(Actor::System, project_id).await?;
+    if project.skip_human_review {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "invalid_transition",
+        format!(
+            "task {task_id} is in stage {}; human review is approved in {HUMAN_REVIEW_STAGE}",
+            task.stage.as_deref().unwrap_or("-")
+        ),
+    ))
 }
 
 async fn advance_git_merge_request_task(

@@ -1,6 +1,15 @@
 use crate::{Error, Input, Result};
 use std::time::{Duration, Instant};
 
+/// What the sidecar's X server is showing: the geometry a caller needs to reason
+/// about the screenshots it takes (`Input` events use the same coordinates).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ScreenInfo {
+    pub width: u32,
+    pub height: u32,
+    pub display: String,
+}
+
 #[derive(Clone)]
 pub struct SidecarClient {
     http: reqwest::Client,
@@ -55,6 +64,31 @@ impl SidecarClient {
         Ok(())
     }
 
+    /// Geometry of the sidecar's display. `create()` reads it once so the
+    /// coordinates a caller passes to [`SidecarClient::input`] can be related to
+    /// the screenshots it receives; without a reader `/api/info` was a producer
+    /// with no consumer.
+    pub async fn info(&self) -> Result<ScreenInfo> {
+        let response = self
+            .http
+            .get(format!("{}/api/info", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| Error::Backend(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(Error::Backend(format!(
+                "info returned {}: {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            )));
+        }
+        response
+            .json::<ScreenInfo>()
+            .await
+            .map_err(|error| Error::Backend(error.to_string()))
+    }
+
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
         let response = self
             .http
@@ -70,6 +104,22 @@ impl SidecarClient {
                 response.text().await.unwrap_or_default()
             )));
         }
+        // The sidecar reports how long the capture and the encode took; they
+        // were emitted and never read, so a slow screenshot looked like a slow
+        // caller. Logging them keeps a reader on the real path.
+        let header_ms = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        tracing::debug!(
+            capture_ms = header_ms("x-capture-ms"),
+            encode_ms = header_ms("x-encode-ms"),
+            frame_bytes = header_ms("x-frame-bytes"),
+            "sidecar screenshot"
+        );
         response
             .bytes()
             .await

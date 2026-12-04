@@ -91,6 +91,16 @@ export class DraftSaver {
     }
   }
 
+  /**
+   * Whether a publish currently owns the revision. `flush()` answers `false`
+   * while suspended, which is not a save failure - callers that treat it as one
+   * show "保存未完成，请检查冲突或错误。" to a user whose only problem is a
+   * publish in flight.
+   */
+  isSuspended(): boolean {
+    return this.suspended;
+  }
+
   /** Saves immediately and resolves once the pending edits are durable. */
   flush(): Promise<boolean> {
     if (this.state === 'conflict') return Promise.resolve(false);

@@ -146,27 +146,73 @@ async fn run(
     ] {
         process.env_remove(key);
     }
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), process.output()).await {
+    let mut child = process
+        .spawn()
+        .map_err(|error| ToolError::Failed(format!("failed to run command: {error}")))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    // The output limit lives on the reading side, not on the finished string:
+    // `process.output()` read both pipes to EOF first, so `truncate_tail` only
+    // limited what the model saw. A build log, `yes`, or `find /` wrote hundreds
+    // of megabytes within the default timeout and the agentd process died before
+    // it could answer at all. `sandbox.rs` reads the same way.
+    let cap = workspace.max_output_bytes;
+    let collect = async {
+        let stdout = read_capped(stdout_pipe.take(), cap).await;
+        let stderr = read_capped(stderr_pipe.take(), cap).await;
+        let status = child.wait().await;
+        (stdout, stderr, status)
+    };
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), collect).await {
         Err(_) => Ok(ToolOutput::error(format!(
             "command timed out after {timeout_ms}ms"
         ))),
-        Ok(Err(error)) => Ok(ToolOutput::error(format!("failed to run command: {error}"))),
-        Ok(Ok(output)) => {
-            let stdout = workspace.truncate_tail(&String::from_utf8_lossy(&output.stdout));
-            let stderr = workspace.truncate_tail(&String::from_utf8_lossy(&output.stderr));
+        Ok((_stdout, _stderr, Err(error))) => {
+            Ok(ToolOutput::error(format!("failed to run command: {error}")))
+        }
+        Ok((stdout, stderr, Ok(status))) => {
+            let stdout = workspace.truncate_tail(&String::from_utf8_lossy(&stdout.0));
+            let stderr = workspace.truncate_tail(&String::from_utf8_lossy(&stderr.0));
             let content = format!(
                 "cwd: {}\nexit: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 cwd.strip_prefix(root).unwrap_or(cwd).display(),
-                output.status.code().unwrap_or(-1)
+                status.code().unwrap_or(-1)
             );
             Ok(ToolOutput {
                 content,
-                is_error: !output.status.success(),
+                is_error: !status.success(),
                 images: Vec::new(),
                 structured: None,
             })
         }
     }
+}
+
+/// Read at most `cap` bytes from a child stream, discarding the rest.
+async fn read_capped<R>(reader: Option<R>, cap: usize) -> (Vec<u8>, u64)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = reader else {
+        return (Vec::new(), 0);
+    };
+    let mut kept = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                total += read as u64;
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(read);
+                    kept.extend_from_slice(&buffer[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (kept, total)
 }
 
 pub struct WorkspaceListTool {
