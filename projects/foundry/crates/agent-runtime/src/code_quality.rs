@@ -28,6 +28,7 @@ pub const SPEC: StageSpec = StageSpec {
     workflow: "code_develop",
     quality_stage: "code",
     branch_prefix: "code/",
+    title_prefix: "代码",
     checks: &[],
     comment_target: None,
     pool: "development",

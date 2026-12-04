@@ -16,6 +16,71 @@ use uuid::Uuid;
 
 const VIEW_LIMIT: i64 = 50;
 
+/// The row every creation entry writes, once [`TaskService::resolve_new_task`] has resolved the
+/// workflow version and the input.
+fn new_task_row(
+    project_id: Uuid,
+    parent_id: Uuid,
+    reference: &WorkflowVersionRef,
+    title: String,
+    description: String,
+    input: Value,
+) -> TaskDAO {
+    let mut task = TaskDAO::new(
+        project_id,
+        Some(parent_id),
+        reference.workflow_id.clone(),
+        reference.version,
+        title,
+        OffsetDateTime::now_utc(),
+    );
+    // The description is what the assigned actor is told to do, and it is required by
+    // `resolve_new_task`; the batch paths used to drop it while `create_task` stored it, so
+    // batch children kept the empty string `TaskDAO::new` starts with and the caller's
+    // instruction could never be recovered (there is no update path for it).
+    task.description = description;
+    task.input = input;
+    task
+}
+
+/// The two events every creation entry writes.
+///
+/// `dependencies` is `None` for a single task, which keeps the `TaskCreated` payload of
+/// `create_task` exactly as it was before the three entries shared this code.
+fn task_created_events(
+    task: &TaskDAO,
+    parent_id: Uuid,
+    dependencies: Option<&[Uuid]>,
+) -> [DomainEvent; 2] {
+    let mut created = json!({
+        "workflow": &task.workflow,
+        "workflow_version": task.workflow_version,
+        "title": &task.title,
+        "parent_id": task.parent_id,
+    });
+    if let Some(dependencies) = dependencies {
+        created["dependencies"] = json!(dependencies);
+    }
+    [
+        DomainEvent::new(
+            DomainEventKind::TaskCreated,
+            task.id,
+            Actor::System,
+            created,
+        ),
+        DomainEvent::new(
+            DomainEventKind::ChildCreated,
+            parent_id,
+            Actor::System,
+            json!({
+                "child_id": task.id,
+                "workflow": &task.workflow,
+                "title": &task.title,
+            }),
+        ),
+    ]
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TaskViewer {
     pub account_id: Option<Uuid>,
@@ -333,70 +398,25 @@ impl TaskService {
         actor_id: Uuid,
     ) -> Result<Task, ServiceError> {
         self.ensure_project_writable(project_id).await?;
-        if spec.title.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "task title is required".to_string(),
-            ));
-        }
-        if spec.description.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "task description is required".to_string(),
-            ));
-        }
-        let workflow = WorkflowId::new(spec.workflow.trim());
-        if foundry_domain::is_disabled_workflow(workflow.as_str()) {
-            return Err(ServiceError::Validation(format!(
-                "workflow {} is disabled",
-                workflow.as_str()
-            )));
-        }
-        let reference = match self.workflows.latest_visible(None, &workflow).await? {
-            WorkflowLookup::Published(reference) => reference,
-            WorkflowLookup::Unpublished(id) => {
-                return Err(ServiceError::Unpublished(id.to_string()));
-            }
-            WorkflowLookup::NotFound => {
-                return Err(ServiceError::not_found_named("workflow", workflow.as_str()));
-            }
-        };
-        let now = OffsetDateTime::now_utc();
+        let (reference, input) = self
+            .resolve_new_task(
+                "task",
+                &spec.title,
+                &spec.description,
+                &spec.workflow,
+                spec.input,
+            )
+            .await?;
         let parent = self.load(project_id, spec.parent_id).await?;
-        let mut task = TaskDAO::new(
+        let task = new_task_row(
             project_id,
-            Some(parent.id),
-            reference.workflow_id,
-            reference.version,
+            parent.id,
+            &reference,
             spec.title,
-            now,
+            spec.description,
+            input,
         );
-        task.description = spec.description;
-        // The description is what the assigned actor is told to do, and both batch paths
-        // required it while dropping it: the row kept the empty string `TaskDAO::new`
-        // starts with, so the caller's instruction was lost with no way to add it later.
-        task.input = task_input(spec.input)?;
-        let events = [
-            DomainEvent::new(
-                DomainEventKind::TaskCreated,
-                task.id,
-                Actor::System,
-                json!({
-                    "workflow": task.workflow,
-                    "workflow_version": task.workflow_version,
-                    "title": task.title,
-                    "parent_id": task.parent_id,
-                }),
-            ),
-            DomainEvent::new(
-                DomainEventKind::ChildCreated,
-                parent.id,
-                Actor::System,
-                json!({
-                    "child_id": task.id,
-                    "workflow": task.workflow,
-                    "title": task.title,
-                }),
-            ),
-        ];
+        let events = task_created_events(&task, parent.id, None);
         self.repository.insert(&task, &[], &events).await?;
         if let Err(error) = self.dispatcher.process(task.id, None).await {
             tracing::warn!(task_id = %task.id, error = %error, "task created but initialization failed");
@@ -416,70 +436,24 @@ impl TaskService {
         actor_id: Uuid,
     ) -> Result<Task, ServiceError> {
         self.ensure_project_writable(project_id).await?;
-        if spec.title.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "task title is required".to_string(),
-            ));
-        }
-        if spec.description.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "task description is required".to_string(),
-            ));
-        }
-        let workflow = WorkflowId::new(spec.workflow.trim());
-        if foundry_domain::is_disabled_workflow(workflow.as_str()) {
-            return Err(ServiceError::Validation(format!(
-                "workflow {} is disabled",
-                workflow.as_str()
-            )));
-        }
-        let reference = match self.workflows.latest_visible(None, &workflow).await? {
-            WorkflowLookup::Published(reference) => reference,
-            WorkflowLookup::Unpublished(id) => {
-                return Err(ServiceError::Unpublished(id.to_string()));
-            }
-            WorkflowLookup::NotFound => {
-                return Err(ServiceError::not_found_named("workflow", workflow.as_str()));
-            }
-        };
-        let now = time::OffsetDateTime::now_utc();
-        let mut task = TaskDAO::new(
+        let (reference, input) = self
+            .resolve_new_task(
+                "task",
+                &spec.title,
+                &spec.description,
+                &spec.workflow,
+                spec.input,
+            )
+            .await?;
+        let task = new_task_row(
             project_id,
-            Some(spec.parent_id),
-            reference.workflow_id,
-            reference.version,
+            spec.parent_id,
+            &reference,
             spec.title,
-            now,
+            spec.description,
+            input,
         );
-        // The description is what the assigned actor is told to do, and both batch paths
-        // required it while dropping it: the row kept the empty string `TaskDAO::new`
-        // starts with, so the caller's instruction was lost with no way to add it later.
-        task.description = spec.description;
-        task.input = task_input(spec.input)?;
-        let events = [
-            DomainEvent::new(
-                DomainEventKind::TaskCreated,
-                task.id,
-                Actor::System,
-                json!({
-                    "workflow": task.workflow,
-                    "workflow_version": task.workflow_version,
-                    "title": task.title,
-                    "parent_id": task.parent_id,
-                    "dependencies": dependencies,
-                }),
-            ),
-            DomainEvent::new(
-                DomainEventKind::ChildCreated,
-                spec.parent_id,
-                Actor::System,
-                json!({
-                    "child_id": task.id,
-                    "workflow": task.workflow,
-                    "title": task.title,
-                }),
-            ),
-        ];
+        let events = task_created_events(&task, spec.parent_id, Some(&dependencies));
         self.repository
             .insert(&task, &dependencies, &events)
             .await?;
@@ -490,7 +464,6 @@ impl TaskService {
                 "dependent task created but initialization failed"
             );
         }
-        let _ = actor_id;
         let viewer = TaskViewer::member(actor_id);
         self.get(project_id, task.id, viewer).await
     }
@@ -508,7 +481,6 @@ impl TaskService {
         }
         self.ensure_project_writable(project_id).await?;
         let parent = self.load(project_id, parent_id).await?;
-        let now = OffsetDateTime::now_utc();
         // The batch is one logical unit (`POST /tasks/{id}/children`), so every
         // item is validated before the first one is written: a title, workflow
         // or `depends_on` error halfway through used to leave the earlier
@@ -516,35 +488,20 @@ impl TaskService {
         // with no way to learn what already exists.
         let mut prepared = Vec::with_capacity(tasks.len());
         for spec in tasks {
-            if spec.title.trim().is_empty() {
-                return Err(ServiceError::Validation(
-                    "child task title is required".to_string(),
-                ));
-            }
-            if spec.description.trim().is_empty() {
-                return Err(ServiceError::Validation(
-                    "child task description is required".to_string(),
-                ));
-            }
-            let workflow = WorkflowId::new(spec.workflow.trim());
-            // `spawn_children` is a creation entry like `create_task`, which refuses a
-            // disabled workflow: the list means "no new instances", and `code_summary_group`
-            // and `issue_triage` - exactly what a batch of work items targets - are on it.
-            if foundry_domain::is_disabled_workflow(workflow.as_str()) {
-                return Err(ServiceError::Validation(format!(
-                    "workflow {} is disabled",
-                    workflow.as_str()
-                )));
-            }
-            let reference = match self.workflows.latest_visible(None, &workflow).await? {
-                WorkflowLookup::Published(reference) => reference,
-                WorkflowLookup::Unpublished(id) => {
-                    return Err(ServiceError::Unpublished(id.to_string()));
-                }
-                WorkflowLookup::NotFound => {
-                    return Err(ServiceError::not_found_named("workflow", workflow.as_str()));
-                }
-            };
+            // `input` is a free-form JSON value on the request, and `task_input` is the only
+            // thing that says whether this runtime can read it. Checking it here keeps the
+            // batch's promise: it used to be checked in the write loop below, so a scalar
+            // `input` on item N left items 1..N-1 created and dispatched while the request
+            // answered 422 with no way to learn what exists.
+            let (reference, input) = self
+                .resolve_new_task(
+                    "child task",
+                    &spec.title,
+                    &spec.description,
+                    &spec.workflow,
+                    spec.input.clone(),
+                )
+                .await?;
             for dependency in &spec.depends_on {
                 if *dependency >= prepared.len() {
                     return Err(ServiceError::Validation(format!(
@@ -552,32 +509,20 @@ impl TaskService {
                     )));
                 }
             }
-            // `input` is a free-form JSON value on the request, and `task_input` is the only
-            // thing that says whether this runtime can read it. Checking it here keeps the
-            // batch's promise: it used to be checked in the write loop below, so a scalar
-            // `input` on item N left items 1..N-1 created and dispatched while the request
-            // answered 422 with no way to learn what exists.
-            let input = task_input(spec.input.clone())?;
             prepared.push((spec, reference, input));
         }
 
         let mut created: Vec<Uuid> = Vec::with_capacity(prepared.len());
         let mut previous: Option<Uuid> = None;
         for (index, (spec, reference, input)) in prepared.into_iter().enumerate() {
-            let mut task = TaskDAO::new(
+            let task = new_task_row(
                 project_id,
-                Some(parent_id),
-                reference.workflow_id,
-                reference.version,
+                parent_id,
+                &reference,
                 spec.title,
-                now,
+                spec.description,
+                input,
             );
-            // The description is what the assigned actor is told to do, and it is required
-            // above; `spawn_children` dropped it while `create_task` stored it, so batch
-            // children kept the empty string `TaskDAO::new` starts with and the caller's
-            // instruction could never be recovered (there is no update path for it).
-            task.description = spec.description;
-            task.input = input;
             let mut dependencies = if sequential {
                 previous.into_iter().collect::<Vec<_>>()
             } else {
@@ -593,30 +538,7 @@ impl TaskService {
             }
             dependencies.sort_unstable();
             dependencies.dedup();
-            let events = [
-                DomainEvent::new(
-                    DomainEventKind::TaskCreated,
-                    task.id,
-                    Actor::System,
-                    json!({
-                        "workflow": task.workflow,
-                        "workflow_version": task.workflow_version,
-                        "title": task.title,
-                        "parent_id": task.parent_id,
-                        "dependencies": dependencies,
-                    }),
-                ),
-                DomainEvent::new(
-                    DomainEventKind::ChildCreated,
-                    parent.id,
-                    Actor::System,
-                    json!({
-                        "child_id": task.id,
-                        "workflow": task.workflow,
-                        "title": task.title,
-                    }),
-                ),
-            ];
+            let events = task_created_events(&task, parent.id, Some(&dependencies));
             self.repository
                 .insert(&task, &dependencies, &events)
                 .await?;
@@ -651,6 +573,50 @@ impl TaskService {
         // HTTP request. Dropping the call also stops a full scan's cost and failure from being
         // hidden behind `let _ =` on the request's tail latency.
         Ok(views)
+    }
+
+    /// The checks and lookups every creation entry shares: a title and a description are
+    /// required, the workflow must exist, be published and not disabled, and `input` must be a
+    /// JSON object this runtime can read. `noun` only chooses the message ("task" or
+    /// "child task"), which used to be the only difference between the three copies.
+    async fn resolve_new_task(
+        &self,
+        noun: &str,
+        title: &str,
+        description: &str,
+        workflow: &str,
+        input: Value,
+    ) -> Result<(WorkflowVersionRef, Value), ServiceError> {
+        if title.trim().is_empty() {
+            return Err(ServiceError::Validation(format!(
+                "{noun} title is required"
+            )));
+        }
+        if description.trim().is_empty() {
+            return Err(ServiceError::Validation(format!(
+                "{noun} description is required"
+            )));
+        }
+        let workflow = WorkflowId::new(workflow.trim());
+        // `spawn_children` is a creation entry like `create_task`, which refuses a
+        // disabled workflow: the list means "no new instances", and `code_summary_group`
+        // and `issue_triage` - exactly what a batch of work items targets - are on it.
+        if foundry_domain::is_disabled_workflow(workflow.as_str()) {
+            return Err(ServiceError::Validation(format!(
+                "workflow {} is disabled",
+                workflow.as_str()
+            )));
+        }
+        let reference = match self.workflows.latest_visible(None, &workflow).await? {
+            WorkflowLookup::Published(reference) => reference,
+            WorkflowLookup::Unpublished(id) => {
+                return Err(ServiceError::Unpublished(id.to_string()));
+            }
+            WorkflowLookup::NotFound => {
+                return Err(ServiceError::not_found_named("workflow", workflow.as_str()));
+            }
+        };
+        Ok((reference, task_input(input)?))
     }
 
     pub async fn comments(

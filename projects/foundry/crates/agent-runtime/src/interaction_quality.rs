@@ -12,6 +12,7 @@ pub const SPEC: StageSpec = StageSpec {
     workflow: "interaction_design",
     quality_stage: "interaction",
     branch_prefix: "interaction/",
+    title_prefix: "交互",
     checks: &[CheckSpec {
         command: "arche check interaction",
         empty_output: true,

@@ -60,6 +60,45 @@ pub struct UpdateTrigger {
     pub enabled: Option<bool>,
 }
 
+/// Definition of a system-created default trigger.
+struct DefaultTrigger {
+    workflow_id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    schedule: &'static str,
+    title_template: &'static str,
+    description_template: &'static str,
+    /// Earlier shapes of this default. A trigger that still matches one of them is upgraded to
+    /// this definition; a trigger the project has customized matches none and is left alone.
+    legacy: &'static [LegacyDefault],
+}
+
+/// One earlier shape of a default trigger.
+struct LegacyDefault {
+    /// The schedule the old default used, or `None` when the old default did not pin one.
+    schedule: Option<&'static str>,
+    name: &'static str,
+    descriptions: &'static [&'static str],
+    description_templates: &'static [&'static str],
+}
+
+impl LegacyDefault {
+    fn matches(&self, trigger: &Trigger) -> bool {
+        if trigger.name != self.name
+            || !self.descriptions.contains(&trigger.description.as_str())
+            || !self
+                .description_templates
+                .contains(&trigger.description_template.as_str())
+        {
+            return false;
+        }
+        match self.schedule {
+            Some(schedule) => trigger.schedule == schedule,
+            None => true,
+        }
+    }
+}
+
 #[async_trait]
 pub trait TriggerRepository: Send + Sync {
     async fn insert(&self, trigger: &Trigger) -> Result<(), RepoError>;
@@ -390,279 +429,112 @@ where
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        let project = self
-            .projects
-            .get(project_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
-        let owner_id = project
-            .members
-            .iter()
-            .find(|member| member.role == ProjectRole::Owner)
-            .map(|member| member.account_id)
-            .ok_or_else(|| {
-                ServiceError::Validation("project has no owner for default trigger".to_string())
-            })?;
-        let owner = self
-            .accounts
-            .get(owner_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
-        let existing = self.triggers.list(project_id).await?;
-        if let Some(trigger) = existing
-            .iter()
-            .find(|trigger| trigger.workflow_id == "daily_check")
-        {
-            // Upgrade the system-created default without touching a trigger
-            // the project has customized.
-            let legacy_descriptions = [
-                "按计划运行代码-设计一致性检查和设计检查。",
-                "按计划运行设计检查。",
-                "按计划运行需求、技术设计、代码、测试和产品检查。",
-            ];
-            let legacy_templates = ["运行代码-设计一致性和设计检查。", "运行设计检查。"];
-            if trigger.name == "日常检查"
-                && legacy_descriptions.contains(&trigger.description.as_str())
-                && legacy_templates.contains(&trigger.description_template.as_str())
-            {
-                return self
-                    .update(
-                        owner.actor(),
-                        UpdateTrigger {
-                            project_id,
-                            id: trigger.id,
-                            name: None,
-                            description: Some(
-                                "按计划运行需求设计、技术设计、代码和日常测试检查。".to_string(),
-                            ),
-                            input: None,
-                            schedule: None,
-                            title_template: None,
-                            description_template: Some("运行全面日常检查。".to_string()),
-                            enabled: None,
-                        },
-                    )
-                    .await
-                    .map(Some);
-            }
-            return Ok(Some(trigger.clone()));
-        }
-        let trigger = Trigger::new(
+        self.ensure_default_trigger(
             project_id,
-            "日常检查",
-            "按计划运行需求设计、技术设计、代码和日常测试检查。",
-            "daily_check",
-            json!({}),
-            "daily@09:00",
-            "日常检查",
-            "运行全面日常检查。",
-            owner.actor(),
-            owner.id,
+            DefaultTrigger {
+                workflow_id: "daily_check",
+                name: "日常检查",
+                description: "按计划运行需求设计、技术设计、代码和日常测试检查。",
+                schedule: "daily@09:00",
+                title_template: "日常检查",
+                description_template: "运行全面日常检查。",
+                legacy: &[LegacyDefault {
+                    schedule: None,
+                    name: "日常检查",
+                    descriptions: &[
+                        "按计划运行代码-设计一致性检查和设计检查。",
+                        "按计划运行设计检查。",
+                        "按计划运行需求、技术设计、代码、测试和产品检查。",
+                    ],
+                    description_templates: &["运行代码-设计一致性和设计检查。", "运行设计检查。"],
+                }],
+            },
         )
-        .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.triggers.insert(&trigger).await?;
-        Ok(Some(trigger))
+        .await
     }
 
     pub async fn ensure_design_iteration(
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        let project = self
-            .projects
-            .get(project_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
-        let owner_id = project
-            .members
-            .iter()
-            .find(|member| member.role == ProjectRole::Owner)
-            .map(|member| member.account_id)
-            .ok_or_else(|| {
-                ServiceError::Validation("project has no owner for default trigger".to_string())
-            })?;
-        let owner = self
-            .accounts
-            .get(owner_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
-        let existing = self.triggers.list(project_id).await?;
-        if let Some(trigger) = existing
-            .iter()
-            .find(|trigger| trigger.workflow_id == "design_iteration")
-        {
-            if trigger.schedule == "every:10080"
-                && trigger.name == "设计迭代"
-                && trigger.description == "按计划从设计池启动一轮设计迭代。"
-                && trigger.description_template == "从设计池选批并处理。"
-            {
-                return self
-                    .update(
-                        owner.actor(),
-                        UpdateTrigger {
-                            project_id,
-                            id: trigger.id,
-                            name: None,
-                            description: Some(
-                                "只要有设计任务就持续运行，空闲后定期检查。".to_string(),
-                            ),
-                            input: None,
-                            schedule: Some("continuous".to_string()),
-                            title_template: None,
-                            description_template: None,
-                            enabled: None,
-                        },
-                    )
-                    .await
-                    .map(Some);
-            }
-            return Ok(Some(trigger.clone()));
-        }
-        let trigger = Trigger::new(
+        self.ensure_default_trigger(
             project_id,
-            "设计迭代",
-            "只要有设计任务就持续运行，空闲后定期检查。",
-            "design_iteration",
-            json!({}),
-            "continuous",
-            "设计迭代",
-            "从设计池选批并处理。",
-            owner.actor(),
-            owner.id,
+            DefaultTrigger {
+                workflow_id: "design_iteration",
+                name: "设计迭代",
+                description: "只要有设计任务就持续运行，空闲后定期检查。",
+                schedule: "continuous",
+                title_template: "设计迭代",
+                description_template: "从设计池选批并处理。",
+                legacy: &[LegacyDefault {
+                    schedule: Some("every:10080"),
+                    name: "设计迭代",
+                    descriptions: &["按计划从设计池启动一轮设计迭代。"],
+                    description_templates: &["从设计池选批并处理。"],
+                }],
+            },
         )
-        .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.triggers.insert(&trigger).await?;
-        Ok(Some(trigger))
+        .await
     }
 
     pub async fn ensure_feedback_cycle(
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        let project = self
-            .projects
-            .get(project_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
-        let owner_id = project
-            .members
-            .iter()
-            .find(|member| member.role == ProjectRole::Owner)
-            .map(|member| member.account_id)
-            .ok_or_else(|| {
-                ServiceError::Validation("project has no owner for default trigger".to_string())
-            })?;
-        let owner = self
-            .accounts
-            .get(owner_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
-        let existing = self.triggers.list(project_id).await?;
-        if let Some(trigger) = existing
-            .iter()
-            .find(|trigger| trigger.workflow_id == "feedback_cycle")
-        {
-            return Ok(Some(trigger.clone()));
-        }
-        let trigger = Trigger::new(
+        self.ensure_default_trigger(
             project_id,
-            "反馈审计",
-            "定期检查需求、设计、代码、测试和产品试用反馈。",
-            "feedback_cycle",
-            json!({}),
-            "every:10080",
-            "反馈审计",
-            "运行持续反馈检查。",
-            owner.actor(),
-            owner.id,
+            DefaultTrigger {
+                workflow_id: "feedback_cycle",
+                name: "反馈审计",
+                description: "定期检查需求、设计、代码、测试和产品试用反馈。",
+                schedule: "every:10080",
+                title_template: "反馈审计",
+                description_template: "运行持续反馈检查。",
+                legacy: &[],
+            },
         )
-        .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.triggers.insert(&trigger).await?;
-        Ok(Some(trigger))
+        .await
     }
 
     pub async fn ensure_development_iteration(
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        let project = self
-            .projects
-            .get(project_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("project", project_id))?;
-        let owner_id = project
-            .members
-            .iter()
-            .find(|member| member.role == ProjectRole::Owner)
-            .map(|member| member.account_id)
-            .ok_or_else(|| {
-                ServiceError::Validation("project has no owner for default trigger".to_string())
-            })?;
-        let owner = self
-            .accounts
-            .get(owner_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
-        let existing = self.triggers.list(project_id).await?;
-        if let Some(trigger) = existing
-            .iter()
-            .find(|trigger| trigger.workflow_id == "development_iteration")
-        {
-            if trigger.schedule == "every:10080"
-                && trigger.name == "开发迭代"
-                && trigger.description == "按计划从开发池启动一轮开发迭代。"
-                && trigger.description_template == "从开发池选批并处理。"
-            {
-                return self
-                    .update(
-                        owner.actor(),
-                        UpdateTrigger {
-                            project_id,
-                            id: trigger.id,
-                            name: None,
-                            description: Some(
-                                "只要有开发任务就持续运行，空闲后定期检查。".to_string(),
-                            ),
-                            input: None,
-                            schedule: Some("continuous".to_string()),
-                            title_template: None,
-                            description_template: None,
-                            enabled: None,
-                        },
-                    )
-                    .await
-                    .map(Some);
-            }
-            return Ok(Some(trigger.clone()));
-        }
-        let trigger = Trigger::new(
+        self.ensure_default_trigger(
             project_id,
-            "开发迭代",
-            "只要有开发任务就持续运行，空闲后定期检查。",
-            "development_iteration",
-            json!({}),
-            "continuous",
-            "开发迭代",
-            "从开发池选批并处理。",
-            owner.actor(),
-            owner.id,
+            DefaultTrigger {
+                workflow_id: "development_iteration",
+                name: "开发迭代",
+                description: "只要有开发任务就持续运行，空闲后定期检查。",
+                schedule: "continuous",
+                title_template: "开发迭代",
+                description_template: "从开发池选批并处理。",
+                legacy: &[LegacyDefault {
+                    schedule: Some("every:10080"),
+                    name: "开发迭代",
+                    descriptions: &["按计划从开发池启动一轮开发迭代。"],
+                    description_templates: &["从开发池选批并处理。"],
+                }],
+            },
         )
-        .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.triggers.insert(&trigger).await?;
-        Ok(Some(trigger))
+        .await
     }
 
     pub async fn ensure_requirements_iteration(
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        self.ensure_continuous_iteration(
+        self.ensure_default_trigger(
             project_id,
-            "requirements_iteration",
-            "需求设计迭代",
-            "只要有需求议题就持续运行，空闲后定期检查。",
-            "需求设计迭代",
-            "从需求池选批并处理。",
+            DefaultTrigger {
+                workflow_id: "requirements_iteration",
+                name: "需求设计迭代",
+                description: "只要有需求议题就持续运行，空闲后定期检查。",
+                schedule: "continuous",
+                title_template: "需求设计迭代",
+                description_template: "从需求池选批并处理。",
+                legacy: &[],
+            },
         )
         .await
     }
@@ -671,26 +543,82 @@ where
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
-        self.ensure_continuous_iteration(
+        self.ensure_default_trigger(
             project_id,
-            "test_iteration",
-            "测试迭代",
-            "只要有测试议题就持续运行，空闲后定期检查。",
-            "测试迭代",
-            "从测试池选批并处理。",
+            DefaultTrigger {
+                workflow_id: "test_iteration",
+                name: "测试迭代",
+                description: "只要有测试议题就持续运行，空闲后定期检查。",
+                schedule: "continuous",
+                title_template: "测试迭代",
+                description_template: "从测试池选批并处理。",
+                legacy: &[],
+            },
         )
         .await
     }
 
-    async fn ensure_continuous_iteration(
+    /// Create the system default trigger for one workflow, or return the one the project already
+    /// has.
+    ///
+    /// Every default used to carry its own copy of "resolve the owner, list the triggers, look it up
+    /// by workflow, insert or upgrade", so a changed default (or the owner-missing message) had to
+    /// be made in five places. The only per-default difference is the definition itself and which
+    /// earlier shapes of it an upgrade replaces.
+    async fn ensure_default_trigger(
         &self,
         project_id: Uuid,
-        workflow_id: &str,
-        name: &str,
-        description: &str,
-        title_template: &str,
-        description_template: &str,
+        default: DefaultTrigger,
     ) -> Result<Option<Trigger>, ServiceError> {
+        let owner = self.default_trigger_owner(project_id).await?;
+        let existing = self.triggers.list(project_id).await?;
+        if let Some(trigger) = existing
+            .iter()
+            .find(|trigger| trigger.workflow_id == default.workflow_id)
+        {
+            if default.legacy.iter().any(|legacy| legacy.matches(trigger)) {
+                return self
+                    .update(
+                        owner.actor(),
+                        UpdateTrigger {
+                            project_id,
+                            id: trigger.id,
+                            name: None,
+                            description: Some(default.description.to_string()),
+                            input: None,
+                            schedule: Some(default.schedule.to_string()),
+                            title_template: None,
+                            description_template: Some(default.description_template.to_string()),
+                            enabled: None,
+                        },
+                    )
+                    .await
+                    .map(Some);
+            }
+            return Ok(Some(trigger.clone()));
+        }
+        let trigger = Trigger::new(
+            project_id,
+            default.name,
+            default.description,
+            default.workflow_id,
+            json!({}),
+            default.schedule,
+            default.title_template,
+            default.description_template,
+            owner.actor(),
+            owner.id,
+        )
+        .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        self.triggers.insert(&trigger).await?;
+        Ok(Some(trigger))
+    }
+
+    /// The project owner: system-created triggers run as them.
+    async fn default_trigger_owner(
+        &self,
+        project_id: Uuid,
+    ) -> Result<foundry_domain::Account, ServiceError> {
         let project = self
             .projects
             .get(project_id)
@@ -704,33 +632,10 @@ where
             .ok_or_else(|| {
                 ServiceError::Validation("project has no owner for default trigger".to_string())
             })?;
-        let owner = self
-            .accounts
+        self.accounts
             .get(owner_id)
             .await?
-            .ok_or_else(|| ServiceError::not_found("account", owner_id))?;
-        let existing = self.triggers.list(project_id).await?;
-        if let Some(trigger) = existing
-            .iter()
-            .find(|trigger| trigger.workflow_id == workflow_id)
-        {
-            return Ok(Some(trigger.clone()));
-        }
-        let trigger = Trigger::new(
-            project_id,
-            name,
-            description,
-            workflow_id,
-            json!({}),
-            "continuous",
-            title_template,
-            description_template,
-            owner.actor(),
-            owner.id,
-        )
-        .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        self.triggers.insert(&trigger).await?;
-        Ok(Some(trigger))
+            .ok_or_else(|| ServiceError::not_found("account", owner_id))
     }
 
     /// Run every enabled trigger whose `next_run_at` is due. The scheduler

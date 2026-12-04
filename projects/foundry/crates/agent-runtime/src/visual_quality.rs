@@ -12,6 +12,7 @@ pub const SPEC: StageSpec = StageSpec {
     workflow: "visual_design",
     quality_stage: "visual",
     branch_prefix: "visual/",
+    title_prefix: "视觉",
     checks: &[CheckSpec {
         command: "arche check interaction --require-ui-mockups",
         empty_output: true,

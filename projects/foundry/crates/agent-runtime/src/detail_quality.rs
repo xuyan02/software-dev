@@ -12,6 +12,7 @@ pub const SPEC: StageSpec = StageSpec {
     workflow: "detailed_design",
     quality_stage: "detail",
     branch_prefix: "detail/",
+    title_prefix: "详细设计",
     checks: &[
         CheckSpec {
             command: "arche structure check",

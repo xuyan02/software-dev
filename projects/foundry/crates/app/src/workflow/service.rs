@@ -15,7 +15,7 @@ use foundry_domain::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -41,6 +41,15 @@ pub struct WorkflowPublished {
     pub revision: u64,
     pub warnings: Vec<ValidationIssue>,
 }
+
+/// Display names resolved during one call.
+///
+/// `list` and `versions` assemble one row per definition or version, and each row used to ask the
+/// account store for the same handful of owners again: the answer is one query per *distinct*
+/// owner, but the code did one per row. The cache lives for a single call, so it cannot go stale
+/// and needs no invalidation.
+#[derive(Default)]
+struct DisplayNames(HashMap<Uuid, String>);
 
 pub struct WorkflowService<R, A, E> {
     repository: Arc<R>,
@@ -69,11 +78,12 @@ where
             .list_definitions(account.id, account.is_admin())
             .await?;
         let mut definitions = Vec::with_capacity(rows.len());
+        let mut names = DisplayNames::default();
         for row in rows {
             if foundry_domain::is_disabled_workflow(row.definition.id.as_str()) {
                 continue;
             }
-            definitions.push(self.view(&account, row).await?);
+            definitions.push(self.view(&account, row, &mut names).await?);
         }
         Ok(definitions)
     }
@@ -84,13 +94,15 @@ where
         id: WorkflowId,
     ) -> Result<WorkflowDefinition, ServiceError> {
         let account = self.require_account(&actor).await?;
-        self.visible_definition(&account, &id).await?;
+        // One row read answers both questions: the call used to fetch the definition, throw it
+        // away and fetch the same row again through `definition_row`.
         let row = self
             .repository
             .definition_row(&id)
             .await?
             .ok_or_else(|| not_found(&id))?;
-        self.view(&account, row).await
+        self.require_visible(&account, &row.definition).await?;
+        self.view(&account, row, &mut DisplayNames::default()).await
     }
 
     pub async fn create(
@@ -183,7 +195,9 @@ where
         )
         .await?;
 
-        let owner = self.owner(&account, owner_account_id).await?;
+        let owner = self
+            .owner(&account, owner_account_id, &mut DisplayNames::default())
+            .await?;
         Ok((
             WorkflowDefinition {
                 id: id.clone(),
@@ -228,8 +242,9 @@ where
         let account = self.require_account(&actor).await?;
         self.visible_definition(&account, &id).await?;
         let mut versions = Vec::new();
+        let mut names = DisplayNames::default();
         for row in self.repository.versions(&id).await? {
-            versions.push(self.version_info(row).await?);
+            versions.push(self.version_info(row, &mut names).await?);
         }
         Ok(versions)
     }
@@ -252,7 +267,12 @@ where
                     format!("{}@{version}", id.as_str()),
                 )
             })?;
-        let published_by_display_name = self.display_name(version.published_by_account_id).await?;
+        let published_by_display_name = self
+            .display_name(
+                version.published_by_account_id,
+                &mut DisplayNames::default(),
+            )
+            .await?;
         Ok(WorkflowVersion {
             workflow_id: version.workflow_id,
             version: version.version,
@@ -470,15 +490,32 @@ where
             .definition(id)
             .await?
             .ok_or_else(|| not_found(id))?;
+        self.require_visible(account, &definition).await?;
+        Ok(definition)
+    }
+
+    /// Whether this account may read `definition`; the owner check shared by every read path.
+    async fn require_visible(
+        &self,
+        account: &Account,
+        definition: &WorkflowDefinitionDAO,
+    ) -> Result<(), ServiceError> {
         let visible = match definition.owner_account_id {
             // Unpublished platform definitions are drafts for administrators.
-            None => account.is_admin() || self.repository.latest_version(id).await?.is_some(),
+            None => {
+                account.is_admin()
+                    || self
+                        .repository
+                        .latest_version(&definition.id)
+                        .await?
+                        .is_some()
+            }
             Some(owner) => owner == account.id || account.is_admin(),
         };
         if !visible {
-            return Err(not_found(id));
+            return Err(not_found(&definition.id));
         }
-        Ok(definition)
+        Ok(())
     }
 
     async fn known_ids(
@@ -501,8 +538,11 @@ where
         &self,
         account: &Account,
         row: WorkflowDefinitionRow,
+        names: &mut DisplayNames,
     ) -> Result<WorkflowDefinition, ServiceError> {
-        let owner = self.owner(account, row.definition.owner_account_id).await?;
+        let owner = self
+            .owner(account, row.definition.owner_account_id, names)
+            .await?;
         let readable_draft = can_read_draft(account, &row.definition);
         let editable = can_write(account, &row.definition);
         Ok(WorkflowDefinition {
@@ -521,6 +561,7 @@ where
         &self,
         account: &Account,
         owner_account_id: Option<Uuid>,
+        names: &mut DisplayNames,
     ) -> Result<WorkflowOwner, ServiceError> {
         Ok(match owner_account_id {
             None => WorkflowOwner::Platform,
@@ -530,31 +571,43 @@ where
             },
             Some(owner) => WorkflowOwner::Account {
                 account_id: owner,
-                display_name: self.display_name(Some(owner)).await?,
+                display_name: self.display_name(Some(owner), names).await?,
             },
         })
     }
 
-    async fn display_name(&self, account_id: Option<Uuid>) -> Result<String, ServiceError> {
-        match account_id {
-            None => Ok("system".to_string()),
-            Some(id) => Ok(self
-                .accounts
-                .get(id)
-                .await?
-                .map(|account| account.display_name)
-                .unwrap_or_default()),
+    async fn display_name(
+        &self,
+        account_id: Option<Uuid>,
+        names: &mut DisplayNames,
+    ) -> Result<String, ServiceError> {
+        let Some(id) = account_id else {
+            return Ok("system".to_string());
+        };
+        if let Some(name) = names.0.get(&id) {
+            return Ok(name.clone());
         }
+        let name = self
+            .accounts
+            .get(id)
+            .await?
+            .map(|account| account.display_name)
+            .unwrap_or_default();
+        names.0.insert(id, name.clone());
+        Ok(name)
     }
 
     async fn version_info(
         &self,
         row: WorkflowVersionRow,
+        names: &mut DisplayNames,
     ) -> Result<WorkflowVersionInfo, ServiceError> {
         Ok(WorkflowVersionInfo {
             version: row.version,
             published_by_account_id: row.published_by_account_id,
-            published_by_display_name: self.display_name(row.published_by_account_id).await?,
+            published_by_display_name: self
+                .display_name(row.published_by_account_id, names)
+                .await?,
             published_at: row.published_at,
         })
     }

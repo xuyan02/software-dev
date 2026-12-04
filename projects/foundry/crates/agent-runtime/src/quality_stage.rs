@@ -58,7 +58,10 @@ pub struct CheckSpec {
 pub struct StageSpec {
     pub workflow: &'static str,
     pub quality_stage: &'static str,
+    /// Prefix of the design branch this stage pushes, without the task id.
     pub branch_prefix: &'static str,
+    /// Prefix of the merge-request title created for this stage's branch.
+    pub title_prefix: &'static str,
     pub checks: &'static [CheckSpec],
     pub comment_target: Option<&'static str>,
     pub pool: &'static str,
