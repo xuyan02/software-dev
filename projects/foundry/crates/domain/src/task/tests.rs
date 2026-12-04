@@ -2773,6 +2773,81 @@ fn validator_rejects_reset_on_retry_on_a_stage_variable() {
 }
 
 #[test]
+fn retrying_a_platform_failure_resumes_a_clean_stage_and_evaluates_it() {
+    // A platform `failed` keeps the stage, so `retry` has no stage to re-enter: it only set
+    // the state back to `in_progress`. Two things were therefore missing for exactly the
+    // stages that fail this way. The stage variables were still the failed attempt's
+    // (`outcome`, `blocked`, the round's own counters), so the first trigger of the new round
+    // judged from residue; and nothing evaluated the stage again, so a stage whose exit was
+    // already decidable from the state the task resumed with - the group retried in the
+    // meantime is `completed`, `count_active_children(...) == 0` - had no operation to send
+    // and no event to wait for: the events that would have woken it were dropped while the
+    // task sat `failed`. The re-entered branch does both, so this branch does too.
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "verify",
+            "stages": [
+                {
+                    "name": "verify",
+                    "vars": {"outcome": {"type": "string", "display_name": "Outcome"}},
+                    "transitions": [{"on": "count_active_children('group') == 0", "to": "work"}]
+                },
+                {"name": "work"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let workflow = DefinitionWorkflow::new("custom", body);
+    let failed_attempt = || {
+        let mut parent = with_vars(&workflow, task("custom", TaskState::Failed, Some("verify")));
+        parent.stage_variables.insert(
+            "outcome".to_string(),
+            VariableValue::String("blocked".to_string()),
+        );
+        parent
+    };
+
+    // The group finished while the task was `failed`: the retried round has nothing left to
+    // wait for and moves on from the stage it resumed in.
+    let resumed = operation(
+        &workflow,
+        aggregate(failed_attempt(), vec![], vec![], vec![]),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(resumed.task.state, TaskState::InProgress);
+    assert_eq!(resumed.task.stage.as_deref(), Some("work"));
+
+    // A group still running keeps the stage - but the failed attempt's `outcome` must not be
+    // there to be read by the first trigger of the new round.
+    let retried = operation(
+        &workflow,
+        aggregate(
+            failed_attempt(),
+            vec![],
+            vec![],
+            vec![ChildState {
+                task_id: Uuid::now_v7(),
+                workflow: WorkflowId::new("group"),
+                state: TaskState::InProgress,
+                result: None,
+            }],
+        ),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("verify"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+    assert_eq!(
+        retried.task.stage_variables.get("outcome"),
+        Some(&VariableValue::String(String::new())),
+        "the retried round must not resume with the failed attempt's stage variables"
+    );
+}
+
+#[test]
 fn retrying_into_a_failure_stage_leaves_the_task_failed() {
     // `retry` used to set the task `in_progress` after `enter_stage` no matter what the entry
     // had decided. A failure stage is entered `Failed` (`enter_stage` sets it), so a `retry_to`
@@ -2846,6 +2921,46 @@ fn validator_rejects_a_retry_into_a_failure_stage() {
         .map(|issue| issue.path.as_str())
         .collect();
     assert_eq!(paths, vec!["stages[0].retry_to", "stages[1].retry_to"]);
+}
+
+#[test]
+fn validator_rejects_a_retry_into_a_stage_whose_entry_fails() {
+    // The two spellings of "this entry is the failure" are the same outcome for the task:
+    // `enter_stage` sets `Failed` for a failure stage and runs `created`, whose
+    // `{"set_state": "failed"}` does the same. Judging only the first shape let the second
+    // one publish with a `retry_to`, and the retry was then swallowed by the entry: the task
+    // stayed `Failed` in a stage the maintainer had just asked it to leave, so the first
+    // retry looked like it did nothing. The check asks the runtime's question.
+    let body: WorkflowBody = serde_json::from_str(
+        r#"{
+            "schema_version": 1,
+            "roles": [{"name": "worker", "kind": "agent", "assignment": "worker"}],
+            "initial_stage": "work",
+            "stages": [
+                {"name": "work", "retry_to": "again"},
+                {
+                    "name": "again",
+                    "active_roles": ["worker"],
+                    "operations": [{
+                        "name": "go",
+                        "display_name": "继续",
+                        "description": "继续上一轮",
+                        "roles": ["worker"]
+                    }],
+                    "created": [{"set_state": "failed"}]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let validation = validate(&body, &|_| true);
+    let paths: Vec<&str> = validation
+        .errors
+        .iter()
+        .filter(|issue| issue.code == "retry_to_failure_stage")
+        .map(|issue| issue.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["stages[0].retry_to"], "{:?}", validation.errors);
 }
 
 #[test]

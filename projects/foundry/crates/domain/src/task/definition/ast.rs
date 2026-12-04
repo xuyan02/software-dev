@@ -78,8 +78,9 @@ impl WorkflowStage {
     /// from it are the platform commands `retry` and `abandon`.
     ///
     /// The shape is the definition's, not the runtime's: `enter_stage` decides "this entry is
-    /// a failure" with it, and the publish check refuses a `retry_to` that points at such a
-    /// stage (retrying into a stage that cannot be advanced would park the task).
+    /// a failure" with it, and the publish check refuses a `retry_to` that points at a stage
+    /// that fails on entry ([`Self::fails_on_entry`]), this shape or one whose `created` sets
+    /// `failed`.
     pub fn is_failure_stage(&self) -> bool {
         self.retry_to.is_some()
             && self.operations.is_empty()

@@ -204,7 +204,8 @@ trigger (operation | event)
 - 例外是 `retry`：它开始新一轮，声明了 `reset_on_retry` 的 task 变量在那一刻回到声明的 `initial`（省略
   `initial` 时为类型默认值）。内置 `result` 同时在那一刻被清空——失败那一次的答案不是新一轮的答案，
   否则读 `result` 的出口会在重入后立刻再触发一次。这两个重置是 `retry` 的一部分，早于重入 stage，所以
-  平台 `failed` 操作保留 stage 的那条路（没有 `retry_to`）同样从干净的一轮开始。
+  平台 `failed` 操作保留 stage 的那条路（没有 `retry_to`）同样从干净的一轮开始：stage 变量按声明重新
+  初始化（`created` 不重新执行），然后对留在的这个 stage 求值一次 transition。
   为什么需要它：失败出口读的是一轮内的进度预算（`blocked_rounds`、`resubmit_rounds`），而这些计数只在
   成功路径上归零（`verify:ready`、`summary:submitted`）。它们不能改成 stage 变量——stage 变量每次进入都
   会重置，跨 stage 重新进入就无法累积到 3；不重置则重试的一轮在第一次失败时回到同一个失败出口。
@@ -391,7 +392,8 @@ trigger (operation | event)
   - `{ "create_child": { "workflow": "<workflow id>", "title": "<title template>" } }`。
 - `set_state` 不能设置为 `completed`；完成只能通过 `to = "ended"`。`failed` 把这次进入变成失败
   （任务进入可重试的 `Failed`，维护者用 `retry` 或 `abandon` 离开），与「声明了 `retry_to`、没有
-  operation / active role / transition」的失败 stage 是同一种结果的两种写法。
+  operation / active role / transition」的失败 stage 是同一种结果的两种写法（因此 `retry_to` 也不能
+  指向这种 stage，发布校验报 `retry_to_failure_stage`）。
 - `create_child` 的 title 模板只能使用 `task.title` 和 `count_children`；不再有 `trigger.child.*`。
 - 进入效果按声明顺序执行；`create_child` 在本次进入中创建子任务。
 - 进入效果不能修改变量；变量只能由 action 修改。
@@ -526,8 +528,10 @@ action 执行失败时的错误分类与事务行为按 RFC 0007 和现有 `Task
 - **`retry`**：平台命令，只在任务 `Failed` 时可用。先清空内置 `result` 并把声明了 `reset_on_retry` 的
   task 变量置回初始值，然后重入当前 stage 的 `retry_to`（没有 `retry_to` 时保留当前 stage），把任务改回
   `in_progress` 并立刻求值一次 transitions；重入按一次新的进入处理（stage 变量重置、`active_roles` 重新
-  激活、`created` 重新执行）。重入的 stage 本身就是失败 stage（旧版本发布的 `retry_to` 可能如此）时，
-  进入的那一次已经判定失败，任务保持 `Failed`，不会改回 `in_progress`。
+  激活、`created` 重新执行）。保留 stage 的那条路不重入、不重新执行 `created`，但 stage 变量同样按声明
+  重新初始化，然后对留在的这个 stage 求值一次。重入的 stage 本身进入即失败（失败 stage 或 `created` 里
+  `set_state: failed`；旧版本发布的 `retry_to` 可能如此）时，进入的那一次已经判定失败，任务保持
+  `Failed`，不会改回 `in_progress`。
 - **完成**：`to = "ended"` 时设置任务完成并写入 `result`；`task.stage` 保持来源 stage；没有后续触发器。
 - **`ActorBound`**：只刷新当前 stage 的 active actors；不改变量，不求值 transition。
 - **`DispatchRequested`**：无操作。
@@ -657,7 +661,7 @@ alter table tasks
 | `reserved_stage_name` | stage 名是保留的 `ended`。 |
 | `unknown_reject_stage` | stage 的 `reject_to` 不是已声明的 stage。 |
 | `unknown_retry_stage` | stage 的 `retry_to` 不是已声明的 stage。 |
-| `retry_to_failure_stage` | `retry_to` 指向失败 stage（含自指）：重试会把任务留在没有任何东西可推进的 stage 里。 |
+| `retry_to_failure_stage` | `retry_to` 指向进入即失败的 stage（失败 stage，或 `created` 里 `set_state: failed` 的 stage；含自指）：重试会被这次进入吞掉，任务留在 `failed` 而没有新的出口。 |
 
 ### 6.6 警告
 

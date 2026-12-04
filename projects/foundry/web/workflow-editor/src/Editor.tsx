@@ -716,6 +716,13 @@ export function Editor({ workflow }: { workflow: string }) {
 
     setSelection({ kind: 'stage', stage: stage.name });
     centerStage(stage.name);
+    // `stages[i].reject_to` / `.retry_to` are the two stage references the panel shows as
+    // selects; without a field here the publish error only selected the stage, so the field it
+    // names (which may not even be a valid option) was never brought into view.
+    if (rest === '.reject_to' || rest === '.retry_to') {
+      focusField(rest.slice(1), stage.name);
+      return;
+    }
     if (rest === '.name') {
       focusField('stage-name', stage.name, true);
     }
@@ -1184,6 +1191,11 @@ export function Editor({ workflow }: { workflow: string }) {
     if (!saver) return;
     setPublishing(true);
     setMessage(null);
+    // The body the server validated, for the stale-validation guard below. It has to be
+    // readable from the `catch` as well (a 400 carries the server's validation result), so it
+    // is declared here instead of inside the `try`: the snapshot is taken after the flush of
+    // this publish, and stays `null` when the publish never left the client.
+    let publishedBody: string | null = null;
     try {
       const saved = await saver.flush();
       if (!saved) {
@@ -1194,6 +1206,7 @@ export function Editor({ workflow }: { workflow: string }) {
       // `reset` (with a "saved" indicator on top). Suspend autosave for the
       // round-trip and re-queue anything typed meanwhile as a new draft.
       const bodyAtPublish = structuredClone(bodyRef.current);
+      publishedBody = JSON.stringify(bodyAtPublish);
       saver.suspend();
       const result = await api
         .publish(workflow, saver.getRevision())
@@ -1207,7 +1220,7 @@ export function Editor({ workflow }: { workflow: string }) {
       // The server validated `bodyAtPublish`, not `bodyRef.current`: anything
       // typed during the round-trip is re-queued above and has not been checked
       // yet, so the result has to stay stale until its own validation runs.
-      setValidationBody(JSON.stringify(bodyAtPublish));
+      setValidationBody(publishedBody);
       const warningText =
         result.warnings.length > 0
           ? `（${result.warnings.length} 个警告）`
@@ -1234,8 +1247,9 @@ export function Editor({ workflow }: { workflow: string }) {
       } else if (failure instanceof ApiError && failure.validation) {
         setValidation(failure.validation);
         // The server validated `bodyAtPublish` (the flushed draft), not the body
-        // that may have been re-queued during the round-trip.
-        setValidationBody(JSON.stringify(bodyAtPublish));
+        // that may have been re-queued during the round-trip. A failure before the
+        // request left the client has no validated body to attribute.
+        if (publishedBody !== null) setValidationBody(publishedBody);
         setMessage({ kind: 'error', text: '校验失败，未发布。' });
         const first = failure.validation.errors[0];
         if (first) locate(first.path);

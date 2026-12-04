@@ -504,14 +504,16 @@ export function effectDisplayLabel(effect: CreatedEffect): string {
   return `创建子 Task「${effect.create_child.workflow}」`;
 }
 
-/** Names used by every stage, for checking task-variable collisions. */
-export function stageVarNames(
-  body: WorkflowBody,
-  exceptStage?: string,
-): string[] {
+/**
+ * Names used by every stage, for checking task-variable collisions.
+ *
+ * Only task variables are shadowed by stage variables (`variable_shadows_task_variable`); two
+ * stages may declare the same name and keep their own copy (RFC 0006 §3.1). This list is
+ * therefore for the task-variable panel, not for a stage panel's own name check.
+ */
+export function stageVarNames(body: WorkflowBody): string[] {
   const names = new Set<string>();
   for (const stage of body.stages) {
-    if (stage.name === exceptStage) continue;
     for (const name of Object.keys(stage.vars)) names.add(name);
   }
   return [...names];
@@ -730,10 +732,15 @@ export function applyApprovalTemplate(
   if (!stage.active_roles.includes(input.role)) {
     throw new Error('所选角色不在该 stage 的 active roles 中。');
   }
-  const varUsed = new Set(Object.keys(body.vars));
-  for (const other of body.stages) {
-    for (const name of Object.keys(other.vars)) varUsed.add(name);
-  }
+  // The generated variable is a stage variable, so only the names it can collide with count:
+  // task variables (a stage variable may not shadow one) and this stage's own variables. Two
+  // stages may each carry their own `approved`, so collecting every stage's names here handed
+  // the second stage an `approved_2` for no reason - and scripts written against `approved`
+  // then read an unknown variable there.
+  const varUsed = new Set([
+    ...Object.keys(body.vars),
+    ...Object.keys(stage.vars),
+  ]);
   const variable = uniqueName(varUsed, 'approved');
   const displayUsed = new Set(
     Object.values(stage.vars).map((spec) => spec.display_name),

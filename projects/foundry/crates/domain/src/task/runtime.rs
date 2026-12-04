@@ -126,7 +126,24 @@ pub async fn apply(
             // stage) starts from the same clean round.
             ctx.begin_retried_round();
             let Some(target) = target else {
+                // A platform `failed` keeps the stage, so nothing is re-entered here and
+                // `enter_stage` does not run either of its two other jobs: the stage variables
+                // are still the failed attempt's (`outcome`, `blocked`, the round's own
+                // counters), and no transition is evaluated for the stage the task resumes in.
+                // Both matter: the first trigger of the new round judged from the residue
+                // (`verify` re-entered with `outcome == 'ready'` already on record), and a
+                // stage whose exit is decidable from the state it resumes with - the group
+                // that was retried in the meantime is `completed` while the task sat
+                // `failed`, so `count_active_children(...) == 0` - had no operation to send
+                // and no event to wait for, and every event that would have woken it was
+                // dropped during the failure. The retried round therefore starts exactly like
+                // the re-entered one, only without a stage change: fresh stage variables, and
+                // one evaluation of the stage it resumed in.
+                ctx.reset_stage_variables();
                 ctx.set_state(TaskState::InProgress)?;
+                workflow
+                    .on_event(&mut ctx, TaskEvent::Reevaluate, reborrow_conn(&mut conn))
+                    .await?;
                 return Ok(ctx.into_mutation());
             };
             // Whether this entry is itself what failed the task is a property of the target

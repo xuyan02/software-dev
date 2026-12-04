@@ -276,6 +276,30 @@ impl<'a> WorkflowContext<'a> {
         }
     }
 
+    /// Rebuild the current stage's variables from their declared initial values, without
+    /// entering the stage: no role activation, no `created`, no stage change.
+    ///
+    /// `enter_stage` does this as part of an entry paragraph, and `retry` needs the same clean
+    /// slate on the branch that keeps its stage (a platform `failed` operation leaves the stage
+    /// as it was, so nothing is re-entered). Stage variables are per-round state - `outcome`,
+    /// `blocked`, the round's own counters - and the failed attempt's values used to survive
+    /// into the retried round, so its first trigger could judge from the previous attempt's
+    /// residue.
+    pub fn reset_stage_variables(&mut self) {
+        let Some(name) = self.task.stage.as_ref().map(|stage| stage.to_string()) else {
+            return;
+        };
+        let workflow = self.workflow;
+        let Some(stage) = workflow.stage(&name) else {
+            return;
+        };
+        self.task.stage_variables = stage
+            .vars
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.initial_value()))
+            .collect();
+    }
+
     /// Recompute the current stage's active actors without touching variables,
     /// `created` effects or transitions. Used for `ActorBound`.
     pub fn refresh_active_actors(&mut self) -> Result<(), TaskError> {

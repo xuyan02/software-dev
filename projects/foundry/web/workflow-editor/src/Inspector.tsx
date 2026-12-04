@@ -21,7 +21,6 @@ import {
   selectionAfterRowDelete,
   selectionAfterRowMove,
   stageIncomingReferences,
-  stageVarNames,
   taskStateLabel,
   updateEvent,
   updateOperation,
@@ -1055,6 +1054,83 @@ function TransitionInspector({
   );
 }
 
+/**
+ * A stage reference field (`reject_to` / `retry_to`).
+ *
+ * The options are "未设置" plus every other declared stage, but the definition's own value
+ * stays visible even when it is not among them: a target that was renamed or deleted
+ * (`unknown_reject_stage` / `unknown_retry_stage`), or the stage itself (`reject_to` is legal
+ * there, `retry_to` re-enters the stage). Filtering the value out used to render the select as
+ * "未设置" while the AST still carried it, so the publish error pointed at a field that looked
+ * empty and its real target could not be read - or cleared in one step. Same idea as the
+ * `set_state` select keeping a state the editor does not know.
+ */
+function StageTargetField({
+  label,
+  hint,
+  unknownCode,
+  value,
+  currentStage,
+  stageNames,
+  onChange,
+}: {
+  label: 'reject_to' | 'retry_to';
+  hint: string;
+  unknownCode: string;
+  value: string | null | undefined;
+  currentStage: string;
+  stageNames: string[];
+  onChange(target: string | undefined): void;
+}) {
+  const current =
+    value === undefined || value === null || value.trim() === ''
+      ? undefined
+      : value;
+  const offered = stageNames.filter((name) => name !== currentStage);
+  const options =
+    current === undefined || offered.includes(current)
+      ? offered
+      : [...offered, current];
+  return (
+    <>
+      <div className="field-label">{label}</div>
+      <select
+        value={current ?? ''}
+        data-field={label}
+        onChange={(event) =>
+          onChange(event.target.value === '' ? undefined : event.target.value)
+        }
+      >
+        <option value="">未设置</option>
+        {options.map((name) => (
+          <option key={name} value={name}>
+            {name}
+            {name !== currentStage
+              ? stageNames.includes(name)
+                ? ''
+                : '（未声明的 stage）'
+              : label === 'retry_to'
+                ? '（本 stage：retry 原地重入）'
+                : '（本 stage：reject 原地重入）'}
+          </option>
+        ))}
+      </select>
+      <p className="hint">{hint}</p>
+      {current !== undefined && !offered.includes(current) && (
+        <p className="hint">
+          当前值 {current}
+          {current === currentStage
+            ? label === 'retry_to'
+              ? ' 是本 stage，retry 会原地重入；本 stage 是失败 stage 时发布校验以 retry_to_failure_stage 拒绝它。'
+              : ' 是本 stage，reject 会原地重入本 stage（这是合法的）。'
+            : ` 不是可选的其它 stage（可能已删除或改名），发布校验会以 ${unknownCode} 定位它。`}
+          选中新的目标或「未设置」即可清除。
+        </p>
+      )}
+    </>
+  );
+}
+
 function StageInspector({
   body,
   stage,
@@ -1220,10 +1296,12 @@ function StageInspector({
     );
   }
 
-  const stageVarsExisting = [
-    ...Object.keys(body.vars),
-    ...stageVarNames(body, stage.name),
-  ];
+  // Only task variables are off limits here: a stage variable may share a name with a
+  // variable of another stage (`validate.rs` refuses a stage variable that shadows a *task*
+  // variable, and RFC 0006 §3.1 says the same). Adding every other stage's names made the
+  // panel reject a name the publish check accepts - two review stages could not each have
+  // their own `approved` - while no validation rule needs that uniqueness.
+  const stageVarsExisting = Object.keys(body.vars);
 
   return (
     <section className="inspector-section">
@@ -1263,54 +1341,40 @@ function StageInspector({
         way to see or clear it, and a publish error about an unknown target could
         not be fixed from this panel.
       */}
-      <div className="field-label">reject_to</div>
-      <select
-        value={stage.reject_to ?? ''}
-        onChange={(event) => {
-          const target = event.target.value;
+      <StageTargetField
+        label="reject_to"
+        hint="收到 reject 操作时进入的 stage；不设置时回到初始 stage。"
+        unknownCode="unknown_reject_stage"
+        value={stage.reject_to}
+        currentStage={stage.name}
+        stageNames={body.stages.map((item) => item.name)}
+        onChange={(target) =>
           onChange(
             (current) =>
               updateStage(current, stage.name, (value) => {
-                value.reject_to = target === '' ? undefined : target;
+                value.reject_to = target;
               }),
             { label: `修改 ${stage.name} reject_to` },
-          );
-        }}
-      >
-        <option value="">未设置</option>
-        {body.stages
-          .filter((item) => item.name !== stage.name)
-          .map((item) => (
-            <option key={item.name} value={item.name}>
-              {item.name}
-            </option>
-          ))}
-      </select>
-      <p className="hint">收到 reject 操作时进入的 stage；不设置时回到初始 stage。</p>
-      <div className="field-label">retry_to</div>
-      <select
-        value={stage.retry_to ?? ''}
-        onChange={(event) => {
-          const target = event.target.value;
+          )
+        }
+      />
+      <StageTargetField
+        label="retry_to"
+        hint="failed 任务被 retry 时进入的 stage；不设置时留在原 stage 恢复（stage 变量重置后求值一次）。"
+        unknownCode="unknown_retry_stage"
+        value={stage.retry_to}
+        currentStage={stage.name}
+        stageNames={body.stages.map((item) => item.name)}
+        onChange={(target) =>
           onChange(
             (current) =>
               updateStage(current, stage.name, (value) => {
-                value.retry_to = target === '' ? undefined : target;
+                value.retry_to = target;
               }),
             { label: `修改 ${stage.name} retry_to` },
-          );
-        }}
-      >
-        <option value="">未设置</option>
-        {body.stages
-          .filter((item) => item.name !== stage.name)
-          .map((item) => (
-            <option key={item.name} value={item.name}>
-              {item.name}
-            </option>
-          ))}
-      </select>
-      <p className="hint">failed 任务被 retry 时进入的 stage；不设置时原地恢复。</p>
+          )
+        }
+      />
       <div className="field-label">active roles</div>
       <div className="role-checks">
         {body.roles.length === 0 && (

@@ -219,30 +219,34 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
                 format!("retry_to {target:?} is not a declared stage"),
             );
         }
-        // The target of a retry has to be a stage the retried round can advance. A failure
-        // stage is entered *as* the failure (`WorkflowStage::is_failure_stage` → `enter_stage`
-        // sets `TaskState::Failed`), and it has no role, no operation and no transition, so
-        // retrying into it leaves the task `Failed` inside that stage: `retry` then answers
-        // "only a failed task can be retried" nowhere new, no operation can be sent, no event
-        // wakes it, and the round can only be abandoned. `retry` would also have cleared the
-        // `result` of the attempt it just left, and the failure entry already notified the
-        // parent, so the definition cannot be honoured either way. A self-reference
-        // (`{"name": "failed", "active_roles": [], "retry_to": "failed"}`) is the same case.
+        // The target of a retry has to be a stage the retried round can advance. A stage whose
+        // entry *is* the failure - a failure stage (`WorkflowStage::is_failure_stage`) or one
+        // whose `created` sets `failed` - is entered `Failed` (`enter_stage`), so retrying into
+        // it leaves the task `Failed` inside that stage: `retry` answers "only a failed task
+        // can be retried" nowhere new, no operation can be sent, no event wakes it, and the
+        // round can only be abandoned. `retry` would also have cleared the `result` of the
+        // attempt it just left, and the failure entry already notified the parent, so the
+        // definition cannot be honoured either way. The check asks the same question the
+        // runtime asks (`WorkflowStage::fails_on_entry`): judging only the `retry_to` shape
+        // let the other spelling of the same failure - `created: [{"set_state": "failed"}]` -
+        // publish with a `retry_to`, and the retry was then swallowed by the entry. A
+        // self-reference (`{"name": "failed", "active_roles": [], "retry_to": "failed"}`) is
+        // the same case.
         if let Some(target) = &stage.retry_to
             && let Some(target_stage) = body
                 .stages
                 .iter()
                 .find(|candidate| candidate.name == *target)
-            && target_stage.is_failure_stage()
+            && target_stage.fails_on_entry()
         {
             validation.error(
                 format!("{stage_path}.retry_to"),
                 "retry_to_failure_stage",
                 format!(
-                    "retry_to {target:?} is a failure stage: it declares retry_to and offers \
-                     no operation, active role or transition, so a retry into it would leave \
-                     the task failed in a stage it cannot advance; retry it into the stage the \
-                     failed attempt has to redo"
+                    "retry_to {target:?} is a failure stage: entering it fails the task and it \
+                     offers no operation, active role or transition to advance from, so a retry \
+                     into it would leave the task failed in a stage it cannot move; retry it \
+                     into the stage the failed attempt has to redo"
                 ),
             );
         }

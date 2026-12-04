@@ -56,12 +56,13 @@ workflow 中的字符串，两者刻意分开：
 |---|---|---|
 | `pending` | 尚未开始 | `start`（保留操作）→ `in_progress` |
 | `in_progress` | 当前 stage 正在推进 | 阶段动作发操作；`failed` 进入可重试失败；`abandon`（以 `abandoned` 完成） |
-| `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result`、把声明了 `reset_on_retry` 的进度计数置回初始值，并立刻求值一次 transition）/ `abandon`（以 `abandoned` 完成） |
+| `failed` | 当前 stage 未能完成，保留 stage | `retry`（重入当前 stage 的 `retry_to`，清空 `result`、把声明了 `reset_on_retry` 的进度计数置回初始值，并立刻求值一次 transition；没有 `retry_to` 时留在原 stage，stage 变量同样按声明重新初始化后再求值一次）/ `abandon`（以 `abandoned` 完成） |
 | `completed` | 终态；`result` 说明结果（`completed` / `approved` / `abandoned` 等） | — |
 
-`retry` 只对 `failed` 的任务有效，重入的目标必须是一个能推进的 stage：`retry_to` 指向失败 stage（旧版本
-发布的定义可能如此）时，进入的那一次已经判定失败，任务保持 `failed`，不会变成「停在空 stage 的
-`in_progress`」；新定义在发布时就被 `retry_to_failure_stage` 拒绝。
+`retry` 只对 `failed` 的任务有效，重入的目标必须是一个能推进的 stage：`retry_to` 指向「进入即失败」的
+stage（失败 stage，或 `created` 里 `set_state: failed` 的 stage；旧版本发布的定义可能如此）时，进入的
+那一次已经判定失败，任务保持 `failed`，不会变成「停在空 stage 的 `in_progress`」；新定义在发布时就被
+`retry_to_failure_stage` 拒绝。
 
 `abandon`（`POST /tasks/{id}/abandon`，控制台「放弃任务」）是卡住的活跃任务的人工出口，所以
 `in_progress` 也能用它离开。完成前仍然要求没有「在跑」的子任务：`pending` / `in_progress` 的子任务

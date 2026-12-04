@@ -544,6 +544,12 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 转移按声明顺序求值，第一条 `on` 为 true 的执行；新转移追加到末尾。检查器提供上移/下移。
 - 同一对 stage 之间允许存在多条转移，不自动去重；不同 `on` 指向同一目标是合法设计。
 
+### 12.5.1 stage 引用（`reject_to` / `retry_to`）
+
+- stage 检查器里是两个下拉：「未设置」+ 其它已声明 stage。`reject_to` 不设置时 `reject` 回到初始 stage；`retry_to` 不设置时 `retry` 留在原 stage。
+- 下拉必须能把定义里已有的值显示出来，即使它不在选项里：目标已被删除/改名（发布校验 `unknown_reject_stage` / `unknown_retry_stage`）、或指向本 stage 自己（`reject_to` 自指合法，`retry_to` 自指是原地重入）。这类值作为一个额外选项保留并标注原因，不能显示成「未设置」——否则错误指向一个看起来空的字段，作者既看不到原值也无法一步清除。
+- 校验面板点到 `stages[i].reject_to` / `stages[i].retry_to` 时聚焦对应的下拉（`data-field="reject_to"` / `"retry_to"`），而不是只选中 stage。
+
 ### 12.6 角色
 
 - 角色面板表单：name + 类型（人类/智能体）+ assignment + 添加。
@@ -556,10 +562,10 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 
 - 任务变量面板和 stage 变量面板共用同一个编辑器。
 - 添加表单：name、类型、显示名；display_name 为空时回退 name。
-- name 校验：小写字母开头，只含小写字母、数字、下划线；不能重复；不能是 `result`；任务变量还不能与任何 stage 变量重名，stage 变量不能与任务变量重名。
+- name 校验：小写字母开头，只含小写字母、数字、下划线；不能重复；不能是 `result`；任务变量不能与任何 stage 变量重名，stage 变量不能与任务变量重名。两个 stage 之间可以有同名变量，互不影响（RFC 0006 §3.1），所以 stage 变量面板只把 task 变量名当成已占用。
 - `result` 是内置任务级 string 变量，**不在任务变量面板中列出**（RFC 0006 §7.2）；在脚本补全和 `to = ended` 的提示中出现。用户尝试声明 `result` 时直接拒绝并解释“内置变量，不能声明”。
 - 类型切换会清空初始值；初始值字段紧邻类型，清空是可见的，并且可撤销，不弹确认。
-- `actor_set` 不显示初始值字段。
+- `actor_set` 不显示初始值字段；但 API / CLI 写进来的 `initial`（`actor_set` 的任何初始值，或与声明类型不符的值）不能隐藏：发布校验会以 `initial_variable_type` 拒绝它，所以这一行显示成一条勾选项「清除初始值 …（与类型不符）」，取消勾选即清除，同时只读视图标注「与类型不符，发布会被拒绝」。
 - 删除变量前扫描 action/on 中是否引用该名称；有引用时列出受影响的字段并确认，没有引用时直接删除。
 - 变量改名不自动改脚本；改名后如果脚本仍引用旧名，显示一次非阻塞提示“N 处脚本仍使用旧名称，校验会定位”，由作者手动修改。不要用文本替换冒充重命名。
 - 添加后保持焦点在 name 输入框，便于连续添加；新行出现在列表中。
@@ -578,7 +584,7 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。当前�
 
 **生成预览。** 创建前显示将要生成的三项：
 
-1. stage 变量 `approved: actor_set`，display_name“已批准”；名称冲突时变量名和显示名一起加后缀。
+1. stage 变量 `approved: actor_set`，display_name“已批准”；与本 stage 已有变量或 task 变量冲突时变量名和显示名一起加后缀（其它 stage 的同名变量不算冲突）。
 2. operation：name 为参数值，display_name“批准”，description 由模板填写，roles 只包含所选角色，action 为 `add event.actor to approved`。
 3. 转移：`on` 为 `approved ⊇ active_actors('<role>')`，`to` 为所选目标；没有 action。
 

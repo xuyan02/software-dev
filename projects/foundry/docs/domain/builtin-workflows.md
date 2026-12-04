@@ -380,12 +380,25 @@ pinned 版本保留。
 
 - 不存在：创建一条迭代任务；
 - `waiting`：发送 `waiting:work_arrived` 唤醒（唤醒只认这个阶段名）；
-- 失败阶段（`failed`，任务 `state = Failed`）：池不再被分派。verifier 连续 `blocked_rounds >= 3`
-  后进入这个阶段，同时把本批 Issue 退回池（`transition_issue_pool(..., "pooled", ...)`），但控制
-  平面把这条 `Failed` 任务当成活动任务，既不新建迭代任务、也不会唤醒它——整个池（含此后新进的
-  Issue）就停在原地，直到有人处理这条任务。恢复动作是维护者先修掉阻塞原因，再对这条迭代任务
-  `retry`：重试从 `dispatch` 开始新一轮，`blocked_rounds` 因声明了 `reset_on_retry` 而归零，池内
-  Issue 重新分派；不想继续这一轮就对它 `abandon`（池恢复后控制平面会新建一条迭代任务）；
+- `Failed`：池不再被分派。控制平面把这条任务当成活动任务，既不新建迭代任务、也不会唤醒它（stage 不是
+  `waiting`），整个池（含此后新进的 Issue）就停在原地，直到有人处理这条任务。恢复动作是维护者先修掉
+  阻塞原因，再对这条迭代任务 `retry`；不想继续这一轮就对它 `abandon`（池恢复后控制平面会新建一条迭代
+  任务）。
 - 池空：任务保持 InProgress 等待。
+
+任务怎么进入 `Failed`、`retry` 之后从哪继续，三类迭代不一样：
+
+- `design_iteration` / `development_iteration` / `test_iteration` 有失败出口：`verify` 的
+  `blocked_rounds`（`reset_on_retry`）连续三次 `blocked` 后进入 `failed` stage，同时
+  `transition_issue_pool(..., "pooled", ...)` 把本批 Issue 退回池。这条 `failed` stage 的
+  `retry_to: dispatch`，所以 `retry` 从 `dispatch` 开始新一轮，`blocked_rounds` 归零，池内 Issue
+  重新分派。
+- `requirements_iteration` / `interaction_design_iteration` / `visual_design_iteration` /
+  `architecture_design_iteration` / `detailed_design_iteration` 没有 `failed` stage，也没有
+  `blocked_rounds`：唯一进入 `Failed` 的路径是平台 `failed` 操作（当前 stage 有 active actor 即可，
+  这些 `verify` 不声明 `failed` operation，所以平台分支接管），stage 保持在 `verify`。`retry` 因此
+  留在 `verify`（没有 `retry_to` 可进）：任务回到 `in_progress`，`verify` 的 stage 变量（`outcome`）
+  按声明重置，verifier 可以重新发 `ready` / `blocked` —— 发 `blocked` 回到 `waiting`，池在下一次
+  有新 Issue 时被唤醒；发 `ready` 直接回到 `dispatch`。这五个池没有「`retry` 就重新分派」那条捷径。
 
 控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。

@@ -16,6 +16,38 @@ function displayValue(spec: VarSpec): string {
   return String(spec.initial);
 }
 
+/** The declared type of an `initial` value as it was written (the AST keeps the JSON literal). */
+function initialKind(initial: InitialValue): string {
+  if (typeof initial === 'boolean') return 'bool';
+  if (typeof initial === 'number') return 'int';
+  return 'string';
+}
+
+/**
+ * Why a declared `initial` cannot be kept, or `null` when it matches the type.
+ *
+ * A draft written through the API or the CLI (or copied from an older definition) can carry an
+ * `initial` of the wrong type, or any `initial` at all on an `actor_set` variable. Publish
+ * refuses both with `initial_variable_type` on `stages[i].vars.<name>.initial`, and the editor
+ * is where its author reads that error - so the value has to be visible and removable here.
+ * Rendering nothing for it (the `actor_set` case returned `null`, so the panel showed no
+ * initial control at all) or rendering it through a control of the *declared* type hid exactly
+ * the mismatch the check complains about: `"5"` looked like a valid int, a `string` looked like
+ * an unchecked bool.
+ */
+export function initialMismatch(spec: VarSpec): string | null {
+  if (spec.initial === undefined) return null;
+  const kind = initialKind(spec.initial);
+  const value = JSON.stringify(spec.initial);
+  if (spec.type === 'actor_set') {
+    return `actor_set 变量不能声明初始值（initial: ${value}）`;
+  }
+  if (kind !== spec.type) {
+    return `初始值 ${value} 是 ${kind}，与类型 ${spec.type} 不符`;
+  }
+  return null;
+}
+
 export function KeyInput({
   value,
   onCommit,
@@ -233,7 +265,10 @@ export function VariablesEditor({
             </dt>
             <dd>
               {VAR_TYPE_LABELS[spec.type]}
-              {spec.initial !== undefined && ` · 初始 ${displayValue(spec)}`}
+              {spec.initial !== undefined &&
+                ` · 初始 ${displayValue(spec)}${
+                  initialMismatch(spec) ? '（与类型不符，发布会被拒绝）' : ''
+                }`}
               {spec.reset_on_retry === true &&
                 (taskScope
                   ? ' · 重试时重置'
@@ -306,16 +341,41 @@ export function VariablesEditor({
                 )
               }
             />
-            <InitialField
-              spec={spec}
-              readOnly={false}
-              onChange={(initial) =>
-                onChange(
-                  { ...vars, [key]: { ...spec, initial } },
-                  { label: `修改变量 ${key} 初始值` },
-                )
-              }
-            />
+            {/* An `initial` the controls cannot represent is a draft the API/CLI can write:
+                `actor_set` with any `initial`, or a value of another JSON type. Publish refuses
+                both (`initial_variable_type`), so the row has to show the value it carries and
+                offer a way out; the ordinary control would display it as if it were a valid
+                value of the declared type, and `actor_set` had no control at all. */}
+            {initialMismatch(spec) ? (
+              <label
+                className="checkbox"
+                title={`${initialMismatch(spec)}；发布校验会以 initial_variable_type 拒绝它，取消勾选即可清除。`}
+              >
+                <input
+                  type="checkbox"
+                  checked
+                  aria-label={`${key} 清除与类型不符的初始值`}
+                  onChange={() =>
+                    onChange(
+                      { ...vars, [key]: { ...spec, initial: undefined } },
+                      { label: `清除变量 ${key} 的初始值` },
+                    )
+                  }
+                />
+                清除初始值 {displayValue(spec)}（与类型不符）
+              </label>
+            ) : (
+              <InitialField
+                spec={spec}
+                readOnly={false}
+                onChange={(initial) =>
+                  onChange(
+                    { ...vars, [key]: { ...spec, initial } },
+                    { label: `修改变量 ${key} 初始值` },
+                  )
+                }
+              />
+            )}
             {taskScope ? (
               <label
                 className="checkbox"
