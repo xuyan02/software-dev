@@ -240,18 +240,12 @@ pub fn clone_from(
         bail!("{} already exists", path.join(ARCHE_DIR).display());
     };
     created.claimed(&path);
-    // Same window as a fetch: the trees are copied before the refs and the
-    // index/worktree that make the records reachable are published. The ref lock is
-    // taken before the record guard, which is the order `fetch` uses on both of its
-    // transports; the other order let a clone and an `arche fetch` in the same
-    // directory wait for each other forever.
-    let held = repo.lock_remote_refs()?;
-    let records = repo.write_guard()?;
-    // The record trees are copied, and the remote's packs are published in this
-    // repository's own format rather than copied: see [`copy_record_trees`]. Each record
-    // is taken through `Repository::adopt_record`, which records this operation's change
-    // the way a network arrival does, so the guard held above covers one recorded change.
-    copy_record_trees(&remote, &repo)?;
+    // Same window as a fetch, and the same owner: a same-host clone is a same-host
+    // transfer ([`LocalCopy`]), which takes the ref lock before the record guard and holds
+    // both across the copy - the order `fetch` uses on both of its transports; the other
+    // order let a clone and an `arche fetch` in the same directory wait for each other
+    // forever.
+    let copy = LocalCopy::reading(&repo, remote)?;
     // Every branch of the remote repository, written by the one rule both clone branches
     // use ([`point_clone_refs`]): `copy_tree` carried every record tree, so a branch left
     // out here is one this repository has the commits of but does not name - no
@@ -262,13 +256,13 @@ pub fn clone_from(
     // decides what may be pointed at it is the one `point_at_listing` states: a branch is
     // pointed at only when its commit record is here. The ref lock ([`lock_remote_refs`])
     // is already held, so the helper does not take it again.
-    let branches = remote.branch_refs()?;
+    let branches = copy.remote().branch_refs()?;
     // The branch this clone was asked for is read before the copy, so its tip is the one
     // the listing above may have moved past since: it is what the caller asked for.
     point_clone_refs(&repo, &branches, &branch, remote_head, true)?;
-    drop(records);
-    drop(held);
-    repo.import_comments(&remote.export_comments()?, true)?;
+    // The comments are merged after the locks are back, in the read direction
+    // ([`LocalCopy::finish_reading`]).
+    copy.finish_reading(&repo)?;
     if branch != DEFAULT_BRANCH {
         repo.set_head(&branch)?;
     }
@@ -284,7 +278,7 @@ pub fn clone_from(
 }
 
 use crate::fetch::complete_every_branch;
-use crate::local::copy_record_trees;
+use crate::local::LocalCopy;
 use crate::local::repack_quiet;
 use crate::progress::Progress;
 use crate::transport::http::http_fetch;

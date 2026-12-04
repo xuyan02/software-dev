@@ -57,7 +57,7 @@ pub(crate) struct FetchTransfer {
     /// it after the walk, and the tip it named for each.
     ///
     /// What a caller reads as the remote is those tips, so this is what the refs on disk
-    /// are judged against ([`refs_not_at_the_remote`]): a branch this listing names whose
+    /// are judged against ([`not_at_the_remote`]): a branch this listing names whose
     /// `refs/remotes/origin/<branch>` is not at that tip was not carried by this client
     /// yet - it moved under the walk ([`FetchTransfer::stale`]), or the transfer was
     /// taken for another branch and skipped it, or another client created it while a
@@ -79,12 +79,18 @@ pub(crate) struct FetchTransfer {
 ///
 /// The listing is the whole remote, never a slice of it: a filtered listing passed
 /// here would turn every branch it left out into "the remote deleted this".
+///
+/// What is compared is names, not tips: this asks which refs exist and the listing says
+/// which branches exist, so neither side reads a ref's content
+/// ([`arche_core::protocol::ref_names_under`]). Reading every remote-tracking ref to answer
+/// it made one directory of B branches cost B file reads per transfer that read a listing,
+/// which a repair pass - one transfer per branch the remote names - paid per branch.
 pub(crate) fn prune_remote_refs<'a>(
     repo: &Repository,
     listed: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
     let listed: HashSet<&str> = listed.into_iter().collect();
-    for (branch, _) in repo.remote_branches()? {
+    for branch in arche_core::protocol::ref_names_under(repo.dir(), "refs/remotes/origin")? {
         if listed.contains(branch.as_str()) {
             continue;
         }
@@ -401,13 +407,21 @@ pub(crate) fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> 
 /// [`fetch`] and [`clone_from`]).
 ///
 /// The judgement is the ref listing the last transfer read against the refs on disk
-/// ([`refs_not_at_the_remote`]), taken again after every transfer: the branches that
+/// ([`not_at_the_remote`]), taken again after every transfer: the branches that
 /// moved under a walk, the ones a transfer taken for another branch skipped, and the
 /// ones another client created while these repairs ran are all in that listing, and all
 /// of them are either pointed or named in the error. A work list of the branches a
 /// transfer left is not enough for the last two: a repair taken for one branch leaves
 /// the branches the remote gained outside the transfer's `scope`, which is neither
 /// pointed nor reported.
+///
+/// What is compared is kept in memory. The refs are read once, at the start of the pass,
+/// and from then on the pass updates that map with what its own transfers pointed - a
+/// transfer taken for `branch` points `branch`'s ref or names it in `stale`, and no other
+/// ref. Reading the whole `refs/remotes/origin` directory again after every transfer made
+/// one `fetch` of a repository with B branches read B refs B times, once per branch the
+/// repair pass had to take a transfer for; that is what made a fetch whose remote reclaimed
+/// one name cost a repository-scale walk per branch.
 ///
 /// A remote without a branch-scoped listing answers every request with the listing of
 /// every record, so one walk there answers for every branch at once: it is taken again
@@ -472,8 +486,12 @@ fn complete_refs(
     let budget = handed + MAX_COMPLETION_GROWTH;
     // How many transfers this pass has taken, all branches together.
     let mut transfers = 0;
+    // What `refs/remotes/origin/*` hold, read once for the whole pass: the pass changes
+    // exactly the refs its own transfers point, and it knows which those are
+    // ([`not_at_the_remote`] is judged against this map rather than the directory).
+    let mut here: HashMap<String, CommitHash> = repo.remote_branches()?.into_iter().collect();
     loop {
-        let pending = refs_not_at_the_remote(repo, &listing, &left, only)?;
+        let pending = not_at_the_remote(&listing, &here, &left, only);
         if pending.is_empty() {
             return Ok(());
         }
@@ -502,7 +520,25 @@ fn complete_refs(
         // per branch and per walk, so what the remote's branch set costs is one transfer
         // per branch it names, never the failure of a transfer that completed its own.
         listing = transfer.refs;
-        let now = refs_not_at_the_remote(repo, &listing, &transfer.stale, only)?;
+        // What this transfer did to the branch it was taken for, in the map: a transfer
+        // taken for one branch points that branch's ref, or names it in `stale` - it is the
+        // only ref it was asked for, so every other entry of the map is still what the
+        // directories said at the start of the pass, and every other branch of the listing
+        // is judged by `stale` and by the listing itself.
+        match (
+            listing.iter().find(|(name, _)| *name == branch),
+            transfer.stale.contains(&branch),
+        ) {
+            (Some((_, tip)), false) => {
+                here.insert(branch.clone(), *tip);
+            }
+            // A branch the transfer could not point is one whose ref this pass may not
+            // claim to have: it is taken again or reported, and the map says so.
+            _ => {
+                here.remove(&branch);
+            }
+        }
+        let now = not_at_the_remote(&listing, &here, &transfer.stale, only);
         if now.is_empty() {
             // The transfer that spent the last of a budget is the one that completed the
             // refs: what the budget counts is the work taken, not the work needed.
@@ -524,24 +560,22 @@ fn complete_refs(
 /// read the listing could not point - a branch whose commit went missing under the walk
 /// keeps its old ref even when that ref already names the remote's tip - and `only`
 /// narrows the answer to the branch one caller reads.
-fn refs_not_at_the_remote(
-    repo: &Repository,
+fn not_at_the_remote(
     listing: &[(String, CommitHash)],
+    here: &HashMap<String, CommitHash>,
     left: &[String],
     only: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     let mut pending = Vec::new();
     for (branch, hash) in listing {
         if only.is_some_and(|only| only != branch) {
             continue;
         }
-        if repo.ref_hash(&format!("refs/remotes/origin/{branch}"))? != Some(*hash)
-            || left.iter().any(|left| left == branch)
-        {
+        if here.get(branch) != Some(hash) || left.contains(branch) {
             pending.push(branch.clone());
         }
     }
-    Ok(pending)
+    pending
 }
 
 /// The answer a caller gets when the remote names a branch and no transfer it took could
@@ -632,23 +666,12 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
     } else if is_ssh(remote_url) {
         ssh_fetch(repo, remote_url, branch)?
     } else {
-        let remote = Repository::open(remote_url)?;
-        // One lock order for every transport: the remote-refs lock is taken first and
-        // the record guard second, which is the order the network path uses
-        // (`refs_under_lock` -> `publish_and_point_at`). Taking the guard first here
-        // made a local transfer and a network transfer on the same repository wait for
-        // each other forever - neither lock has a timeout.
-        let held = repo.lock_remote_refs()?;
-        // The fetched records are written into this repository tree by tree and
-        // the refs that make them reachable move after the last one, so a
-        // concurrent collection pass has to wait: see `Repository::write_guard`.
-        let records = repo.write_guard()?;
-        // The record trees are copied, and a pack is published in this repository's own
-        // format rather than copied: see [`copy_record_trees`]. Each record is taken
-        // through `Repository::adopt_record`, which records this operation's change the
-        // way a network arrival does, so a listing computed before this transfer does not
-        // stay the answer for it.
-        copy_record_trees(&remote, repo)?;
+        // A local remote is a same-host transfer, and what that is - the other end
+        // opened, the two locks taken in the one order every transport takes them in, the
+        // record trees copied rather than copied byte for byte - has one owner
+        // ([`LocalCopy`]); this direction only decides which refs it then points.
+        let copy = LocalCopy::reading(repo, Repository::open(remote_url)?)?;
+        let remote = copy.remote();
         // A local remote is copied tree by tree, so every branch it names has all of
         // its records here either way - also the branch a caller asked for with
         // `branch`: what a checkout of any branch starts from is the ref, so the refs of
@@ -674,20 +697,17 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
         // it again or reports it.
         let listing = remote.branch_refs()?;
         let stale = point_at_listing(repo, &listing, &listing, None, true)?;
-        // Given back in the reverse order they were taken in, so the order every other
-        // path takes them in is the only one in force.
-        drop(records);
-        drop(held);
-        // One merge rule for every transport: a comment both sides have keeps the
-        // state written last, so a local resolve/clear that has not been pushed yet
-        // is not reverted by the fetch, and a resolution another workspace wrote is
-        // carried in here (`Repository::import_comments`).
-        repo.import_comments(&remote.export_comments()?, true)?;
+        // A local transfer carries the remote's source URL like a network one: an answer
+        // that depends on the transport makes the same repository disagree with itself
+        // depending on how it was reached.
+        let source = remote.source_url().map(str::to_owned);
+        // One merge rule for every transport, and the locks the copy ran under are given
+        // back before the comments are merged: a comment both sides have keeps the state
+        // written last, so a local resolve/clear that has not been pushed yet is not
+        // reverted by the fetch ([`Repository::import_comments`]).
+        copy.finish_reading(repo)?;
         FetchTransfer {
-            // A local transfer carries the remote's source URL like a network one: an
-            // answer that depends on the transport makes the same repository disagree
-            // with itself depending on how it was reached.
-            source: remote.source_url().map(str::to_owned),
+            source,
             downloaded: true,
             stale,
             scoped: false,
@@ -1219,7 +1239,7 @@ fn refs_under_lock(
     })
 }
 
-use crate::local::copy_record_trees;
+use crate::local::LocalCopy;
 use crate::local::repack_quiet;
 use crate::progress::Progress;
 use crate::transport::Failure;

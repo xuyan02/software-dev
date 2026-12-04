@@ -19,7 +19,10 @@
 //!   asked for, and what the remote answered;
 //! - `pull`: the three answers a pull gives on top of a fetch;
 //! - `clone`: a new repository claimed, filled, and given up whole if anything fails;
-//! - `local`: what a transfer does to a local repository (copy trees, repack);
+//! - `local`: what a transfer does to a local repository (copy trees, repack), and the one
+//!   owner of a same-host transfer (`local::LocalCopy`) - `clone`, `fetch` and `push` whose
+//!   remote is a path on this machine share its lock order and its copy instead of writing
+//!   one each;
 //! - `progress`: what a transfer reports while it runs.
 //!
 //! The public surface is small on purpose: [`clone_from`], [`fetch`], [`pull`],

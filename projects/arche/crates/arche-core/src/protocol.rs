@@ -359,6 +359,47 @@ pub fn refs_under(base: &Path, relative: &str) -> Result<Vec<(String, CommitHash
     Ok(refs)
 }
 
+/// The names of the refs under `base/relative`, without reading what they point at.
+///
+/// A caller that only has to know which refs exist - a transfer pruning the
+/// remote-tracking refs of branches the remote no longer names - does not need one file read
+/// per ref: the directory entries are the answer. [`refs_under`] reads every ref because a
+/// caller of it judges tips; this is the same walk with that step left out, so the two
+/// cannot disagree about which names a ref tree has.
+pub fn ref_names_under(base: &Path, relative: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let root = base.join(relative);
+    if !root.is_dir() {
+        return Ok(names);
+    }
+    collect_ref_names(&root, &root, &mut names)?;
+    names.sort();
+    Ok(names)
+}
+
+fn collect_ref_names(root: &Path, dir: &Path, names: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if kind.is_dir() {
+            collect_ref_names(root, &path, names)?;
+            continue;
+        }
+        names.push(
+            path.strip_prefix(root)
+                .context("ref path is outside refs root")?
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
+    }
+    Ok(())
+}
+
 fn collect_refs(root: &Path, dir: &Path, refs: &mut Vec<(String, CommitHash)>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;

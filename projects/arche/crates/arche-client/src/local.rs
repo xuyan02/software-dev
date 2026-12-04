@@ -1,12 +1,123 @@
 //! What a transfer does to a local repository: copy its record trees, publish the packs
 //! of the other end in this one's format, and pack what arrived again.
+//!
+//! It is also the one owner of a *same-host* transfer ([`LocalCopy`]): a `clone`, a `fetch`
+//! and a `push` whose remote is a path on this machine carry the records without a
+//! transport, and what they share - the lock order, the copy that takes each record the way
+//! a transport takes it, and which side of the transfer the maintenance lock belongs to -
+//! is here rather than written once per entry point. The entry points keep what is theirs:
+//! which refs their direction points, and which way the comments are merged.
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::PackKind;
+use arche_core::repo::WriteGuard;
+use arche_core::util::FileLock;
 use arche_core::{Hash32, Repository};
+
+/// One same-host transfer: the other end opened, its records moved into this repository
+/// (or this one's into it), and the locks that make that one step held until the refs that
+/// name them have moved.
+///
+/// The lock order is the one every transport takes them in: the remote-refs lock of the
+/// repository the copy is for is taken first and its record guard second. Taking them the
+/// other way round made a local transfer and a network transfer on the same repository wait
+/// for each other forever - neither lock has a timeout.
+///
+/// The copy is [`copy_record_trees`], which takes every record through
+/// `Repository::adopt_record` rather than copying bytes; the guard held here is what makes
+/// all of them one recorded change, so a listing computed before the transfer does not stay
+/// the answer for it.
+pub(crate) struct LocalCopy {
+    /// The other end, opened on the path the repository's remote names.
+    remote: Repository,
+    /// The shared side of the maintenance lock of the repository the records were copied
+    /// into, held from before the copy until the refs that make them reachable have moved:
+    /// a collection pass must not run with the records in place and the refs pointing
+    /// elsewhere.
+    _records: WriteGuard,
+    /// The remote-refs lock, for the read direction: it covers "read the other end's branch
+    /// set, then point and prune from it", so a transfer cannot write back a listing another
+    /// transfer has since moved.
+    _remotes: Option<FileLock>,
+}
+
+impl LocalCopy {
+    /// The read direction: everything `remote` holds, copied into `repo`.
+    ///
+    /// The remote-refs lock is taken before the copy, so the refs the caller points from the
+    /// other end's branch set are chosen from a listing no other transfer can move in
+    /// between.
+    pub(crate) fn reading(repo: &Repository, remote: Repository) -> Result<Self> {
+        let remotes = repo.lock_remote_refs()?;
+        let records = repo.write_guard()?;
+        copy_record_trees(&remote, repo)?;
+        Ok(Self {
+            remote,
+            _records: records,
+            _remotes: Some(remotes),
+        })
+    }
+
+    /// The write direction: everything `repo` holds, copied into `remote`.
+    ///
+    /// The guard is the other end's, because the other end is what the records arrive in;
+    /// the ref a push moves is written through [`Repository::update_ref_checked`], which
+    /// takes the locks of that side itself.
+    pub(crate) fn writing(repo: &Repository, remote: Repository) -> Result<Self> {
+        let records = remote.write_guard()?;
+        copy_record_trees(repo, &remote)?;
+        Ok(Self {
+            remote,
+            _records: records,
+            _remotes: None,
+        })
+    }
+
+    /// The other end, for the refs this direction points and for the URL it carries.
+    pub(crate) fn remote(&self) -> &Repository {
+        &self.remote
+    }
+
+    /// Give the locks back, after merging the other end's comments into `repo`: a comment
+    /// both ends have keeps the state written last, so a local `resolve` or `clear` this
+    /// workspace has not pushed yet is not reverted by the fetch.
+    ///
+    /// The other end is returned so a caller that still has work on it - a push repacks what
+    /// the other end just took - can finish that after the locks are back.
+    pub(crate) fn finish_reading(self, repo: &Repository) -> Result<Repository> {
+        let Self {
+            remote,
+            _records,
+            _remotes,
+        } = self;
+        // Given back in the reverse order they were taken in, so the order every other path
+        // takes them in is the only one in force.
+        drop(_records);
+        drop(_remotes);
+        repo.import_comments(&remote.export_comments()?, true)?;
+        Ok(remote)
+    }
+
+    /// Give the locks back, after the write direction's comment exchange: the other end
+    /// merges this repository's store into its own and this one installs the answer (the ids
+    /// in it are the other end's), so a comment written here while the push was in flight is
+    /// not lost.
+    pub(crate) fn finish_writing(self, repo: &Repository) -> Result<Repository> {
+        let Self {
+            remote,
+            _records,
+            _remotes,
+        } = self;
+        drop(_records);
+        drop(_remotes);
+        let merged = remote.import_comments(&repo.export_comments()?, false)?;
+        repo.import_comments(&merged, true)?;
+        Ok(remote)
+    }
+}
 
 /// Put the records a transfer moved into packs, and say so if that fails.
 ///

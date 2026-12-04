@@ -19,18 +19,13 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
     } else if is_ssh(remote_url) {
         ssh_push(repo, remote_url, force)?;
     } else {
-        let remote = Repository::open(remote_url)?;
-        // The record trees land one after another and the ref that makes them
-        // reachable moves last, so a collection pass on the remote must not run
-        // until the whole push is done: see `Repository::write_guard`.
-        let _records = remote.write_guard()?;
-        // The record trees are copied, and a pack is published in the remote's own format
-        // rather than copied: see [`copy_record_trees`]. Every record is taken through
-        // `Repository::adopt_record`, which records this operation's change the way a
-        // network transfer's arrival does - the guard is held across the copy, so all of
-        // them land in one recorded change and no listing computed before the push stays
-        // the answer for the remote.
-        copy_record_trees(repo, &remote)?;
+        // A same-host push is a same-host transfer in the write direction: the other end
+        // opened, its record guard held across the copy, each record taken the way a
+        // network transfer's arrival is - one owner for that is [`LocalCopy`]. What this
+        // direction then does is its own: move the branch's ref, record the tip it left,
+        // and merge the comments the other way round.
+        let copy = LocalCopy::writing(repo, Repository::open(remote_url)?)?;
+        let remote = copy.remote();
         let branch = repo.current_branch()?;
         let name = format!("refs/heads/{branch}");
         let head = repo.head_commit()?;
@@ -42,12 +37,10 @@ pub fn push(repo: &Repository, force: bool) -> Result<()> {
         // because a push that landed its branch and then failed would otherwise leave
         // a stale value no retry can satisfy ([`record_pushed_refs`]).
         record_pushed_branch(repo, &branch, head)?;
-        // The answer is the remote's store after the merge, and the ids in it are
-        // the ones the remote assigned. It is merged rather than installed: a comment
-        // added, or a `resolve`/`clear` written, here while the push was in flight is
-        // not in that answer and has to survive (see `Repository::import_comments`).
-        let merged = remote.import_comments(&repo.export_comments()?, false)?;
-        repo.import_comments(&merged, true)?;
+        // The answer is the other end's store after the merge, and the ids in it are
+        // the ones it assigned ([`LocalCopy::finish_writing`]); the other end is packed
+        // after that, because what it took is loose until it is.
+        let remote = copy.finish_writing(repo)?;
         repack_quiet(&remote, "local push");
     }
     progress.set_phase("push (repack)");
@@ -228,7 +221,7 @@ fn record_pushed_branch_locked(repo: &Repository, branch: &str, tip: CommitHash)
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
 }
 
-use crate::local::copy_record_trees;
+use crate::local::LocalCopy;
 use crate::local::repack_quiet;
 use crate::transport::http::http_push;
 use crate::transport::is_http;
