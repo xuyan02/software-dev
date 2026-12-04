@@ -12,6 +12,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const ARTIFACT_DIR: &str = "/tmp/foundry-artifacts";
+/// How much of one artifact's log is kept between runs.
+///
+/// The log is appended to on every start and read only from its tail, and the
+/// capsule's `/tmp` is a host directory without a quota, so an artifact that has
+/// been restarted a few dozen times would otherwise grow until the disk it shares
+/// with the project workspace is full. Kept in step with what `artifact_logs`
+/// reads: the file can grow past this only by what one run writes after a start.
+const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct ArtifactStartTool {
     shell: Arc<dyn Shell>,
@@ -67,11 +75,12 @@ impl Tool for ArtifactStartTool {
         // caller was told "started". The log is appended to as well, so the previous run's
         // failure stays readable.
         let script = format!(
-            "mkdir -p {dir}; if [ -f {dir}/{name}.pid ]; then old=$(cat {dir}/{name}.pid 2>/dev/null || true); if [ -n \"$old\" ] && kill -0 \"$old\" 2>/dev/null; then echo \"artifact {name} is already running pid=$old; run artifact_stop before starting it again\"; exit 1; fi; fi; echo \"--- start $(date -u +%FT%TZ) ---\" >> {dir}/{name}.log; cd {cwd} || {{ echo \"artifact directory {cwd} is not there\"; exit 1; }}; nohup setsid sh -c {command} >> {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
+            "mkdir -p {dir}; if [ -f {dir}/{name}.pid ]; then old=$(cat {dir}/{name}.pid 2>/dev/null || true); if [ -n \"$old\" ] && kill -0 \"$old\" 2>/dev/null; then echo \"artifact {name} is already running pid=$old; run artifact_stop before starting it again\"; exit 1; fi; fi; if [ -f {dir}/{name}.log ] && [ \"$(wc -c < {dir}/{name}.log)\" -gt {max_log} ]; then tail -c {max_log} {dir}/{name}.log > {dir}/{name}.log.tmp && mv {dir}/{name}.log.tmp {dir}/{name}.log; fi; echo \"--- start $(date -u +%FT%TZ) ---\" >> {dir}/{name}.log; cd {cwd} || {{ echo \"artifact directory {cwd} is not there\"; exit 1; }}; nohup setsid sh -c {command} >> {dir}/{name}.log 2>&1 & pid=$!; echo \"$pid\" > {dir}/{name}.pid; sleep 0.3; if kill -0 \"$pid\" 2>/dev/null; then echo \"started pid=$pid log={dir}/{name}.log\"; else echo \"artifact failed to start\"; tail -n 100 {dir}/{name}.log 2>/dev/null || true; exit 1; fi",
             dir = ARTIFACT_DIR,
             cwd = quote(&cwd),
             command = quote(command),
             name = name,
+            max_log = MAX_LOG_BYTES,
         );
         let output = self
             .shell
