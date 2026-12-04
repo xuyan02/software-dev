@@ -17,8 +17,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// How long the cleanup waits for the project's agent processes to exit.
+const WAIT_FOR_AGENTS: Duration = Duration::from_secs(5);
 
 pub struct ProjectPurger {
     projects: Arc<dyn ProjectUseCases>,
@@ -117,6 +120,7 @@ impl ProjectPurger {
     }
 }
 
+#[derive(Clone)]
 struct PurgeCleanup {
     store: Arc<PostgresStore>,
     design_root: PathBuf,
@@ -132,6 +136,22 @@ struct PurgeCleanup {
 impl PurgeCleanup {
     async fn run(self) {
         self.wait_for_agents().await;
+        // Everything that removes files or runs a child process happens on a blocking thread.
+        // This task is spawned from an async request handler, and removing a project is minutes
+        // of `remove_dir_all` over its Arche repository, its gateway repository, its source cache
+        // and every agent's `/home`, plus two `podman` calls - all of it on the worker that also
+        // serves HTTP and runs the scheduler.
+        let sweep = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || sweep.remove_files()).await {
+            tracing::warn!(project_id = %self.project_id, %error, "project cleanup did not finish");
+        }
+        for definition in &self.definitions {
+            self.remove_agent_account(definition).await;
+        }
+    }
+
+    /// The filesystem and child-process half of the cleanup.
+    fn remove_files(&self) {
         self.remove_arche();
         self.remove_git_gateway();
         self.remove_source_cache();
@@ -139,21 +159,33 @@ impl PurgeCleanup {
             self.remove_workspace(definition);
             self.remove_log(definition);
             self.remove_capsules(definition.id);
-            self.remove_agent_account(definition).await;
         }
     }
 
+    /// Wait for every agent process of the project to be gone.
+    ///
+    /// One deadline for the whole set, checked in one pass: waiting for each pid in turn gave
+    /// the last agent another 5 s of its own after every earlier one had already exited, so a
+    /// ten-agent project could park the cleanup for 50 s even when all of them stopped at once.
     async fn wait_for_agents(&self) {
-        for (id, pid) in &self.pids {
-            for _ in 0..50 {
-                if !process_alive(*pid) {
-                    break;
+        let deadline = Instant::now() + WAIT_FOR_AGENTS;
+        loop {
+            let alive: Vec<(&Uuid, i32)> = self
+                .pids
+                .iter()
+                .filter(|(_, pid)| process_alive(**pid))
+                .map(|(id, pid)| (id, *pid))
+                .collect();
+            if alive.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                for (id, pid) in alive {
+                    tracing::warn!(agent_id = %id, pid, "agent did not stop during project cleanup");
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                return;
             }
-            if process_alive(*pid) {
-                tracing::warn!(agent_id = %id, pid, "agent did not stop during project cleanup");
-            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
