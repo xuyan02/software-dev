@@ -265,11 +265,21 @@ impl GitMergeRequestRepository for InMemoryStore {
                 thread.id
             )));
         }
+        // The first comment is stored under the same `git_review_comments` lock, and its id is
+        // that table's primary key in Postgres (`0072_git_merge_requests.sql`): a second write
+        // of an id that is already stored is refused as `Duplicate` there (SQLSTATE 23505,
+        // mapped by `map_write_error`), not silently replaced. Both locks are taken before
+        // either row goes in, so a refused comment leaves no thread behind; the order stays
+        // `git_review_threads` -> `git_review_comments`.
+        let mut comments = self.git_review_comments.write().expect("lock poisoned");
+        if comments.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git review comment {}",
+                comment.id
+            )));
+        }
         threads.insert(thread.id, thread.clone());
-        self.git_review_comments
-            .write()
-            .expect("lock poisoned")
-            .insert(comment.id, comment.clone());
+        comments.insert(comment.id, comment.clone());
         Ok(())
     }
 
@@ -293,6 +303,17 @@ impl GitMergeRequestRepository for InMemoryStore {
         });
         if !belongs {
             return Ok(false);
+        }
+        // `git_review_comments.id` is the table's primary key, so the Postgres adapter's write
+        // of an id that is already stored fails with SQLSTATE 23505 and comes back as
+        // `Duplicate`. A `HashMap::insert` replaced the stored comment instead - body, author
+        // and audit columns of the first write - and reported `Ok(true)`, so a replayed or
+        // retried comment silently rewrote the review history.
+        if comments.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git review comment {}",
+                comment.id
+            )));
         }
         comments.insert(comment.id, comment.clone());
         Ok(true)
@@ -384,10 +405,19 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !requests.contains_key(&check.merge_request_id) {
             return Err(RepoError::NotFound);
         }
-        self.git_merge_request_checks
+        // `git_merge_request_checks.id` is the table's primary key as well, so the same
+        // `Duplicate` the Postgres adapter answers for a replayed check id.
+        let mut checks = self
+            .git_merge_request_checks
             .write()
-            .expect("lock poisoned")
-            .insert(check.id, check.clone());
+            .expect("lock poisoned");
+        if checks.contains_key(&check.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git merge request check {}",
+                check.id
+            )));
+        }
+        checks.insert(check.id, check.clone());
         Ok(())
     }
 
@@ -651,5 +681,71 @@ mod tests {
                     .expect("the reply is stored")
             );
         }
+    }
+
+    /// `git_review_comments.id` is a primary key in Postgres, so a second write of the same id
+    /// is `Duplicate` there (SQLSTATE 23505, `map_write_error`), not a replacement.
+    ///
+    /// Both in-memory writes used `HashMap::insert`: `add_comment` returned `Ok(true)` and
+    /// `insert_thread` `Ok(())`, so a replayed or retried delivery rewrote the stored comment -
+    /// body, author and audit columns - of a review thread that was already there, and the
+    /// caller saw no error.
+    #[tokio::test]
+    async fn a_replayed_review_comment_id_is_refused() {
+        let (store, request, first_thread) = store_with_thread().await;
+        let first = store
+            .git_review_comments
+            .read()
+            .unwrap()
+            .values()
+            .find(|comment| comment.thread_id == first_thread.id)
+            .cloned()
+            .expect("the first comment of the thread is stored");
+
+        let mut replayed = first.clone();
+        replayed.body = "Replayed body.".to_string();
+        replayed.author_id = Uuid::now_v7();
+        assert!(
+            matches!(
+                store.add_comment(&replayed).await,
+                Err(RepoError::Duplicate(_))
+            ),
+            "a replayed comment id was accepted"
+        );
+
+        // The first comment of a new thread is checked under the same lock: the refused call
+        // leaves neither the comment nor the thread it named in the store.
+        let other = thread(&request, Uuid::now_v7());
+        let mut duplicate = comment(&other, Uuid::now_v7(), "Another body.");
+        duplicate.id = first.id;
+        assert!(
+            matches!(
+                store.insert_thread(&other, &duplicate).await,
+                Err(RepoError::Duplicate(_))
+            ),
+            "a new thread reusing a stored comment id was accepted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&other.id),
+            "the refused thread was stored anyway"
+        );
+
+        let stored = store
+            .git_review_comments
+            .read()
+            .unwrap()
+            .get(&first.id)
+            .cloned()
+            .expect("the first comment is still stored");
+        assert_eq!(stored.body, first.body, "the stored body was replaced");
+        assert_eq!(
+            stored.author_id, first.author_id,
+            "the stored author was replaced"
+        );
+        assert_eq!(stored.created_at, first.created_at);
     }
 }
