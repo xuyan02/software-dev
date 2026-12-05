@@ -133,6 +133,8 @@ impl Node for LlmNode {
         let mut tool_rounds = 0usize;
 
         loop {
+            tracing::info!("llm {} messages", messages.len());
+            let started = std::time::Instant::now();
             let complete = model.complete(LlmRequest {
                 model: model_name.clone(),
                 params: params.clone(),
@@ -148,11 +150,11 @@ impl Node for LlmNode {
             }
             .map_err(|error| NodeError::Llm(error.to_string()))?;
 
-            tracing::debug!(
-                input_tokens = response.usage.input_tokens,
-                output_tokens = response.usage.output_tokens,
-                node = %self.def.name,
-                "llm response"
+            tracing::info!(
+                "llm {}ms {}in/{}out",
+                started.elapsed().as_millis(),
+                response.usage.input_tokens,
+                response.usage.output_tokens
             );
             ctx.add_usage(response.usage);
 

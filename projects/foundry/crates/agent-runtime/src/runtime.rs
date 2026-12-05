@@ -113,8 +113,13 @@ impl AgentRuntime {
         let model = Arc::clone(&self.model);
         let tools = Arc::clone(&self.tools);
         let handle = tokio::runtime::Handle::current();
+        // The graph runs on a blocking thread, where a thread-local span of the
+        // worker is not active. Enter it explicitly so the graph's LLM and tool
+        // events still reach the per-agent log.
+        let span = tracing::Span::current();
 
         tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
             let graph_tools = crate::graph_runtime::tools_for_graph(&tools);
             handle.block_on(crate::graph_runtime::run_graph(
                 &name,
