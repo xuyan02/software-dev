@@ -187,6 +187,25 @@ where
         .await
     }
 
+    pub async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError> {
+        self.ensure_default_trigger(
+            project_id,
+            DefaultTrigger {
+                workflow_id: "code_optimization",
+                name: "代码优化",
+                description: "定期对全仓进行 L1-L4 代码质量检查，并把问题上报为 Issue。",
+                schedule: "every:10080",
+                title_template: "代码优化",
+                description_template: "运行全仓 L1-L4 代码检查。",
+                legacy: &[],
+            },
+        )
+        .await
+    }
+
     /// Create the system default trigger for one workflow, or return the one the project already
     /// has.
     ///

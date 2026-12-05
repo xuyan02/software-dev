@@ -35,6 +35,12 @@ impl AgentAdminUseCases for MemoryAgentAdmin {
         Ok(Vec::new())
     }
 
+    async fn definition(&self, _actor: Actor, _id: Uuid) -> Result<AgentDefinition, ServiceError> {
+        Err(ServiceError::Forbidden(
+            "agent dispatch is not available in the memory adapter".to_string(),
+        ))
+    }
+
     async fn ready_tasks(
         &self,
         _actor: Actor,

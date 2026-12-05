@@ -1,6 +1,6 @@
 use super::tools::ToolRuntime;
-use super::typed_value::NodeError;
-use crate::llm::{LlmParams, ModelGateway, ToolRegistry};
+use super::typed_value::{NodeError, NodeId};
+use crate::llm::{LlmParams, ModelGateway, ToolContext, ToolRegistry, Usage};
 use crate::schema::{SchemaDef, SchemaId};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ pub struct Context {
     pub tools: Option<Rc<dyn ToolRuntime>>,
     pub task: Value,
     pub state: Value,
+    pub tool_context: ToolContext,
+    pub usage: Usage,
+    pub current_node: Option<NodeId>,
     pub max_steps: usize,
 }
 
@@ -29,6 +32,9 @@ impl Context {
             tools: None,
             task: Value::Null,
             state: Value::Object(Default::default()),
+            tool_context: ToolContext::default(),
+            usage: Usage::default(),
+            current_node: None,
             max_steps: 1000,
         }
     }
@@ -56,6 +62,27 @@ impl Context {
     pub fn with_tools(mut self, tools: Rc<dyn ToolRuntime>) -> Self {
         self.tools = Some(tools);
         self
+    }
+
+    pub fn with_tool_context(mut self, tool_context: ToolContext) -> Self {
+        self.tool_context = tool_context;
+        self
+    }
+
+    pub fn set_tool_context(&mut self, tool_context: ToolContext) {
+        self.tool_context = tool_context;
+    }
+
+    pub fn tool_context(&self) -> &ToolContext {
+        &self.tool_context
+    }
+
+    pub fn add_usage(&mut self, usage: Usage) {
+        self.usage.add(usage);
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.usage
     }
 
     pub fn validate(&self, schema: &str, value: &Value) -> Result<(), NodeError> {

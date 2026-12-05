@@ -1397,6 +1397,30 @@ async fn resolve_child_version(
     parent: &WorkflowId,
     child: &WorkflowId,
 ) -> Result<u32, RepoError> {
+    if foundry_domain::task::definition::files::contains(parent.as_str()) {
+        if let Some(child) = foundry_domain::task::definition::files::latest(child.as_str()) {
+            return Ok(child.version);
+        }
+        let version: Option<i32> = sqlx::query_scalar(
+            "select max(v.version) from workflow_versions v \
+             join workflow_definitions d on d.id = v.workflow_id \
+             where v.workflow_id = $1 and d.owner_account_id is null",
+        )
+        .bind(child.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(backend)?;
+        return version
+            .filter(|version| *version > 0)
+            .map(|version| version as u32)
+            .ok_or_else(|| {
+                RepoError::Backend(format!(
+                    "child workflow {} has no published version in the parent scope",
+                    child
+                ))
+            });
+    }
+
     let owner: Option<Option<Uuid>> =
         sqlx::query_scalar("select owner_account_id from workflow_definitions where id = $1")
             .bind(parent.as_str())

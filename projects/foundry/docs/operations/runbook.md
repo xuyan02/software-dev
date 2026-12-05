@@ -16,7 +16,7 @@ cargo run -p foundry-control-plane
 控制平面收到 Ctrl-C 或 SIGTERM 后会：
 
 1. 停止 HTTP 服务并等待在途请求；
-2. 对每个 `foundry-agentd` 发送 SIGTERM，并等待最多 5 秒；
+2. 对每个托管的 `foundry-agentd` 进程发送 SIGTERM（目前所有智能体共享一个进程），并等待最多 5 秒；
 3. 仍未退出的 agentd 用 SIGKILL 结束；
 4. 按 `foundry.agent_id` 标签清理 agent 和 service 胶囊；
 5. 正常 agentd 退出时也会通过 Drop 清理自己的胶囊。
@@ -232,6 +232,7 @@ editor_dir = "web/workflow-editor/dist"
 | `FOUNDRY_BOOTSTRAP_PASSWORD` | `bootstrap_password`（无默认） | 与初始账号配对的初始密码；账户表为空时必填，用于登录 `/setup`；不是管理员密码，账户表非空后忽略 |
 | `FOUNDRY_SESSION_TTL_HOURS` | `session_ttl_hours` = `168` | 登录会话有效期（小时），合法范围 `1..=87600`；越界在启动时以 `invalid session_ttl_hours` 失败 |
 | `FOUNDRY_EDITOR_DIR` | `editor_dir` = `web/workflow-editor/dist` | 流程编辑器构建产物；缺失时 `/workflows/editor/` 返回 503 |
+| `FOUNDRY_AGENT_DIR` | agentd 默认 `agents` | graph-lang 智能体图目录；按 `agents/<workflow>/<role>.graph` 加载 |
 | `FOUNDRY_SHELL_IMAGE` | `shell_image` = `localhost/foundry-shell:1` | agent 常驻 shell 镜像，用 `deploy/shell/install.sh` 构建 |
 | `FOUNDRY_DESKTOP_IMAGE` | `desktop_image` = `localhost/linux-capsule:1` | `test_capsule = desktop` 时使用的镜像 |
 | `FOUNDRY_ARCHE_ROOT` / `FOUNDRY_ARCHE_SSH_URL` | `arche_root` / `arche_ssh_url` | 设计空间仓库根目录与 agent 的 SSH 入口 |

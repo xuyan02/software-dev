@@ -1,5 +1,7 @@
 use super::registry::{GraphRegistry, RegistryError};
-use crate::def::{EdgeTarget, FnNodeDef, LibraryDef, LlmNodeDef, NodeDef, NodeDefKind};
+use crate::def::{
+    EdgeTarget, FnNodeDef, LibraryDef, LlmNodeDef, NodeDef, NodeDefKind, SystemPrompt,
+};
 use crate::runtime::{Edge, FnNode, Graph, LlmNode, Node, NodeId, Target};
 use crate::schema::{SchemaDef, SchemaId};
 use std::collections::{HashMap, HashSet};
@@ -56,6 +58,24 @@ pub struct GraphBuilder {
 impl GraphBuilder {
     pub fn new(registry: Arc<dyn GraphRegistry>) -> Self {
         Self { registry }
+    }
+
+    /// Read every file-backed system prompt into text, preserving declaration
+    /// order. Inline prompts stay as they are.
+    async fn resolve_system_prompts(
+        &self,
+        definition: &LlmNodeDef,
+    ) -> Result<Vec<String>, BuildError> {
+        let mut prompts = Vec::with_capacity(definition.system_prompts.len());
+
+        for prompt in &definition.system_prompts {
+            match prompt {
+                SystemPrompt::Inline(text) => prompts.push(text.clone()),
+                SystemPrompt::File(path) => prompts.push(self.registry.read_text(path).await?),
+            }
+        }
+
+        Ok(prompts)
     }
 
     pub async fn build(&self, graph_path: &Path) -> Result<Graph, BuildError> {
@@ -141,8 +161,9 @@ impl GraphBuilder {
                         })?
                         .clone();
 
+                    let system_prompts = self.resolve_system_prompts(&definition).await?;
                     Rc::new(
-                        LlmNode::new(definition)
+                        LlmNode::new(definition, system_prompts)
                             .map_err(|error| BuildError::Other(error.to_string()))?,
                     )
                 }
@@ -218,6 +239,7 @@ impl GraphBuilder {
         Ok(Graph {
             entry,
             exit_schema,
+            capsules: graph.capsules.clone(),
             nodes,
             edges,
             schemas: Rc::new(schemas),

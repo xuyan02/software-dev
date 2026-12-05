@@ -730,7 +730,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
- "graph-agent",
+ "graph-lang",
  "image",
  "reqwest",
  "serde",
@@ -753,7 +753,7 @@ dependencies = [
  "foundry-agent-runtime",
  "foundry-domain",
  "foundry-shared",
- "graph-agent",
+ "graph-lang",
  "libc",
  "linux-capsule",
  "serde_json",
@@ -777,6 +777,7 @@ dependencies = [
  "foundry-shared",
  "foundry-web",
  "http-body-util",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -864,6 +865,7 @@ name = "foundry-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "mlua",
  "serde",
  "serde_json",
  "sha2",
@@ -1019,20 +1021,6 @@ dependencies = [
  "r-efi",
  "rand_core 0.10.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "graph-agent"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]

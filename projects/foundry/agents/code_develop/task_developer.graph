@@ -1,0 +1,24 @@
+# code_develop:task_developer
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.code.developer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_developer.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.code.developer agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

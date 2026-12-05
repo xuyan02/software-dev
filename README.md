@@ -10,7 +10,7 @@
 
 - [foundry](projects/foundry/)：AI 原生的软件工程控制平面（MVP 纵向切片可运行；完整生命周期见 RFC 0008–0019）
 - [arche](projects/arche/)：设计空间仓库（对象、loose store/pack、分支与远端同步）
-- [graph-agent](projects/graph-agent/)：节点图与 LLM 工具循环
+- [graph-lang](projects/graph-lang/)：节点图描述语言、运行时与 LLM 工具循环
 - [data-core](projects/data-core/)、[template-core](projects/template-core/)：根 workspace 上的值与模板库
 - [code-reader-agent](projects/code-reader-agent/)：已归档的设计草案（能力由 Foundry 的 code summary 实现）
 

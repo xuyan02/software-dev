@@ -32,7 +32,6 @@ members = [
     # projects/; they are members so fmt/clippy/test cover them too.
     "projects/data-core",
     "projects/template-core",
-    "projects/graph-agent",
     "projects/graph-lang",
     "projects/arche/crates/arche",
     "projects/arche/crates/arche-core",
@@ -70,7 +69,6 @@ arche = { path = "projects/arche/crates/arche" }
 arche-core = { path = "projects/arche/crates/arche-core" }
 arche-client = { path = "projects/arche/crates/arche-client" }
 arche-server = { path = "projects/arche/crates/arche-server" }
-graph-agent = { path = "projects/graph-agent" }
 graph-lang = { path = "projects/graph-lang" }
 # `data-core` is a member and is consumed by `template-core` (also a member), so
 # it is listed here like every other shared crate: a member that names another

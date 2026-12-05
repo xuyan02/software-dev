@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub trait GraphRegistry: Send + Sync {
     async fn read_graph(&self, path: &Path) -> Result<GraphDef, RegistryError>;
     async fn read_library(&self, path: &Path) -> Result<LibraryDef, RegistryError>;
+    /// Read a text file referenced by a definition, such as a system prompt.
+    async fn read_text(&self, path: &Path) -> Result<String, RegistryError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,12 +66,22 @@ impl GraphRegistry for FileGraphRegistry {
             message: error.to_string(),
         })
     }
+
+    async fn read_text(&self, path: &Path) -> Result<String, RegistryError> {
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(|error| RegistryError::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })
+    }
 }
 
 #[derive(Default)]
 pub struct MemoryGraphRegistry {
     graphs: HashMap<PathBuf, GraphDef>,
     libraries: HashMap<PathBuf, LibraryDef>,
+    texts: HashMap<PathBuf, String>,
 }
 
 impl MemoryGraphRegistry {
@@ -84,6 +96,11 @@ impl MemoryGraphRegistry {
     pub fn insert_library(&mut self, path: PathBuf, definition: LibraryDef) {
         self.libraries.insert(path, definition);
     }
+
+    /// Register the content of a prompt file.
+    pub fn insert_text(&mut self, path: PathBuf, content: String) {
+        self.texts.insert(path, content);
+    }
 }
 
 #[async_trait]
@@ -97,6 +114,13 @@ impl GraphRegistry for MemoryGraphRegistry {
 
     async fn read_library(&self, path: &Path) -> Result<LibraryDef, RegistryError> {
         self.libraries
+            .get(path)
+            .cloned()
+            .ok_or_else(|| RegistryError::NotFound(path.to_path_buf()))
+    }
+
+    async fn read_text(&self, path: &Path) -> Result<String, RegistryError> {
+        self.texts
             .get(path)
             .cloned()
             .ok_or_else(|| RegistryError::NotFound(path.to_path_buf()))

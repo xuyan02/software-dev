@@ -169,6 +169,8 @@ fn review_stage(level: &Level, next: &str, reject_to: &str) -> WorkflowStage {
         ],
         events: Vec::new(),
         created: Vec::new(),
+        wait_for_children: None,
+        actions: Vec::new(),
         transitions: vec![
             TransitionSpec {
                 on: "decision == 'approved'".to_string(),

@@ -1,3 +1,4 @@
+use super::definition::dsl::parse_workflow;
 use super::definition::{
     DISABLED_WORKFLOWS, DefinitionWorkflow, WorkflowBody, builtin_workflows, is_disabled_workflow,
     validate,
@@ -3964,6 +3965,157 @@ fn daily_check_waits_for_a_failed_audit_to_be_disposed_of() {
     assert_eq!(
         synthesized.task.result.as_ref().map(TaskResult::as_str),
         Some("failed")
+    );
+}
+
+#[test]
+fn a_lua_workflow_moves_with_enter_and_runs_lua_actions() {
+    let source = r#"
+        workflow lua_flow {
+          initial work
+          role worker agent custom
+
+          var done: bool "Done"
+
+          stage work {
+            active worker
+
+            operation reject "Reject" "Start the work" by worker {
+              vars.done = true
+            }
+
+            action vars.done == true {
+              enter("finish")
+            }
+          }
+
+          stage finish {
+            active worker
+
+            operation complete "Complete" "Finish the task" by worker {
+              vars.result = "completed"
+              enter("ended")
+            }
+          }
+        }
+    "#;
+    let parsed = parse_workflow(source).expect("parse lua workflow");
+    let workflow = DefinitionWorkflow::new("lua_flow", parsed.body);
+    let worker = Uuid::now_v7();
+    let task = task("lua_flow", TaskState::Pending, None);
+    let task_id = task.id;
+    let state = aggregate(
+        task,
+        vec![actor(task_id, "worker", worker, true)],
+        vec![],
+        vec![],
+    );
+
+    let created = apply(&workflow, state, TaskEvent::Created, now()).expect("create task");
+    assert_eq!(created.task.stage.as_deref(), Some("work"));
+
+    let started = apply(
+        &workflow,
+        aggregate_of(created),
+        TaskEvent::Operation {
+            operation: OperationName::new("work:reject"),
+            actor_id: worker,
+        },
+        now(),
+    )
+    .expect("send reject");
+    assert_eq!(started.task.stage.as_deref(), Some("finish"));
+
+    let completed = apply(
+        &workflow,
+        aggregate_of(started),
+        TaskEvent::Operation {
+            operation: OperationName::new("finish:complete"),
+            actor_id: worker,
+        },
+        now(),
+    )
+    .expect("send complete");
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(
+        completed.task.result.as_ref().map(TaskResult::as_str),
+        Some("completed")
+    );
+}
+
+#[test]
+fn a_wait_stage_runs_after_its_children_finish() {
+    let source = r#"
+        workflow wait_flow {
+          initial dispatch
+          role coordinator agent custom
+
+          stage dispatch {
+            active coordinator
+
+            created {
+              set_state in_progress
+              create_child child_flow "Child work"
+            }
+
+            action true {
+              enter("waiting")
+            }
+          }
+
+          stage waiting {
+            wait_for_children {
+              if count_failed_children("child_flow") > 0 then
+                enter("failed")
+              else
+                vars.result = "completed"
+                enter("ended")
+              end
+            }
+          }
+
+          stage failed {
+            wait_for_children {
+              vars.result = "failed"
+              enter("ended")
+            }
+          }
+        }
+    "#;
+    let parsed = parse_workflow(source).expect("parse wait workflow");
+    let validation = validate(&parsed.body, &|_| true);
+    assert!(
+        validation.is_valid(),
+        "validation errors: {:?}",
+        validation.errors
+    );
+    let workflow = DefinitionWorkflow::new("wait_flow", parsed.body);
+    let coordinator = Uuid::now_v7();
+    let task = task("wait_flow", TaskState::Pending, None);
+    let task_id = task.id;
+    let state = aggregate(
+        task,
+        vec![actor(task_id, "coordinator", coordinator, true)],
+        vec![],
+        vec![],
+    );
+
+    let created = apply(&workflow, state, TaskEvent::Created, now()).expect("create");
+    assert_eq!(created.task.stage.as_deref(), Some("waiting"));
+    assert_eq!(created.children.len(), 1);
+    let child_id = created.children[0].task.id;
+
+    let (_, completed) = child_changed(
+        &workflow,
+        aggregate_of(created),
+        child_id,
+        "child_flow",
+        "completed",
+    );
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(
+        completed.task.result.as_ref().map(TaskResult::as_str),
+        Some("completed")
     );
 }
 

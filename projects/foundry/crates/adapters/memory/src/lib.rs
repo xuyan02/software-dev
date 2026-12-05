@@ -25,7 +25,9 @@ use uuid::Uuid;
 
 mod account;
 mod admin;
+mod code_comment;
 mod events;
+mod file_quality;
 mod git_merge_request;
 mod issue;
 mod merge_request;
@@ -72,6 +74,9 @@ pub struct InMemoryStore {
         RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestCheckDAO>>,
     pub(crate) git_merge_request_diffs:
         RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestDiffDAO>>,
+    pub(crate) code_comments: RwLock<HashMap<Uuid, foundry_domain::CodeCommentDAO>>,
+    pub(crate) code_comment_replies: RwLock<HashMap<Uuid, foundry_domain::CodeCommentReplyDAO>>,
+    pub(crate) file_quality_scores: RwLock<HashMap<(Uuid, String, u8), u8>>,
     pub(crate) triggers: RwLock<Vec<foundry_domain::Trigger>>,
     pub(crate) trigger_runs: RwLock<Vec<foundry_domain::TriggerRun>>,
     quality: RwLock<HashMap<Uuid, ProjectQuality>>,
@@ -113,6 +118,14 @@ impl InMemoryStore {
 
     pub fn account_count(&self) -> usize {
         self.accounts.read().expect("lock poisoned").len()
+    }
+
+    pub(crate) fn account_by_id(&self, id: Uuid) -> Option<Account> {
+        self.accounts
+            .read()
+            .expect("lock poisoned")
+            .get(&id)
+            .cloned()
     }
 
     pub fn project_count(&self) -> usize {

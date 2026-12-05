@@ -177,6 +177,15 @@ pub struct AppState {
     pub agents: Arc<dyn AgentAdminUseCases>,
     pub agent_logs: Arc<foundry_shared::AgentLogFiles>,
     pub workflows: Arc<dyn WorkflowUseCases>,
+    /// Exact workflow versions for agentd. Kept separate from the editing
+    /// surface so an agent can resolve the version its task pins.
+    pub workflow_catalog: Arc<dyn foundry_app::WorkflowCatalog>,
+    /// Read-only access to hosted Git repositories for the `code` tool.
+    pub code: Arc<crate::code::CodeAccess>,
+    /// Task-scoped code review comments.
+    pub code_comments: Arc<dyn foundry_app::CodeCommentUseCases>,
+    /// Per-file code quality scores used to rotate review candidates.
+    pub file_scores: Arc<dyn foundry_app::FileQualityScoreUseCases>,
     pub quality: Arc<dyn foundry_app::QualityUseCases>,
     pub task_links: Arc<dyn TaskLinkUseCases>,
     pub auth: Arc<dyn AuthUseCases>,
@@ -571,6 +580,76 @@ pub async fn dispatch_agents(
             .agents(account.actor(), query.project_id)
             .await?,
     ))
+}
+
+pub async fn dispatch_agent_definition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<foundry_domain::AgentDefinition>, ApiError> {
+    let account = auth::api_account(&state, &headers).await?;
+    Ok(Json(state.agents.definition(account.actor(), id).await?))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct WorkflowDefinitionQuery {
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+pub async fn dispatch_workflow_definition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<WorkflowDefinitionQuery>,
+) -> Result<Json<foundry_domain::WorkflowBody>, ApiError> {
+    let _account = auth::api_account(&state, &headers).await?;
+    let workflow_id = foundry_domain::WorkflowId::new(id);
+    let reference = match query.version {
+        Some(version) => foundry_domain::WorkflowVersionRef {
+            workflow_id,
+            version,
+        },
+        None => match state
+            .workflow_catalog
+            .latest_visible(None, &workflow_id)
+            .await
+            .map_err(foundry_app::ServiceError::Repository)?
+        {
+            foundry_app::WorkflowLookup::Published(reference) => reference,
+            foundry_app::WorkflowLookup::Unpublished(_) => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "workflow_unpublished",
+                    "workflow has no published version",
+                ));
+            }
+            foundry_app::WorkflowLookup::NotFound => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "workflow_not_found",
+                    "workflow not found",
+                ));
+            }
+        },
+    };
+    let workflow = state
+        .workflow_catalog
+        .pinned(&reference)
+        .await
+        .map_err(foundry_app::ServiceError::Repository)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "workflow_not_found",
+                "workflow version not found",
+            )
+        })?;
+    let body = workflow
+        .body()
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "workflow_not_found", "no body"))?;
+    Ok(Json(body))
 }
 
 pub async fn dispatch_ready_tasks(
@@ -2149,8 +2228,8 @@ pub async fn create_project(
 }
 
 async fn ensure_default_triggers(state: &AppState, project_id: Uuid) {
-    if let Err(error) = state.triggers.ensure_daily_check(project_id).await {
-        tracing::warn!(project_id = %project_id, %error, "cannot create default daily-check trigger");
+    if let Err(error) = state.triggers.ensure_code_optimization(project_id).await {
+        tracing::warn!(project_id = %project_id, %error, "cannot create default code-optimization trigger");
     }
 }
 
@@ -5315,4 +5394,679 @@ pub async fn merge_git_merge_request_form(
         project.id
     ))
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Code inspection and review comments (`code` tool)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeTreeQuery {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, alias = "ref")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CodeFileQuery {
+    pub path: String,
+    #[serde(default, alias = "ref")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeDiffQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeCommentsQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateCodeCommentRequest {
+    pub path: String,
+    pub line: u32,
+    pub body: String,
+    #[serde(default, alias = "ref")]
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ReplyCodeCommentRequest {
+    pub body: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CodeDiffView {
+    pub merge_request_id: Option<Uuid>,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub patch: String,
+}
+
+fn code_error(error: String) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "code", error)
+}
+
+async fn task_code_reference(
+    state: &AppState,
+    session: &ApiSession,
+    task_id: Uuid,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    // A task with an open merge request always reads that MR's head. This is
+    // what makes a review read the branch under review without naming any
+    // workflow or stage, and a caller cannot override it with `revision`.
+    if let Ok(Some(merge_request)) = state
+        .git_merge_requests
+        .find_open_for_task(session.project.id, task_id)
+        .await
+    {
+        return Ok(merge_request.head_commit);
+    }
+
+    if let Some(reference) = requested.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok(reference.to_string());
+    }
+
+    Ok(session.project.git_branch.clone())
+}
+
+pub async fn code_tree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeTreeQuery>,
+) -> Result<Json<crate::code::CodeTree>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
+    let tree = state
+        .code
+        .tree(session.project.id, &reference, &query.path, query.recursive)
+        .await
+        .map_err(code_error)?;
+    Ok(Json(tree))
+}
+
+pub async fn code_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeFileQuery>,
+) -> Result<Json<crate::code::CodeFile>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
+    let file = state
+        .code
+        .file(
+            session.project.id,
+            &reference,
+            &query.path,
+            query.offset,
+            query.limit,
+        )
+        .await
+        .map_err(code_error)?;
+    Ok(Json(file))
+}
+
+pub async fn code_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeDiffQuery>,
+) -> Result<Json<CodeDiffView>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    let merge_request = state
+        .git_merge_requests
+        .find_open_for_task(session.project.id, task_id)
+        .await?;
+    let Some(merge_request) = merge_request else {
+        return Ok(Json(CodeDiffView {
+            merge_request_id: None,
+            base_commit: String::new(),
+            head_commit: String::new(),
+            patch: String::new(),
+        }));
+    };
+    let from = query
+        .from
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "base")
+        .unwrap_or(&merge_request.base_commit)
+        .to_string();
+    let to = query
+        .to
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "head")
+        .unwrap_or(&merge_request.head_commit)
+        .to_string();
+    let patch = state
+        .code
+        .diff_commits(session.project.id, &from, &to)
+        .await
+        .map_err(code_error)?;
+    Ok(Json(CodeDiffView {
+        merge_request_id: Some(merge_request.id),
+        base_commit: from,
+        head_commit: to,
+        patch,
+    }))
+}
+
+pub async fn list_code_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeCommentsQuery>,
+) -> Result<Json<Vec<foundry_domain::CodeComment>>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let state_filter = match query.state.as_deref() {
+        Some(value) => Some(
+            foundry_domain::CodeCommentState::parse(value).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "code_comment_state",
+                    format!("unknown code comment state {value}"),
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let scope = match query.scope.as_deref() {
+        Some(value) => foundry_domain::CodeCommentScope::parse(value).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "code_comment_scope",
+                format!("unknown code comment scope {value}"),
+            )
+        })?,
+        None => foundry_domain::CodeCommentScope::All,
+    };
+    Ok(Json(
+        state
+            .code_comments
+            .list(task_id, session.account.id, query.path, state_filter, scope)
+            .await?,
+    ))
+}
+
+pub async fn create_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<CreateCodeCommentRequest>,
+) -> Result<(StatusCode, Json<foundry_domain::CodeComment>), ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, body.revision.as_deref()).await?;
+    let commit = state
+        .code
+        .resolve_commit(session.project.id, &reference)
+        .await
+        .map_err(code_error)?;
+    let comment = state
+        .code_comments
+        .create(
+            session.account.id,
+            session.account.kind.as_str(),
+            session.project.id,
+            task_id,
+            body.path,
+            body.line,
+            commit,
+            body.body,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(comment)))
+}
+
+pub async fn reply_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ReplyCodeCommentRequest>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .reply(
+                session.account.id,
+                session.account.kind.as_str(),
+                comment_id,
+                body.body,
+            )
+            .await?,
+    ))
+}
+
+pub async fn resolve_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .resolve(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+pub async fn close_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .close(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+pub async fn reopen_code_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    Ok(Json(
+        state
+            .code_comments
+            .reopen(session.account.id, comment_id)
+            .await?,
+    ))
+}
+
+async fn ensure_code_comment(
+    state: &AppState,
+    task_id: Uuid,
+    comment_id: Uuid,
+    viewer_id: Uuid,
+) -> Result<(), ApiError> {
+    let comments = state
+        .code_comments
+        .list(
+            task_id,
+            viewer_id,
+            None,
+            None,
+            foundry_domain::CodeCommentScope::All,
+        )
+        .await?;
+    if comments.iter().any(|comment| comment.id == comment_id) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "code_comment",
+            "code comment not found",
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-file code quality scores
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CodeCandidatesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub score: Option<u8>,
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CodeCandidate {
+    pub path: String,
+    pub blob_sha: String,
+    pub score: u8,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CodeCandidates {
+    pub commit: String,
+    pub level: u8,
+    pub score: Option<u8>,
+    pub entries: Vec<CodeCandidate>,
+    pub total_files: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ScoreFileRef {
+    pub path: String,
+    pub blob_sha: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct AwardCodeScoresRequest {
+    #[serde(default)]
+    pub files: Vec<ScoreFileRef>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct AwardedCodeScores {
+    pub level: u8,
+    pub awarded: Vec<foundry_domain::FileQualityScoreDAO>,
+}
+
+async fn code_review_task_level(
+    state: &AppState,
+    session: &ApiSession,
+    task_id: Uuid,
+) -> Result<u8, ApiError> {
+    let task = state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(session))
+        .await?;
+    match task.workflow.as_str() {
+        "code_review_l1_full" => Ok(1),
+        "code_review_l2_full" => Ok(2),
+        "code_review_l3_full" => Ok(3),
+        "code_review_l4_full" => Ok(4),
+        _ => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_review",
+            "task is not a full-repository code review",
+        )),
+    }
+}
+
+async fn open_review_paths(
+    state: &AppState,
+    task_id: Uuid,
+    account_id: Uuid,
+) -> Result<std::collections::BTreeSet<String>, ApiError> {
+    let comments = state
+        .code_comments
+        .list(
+            task_id,
+            account_id,
+            None,
+            Some(foundry_domain::CodeCommentState::Open),
+            foundry_domain::CodeCommentScope::Mine,
+        )
+        .await?;
+    Ok(comments.into_iter().map(|comment| comment.path).collect())
+}
+
+fn shuffle_candidates(entries: &mut [CodeCandidate]) {
+    use rand_core::{OsRng, RngCore};
+    let mut rng = OsRng;
+    for index in (1..entries.len()).rev() {
+        let swap = (rng.next_u32() as usize) % (index + 1);
+        entries.swap(index, swap);
+    }
+}
+
+struct CandidateBatch {
+    score: Option<u8>,
+    entries: Vec<CodeCandidate>,
+    total_files: usize,
+    has_more: bool,
+}
+
+fn select_candidate_batch(
+    eligible: Vec<CodeCandidate>,
+    requested: Option<u8>,
+    after: &str,
+    limit: usize,
+) -> CandidateBatch {
+    if let Some(requested) = requested {
+        if requested == foundry_domain::FILE_QUALITY_MAX_POINTS {
+            return CandidateBatch {
+                score: Some(requested),
+                entries: Vec::new(),
+                total_files: 0,
+                has_more: false,
+            };
+        }
+        let mut entries: Vec<CodeCandidate> = eligible
+            .into_iter()
+            .filter(|candidate| candidate.score == requested)
+            .collect();
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        let total_files = entries.len();
+        entries.retain(|candidate| candidate.path.as_str() > after);
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        return CandidateBatch {
+            score: Some(requested),
+            entries,
+            total_files,
+            has_more,
+        };
+    }
+    let Some(minimum) = eligible.iter().map(|candidate| candidate.score).min() else {
+        return CandidateBatch {
+            score: None,
+            entries: Vec::new(),
+            total_files: 0,
+            has_more: false,
+        };
+    };
+    let mut entries: Vec<CodeCandidate> = eligible
+        .into_iter()
+        .filter(|candidate| candidate.score == minimum)
+        .collect();
+    let total_files = entries.len();
+    if minimum == foundry_domain::FILE_QUALITY_MAX_POINTS {
+        shuffle_candidates(&mut entries);
+        entries.truncate(limit);
+        return CandidateBatch {
+            score: Some(minimum),
+            entries,
+            total_files,
+            has_more: false,
+        };
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    CandidateBatch {
+        score: Some(minimum),
+        entries,
+        total_files,
+        has_more,
+    }
+}
+
+pub async fn code_candidates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeCandidatesQuery>,
+) -> Result<Json<CodeCandidates>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    let level = code_review_task_level(&state, &session, task_id).await?;
+    if query
+        .score
+        .is_some_and(|score| score > foundry_domain::FILE_QUALITY_MAX_POINTS)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_review",
+            "score is outside 0..=25",
+        ));
+    }
+    let reference = task_code_reference(&state, &session, task_id, None).await?;
+    let commit = state
+        .code
+        .resolve_commit(session.project.id, &reference)
+        .await
+        .map_err(code_error)?;
+    let tree = state
+        .code
+        .tree(session.project.id, &commit, "", true)
+        .await
+        .map_err(code_error)?;
+    let text_paths = state
+        .code
+        .text_paths(session.project.id, &commit)
+        .await
+        .map_err(code_error)?;
+    let files: Vec<(String, String)> = tree
+        .entries
+        .into_iter()
+        .filter(|entry| entry.kind == "file" && text_paths.contains(&entry.path))
+        .filter_map(|entry| entry.blob_sha.map(|blob_sha| (entry.path, blob_sha)))
+        .collect();
+    let blobs: Vec<String> = files.iter().map(|(_, blob)| blob.clone()).collect();
+    let scores = state
+        .file_scores
+        .scores(session.project.id, Some(level), &blobs)
+        .await?;
+    let score_by_blob: std::collections::HashMap<String, u8> = scores
+        .into_iter()
+        .map(|score| (score.blob_sha, score.score))
+        .collect();
+    let open_paths = open_review_paths(&state, task_id, session.account.id).await?;
+    let eligible: Vec<CodeCandidate> = files
+        .into_iter()
+        .filter(|(path, _)| !open_paths.contains(path))
+        .map(|(path, blob_sha)| CodeCandidate {
+            score: score_by_blob.get(&blob_sha).copied().unwrap_or(0),
+            path,
+            blob_sha,
+        })
+        .collect();
+    let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let after = query.after.unwrap_or_default();
+    let batch = select_candidate_batch(eligible, query.score, &after, limit);
+    Ok(Json(CodeCandidates {
+        commit,
+        level,
+        score: batch.score,
+        entries: batch.entries,
+        total_files: batch.total_files,
+        has_more: batch.has_more,
+    }))
+}
+
+pub async fn award_code_scores(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<AwardCodeScoresRequest>,
+) -> Result<Json<AwardedCodeScores>, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    let level = code_review_task_level(&state, &session, task_id).await?;
+    let reference = task_code_reference(&state, &session, task_id, None).await?;
+    let commit = state
+        .code
+        .resolve_commit(session.project.id, &reference)
+        .await
+        .map_err(code_error)?;
+    let open_paths = open_review_paths(&state, task_id, session.account.id).await?;
+    let mut blobs = std::collections::BTreeSet::new();
+    for file in body.files {
+        if !foundry_domain::valid_path(&file.path) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "code_review",
+                format!("invalid path: {}", file.path),
+            ));
+        }
+        if open_paths.contains(&file.path) {
+            continue;
+        }
+        let Ok(current) = state
+            .code
+            .blob_sha(session.project.id, &commit, &file.path)
+            .await
+        else {
+            continue;
+        };
+        if current != file.blob_sha {
+            continue;
+        }
+        blobs.insert(current);
+    }
+    let blobs: Vec<String> = blobs.into_iter().collect();
+    let awarded = state
+        .file_scores
+        .award(session.project.id, level, &blobs)
+        .await?;
+    Ok(Json(AwardedCodeScores { level, awarded }))
+}
+
+pub async fn prune_code_scores(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let session = task_api_session(&state, &headers, task_id).await?;
+    code_review_task_level(&state, &session, task_id).await?;
+    let reference = task_code_reference(&state, &session, task_id, None).await?;
+    let commit = state
+        .code
+        .resolve_commit(session.project.id, &reference)
+        .await
+        .map_err(code_error)?;
+    let tree = state
+        .code
+        .tree(session.project.id, &commit, "", true)
+        .await
+        .map_err(code_error)?;
+    if tree.truncated {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let current: Vec<String> = tree
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.blob_sha)
+        .collect();
+    state
+        .file_scores
+        .prune(session.project.id, &current)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

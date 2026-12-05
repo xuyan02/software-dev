@@ -18,8 +18,10 @@ pub mod agent_admin;
 pub mod arche_merge;
 pub mod auth;
 pub mod auth_service;
+pub mod code_comment;
 pub mod commands;
 pub mod error;
+pub mod file_quality;
 pub mod git_merge_request;
 pub mod issue_service;
 pub mod ports;
@@ -34,7 +36,9 @@ pub mod workflow;
 // ports, the API layer builds the commands. These two modules are the crate's
 // declared contract, so their items are re-exported as a group; everything else is
 // named individually.
+pub use code_comment::*;
 pub use commands::*;
+pub use file_quality::*;
 pub use ports::*;
 
 pub use account_service::{AccountService, AccountUseCases};

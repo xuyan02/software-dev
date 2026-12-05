@@ -28,6 +28,19 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
+impl Usage {
+    pub fn add(&mut self, other: Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmImage {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmMessage {
     pub role: LlmRole,
@@ -38,6 +51,8 @@ pub struct LlmMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<LlmImage>,
 }
 
 impl LlmMessage {
@@ -48,6 +63,7 @@ impl LlmMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -58,6 +74,7 @@ impl LlmMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -68,6 +85,7 @@ impl LlmMessage {
             tool_calls,
             tool_call_id: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -78,6 +96,12 @@ impl LlmMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
+            images: Vec::new(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<LlmImage>) -> Self {
+        self.images = images;
+        self
     }
 }

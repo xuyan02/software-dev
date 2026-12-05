@@ -1,0 +1,22 @@
+# code_develop:task_merger
+
+import "../agent.lib"
+
+def llm foundry.agent.code.merger {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_merger.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.code.merger agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

@@ -1,0 +1,22 @@
+# triage:classifier
+
+import "../agent.lib"
+
+def llm foundry.agent.triage.classifier {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/triage_classifier.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.triage.classifier agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

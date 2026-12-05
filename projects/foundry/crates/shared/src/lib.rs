@@ -468,11 +468,12 @@ fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
     })
 }
 
-/// One plain-text log stream per managed agent process.
+/// Plain-text log streams for managed agents.
 ///
-/// The control plane captures `foundry-agentd`'s stdout/stderr into these
-/// files; the console tails them. There is no structured record layer: the
-/// existing `tracing` output is the log.
+/// The control plane captures each `foundry-agentd` process's stdout/stderr
+/// into a process log; an agent's file is linked to that stream while the
+/// agent is hosted there. The console tails these files. There is no
+/// structured record layer: the existing `tracing` output is the log.
 #[derive(Debug, Clone)]
 pub struct AgentLogFiles {
     dir: PathBuf,

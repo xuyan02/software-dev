@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::ast::{ENDED_STAGE, EventKind, RESULT_VARIABLE, WorkflowBody};
+use super::ast::{
+    ENDED_STAGE, EventKind, LUA_SCHEMA_VERSION, RESULT_VARIABLE, WorkflowBody, WorkflowStage,
+};
+use super::lua::{self, LuaContext};
 use crate::script::{
     CompiledAction, CompiledExpression, EventAccess, EventData, RuntimeContext, ScriptIssue,
     VariableValue, compile_action, compile_condition, eval_condition, run_action,
 };
-use crate::{
-    TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext, WorkflowStage,
-};
+use crate::{TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext};
 
 /// Executes a declarative [`WorkflowBody`].
 ///
@@ -66,6 +67,14 @@ struct CompiledTransition {
 
 impl CompiledBody {
     fn new(body: &WorkflowBody) -> Self {
+        // Lua stages carry no old-script slots; `on_event` takes the Lua path
+        // for them and never asks this map for a stage.
+        if body.schema_version == LUA_SCHEMA_VERSION {
+            return Self {
+                stages: BTreeMap::new(),
+            };
+        }
+
         let known = references_are_not_checked;
         let mut stages = BTreeMap::new();
         for stage in &body.stages {
@@ -140,6 +149,9 @@ impl TaskWorkflow for DefinitionWorkflow {
         event: TaskEvent,
         mut conn: Option<&mut sqlx::PgConnection>,
     ) -> Result<(), TaskError> {
+        if self.body.schema_version == LUA_SCHEMA_VERSION {
+            return self.on_lua_event(ctx, event, reborrow(&mut conn)).await;
+        }
         match event {
             TaskEvent::Created => {
                 ctx.init_task_variables(&self.body.vars);
@@ -264,6 +276,358 @@ impl TaskWorkflow for DefinitionWorkflow {
 }
 
 impl DefinitionWorkflow {
+    async fn on_lua_event(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        event: TaskEvent,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
+        match event {
+            TaskEvent::Created => {
+                ctx.init_task_variables(&self.body.vars);
+                let Some(initial) = self.body.initial_stage.as_deref() else {
+                    return Ok(());
+                };
+                ctx.enter_stage(initial, reborrow(&mut conn)).await?;
+                let stage = self
+                    .body
+                    .stage(initial)
+                    .ok_or_else(|| TaskError::UnknownStage(initial.to_string()))?;
+                if stage.wait_for_children.is_some() {
+                    Box::pin(self.run_wait_stage(ctx, stage, reborrow(&mut conn))).await?;
+                    return Ok(());
+                }
+                self.run_lua_event_handler(
+                    ctx,
+                    stage,
+                    EventKind::TaskCreated,
+                    Some(EventData::TaskCreated),
+                    reborrow(&mut conn),
+                )
+                .await?;
+            }
+            TaskEvent::Operation {
+                operation,
+                actor_id,
+            } => {
+                let Some(name) = ctx.task().stage.clone() else {
+                    return Err(TaskError::InvalidOperation(operation.to_string()));
+                };
+                let stage = self
+                    .body
+                    .stage(name.as_str())
+                    .ok_or_else(|| TaskError::UnknownStage(name.to_string()))?;
+                if ctx.task().state == TaskState::Pending {
+                    ctx.set_state(TaskState::InProgress)?;
+                }
+                let spec = stage
+                    .operations
+                    .iter()
+                    .find(|spec| spec.name == operation.as_str())
+                    .ok_or_else(|| TaskError::InvalidOperation(operation.to_string()))?;
+                let event_data = EventData::Operation { actor: actor_id };
+                if !self
+                    .run_lua_source(
+                        ctx,
+                        stage,
+                        &spec.action,
+                        Some(event_data.clone()),
+                        reborrow(&mut conn),
+                    )
+                    .await?
+                {
+                    self.run_lua_actions(ctx, stage, Some(event_data), reborrow(&mut conn))
+                        .await?;
+                }
+            }
+            TaskEvent::ActorBound { .. } => {
+                ctx.refresh_active_actors()?;
+            }
+            TaskEvent::TaskStateChanged { state } => {
+                if state == TaskState::Completed {
+                    return Ok(());
+                }
+                if self.run_wait_if_current(ctx, reborrow(&mut conn)).await? {
+                    return Ok(());
+                }
+                self.run_lua_state_event(
+                    ctx,
+                    EventKind::TaskStateChanged,
+                    Some(EventData::TaskStateChanged {
+                        state: state.as_str(),
+                    }),
+                    reborrow(&mut conn),
+                )
+                .await?;
+            }
+            TaskEvent::ChildCreated {
+                child_id,
+                child_workflow,
+                child_title,
+            } => {
+                if self.run_wait_if_current(ctx, reborrow(&mut conn)).await? {
+                    return Ok(());
+                }
+                let child_id = child_id.to_string();
+                self.run_lua_state_event(
+                    ctx,
+                    EventKind::ChildCreated,
+                    Some(EventData::ChildCreated {
+                        id: &child_id,
+                        workflow: child_workflow.as_str(),
+                        title: &child_title,
+                    }),
+                    reborrow(&mut conn),
+                )
+                .await?;
+            }
+            TaskEvent::ChildStateChanged {
+                child_id,
+                child_workflow,
+                child_state,
+                result,
+            } => {
+                ctx.apply_child_state(child_id, child_state, result.clone());
+                if self.run_wait_if_current(ctx, reborrow(&mut conn)).await? {
+                    return Ok(());
+                }
+                let child_id = child_id.to_string();
+                let result = result.as_ref().map(|result| result.as_str());
+                self.run_lua_state_event(
+                    ctx,
+                    EventKind::ChildStateChanged,
+                    Some(EventData::ChildStateChanged {
+                        id: &child_id,
+                        workflow: child_workflow.as_str(),
+                        state: child_state.as_str(),
+                        result,
+                    }),
+                    reborrow(&mut conn),
+                )
+                .await?;
+            }
+            TaskEvent::DispatchRequested => {}
+            TaskEvent::Reevaluate => {
+                if ctx.task().state != TaskState::InProgress {
+                    return Ok(());
+                }
+                if self.run_wait_if_current(ctx, reborrow(&mut conn)).await? {
+                    return Ok(());
+                }
+                let Some(name) = ctx.task().stage.clone() else {
+                    return Ok(());
+                };
+                let Some(stage) = self.body.stage(name.as_str()) else {
+                    return Ok(());
+                };
+                self.run_lua_actions(ctx, stage, None, reborrow(&mut conn))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_lua_state_event(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        kind: EventKind,
+        event: Option<EventData<'_>>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
+        let Some(name) = ctx.task().stage.clone() else {
+            return Ok(());
+        };
+        let Some(stage) = self.body.stage(name.as_str()) else {
+            return Ok(());
+        };
+        self.run_lua_event_handler(ctx, stage, kind, event, reborrow(&mut conn))
+            .await
+    }
+
+    async fn run_lua_event_handler(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        stage: &WorkflowStage,
+        kind: EventKind,
+        event: Option<EventData<'_>>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
+        if let Some(spec) = stage.events.iter().find(|event| event.event == kind) {
+            if self
+                .run_lua_source(ctx, stage, &spec.action, event.clone(), reborrow(&mut conn))
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        self.run_lua_actions(ctx, stage, event, reborrow(&mut conn))
+            .await?;
+        Ok(())
+    }
+
+    async fn run_lua_actions(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        stage: &WorkflowStage,
+        event: Option<EventData<'_>>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<bool, TaskError> {
+        for action in &stage.actions {
+            let source = format!("if ({}) then\n{}\nend", action.when, action.run);
+            if self
+                .run_lua_source(ctx, stage, &source, event.clone(), reborrow(&mut conn))
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Run one Lua chunk, write its variables back, and apply `enter(...)`.
+    /// Returns whether the task left the stage.
+    async fn run_lua_source(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        stage: &WorkflowStage,
+        source: &str,
+        event: Option<EventData<'_>>,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<bool, TaskError> {
+        if source.trim().is_empty() {
+            return Ok(false);
+        }
+
+        let task_id = ctx.task().id;
+        let task_title = ctx.task().title.clone();
+        let task_state = ctx.task().state.as_str().to_owned();
+        let task_stage = ctx
+            .task()
+            .stage
+            .as_ref()
+            .map(|stage| stage.as_str().to_owned())
+            .unwrap_or_default();
+        let variables = merged_values(ctx);
+        let active_actors = self
+            .body
+            .roles
+            .iter()
+            .map(|role| {
+                (
+                    role.name.clone(),
+                    ctx.active_actors(&role.name).into_iter().collect(),
+                )
+            })
+            .collect();
+        let children = ctx.children().to_vec();
+        let child_counts = lua::child_counts(ctx.children());
+        let outcome = lua::run_lua(
+            source,
+            LuaContext {
+                task_id,
+                task_title: &task_title,
+                task_state: &task_state,
+                task_stage: &task_stage,
+                variables,
+                active_actors,
+                child_counts,
+                children: &children,
+                event,
+            },
+        )
+        .map_err(TaskError::Workflow)?;
+
+        store_lua_values(ctx, &self.body, stage, &outcome.variables);
+        if let Some(target) = outcome.transition {
+            self.apply_lua_transition(ctx, &target, conn).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn apply_lua_transition(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        target: &str,
+        conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
+        if target == ENDED_STAGE {
+            let result = match ctx.task_variables().get(RESULT_VARIABLE) {
+                Some(VariableValue::String(value)) if !value.is_empty() => {
+                    Some(TaskResult::new(value.clone()))
+                }
+                _ => None,
+            };
+            return ctx.complete_task(result);
+        }
+        self.enter_lua_stage(ctx, target, conn).await
+    }
+
+    async fn enter_lua_stage(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        target: &str,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<(), TaskError> {
+        ctx.enter_stage(target, reborrow(&mut conn)).await?;
+        let Some(stage) = self.body.stage(target) else {
+            return Ok(());
+        };
+        if stage.wait_for_children.is_some() {
+            Box::pin(self.run_wait_stage(ctx, stage, reborrow(&mut conn))).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_wait_if_current(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<bool, TaskError> {
+        let Some(name) = ctx.task().stage.clone() else {
+            return Ok(false);
+        };
+        let Some(stage) = self.body.stage(name.as_str()) else {
+            return Ok(false);
+        };
+        if stage.wait_for_children.is_none() {
+            return Ok(false);
+        }
+        Box::pin(self.run_wait_stage(ctx, stage, reborrow(&mut conn))).await?;
+        Ok(true)
+    }
+
+    /// A wait stage runs its Lua once no direct child is pending or running.
+    /// The code must move the task; otherwise it would run again on the next
+    /// child event and repeat its side effects.
+    async fn run_wait_stage(
+        &self,
+        ctx: &mut WorkflowContext<'_>,
+        stage: &WorkflowStage,
+        mut conn: Option<&mut sqlx::PgConnection>,
+    ) -> Result<bool, TaskError> {
+        let Some(source) = stage.wait_for_children.as_deref() else {
+            return Ok(false);
+        };
+        if ctx
+            .children()
+            .iter()
+            .any(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
+        {
+            return Ok(false);
+        }
+        if !self
+            .run_lua_source(ctx, stage, source, None, reborrow(&mut conn))
+            .await?
+        {
+            return Err(TaskError::Workflow(format!(
+                "wait_for_children in stage `{}` did not call enter(...)",
+                stage.name
+            )));
+        }
+        Ok(true)
+    }
+
     async fn handle_event(
         &self,
         ctx: &mut WorkflowContext<'_>,
@@ -336,6 +700,23 @@ fn store_values(
         let Some(value) = values.get(name) else {
             continue;
         };
+        if name == RESULT_VARIABLE || body.vars.contains_key(name) {
+            ctx.task_variables_mut().insert(name.clone(), value.clone());
+        }
+        if stage.vars.contains_key(name) {
+            ctx.stage_variables_mut()
+                .insert(name.clone(), value.clone());
+        }
+    }
+}
+
+fn store_lua_values(
+    ctx: &mut WorkflowContext<'_>,
+    body: &WorkflowBody,
+    stage: &WorkflowStage,
+    values: &BTreeMap<String, VariableValue>,
+) {
+    for (name, value) in values {
         if name == RESULT_VARIABLE || body.vars.contains_key(name) {
             ctx.task_variables_mut().insert(name.clone(), value.clone());
         }

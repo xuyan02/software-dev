@@ -1,10 +1,11 @@
-//! One managed agent process.
+//! A managed agent process, or a host for several agents.
 //!
-//! The control-plane supervisor starts this binary with `FOUNDRY_AGENT_ID` and
-//! a freshly minted `FOUNDRY_TOKEN`. The process loads its definition (model,
-//! prompt, tool whitelist) from Postgres, claims only runs addressed to that
-//! definition, and records process heartbeat / current run in
-//! `agent_processes`.
+//! The control-plane supervisor either starts this binary for one agent
+//! (`--agent-id` plus `FOUNDRY_AGENTD_FOUNDRY_TOKEN`) or, in the normal
+//! deployment, starts one process with `--control-socket` and sends it
+//! [`AgentdCommand`]s. In control mode it loads each agent's definition,
+//! model, prompt, tool whitelist and session token from the supervisor and
+//! runs one worker per agent in this process.
 
 use async_trait::async_trait;
 use clap::Parser;
@@ -12,37 +13,29 @@ use foundry_adapter_postgres::{
     AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes, listen_task_changes,
 };
 use foundry_agent_runtime::{
-    AgentCreateForRoleTool, AgentRunRequest, AgentRuntime, AgentTemplatesListTool, AgentsListTool,
-    ArchitectureDesignPoolBatchTool, ArtifactLogsTool, ArtifactStartTool, ArtifactStatusTool,
-    ArtifactStopTool, BrowserTool, DesignPoolBatchTool, DesktopInputTool, DesktopScreenshotTool,
-    DetailedDesignPoolBatchTool, DeterministicMode, DevelopmentPoolBatchTool, EditFileTool,
-    FoundryClient, GitMergeRequestTool, InteractionPoolBatchTool, IssueCommentTool,
-    IssueCreateTool, IssueGetTool, IssueListTool, IssueTransitionTool, IssueTriageBatchTool,
-    IssueTriageResultTool, MergeRequestTool, ProjectTool, ReadFileTool, ReadImageTool,
-    RequirementsPoolBatchTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
-    TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool, TaskChildrenTool,
-    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskLinksListTool,
-    TaskOperationTool, TaskRemoveLinkTool, TaskSpawnChildrenTool, TaskStartTool,
-    TasksReadyListTool, TestsPoolBatchTool, ToolError, ToolRegistry, TriggerCreateTool,
-    TriggerListTool, VisualPoolBatchTool, WriteFileTool, codesummary, compose_system_prompt,
+    AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
+    GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
+    IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, ProjectTool, Shell,
+    ShellOutput, ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskChildrenTool,
+    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskOperationTool,
+    TaskSpawnChildrenTool, ToolError, ToolRegistry, compose_system_prompt,
 };
-use foundry_domain::{AgentDefinition, CapsuleProfile};
-use graph_agent::{
-    LlmMessage, LlmParams, LlmRequest, ModelGateway, ModelProfileRef, OpenAiCompatibleConfig,
-    OpenAiCompatibleModel, ProviderProfile,
+use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
+use graph_lang::llm::{
+    LlmMessage, LlmParams, LlmRequest, ModelGateway, OpenAiCompatibleConfig, OpenAiCompatibleModel,
+    ProviderProfile,
 };
 use linux_capsule::{Input as CapsuleInput, LinuxCapsule};
 
-mod services;
 use serde_json::{Value, json};
-use services::{
-    ServiceCapsules, ServiceLogsTool, ServiceStartTool, ServiceStatusTool, ServiceStopTool,
-};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -53,12 +46,19 @@ struct Cli {
     database_url: Option<String>,
     #[arg(long)]
     foundry_url: String,
-    /// The agent account's session token. Also readable from
-    /// `FOUNDRY_AGENTD_FOUNDRY_TOKEN` - the form the control plane uses.
+    /// One-agent mode: the agent account's session token. Also readable from
+    /// `FOUNDRY_AGENTD_FOUNDRY_TOKEN`.
     #[arg(long)]
     foundry_token: Option<String>,
+    /// One-agent mode. Control mode leaves this out and uses `--control-socket`.
     #[arg(long)]
-    agent_id: Uuid,
+    agent_id: Option<Uuid>,
+    /// One-agent mode: the project whose API supplies the agent definition.
+    #[arg(long)]
+    project_id: Option<Uuid>,
+    /// Multi-agent mode: the Unix socket the supervisor sends commands to.
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
     #[arg(long)]
     shell_image: String,
     #[arg(long)]
@@ -68,14 +68,18 @@ struct Cli {
     api_key: Option<String>,
 }
 
+#[derive(Clone)]
 struct Config {
     database_url: String,
     foundry_url: String,
-    foundry_token: String,
-    agent_id: Uuid,
     shell_image: String,
     desktop_image: String,
     api_key: String,
+    control_socket: Option<PathBuf>,
+    /// One-agent mode only. Control mode receives tokens over the socket.
+    single_agent: Option<(Uuid, String)>,
+    /// One-agent mode only. Control mode receives this with each AddAgent.
+    project_id: Option<Uuid>,
 }
 
 /// Where a secret comes from: the environment first, the flag as a fallback.
@@ -99,14 +103,31 @@ fn secret(cli: Option<String>, variable: &str) -> anyhow::Result<String> {
 impl Config {
     fn from_args() -> anyhow::Result<Self> {
         let cli = Cli::parse();
+        let single_agent = match cli.agent_id {
+            Some(agent_id) => Some((
+                agent_id,
+                secret(cli.foundry_token, "FOUNDRY_AGENTD_FOUNDRY_TOKEN")?,
+            )),
+            None => {
+                if cli.control_socket.is_none() {
+                    anyhow::bail!("either --control-socket or --agent-id is required");
+                }
+                None
+            }
+        };
+        if single_agent.is_some() && cli.project_id.is_none() {
+            anyhow::bail!("--project-id is required with --agent-id");
+        }
+
         Ok(Self {
             database_url: secret(cli.database_url, "FOUNDRY_AGENTD_DATABASE_URL")?,
             foundry_url: cli.foundry_url,
-            foundry_token: secret(cli.foundry_token, "FOUNDRY_AGENTD_FOUNDRY_TOKEN")?,
-            agent_id: cli.agent_id,
             shell_image: cli.shell_image,
             desktop_image: cli.desktop_image,
             api_key: secret(cli.api_key, "FOUNDRY_AGENTD_API_KEY")?,
+            control_socket: cli.control_socket,
+            single_agent,
+            project_id: cli.project_id,
         })
     }
 }
@@ -114,7 +135,7 @@ impl Config {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     foundry_shared::init_agent_tracing(
-        "foundry_agentd=info,foundry_agent_runtime=info,graph_agent=info",
+        "foundry_agentd=info,foundry_agent_runtime=info,graph_lang=info",
     );
     #[cfg(target_os = "linux")]
     {
@@ -129,18 +150,293 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let config = Config::from_args()?;
-    // One process per platform agent; keep each pool small so the whole
-    // fleet stays below Postgres max_connections.
+    // One process hosts several agents, so the pool is shared by every worker.
     let store =
-        Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 1).await?);
+        Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 16).await?);
 
-    let definition = store
-        .agent_definition(config.agent_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("agent definition {} not found", config.agent_id))?;
+    if let Some(socket) = config.control_socket.clone() {
+        return run_control_server(store, config, socket).await;
+    }
+
+    let (agent_id, token) = config
+        .single_agent
+        .clone()
+        .expect("Config::from_args requires one-agent mode or a control socket");
+    let project_id = config
+        .project_id
+        .expect("Config::from_args requires a project in one-agent mode");
+    let worker = start_worker(Arc::clone(&store), config, agent_id, project_id, token);
+    let mut task = worker.task;
+    let heartbeat = spawn_heartbeat(Arc::clone(&store), vec![agent_id]);
+
+    tokio::select! {
+        _ = &mut task => {},
+        _ = shutdown_requested() => {
+            task.abort();
+            let _ = store.agent_process_stopped(agent_id).await;
+        }
+    }
+
+    heartbeat.abort();
+    Ok(())
+}
+
+/// One running agent inside this process.
+struct Worker {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Worker {
+    fn abort(self) {
+        self.task.abort();
+    }
+}
+
+type WorkerTable = Arc<Mutex<HashMap<Uuid, Worker>>>;
+
+async fn run_control_server(
+    store: Arc<PostgresStore>,
+    config: Config,
+    socket: PathBuf,
+) -> anyhow::Result<()> {
+    if let Some(parent) = socket.parent() {
+        foundry_shared::ensure_private_dir(parent).map_err(|error| {
+            anyhow::anyhow!(
+                "cannot create agentd control directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let _ = std::fs::remove_file(&socket);
+
+    let listener = UnixListener::bind(&socket)
+        .map_err(|error| anyhow::anyhow!("cannot bind {}: {error}", socket.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let workers: WorkerTable = Arc::new(Mutex::new(HashMap::new()));
+    let heartbeat = spawn_heartbeat_for_workers(Arc::clone(&store), Arc::clone(&workers));
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+
+    tracing::info!(socket = %socket.display(), "agentd control server started");
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        tokio::spawn(handle_control_connection(
+                            stream,
+                            Arc::clone(&store),
+                            config.clone(),
+                            Arc::clone(&workers),
+                            Arc::clone(&shutdown),
+                        ));
+                    }
+                    Err(error) => {
+                        // One failed accept must not take every hosted agent down.
+                        tracing::warn!(%error, "agentd control accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+            _ = shutdown.notified() => break,
+            _ = shutdown_requested() => break,
+        }
+    }
+
+    heartbeat.abort();
+    let mut workers = workers.lock().await;
+    for (agent_id, worker) in workers.drain() {
+        worker.abort();
+        let _ = store.agent_process_stopped(agent_id).await;
+    }
+    let _ = std::fs::remove_file(&socket);
+    tracing::info!("agentd control server stopped");
+    Ok(())
+}
+
+async fn handle_control_connection(
+    stream: UnixStream,
+    store: Arc<PostgresStore>,
+    config: Config,
+    workers: WorkerTable,
+    shutdown: Arc<tokio::sync::Notify>,
+) {
+    if let Err(error) =
+        handle_control_connection_inner(stream, store, config, workers, shutdown).await
+    {
+        tracing::warn!(%error, "agentd control command failed");
+    }
+}
+
+async fn handle_control_connection_inner(
+    stream: UnixStream,
+    store: Arc<PostgresStore>,
+    config: Config,
+    workers: WorkerTable,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let command: AgentdCommand = serde_json::from_str(line.trim())
+        .map_err(|error| anyhow::anyhow!("invalid control command: {error}"))?;
+
+    let (reply, stop_server) = match command {
+        AgentdCommand::Ping => (AgentdReply::Ok, false),
+        AgentdCommand::AddAgent {
+            agent_id,
+            token,
+            project_id,
+        } => {
+            let reply = match (Uuid::parse_str(&agent_id), Uuid::parse_str(&project_id)) {
+                (Ok(agent_id), Ok(project_id)) => {
+                    // A replacement must not leave the old worker (and its
+                    // capsule) running while the new one is being built.
+                    if let Some(previous) = workers.lock().await.remove(&agent_id) {
+                        previous.abort();
+                    }
+                    let worker = start_worker(
+                        Arc::clone(&store),
+                        config.clone(),
+                        agent_id,
+                        project_id,
+                        token,
+                    );
+                    workers.lock().await.insert(agent_id, worker);
+                    AgentdReply::Ok
+                }
+                (Err(error), _) => AgentdReply::error(format!("invalid agent id: {error}")),
+                (_, Err(error)) => AgentdReply::error(format!("invalid project id: {error}")),
+            };
+            (reply, false)
+        }
+        AgentdCommand::RemoveAgent { agent_id } => match Uuid::parse_str(&agent_id) {
+            Ok(agent_id) => {
+                if let Some(worker) = workers.lock().await.remove(&agent_id) {
+                    worker.abort();
+                }
+                let _ = store.agent_process_stopped(agent_id).await;
+                (AgentdReply::Ok, false)
+            }
+            Err(error) => (
+                AgentdReply::error(format!("invalid agent id: {error}")),
+                false,
+            ),
+        },
+        AgentdCommand::Shutdown => {
+            let mut workers = workers.lock().await;
+            for (agent_id, worker) in workers.drain() {
+                worker.abort();
+                let _ = store.agent_process_stopped(agent_id).await;
+            }
+            (AgentdReply::Ok, true)
+        }
+    };
+
+    let mut stream = reader.into_inner();
+    let mut response = serde_json::to_vec(&reply)?;
+    response.push(b'\n');
+    stream.write_all(&response).await?;
+
+    if stop_server {
+        shutdown.notify_waiters();
+    }
+
+    Ok(())
+}
+
+fn start_worker(
+    store: Arc<PostgresStore>,
+    config: Config,
+    agent_id: Uuid,
+    project_id: Uuid,
+    token: String,
+) -> Worker {
+    let worker_store = Arc::clone(&store);
+    let task = tokio::spawn(async move {
+        let prepared = prepare_worker(
+            Arc::clone(&worker_store),
+            config.clone(),
+            agent_id,
+            project_id,
+            token.clone(),
+        )
+        .await;
+        let (definition, model, shell) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(agent_id = %agent_id, %error, "agent worker failed to start");
+                // The supervisor recorded the agent as starting when it added
+                // it; this is what turns that into a visible failure.
+                let _ = worker_store
+                    .agent_process_failed(agent_id, &error.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        let _ = worker_store.agent_process_idle(agent_id).await;
+        let result = if definition.role == "dispatcher" {
+            run_dispatcher_watcher(
+                Arc::clone(&worker_store),
+                &config,
+                &definition,
+                &token,
+                model,
+                shell,
+            )
+            .await
+        } else {
+            run_agent_watcher(
+                Arc::clone(&worker_store),
+                &config,
+                &definition,
+                &token,
+                model,
+                shell,
+            )
+            .await
+        };
+
+        if let Err(error) = result {
+            tracing::warn!(agent_id = %agent_id, %error, "agent worker stopped");
+        }
+    });
+
+    Worker { task }
+}
+
+/// Load one agent's definition and build its model and shell.
+///
+/// This runs inside the worker task, not in the control connection: adding an
+/// agent to a running process must not block on capsule creation.
+async fn prepare_worker(
+    store: Arc<PostgresStore>,
+    config: Config,
+    agent_id: Uuid,
+    project_id: Uuid,
+    token: String,
+) -> anyhow::Result<(
+    AgentDefinition,
+    Arc<OpenAiCompatibleModel>,
+    Option<Arc<dyn Shell>>,
+)> {
+    let client = FoundryClient::new(&config.foundry_url, &token, project_id.to_string());
+    let definition = client
+        .agent_definition(agent_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot load agent definition: {error}"))?;
+    let definition: AgentDefinition = serde_json::from_value(definition)
+        .map_err(|error| anyhow::anyhow!("invalid agent definition: {error}"))?;
     if !definition.enabled {
         anyhow::bail!("agent definition {} is disabled", definition.name);
     }
+
     // Which vendor extensions the endpoint speaks is decided here, where the
     // agent's model configuration is read, and carried in the config: the wire
     // layer does not guess it from the URL or the model name.
@@ -154,24 +450,6 @@ async fn main() -> anyhow::Result<()> {
         &definition.model_name,
     ));
     let model = Arc::new(OpenAiCompatibleModel::new(model_config)?);
-    let _ = store.agent_process_idle(config.agent_id).await;
-
-    let heartbeat_store = Arc::clone(&store);
-    let heartbeat_id = config.agent_id;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            interval.tick().await;
-            let _ = heartbeat_store.agent_process_heartbeat(heartbeat_id).await;
-        }
-    });
-
-    tracing::info!(
-        agent = %definition.name,
-        role = %definition.role,
-        shell = definition.shell,
-        "agentd started"
-    );
 
     // The integration-test reviewers also drive the product: their prompts
     // promise `desktop_screenshot`/`desktop_input` for desktop deliverables, and
@@ -190,34 +468,65 @@ async fn main() -> anyhow::Result<()> {
         CapsuleProfile::Cli
     };
     let shell = if definition.shell {
-        let shell = create_shell(&config, capsule_profile).await?;
-        install_arche_credential(&config, &definition, &shell).await?;
+        let shell = create_shell(&config, agent_id, capsule_profile).await?;
+        install_arche_credential(&config, &definition, &token, &shell).await?;
         Some(shell)
     } else {
         None
     };
 
-    if definition.role == "dispatcher" {
-        run_dispatcher_watcher(Arc::clone(&store), &config, &definition, model, shell).await?;
-        return Ok(());
-    }
+    tracing::info!(
+        agent = %definition.name,
+        agent_id = %agent_id,
+        role = %definition.role,
+        shell = definition.shell,
+        "agent worker starting"
+    );
 
-    run_agent_watcher(Arc::clone(&store), &config, &definition, model, shell).await?;
-    Ok(())
+    Ok((definition, model, shell))
+}
+
+fn spawn_heartbeat(store: Arc<PostgresStore>, agents: Vec<Uuid>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            for agent_id in &agents {
+                let _ = store.agent_process_heartbeat(*agent_id).await;
+            }
+        }
+    })
+}
+
+fn spawn_heartbeat_for_workers(
+    store: Arc<PostgresStore>,
+    workers: WorkerTable,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let agents = workers.lock().await.keys().copied().collect::<Vec<_>>();
+            for agent_id in agents {
+                let _ = store.agent_process_heartbeat(agent_id).await;
+            }
+        }
+    })
 }
 
 async fn create_shell(
     config: &Config,
+    agent_id: Uuid,
     capsule_profile: CapsuleProfile,
 ) -> anyhow::Result<Arc<dyn Shell>> {
-    let workspace = foundry_shared::default_agent_workspace_dir(&config.agent_id.to_string());
+    let workspace = foundry_shared::default_agent_workspace_dir(&agent_id.to_string());
     foundry_shared::ensure_private_dir(&workspace).map_err(|error| {
         anyhow::anyhow!(
             "cannot create agent workspace {}: {error}",
             workspace.display()
         )
     })?;
-    let labels = vec![("foundry.agent_id".to_string(), config.agent_id.to_string())];
+    let labels = vec![("foundry.agent_id".to_string(), agent_id.to_string())];
     let capsule = if capsule_profile == CapsuleProfile::Desktop {
         LinuxCapsule::desktop_with_image_workspace_and_labels(
             config.desktop_image.clone(),
@@ -234,7 +543,7 @@ async fn create_shell(
         .await?
     };
     tracing::info!(
-        agent_id = %config.agent_id,
+        agent_id = %agent_id,
         capsule = capsule_profile.as_str(),
         "capsule created"
     );
@@ -251,11 +560,12 @@ const GIT_CREDENTIALS_PATH: &str = "/run/foundry/git-credentials";
 async fn install_arche_credential(
     config: &Config,
     definition: &AgentDefinition,
+    token: &str,
     shell: &Arc<dyn Shell>,
 ) -> anyhow::Result<()> {
     let client = FoundryClient::new(
         &config.foundry_url,
-        &config.foundry_token,
+        token,
         definition.project_id.to_string(),
     );
     let credential = client
@@ -487,6 +797,7 @@ async fn run_agent_watcher(
     store: Arc<PostgresStore>,
     config: &Config,
     definition: &AgentDefinition,
+    token: &str,
     model: Arc<OpenAiCompatibleModel>,
     shell: Option<Arc<dyn Shell>>,
 ) -> anyhow::Result<()> {
@@ -505,6 +816,7 @@ async fn run_agent_watcher(
                 Arc::clone(&store),
                 config,
                 definition,
+                token,
                 Arc::clone(&model),
                 shell.clone(),
                 &mut handled,
@@ -523,6 +835,7 @@ async fn run_agent_watcher(
                                 Arc::clone(&store),
                                 config,
                                 definition,
+                                token,
                                 Arc::clone(&model),
                                 shell.clone(),
                                 &mut handled,
@@ -556,6 +869,7 @@ async fn scan_assigned_tasks(
     store: Arc<PostgresStore>,
     config: &Config,
     definition: &AgentDefinition,
+    token: &str,
     model: Arc<OpenAiCompatibleModel>,
     shell: Option<Arc<dyn Shell>>,
     handled: &mut HashMap<Uuid, TaskFingerprint>,
@@ -581,13 +895,20 @@ async fn scan_assigned_tasks(
             continue;
         }
         handled.insert(task.task_id, fingerprint);
-        let _ = store.agent_process_busy(config.agent_id).await;
-        if let Err(error) =
-            execute_task(config, definition, Arc::clone(&model), shell.clone(), &task).await
+        let _ = store.agent_process_busy(definition.id).await;
+        if let Err(error) = execute_task(
+            config,
+            definition,
+            token,
+            Arc::clone(&model),
+            shell.clone(),
+            &task,
+        )
+        .await
         {
             tracing::warn!(task_id = %task.task_id, error = %error, "agent task execution failed");
         }
-        let _ = store.agent_process_idle(config.agent_id).await;
+        let _ = store.agent_process_idle(definition.id).await;
     }
 }
 
@@ -600,12 +921,13 @@ async fn run_dispatcher_watcher(
     store: Arc<PostgresStore>,
     config: &Config,
     definition: &AgentDefinition,
+    token: &str,
     model: Arc<OpenAiCompatibleModel>,
     _shell: Option<Arc<dyn Shell>>,
 ) -> anyhow::Result<()> {
     let client = Arc::new(FoundryClient::new(
         &config.foundry_url,
-        &config.foundry_token,
+        token,
         definition.project_id.to_string(),
     ));
 
@@ -619,13 +941,14 @@ async fn run_dispatcher_watcher(
             }
         };
         loop {
-            let _ = store.agent_process_busy(config.agent_id).await;
+            let _ = store.agent_process_busy(definition.id).await;
             tracing::info!("dispatcher sweep started");
-            match dispatch_once(&client, model.as_ref(), definition.project_id).await {
+            let model: Arc<dyn ModelGateway + Send + Sync> = model.clone();
+            match dispatch_once(&client, model, definition.project_id).await {
                 Ok(()) => tracing::info!("dispatcher sweep finished"),
                 Err(error) => tracing::warn!(error = %error, "dispatcher sweep failed"),
             }
-            let _ = store.agent_process_idle(config.agent_id).await;
+            let _ = store.agent_process_idle(definition.id).await;
 
             tokio::select! {
                 received = notifications.recv() => {
@@ -651,7 +974,7 @@ async fn run_dispatcher_watcher(
 /// task pending.
 async fn dispatch_once(
     client: &FoundryClient,
-    model: &dyn ModelGateway,
+    model: Arc<dyn ModelGateway + Send + Sync>,
     project_id: Uuid,
 ) -> anyhow::Result<()> {
     let tasks = client.ready_tasks(Some(project_id)).await?;
@@ -827,7 +1150,15 @@ async fn dispatch_once(
                                 .filter_map(Value::as_str)
                                 .filter_map(|id| id.parse::<Uuid>().ok())
                                 .collect::<Vec<_>>();
-                            match choose_human(model, task, role, &candidates, &members).await {
+                            match choose_human(
+                                Arc::clone(&model),
+                                task,
+                                role,
+                                &candidates,
+                                &members,
+                            )
+                            .await
+                            {
                                 Some(account_id) => {
                                     if let Err(error) =
                                         client.bind_task_actor(task_id, name, account_id).await
@@ -893,7 +1224,7 @@ async fn create_agent(client: &FoundryClient, task_id: Uuid, role: &str) -> anyh
 /// The model only sees the task and the candidate list; it cannot invent a
 /// different account.
 async fn choose_human(
-    model: &dyn ModelGateway,
+    model: Arc<dyn ModelGateway + Send + Sync>,
     task: &Value,
     role: &Value,
     candidates: &[Uuid],
@@ -936,12 +1267,17 @@ async fn choose_human(
         labels.join("\n")
     );
     let request = LlmRequest {
-        model: ModelProfileRef::new(""),
+        model: String::new(),
         params: LlmParams::default(),
         messages: vec![LlmMessage::system(system), LlmMessage::user(user)],
         tools: Vec::new(),
+        response_schema: None,
     };
-    let response = model.complete(request).await.ok()?;
+    let handle = tokio::runtime::Handle::current();
+    let response = tokio::task::spawn_blocking(move || handle.block_on(model.complete(request)))
+        .await
+        .ok()?
+        .ok()?;
     let chosen = response.message.content.trim().parse::<Uuid>().ok()?;
     candidates.contains(&chosen).then_some(chosen)
 }
@@ -990,6 +1326,7 @@ async fn task_context(client: &FoundryClient, task_id: Uuid, account_id: Uuid) -
 async fn execute_task(
     config: &Config,
     definition: &AgentDefinition,
+    token: &str,
     model: Arc<OpenAiCompatibleModel>,
     shell: Option<Arc<dyn Shell>>,
     task: &AssignedTask,
@@ -1003,15 +1340,9 @@ async fn execute_task(
     );
     let client = Arc::new(FoundryClient::new(
         &config.foundry_url,
-        &config.foundry_token,
+        token,
         task.project_id.to_string(),
     ));
-    let workspace = foundry_shared::default_agent_workspace_dir(&config.agent_id.to_string());
-    let services = ServiceCapsules::new(
-        config.agent_id.to_string(),
-        config.shell_image.clone(),
-        workspace,
-    );
     // `build_tools`/`build_runtime`/`system_prompt_for` all mean the same thing when they
     // fail - this round did not start - so they report it the same way the credential paths
     // below do. Left as bare `?` they were the one early exit that reported nothing:
@@ -1019,14 +1350,14 @@ async fn execute_task(
     // changed, and a `design_baseline`/`code_summary_group` task stayed in its stage with a
     // single warn line instead of a visible failure (`build_runtime` refuses "role needs a
     // shell but the definition says `shell = false`", which an admin can save).
-    let tools = match build_tools(definition, &client, shell.clone(), services) {
+    let tools = match build_tools(definition, &client, shell.clone()) {
         Ok(tools) => tools,
         Err(error) => {
             finish_unstartable(&client, task, definition).await;
             return Err(error);
         }
     };
-    let runtime = match build_runtime(definition, model, tools, shell.clone()) {
+    let runtime = match build_runtime(definition, model, tools) {
         Ok(runtime) => runtime,
         Err(error) => {
             finish_unstartable(&client, task, definition).await;
@@ -1224,10 +1555,81 @@ async fn finish_deterministic(
     if definition.role.ends_with(":summarizer") {
         finish_codesummary(client, task, succeeded, final_message).await;
     }
+    finish_review(client, task, definition, succeeded).await;
     if definition.role == "design_baseline:architect" {
         finish_design_baseline(client, task, succeeded).await;
     } else if definition.role.starts_with("design_baseline:") {
         finish_design_baseline_review(client, task, definition, succeeded).await;
+    }
+}
+
+/// The fixed review gate.
+///
+/// A reviewer never decides "approved" or "rejected" itself. Development reviews
+/// approve when the reviewer has no open comments of its own, and reject when it
+/// does. The verify stage only checks the reviewer's own resolved comments. Full
+/// repository reviews have no verdict; a finished run ends the review task.
+async fn finish_review(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    definition: &AgentDefinition,
+    succeeded: bool,
+) {
+    let Some(stage) = task.stage.as_deref().filter(|stage| !stage.is_empty()) else {
+        return;
+    };
+
+    let operation = if definition.role.starts_with("code_develop:reviewer_l") {
+        if !succeeded {
+            "failed"
+        } else {
+            match client
+                .code_comments(task.task_id, None, Some("open"), Some("mine"))
+                .await
+            {
+                Ok(comments) => {
+                    if comments.as_array().is_some_and(Vec::is_empty) {
+                        "approved"
+                    } else {
+                        "rejected"
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        task_id = %task.task_id,
+                        error = %error,
+                        "cannot read reviewer comments for the review gate"
+                    );
+                    return;
+                }
+            }
+        }
+    } else if definition.role.ends_with("_full:reviewer") {
+        if succeeded { "done" } else { "failed" }
+    } else {
+        return;
+    };
+
+    let key = format!(
+        "review-finish:{}:{}:{}",
+        task.task_id,
+        stage,
+        task.updated_at.unix_timestamp_nanos()
+    );
+    match client
+        .send_task_operation(task.task_id, &format!("{stage}:{operation}"), &key)
+        .await
+    {
+        Ok(_) => tracing::info!(
+            task_id = %task.task_id,
+            operation = %format!("{stage}:{operation}"),
+            "review gate finished"
+        ),
+        Err(error) => tracing::warn!(
+            task_id = %task.task_id,
+            error = %error,
+            "cannot finish review task"
+        ),
     }
 }
 
@@ -1668,351 +2070,35 @@ fn build_runtime(
     definition: &AgentDefinition,
     model: Arc<OpenAiCompatibleModel>,
     tools: ToolRegistry,
-    shell: Option<Arc<dyn Shell>>,
 ) -> anyhow::Result<AgentRuntime> {
-    if definition.role == "design_baseline:architect" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a design baseline agent but has no shell",
-                definition.name
-            )
-        })?;
-        let state_dir = foundry_shared::default_foundry_dir()
-            .join("state")
-            .join("design-baseline");
-        foundry_shared::ensure_private_dir(&state_dir).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot create design baseline state directory {}: {error}",
-                state_dir.display()
-            )
-        })?;
-        Ok(AgentRuntime::new_design_baseline(
-            model,
-            Arc::new(tools),
-            shell,
-            state_dir,
-        ))
-    } else if definition.role == "requirements_analysis:analyst" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a requirements analyst but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_requirement_analysis(
-            model,
-            Arc::new(tools),
-            shell,
-        ))
-    } else if definition.role == "requirements_analysis:definition_reviewer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a format reviewer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_requirement_definition_review(
-            model,
-            Arc::new(tools),
-            shell,
-        ))
-    } else if definition.role == "requirements_analysis:content_reviewer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a content reviewer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_requirement_content_review(
-            model,
-            Arc::new(tools),
-            shell,
-        ))
-    } else if definition.role == "requirements_analysis:style_reviewer" {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a style reviewer but has no shell",
-                definition.name
-            )
-        })?;
-        Ok(AgentRuntime::new_requirement_style_review(
-            model,
-            Arc::new(tools),
-            shell,
-        ))
-    } else if definition.role == "requirements_analysis:merge_request_creator" {
-        Ok(AgentRuntime::new_requirements_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "requirement_design:designer" {
-        Ok(AgentRuntime::new_requirement_quality_design(
-            model,
-            Arc::new(tools),
-        ))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("requirement_design:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_requirement_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "requirement_design:finalizer" {
-        Ok(AgentRuntime::new_requirement_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "requirement_design:merge_request_creator" {
-        Ok(AgentRuntime::new_requirements_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "code_develop:developer" {
-        Ok(AgentRuntime::new_code_develop(model, Arc::new(tools)))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("code_develop:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_code_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "code_develop:finalizer" {
-        Ok(AgentRuntime::new_code_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "integration_test:finalizer" {
-        Ok(AgentRuntime::new_integration_test_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "architecture_design:designer" {
-        Ok(AgentRuntime::new_architecture_quality_design(
-            model,
-            Arc::new(tools),
-        ))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("architecture_design:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_architecture_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "architecture_design:finalizer" {
-        Ok(AgentRuntime::new_architecture_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "architecture_design:merge_request_creator" {
-        Ok(AgentRuntime::new_architecture_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "detailed_design:designer" {
-        Ok(AgentRuntime::new_detail_quality_design(
-            model,
-            Arc::new(tools),
-        ))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("detailed_design:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_detail_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "detailed_design:finalizer" {
-        Ok(AgentRuntime::new_detail_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "detailed_design:merge_request_creator" {
-        Ok(AgentRuntime::new_detail_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "interaction_design:designer" {
-        Ok(AgentRuntime::new_interaction_quality_design(
-            model,
-            Arc::new(tools),
-        ))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("interaction_design:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_interaction_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "interaction_design:finalizer" {
-        Ok(AgentRuntime::new_interaction_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "interaction_design:merge_request_creator" {
-        Ok(AgentRuntime::new_interaction_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "visual_design:designer" {
-        Ok(AgentRuntime::new_visual_quality_design(
-            model,
-            Arc::new(tools),
-        ))
-    } else if let Some(level) = definition
-        .role
-        .strip_prefix("visual_design:l")
-        .and_then(|rest| rest.strip_suffix("_reviewer"))
-        .and_then(|level| level.parse::<u8>().ok())
-    {
-        Ok(AgentRuntime::new_visual_quality_review(
-            model,
-            Arc::new(tools),
-            level - 1,
-        ))
-    } else if definition.role == "visual_design:finalizer" {
-        Ok(AgentRuntime::new_visual_quality_finalize(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role == "visual_design:merge_request_creator" {
-        Ok(AgentRuntime::new_visual_design_merge_request(
-            model,
-            Arc::new(tools),
-        ))
-    } else if definition.role.ends_with(":summarizer") {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} is a CodeSummary agent but has no shell",
-                definition.name
-            )
-        })?;
-        // Which round this is comes from the role, not from the shape of the task input: the
-        // group round writes to a branch of its own and hands it over as a merge request, the
-        // project round commits to the shared `arche_branch`, so "the input did not look like a
-        // group" may not quietly pick the second one (`codesummary::Round`).
-        let round = if definition.role.starts_with("code_summary_group:") {
-            codesummary::Round::Group
-        } else {
-            codesummary::Round::Project
-        };
-        Ok(AgentRuntime::new_codesummary(
-            model,
-            Arc::new(tools),
-            shell,
-            round,
-        ))
-    } else if let Some(mode) = deterministic_mode(&definition.role) {
-        Ok(AgentRuntime::new_deterministic(
-            model,
-            mode,
-            Arc::new(tools),
-            shell,
-        ))
-    } else if let Some(mode) = hybrid_mode(&definition.role) {
-        Ok(AgentRuntime::new_hybrid(
-            model,
-            mode,
-            Arc::new(tools),
-            shell,
-        ))
-    } else {
-        Ok(AgentRuntime::new(model, Arc::new(tools)))
-    }
-}
-
-fn deterministic_mode(role: &str) -> Option<DeterministicMode> {
-    match role {
-        "code_develop:merge_request_creator" => Some(DeterministicMode::CodeMergeRequestCreator),
-        "code_develop:tester" => Some(DeterministicMode::CodeTester),
-        "code_develop:merger" => Some(DeterministicMode::CodeMerger),
-        "code_summary_group:merger" => Some(DeterministicMode::CodeSummaryMerger),
-        "design_consistency_maintenance:scanner" => {
-            Some(DeterministicMode::DesignConsistencyScanner)
-        }
-        "design_iteration:dispatcher" => Some(DeterministicMode::DesignDispatcher),
-        "design_iteration:verifier" => Some(DeterministicMode::DesignVerifier),
-        "architecture_design_iteration:dispatcher" => {
-            Some(DeterministicMode::ArchitectureDesignDispatcher)
-        }
-        "architecture_design_iteration:verifier" => {
-            Some(DeterministicMode::ArchitectureDesignVerifier)
-        }
-        "detailed_design_iteration:dispatcher" => Some(DeterministicMode::DetailedDesignDispatcher),
-        "detailed_design_iteration:verifier" => Some(DeterministicMode::DetailedDesignVerifier),
-        "development_iteration:dispatcher" => Some(DeterministicMode::DevelopmentDispatcher),
-        "development_iteration:verifier" => Some(DeterministicMode::DevelopmentVerifier),
-        "interaction_design_iteration:dispatcher" => {
-            Some(DeterministicMode::InteractionDesignDispatcher)
-        }
-        "interaction_design_iteration:verifier" => {
-            Some(DeterministicMode::InteractionDesignVerifier)
-        }
-        "visual_design_iteration:dispatcher" => Some(DeterministicMode::VisualDesignDispatcher),
-        "visual_design_iteration:verifier" => Some(DeterministicMode::VisualDesignVerifier),
-        "requirements_iteration:dispatcher" => Some(DeterministicMode::RequirementsDispatcher),
-        "requirements_iteration:verifier" => Some(DeterministicMode::RequirementsVerifier),
-        "test_iteration:dispatcher" => Some(DeterministicMode::TestDispatcher),
-        "test_iteration:verifier" => Some(DeterministicMode::TestVerifier),
-        "release:release_manager" => Some(DeterministicMode::ReleaseManager),
-        "release:verifier" => Some(DeterministicMode::ReleaseVerifier),
-        "release:deployer" => Some(DeterministicMode::ReleaseDeployer),
-        "release:observer" => Some(DeterministicMode::ReleaseObserver),
-        _ => None,
-    }
-}
-
-fn hybrid_mode(role: &str) -> Option<DeterministicMode> {
-    match role {
-        "design_consistency_maintenance:integrator" => {
-            Some(DeterministicMode::DesignConsistencyIntegrator)
-        }
-        "design:design_reviewer" => Some(DeterministicMode::DesignCleanupDesign),
-        "design_change:design_reviewer" => Some(DeterministicMode::DesignCleanupDesignChange),
-        "design_correction:design_reviewer" => {
-            Some(DeterministicMode::DesignCleanupDesignCorrection)
-        }
-        "design_baseline:integrator" => Some(DeterministicMode::DesignCleanupDesignBaseline),
-        _ => None,
-    }
+    let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
+        .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
+    let directory = std::env::var("FOUNDRY_AGENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            if Path::new("agents").is_dir() {
+                PathBuf::from("agents")
+            } else {
+                PathBuf::from("projects/foundry/agents")
+            }
+        });
+    let model: Arc<dyn graph_lang::llm::ModelGateway + Send + Sync> = model;
+    Ok(AgentRuntime::new(
+        definition.role.clone(),
+        directory.join(relative),
+        model,
+        Arc::new(tools),
+    ))
 }
 
 fn build_tools(
     definition: &AgentDefinition,
     client: &Arc<FoundryClient>,
     shell: Option<Arc<dyn Shell>>,
-    services: Arc<ServiceCapsules>,
 ) -> anyhow::Result<ToolRegistry> {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
-    if definition.role == "dispatcher" {
-        let _ = tools.register(Arc::new(TasksReadyListTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(AgentsListTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(AgentTemplatesListTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(AgentCreateForRoleTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskAssignAgentTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskStartTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
-        let _ = tools.register(Arc::new(TaskBindActorTool::new(Arc::clone(client))));
-    }
+
     for tool in &definition.tools {
         match tool.as_str() {
             "task_get" => {
@@ -2043,12 +2129,6 @@ fn build_tools(
             "task_add_link" => {
                 let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
             }
-            "task_remove_link" => {
-                let _ = tools.register(Arc::new(TaskRemoveLinkTool::new(Arc::clone(client))));
-            }
-            "task_links_list" => {
-                let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
-            }
             "issue_get" => {
                 let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
             }
@@ -2064,123 +2144,35 @@ fn build_tools(
             "issue_triage_batch" => {
                 let _ = tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
             }
-            "design_pool_batch" => {
-                let _ = tools.register(Arc::new(DesignPoolBatchTool::new(Arc::clone(client))));
-            }
-            "development_pool_batch" => {
-                let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
-            }
-            "architecture_design_pool_batch" => {
-                let _ = tools.register(Arc::new(ArchitectureDesignPoolBatchTool::new(Arc::clone(
-                    client,
-                ))));
-            }
-            "detailed_design_pool_batch" => {
-                let _ = tools.register(Arc::new(DetailedDesignPoolBatchTool::new(Arc::clone(
-                    client,
-                ))));
-            }
-            "interaction_pool_batch" => {
-                let _ = tools.register(Arc::new(InteractionPoolBatchTool::new(Arc::clone(client))));
-            }
-            "visual_pool_batch" => {
-                let _ = tools.register(Arc::new(VisualPoolBatchTool::new(Arc::clone(client))));
-            }
-            "requirements_pool_batch" => {
-                let _ =
-                    tools.register(Arc::new(RequirementsPoolBatchTool::new(Arc::clone(client))));
-            }
-            "tests_pool_batch" => {
-                let _ = tools.register(Arc::new(TestsPoolBatchTool::new(Arc::clone(client))));
+            "issue_triage_result" => {
+                let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
             }
             "issue_transition" => {
                 let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
             }
-            "issue_triage_result" => {
-                let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
-            }
-            "trigger_create" => {
-                let _ = tools.register(Arc::new(TriggerCreateTool::new(Arc::clone(client))));
-            }
-            "trigger_list" => {
-                let _ = tools.register(Arc::new(TriggerListTool::new(Arc::clone(client))));
-            }
-            "merge_request" => {
-                let _ = tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
+            "development_pool_batch" => {
+                let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
             }
             "git_merge_request" => {
                 let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
             }
-            "artifact_start" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("artifact_start requires a shell"))?;
-                let _ = tools.register(Arc::new(ArtifactStartTool::new(shell)));
-            }
-            "artifact_status" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("artifact_status requires a shell"))?;
-                let _ = tools.register(Arc::new(ArtifactStatusTool::new(shell)));
-            }
-            "artifact_logs" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("artifact_logs requires a shell"))?;
-                let _ = tools.register(Arc::new(ArtifactLogsTool::new(shell)));
-            }
-            "artifact_stop" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("artifact_stop requires a shell"))?;
-                let _ = tools.register(Arc::new(ArtifactStopTool::new(shell)));
-            }
-            "browser" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("browser requires a shell"))?;
-                let _ = tools.register(Arc::new(BrowserTool::new(shell)));
-            }
-            "desktop_screenshot" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("desktop_screenshot requires a shell"))?;
-                let _ = tools.register(Arc::new(DesktopScreenshotTool::new(shell)));
-            }
-            "desktop_input" => {
-                let shell = shell
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("desktop_input requires a shell"))?;
-                let _ = tools.register(Arc::new(DesktopInputTool::new(shell)));
-            }
-            "service_start" => {
-                let _ = tools.register(Arc::new(ServiceStartTool::new(Arc::clone(&services))));
-            }
-            "service_status" => {
-                let _ = tools.register(Arc::new(ServiceStatusTool::new(Arc::clone(&services))));
-            }
-            "service_logs" => {
-                let _ = tools.register(Arc::new(ServiceLogsTool::new(Arc::clone(&services))));
-            }
-            "service_stop" => {
-                let _ = tools.register(Arc::new(ServiceStopTool::new(Arc::clone(&services))));
+            "code" => {
+                let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
             }
             _ => {}
         }
     }
-    if definition.shell {
+
+    if definition.shell || definition.tools.iter().any(|tool| tool == "shell") {
         let shell = shell.ok_or_else(|| {
             anyhow::anyhow!(
                 "agent {} requires a shell but agentd did not create one",
                 definition.name
             )
         })?;
-        let _ = tools.register(Arc::new(ShellTool::new(Arc::clone(&shell))));
-        let _ = tools.register(Arc::new(ReadFileTool::new(Arc::clone(&shell))));
-        let _ = tools.register(Arc::new(ReadImageTool::new(Arc::clone(&shell))));
-        let _ = tools.register(Arc::new(WriteFileTool::new(Arc::clone(&shell))));
-        let _ = tools.register(Arc::new(EditFileTool::new(shell)));
+        let _ = tools.register(Arc::new(ShellTool::new(shell)));
     }
+
     Ok(tools)
 }
 
@@ -2239,64 +2231,5 @@ mod tests {
             GroupSummary::NothingToSubmit
         );
         assert_eq!(group_summary_outcome(None), GroupSummary::Unknown);
-    }
-
-    #[test]
-    fn mechanical_roles_do_not_use_the_llm_runtime() {
-        for role in [
-            "code_develop:merge_request_creator",
-            "code_develop:tester",
-            "code_develop:merger",
-            "code_summary_group:merger",
-            "design_consistency_maintenance:scanner",
-            "design_iteration:dispatcher",
-            "design_iteration:verifier",
-            "architecture_design_iteration:dispatcher",
-            "architecture_design_iteration:verifier",
-            "detailed_design_iteration:dispatcher",
-            "detailed_design_iteration:verifier",
-            "development_iteration:dispatcher",
-            "development_iteration:verifier",
-            "interaction_design_iteration:dispatcher",
-            "interaction_design_iteration:verifier",
-            "visual_design_iteration:dispatcher",
-            "visual_design_iteration:verifier",
-            "requirements_iteration:dispatcher",
-            "requirements_iteration:verifier",
-            "test_iteration:dispatcher",
-            "test_iteration:verifier",
-            "release:release_manager",
-            "release:verifier",
-            "release:deployer",
-            "release:observer",
-        ] {
-            assert!(
-                deterministic_mode(role).is_some(),
-                "{role} should use a deterministic runtime"
-            );
-        }
-        for role in [
-            "design_consistency_maintenance:integrator",
-            "design:design_reviewer",
-            "design_change:design_reviewer",
-            "design_correction:design_reviewer",
-            "design_baseline:integrator",
-        ] {
-            assert!(
-                hybrid_mode(role).is_some(),
-                "{role} should use a hybrid runtime"
-            );
-        }
-        for role in [
-            "code_develop:developer",
-            "code_develop:code_reviewer",
-            "release:approver",
-            "triage:triage",
-        ] {
-            assert!(
-                deterministic_mode(role).is_none() && hybrid_mode(role).is_none(),
-                "{role} needs judgment and should stay on the LLM runtime"
-            );
-        }
     }
 }

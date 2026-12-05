@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use graph_lang::def::parse_graph;
 use graph_lang::llm::{
-    LlmMessage, LlmRequest, LlmResponse, LlmToolCall, ModelError, ModelGateway, Tool,
+    LlmMessage, LlmRequest, LlmResponse, LlmToolCall, ModelError, ModelGateway, Tool, ToolContext,
     ToolDefinition, ToolOutput, ToolRegistry, Usage,
 };
 use graph_lang::loader::{GraphBuilder, MemoryGraphRegistry};
@@ -56,8 +56,12 @@ impl Tool for EchoTool {
         }
     }
 
-    async fn call(&self, arguments: Value) -> Result<ToolOutput, graph_lang::llm::ToolError> {
-        Ok(ToolOutput::Json(arguments))
+    async fn call(
+        &self,
+        arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, graph_lang::llm::ToolError> {
+        Ok(ToolOutput::json(arguments))
     }
 }
 

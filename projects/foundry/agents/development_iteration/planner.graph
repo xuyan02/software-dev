@@ -1,0 +1,22 @@
+# development_iteration:planner
+
+import "../agent.lib"
+
+def llm foundry.agent.development.planner {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/development_planner.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.development.planner agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

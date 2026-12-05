@@ -5,8 +5,14 @@ use std::collections::BTreeMap;
 use super::title::TitleTemplate;
 use crate::script::{EventAccess, EventFieldSet, ScriptScope, VarType, VariableValue};
 
-/// The only AST schema version this interpreter understands.
+/// The JSON/old-script AST version.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// The Lua workflow AST version: operations, events and stage actions are Lua.
+pub const LUA_SCHEMA_VERSION: u32 = 2;
+
+/// Every AST version the runtime understands.
+pub const SUPPORTED_SCHEMA_VERSIONS: [u32; 2] = [SCHEMA_VERSION, LUA_SCHEMA_VERSION];
 
 /// The reserved target that completes a task. It is a virtual stage: it is
 /// never declared in `stages` and never becomes the task's current stage.
@@ -164,6 +170,17 @@ pub struct WorkflowStage {
     /// Effects executed on every entry into this stage.
     #[serde(default)]
     pub created: Vec<CreatedEffect>,
+    /// Lua code that runs once every direct child task has settled.
+    ///
+    /// A stage with this field is a wait stage: it has no operations, events or
+    /// actions. When it is entered with no active children, the code runs
+    /// immediately. The code must call `enter(...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_children: Option<String>,
+    /// Lua conditional actions. Used by [`LUA_SCHEMA_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionSpec>,
+    /// Declarative transitions. Used by [`SCHEMA_VERSION`].
     #[serde(default)]
     pub transitions: Vec<TransitionSpec>,
     /// Stage to enter when a platform-level human rejection is sent from this
@@ -258,6 +275,20 @@ pub enum InitialValue {
     Bool(bool),
     Int(i64),
     String(String),
+}
+
+/// A Lua stage action: "when `when` is true, run `run`".
+///
+/// The Lua code moves the task with `enter("stage")`. If it does not call
+/// `enter`, evaluation continues with the next action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSpec {
+    /// Lua expression. It must produce a boolean.
+    pub when: String,
+    /// Lua statements.
+    #[serde(default)]
+    pub run: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

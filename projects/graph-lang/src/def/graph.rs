@@ -23,10 +23,46 @@ pub struct EdgeDef {
     pub condition: Option<Condition>,
 }
 
+/// A capsule the graph needs at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapsuleKind {
+    /// Persistent shell / workspace.
+    Shell,
+    /// Headless browser.
+    Browser,
+    /// Desktop GUI with screenshot and input.
+    Desktop,
+    /// Service capsule used by artifact tests.
+    Service,
+}
+
+impl CapsuleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Browser => "browser",
+            Self::Desktop => "desktop",
+            Self::Service => "service",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "shell" => Some(Self::Shell),
+            "browser" => Some(Self::Browser),
+            "desktop" => Some(Self::Desktop),
+            "service" => Some(Self::Service),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphDef {
     pub source: PathBuf,
     pub imports: Vec<String>,
+    /// Capsules the graph itself needs. Libraries do not declare capsules.
+    pub capsules: Vec<CapsuleKind>,
     pub schemas: Vec<SchemaDef>,
     pub node_defs: Vec<Arc<dyn NodeDef>>,
     pub nodes: Vec<NodeInstanceDef>,

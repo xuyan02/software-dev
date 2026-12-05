@@ -145,6 +145,13 @@ pub trait TriggerUseCases: Send + Sync {
         &self,
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError>;
+
+    /// Deterministically create the periodic full-repository code-optimization
+    /// trigger for a project if it is missing. Safe to call repeatedly.
+    async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError>;
 }
 
 pub struct TriggerService<TR, P, A, T> {
@@ -505,6 +512,13 @@ where
         project_id: Uuid,
     ) -> Result<Option<Trigger>, ServiceError> {
         TriggerService::ensure_test_iteration(self, project_id).await
+    }
+
+    async fn ensure_code_optimization(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Option<Trigger>, ServiceError> {
+        TriggerService::ensure_code_optimization(self, project_id).await
     }
 }
 

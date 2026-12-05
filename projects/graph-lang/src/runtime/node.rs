@@ -4,7 +4,7 @@ use crate::convert;
 use crate::def::{FnNodeDef, LlmNodeDef};
 use crate::llm::parse::{parse_json_content, tool_error_json};
 use crate::llm::tool::codes;
-use crate::llm::{LlmMessage, LlmRequest, ToolOutput};
+use crate::llm::{DEFAULT_MAX_TOOL_ROUNDS, LlmImage, LlmMessage, LlmRequest};
 use crate::schema::SchemaId;
 use async_trait::async_trait;
 use mlua::LuaSerdeExt;
@@ -22,14 +22,19 @@ pub trait Node {
 
 pub struct LlmNode {
     def: LlmNodeDef,
-    system: Template,
+    system: Vec<Template>,
     users: HashMap<SchemaId, Template>,
 }
 
 impl LlmNode {
-    pub fn new(def: LlmNodeDef) -> Result<Self, NodeError> {
-        let system = Template::parse(&def.system_prompt)
-            .map_err(|error| NodeError::Llm(error.to_string()))?;
+    /// `system_prompts` are the already-resolved texts, in declaration order.
+    pub fn new(def: LlmNodeDef, system_prompts: Vec<String>) -> Result<Self, NodeError> {
+        let mut system = Vec::with_capacity(system_prompts.len());
+
+        for prompt in system_prompts {
+            system
+                .push(Template::parse(&prompt).map_err(|error| NodeError::Llm(error.to_string()))?);
+        }
 
         let mut users = HashMap::new();
 
@@ -56,13 +61,19 @@ impl Node for LlmNode {
     async fn run(&self, ctx: &mut Context, input: TypedValue) -> Result<TypedValue, NodeError> {
         let input_value = input.value;
         let input_data = convert::to_data(&input_value).map_err(NodeError::Other)?;
+        let context_data = convert::to_data(&json!({
+            "task": ctx.task.clone(),
+            "state": ctx.state.clone(),
+        }))
+        .map_err(NodeError::Other)?;
 
-        let mut input_scope = Scope::new();
-        input_scope.set_root("input", input_data.clone());
+        let mut prompt_scope = Scope::new();
+        prompt_scope.set_root("input", input_data.clone());
+        prompt_scope.set_root("ctx", context_data.clone());
 
         let user = match self.users.get(&input.schema) {
             Some(template) => template
-                .render(&input_scope)
+                .render(&prompt_scope)
                 .map_err(|error| NodeError::Llm(error.to_string()))?,
             None => format!("{}:\n{}", input.schema, input_value),
         };
@@ -77,10 +88,19 @@ impl Node for LlmNode {
             .get(raw_schema)
             .map(|schema| schema.schema.clone());
 
-        let mut system = self
-            .system
-            .render(&input_scope)
-            .map_err(|error| NodeError::Llm(error.to_string()))?;
+        let mut system_parts = Vec::with_capacity(self.system.len());
+
+        for template in &self.system {
+            let rendered = template
+                .render(&prompt_scope)
+                .map_err(|error| NodeError::Llm(error.to_string()))?;
+
+            if !rendered.trim().is_empty() {
+                system_parts.push(rendered);
+            }
+        }
+
+        let mut system = system_parts.join("\n\n");
 
         if let Some(schema) = &schema_value {
             system.push_str("\n\nReturn only one JSON value matching this schema:\n");
@@ -93,11 +113,13 @@ impl Node for LlmNode {
             .ok_or_else(|| NodeError::Llm("llm model is not configured".to_owned()))?;
         let model_name = ctx.model_name.clone();
         let params = ctx.llm_params.clone();
+        // Tool choice is runtime configuration, not graph configuration.
         let tools = ctx
             .llm_tools
             .as_ref()
             .map(|registry| registry.definitions())
             .unwrap_or_default();
+        let tool_context = ctx.tool_context().clone();
 
         let mut messages = Vec::new();
 
@@ -107,24 +129,32 @@ impl Node for LlmNode {
         messages.push(LlmMessage::user(user));
 
         let mut output_retries = 0u8;
+        let max_tool_rounds = params.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+        let mut tool_rounds = 0usize;
 
-        for _ in 0..=16 {
-            let response = model
-                .complete(LlmRequest {
-                    model: model_name.clone(),
-                    params: params.clone(),
-                    messages: messages.clone(),
-                    tools: tools.clone(),
-                    response_schema: schema_value.clone(),
-                })
-                .await
-                .map_err(|error| NodeError::Llm(error.to_string()))?;
+        loop {
+            let complete = model.complete(LlmRequest {
+                model: model_name.clone(),
+                params: params.clone(),
+                messages: messages.clone(),
+                tools: tools.clone(),
+                response_schema: schema_value.clone(),
+            });
+            let response = match params.timeout {
+                Some(limit) => tokio::time::timeout(limit, complete).await.map_err(|_| {
+                    NodeError::Llm(format!("llm request timed out after {limit:?}"))
+                })?,
+                None => complete.await,
+            }
+            .map_err(|error| NodeError::Llm(error.to_string()))?;
 
             tracing::debug!(
                 input_tokens = response.usage.input_tokens,
                 output_tokens = response.usage.output_tokens,
+                node = %self.def.name,
                 "llm response"
             );
+            ctx.add_usage(response.usage);
 
             let message = response.message;
             messages.push(message.clone());
@@ -158,8 +188,9 @@ impl Node for LlmNode {
                     Some(transform) => {
                         let raw_data = convert::to_data(&raw).map_err(NodeError::Other)?;
                         let mut transform_scope = Scope::new();
-                        transform_scope.set_root("input", input_data);
+                        transform_scope.set_root("input", input_data.clone());
                         transform_scope.set_root("llm", raw_data);
+                        transform_scope.set_root("ctx", context_data.clone());
 
                         let value = transform
                             .eval(&mut transform_scope)
@@ -178,18 +209,41 @@ impl Node for LlmNode {
                 });
             }
 
+            tool_rounds += 1;
+            if tool_rounds > max_tool_rounds {
+                return Err(NodeError::Llm(format!(
+                    "llm node `{}` ran {max_tool_rounds} tool rounds without a final answer",
+                    self.def.name
+                )));
+            }
+
             let registry = ctx.llm_tools.clone();
 
             for call in message.tool_calls {
+                let mut images = Vec::new();
                 let content = if let Some(error) = &call.argument_error {
                     tool_error_json(codes::INVALID_ARGUMENTS, error)
                 } else {
                     match &registry {
-                        Some(registry) => match registry.call(&call.name, call.arguments).await {
-                            Ok(ToolOutput::Text(text)) => serde_json::Value::String(text),
-                            Ok(ToolOutput::Json(value)) => value,
-                            Err(error) => tool_error_json(error.code, &error.message),
-                        },
+                        Some(registry) => {
+                            match registry
+                                .call(&call.name, call.arguments, &tool_context)
+                                .await
+                            {
+                                Ok(output) => {
+                                    images = output
+                                        .images
+                                        .into_iter()
+                                        .map(|image| LlmImage {
+                                            media_type: image.media_type,
+                                            data_base64: image.data_base64,
+                                        })
+                                        .collect();
+                                    serde_json::Value::String(output.content)
+                                }
+                                Err(error) => tool_error_json(error.code, &error.message),
+                            }
+                        }
                         None => {
                             tool_error_json(codes::UNKNOWN_TOOL, "no tool registry is configured")
                         }
@@ -202,10 +256,15 @@ impl Node for LlmNode {
                 };
 
                 messages.push(LlmMessage::tool(call.id, content));
+
+                if !images.is_empty() {
+                    messages.push(
+                        LlmMessage::user("Images returned by the previous tool call.")
+                            .with_images(images),
+                    );
+                }
             }
         }
-
-        Err(NodeError::Llm("llm tool loop exceeded".to_owned()))
     }
 }
 
@@ -264,6 +323,7 @@ impl Node for FnNode {
             .map_err(lua_error)?;
 
         let tools = ctx.tools.clone();
+        let tool_context = ctx.tool_context().clone();
         let tool = lua
             .create_function(
                 move |lua, (name, arguments): (String, mlua::Value)| -> mlua::Result<mlua::Value> {
@@ -273,7 +333,7 @@ impl Node for FnNode {
 
                     let arguments: serde_json::Value = lua.from_value(arguments)?;
                     let result = tools
-                        .call(&name, &arguments)
+                        .call(&name, &arguments, &tool_context)
                         .map_err(mlua::Error::RuntimeError)?;
 
                     lua.to_value(&result)

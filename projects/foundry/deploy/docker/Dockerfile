@@ -12,7 +12,7 @@ COPY .cargo ./.cargo
 # missing. `projects/data-core`, `projects/template-core` and
 # `shared/templates/rust-service` are members too.
 COPY projects/arche ./projects/arche
-COPY projects/graph-agent ./projects/graph-agent
+COPY projects/graph-lang ./projects/graph-lang
 COPY projects/foundry ./projects/foundry
 COPY projects/data-core ./projects/data-core
 COPY projects/template-core ./projects/template-core
@@ -61,6 +61,8 @@ COPY --from=builder /src/target/release/foundry-agentd /usr/local/bin/foundry-ag
 COPY --from=builder /src/target/release/arche /usr/local/bin/arche
 COPY projects/foundry/deploy/docker/capsule-setup.sh /usr/local/bin/foundry-capsule-setup
 COPY --from=editor /src/web/workflow-editor/dist /usr/local/share/foundry-editor
+COPY projects/foundry/workflows /usr/local/share/foundry-workflows
+COPY projects/foundry/agents /usr/local/share/foundry-agents
 # Both binaries read `~/.foundry/foundry.toml`; the compose file mounts a volume
 # here so the Arche repositories, agent workspaces and the credential master key
 # survive a container rebuild.
@@ -68,5 +70,7 @@ USER foundry
 EXPOSE 8080
 ENV FOUNDRY_ADDR=0.0.0.0:8080 \
     FOUNDRY_EDITOR_DIR=/usr/local/share/foundry-editor \
+    FOUNDRY_WORKFLOW_DIR=/usr/local/share/foundry-workflows \
+    FOUNDRY_AGENT_DIR=/usr/local/share/foundry-agents \
     RUST_LOG=foundry=info,tower_http=info
 ENTRYPOINT ["foundry-control-plane"]

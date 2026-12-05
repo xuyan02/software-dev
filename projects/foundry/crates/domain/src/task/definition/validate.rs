@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::Serialize;
 
 use super::ast::{
-    CreatedEffect, ENDED_STAGE, InitialValue, OperationSpec, SCHEMA_VERSION, StageScriptScope,
-    VarSpec, WorkflowBody, WorkflowStage,
+    CreatedEffect, ENDED_STAGE, InitialValue, LUA_SCHEMA_VERSION, OperationSpec,
+    SUPPORTED_SCHEMA_VERSIONS, StageScriptScope, VarSpec, WorkflowBody, WorkflowStage,
 };
+use super::lua;
 use crate::script::{
     EventAccess, ScriptIssue, VarType, compile_action, compile_condition, is_reserved,
 };
@@ -68,12 +69,12 @@ impl Validation {
 pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validation {
     let mut validation = Validation::default();
 
-    if body.schema_version != SCHEMA_VERSION {
+    if !SUPPORTED_SCHEMA_VERSIONS.contains(&body.schema_version) {
         validation.error(
             "schema_version",
             "unsupported_schema_version",
             format!(
-                "schema_version must be {SCHEMA_VERSION}, got {}",
+                "schema_version must be one of {SUPPORTED_SCHEMA_VERSIONS:?}, got {}",
                 body.schema_version
             ),
         );
@@ -257,11 +258,12 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
             &known_stage_names,
             &task_var_types,
             is_known,
+            body.schema_version == LUA_SCHEMA_VERSION,
             &mut validation,
         );
         global_reads.extend(scripts.reads.iter().cloned());
         global_writes.extend(scripts.writes.iter().cloned());
-        transition_count += stage.transitions.len();
+        transition_count += stage.transitions.len() + stage.actions.len();
         stage_scripts.push(scripts);
     }
 
@@ -313,6 +315,7 @@ fn validate_stage(
     stage_names: &HashSet<&str>,
     task_var_types: &BTreeMap<String, VarType>,
     is_known: &dyn Fn(&str) -> bool,
+    lua: bool,
     validation: &mut Validation,
 ) -> StageScripts {
     let mut active_roles = HashSet::new();
@@ -354,6 +357,36 @@ fn validate_stage(
             );
         }
     }
+    if stage.wait_for_children.is_some() {
+        if !lua {
+            validation.error(
+                format!("{path}.wait_for_children"),
+                "wait_for_children_in_v1",
+                "wait_for_children is only available in a Lua workflow",
+            );
+        }
+        if !stage.operations.is_empty()
+            || !stage.events.is_empty()
+            || !stage.actions.is_empty()
+            || !stage.transitions.is_empty()
+        {
+            validation.error(
+                format!("{path}.wait_for_children"),
+                "wait_stage_has_other_triggers",
+                "a wait_for_children stage cannot declare operations, events, actions or transitions",
+            );
+        }
+        if let Some(run) = &stage.wait_for_children
+            && let Err(error) = lua::validate_chunk(run)
+        {
+            validation.error(
+                format!("{path}.wait_for_children"),
+                "invalid_lua",
+                format!("wait_for_children Lua does not compile: {error}"),
+            );
+        }
+    }
+
     let script_scope = StageScriptScope::new(task_var_types, declared_roles, stage);
 
     let mut scripts = StageScripts::default();
@@ -369,14 +402,15 @@ fn validate_stage(
         // platform's, so it is refused here like the other three. `failed` is deliberately not
         // in this list: a workflow operation of that name takes precedence over the platform
         // failure operation.
-        if [
-            START_OPERATION,
-            ACCEPT_OPERATION,
-            REJECT_OPERATION,
-            RETRY_OPERATION,
-            ABANDON_OPERATION,
-        ]
-        .contains(&operation.name.as_str())
+        if !lua
+            && [
+                START_OPERATION,
+                ACCEPT_OPERATION,
+                REJECT_OPERATION,
+                RETRY_OPERATION,
+                ABANDON_OPERATION,
+            ]
+            .contains(&operation.name.as_str())
         {
             validation.error(
                 format!("{operation_path}.name"),
@@ -394,7 +428,15 @@ fn validate_stage(
                 format!("operation {:?} is declared more than once", operation.name),
             );
         }
-        if let Some(compiled) = compile_stage_action(
+        if lua {
+            if let Err(error) = lua::validate_chunk(&operation.action) {
+                validation.error(
+                    format!("{operation_path}.action"),
+                    "invalid_lua",
+                    format!("operation Lua does not compile: {error}"),
+                );
+            }
+        } else if let Some(compiled) = compile_stage_action(
             &operation.action,
             &script_scope,
             is_known,
@@ -420,7 +462,15 @@ fn validate_stage(
                 ),
             );
         }
-        if let Some(compiled) = compile_stage_action(
+        if lua {
+            if let Err(error) = lua::validate_chunk(&event.action) {
+                validation.error(
+                    format!("{event_path}.action"),
+                    "invalid_lua",
+                    format!("event Lua does not compile: {error}"),
+                );
+            }
+        } else if let Some(compiled) = compile_stage_action(
             &event.action,
             &script_scope,
             is_known,
@@ -473,70 +523,103 @@ fn validate_stage(
     }
 
     let mut transition_reads = Vec::new();
-    for (transition_index, transition) in stage.transitions.iter().enumerate() {
-        let transition_path = format!("{path}.transitions[{transition_index}]");
-        if transition.on.trim().is_empty() {
+    if lua {
+        if !stage.transitions.is_empty() {
             validation.error(
-                format!("{transition_path}.on"),
-                "invalid_transition_on",
-                "on must be a non-empty boolean expression",
+                format!("{path}.transitions"),
+                "transitions_in_lua_workflow",
+                "Lua workflows move with enter(...); declarative transitions are not allowed",
             );
-        } else if let Some(reads) = compile_stage_condition(
-            &transition.on,
-            &script_scope,
-            is_known,
-            format!("{transition_path}.on"),
-            validation,
-        ) {
-            transition_reads.push((transition_index, reads.clone()));
-            scripts.reads.extend(reads);
         }
-        if !transition.action.trim().is_empty()
-            && let Some(compiled) = compile_stage_action(
-                &transition.action,
+        for (action_index, action) in stage.actions.iter().enumerate() {
+            let action_path = format!("{path}.actions[{action_index}]");
+            if action.when.trim().is_empty() {
+                validation.error(
+                    format!("{action_path}.when"),
+                    "empty_action_condition",
+                    "action condition must not be empty",
+                );
+            } else if let Err(error) = lua::validate_expression(&action.when) {
+                validation.error(
+                    format!("{action_path}.when"),
+                    "invalid_lua",
+                    format!("action condition does not compile: {error}"),
+                );
+            }
+            if let Err(error) = lua::validate_chunk(&action.run) {
+                validation.error(
+                    format!("{action_path}.run"),
+                    "invalid_lua",
+                    format!("action Lua does not compile: {error}"),
+                );
+            }
+        }
+    } else {
+        for (transition_index, transition) in stage.transitions.iter().enumerate() {
+            let transition_path = format!("{path}.transitions[{transition_index}]");
+            if transition.on.trim().is_empty() {
+                validation.error(
+                    format!("{transition_path}.on"),
+                    "invalid_transition_on",
+                    "on must be a non-empty boolean expression",
+                );
+            } else if let Some(reads) = compile_stage_condition(
+                &transition.on,
                 &script_scope,
                 is_known,
-                EventAccess::Condition,
-                format!("{transition_path}.action"),
+                format!("{transition_path}.on"),
                 validation,
-            )
-        {
-            scripts.reads.extend(compiled.0);
-            scripts.writes.extend(compiled.1);
+            ) {
+                transition_reads.push((transition_index, reads.clone()));
+                scripts.reads.extend(reads);
+            }
+            if !transition.action.trim().is_empty()
+                && let Some(compiled) = compile_stage_action(
+                    &transition.action,
+                    &script_scope,
+                    is_known,
+                    EventAccess::Condition,
+                    format!("{transition_path}.action"),
+                    validation,
+                )
+            {
+                scripts.reads.extend(compiled.0);
+                scripts.writes.extend(compiled.1);
+            }
+            if transition.to != ENDED_STAGE && !stage_names.contains(transition.to.as_str()) {
+                validation.error(
+                    format!("{transition_path}.to"),
+                    "unknown_stage",
+                    format!(
+                        "transition target {:?} is not a declared stage or {ENDED_STAGE:?}",
+                        transition.to
+                    ),
+                );
+            }
         }
-        if transition.to != ENDED_STAGE && !stage_names.contains(transition.to.as_str()) {
-            validation.error(
-                format!("{transition_path}.to"),
-                "unknown_stage",
-                format!(
-                    "transition target {:?} is not a declared stage or {ENDED_STAGE:?}",
-                    transition.to
-                ),
-            );
-        }
-    }
 
-    // `unused_variable`: never read by any action or `on` in this stage.
-    for name in stage.vars.keys() {
-        if !scripts.reads.contains(name) {
-            validation.warning(
-                format!("{path}.vars.{name}"),
-                "unused_variable",
-                format!("variable {name:?} is never read by any action or on"),
-            );
+        // `unused_variable`: never read by any action or `on` in this stage.
+        for name in stage.vars.keys() {
+            if !scripts.reads.contains(name) {
+                validation.warning(
+                    format!("{path}.vars.{name}"),
+                    "unused_variable",
+                    format!("variable {name:?} is never read by any action or on"),
+                );
+            }
         }
-    }
 
-    let stage_writes = scripts.writes.clone();
-    for (transition_index, reads) in &transition_reads {
-        if reads.is_empty() || reads.iter().any(|name| stage_writes.contains(name)) {
-            continue;
+        let stage_writes = scripts.writes.clone();
+        for (transition_index, reads) in &transition_reads {
+            if reads.is_empty() || reads.iter().any(|name| stage_writes.contains(name)) {
+                continue;
+            }
+            scripts.never_triggered.push((
+                format!("{path}.transitions[{transition_index}].on"),
+                reads.clone(),
+                stage_writes.clone(),
+            ));
         }
-        scripts.never_triggered.push((
-            format!("{path}.transitions[{transition_index}].on"),
-            reads.clone(),
-            stage_writes.clone(),
-        ));
     }
 
     scripts

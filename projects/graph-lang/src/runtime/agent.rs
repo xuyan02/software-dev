@@ -37,6 +37,11 @@ impl Agent {
         &self.graph
     }
 
+    /// Capsules this agent's graph needs.
+    pub fn capsules(&self) -> &[crate::def::CapsuleKind] {
+        self.graph.capsules()
+    }
+
     pub fn into_graph(self) -> Graph {
         self.graph
     }

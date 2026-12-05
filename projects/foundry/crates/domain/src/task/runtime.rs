@@ -1,3 +1,4 @@
+use crate::task::definition::LUA_SCHEMA_VERSION;
 use crate::{
     ABANDON_OPERATION, ACCEPT_OPERATION, ChildState, DependencyState, FAILED_OPERATION,
     OperationName, REJECT_OPERATION, RETRY_OPERATION, START_OPERATION, TaskActorDAO, TaskDAO,
@@ -65,6 +66,13 @@ pub async fn apply(
         event => event,
     };
 
+    // Lua workflows own every stage operation, including names the old
+    // platform reserved (`approve`, `reject`, `retry`). Only `start` remains a
+    // task lifecycle command for them.
+    let lua_workflow = workflow
+        .body()
+        .is_some_and(|body| body.schema_version == LUA_SCHEMA_VERSION);
+
     match &event {
         TaskEvent::Operation { operation, .. } if operation.as_str() == START_OPERATION => {
             // Platform-level start: no workflow operation, no role check. The
@@ -73,7 +81,9 @@ pub async fn apply(
             ctx.set_state(TaskState::InProgress)?;
             return Ok(ctx.into_mutation());
         }
-        TaskEvent::Operation { operation, .. } if operation.as_str() == ACCEPT_OPERATION => {
+        TaskEvent::Operation { operation, .. }
+            if !lua_workflow && operation.as_str() == ACCEPT_OPERATION =>
+        {
             // Platform-level acceptance: requirements document project-layer
             // approval is the human acceptance, so close the linked
             // clarification task with result `approved` without requiring a
@@ -85,7 +95,8 @@ pub async fn apply(
         TaskEvent::Operation {
             operation,
             actor_id,
-        } if operation.as_str() == FAILED_OPERATION
+        } if !lua_workflow
+            && operation.as_str() == FAILED_OPERATION
             && !declares_failed_operation(workflow, &task) =>
         {
             // Failure is a task state, not a workflow stage. The stage stays
@@ -102,7 +113,9 @@ pub async fn apply(
             ctx.set_state(TaskState::Failed)?;
             return Ok(ctx.into_mutation());
         }
-        TaskEvent::Operation { operation, .. } if operation.as_str() == RETRY_OPERATION => {
+        TaskEvent::Operation { operation, .. }
+            if !lua_workflow && operation.as_str() == RETRY_OPERATION =>
+        {
             // A retry is the answer to a failed task, and `retry_to` is what makes it mean
             // something: the stage the task goes back to. It used to work the other way round
             // - a failed task only had its state set back to `in_progress` (and kept the
@@ -183,12 +196,16 @@ pub async fn apply(
                 .await?;
             return Ok(ctx.into_mutation());
         }
-        TaskEvent::Operation { operation, .. } if operation.as_str() == ABANDON_OPERATION => {
+        TaskEvent::Operation { operation, .. }
+            if !lua_workflow && operation.as_str() == ABANDON_OPERATION =>
+        {
             let mut ctx = WorkflowContext::new(workflow, task, actors, dependencies, children, now);
             ctx.complete_task(Some(TaskResult::new("abandoned")))?;
             return Ok(ctx.into_mutation());
         }
-        TaskEvent::Operation { operation, .. } if operation.as_str() == REJECT_OPERATION => {
+        TaskEvent::Operation { operation, .. }
+            if !lua_workflow && operation.as_str() == REJECT_OPERATION =>
+        {
             // Platform-level rejection from a human review: return to the
             // workflow's initial stage (the drafting stage). Annotations carry
             // the concrete revision feedback.

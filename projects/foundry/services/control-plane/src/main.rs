@@ -47,6 +47,7 @@ mod migrations;
 mod platform_agents;
 mod project_purge;
 mod supervisor;
+mod workflow_catalog;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -81,8 +82,26 @@ async fn main() -> anyhow::Result<()> {
     store.seed_builtin_workflows().await?;
     let events = Arc::new(PostgresEventSink::new(store.pool().clone()));
     let policy = Arc::new(DemoPolicy);
-    let workflows: Arc<dyn WorkflowCatalog> =
+    let workflow_dir = std::env::var("FOUNDRY_WORKFLOW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("workflows"));
+    match foundry_domain::task::definition::files::load_directory(&workflow_dir) {
+        Ok(count) => tracing::info!(
+            directory = %workflow_dir.display(),
+            count,
+            "loaded file-system workflow definitions"
+        ),
+        Err(error) => tracing::warn!(
+            directory = %workflow_dir.display(),
+            %error,
+            "cannot load file-system workflow definitions"
+        ),
+    }
+    let database_workflows: Arc<dyn WorkflowCatalog> =
         Arc::new(PostgresWorkflowCatalog::new(store.pool().clone()));
+    let workflows: Arc<dyn WorkflowCatalog> = Arc::new(
+        workflow_catalog::CompositeWorkflowCatalog::new(database_workflows),
+    );
     let task_dispatcher: Arc<dyn TaskDispatcher> = Arc::new(PostgresTaskDispatcher::new(
         store.pool().clone(),
         Arc::clone(&workflows),
@@ -268,14 +287,26 @@ async fn main() -> anyhow::Result<()> {
     match ProjectRepository::list(store.as_ref(), ProjectFilter::default()).await {
         Ok(projects) => {
             for project in projects {
-                if let Err(error) = triggers.ensure_daily_check(project.id).await {
+                if let Err(error) = triggers.ensure_code_optimization(project.id).await {
                     tracing::warn!(
                         project_id = %project.id,
                         %error,
-                        "cannot ensure default daily-check trigger"
+                        "cannot ensure default code-optimization trigger"
                     );
                 }
                 if let Some(root_id) = project.root_task_id {
+                    // File-system root workflows create triage themselves. The
+                    // legacy ensure pass only applies to database roots.
+                    let file_root = task_use_cases
+                        .get(project.id, root_id, TaskViewer::system())
+                        .await
+                        .is_ok_and(|task| {
+                            task.workflow_version
+                                >= foundry_domain::task::definition::files::FILE_VERSION_BASE
+                        });
+                    if file_root {
+                        continue;
+                    }
                     // Same trap as `ensure_iteration_task`: the default filter leaves `limit`
                     // unset, which the Postgres adapter binds as `limit 100` over
                     // `order by created_at` - the *oldest* hundred tasks. The persistent triage
@@ -423,6 +454,12 @@ async fn main() -> anyhow::Result<()> {
         quality,
         agent_logs,
         workflows: workflows_admin,
+        workflow_catalog: Arc::clone(&workflows),
+        code: Arc::new(foundry_api_http::CodeAccess::new(git_gateway_root.clone())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(Arc::clone(&store))),
+        file_scores: Arc::new(foundry_app::FileQualityScoreService::new(Arc::clone(
+            &store,
+        ))),
         task_links,
         auth,
         setup,

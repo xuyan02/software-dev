@@ -1,4 +1,5 @@
 use graph_lang::def::parse_graph;
+use graph_lang::llm::ToolContext;
 use graph_lang::loader::{GraphBuilder, MemoryGraphRegistry};
 use graph_lang::runtime::{ToolRuntime, TypedValue};
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::sync::Arc;
 struct EchoTool;
 
 impl ToolRuntime for EchoTool {
-    fn call(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+    fn call(&self, name: &str, arguments: &Value, _context: &ToolContext) -> Result<Value, String> {
         Ok(json!({
             "name": name,
             "arguments": arguments,

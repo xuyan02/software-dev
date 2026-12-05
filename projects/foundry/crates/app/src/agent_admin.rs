@@ -22,6 +22,11 @@ pub trait AgentAdminUseCases: Send + Sync {
         actor: Actor,
         project_id: Option<Uuid>,
     ) -> Result<Vec<AgentDefinition>, ServiceError>;
+    /// The definition an agent process runs.
+    ///
+    /// An agent may read its own definition without the human administrator
+    /// role the management surface requires.
+    async fn definition(&self, actor: Actor, id: Uuid) -> Result<AgentDefinition, ServiceError>;
     /// Ensure the project has a running Task Dispatcher. Called when a project is
     /// created; startup provisioning uses the same path.
     async fn ensure_project_dispatcher(&self, project_id: Uuid);

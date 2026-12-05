@@ -1,5 +1,6 @@
 use crate::schema::SchemaId;
 use std::any::Any;
+use std::path::PathBuf;
 use template_core::ValueExpr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +17,23 @@ pub trait NodeDef: Send + Sync + std::fmt::Debug + 'static {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// One system prompt: inline text, or an `.md` file read relative to the
+/// definition file that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemPrompt {
+    Inline(String),
+    File(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmNodeDef {
     pub name: String,
     pub input_schemas: Vec<SchemaId>,
     pub output_schema: SchemaId,
     pub llm_schema: Option<SchemaId>,
-    pub system_prompt: String,
+    /// System prompts in declaration order. The runtime renders each one and
+    /// joins the non-empty results with a blank line.
+    pub system_prompts: Vec<SystemPrompt>,
     pub user_prompts: Vec<(SchemaId, String)>,
     pub transform: Option<ValueExpr>,
 }

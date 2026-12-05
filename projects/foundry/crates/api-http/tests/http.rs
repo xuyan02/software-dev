@@ -246,6 +246,10 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
             std::env::temp_dir().join(format!("foundry-agent-logs-{}", Uuid::now_v7())),
         )),
         workflows: workflows_admin,
+        workflow_catalog: catalog,
+        code: Arc::new(foundry_api_http::CodeAccess::new(std::env::temp_dir())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(store.clone())),
+        file_scores: Arc::new(foundry_app::FileQualityScoreService::new(store.clone())),
         quality,
         task_links,
         auth,
@@ -1366,13 +1370,9 @@ async fn project_creation_creates_the_default_triggers() {
     .await;
     let triggers = triggers.as_array().unwrap();
     assert_eq!(triggers.len(), 1);
-    assert_eq!(triggers[0]["workflow_id"], "daily_check");
-    assert_eq!(
-        triggers[0]["description"],
-        "按计划运行需求设计、技术设计、代码和日常测试检查。"
-    );
-    assert_eq!(triggers[0]["description_template"], "运行全面日常检查。");
-    assert_eq!(triggers[0]["schedule"], "daily@09:00");
+    assert_eq!(triggers[0]["workflow_id"], "code_optimization");
+    assert_eq!(triggers[0]["name"], "代码优化");
+    assert_eq!(triggers[0]["schedule"], "every:10080");
 }
 
 #[tokio::test]
@@ -1854,6 +1854,10 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
             std::env::temp_dir().join(format!("foundry-agent-logs-{}", Uuid::now_v7())),
         )),
         workflows: workflows_admin,
+        workflow_catalog: catalog,
+        code: Arc::new(foundry_api_http::CodeAccess::new(std::env::temp_dir())),
+        code_comments: Arc::new(foundry_app::CodeCommentService::new(store.clone())),
+        file_scores: Arc::new(foundry_app::FileQualityScoreService::new(store.clone())),
         quality,
         task_links,
         auth: auth.clone(),

@@ -1,8 +1,8 @@
-use super::graph::{EdgeDef, EdgeTarget, GraphDef, LibraryDef, NodeInstanceDef};
-use super::node::{FnNodeDef, FnScript, LlmNodeDef, NodeDef};
+use super::graph::{CapsuleKind, EdgeDef, EdgeTarget, GraphDef, LibraryDef, NodeInstanceDef};
+use super::node::{FnNodeDef, FnScript, LlmNodeDef, NodeDef, SystemPrompt};
 use crate::schema::{SchemaDef, SchemaId};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use template_core::{Condition, ValueExpr};
 
@@ -20,6 +20,7 @@ pub fn parse_graph(source: &str, path: PathBuf) -> Result<GraphDef, ParseError> 
     Ok(GraphDef {
         source: path,
         imports: parsed.imports,
+        capsules: parsed.capsules,
         schemas: parsed.schemas,
         node_defs: parsed.node_defs,
         nodes: parsed.nodes,
@@ -60,6 +61,13 @@ pub fn parse_library(source: &str, path: PathBuf) -> Result<LibraryDef, ParseErr
             message: "library files cannot declare exit".to_owned(),
         });
     }
+    if !parsed.capsules.is_empty() {
+        return Err(ParseError {
+            line: 1,
+            column: 1,
+            message: "library files cannot declare capsules".to_owned(),
+        });
+    }
 
     Ok(LibraryDef {
         source: path,
@@ -71,6 +79,7 @@ pub fn parse_library(source: &str, path: PathBuf) -> Result<LibraryDef, ParseErr
 
 struct ParsedFile {
     imports: Vec<String>,
+    capsules: Vec<CapsuleKind>,
     schemas: Vec<SchemaDef>,
     node_defs: Vec<Arc<dyn NodeDef>>,
     nodes: Vec<NodeInstanceDef>,
@@ -79,10 +88,11 @@ struct ParsedFile {
     exit: Option<SchemaId>,
 }
 
-fn parse_file(source: &str, _path: PathBuf) -> Result<ParsedFile, ParseError> {
+fn parse_file(source: &str, path: PathBuf) -> Result<ParsedFile, ParseError> {
     let mut cursor = Cursor::new(source);
     let mut parsed = ParsedFile {
         imports: Vec::new(),
+        capsules: Vec::new(),
         schemas: Vec::new(),
         node_defs: Vec::new(),
         nodes: Vec::new(),
@@ -104,6 +114,19 @@ fn parse_file(source: &str, _path: PathBuf) -> Result<ParsedFile, ParseError> {
             "import" => {
                 parsed.imports.push(cursor.parse_quoted_string()?);
             }
+            "capsule" => loop {
+                let name = cursor.parse_ident()?;
+                let capsule = CapsuleKind::parse(&name)
+                    .ok_or_else(|| cursor.error(format!("unknown capsule `{name}`")))?;
+                if parsed.capsules.contains(&capsule) {
+                    return Err(cursor.error(format!("duplicate capsule `{name}`")));
+                }
+                parsed.capsules.push(capsule);
+                cursor.skip_ws_comments();
+                if !cursor.consume_char(',') {
+                    break;
+                }
+            },
             "schema" => {
                 let name = cursor.parse_dotted_name()?;
                 cursor.expect_char('{')?;
@@ -113,7 +136,7 @@ fn parse_file(source: &str, _path: PathBuf) -> Result<ParsedFile, ParseError> {
                 parsed.schemas.push(schema);
             }
             "def" => {
-                let node_def = parse_node_def(&mut cursor)?;
+                let node_def = parse_node_def(&mut cursor, &path)?;
                 parsed.node_defs.push(node_def);
             }
             "node" => {
@@ -145,13 +168,13 @@ fn parse_file(source: &str, _path: PathBuf) -> Result<ParsedFile, ParseError> {
     Ok(parsed)
 }
 
-fn parse_node_def(cursor: &mut Cursor<'_>) -> Result<Arc<dyn NodeDef>, ParseError> {
+fn parse_node_def(cursor: &mut Cursor<'_>, path: &Path) -> Result<Arc<dyn NodeDef>, ParseError> {
     let kind = cursor.parse_ident()?;
     let name = cursor.parse_dotted_name()?;
     cursor.expect_char('{')?;
 
     match kind.as_str() {
-        "llm" => parse_llm_node_def(cursor, name),
+        "llm" => parse_llm_node_def(cursor, name, path),
         "fn" => parse_fn_node_def(cursor, name),
         other => Err(cursor.error(format!("unknown node definition kind `{other}`"))),
     }
@@ -160,11 +183,12 @@ fn parse_node_def(cursor: &mut Cursor<'_>) -> Result<Arc<dyn NodeDef>, ParseErro
 fn parse_llm_node_def(
     cursor: &mut Cursor<'_>,
     name: String,
+    path: &Path,
 ) -> Result<Arc<dyn NodeDef>, ParseError> {
     let mut input_schemas = Vec::new();
     let mut output_schema = None;
     let mut llm_schema = None;
-    let mut system_prompt = None;
+    let mut system_prompts = Vec::new();
     let mut user_prompts = Vec::new();
     let mut transform = None;
 
@@ -192,10 +216,7 @@ fn parse_llm_node_def(
                 }
             }
             "system" => {
-                let value = cursor.parse_triple_string()?;
-                if system_prompt.replace(value).is_some() {
-                    return Err(cursor.error("duplicate system prompt"));
-                }
+                system_prompts.push(parse_system_prompt(cursor, path)?);
             }
             "user" => {
                 let schema = cursor.parse_dotted_name()?;
@@ -220,8 +241,9 @@ fn parse_llm_node_def(
 
     let output_schema = output_schema
         .ok_or_else(|| cursor.error(format!("llm node `{name}` is missing output")))?;
-    let system_prompt = system_prompt
-        .ok_or_else(|| cursor.error(format!("llm node `{name}` is missing system prompt")))?;
+    if system_prompts.is_empty() {
+        return Err(cursor.error(format!("llm node `{name}` is missing system prompt")));
+    }
 
     validate_input_schemas(cursor, &input_schemas)?;
 
@@ -248,7 +270,7 @@ fn parse_llm_node_def(
         input_schemas,
         output_schema,
         llm_schema,
-        system_prompt,
+        system_prompts,
         user_prompts,
         transform,
     }))
@@ -370,6 +392,39 @@ fn validate_input_schemas(cursor: &Cursor<'_>, inputs: &[SchemaId]) -> Result<()
     Ok(())
 }
 
+/// `system """..."""` is inline text; `system path/to/file.md` is a file.
+/// A quoted path is also accepted for filenames with spaces.
+fn parse_system_prompt(cursor: &mut Cursor<'_>, path: &Path) -> Result<SystemPrompt, ParseError> {
+    cursor.skip_spaces();
+
+    if cursor.starts_with("\"\"\"") {
+        return Ok(SystemPrompt::Inline(cursor.parse_triple_string()?));
+    }
+
+    let file = if cursor.peek() == Some('"') {
+        cursor.parse_quoted_string()?
+    } else {
+        cursor.parse_path_token()?
+    };
+
+    Ok(SystemPrompt::File(resolve_prompt_file(path, &file)))
+}
+
+/// A prompt file is relative to the definition file that named it, not to the
+/// process working directory.
+fn resolve_prompt_file(definition_path: &Path, file: &str) -> PathBuf {
+    let file = PathBuf::from(file);
+
+    if file.is_absolute() {
+        file
+    } else {
+        definition_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(file)
+    }
+}
+
 fn parse_edge(cursor: &mut Cursor<'_>) -> Result<EdgeDef, ParseError> {
     let from = cursor.parse_local_name()?;
     cursor.expect_char('-')?;
@@ -476,6 +531,36 @@ impl<'a> Cursor<'a> {
 
             break;
         }
+    }
+
+    /// Skip spaces on the current line, but not a newline. A bare path is
+    /// one token on the same line as `system`.
+    fn skip_spaces(&mut self) {
+        while let Some(ch) = self.peek() {
+            if ch == ' ' || ch == '\t' || ch == '\r' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_path_token(&mut self) -> Result<String, ParseError> {
+        self.skip_spaces();
+        let start = self.pos;
+
+        while let Some(ch) = self.peek() {
+            if ch.is_whitespace() || ch == '#' {
+                break;
+            }
+            self.bump();
+        }
+
+        if self.pos == start {
+            return Err(self.error("expected a prompt file path"));
+        }
+
+        Ok(self.input[start..self.pos].to_owned())
     }
 
     fn expect_char(&mut self, expected: char) -> Result<(), ParseError> {
@@ -816,6 +901,53 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_declares_the_capsules_it_needs() {
+        let source = r#"
+            capsule shell, browser
+            entry verify
+            exit foundry.code.result
+        "#;
+
+        let graph = parse_graph(source, PathBuf::from("main.graph")).expect("parse graph");
+
+        assert_eq!(
+            graph.capsules,
+            vec![CapsuleKind::Shell, CapsuleKind::Browser]
+        );
+    }
+
+    #[test]
+    fn a_capsule_cannot_be_declared_twice() {
+        let source = r#"
+            capsule shell, shell
+            entry verify
+            exit foundry.code.result
+        "#;
+
+        assert!(parse_graph(source, PathBuf::from("main.graph")).is_err());
+    }
+
+    #[test]
+    fn an_unknown_capsule_is_rejected() {
+        let source = r#"
+            capsule shell, printer
+            entry verify
+            exit foundry.code.result
+        "#;
+
+        assert!(parse_graph(source, PathBuf::from("main.graph")).is_err());
+    }
+
+    #[test]
+    fn a_library_cannot_declare_capsules() {
+        let source = r#"
+            capsule shell
+        "#;
+
+        assert!(parse_library(source, PathBuf::from("bad.lib")).is_err());
+    }
+
+    #[test]
     fn library_cannot_declare_nodes() {
         let source = r#"
             def fn foundry.code.verify {
@@ -830,6 +962,55 @@ mod tests {
         "#;
 
         assert!(parse_library(source, PathBuf::from("bad.lib")).is_err());
+    }
+
+    #[test]
+    fn an_llm_node_cannot_configure_tools() {
+        let source = r#"
+            def llm foundry.code.review {
+              input foundry.code.task
+              output foundry.code.result
+              tools echo, search
+              system """
+              Review.
+              """
+            }
+        "#;
+
+        assert!(parse_graph(source, PathBuf::from("main.graph")).is_err());
+    }
+
+    #[test]
+    fn llm_system_prompts_can_be_repeated_and_may_name_a_file() {
+        let source = r#"
+            def llm foundry.code.review {
+              input foundry.code.task
+              output foundry.code.result
+              system """First."""
+              system prompts/review.md
+              system "prompts/with space.md"
+              system """Third."""
+            }
+        "#;
+
+        let path = PathBuf::from("/tmp/graph-lang-system/main.graph");
+        let graph = parse_graph(source, path.clone()).expect("parse graph");
+        let definition = graph.node_defs[0]
+            .as_any()
+            .downcast_ref::<LlmNodeDef>()
+            .expect("an llm node");
+
+        assert_eq!(
+            definition.system_prompts,
+            vec![
+                SystemPrompt::Inline("First.".to_owned()),
+                SystemPrompt::File(PathBuf::from("/tmp/graph-lang-system/prompts/review.md")),
+                SystemPrompt::File(PathBuf::from(
+                    "/tmp/graph-lang-system/prompts/with space.md",
+                )),
+                SystemPrompt::Inline("Third.".to_owned()),
+            ]
+        );
     }
 
     #[test]

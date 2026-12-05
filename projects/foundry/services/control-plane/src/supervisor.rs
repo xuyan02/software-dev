@@ -1,27 +1,35 @@
-//! Supervises one long-lived agentd process per agent definition.
+//! Supervises the `foundry-agentd` processes that host the managed agents.
 //!
-//! The supervisor lives in the control plane for the single-machine
-//! deployment. It mints a short-lived session for the agent account, starts
-//! `foundry-agentd` as a child process, and records process status in
-//! `agent_processes`. The agentd process itself owns the run loop and
-//! heartbeats.
+//! The supervisor owns placement. Today it puts every agent in one long-lived
+//! process; the control protocol and the process table are shaped so a later
+//! policy can spread agents over several processes without changing agentd.
+//! It mints a short-lived session for each agent account and sends
+//! `AddAgent`/`RemoveAgent` over a private Unix socket, so one agent can be
+//! started or stopped without disturbing the others. Process status remains
+//! per agent in `agent_processes`.
 
 use crate::platform_agents::role_needs_model;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_app::{SessionRepository, hash_token, new_session_token};
-use foundry_domain::Session;
+use foundry_domain::{AgentdCommand, AgentdReply, Session};
 use foundry_shared::AgentLogFiles;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Old process output is dropped when a new process starts above this size.
 const MAX_AGENT_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Adding an agent may create a capsule (and pull its image), so it gets a
+/// much larger budget than an ordinary control command.
+const ADD_AGENT_TIMEOUT: Duration = Duration::from_secs(600);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct AgentSupervisor {
     store: Arc<PostgresStore>,
@@ -35,6 +43,30 @@ pub struct AgentSupervisor {
     agent_logs: Arc<AgentLogFiles>,
     running: Mutex<HashSet<Uuid>>,
     stopping: Mutex<HashSet<Uuid>>,
+    /// Serializes process membership changes. Without it, stopping the last
+    /// agent could shut down a process while a concurrent start is adding a
+    /// worker to it.
+    lifecycle: Mutex<()>,
+    /// One agentd process may host several agents. Placement is the
+    /// supervisor's decision; today every agent is placed in the same process.
+    processes: Mutex<HashMap<Uuid, ManagedProcess>>,
+    agent_process: Mutex<HashMap<Uuid, Uuid>>,
+}
+
+/// One multi-agent `foundry-agentd` child.
+struct ManagedProcess {
+    pid: i32,
+    socket: PathBuf,
+    /// The agents this process currently hosts. Shared with the exit watcher so
+    /// it can record the terminal state of every worker when the process dies.
+    agents: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+/// Today the supervisor puts every agent in one process. Keeping the id as a
+/// value leaves room for a real placement policy (per project, per resource
+/// class) without changing the control protocol.
+fn process_for_project(_project_id: Uuid) -> Uuid {
+    Uuid::nil()
 }
 
 impl AgentSupervisor {
@@ -60,6 +92,9 @@ impl AgentSupervisor {
             agent_logs,
             running: Mutex::new(HashSet::new()),
             stopping: Mutex::new(HashSet::new()),
+            lifecycle: Mutex::new(()),
+            processes: Mutex::new(HashMap::new()),
+            agent_process: Mutex::new(HashMap::new()),
         })
     }
 
@@ -67,88 +102,137 @@ impl AgentSupervisor {
     /// plane exits so a terminal Ctrl-C or service restart does not leave
     /// orphaned agent processes and capsules behind.
     pub async fn shutdown_all(self: &Arc<Self>) {
-        let processes = match self.store.list_agent_processes().await {
-            Ok(processes) => processes,
-            Err(error) => {
-                tracing::warn!(%error, "cannot list agent processes for shutdown");
-                Vec::new()
-            }
-        };
-        let mut pids = Vec::new();
-        // The list above already names every agent's pid, so the `running` loop below reuses
-        // it instead of asking the store once per id.
-        let known: std::collections::HashMap<Uuid, i32> = processes
-            .iter()
-            .filter_map(|process| process.pid.map(|pid| (process.agent_definition_id, pid)))
-            .collect();
-        for process in &processes {
-            if let Some(pid) = process.pid
-                && process_alive(pid)
-                && is_agentd(pid)
-            {
-                pids.push((process.agent_definition_id, pid));
-            }
-        }
-        for id in self
-            .running
+        let _lifecycle = self.lifecycle.lock().await;
+        let managed = self
+            .processes
             .lock()
             .await
             .iter()
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            if let Some(pid) = known.get(&id).copied()
-                && process_alive(pid)
-                // The same question the loop above asks. `agent_processes.pid` is written by
-                // the child's exit task and every one of those writes is best effort, so the
-                // row - and therefore `running` - can name a pid which has since exited and
-                // been handed to an unrelated process of the host. Without the identity check
-                // `terminate_agentd` would send nothing to that process, the wait below would
-                // run its full five seconds because it never dies, and the fallback would
-                // SIGKILL it.
-                && is_agentd(pid)
-                && !pids.iter().any(|(_, known)| *known == pid)
-            {
-                pids.push((id, pid));
+            .map(|(id, process)| {
+                (
+                    *id,
+                    process.pid,
+                    process.socket.clone(),
+                    Arc::clone(&process.agents),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        // Mark every hosted agent as deliberately stopping before the process
+        // exits, so its exit watcher records `stopped` rather than `failed`.
+        for (_, _, _, agents) in &managed {
+            let agents = agents.lock().await.iter().copied().collect::<Vec<_>>();
+            self.stopping.lock().await.extend(agents);
+        }
+
+        let mut pids = HashSet::new();
+        for (_, pid, _, _) in &managed {
+            pids.insert(*pid);
+        }
+        // A previous generation may have left rows (and pids) behind.
+        if let Ok(processes) = self.store.list_agent_processes().await {
+            for process in processes {
+                if let Some(pid) = process.pid {
+                    pids.insert(pid);
+                }
             }
         }
-        if pids.is_empty() {
-            return;
+
+        for (_, _, socket, _) in &managed {
+            let _ = send_command(socket, &AgentdCommand::Shutdown, Duration::from_secs(5)).await;
         }
-        for (_, pid) in &pids {
-            terminate_agentd(*pid);
+        for pid in &pids {
+            if process_alive(*pid) && is_agentd(*pid) {
+                terminate_agentd(*pid);
+            }
         }
         for _ in 0..50 {
-            // A pid which is gone, or which is now somebody else's process, is not an agentd
-            // that owes us a shutdown: waiting the full five seconds for it only slows the
-            // exit down.
             if pids
                 .iter()
-                .all(|(_, pid)| !process_alive(*pid) || !is_agentd(*pid))
+                .all(|pid| !process_alive(*pid) || !is_agentd(*pid))
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        for (id, pid) in &pids {
-            // Every pid in `pids` was an agentd when it was collected, but this loop runs
-            // after a five second wait: by now it may have exited and its pid may already
-            // belong to another process. `kill_force` has no guard of its own, so ask the
-            // identity question once more instead of SIGKILLing whatever took the pid.
+        for pid in &pids {
             if process_alive(*pid) && is_agentd(*pid) {
-                tracing::warn!(agent_id = %id, pid = *pid, "agentd ignored SIGTERM; killing");
+                tracing::warn!(pid = *pid, "agentd ignored SIGTERM; killing");
                 kill_force(*pid);
-            } else if process_alive(*pid) {
-                tracing::warn!(
-                    agent_id = %id,
-                    pid = *pid,
-                    "pid no longer belongs to an agentd; not killing it"
-                );
             }
-            let _ = self.store.agent_process_stopped(*id).await;
+        }
+
+        for (process_id, pid, _, _) in &managed {
+            self.finalize_process(*process_id, *pid, true, "agentd stopped")
+                .await;
+        }
+        // Rows from an earlier generation have no managed process to finalize.
+        if let Ok(processes) = self.store.list_agent_processes().await {
+            for process in processes {
+                let _ = self
+                    .store
+                    .agent_process_stopped(process.agent_definition_id)
+                    .await;
+                self.revoke_sessions_of(process.agent_definition_id).await;
+            }
         }
         tracing::info!(count = pids.len(), "agentd processes stopped");
         cleanup_agent_containers().await;
+    }
+
+    /// Record the terminal state of every agent in one process and forget the
+    /// process. Only the caller that removes the entry does the work, so the
+    /// exit watcher, shutdown and a failed start can all call it.
+    async fn finalize_process(&self, process_id: Uuid, pid: i32, deliberate: bool, message: &str) {
+        let process = {
+            let mut processes = self.processes.lock().await;
+            match processes.get(&process_id) {
+                Some(process) if process.pid == pid => processes.remove(&process_id),
+                // A newer process with the same placement id already replaced
+                // this one; its own exit watcher will handle it.
+                _ => None,
+            }
+        };
+        let Some(process) = process else {
+            return;
+        };
+        let mut agents = process
+            .agents
+            .lock()
+            .await
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        // An attach and a process exit can race: the mapping insert may have
+        // happened after the agent set was read. Clean every mapping that still
+        // points at this process.
+        {
+            let mappings = self.agent_process.lock().await;
+            agents.extend(
+                mappings
+                    .iter()
+                    .filter(|(_, mapped)| **mapped == process_id)
+                    .map(|(agent_id, _)| *agent_id),
+            );
+        }
+        agents.sort_unstable();
+        agents.dedup();
+        self.finish_agents(agents, deliberate, message).await;
+    }
+
+    /// Record the terminal state of agents whose process is gone.
+    async fn finish_agents(&self, agents: Vec<Uuid>, deliberate: bool, message: &str) {
+        for agent_id in agents {
+            let was_stopping = self.stopping.lock().await.remove(&agent_id);
+            if deliberate || was_stopping {
+                let _ = self.store.agent_process_stopped(agent_id).await;
+            } else {
+                let _ = self.store.agent_process_failed(agent_id, message).await;
+            }
+            self.running.lock().await.remove(&agent_id);
+            self.agent_process.lock().await.remove(&agent_id);
+            self.revoke_sessions_of(agent_id).await;
+        }
     }
 
     /// Kill `foundry-agentd` processes recorded by an earlier control-plane
@@ -233,6 +317,7 @@ impl AgentSupervisor {
     }
 
     pub async fn start(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
         let definition = self
             .store
             .agent_definition(id)
@@ -243,15 +328,23 @@ impl AgentSupervisor {
             tracing::warn!(agent_id = %id, "agent start rejected: disabled");
             return Err("agent is disabled".to_string());
         }
-        // Claim the slot before the first `await`: the check and the insert used to be
-        // separated by the session write, the spawn and the `agent_process_started`
-        // update, so two concurrent `start(id)` calls (the dispatcher waking an agent
-        // while a project is created, `assign_task`, `restart`) both saw "not running"
-        // and both spawned an agentd. Only the later pid was recorded, so `stop` and
-        // `shutdown_all` could never terminate the other process - and when the
-        // recorded one exited it revoked the account's sessions, leaving the surviving
-        // one running with an invalid token. Every early return below gives the slot
-        // back.
+        // Claim the slot before the first `await`. Two concurrent starts of one
+        // agent must not add two workers to the same process. A worker that
+        // failed during setup is retryable: it is still in `running` because
+        // the shared process did not exit.
+        if self.running.lock().await.contains(&id) {
+            let failed = self
+                .store
+                .agent_process(id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|process| process.status == "failed");
+            if !failed {
+                return Ok(());
+            }
+            self.running.lock().await.remove(&id);
+        }
         if !self.running.lock().await.insert(id) {
             return Ok(());
         }
@@ -268,21 +361,36 @@ impl AgentSupervisor {
             );
         }
 
-        // A previous control-plane process may have left an agentd behind. Its token was
-        // minted by that process, whose exit task - the only place that revokes it - never
-        // ran, so the session is still valid and nothing but this takeover will retire it.
-        // The revoke happens before the new session is minted, so it cannot take the token
-        // this start is about to hand out.
-        if let Some(pid) = self.process_pid(id).await {
-            if process_alive(pid) && is_agentd(pid) {
-                terminate_agentd(pid);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            // Signalling is not enough: the token of that process is only retired by the
-            // account-wide revoke.
-            self.revoke_sessions_of(id).await;
-        }
+        // Replacing a worker: retire the old session before minting the new one.
+        self.remove_agent_from_process(id).await;
+        self.revoke_sessions_of(id).await;
 
+        let process_id = process_for_project(definition.project_id);
+        let (pid, socket) = match self.ensure_process(process_id).await {
+            Ok(process) => process,
+            Err(error) => {
+                let _ = self
+                    .store
+                    .revoke_account_sessions(definition.account_id)
+                    .await;
+                self.abort_start(id).await;
+                return Err(error);
+            }
+        };
+
+        // A stop that arrived while this start was in flight is a cancellation.
+        if self.stopping.lock().await.remove(&id) {
+            self.running.lock().await.remove(&id);
+            tracing::info!(agent_id = %id, "agent start cancelled by a stop");
+            return Ok(());
+        }
+        // `ensure_process` may have finalized a stale process that still named
+        // this agent; the slot was claimed at the top of `start`, so keep it.
+        self.running.lock().await.insert(id);
+
+        // Mint after placement: preparing the process may retire agents left
+        // behind by an earlier generation, and that retires their account's
+        // sessions too.
         let token = new_session_token();
         let session = Session::new(
             definition.account_id,
@@ -294,53 +402,165 @@ impl AgentSupervisor {
             return Err(error.to_string());
         }
 
-        if let Err(error) = self.agent_logs.ensure_dir() {
+        // Write `starting` before the Add: the worker may fail during setup
+        // (capsule creation, Arche credential) and write `failed` while the Add
+        // reply is still travelling back. A later `starting` would overwrite
+        // that failure.
+        if let Err(error) = self.store.agent_process_started(id, pid).await {
+            let _ = self
+                .store
+                .revoke_account_sessions(definition.account_id)
+                .await;
             self.abort_start(id).await;
-            return Err(format!("cannot create agent log directory: {error}"));
+            return Err(error.to_string());
         }
-        let agent_key = id.to_string();
-        if let Err(error) = self
-            .agent_logs
-            .rotate_if_larger(&agent_key, MAX_AGENT_LOG_BYTES)
-        {
-            tracing::warn!(agent_id = %id, error = %error, "cannot rotate old agent log");
-        }
-        let log_path = self.agent_logs.path(&agent_key);
 
-        // A `stop()` that arrived while this start was in flight marked the agent as stopping
-        // and found no pid to terminate (the process did not exist yet), so without this
-        // check both of its branches did nothing: the spawn went ahead, the marker stayed
-        // behind, and the operator's stop was silently ignored (`POST /agents/{id}/stop`
-        // answered 200). Honouring the marker here makes the start a cancellation: the state
-        // the stop wrote stays, the session minted for a process that will not exist is
-        // revoked, and `restart()` - which stops and starts - actually runs the new
-        // definition instead of short-circuiting on the in-flight start's slot and running
-        // the old one.
-        if self.stopping.lock().await.remove(&id) {
+        let command = AgentdCommand::AddAgent {
+            agent_id: id.to_string(),
+            token,
+            project_id: definition.project_id.to_string(),
+        };
+        if let Err(error) = send_command(&socket, &command, ADD_AGENT_TIMEOUT).await {
+            // The command may have timed out after the worker was started; a
+            // best-effort remove keeps it from running with a revoked token.
+            let _ = send_command(
+                &socket,
+                &AgentdCommand::RemoveAgent {
+                    agent_id: id.to_string(),
+                },
+                CONTROL_TIMEOUT,
+            )
+            .await;
+            let _ = self
+                .store
+                .revoke_account_sessions(definition.account_id)
+                .await;
+            let _ = self
+                .store
+                .agent_process_failed(id, &format!("cannot add agent to agentd: {error}"))
+                .await;
+            self.abort_start(id).await;
+            return Err(format!("cannot add agent to agentd: {error}"));
+        }
+
+        let attached = {
+            let processes = self.processes.lock().await;
+            match processes.get(&process_id) {
+                Some(process) => {
+                    process.agents.lock().await.insert(id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !attached {
+            let _ = self
+                .store
+                .revoke_account_sessions(definition.account_id)
+                .await;
+            let _ = self
+                .store
+                .agent_process_failed(id, "agentd exited while the agent was being added")
+                .await;
+            self.abort_start(id).await;
+            return Err("agentd exited while the agent was being added".to_string());
+        }
+        self.agent_process.lock().await.insert(id, process_id);
+        // The console reads one log per agent. A shared process writes one
+        // stream, so point every hosted agent at that stream until per-agent
+        // log routing exists.
+        self.link_agent_log(id, &self.agent_logs.path(&format!("agentd-{process_id}")));
+        tracing::info!(agent_id = %id, pid, "agent started in agentd");
+
+        // The stop may have arrived after the marker check and before the Add.
+        if self.stopping.lock().await.contains(&id) {
+            self.remove_agent_from_process(id).await;
             let _ = self
                 .store
                 .revoke_account_sessions(definition.account_id)
                 .await;
             self.running.lock().await.remove(&id);
+            self.stopping.lock().await.remove(&id);
+            let _ = self.store.agent_process_stopped(id).await;
             tracing::info!(agent_id = %id, "agent start cancelled by a stop");
-            return Ok(());
         }
+        Ok(())
+    }
+
+    pub async fn stop(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stopping.lock().await.insert(id);
+        let process_id = self.agent_process.lock().await.get(&id).copied();
+        self.remove_agent_from_process(id).await;
+        self.running.lock().await.remove(&id);
+        self.revoke_sessions_of(id).await;
+        self.store
+            .agent_process_stopped(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.stopping.lock().await.remove(&id);
+        if let Some(process_id) = process_id {
+            self.shutdown_process_if_empty(process_id).await;
+        }
+        tracing::info!(agent_id = %id, "agent stopped");
+        Ok(())
+    }
+
+    /// Ensure one agentd process exists for `process_id`, starting it when
+    /// needed. The returned socket accepts [`AgentdCommand`]s.
+    async fn ensure_process(self: &Arc<Self>, process_id: Uuid) -> Result<(i32, PathBuf), String> {
+        let stale = {
+            let mut processes = self.processes.lock().await;
+
+            if let Some(process) = processes.get(&process_id)
+                && process_alive(process.pid)
+                && is_agentd(process.pid)
+            {
+                return Ok((process.pid, process.socket.clone()));
+            }
+            processes.remove(&process_id)
+        };
+
+        // The old process died before its exit watcher ran; the agents that
+        // were still in its set have no process now.
+        if let Some(stale) = stale {
+            let agents = stale
+                .agents
+                .lock()
+                .await
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            self.finish_agents(agents, false, "agentd exited").await;
+        }
+
+        let runtime_dir = foundry_shared::default_foundry_dir().join("run");
+        foundry_shared::ensure_private_dir(&runtime_dir)
+            .map_err(|error| format!("cannot create agentd run directory: {error}"))?;
+        let socket = runtime_dir.join(format!("agentd-{process_id}.sock"));
+        let _ = std::fs::remove_file(&socket);
+
+        self.agent_logs
+            .ensure_dir()
+            .map_err(|error| format!("cannot create agent log directory: {error}"))?;
+        let log_key = format!("agentd-{process_id}");
+        if let Err(error) = self
+            .agent_logs
+            .rotate_if_larger(&log_key, MAX_AGENT_LOG_BYTES)
+        {
+            tracing::warn!(%error, "cannot rotate old agentd log");
+        }
+        let log_path = self.agent_logs.path(&log_key);
 
         let binary = agentd_binary();
         let mut command = tokio::process::Command::new(&binary);
-        // The session token, the model key and the database password go through the
-        // environment, not `argv`: `/proc/<pid>/cmdline` is world-readable on Linux, so a flag
-        // published the agent's credentials - and the connection string's password - to every
-        // local account and to every tool that records command lines, for as long as the
-        // process lived. Only the non-secret identity and image names stay on the command line.
         command
             .env("FOUNDRY_AGENTD_DATABASE_URL", &self.database_url)
-            .env("FOUNDRY_AGENTD_FOUNDRY_TOKEN", &token)
             .env("FOUNDRY_AGENTD_API_KEY", &self.api_key)
             .arg("--foundry-url")
             .arg(&self.foundry_url)
-            .arg("--agent-id")
-            .arg(id.to_string())
+            .arg("--control-socket")
+            .arg(&socket)
             .arg("--shell-image")
             .arg(&self.shell_image)
             .arg("--desktop-image")
@@ -348,20 +568,10 @@ impl AgentSupervisor {
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let message = format!("cannot start {}: {error}", binary.display());
-                tracing::warn!(agent_id = %id, error = %message, "agentd spawn failed");
-                // The session was minted for a process that does not exist.
-                let _ = self
-                    .store
-                    .revoke_account_sessions(definition.account_id)
-                    .await;
-                self.abort_start(id).await;
-                return Err(message);
-            }
-        };
+
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         if let Some(stdout) = child.stdout.take() {
             pipe_to_log(stdout, log_path.clone());
         }
@@ -370,71 +580,115 @@ impl AgentSupervisor {
         }
 
         let pid = child.id().unwrap_or(0) as i32;
-        if let Err(error) = self.store.agent_process_started(id, pid).await {
-            let _ = self
-                .store
-                .revoke_account_sessions(definition.account_id)
-                .await;
-            // The process exists but nothing recorded it: stop it here, or it keeps running
-            // with a session that was just revoked.
-            terminate(pid);
-            self.abort_start(id).await;
-            return Err(error.to_string());
-        }
-        tracing::info!(agent_id = %id, pid, "agentd started");
-
-        // The stop may have arrived after the check above and before the spawn: it read no
-        // pid, so it left its marker and reported success. Now that there is a pid, the
-        // process is terminated and the marker stays for the exit task, which records the
-        // exit as a deliberate stop rather than a crash.
-        if self.stopping.lock().await.contains(&id) {
-            terminate(pid);
-        }
+        let agents = Arc::new(Mutex::new(HashSet::new()));
+        self.processes.lock().await.insert(
+            process_id,
+            ManagedProcess {
+                pid,
+                socket: socket.clone(),
+                agents: Arc::clone(&agents),
+            },
+        );
 
         let supervisor = Arc::clone(self);
-        let account_id = definition.account_id;
         tokio::spawn(async move {
             let status = child.wait().await;
-            // Write the terminal state before leaving `running`: `restart` treats
-            // "not in running" as "old process is gone" and starts a new one, whose
-            // `agent_process_started` must not be overwritten by this write.
-            let deliberate = supervisor.stopping.lock().await.remove(&id);
-            if deliberate {
-                let _ = supervisor.store.agent_process_stopped(id).await;
-                tracing::info!(agent_id = %id, "agentd stopped");
-            } else {
-                let message = match status {
-                    Ok(status) => format!("agentd exited with {status}"),
-                    Err(error) => error.to_string(),
-                };
-                let _ = supervisor.store.agent_process_failed(id, &message).await;
-                tracing::warn!(agent_id = %id, error = %message, "agentd exited unexpectedly");
-            }
-            // The process is gone: its token must not stay usable.
-            let _ = supervisor.store.revoke_account_sessions(account_id).await;
-            supervisor.running.lock().await.remove(&id);
+            let message = match status {
+                Ok(status) => format!("agentd exited with {status}"),
+                Err(error) => error.to_string(),
+            };
+            supervisor
+                .finalize_process(process_id, pid, false, &message)
+                .await;
         });
-        Ok(())
+
+        // Wait until the control socket accepts commands. The child may take a
+        // moment to bind it after exec.
+        for _ in 0..100 {
+            if send_command(&socket, &AgentdCommand::Ping, Duration::from_secs(1))
+                .await
+                .is_ok()
+            {
+                tracing::info!(pid, process_id = %process_id, "agentd process started");
+                return Ok((pid, socket));
+            }
+            if !process_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        terminate(pid);
+        Err("agentd control socket did not become ready".to_string())
     }
 
-    pub async fn stop(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
-        self.stopping.lock().await.insert(id);
-        if let Some(pid) = self.process_pid(id).await {
-            terminate_agentd(pid);
-        }
-        if !self.running.lock().await.contains(&id) {
-            // The child-exit task writes the terminal state and then removes
-            // this entry; when it already ran, there is nothing left to record.
-            let pending = self.stopping.lock().await.remove(&id);
-            self.store
-                .agent_process_stopped(id)
-                .await
-                .map_err(|error| error.to_string())?;
-            if pending {
-                tracing::info!(agent_id = %id, "agent stopped");
+    async fn remove_agent_from_process(self: &Arc<Self>, id: Uuid) {
+        let Some(process_id) = self.agent_process.lock().await.remove(&id) else {
+            return;
+        };
+        let (socket, agents) = match self.processes.lock().await.get(&process_id) {
+            Some(process) => (process.socket.clone(), Arc::clone(&process.agents)),
+            None => return,
+        };
+
+        let _ = send_command(
+            &socket,
+            &AgentdCommand::RemoveAgent {
+                agent_id: id.to_string(),
+            },
+            CONTROL_TIMEOUT,
+        )
+        .await;
+        agents.lock().await.remove(&id);
+    }
+
+    /// Point an agent's log file at the shared agentd process log.
+    fn link_agent_log(&self, id: Uuid, target: &Path) {
+        #[cfg(unix)]
+        {
+            let path = self.agent_logs.path(&id.to_string());
+            let _ = std::fs::remove_file(&path);
+            if let Err(error) = std::os::unix::fs::symlink(target, &path) {
+                tracing::warn!(agent_id = %id, %error, "cannot link the agent log to the process log");
             }
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            let _ = (id, target);
+        }
+    }
+
+    /// Stop an agentd process once no agent is placed in it.
+    async fn shutdown_process_if_empty(self: &Arc<Self>, process_id: Uuid) {
+        let process = {
+            let processes = self.processes.lock().await;
+            processes.get(&process_id).map(|process| {
+                (
+                    process.pid,
+                    process.socket.clone(),
+                    Arc::clone(&process.agents),
+                )
+            })
+        };
+        let Some((pid, socket, agents)) = process else {
+            return;
+        };
+        if !agents.lock().await.is_empty() {
+            return;
+        }
+        let _ = send_command(&socket, &AgentdCommand::Shutdown, CONTROL_TIMEOUT).await;
+        // `restart` starts the agent again immediately; it must not find the
+        // old process still alive and add the worker to a process that is
+        // already exiting.
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if process_alive(pid) && is_agentd(pid) {
+            terminate(pid);
+        }
     }
 
     pub async fn restart(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
@@ -450,9 +704,16 @@ impl AgentSupervisor {
 
     /// Signal a known pid without reading the process table. Project deletion
     /// removes the database rows first, so the pid is captured beforehand.
-    pub async fn stop_pid(&self, id: Uuid, pid: i32) {
+    pub async fn stop_pid(self: &Arc<Self>, id: Uuid, _pid: i32) {
+        let _lifecycle = self.lifecycle.lock().await;
         self.stopping.lock().await.insert(id);
-        terminate_agentd(pid);
+        let process_id = self.agent_process.lock().await.get(&id).copied();
+        self.remove_agent_from_process(id).await;
+        self.running.lock().await.remove(&id);
+        self.stopping.lock().await.remove(&id);
+        if let Some(process_id) = process_id {
+            self.shutdown_process_if_empty(process_id).await;
+        }
     }
 
     /// Retire the session an earlier agentd of `id` was minted with. The account is what the
@@ -469,18 +730,45 @@ impl AgentSupervisor {
             tracing::warn!(agent_id = %id, %error, "cannot revoke the sessions of a replaced agentd");
         }
     }
+}
 
-    /// The pid recorded for one agent.
-    ///
-    /// Asked per agent, so it reads that agent's row: this used to list every agent and scan
-    /// the result, which made start, stop, restart and `shutdown_all` cost O(agents) queries
-    /// (and `shutdown_all` O(agents²) - it had already read the list it needed).
-    async fn process_pid(&self, id: Uuid) -> Option<i32> {
-        self.store
-            .agent_process(id)
+async fn send_command(
+    socket: &Path,
+    command: &AgentdCommand,
+    timeout: Duration,
+) -> Result<AgentdReply, String> {
+    let exchange = async {
+        let mut stream = UnixStream::connect(socket)
             .await
-            .ok()?
-            .and_then(|process| process.pid)
+            .map_err(|error| format!("cannot connect to {}: {error}", socket.display()))?;
+        let mut payload = serde_json::to_vec(command)
+            .map_err(|error| format!("cannot encode agentd command: {error}"))?;
+        payload.push(b'\n');
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(|error| format!("cannot write agentd command: {error}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .map_err(|error| format!("cannot read agentd reply: {error}"))?;
+        serde_json::from_str(line.trim()).map_err(|error| format!("invalid agentd reply: {error}"))
+    };
+
+    match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(AgentdReply::Ok)) => Ok(AgentdReply::Ok),
+        Ok(Ok(reply @ AgentdReply::Error { .. })) => Err(match reply {
+            AgentdReply::Error { message } => message,
+            AgentdReply::Ok => unreachable!(),
+        }),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "agentd did not answer within {}s",
+            timeout.as_secs()
+        )),
     }
 }
 
@@ -660,6 +948,7 @@ async fn cleanup_agent_containers() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixListener;
 
     #[test]
     fn a_start_without_a_model_key_asks_the_role_catalog() {
@@ -668,5 +957,35 @@ mod tests {
         assert!(!role_needs_model("dispatcher"));
         assert!(!role_needs_model("code_develop:tester"));
         assert!(role_needs_model("code_develop:developer"));
+    }
+
+    #[tokio::test]
+    async fn control_socket_round_trips_a_command() {
+        let path = std::env::temp_dir().join(format!(
+            "foundry-agentd-control-{}.sock",
+            Uuid::now_v7().simple()
+        ));
+        let listener = UnixListener::bind(&path).expect("bind control socket");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read command");
+            let command: AgentdCommand = serde_json::from_str(line.trim()).expect("parse command");
+            assert_eq!(command, AgentdCommand::Ping);
+
+            let mut stream = reader.into_inner();
+            let mut response = serde_json::to_vec(&AgentdReply::Ok).expect("encode reply");
+            response.push(b'\n');
+            stream.write_all(&response).await.expect("write reply");
+        });
+
+        let reply = send_command(&path, &AgentdCommand::Ping, Duration::from_secs(2))
+            .await
+            .expect("send command");
+        assert_eq!(reply, AgentdReply::Ok);
+        server.await.expect("server task");
+        let _ = std::fs::remove_file(path);
     }
 }

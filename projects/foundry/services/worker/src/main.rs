@@ -1,10 +1,9 @@
 //! Deprecated: the single generic worker has been replaced by managed agent
 //! processes.
 //!
-//! Each agent now runs as its own `foundry-agentd` process, started and
-//! supervised by the control plane (`/agents`). This binary is kept only so
-//! older scripts fail loudly instead of claiming runs without an agent
-//! identity.
+//! Agents now run inside the `foundry-agentd` processes placed by the control
+//! plane supervisor (`/agents`). This binary is kept only so older scripts
+//! fail loudly instead of claiming runs without an agent identity.
 
 fn main() -> anyhow::Result<()> {
     anyhow::bail!(

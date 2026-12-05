@@ -4,9 +4,9 @@
 //! resized and re-encoded here, so agents never have to compress manually and
 //! the model request stays within provider limits.
 
+use crate::{Tool, ToolContext, ToolError, ToolImage, ToolOutput};
 use async_trait::async_trait;
 use base64::Engine;
-use graph_agent::{Tool, ToolContext, ToolError, ToolImage, ToolOutput};
 use image_lib::{
     DynamicImage, ExtendedColorType, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage,
     codecs::jpeg::JpegEncoder, imageops::FilterType,

@@ -229,6 +229,26 @@ impl<'a> WorkflowContext<'a> {
         &self.children[self.stored_children..]
     }
 
+    /// Apply a `child.state_changed` event to the aggregate snapshot before the
+    /// workflow sees it. A batch can carry the event before the parent reloads
+    /// its child rows; the wait stage and Lua child counts must see the state
+    /// the event reports.
+    pub(crate) fn apply_child_state(
+        &mut self,
+        child_id: Uuid,
+        state: TaskState,
+        result: Option<TaskResult>,
+    ) {
+        if let Some(child) = self
+            .children
+            .iter_mut()
+            .find(|child| child.task_id == child_id)
+        {
+            child.state = state;
+            child.result = result;
+        }
+    }
+
     pub fn active_actors(&self, role: &str) -> BTreeSet<Uuid> {
         self.actors
             .iter()

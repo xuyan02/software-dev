@@ -1,0 +1,23 @@
+# code_develop:reviewer_l3
+
+import "../agent.lib"
+
+def llm foundry.agent.code.reviewerl3 {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/review_level_l3.md"
+  system "../prompts/review_scope_task.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.code.reviewerl3 agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

@@ -209,6 +209,28 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         })
     }
 
+    async fn definition(&self, actor: Actor, id: Uuid) -> Result<AgentDefinition, ServiceError> {
+        let account = AccountRepository::get_by_handle(self.store.as_ref(), actor.id())
+            .await?
+            .ok_or_else(|| ServiceError::Unauthorized("unknown account".to_string()))?;
+        if account.status != AccountStatus::Active {
+            return Err(ServiceError::Forbidden(
+                "agent definition requires an active account".to_string(),
+            ));
+        }
+        let definition = self
+            .store
+            .agent_definition(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("agent", id))?;
+        if definition.account_id == account.id || Self::is_human_admin(&account) {
+            return Ok(definition);
+        }
+        Err(ServiceError::Forbidden(
+            "an agent may only read its own definition".to_string(),
+        ))
+    }
+
     async fn agents(
         &self,
         actor: Actor,

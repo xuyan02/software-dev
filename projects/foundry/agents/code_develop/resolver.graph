@@ -1,0 +1,22 @@
+# code_develop:resolver
+
+import "../agent.lib"
+
+def llm foundry.agent.code.resolver {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_resolver.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.code.resolver agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

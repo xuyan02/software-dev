@@ -9,6 +9,7 @@ use std::rc::Rc;
 pub struct Graph {
     pub entry: NodeId,
     pub exit_schema: SchemaId,
+    pub capsules: Vec<crate::def::CapsuleKind>,
     pub nodes: HashMap<NodeId, Rc<dyn Node>>,
     pub edges: HashMap<NodeId, Vec<Edge>>,
     pub schemas: Rc<HashMap<SchemaId, SchemaDef>>,
@@ -17,6 +18,10 @@ pub struct Graph {
 impl Graph {
     pub fn context(&self) -> Context {
         Context::new(self.schemas.clone())
+    }
+
+    pub fn capsules(&self) -> &[crate::def::CapsuleKind] {
+        &self.capsules
     }
 
     pub async fn run(&self, ctx: &mut Context, input: TypedValue) -> Result<TypedValue, NodeError> {
@@ -42,6 +47,7 @@ impl Graph {
                 .get(&current)
                 .ok_or_else(|| NodeError::Other(format!("unknown node `{current}`")))?;
 
+            ctx.current_node = Some(current.clone());
             let output = node.run(ctx, input).await?;
             ctx.validate(node.output_schema(), &output.value)?;
 

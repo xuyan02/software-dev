@@ -109,21 +109,6 @@ impl fmt::Display for SkillError {
 
 impl std::error::Error for SkillError {}
 
-/// The skill registry Foundry installs when a graph node has no skills of its own.
-///
-/// Foundry hands skill text to the model by appending it to the system prompt
-/// (`compose_system_prompt`), so the per-node `graph_agent::SkillRegistry` seam is never
-/// answered. Every graph node used to declare its own empty copy of this type; one
-/// definition keeps that seam in one place, so a real registry can be installed by
-/// changing a single line.
-pub struct NoSkills;
-
-impl graph_agent::SkillRegistry for NoSkills {
-    fn prompt(&self, _id: &str) -> Result<Option<String>, graph_agent::SkillError> {
-        Ok(None)
-    }
-}
-
 /// Append every configured skill to the base prompt. Unknown skill IDs are an
 /// error: a configured skill must never be silently dropped.
 pub fn compose_system_prompt(base: &str, skills: &[String]) -> Result<String, SkillError> {
@@ -234,7 +219,6 @@ mod tests {
                 "{id} still inlines the clone step"
             );
         }
-        assert!(!crate::prompts::CLARIFY_SYSTEM_PROMPT.contains("arche clone <"));
     }
 
     #[test]

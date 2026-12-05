@@ -1,0 +1,9 @@
+# The result shape shared by every Foundry agent graph.
+
+schema foundry.agent.result {
+  "type": "object",
+  "required": ["message"],
+  "properties": {
+    "message": { "type": "string" }
+  }
+}

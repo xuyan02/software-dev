@@ -61,6 +61,274 @@ impl FoundryClient {
         .await
     }
 
+    /// Agent definitions visible in this project.
+    ///
+    /// agentd uses this instead of reading `agent_definitions` itself: the
+    /// control plane owns the definition and hands out the agent's copy.
+    pub async fn project_agents(&self) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/agent-dispatch/agents?project_id={}",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
+    /// One agent definition by id. An agent account may read its own.
+    pub async fn agent_definition(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/agent-dispatch/agents/{id}",
+            self.base_url.trim_end_matches('/')
+        ))
+        .await
+    }
+
+    /// One pinned workflow definition from the control plane.
+    pub async fn workflow_definition(&self, id: &str, version: u32) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/agent-dispatch/workflows/{}?version={version}",
+            self.base_url.trim_end_matches('/'),
+            id
+        ))
+        .await
+    }
+
+    pub async fn code_tree(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        reference: Option<&str>,
+        recursive: bool,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/tree?path={}",
+            self.base_url.trim_end_matches('/'),
+            encode_component(path)
+        );
+        if let Some(reference) = reference.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&revision={}", encode_component(reference)));
+        }
+        if recursive {
+            url.push_str("&recursive=true");
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_file(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        reference: Option<&str>,
+        offset: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/file?path={}",
+            self.base_url.trim_end_matches('/'),
+            encode_component(path)
+        );
+        if let Some(reference) = reference.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&revision={}", encode_component(reference)));
+        }
+        if let Some(offset) = offset {
+            url.push_str(&format!("&offset={offset}"));
+        }
+        if let Some(limit) = limit {
+            url.push_str(&format!("&limit={limit}"));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_candidates(
+        &self,
+        task_id: Uuid,
+        limit: Option<u32>,
+        score: Option<u8>,
+        after: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/candidates",
+            self.base_url.trim_end_matches('/')
+        );
+        let mut separator = '?';
+        if let Some(limit) = limit {
+            url.push_str(&format!("{separator}limit={limit}"));
+            separator = '&';
+        }
+        if let Some(score) = score {
+            url.push_str(&format!("{separator}score={score}"));
+            separator = '&';
+        }
+        if let Some(after) = after.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}after={}", encode_component(after)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn award_code_scores(
+        &self,
+        task_id: Uuid,
+        files: &[(String, String)],
+    ) -> Result<Value, FoundryError> {
+        let files: Vec<Value> = files
+            .iter()
+            .map(|(path, blob_sha)| serde_json::json!({ "path": path, "blob_sha": blob_sha }))
+            .collect();
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/scores",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "files": files }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn prune_code_scores(&self, task_id: Uuid) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/scores/prune",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_diff(
+        &self,
+        task_id: Uuid,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/diff",
+            self.base_url.trim_end_matches('/')
+        );
+        let mut separator = '?';
+        if let Some(from) = from.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}from={}", encode_component(from)));
+            separator = '&';
+        }
+        if let Some(to) = to.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}to={}", encode_component(to)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_comments(
+        &self,
+        task_id: Uuid,
+        path: Option<&str>,
+        state: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/tasks/{task_id}/code/comments",
+            self.base_url.trim_end_matches('/')
+        );
+        let mut separator = '?';
+        if let Some(path) = path.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}path={}", encode_component(path)));
+            separator = '&';
+        }
+        if let Some(state) = state.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}state={}", encode_component(state)));
+            separator = '&';
+        }
+        if let Some(scope) = scope.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}scope={}", encode_component(scope)));
+        }
+        self.get(&url).await
+    }
+
+    pub async fn code_comment(
+        &self,
+        task_id: Uuid,
+        path: &str,
+        line: u32,
+        body: &str,
+        reference: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({
+                "path": path,
+                "line": line,
+                "body": body,
+                "revision": reference,
+            }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_reply(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+        body: &str,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/replies",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "body": body }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_resolve(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/resolve",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_close(&self, task_id: Uuid, comment_id: Uuid) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/close",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+    }
+
+    pub async fn code_reopen(
+        &self,
+        task_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/code/comments/{comment_id}/reopen",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+    }
+
     pub async fn get_project_quality(&self, include_changes: bool) -> Result<Value, FoundryError> {
         self.get(&format!(
             "{}/api/v1/projects/{}/quality?include_changes={include_changes}",
@@ -850,6 +1118,19 @@ impl FoundryClient {
             .map_err(|error| FoundryError::Http(error.to_string()))?;
         parse_response(response).await
     }
+}
+
+fn encode_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 async fn parse_response(response: reqwest::Response) -> Result<Value, FoundryError> {

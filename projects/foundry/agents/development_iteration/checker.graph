@@ -1,0 +1,22 @@
+# development_iteration:checker
+
+import "../agent.lib"
+
+def llm foundry.agent.development.checker {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/development_checker.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.development.checker agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

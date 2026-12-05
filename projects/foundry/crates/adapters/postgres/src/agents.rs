@@ -538,14 +538,14 @@ impl PostgresStore {
             Option<String>,
             String,
             serde_json::Value,
-            serde_json::Value,
+            Option<serde_json::Value>,
         );
         let rows: Vec<Row> = sqlx::query_as(
             "select t.id, t.project_id, p.name, t.title, t.description, t.workflow, \
                     t.workflow_version, t.stage, t.state, t.input, v.body \
              from tasks t \
              join projects p on p.id = t.project_id \
-             join workflow_versions v \
+             left join workflow_versions v \
                on v.workflow_id = t.workflow and v.version = t.workflow_version \
              where t.state in ('pending', 'in_progress') \
                and ($1::uuid is null or t.project_id = $1) \
@@ -604,10 +604,21 @@ impl PostgresStore {
             let body = match parsed.get(&key) {
                 Some(body) => std::sync::Arc::clone(body),
                 None => {
-                    let body = std::sync::Arc::new(
-                        serde_json::from_value(body)
+                    let body = match body {
+                        Some(body) => serde_json::from_value(body)
                             .map_err(|error| RepoError::Backend(error.to_string()))?,
-                    );
+                        None => foundry_domain::task::definition::files::get(
+                            &workflow,
+                            workflow_version as u32,
+                        )
+                        .map(|workflow| workflow.body)
+                        .ok_or_else(|| {
+                            RepoError::Backend(format!(
+                                "workflow {workflow} version {workflow_version} is not registered"
+                            ))
+                        })?,
+                    };
+                    let body = std::sync::Arc::new(body);
                     parsed.insert(key, std::sync::Arc::clone(&body));
                     body
                 }
@@ -800,9 +811,9 @@ impl PostgresStore {
         conn: &mut PgConnection,
         task_id: Uuid,
     ) -> Result<Vec<String>, RepoError> {
-        let row: Option<(Option<String>, serde_json::Value)> = sqlx::query_as(
-            "select t.stage, v.body from tasks t \
-             join workflow_versions v \
+        let row: Option<(String, i32, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+            "select t.workflow, t.workflow_version, t.stage, v.body from tasks t \
+             left join workflow_versions v \
                on v.workflow_id = t.workflow and v.version = t.workflow_version \
              where t.id = $1",
         )
@@ -810,11 +821,20 @@ impl PostgresStore {
         .fetch_optional(&mut *conn)
         .await
         .map_err(backend)?;
-        let Some((Some(stage_name), body)) = row else {
+        let Some((workflow, version, Some(stage_name), body)) = row else {
             return Ok(Vec::new());
         };
-        let body: WorkflowBody =
-            serde_json::from_value(body).map_err(|error| RepoError::Backend(error.to_string()))?;
+        let body: WorkflowBody = match body {
+            Some(body) => serde_json::from_value(body)
+                .map_err(|error| RepoError::Backend(error.to_string()))?,
+            None => foundry_domain::task::definition::files::get(&workflow, version as u32)
+                .map(|workflow| workflow.body)
+                .ok_or_else(|| {
+                    RepoError::Backend(format!(
+                        "workflow {workflow} version {version} is not registered"
+                    ))
+                })?,
+        };
         Ok(body
             .stages
             .into_iter()

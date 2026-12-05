@@ -1,5 +1,6 @@
 pub mod arche;
 pub mod auth;
+pub mod code;
 pub mod dto;
 pub mod error;
 // `routes` is private and its handlers are reached through the router: `dead_code` stays on
@@ -10,6 +11,7 @@ pub mod error;
 mod routes;
 
 pub use arche::ArcheAccess;
+pub use code::CodeAccess;
 pub use error::ApiError;
 pub use routes::{AppState, EditorAssets, ProjectPurger, SetupState};
 
@@ -376,6 +378,25 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/agent-dispatch/agents",
             get(routes::dispatch_agents),
         )
+        .route(
+            "/api/v1/agent-dispatch/agents/{id}",
+            get(routes::dispatch_agent_definition),
+        )
+        .route(
+            "/api/v1/agent-dispatch/workflows/{id}",
+            get(routes::dispatch_workflow_definition),
+        )
+        .route("/api/v1/tasks/{id}/code/tree", get(routes::code_tree))
+        .route("/api/v1/tasks/{id}/code/file", get(routes::code_file))
+        .route("/api/v1/tasks/{id}/code/diff", get(routes::code_diff))
+        .route("/api/v1/tasks/{id}/code/comments", get(routes::list_code_comments).post(routes::create_code_comment))
+        .route("/api/v1/tasks/{id}/code/comments/{comment_id}/replies", post(routes::reply_code_comment))
+        .route("/api/v1/tasks/{id}/code/comments/{comment_id}/resolve", post(routes::resolve_code_comment))
+        .route("/api/v1/tasks/{id}/code/comments/{comment_id}/close", post(routes::close_code_comment))
+        .route("/api/v1/tasks/{id}/code/comments/{comment_id}/reopen", post(routes::reopen_code_comment))
+        .route("/api/v1/tasks/{id}/code/candidates", get(routes::code_candidates))
+        .route("/api/v1/tasks/{id}/code/scores", post(routes::award_code_scores))
+        .route("/api/v1/tasks/{id}/code/scores/prune", post(routes::prune_code_scores))
         .route(
             "/api/v1/agent-dispatch/tasks",
             get(routes::dispatch_ready_tasks),
