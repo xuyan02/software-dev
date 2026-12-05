@@ -265,7 +265,6 @@ impl FoundryClient {
         line: u32,
         body: &str,
         reference: Option<&str>,
-        branch: Option<&str>,
     ) -> Result<Value, FoundryError> {
         self.post(
             &format!(
@@ -277,7 +276,6 @@ impl FoundryClient {
                 "line": line,
                 "body": body,
                 "revision": reference,
-                "branch": branch,
             }),
             None,
         )

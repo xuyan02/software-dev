@@ -3675,7 +3675,7 @@ async fn merge_request_approval_and_merge_use_the_review_task() {
 }
 
 #[tokio::test]
-async fn spawns_children_with_input_and_can_retry_a_failed_task() {
+async fn spawns_children_and_can_retry_a_failed_task() {
     let harness = harness().await;
     let project = body_json(
         &harness.router,
@@ -3706,14 +3706,12 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
                     {
                         "workflow": "cohesion_inspection",
                         "title": "Group 1",
-                        "description": "处理 src/a.rs 的设计总结，目标为集成分支 design-consistency/root。",
-                        "input": { "files": ["src/a.rs"], "target_branch": "design-consistency/root" }
+                        "description": "处理 src/a.rs 的设计总结，目标为集成分支 design-consistency/root。"
                     },
                     {
                         "workflow": "cohesion_inspection",
                         "title": "Group 2",
-                        "description": "处理 src/b.rs 的设计总结，目标为集成分支 design-consistency/root。",
-                        "input": { "files": ["src/b.rs"], "target_branch": "design-consistency/root" }
+                        "description": "处理 src/b.rs 的设计总结，目标为集成分支 design-consistency/root。"
                     }
                 ]
             }),
@@ -3722,7 +3720,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
     .await;
     let children = children.as_array().unwrap();
     assert_eq!(children.len(), 2);
-    assert_eq!(children[0]["input"]["files"][0], "src/a.rs");
+    assert_eq!(children[0]["input"], json!({}));
     assert_eq!(children[0]["parent_id"], root_task_id);
     assert_eq!(children[1]["dependencies"][0]["task_id"], children[0]["id"]);
     let child_id = children[0]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
@@ -3798,7 +3796,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
     .await;
     assert_eq!(retried["stage"], "inspect");
     assert_eq!(retried["state"], "in_progress");
-    assert_eq!(retried["input"]["files"][0], "src/a.rs");
+    assert_eq!(retried["input"], json!({}));
 }
 
 #[tokio::test]

@@ -610,7 +610,7 @@ impl Tool for TaskSpawnChildrenTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_spawn_children".to_string(),
-            description: "Create child tasks under the current task. Each child carries its own immutable input. Set sequential=true to chain dependencies and run one child at a time."
+            description: "Create child tasks under the current task. Set sequential=true to chain dependencies and run one child at a time."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -627,7 +627,6 @@ impl Tool for TaskSpawnChildrenTool {
                                 "workflow": { "type": "string" },
                                 "title": { "type": "string" },
                                 "description": { "type": "string" },
-                                "input": { "type": "object" },
                                 "depends_on": {
                                     "type": "array",
                                     "items": { "type": "integer", "minimum": 0 }

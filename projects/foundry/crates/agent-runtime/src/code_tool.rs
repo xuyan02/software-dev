@@ -47,8 +47,7 @@ impl Tool for CodeTool {
                         "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen", "files", "scores", "prune_scores"]
                     },
                     "path": { "type": "string" },
-                    "revision": { "type": "string" },
-                    "branch": { "type": "string", "description": "Branch to view or anchor comments on; defaults to the task's MR branch or the project's main branch." },
+                    "revision": { "type": "string", "description": "Commit, branch or tag. Omit it to use the task's MR head, or the project's configured git_branch when the task has none." },
                     "recursive": { "type": "boolean" },
                     "from": { "type": "string" },
                     "to": { "type": "string" },
@@ -120,10 +119,11 @@ impl Tool for CodeTool {
                     .await
             }
             "comments" => {
-                // With a branch, comments belong to that branch across the
-                // project. Without one, they belong to the current task.
+                // With a revision (branch or tag), comments belong to that
+                // branch across the project. Without one, they belong to the
+                // current task.
                 if let Some(branch) = arguments
-                    .get("branch")
+                    .get("revision")
                     .and_then(Value::as_str)
                     .filter(|branch| !branch.is_empty())
                 {
@@ -158,7 +158,6 @@ impl Tool for CodeTool {
                             })? as u32,
                         required(&arguments, "body")?,
                         arguments.get("revision").and_then(Value::as_str),
-                        arguments.get("branch").and_then(Value::as_str),
                     )
                     .await
             }

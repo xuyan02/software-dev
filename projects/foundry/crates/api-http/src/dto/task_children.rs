@@ -10,8 +10,6 @@ pub struct SpawnChildTaskRequest {
     pub workflow: String,
     pub title: String,
     pub description: String,
-    #[serde(default)]
-    pub input: serde_json::Value,
     /// Indices of earlier tasks in this batch that must complete first.
     #[serde(default)]
     pub depends_on: Vec<usize>,

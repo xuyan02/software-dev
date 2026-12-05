@@ -3828,7 +3828,6 @@ pub async fn spawn_task_children(
             workflow: task.workflow,
             title: task.title,
             description: task.description,
-            input: task.input,
             depends_on: task.depends_on,
         })
         .collect();
@@ -5583,12 +5582,11 @@ pub struct CreateCodeCommentRequest {
     pub path: String,
     pub line: u32,
     pub body: String,
+    /// Commit, branch or tag the comment is anchored to. A branch/tag name
+    /// also labels the comment's branch; a commit falls back to the task's MR
+    /// branch, then to the project's configured branch.
     #[serde(default, alias = "ref")]
     pub revision: Option<String>,
-    /// Branch the comment belongs to. Defaults to the task's open MR branch,
-    /// then to the project's main branch.
-    #[serde(default)]
-    pub branch: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5900,9 +5898,16 @@ pub async fn create_code_comment(
         .resolve_commit(session.project.id, &reference)
         .await
         .map_err(code_error)?;
-    let branch = match body.branch.as_deref().map(str::trim) {
-        Some(branch) if !branch.is_empty() => branch.to_owned(),
-        _ => match state
+    // A branch/tag revision is also the comment's branch label. A commit or no
+    // revision uses the task's MR branch, then the project's configured branch.
+    let branch = match body
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|revision| !revision.is_empty() && !foundry_domain::valid_blob_sha(revision))
+    {
+        Some(revision) => revision.to_owned(),
+        None => match state
             .git_merge_requests
             .find_open_for_task(session.project.id, task_id)
             .await

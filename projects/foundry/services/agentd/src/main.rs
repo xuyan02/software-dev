@@ -28,8 +28,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -774,14 +773,8 @@ fn ssh_target(url: &str) -> Option<(String, String, u16)> {
     Some((host.to_owned(), user.to_owned(), 22))
 }
 
-const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
+/// One shell command may run for at most an hour.
+const SHELL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 struct CapsuleShell {
     capsule: LinuxCapsule,
@@ -829,66 +822,23 @@ impl Shell for CapsuleShell {
     }
 
     async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
-        tracing::info!(
-            target: "foundry_agentd::shell",
-            command = %redact_log_line(command),
-            "shell command started"
-        );
-        let last_output = Arc::new(AtomicU64::new(now_millis()));
-        let activity = Arc::clone(&last_output);
         // Stream callbacks run outside the worker future, so carry the agent
         // span into them explicitly for per-agent log routing.
         let span = tracing::Span::current();
         let future = self.capsule.exec_streaming(command, move |_stream, line| {
             let _entered = span.enter();
-            activity.store(now_millis(), Ordering::Relaxed);
             if !line.is_empty() {
                 tracing::info!(target: "foundry_agentd::shell", "{}", redact_log_line(line));
             }
         });
-        tokio::pin!(future);
-        let output = loop {
-            let idle = now_millis().saturating_sub(last_output.load(Ordering::Relaxed));
-            let remaining = if idle >= SHELL_IDLE_TIMEOUT.as_millis() as u64 {
-                Duration::ZERO
-            } else {
-                SHELL_IDLE_TIMEOUT - Duration::from_millis(idle)
-            };
-            if remaining.is_zero() {
-                tracing::warn!(
-                    target: "foundry_agentd::shell",
-                    "shell command idle for 5 minutes; terminating"
-                );
+        let output = match tokio::time::timeout(SHELL_TIMEOUT, future).await {
+            Ok(result) => result.map_err(|error| ToolError::Failed(error.to_string()))?,
+            Err(_) => {
                 return Err(ToolError::Failed(
-                    "shell command timed out after 5 minutes without stdout/stderr".to_owned(),
+                    "shell command timed out after 1 hour".to_owned(),
                 ));
             }
-            match tokio::time::timeout(remaining, &mut future).await {
-                Ok(result) => {
-                    break result.map_err(|error| ToolError::Failed(error.to_string()))?;
-                }
-                Err(_) => {
-                    let idle = now_millis().saturating_sub(last_output.load(Ordering::Relaxed));
-                    if idle >= SHELL_IDLE_TIMEOUT.as_millis() as u64 {
-                        tracing::warn!(
-                            target: "foundry_agentd::shell",
-                            "shell command idle for 5 minutes; terminating"
-                        );
-                        return Err(ToolError::Failed(
-                            "shell command timed out after 5 minutes without stdout/stderr"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
         };
-        tracing::info!(
-            target: "foundry_agentd::shell",
-            exit_code = ?output.status,
-            stdout_bytes = output.stdout.len(),
-            stderr_bytes = output.stderr.len(),
-            "shell command finished"
-        );
         Ok(ShellOutput {
             exit_code: output.status,
             stdout: output.stdout_string(),

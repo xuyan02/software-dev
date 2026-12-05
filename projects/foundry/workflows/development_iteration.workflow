@@ -6,8 +6,8 @@
 #   - it sends `done` only when there is work.
 #
 # Plan:
-#   - chooses work that fits one round, creates the development tasks, links
-#     the Issues and enters waiting.
+#   - selects the comments and Issues for this round, creates one development
+#     task, links the Issues and enters waiting.
 #
 # Waiting:
 #   - waits until every development child has settled.
@@ -41,9 +41,9 @@ workflow development_iteration {
   stage plan {
     active planner
 
-    operation dispatched
+    operation planned
       "开发任务已创建"
-      "已选批并创建本轮的开发任务。"
+      "已选取本轮要处理的评论和 Issue，创建了一个开发任务。"
       by planner
     {
       enter("waiting")

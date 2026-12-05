@@ -14,10 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// `podman exec` has no timeout of its own; a stuck container must not hang the
-/// tool call (and the task) forever.
-const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Which image a service capsule may run.
 ///
@@ -47,16 +45,10 @@ pub struct ServiceCapsules {
     services: Mutex<HashMap<String, Arc<LinuxCapsule>>>,
 }
 
-async fn exec_with_timeout(
-    capsule: &LinuxCapsule,
-    script: &str,
-) -> Result<linux_capsule::ExecOutput, String> {
+async fn exec(capsule: &LinuxCapsule, script: &str) -> Result<linux_capsule::ExecOutput, String> {
     match tokio::time::timeout(EXEC_TIMEOUT, capsule.exec(script)).await {
         Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Err(format!(
-            "podman exec did not finish within {}s",
-            EXEC_TIMEOUT.as_secs()
-        )),
+        Err(_) => Err("podman exec did not finish within 1 hour".to_string()),
     }
 }
 
@@ -129,7 +121,7 @@ impl ServiceCapsules {
             log = quote(&log),
             handle = handle,
         );
-        let output = exec_with_timeout(&capsule, &script).await?;
+        let output = exec(&capsule, &script).await?;
         if !output.success() {
             let _ = capsule.close().await;
             return Err(format!(
@@ -167,7 +159,7 @@ impl ServiceCapsules {
                     .ok_or_else(|| format!("unknown service {handle}"))?,
             )
         };
-        let output = exec_with_timeout(
+        let output = exec(
             capsule.as_ref(),
             &format!(
                 "if [ -f /tmp/foundry-services/{handle}.pid ]; then pid=$(cat /tmp/foundry-services/{handle}.pid); if kill -0 \"$pid\" 2>/dev/null; then echo \"running pid=$pid\"; else echo \"stopped pid=$pid\"; fi; else echo not_started; fi; echo '--- log ---'; tail -n 80 /tmp/foundry-services/{handle}.log 2>/dev/null || true"
@@ -192,7 +184,7 @@ impl ServiceCapsules {
                     .ok_or_else(|| format!("unknown service {handle}"))?,
             )
         };
-        let output = exec_with_timeout(
+        let output = exec(
             capsule.as_ref(),
             &format!(
                 "tail -n {} /tmp/foundry-services/{handle}.log 2>/dev/null || echo 'no log yet'",
