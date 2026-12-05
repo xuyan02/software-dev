@@ -3389,34 +3389,71 @@ fn short_id(value: &str) -> &str {
     &value[..value.len().min(12)]
 }
 
+/// Short language chips, and the single source the console script reads them from.
+///
+/// The design-space tree used to carry its own copy of this table (a `glyphs` object inside
+/// [`ARCHE_SCRIPT`]), so adding a language meant editing a Rust `match` and a JavaScript object
+/// that no compiler relates. The table is now declared once and rendered into the script by
+/// [`script_tables`].
+const LANGUAGE_CHIPS: &[(&str, &str)] = &[
+    ("rust", "RS"),
+    ("cpp", "C++"),
+    ("c", "C"),
+    ("python", "PY"),
+    ("typescript", "TS"),
+    ("javascript", "JS"),
+    ("jsx", "JSX"),
+    ("tsx", "TSX"),
+    ("go", "GO"),
+    ("java", "JAVA"),
+    ("kotlin", "KT"),
+    ("csharp", "C#"),
+    ("ruby", "RB"),
+    ("php", "PHP"),
+    ("swift", "SWIFT"),
+    ("scala", "SCALA"),
+    ("shell", "SH"),
+    ("sql", "SQL"),
+    ("lua", "LUA"),
+    ("dart", "DART"),
+    ("elixir", "EX"),
+    ("haskell", "HS"),
+    ("text", "TXT"),
+];
+
 fn language_chip(lang: &str) -> &str {
-    match lang {
-        "rust" => "RS",
-        "cpp" => "C++",
-        "c" => "C",
-        "python" => "PY",
-        "typescript" => "TS",
-        "javascript" => "JS",
-        "jsx" => "JSX",
-        "tsx" => "TSX",
-        "go" => "GO",
-        "java" => "JAVA",
-        "kotlin" => "KT",
-        "csharp" => "C#",
-        "ruby" => "RB",
-        "php" => "PHP",
-        "swift" => "SWIFT",
-        "scala" => "SCALA",
-        "shell" => "SH",
-        "sql" => "SQL",
-        "lua" => "LUA",
-        "dart" => "DART",
-        "elixir" => "EX",
-        "haskell" => "HS",
-        "text" => "TXT",
-        other if !other.is_empty() => other,
-        _ => "—",
+    match lookup(LANGUAGE_CHIPS, lang) {
+        Some(chip) => chip,
+        None if !lang.is_empty() => lang,
+        None => "—",
     }
+}
+
+/// The value a label table gives `key`.
+fn lookup(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, label)| *label)
+}
+
+/// The label tables, as JavaScript objects for [`ARCHE_SCRIPT`].
+///
+/// Rendered at request time from [`LANGUAGE_CHIPS`] and [`KIND_LABELS`] so the tree view and the
+/// server-rendered detail pane read the same labels; the script itself declares no table.
+fn script_tables() -> String {
+    let object = |table: &'static [(&'static str, &'static str)]| {
+        table
+            .iter()
+            .map(|(kind, label)| format!(r#""{kind}":"{label}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "const glyphs = {{{}}};\n  const kindLabels = {{{}}};",
+        object(LANGUAGE_CHIPS),
+        object(KIND_LABELS)
+    )
 }
 
 fn is_document_kind(kind: &str) -> bool {
@@ -3431,96 +3468,109 @@ fn is_document_kind(kind: &str) -> bool {
     )
 }
 
+const DOCUMENT_CHIPS: &[(&str, &str)] = &[
+    ("document-directory", "DOC DIR"),
+    ("document", "DOC"),
+    ("document-section", "SEC"),
+    ("document-list", "LIST"),
+    ("document-text", "TEXT"),
+    ("document-topic", "TOPIC"),
+];
+
 fn document_chip(kind: &str) -> &'static str {
-    match kind {
-        "document-directory" => "DOC DIR",
-        "document" => "DOC",
-        "document-section" => "SEC",
-        "document-list" => "LIST",
-        "document-text" => "TEXT",
-        "document-topic" => "TOPIC",
-        _ => "DOC",
-    }
+    lookup(DOCUMENT_CHIPS, kind).unwrap_or("DOC")
 }
+
+/// Kind labels, and the single source the console script reads them from.
+///
+/// The tree view used to keep its own copy (`codeKindLabels` / `requirementKindLabels` /
+/// `interactionKindLabels` inside [`ARCHE_SCRIPT`]) which covered a different set of kinds: it
+/// knew `inner-*`, `mixin` and `part` while this table did not, so one element was labelled
+/// `内部类` in the tree and by its raw kind in the detail pane, and any new kind had to be
+/// added to two tables with nothing to catch a miss. There is one table now, rendered into the
+/// script by [`script_tables`], so a kind added here is labelled everywhere.
+const KIND_LABELS: &[(&str, &str)] = &[
+    ("function", "函数"),
+    ("mixin", "混入"),
+    ("method", "方法"),
+    ("part", "部件"),
+    ("class", "类"),
+    ("inner-class", "内部类"),
+    ("struct", "结构体"),
+    ("inner-struct", "内部结构"),
+    ("interface", "接口"),
+    ("inner-interface", "内部接口"),
+    ("enum", "枚举"),
+    ("inner-enum", "内部枚举"),
+    ("trait", "Trait"),
+    ("module", "模块"),
+    ("layer", "层"),
+    ("namespace", "命名空间"),
+    ("concept", "概念"),
+    ("variable", "变量"),
+    ("constant", "常量"),
+    ("macro", "宏"),
+    ("file", "文件"),
+    ("document-directory", "文档目录"),
+    ("document", "文档"),
+    ("document-section", "章节"),
+    ("document-list", "列表"),
+    ("document-text", "文本"),
+    ("document-topic", "标题块"),
+    ("document-block", "代码块"),
+    ("document-mermaid", "流程图"),
+    ("document-html", "HTML 预览"),
+    ("requirement-user", "需求用户"),
+    ("requirement-story", "故事"),
+    ("requirement-system", "需求系统"),
+    ("requirement-module", "需求模块"),
+    ("requirement-function", "需求功能"),
+    ("interaction-structure", "交互结构"),
+    ("interaction-system", "交互系统"),
+    ("interaction-flow", "流程"),
+    ("interaction-flow-directory", "流程目录"),
+    ("interaction-page", "页面"),
+    ("interaction-panel", "面板"),
+    ("interaction-dialog", "对话框"),
+    ("interaction-menu", "菜单"),
+    ("interaction-notification", "通知"),
+    ("interaction-tooltip", "提示"),
+    ("interaction-button", "按钮"),
+    ("interaction-link", "链接"),
+    ("interaction-text", "文本"),
+    ("interaction-image", "图片"),
+    ("interaction-badge", "徽标"),
+    ("interaction-avatar", "头像"),
+    ("interaction-progress", "进度条"),
+    ("interaction-chart", "图表"),
+    ("interaction-divider", "分隔线"),
+    ("interaction-text-input", "输入框"),
+    ("interaction-number-input", "数字输入"),
+    ("interaction-password-input", "密码输入"),
+    ("interaction-textarea", "多行输入"),
+    ("interaction-select", "下拉框"),
+    ("interaction-combobox", "组合框"),
+    ("interaction-checkbox", "复选框"),
+    ("interaction-radio-group", "单选组"),
+    ("interaction-switch", "开关"),
+    ("interaction-date-picker", "日期选择"),
+    ("interaction-date-range-picker", "日期范围"),
+    ("interaction-time-picker", "时间选择"),
+    ("interaction-slider", "滑块"),
+    ("interaction-file-upload", "文件上传"),
+    ("interaction-rich-text-editor", "富文本"),
+    ("interaction-code-editor", "代码编辑"),
+    ("interaction-table", "表格"),
+    ("interaction-list", "列表"),
+    ("interaction-tree", "树"),
+    ("interaction-pagination", "分页"),
+    ("interaction-command", "命令"),
+    ("interaction-mode", "模式"),
+];
 
 fn element_kind_label(kind: &str) -> &str {
-    match kind {
-        "function" => "函数",
-        "method" => "方法",
-        "class" => "类",
-        "struct" => "结构体",
-        "interface" => "接口",
-        "enum" => "枚举",
-        "trait" => "Trait",
-        "module" => "模块",
-        "layer" => "层",
-        "namespace" => "命名空间",
-        "concept" => "概念",
-        "variable" => "变量",
-        "constant" => "常量",
-        "macro" => "宏",
-        "file" => "文件",
-        "binary_file" => "二进制文件",
-        "text_file" => "文本文件",
-        "document-directory" => "文档目录",
-        "document" => "文档",
-        "document-section" => "章节",
-        "document-list" => "列表",
-        "document-text" => "文本",
-        "document-topic" => "标题块",
-        "document-block" => "代码块",
-        "document-mermaid" => "流程图",
-        "document-html" => "HTML 预览",
-        "requirement-user" => "需求用户",
-        "requirement-story" => "故事",
-        "requirement-system" => "需求系统",
-        "requirement-module" => "需求模块",
-        "requirement-function" => "需求功能",
-        "interaction-structure" => "交互结构",
-        "interaction-system" => "交互系统",
-        "interaction-flow" => "流程",
-        "interaction-flow-directory" => "流程目录",
-        "interaction-page" => "页面",
-        "interaction-panel" => "面板",
-        "interaction-dialog" => "对话框",
-        "interaction-menu" => "菜单",
-        "interaction-notification" => "通知",
-        "interaction-tooltip" => "提示",
-        "interaction-button" => "按钮",
-        "interaction-link" => "链接",
-        "interaction-text" => "文本",
-        "interaction-image" => "图片",
-        "interaction-badge" => "徽标",
-        "interaction-avatar" => "头像",
-        "interaction-progress" => "进度条",
-        "interaction-chart" => "图表",
-        "interaction-divider" => "分隔线",
-        "interaction-text-input" => "输入框",
-        "interaction-number-input" => "数字输入",
-        "interaction-password-input" => "密码输入",
-        "interaction-textarea" => "多行输入",
-        "interaction-select" => "下拉框",
-        "interaction-combobox" => "组合框",
-        "interaction-checkbox" => "复选框",
-        "interaction-radio-group" => "单选组",
-        "interaction-switch" => "开关",
-        "interaction-date-picker" => "日期选择",
-        "interaction-date-range-picker" => "日期范围",
-        "interaction-time-picker" => "时间选择",
-        "interaction-slider" => "滑块",
-        "interaction-file-upload" => "文件上传",
-        "interaction-rich-text-editor" => "富文本",
-        "interaction-code-editor" => "代码编辑",
-        "interaction-table" => "表格",
-        "interaction-list" => "列表",
-        "interaction-tree" => "树",
-        "interaction-pagination" => "分页",
-        "interaction-command" => "命令",
-        "interaction-mode" => "模式",
-        other => other,
-    }
+    lookup(KIND_LABELS, kind).unwrap_or(kind)
 }
-
 /// Full arche page: header, tree shell and the client-side tree.
 pub fn arche_page(
     ctx: &ConsoleContext,
@@ -3629,7 +3679,13 @@ pub fn arche_page(
         branch_switch = branch_switch,
     );
     let mut html = layout_wide(ctx, Section::Arche, &project.name, &body);
-    html = html.replace("</body>", &format!("{ARCHE_SCRIPT}</body>"));
+    html = html.replace(
+        "</body>",
+        &format!(
+            "{}</body>",
+            ARCHE_SCRIPT.replace("/*LABEL_TABLES*/", &script_tables())
+        ),
+    );
     html
 }
 
@@ -4424,72 +4480,7 @@ const ARCHE_SCRIPT: &str = r##"<script>
   const treeUrl = withBranch(shell.dataset.treeUrl);
   const elementUrl = shell.dataset.elementUrl;
   const storeKey = 'foundry.ds.tree.v3.' + shell.dataset.projectId;
-  const glyphs = {
-    rust: 'RS', cpp: 'C++', c: 'C', python: 'PY', typescript: 'TS',
-    javascript: 'JS', jsx: 'JSX', tsx: 'TSX', go: 'GO', java: 'JAVA',
-    kotlin: 'KT', csharp: 'C#', ruby: 'RB', php: 'PHP', swift: 'SWIFT',
-    scala: 'SCALA', shell: 'SH', sql: 'SQL', lua: 'LUA', dart: 'DART',
-    elixir: 'EX', haskell: 'HS', text: 'TXT'
-  };
-  const folderIcon = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1.5 3.5h4.2l1.3 1.6h7.5v7.4h-13z" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>';
-  const langLabel = (lang) => glyphs[lang] || (lang ? lang.slice(0, 4).toUpperCase() : '');
-  const codeKindLabels = {
-    'class': '类', 'inner-class': '内部类',
-    struct: '结构', 'inner-struct': '内部结构',
-    enum: '枚举', 'inner-enum': '内部枚举',
-    interface: '接口', 'inner-interface': '内部接口',
-    method: '方法', function: '函数', mixin: '混入', part: '部件'
-  };
-  const requirementKindLabels = {
-    'requirement-user': '用户',
-    'requirement-story': '故事',
-    'requirement-system': '系统',
-    'requirement-module': '模块',
-    'requirement-function': '功能'
-  };
-  const interactionKindLabels = {
-    'interaction-structure': '结构',
-    'interaction-system': '系统',
-    'interaction-flow': '流程',
-    'interaction-flow-directory': '流程目录',
-    'interaction-page': '页面',
-    'interaction-panel': '面板',
-    'interaction-dialog': '对话框',
-    'interaction-menu': '菜单',
-    'interaction-notification': '通知',
-    'interaction-tooltip': '提示',
-    'interaction-button': '按钮',
-    'interaction-link': '链接',
-    'interaction-text': '文本',
-    'interaction-image': '图片',
-    'interaction-badge': '徽标',
-    'interaction-avatar': '头像',
-    'interaction-progress': '进度条',
-    'interaction-chart': '图表',
-    'interaction-divider': '分隔线',
-    'interaction-text-input': '输入框',
-    'interaction-number-input': '数字输入',
-    'interaction-password-input': '密码输入',
-    'interaction-textarea': '多行输入',
-    'interaction-select': '下拉框',
-    'interaction-combobox': '组合框',
-    'interaction-checkbox': '复选框',
-    'interaction-radio-group': '单选组',
-    'interaction-switch': '开关',
-    'interaction-date-picker': '日期选择',
-    'interaction-date-range-picker': '日期范围',
-    'interaction-time-picker': '时间选择',
-    'interaction-slider': '滑块',
-    'interaction-file-upload': '文件上传',
-    'interaction-rich-text-editor': '富文本',
-    'interaction-code-editor': '代码编辑',
-    'interaction-table': '表格',
-    'interaction-list': '列表',
-    'interaction-tree': '树',
-    'interaction-pagination': '分页',
-    'interaction-command': '命令',
-    'interaction-mode': '模式'
-  };
+  /*LABEL_TABLES*/
   const shortName = (name) => { const parts = String(name).split(/::|\//); return parts[parts.length - 1] || String(name); };
   const skeletonLabels = {
     'project': '项目',
@@ -4542,8 +4533,7 @@ const ARCHE_SCRIPT: &str = r##"<script>
     else if (item.kind === 'project-document') label = '说明书';
     else if (item.kind === 'concept') label = '概念';
     else if (item.kind === 'concept-directory') label = '概念目录';
-    else if (requirementKindLabels[item.kind]) label = requirementKindLabels[item.kind];
-    else if (interactionKindLabels[item.kind]) label = interactionKindLabels[item.kind];
+    else if (kindLabels[item.kind]) label = kindLabels[item.kind];
     else if (item.kind === 'namespace') label = '命名空间';
     else label = langLabel(item.lang) || '—';
     const node = el('span', 'ds-chip' + (item.isFile ? ' file' : ''), label);
@@ -4552,7 +4542,7 @@ const ARCHE_SCRIPT: &str = r##"<script>
   }
 
   function kindBadge(item) {
-    const label = codeKindLabels[item.kind];
+    const label = kindLabels[item.kind];
     if (!label) return null;
     const node = el('span', 'ds-kind', label);
     node.title = item.kind;
@@ -5858,6 +5848,575 @@ fn select_field(name: &str, label: &str, current: &str, options: &[(&str, &str)]
     )
 }
 
+pub fn git_merge_requests_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    requests: &[GitMergeRequest],
+    error: Option<&str>,
+) -> String {
+    let rows = if requests.is_empty() {
+        r#"<tr><td colspan="5" class="empty">还没有 Git 合并请求。</td></tr>"#.to_string()
+    } else {
+        requests
+            .iter()
+            .map(|request| {
+                format!(
+                    r#"<tr>
+<td><a href="/projects/{project}/git-merge-requests/{id}">{title}</a></td>
+<td><code>{source}</code> → <code>{target}</code></td>
+<td><span class="badge">{status}</span></td>
+<td><code>{head}</code></td>
+<td>{created}</td>
+</tr>"#,
+                    project = project.id,
+                    id = request.id,
+                    title = escape(&request.title),
+                    source = escape(&request.source_branch),
+                    target = escape(&request.target_branch),
+                    status = git_merge_request_status_label(request.status),
+                    head = escape(&request.head_commit),
+                    created = request
+                        .created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let error = error
+        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
+        .unwrap_or_default();
+    let create_form = if ctx.can_contribute() {
+        format!(
+            r#"<details class="card">
+<summary>新建 Git 合并请求</summary>
+<form method="post" action="/projects/{id}/git-merge-requests">
+  <div class="field"><label for="git-mr-title">标题</label><input id="git-mr-title" name="title" required></div>
+  <div class="field"><label for="git-mr-description">说明</label><textarea id="git-mr-description" name="description"></textarea></div>
+  <div class="field"><label for="git-mr-source">源分支</label><input id="git-mr-source" name="source_branch" required></div>
+  <div class="field"><label for="git-mr-target">目标分支</label><input id="git-mr-target" name="target_branch" value="{target}" required></div>
+  <div class="field"><label for="git-mr-base">base commit</label><input id="git-mr-base" name="base_commit" required></div>
+  <div class="field"><label for="git-mr-head">head commit</label><input id="git-mr-head" name="head_commit" required></div>
+  <button type="submit">创建 Git 合并请求</button>
+</form>
+</details>"#,
+            id = project.id,
+            target = escape(&project.git_branch),
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<p><a href="/projects/{id}">← {name}</a></p>
+<h1>Git 合并请求</h1>
+<p class="sub">源码仓库的评审线程和评论。与 Arche 设计空间合并请求相互独立。</p>
+{error}
+{create_form}
+<table>
+<thead><tr><th>标题</th><th>分支</th><th>状态</th><th>head</th><th>创建时间</th></tr></thead>
+<tbody>{rows}</tbody>
+</table>"#,
+        id = project.id,
+        name = escape(&project.name),
+        error = error,
+        create_form = create_form,
+        rows = rows,
+    );
+    layout(ctx, Section::MergeRequests, &project.name, &body)
+}
+
+pub fn git_merge_request_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    detail: &GitMergeRequestDetail,
+    error: Option<&str>,
+) -> String {
+    let request = &detail.merge_request;
+    let error = error
+        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
+        .unwrap_or_default();
+    let description = if request.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="card markdown">{}</div>"#,
+            markdown_to_html(&request.description)
+        )
+    };
+    let threads = if detail.threads.is_empty() {
+        r#"<p class="hint">还没有评论。</p>"#.to_string()
+    } else {
+        detail
+            .threads
+            .iter()
+            .map(|thread| render_git_review_thread(project, request, thread))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let checks = if detail.checks.is_empty() {
+        r#"<p class="hint">还没有检查结果。</p>"#.to_string()
+    } else {
+        detail
+            .checks
+            .iter()
+            .map(|check| {
+                format!(
+                    r#"<div class="card"><div class="meta"><strong>{kind}</strong><span>{commit}</span></div><pre>{log}</pre><p><code>{command}</code> → {code}</p></div>"#,
+                    kind = escape(&check.kind),
+                    commit = escape(&check.commit),
+                    log = escape(&check.log),
+                    command = escape(&check.command),
+                    code = check
+                        .exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let diff = detail
+        .diff
+        .as_ref()
+        .map(|diff| {
+            format!(
+                r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
+                base = escape(&diff.base_commit),
+                head = escape(&diff.head_commit),
+                lines = render_git_diff(project, request, diff, ctx.can_contribute()),
+            )
+        })
+        .unwrap_or_else(|| r#"<p class="hint">还没有 diff。</p>"#.to_string());
+    let actions = if ctx.can_contribute() && request.status == GitMergeRequestStatus::Open {
+        if request.approved_by.is_some() {
+            format!(
+                r#"<div class="approval-actions">
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/merge">
+<button type="submit">合入上游</button>
+</form>
+</div>"#,
+                project = project.id,
+                id = request.id,
+            )
+        } else {
+            format!(
+                r#"<div class="approval-actions">
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/approve">
+<button type="submit">批准</button>
+</form>
+</div>"#,
+                project = project.id,
+                id = request.id,
+            )
+        }
+    } else {
+        String::new()
+    };
+    let comment_form = if ctx.can_contribute() {
+        format!(
+            r#"<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/comments">
+  <h2>发表评论</h2>
+  <div class="field"><label for="git-mr-comment">整体评论</label><textarea id="git-mr-comment" name="body" required></textarea></div>
+  <button type="submit">发表评论</button>
+</form>
+<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/threads">
+  <h2>行级评论</h2>
+  <div class="field"><label for="git-mr-path">文件</label><input id="git-mr-path" name="path" required></div>
+  <div class="field"><label for="git-mr-line">行号</label><input id="git-mr-line" name="line" type="number" min="1" required></div>
+  <div class="field"><label for="git-mr-side">side</label><select id="git-mr-side" name="side"><option value="head">head</option><option value="base">base</option></select></div>
+  <div class="field"><label for="git-mr-blob">blob sha</label><input id="git-mr-blob" name="blob_sha" required></div>
+  <div class="field"><label for="git-mr-line-body">评论</label><textarea id="git-mr-line-body" name="body" required></textarea></div>
+  <label><input type="checkbox" name="blocking" value="true"> 阻塞批准</label>
+  <button type="submit">添加行级评论</button>
+</form>"#,
+            project = project.id,
+            id = request.id,
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<p><a href="/projects/{project}/git-merge-requests">← 返回 Git 合并请求</a></p>
+<h1>{title}</h1>
+<p class="sub"><span class="badge">{status}</span> <code>{source}</code> → <code>{target}</code></p>
+<div class="details">
+  <dt>base</dt><dd><code>{base}</code></dd>
+  <dt>head</dt><dd><code>{head}</code></dd>
+  <dt>合并提交</dt><dd>{merge_commit}</dd>
+</div>
+{error}
+{description}
+{actions}
+<h2>变更</h2>
+{diff}
+<h2>检查</h2>
+{checks}
+<h2>评审线程</h2>
+{threads}
+{comment_form}"#,
+        project = project.id,
+        title = escape(&request.title),
+        status = git_merge_request_status_label(request.status),
+        source = escape(&request.source_branch),
+        target = escape(&request.target_branch),
+        base = escape(&request.base_commit),
+        head = escape(&request.head_commit),
+        merge_commit = request
+            .merge_commit
+            .as_deref()
+            .map(escape)
+            .unwrap_or_else(|| "—".to_string()),
+        error = error,
+        description = description,
+        actions = actions,
+        diff = diff,
+        checks = checks,
+        threads = threads,
+        comment_form = comment_form,
+    );
+    layout(ctx, Section::MergeRequests, &request.title, &body)
+}
+
+fn render_git_review_thread(
+    project: &Project,
+    request: &GitMergeRequest,
+    thread: &GitReviewThread,
+) -> String {
+    let comments = thread
+        .comments
+        .iter()
+        .map(|comment| {
+            format!(
+                r#"<div class="card"><div class="meta"><strong>{author}</strong><span>{at}</span></div><div class="markdown">{body}</div></div>"#,
+                author = escape(&comment.author_kind),
+                at = comment
+                    .created_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default(),
+                body = markdown_to_html(&comment.body),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reply = if thread.thread.status == GitReviewThreadStatus::Open {
+        format!(
+            r#"<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/comments">
+  <input name="body" placeholder="回复" required>
+  <button type="submit">回复</button>
+</form>
+<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/resolve">
+  <input name="resolution" placeholder="解决说明" required>
+  <button type="submit">解决</button>
+</form>"#,
+            project = project.id,
+            request = request.id,
+            thread = thread.thread.id,
+        )
+    } else {
+        thread
+            .thread
+            .resolution
+            .as_deref()
+            .map(|resolution| format!(r#"<p class="hint">已解决：{}</p>"#, escape(resolution)))
+            .unwrap_or_default()
+    };
+    format!(
+        r#"<section class="card">
+<div class="meta"><strong>{anchor}</strong><span class="badge">{status}</span></div>
+{comments}
+{reply}
+</section>"#,
+        anchor = escape(&git_review_anchor_label(&thread.thread.anchor)),
+        status = git_review_thread_status_label(thread.thread.status),
+        comments = comments,
+        reply = reply,
+    )
+}
+
+fn render_git_diff(
+    project: &Project,
+    request: &GitMergeRequest,
+    diff: &GitMergeRequestDiffDAO,
+    can_comment: bool,
+) -> String {
+    // A line anchor is "this line of this file object": the path is the file on
+    // the line's own side (a deleted file has no head path), and the blob is the
+    // `index <old>..<new>` pair of the file's patch. The form used to send the
+    // commit id as `blob_sha`, so every anchor of one merge request stored the
+    // same commit and nothing could relate an anchor to the content it was
+    // written against.
+    let mut base_path: Option<String> = None;
+    let mut head_path: Option<String> = None;
+    let mut blobs: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut current_paths: (Option<String>, Option<String>) = (None, None);
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut in_hunk = false;
+    let mut rows = Vec::new();
+    for line in diff.patch.lines() {
+        if let Some(value) = line.strip_prefix("diff --git ") {
+            base_path = None;
+            head_path = None;
+            let mut parts = value.split_whitespace();
+            let old = parts.next().and_then(|path| diff_side_path(path, "a/"));
+            let new = parts.next().and_then(|path| diff_side_path(path, "b/"));
+            current_paths = (old, new);
+            in_hunk = false;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("index ") {
+            // `index a1b2c3d..e4f5a6b 100644`
+            let mut sides = value.split_whitespace().next().unwrap_or("").split("..");
+            let old = sides.next().filter(|blob| !blob.is_empty());
+            let new = sides.next().filter(|blob| !blob.is_empty());
+            if let (Some(old), Some(new)) = (old, new)
+                && let Some(path) = current_paths.1.as_ref().or(current_paths.0.as_ref())
+            {
+                blobs.insert(path.clone(), (Some(old.to_string()), Some(new.to_string())));
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("--- ") {
+            base_path = diff_side_path(value, "a/");
+            in_hunk = false;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("+++ ") {
+            head_path = diff_side_path(value, "b/");
+            in_hunk = false;
+            continue;
+        }
+        if let Some(header) = line.strip_prefix("@@ ") {
+            let mut parts = header.split_whitespace();
+            let old = parts.next().and_then(|value| value.strip_prefix('-'));
+            let new = parts.next().and_then(|value| value.strip_prefix('+'));
+            old_line = old
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(old_line);
+            new_line = new
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(new_line);
+            in_hunk = true;
+            rows.push(format!(
+                r#"<tr class="diff-hunk"><td colspan="3"><code>{}</code></td></tr>"#,
+                escape(line)
+            ));
+            continue;
+        }
+        if !in_hunk || line.starts_with("diff --git") || line.starts_with("index ") {
+            continue;
+        }
+        let (side, number, class, text) = if let Some(text) = line.strip_prefix('+') {
+            let number = new_line;
+            new_line += 1;
+            ("head", number, "added", text)
+        } else if let Some(text) = line.strip_prefix('-') {
+            let number = old_line;
+            old_line += 1;
+            ("base", number, "removed", text)
+        } else if let Some(text) = line.strip_prefix(' ') {
+            let number = new_line;
+            old_line += 1;
+            new_line += 1;
+            ("head", number, "context", text)
+        } else {
+            continue;
+        };
+        // Each side keeps its own path: a deleted file has no `+++ b/` line, so
+        // reusing the previous file's path recorded its removed lines against a
+        // file that never had them.
+        let side_path = if side == "base" {
+            base_path.as_deref()
+        } else {
+            head_path.as_deref()
+        };
+        let Some(path) = side_path else {
+            continue;
+        };
+        let blob_sha = blobs.get(path).and_then(|(old, new)| {
+            if side == "base" {
+                old.clone()
+            } else {
+                new.clone()
+            }
+        });
+        let comment = match (can_comment, blob_sha) {
+            (true, Some(blob)) => format!(
+                r#"<details class="diff-comment"><summary>评论</summary>
+<form method="post" action="/projects/{project}/git-merge-requests/{request}/threads">
+<input type="hidden" name="path" value="{path}">
+<input type="hidden" name="line" value="{number}">
+<input type="hidden" name="side" value="{side}">
+<input type="hidden" name="blob_sha" value="{blob}">
+<textarea name="body" required></textarea>
+<label><input type="checkbox" name="blocking" value="true"> 阻塞</label>
+<button type="submit">添加评论</button>
+</form></details>"#,
+                project = project.id,
+                request = request.id,
+                path = escape(path),
+                number = number,
+                side = side,
+                blob = escape(&blob),
+            ),
+            // No blob for this line (a patch without an `index` line, or a side
+            // the file does not have): there is no file object to anchor to, so
+            // no comment form is offered instead of one that stores a wrong id.
+            _ => String::new(),
+        };
+        rows.push(format!(
+            r#"<tr class="diff-{class}"><td class="diff-line-no">{number}</td><td class="diff-code"><pre>{text}</pre></td><td>{comment}</td></tr>"#,
+            class = class,
+            number = number,
+            text = escape(text),
+            comment = comment,
+        ));
+    }
+    if rows.is_empty() {
+        return format!(r#"<pre class="diff">{}</pre>"#, escape(&diff.patch));
+    }
+    format!(
+        r#"<table class="diff-table"><tbody>{}</tbody></table>"#,
+        rows.join("\n")
+    )
+}
+
+/// One side of a `--- a/<path>` / `+++ b/<path>` pair. `/dev/null` (an added or
+/// deleted file) has no path on that side.
+fn diff_side_path(token: &str, prefix: &str) -> Option<String> {
+    let token = token.trim();
+    let token = token.strip_prefix('"').unwrap_or(token);
+    let token = token.strip_suffix('"').unwrap_or(token);
+    if token == "/dev/null" {
+        return None;
+    }
+    Some(token.strip_prefix(prefix).unwrap_or(token).to_string())
+}
+
+fn git_review_anchor_label(anchor: &GitReviewAnchor) -> String {
+    match anchor {
+        GitReviewAnchor::General => "整体评论".to_string(),
+        GitReviewAnchor::FileLine {
+            path, line, side, ..
+        } => format!(
+            "{path}:{line} ({})",
+            match side {
+                foundry_domain::GitReviewSide::Base => "base",
+                foundry_domain::GitReviewSide::Head => "head",
+            }
+        ),
+    }
+}
+
+fn git_merge_request_status_label(status: GitMergeRequestStatus) -> &'static str {
+    match status {
+        GitMergeRequestStatus::Open => "开放",
+        GitMergeRequestStatus::Merged => "已合并",
+    }
+}
+
+fn git_review_thread_status_label(status: GitReviewThreadStatus) -> &'static str {
+    match status {
+        GitReviewThreadStatus::Open => "未解决",
+        GitReviewThreadStatus::Resolved => "已解决",
+        GitReviewThreadStatus::Outdated => "已过时",
+    }
+}
+
+/// The workflows the trigger form may offer.
+///
+/// The form listed `design_consistency_maintenance` unconditionally, while
+/// `TriggerService::create` refuses every workflow in `DISABLED_WORKFLOWS` - so that
+/// option was a menu entry whose submission always answered
+/// `422 workflow is disabled`. The list is derived from the same predicate the service
+/// uses, so the two cannot drift again.
+fn trigger_workflow_options() -> String {
+    [
+        ("daily_check", "日常检查"),
+        ("design_inspection", "设计检查"),
+        ("consistency_inspection", "代码-设计一致性检查"),
+        ("style_inspection", "代码风格检查"),
+        ("logic_inspection", "代码逻辑检查"),
+        ("cohesion_inspection", "逻辑聚合度检查"),
+        ("design_consistency_maintenance", "技术设计一致性维护"),
+    ]
+    .into_iter()
+    .filter(|(workflow, _)| !foundry_domain::is_disabled_workflow(workflow))
+    .map(|(workflow, label)| format!(r#"      <option value="{workflow}">{label}</option>"#))
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n"
+}
+
+#[cfg(test)]
+mod label_tables {
+    use super::*;
+
+    /// The tree and the detail pane read one table: a kind the script knows is labelled by
+    /// [`KIND_LABELS`], including the `inner-*`/`mixin`/`part` kinds that only the script's old
+    /// copy used to carry (the two disagreed, so one element showed `内部类` in the tree and
+    /// its raw kind in the detail pane).
+    #[test]
+    fn the_script_reads_the_label_tables_instead_of_declaring_them() {
+        assert!(ARCHE_SCRIPT.contains("/*LABEL_TABLES*/"));
+        for stale in [
+            "codeKindLabels",
+            "requirementKindLabels",
+            "interactionKindLabels",
+            "const glyphs = {\n    rust:",
+        ] {
+            assert!(
+                !ARCHE_SCRIPT.contains(stale),
+                "the script still declares its own table: {stale}"
+            );
+        }
+        let tables = script_tables();
+        for (kind, label) in KIND_LABELS {
+            assert!(
+                tables.contains(&format!("\"{kind}\":\"{label}\"")),
+                "the script is missing {kind} => {label}"
+            );
+        }
+        for (language, chip) in LANGUAGE_CHIPS {
+            assert!(
+                tables.contains(&format!("\"{language}\":\"{chip}\"")),
+                "the script is missing {language} => {chip}"
+            );
+        }
+    }
+
+    /// Labels are interpolated into a JavaScript object literal, so a quote or a backslash in one
+    /// would produce a broken script.
+    #[test]
+    fn labels_need_no_javascript_escaping() {
+        for (key, label) in LANGUAGE_CHIPS
+            .iter()
+            .chain(KIND_LABELS)
+            .chain(DOCUMENT_CHIPS)
+        {
+            assert!(
+                !label.contains(['"', '\\', '\n', '\r']) && !key.contains(['"', '\\']),
+                "{key} => {label} is not safe inside a JavaScript string"
+            );
+        }
+    }
+
+    /// The kind the two tables disagreed about, and the kinds only the script knew.
+    #[test]
+    fn the_kinds_that_drifted_are_labelled() {
+        assert_eq!(element_kind_label("inner-class"), "内部类");
+        assert_eq!(element_kind_label("inner-struct"), "内部结构");
+        assert_eq!(element_kind_label("mixin"), "混入");
+        assert_eq!(element_kind_label("part"), "部件");
+        assert_eq!(element_kind_label("interaction-page"), "页面");
+        assert_eq!(element_kind_label("unheard-of-kind"), "unheard-of-kind");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6570,485 +7129,6 @@ mod tests {
     }
 }
 
-pub fn git_merge_requests_page(
-    ctx: &ConsoleContext,
-    project: &Project,
-    requests: &[GitMergeRequest],
-    error: Option<&str>,
-) -> String {
-    let rows = if requests.is_empty() {
-        r#"<tr><td colspan="5" class="empty">还没有 Git 合并请求。</td></tr>"#.to_string()
-    } else {
-        requests
-            .iter()
-            .map(|request| {
-                format!(
-                    r#"<tr>
-<td><a href="/projects/{project}/git-merge-requests/{id}">{title}</a></td>
-<td><code>{source}</code> → <code>{target}</code></td>
-<td><span class="badge">{status}</span></td>
-<td><code>{head}</code></td>
-<td>{created}</td>
-</tr>"#,
-                    project = project.id,
-                    id = request.id,
-                    title = escape(&request.title),
-                    source = escape(&request.source_branch),
-                    target = escape(&request.target_branch),
-                    status = git_merge_request_status_label(request.status),
-                    head = escape(&request.head_commit),
-                    created = request
-                        .created_at
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .unwrap_or_default(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let error = error
-        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
-        .unwrap_or_default();
-    let create_form = if ctx.can_contribute() {
-        format!(
-            r#"<details class="card">
-<summary>新建 Git 合并请求</summary>
-<form method="post" action="/projects/{id}/git-merge-requests">
-  <div class="field"><label for="git-mr-title">标题</label><input id="git-mr-title" name="title" required></div>
-  <div class="field"><label for="git-mr-description">说明</label><textarea id="git-mr-description" name="description"></textarea></div>
-  <div class="field"><label for="git-mr-source">源分支</label><input id="git-mr-source" name="source_branch" required></div>
-  <div class="field"><label for="git-mr-target">目标分支</label><input id="git-mr-target" name="target_branch" value="{target}" required></div>
-  <div class="field"><label for="git-mr-base">base commit</label><input id="git-mr-base" name="base_commit" required></div>
-  <div class="field"><label for="git-mr-head">head commit</label><input id="git-mr-head" name="head_commit" required></div>
-  <button type="submit">创建 Git 合并请求</button>
-</form>
-</details>"#,
-            id = project.id,
-            target = escape(&project.git_branch),
-        )
-    } else {
-        String::new()
-    };
-    let body = format!(
-        r#"<p><a href="/projects/{id}">← {name}</a></p>
-<h1>Git 合并请求</h1>
-<p class="sub">源码仓库的评审线程和评论。与 Arche 设计空间合并请求相互独立。</p>
-{error}
-{create_form}
-<table>
-<thead><tr><th>标题</th><th>分支</th><th>状态</th><th>head</th><th>创建时间</th></tr></thead>
-<tbody>{rows}</tbody>
-</table>"#,
-        id = project.id,
-        name = escape(&project.name),
-        error = error,
-        create_form = create_form,
-        rows = rows,
-    );
-    layout(ctx, Section::MergeRequests, &project.name, &body)
-}
-
-pub fn git_merge_request_page(
-    ctx: &ConsoleContext,
-    project: &Project,
-    detail: &GitMergeRequestDetail,
-    error: Option<&str>,
-) -> String {
-    let request = &detail.merge_request;
-    let error = error
-        .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
-        .unwrap_or_default();
-    let description = if request.description.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<div class="card markdown">{}</div>"#,
-            markdown_to_html(&request.description)
-        )
-    };
-    let threads = if detail.threads.is_empty() {
-        r#"<p class="hint">还没有评论。</p>"#.to_string()
-    } else {
-        detail
-            .threads
-            .iter()
-            .map(|thread| render_git_review_thread(project, request, thread))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let checks = if detail.checks.is_empty() {
-        r#"<p class="hint">还没有检查结果。</p>"#.to_string()
-    } else {
-        detail
-            .checks
-            .iter()
-            .map(|check| {
-                format!(
-                    r#"<div class="card"><div class="meta"><strong>{kind}</strong><span>{commit}</span></div><pre>{log}</pre><p><code>{command}</code> → {code}</p></div>"#,
-                    kind = escape(&check.kind),
-                    commit = escape(&check.commit),
-                    log = escape(&check.log),
-                    command = escape(&check.command),
-                    code = check
-                        .exit_code
-                        .map(|code| code.to_string())
-                        .unwrap_or_else(|| "signal".to_string()),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let diff = detail
-        .diff
-        .as_ref()
-        .map(|diff| {
-            format!(
-                r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
-                base = escape(&diff.base_commit),
-                head = escape(&diff.head_commit),
-                lines = render_git_diff(project, request, diff, ctx.can_contribute()),
-            )
-        })
-        .unwrap_or_else(|| r#"<p class="hint">还没有 diff。</p>"#.to_string());
-    let actions = if ctx.can_contribute() && request.status == GitMergeRequestStatus::Open {
-        if request.approved_by.is_some() {
-            format!(
-                r#"<div class="approval-actions">
-<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/merge">
-<button type="submit">合入上游</button>
-</form>
-</div>"#,
-                project = project.id,
-                id = request.id,
-            )
-        } else {
-            format!(
-                r#"<div class="approval-actions">
-<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{id}/approve">
-<button type="submit">批准</button>
-</form>
-</div>"#,
-                project = project.id,
-                id = request.id,
-            )
-        }
-    } else {
-        String::new()
-    };
-    let comment_form = if ctx.can_contribute() {
-        format!(
-            r#"<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/comments">
-  <h2>发表评论</h2>
-  <div class="field"><label for="git-mr-comment">整体评论</label><textarea id="git-mr-comment" name="body" required></textarea></div>
-  <button type="submit">发表评论</button>
-</form>
-<form class="card" method="post" action="/projects/{project}/git-merge-requests/{id}/threads">
-  <h2>行级评论</h2>
-  <div class="field"><label for="git-mr-path">文件</label><input id="git-mr-path" name="path" required></div>
-  <div class="field"><label for="git-mr-line">行号</label><input id="git-mr-line" name="line" type="number" min="1" required></div>
-  <div class="field"><label for="git-mr-side">side</label><select id="git-mr-side" name="side"><option value="head">head</option><option value="base">base</option></select></div>
-  <div class="field"><label for="git-mr-blob">blob sha</label><input id="git-mr-blob" name="blob_sha" required></div>
-  <div class="field"><label for="git-mr-line-body">评论</label><textarea id="git-mr-line-body" name="body" required></textarea></div>
-  <label><input type="checkbox" name="blocking" value="true"> 阻塞批准</label>
-  <button type="submit">添加行级评论</button>
-</form>"#,
-            project = project.id,
-            id = request.id,
-        )
-    } else {
-        String::new()
-    };
-    let body = format!(
-        r#"<p><a href="/projects/{project}/git-merge-requests">← 返回 Git 合并请求</a></p>
-<h1>{title}</h1>
-<p class="sub"><span class="badge">{status}</span> <code>{source}</code> → <code>{target}</code></p>
-<div class="details">
-  <dt>base</dt><dd><code>{base}</code></dd>
-  <dt>head</dt><dd><code>{head}</code></dd>
-  <dt>合并提交</dt><dd>{merge_commit}</dd>
-</div>
-{error}
-{description}
-{actions}
-<h2>变更</h2>
-{diff}
-<h2>检查</h2>
-{checks}
-<h2>评审线程</h2>
-{threads}
-{comment_form}"#,
-        project = project.id,
-        title = escape(&request.title),
-        status = git_merge_request_status_label(request.status),
-        source = escape(&request.source_branch),
-        target = escape(&request.target_branch),
-        base = escape(&request.base_commit),
-        head = escape(&request.head_commit),
-        merge_commit = request
-            .merge_commit
-            .as_deref()
-            .map(escape)
-            .unwrap_or_else(|| "—".to_string()),
-        error = error,
-        description = description,
-        actions = actions,
-        diff = diff,
-        checks = checks,
-        threads = threads,
-        comment_form = comment_form,
-    );
-    layout(ctx, Section::MergeRequests, &request.title, &body)
-}
-
-fn render_git_review_thread(
-    project: &Project,
-    request: &GitMergeRequest,
-    thread: &GitReviewThread,
-) -> String {
-    let comments = thread
-        .comments
-        .iter()
-        .map(|comment| {
-            format!(
-                r#"<div class="card"><div class="meta"><strong>{author}</strong><span>{at}</span></div><div class="markdown">{body}</div></div>"#,
-                author = escape(&comment.author_kind),
-                at = comment
-                    .created_at
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap_or_default(),
-                body = markdown_to_html(&comment.body),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let reply = if thread.thread.status == GitReviewThreadStatus::Open {
-        format!(
-            r#"<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/comments">
-  <input name="body" placeholder="回复" required>
-  <button type="submit">回复</button>
-</form>
-<form class="inline-form" method="post" action="/projects/{project}/git-merge-requests/{request}/threads/{thread}/resolve">
-  <input name="resolution" placeholder="解决说明" required>
-  <button type="submit">解决</button>
-</form>"#,
-            project = project.id,
-            request = request.id,
-            thread = thread.thread.id,
-        )
-    } else {
-        thread
-            .thread
-            .resolution
-            .as_deref()
-            .map(|resolution| format!(r#"<p class="hint">已解决：{}</p>"#, escape(resolution)))
-            .unwrap_or_default()
-    };
-    format!(
-        r#"<section class="card">
-<div class="meta"><strong>{anchor}</strong><span class="badge">{status}</span></div>
-{comments}
-{reply}
-</section>"#,
-        anchor = escape(&git_review_anchor_label(&thread.thread.anchor)),
-        status = git_review_thread_status_label(thread.thread.status),
-        comments = comments,
-        reply = reply,
-    )
-}
-
-fn render_git_diff(
-    project: &Project,
-    request: &GitMergeRequest,
-    diff: &GitMergeRequestDiffDAO,
-    can_comment: bool,
-) -> String {
-    // A line anchor is "this line of this file object": the path is the file on
-    // the line's own side (a deleted file has no head path), and the blob is the
-    // `index <old>..<new>` pair of the file's patch. The form used to send the
-    // commit id as `blob_sha`, so every anchor of one merge request stored the
-    // same commit and nothing could relate an anchor to the content it was
-    // written against.
-    let mut base_path: Option<String> = None;
-    let mut head_path: Option<String> = None;
-    let mut blobs: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-        std::collections::HashMap::new();
-    let mut current_paths: (Option<String>, Option<String>) = (None, None);
-    let mut old_line = 0u32;
-    let mut new_line = 0u32;
-    let mut in_hunk = false;
-    let mut rows = Vec::new();
-    for line in diff.patch.lines() {
-        if let Some(value) = line.strip_prefix("diff --git ") {
-            base_path = None;
-            head_path = None;
-            let mut parts = value.split_whitespace();
-            let old = parts.next().and_then(|path| diff_side_path(path, "a/"));
-            let new = parts.next().and_then(|path| diff_side_path(path, "b/"));
-            current_paths = (old, new);
-            in_hunk = false;
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("index ") {
-            // `index a1b2c3d..e4f5a6b 100644`
-            let mut sides = value.split_whitespace().next().unwrap_or("").split("..");
-            let old = sides.next().filter(|blob| !blob.is_empty());
-            let new = sides.next().filter(|blob| !blob.is_empty());
-            if let (Some(old), Some(new)) = (old, new)
-                && let Some(path) = current_paths.1.as_ref().or(current_paths.0.as_ref())
-            {
-                blobs.insert(path.clone(), (Some(old.to_string()), Some(new.to_string())));
-            }
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("--- ") {
-            base_path = diff_side_path(value, "a/");
-            in_hunk = false;
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("+++ ") {
-            head_path = diff_side_path(value, "b/");
-            in_hunk = false;
-            continue;
-        }
-        if let Some(header) = line.strip_prefix("@@ ") {
-            let mut parts = header.split_whitespace();
-            let old = parts.next().and_then(|value| value.strip_prefix('-'));
-            let new = parts.next().and_then(|value| value.strip_prefix('+'));
-            old_line = old
-                .and_then(|value| value.split(',').next())
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(old_line);
-            new_line = new
-                .and_then(|value| value.split(',').next())
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(new_line);
-            in_hunk = true;
-            rows.push(format!(
-                r#"<tr class="diff-hunk"><td colspan="3"><code>{}</code></td></tr>"#,
-                escape(line)
-            ));
-            continue;
-        }
-        if !in_hunk || line.starts_with("diff --git") || line.starts_with("index ") {
-            continue;
-        }
-        let (side, number, class, text) = if let Some(text) = line.strip_prefix('+') {
-            let number = new_line;
-            new_line += 1;
-            ("head", number, "added", text)
-        } else if let Some(text) = line.strip_prefix('-') {
-            let number = old_line;
-            old_line += 1;
-            ("base", number, "removed", text)
-        } else if let Some(text) = line.strip_prefix(' ') {
-            let number = new_line;
-            old_line += 1;
-            new_line += 1;
-            ("head", number, "context", text)
-        } else {
-            continue;
-        };
-        // Each side keeps its own path: a deleted file has no `+++ b/` line, so
-        // reusing the previous file's path recorded its removed lines against a
-        // file that never had them.
-        let side_path = if side == "base" {
-            base_path.as_deref()
-        } else {
-            head_path.as_deref()
-        };
-        let Some(path) = side_path else {
-            continue;
-        };
-        let blob_sha = blobs.get(path).and_then(|(old, new)| {
-            if side == "base" {
-                old.clone()
-            } else {
-                new.clone()
-            }
-        });
-        let comment = match (can_comment, blob_sha) {
-            (true, Some(blob)) => format!(
-                r#"<details class="diff-comment"><summary>评论</summary>
-<form method="post" action="/projects/{project}/git-merge-requests/{request}/threads">
-<input type="hidden" name="path" value="{path}">
-<input type="hidden" name="line" value="{number}">
-<input type="hidden" name="side" value="{side}">
-<input type="hidden" name="blob_sha" value="{blob}">
-<textarea name="body" required></textarea>
-<label><input type="checkbox" name="blocking" value="true"> 阻塞</label>
-<button type="submit">添加评论</button>
-</form></details>"#,
-                project = project.id,
-                request = request.id,
-                path = escape(path),
-                number = number,
-                side = side,
-                blob = escape(&blob),
-            ),
-            // No blob for this line (a patch without an `index` line, or a side
-            // the file does not have): there is no file object to anchor to, so
-            // no comment form is offered instead of one that stores a wrong id.
-            _ => String::new(),
-        };
-        rows.push(format!(
-            r#"<tr class="diff-{class}"><td class="diff-line-no">{number}</td><td class="diff-code"><pre>{text}</pre></td><td>{comment}</td></tr>"#,
-            class = class,
-            number = number,
-            text = escape(text),
-            comment = comment,
-        ));
-    }
-    if rows.is_empty() {
-        return format!(r#"<pre class="diff">{}</pre>"#, escape(&diff.patch));
-    }
-    format!(
-        r#"<table class="diff-table"><tbody>{}</tbody></table>"#,
-        rows.join("\n")
-    )
-}
-
-/// One side of a `--- a/<path>` / `+++ b/<path>` pair. `/dev/null` (an added or
-/// deleted file) has no path on that side.
-fn diff_side_path(token: &str, prefix: &str) -> Option<String> {
-    let token = token.trim();
-    let token = token.strip_prefix('"').unwrap_or(token);
-    let token = token.strip_suffix('"').unwrap_or(token);
-    if token == "/dev/null" {
-        return None;
-    }
-    Some(token.strip_prefix(prefix).unwrap_or(token).to_string())
-}
-
-fn git_review_anchor_label(anchor: &GitReviewAnchor) -> String {
-    match anchor {
-        GitReviewAnchor::General => "整体评论".to_string(),
-        GitReviewAnchor::FileLine {
-            path, line, side, ..
-        } => format!(
-            "{path}:{line} ({})",
-            match side {
-                foundry_domain::GitReviewSide::Base => "base",
-                foundry_domain::GitReviewSide::Head => "head",
-            }
-        ),
-    }
-}
-
-fn git_merge_request_status_label(status: GitMergeRequestStatus) -> &'static str {
-    match status {
-        GitMergeRequestStatus::Open => "开放",
-        GitMergeRequestStatus::Merged => "已合并",
-    }
-}
-
-fn git_review_thread_status_label(status: GitReviewThreadStatus) -> &'static str {
-    match status {
-        GitReviewThreadStatus::Open => "未解决",
-        GitReviewThreadStatus::Resolved => "已解决",
-        GitReviewThreadStatus::Outdated => "已过时",
-    }
-}
-
 #[cfg(test)]
 mod git_merge_request_web_tests {
     use super::*;
@@ -7171,29 +7251,4 @@ mod git_merge_request_web_tests {
         assert!(html.contains(r#"name="blob_sha" value="2222222""#));
         assert!(html.contains("未解决"));
     }
-}
-
-/// The workflows the trigger form may offer.
-///
-/// The form listed `design_consistency_maintenance` unconditionally, while
-/// `TriggerService::create` refuses every workflow in `DISABLED_WORKFLOWS` - so that
-/// option was a menu entry whose submission always answered
-/// `422 workflow is disabled`. The list is derived from the same predicate the service
-/// uses, so the two cannot drift again.
-fn trigger_workflow_options() -> String {
-    [
-        ("daily_check", "日常检查"),
-        ("design_inspection", "设计检查"),
-        ("consistency_inspection", "代码-设计一致性检查"),
-        ("style_inspection", "代码风格检查"),
-        ("logic_inspection", "代码逻辑检查"),
-        ("cohesion_inspection", "逻辑聚合度检查"),
-        ("design_consistency_maintenance", "技术设计一致性维护"),
-    ]
-    .into_iter()
-    .filter(|(workflow, _)| !foundry_domain::is_disabled_workflow(workflow))
-    .map(|(workflow, label)| format!(r#"      <option value="{workflow}">{label}</option>"#))
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n"
 }
