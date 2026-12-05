@@ -82,10 +82,10 @@ is_member() {
   [[ -n "${manifest_of["$candidate"]:-}" ]]
 }
 
-# Workspace-internal dependencies of one member: the dependency names it declares, kept only
-# where they name another member. Cargo writes the same edge in more than one shape, and an
-# edge this function cannot read is an edge the closure below silently loses - the layer lists
-# then stay green while a reversed edge passes unreported:
+# The dependency names one member's manifest declares, external ones included; `reachable`
+# keeps the ones that are members. Cargo writes the same workspace-internal edge in more than
+# one shape, and an edge this function cannot read is an edge the closure below silently loses -
+# the layer lists then stay green while a reversed edge passes unreported:
 #
 #   [dependencies]                     name.workspace = true / name = { path = ... }
 #   [dev-dependencies] / [build-dependencies]   the same, other kinds
@@ -100,9 +100,9 @@ is_member() {
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
-# `dependencies` / `dev-dependencies` / `build-dependencies` starts a dependency table: as the
-# last segment the table holds the `key = ...` lines, with segments after it the next segment
-# is the dependency name. `package = "..."` names the real package behind a local alias.
+# `dependencies` / `dev-dependencies` / `build-dependencies` starts a dependency table. If it is
+# the last segment, the table holds the `key = ...` lines; otherwise the next segment names the
+# dependency. `package = "..."` names the real package behind a local alias.
 internal_deps() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
