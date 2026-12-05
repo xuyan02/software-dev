@@ -17,30 +17,33 @@
 use foundry_adapter_policy::DemoPolicy;
 use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
-    REVIEW_SCAN_LIMIT, listen_issue_changes,
+    listen_issue_changes,
 };
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
-    AccountService, AgentAdminUseCases, ArcheGateway, AuthService, CreateArcheMergeRequest,
-    GitMergeRequestRepository, GitMergeRequestService, IssueFilter, IssueService, IssueUseCases,
-    MergeRequestRepository, MergeRequestService, NewTask, ProjectFilter, ProjectRepository,
-    ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher, TaskFilter, TaskLinkService,
-    TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases, TaskViewer, TriggerService,
-    TriggerUseCases, WorkflowCatalog, WorkflowService, WorkflowUseCases,
+    AccountService, AgentAdminUseCases, ArcheGateway, AuthService, GitMergeRequestRepository,
+    GitMergeRequestService, IssueService, MergeRequestRepository, MergeRequestService, NewTask,
+    ProjectFilter, ProjectRepository, ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher,
+    TaskFilter, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
+    TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
+    WorkflowUseCases,
 };
-use foundry_domain::{OperationName, StageKey, TaskState, WorkflowId};
+use foundry_domain::{TaskState, WorkflowId};
 use foundry_shared::{AgentLogFiles, Config};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod agent_admin;
 mod agent_credentials;
 mod arche;
 mod arche_ssh;
+mod delivery;
 mod git_delivery;
 mod git_gateway;
 mod github_app;
+mod iterations;
+mod migrations;
 mod platform_agents;
 mod project_purge;
 mod supervisor;
@@ -74,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
     let store =
         Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 5).await?);
     store.migrate().await?;
-    migrate_arche_repositories(store.as_ref(), &config.arche_root).await?;
+    migrations::migrate_arche_repositories(store.as_ref(), &config.arche_root).await?;
     store.seed_builtin_workflows().await?;
     let events = Arc::new(PostgresEventSink::new(store.pool().clone()));
     let policy = Arc::new(DemoPolicy);
@@ -361,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
-            reconcile_iterations(
+            iterations::reconcile_iterations(
                 wake_store.as_ref(),
                 wake_tasks.as_ref(),
                 wake_issues.as_ref(),
@@ -377,7 +380,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                reconcile_iterations(
+                iterations::reconcile_iterations(
                     wake_store.as_ref(),
                     wake_tasks.as_ref(),
                     wake_issues.as_ref(),
@@ -441,12 +444,12 @@ async fn main() -> anyhow::Result<()> {
     let app = foundry_api_http::router(state)
         .merge(agent_credentials::router(credentials))
         .merge(git_gateway::router(git_gateway_state));
-    tokio::spawn(run_task_dispatcher(
-        task_dispatcher,
+    tokio::spawn(delivery::run_merge_request_delivery(
         Arc::clone(&store),
         Arc::clone(&merge_requests),
         task_use_cases,
     ));
+    tokio::spawn(run_task_dispatcher(task_dispatcher));
 
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
     tracing::info!(
@@ -519,207 +522,6 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received; waiting for requests and agents to stop");
 }
 
-/// Ensure exactly one long-lived iteration task exists for each non-empty
-/// Issue pool, and wake it when it is waiting for work.
-#[derive(Clone, Copy)]
-struct IterationSpec {
-    workflow: &'static str,
-    pool: &'static str,
-    title: &'static str,
-    description: &'static str,
-}
-
-const ITERATIONS: &[IterationSpec] = &[
-    IterationSpec {
-        workflow: "requirements_iteration",
-        pool: "requirements",
-        title: "需求设计迭代",
-        description: "处理需求池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "interaction_design_iteration",
-        pool: "interaction",
-        title: "交互设计迭代",
-        description: "处理交互池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "visual_design_iteration",
-        pool: "visual",
-        title: "视觉设计迭代",
-        description: "处理视觉设计池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "architecture_design_iteration",
-        pool: "architecture_design",
-        title: "架构设计迭代",
-        description: "处理架构设计池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "detailed_design_iteration",
-        pool: "detailed_design",
-        title: "详细设计迭代",
-        description: "处理详细设计池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "development_iteration",
-        pool: "development",
-        title: "开发迭代",
-        description: "处理开发池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "test_iteration",
-        pool: "tests",
-        title: "测试迭代",
-        description: "处理测试池中的 Issue。",
-    },
-];
-
-async fn reconcile_iterations(
-    store: &PostgresStore,
-    tasks: &dyn TaskUseCases,
-    issues: &dyn IssueUseCases,
-) {
-    let projects = match ProjectRepository::list(store, ProjectFilter::default()).await {
-        Ok(projects) => projects,
-        Err(error) => {
-            tracing::warn!(%error, "cannot list projects to reconcile iterations");
-            return;
-        }
-    };
-    for project in projects {
-        let Some(root_id) = project.root_task_id else {
-            continue;
-        };
-        let Some(owner) = project
-            .members
-            .iter()
-            .find(|member| member.role == foundry_domain::ProjectRole::Owner)
-        else {
-            continue;
-        };
-        // Only pooled Issues can answer this question, so only they are read: the filter is
-        // what keeps this reconcile - which runs per project on start, on every issue change
-        // and every 30s - from reading the project's whole Issue history to compute a set of
-        // at most seven pool names.
-        let pooled_filter = IssueFilter {
-            status: Some(foundry_domain::IssueStatus::Pooled),
-            ..IssueFilter::default()
-        };
-        let pooled = match issues.list(project.id, pooled_filter).await {
-            Ok(issues) => issues
-                .into_iter()
-                .filter_map(|issue| issue.pool.map(|pool| pool.as_str()))
-                .collect::<std::collections::BTreeSet<_>>(),
-            Err(error) => {
-                tracing::warn!(project_id = %project.id, %error, "cannot list pooled Issues");
-                continue;
-            }
-        };
-        let root = match tasks.get(project.id, root_id, TaskViewer::system()).await {
-            Ok(root) => Some(root),
-            Err(error) => {
-                tracing::warn!(project_id = %project.id, %error, "cannot read project root task");
-                None
-            }
-        };
-        // Projects started before the iteration split keep an old root task.
-        // Its `created` block does not run again, so backfill the current
-        // iterations here. Only active `software_development` roots get the
-        // full set; other roots create an iteration when its pool has work.
-        let backfill = root.as_ref().is_some_and(|root| {
-            root.workflow.as_str() == "software_development"
-                && !matches!(root.state, TaskState::Completed | TaskState::Failed)
-        });
-        for spec in ITERATIONS {
-            if !backfill && !pooled.contains(spec.pool) {
-                continue;
-            }
-            ensure_iteration_task(
-                tasks,
-                project.id,
-                root_id,
-                owner.account_id,
-                spec,
-                pooled.contains(spec.pool),
-            )
-            .await;
-        }
-    }
-}
-
-async fn ensure_iteration_task(
-    tasks: &dyn TaskUseCases,
-    project_id: uuid::Uuid,
-    root_id: uuid::Uuid,
-    owner_id: uuid::Uuid,
-    spec: &IterationSpec,
-    has_work: bool,
-) {
-    // The default filter leaves `limit` unset, which the Postgres adapter binds as `limit 100`
-    // over `order by created_at` - the *oldest* hundred tasks of the project. A project that has
-    // been through more than 100 rounds of this workflow never saw its current iteration task,
-    // so `active` came out `None` and every reconcile pass created another one: several
-    // iteration tasks then ran in parallel on the same pool. Ask for the whole history and take
-    // the newest unfinished task.
-    let filter = TaskFilter {
-        workflow: Some(WorkflowId::new(spec.workflow)),
-        limit: Some(i64::MAX),
-        ..TaskFilter::default()
-    };
-    let active = match tasks.list(project_id, filter, TaskViewer::system()).await {
-        Ok(tasks) => tasks
-            .into_iter()
-            .filter(|task| task.state != TaskState::Completed)
-            .max_by_key(|task| task.created_at),
-        Err(error) => {
-            tracing::warn!(%project_id, %error, "cannot list iteration tasks");
-            return;
-        }
-    };
-    let Some(task) = active else {
-        if let Err(error) = tasks
-            .create_task(
-                project_id,
-                NewTask {
-                    parent_id: root_id,
-                    workflow: spec.workflow.to_string(),
-                    title: spec.title.to_string(),
-                    description: spec.description.to_string(),
-                    input: serde_json::json!({}),
-                },
-                owner_id,
-            )
-            .await
-        {
-            tracing::warn!(%project_id, workflow = spec.workflow, %error, "cannot create iteration task");
-        }
-        return;
-    };
-    if !has_work || task.stage.as_ref().map(StageKey::as_str) != Some("waiting") {
-        return;
-    }
-    let Some(actor) = task
-        .actors
-        .iter()
-        .find(|actor| actor.role_key.as_str() == "dispatcher" && actor.active)
-    else {
-        tracing::warn!(task_id = %task.id, "waiting iteration has no active dispatcher");
-        return;
-    };
-    if let Err(error) = tasks
-        .send_operation(
-            project_id,
-            task.id,
-            actor.account_id,
-            OperationName::new("waiting:work_arrived"),
-            format!("wake:{}", uuid::Uuid::now_v7()),
-        )
-        .await
-    {
-        tracing::warn!(task_id = %task.id, %error, "cannot wake waiting iteration");
-    }
-}
-
 async fn reevaluate_transitions(store: &PostgresStore, dispatcher: &dyn TaskDispatcher) {
     let ids = match store.in_progress_task_ids().await {
         Ok(ids) => ids,
@@ -740,331 +542,17 @@ async fn reevaluate_transitions(store: &PostgresStore, dispatcher: &dyn TaskDisp
     tracing::info!(tasks = checked, "startup transition recheck finished");
 }
 
-/// Bring existing Arche repositories up to the current structure before any
-/// agent starts: rename the legacy `source` ref and commit the interaction
-/// skeleton that older repositories only have in their worktree.
-async fn migrate_arche_repositories(store: &PostgresStore, root: &Path) -> anyhow::Result<()> {
-    let projects = ProjectRepository::list(store, ProjectFilter::default())
-        .await
-        .map_err(|error| anyhow::anyhow!("list projects for arche migration: {error}"))?;
-    for project in projects {
-        let path = root.join(project.id.to_string());
-        if !path.join(".arche").is_dir() {
-            continue;
-        }
-        match arche::migrate_source_branch_to_main(&path) {
-            Ok(true) => tracing::info!(
-                project_id = %project.id,
-                path = %path.display(),
-                "renamed arche branch source -> main"
-            ),
-            Ok(false) => {}
-            // One project's repository must not keep the whole control plane from
-            // starting: a repository whose initialisation was interrupted
-            // (`Occupancy::Unfinished`) or damaged is reported here and skipped, so every
-            // other project keeps being served and the provisioning retry (the only path
-            // that can finish the initialisation) stays reachable.
-            Err(error) => tracing::warn!(
-                project_id = %project.id,
-                path = %path.display(),
-                %error,
-                "cannot migrate the arche branch of this project; skipping it"
-            ),
-        }
-        match arche::migrate_interaction_skeleton(&path) {
-            Ok(true) => tracing::info!(
-                project_id = %project.id,
-                path = %path.display(),
-                "committed the interaction space skeleton to main"
-            ),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                project_id = %project.id,
-                path = %path.display(),
-                %error,
-                "cannot commit the interaction skeleton of this project; skipping it"
-            ),
-        }
-    }
-    Ok(())
-}
-
-fn arche_branch(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
-    match workflow {
-        "goal_clarification" => Some(format!("project-document-{task_id}")),
-        "requirements_analysis" => Some(format!("requirements/{task_id}")),
-        "requirement_design" => Some(format!("requirements/{task_id}")),
-        "interaction_design" => Some(format!("interaction/{task_id}")),
-        "visual_design" => Some(format!("visual/{task_id}")),
-        "architecture_design" => Some(format!("architecture/{task_id}")),
-        "detailed_design" => Some(format!("detail/{task_id}")),
-        "design" => Some(format!("design/{task_id}")),
-        "design_change" => Some(format!("design-change/{task_id}")),
-        "design_correction" => Some(format!("design-correction/{task_id}")),
-        "design_baseline" => Some(format!("design-baseline/{task_id}")),
-        _ => None,
-    }
-}
-
-/// How often the reconciliation below retries a task it cannot open a merge request for at
-/// the loop's own rate (once per second) before it slows down and says so on the task.
-const MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS: u32 = 20;
-
-/// Once the fast retries are used up, how long the reconciliation waits before trying the
-/// same task again. The failures it reports need a human to change the repository (create
-/// the source branch, push a commit, rebase), so giving up for good would leave the task in
-/// `human_review` with no merge request and no path back: the person fixes the branch, and
-/// the next back-off tick picks the task up. `agentd` and this process can restart at any
-/// time, which would otherwise be the only way to re-arm the count.
-const ARCHIVE_MERGE_REQUEST_BACKOFF: Duration = Duration::from_secs(300);
-
-/// One task's attempts at getting its missing merge request created: the count decides when
-/// the failure is recorded on the task (once, at the cap), the timestamp provides the
-/// back-off above.
-#[derive(Default)]
-struct MissingMergeRequestAttempts {
-    attempts: u32,
-    last_attempt: Option<Instant>,
-}
-
-/// Every task that changes the Arche repository must have a merge request before
-/// a human can approve it. Reviewers normally create it; this reconciliation
-/// closes the gap when an LLM reviewer forgets.
-///
-/// The failures `create_for_task` reports here are validation failures that do not heal on
-/// their own (`源分支不存在`, `source branch has no new commit`, `rebase before opening the
-/// merge request`, `当前账号不是这个任务的活动 actor`) - exactly the cases this function
-/// exists for. It runs once per second, so an unconditional retry hammered the gateway and
-/// wrote one `warn` per second per stuck task, and the person waiting on the task saw only
-/// "waiting for approval with nothing to approve". Attempts are counted per task, the fast
-/// retries stop after `MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS`, the retries then continue at
-/// `ARCHIVE_MERGE_REQUEST_BACKOFF`, and the failure is recorded on the task itself *once* -
-/// on the attempt that reaches the cap - so the notice stays the first thing a reader sees
-/// instead of one of hundreds of identical copies.
-async fn ensure_arche_merge_requests(
-    store: &PostgresStore,
-    merge_requests: &MergeRequestService,
-    tasks: &Arc<dyn TaskUseCases>,
-    attempts: &mut std::collections::HashMap<uuid::Uuid, MissingMergeRequestAttempts>,
-) {
-    let rows = match store.arche_human_review_tasks(REVIEW_SCAN_LIMIT).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(%error, "cannot list arche human review tasks");
-            return;
-        }
-    };
-    // Only tasks that are still waiting need a count: one that got its merge request (or
-    // left `human_review`) starts from zero if it ever comes back.
-    let waiting: Vec<uuid::Uuid> = rows.iter().map(|row| row.0).collect();
-    attempts.retain(|id, _| waiting.contains(id));
-    for (task_id, project_id, workflow, acceptor_id) in rows {
-        let Ok(Some(project)) = ProjectRepository::get(store, project_id).await else {
-            continue;
-        };
-        match merge_requests
-            .for_task_review(&project, task_id, TaskViewer::system())
-            .await
-        {
-            Ok(Some(_)) => continue,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, %task_id, "cannot read task merge request");
-                continue;
-            }
-        }
-        let Some(source_branch) = arche_branch(&workflow, task_id) else {
-            continue;
-        };
-        // Slow down instead of stopping: the whole point of the notice below is that a
-        // person changes the repository, and this is the only path that creates the missing
-        // merge request, so it has to keep looking.
-        if let Some(previous) = attempts.get(&task_id)
-            && previous.attempts >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS
-            && previous
-                .last_attempt
-                .is_some_and(|last| last.elapsed() < ARCHIVE_MERGE_REQUEST_BACKOFF)
-        {
-            continue;
-        }
-        let title = format!("Arche repository change: {}", project.name);
-        let description = format!("{workflow} 任务的设计空间修改，等待人类审批合入。");
-        if let Err(error) = merge_requests
-            .create_for_task(
-                &project,
-                task_id,
-                acceptor_id,
-                CreateArcheMergeRequest {
-                    title,
-                    description,
-                    source_branch: source_branch.clone(),
-                    target_branch: project.arche_branch.clone(),
-                },
-            )
-            .await
-        {
-            // The count stops at the cap, and the notice below is tied to *reaching* it
-            // rather than to every attempt: the slow retries go on for as long as the task
-            // stays in `human_review` (that is the point of the back-off), so writing the
-            // same comment on each of them grew the task's comment list without bound
-            // (one every 300 s, ~288 a day) and buried the first failure - the one that
-            // names the branch a person has to fix - under hundreds of copies. Now the
-            // notice (and the `error` line) appears exactly once per task, on the attempt
-            // that reaches the cap, and a later successful creation re-arms it.
-            let (attempt, reached_cap_now) = {
-                let state = attempts.entry(task_id).or_default();
-                state.last_attempt = Some(Instant::now());
-                let before = state.attempts;
-                state.attempts = (state.attempts + 1).min(MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS);
-                (state.attempts, before < MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS)
-            };
-            if reached_cap_now && attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
-                tracing::error!(
-                    %error,
-                    %task_id,
-                    workflow,
-                    attempt,
-                    "cannot create the missing arche merge request; retrying slowly"
-                );
-                let notice = format!(
-                    "无法为这个任务创建设计空间合并请求（已尝试 {attempt} 次，最后一次原因：{error}）。\n\
-                     任务停在 `human_review`，但没有可审批的合并请求；请在项目里检查源分支 `{source_branch}` \
-                     是否存在、是否包含目标分支 `{target}` 的最新提交。控制面每 {seconds} 秒会再试一次，\
-                     修好分支后不需要重启服务，也不需要重新运行审批。",
-                    target = project.arche_branch,
-                    seconds = ARCHIVE_MERGE_REQUEST_BACKOFF.as_secs(),
-                );
-                if let Err(comment_error) = tasks
-                    .add_comment(
-                        project_id,
-                        task_id,
-                        acceptor_id,
-                        notice,
-                        TaskViewer::system(),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        %comment_error,
-                        %task_id,
-                        "cannot record the missing arche merge request on the task"
-                    );
-                }
-            } else if attempt >= MAX_ARCHIVE_MERGE_REQUEST_ATTEMPTS {
-                // Already at the cap: the task carries the notice, and a retry every
-                // `ARCHIVE_MERGE_REQUEST_BACKOFF` is not news.
-                tracing::debug!(
-                    %error,
-                    %task_id,
-                    workflow,
-                    attempt,
-                    "cannot create missing arche merge request; retrying slowly"
-                );
-            } else {
-                tracing::warn!(
-                    %error,
-                    %task_id,
-                    workflow,
-                    attempt,
-                    "cannot create missing arche merge request; retrying"
-                );
-            }
-            continue;
-        }
-        attempts.remove(&task_id);
-    }
-}
-
-/// How often the automatic design merge is retried before it gives up (and
-/// leaves the merge request open for a human).
-const MAX_AUTO_MERGE_ATTEMPTS: u32 = 20;
-
 /// Advances task workflows and reconciles durable state into agent
 /// activations. Notifications are not persisted; this loop rebuilds missed
 /// ones from task state, assignments and Issue comments.
-async fn run_task_dispatcher(
-    dispatcher: Arc<dyn TaskDispatcher>,
-    store: Arc<PostgresStore>,
-    merge_requests: Arc<MergeRequestService>,
-    tasks: Arc<dyn TaskUseCases>,
-) {
+///
+/// Only cheap state transitions run here: the merge-request reconciliation and
+/// the automatic merges live in `run_merge_request_delivery`, so external I/O
+/// cannot delay a tick of this loop.
+async fn run_task_dispatcher(dispatcher: Arc<dyn TaskDispatcher>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
-    // Some failures never heal on their own: the source branch moved after the merge
-    // request was recorded, the target branch is no longer the expected head, or the
-    // approved content changed. The loop retries once per second, so these used to be
-    // retried for ever at `debug!` - which this process filters out - and the task
-    // stayed in `human_review` with nothing anywhere saying why. Attempts are counted
-    // per merge request and reported at `warn` (then once at `error`), so a stuck
-    // auto-merge is visible and stops hammering the repository.
-    let mut merge_attempts: std::collections::HashMap<uuid::Uuid, u32> =
-        std::collections::HashMap::new();
-    // Same reason as `merge_attempts`, for the reconciliation above.
-    let mut missing_merge_requests: std::collections::HashMap<
-        uuid::Uuid,
-        MissingMergeRequestAttempts,
-    > = std::collections::HashMap::new();
     loop {
         interval.tick().await;
-        ensure_arche_merge_requests(
-            store.as_ref(),
-            merge_requests.as_ref(),
-            &tasks,
-            &mut missing_merge_requests,
-        )
-        .await;
-        match store.pending_auto_design_merges(REVIEW_SCAN_LIMIT).await {
-            Ok(rows) => {
-                let pending: Vec<uuid::Uuid> = rows.iter().map(|row| row.1).collect();
-                merge_attempts.retain(|id, _| pending.contains(id));
-                for (project_id, merge_request_id, owner_id) in rows {
-                    let attempts = merge_attempts.entry(merge_request_id).or_insert(0);
-                    if *attempts >= MAX_AUTO_MERGE_ATTEMPTS {
-                        continue;
-                    }
-                    *attempts += 1;
-                    let attempt = *attempts;
-                    let Ok(Some(project)) =
-                        ProjectRepository::get(store.as_ref(), project_id).await
-                    else {
-                        continue;
-                    };
-                    let mut failed: Option<String> = None;
-                    if let Err(error) = merge_requests
-                        .approve(&project, merge_request_id, owner_id)
-                        .await
-                    {
-                        failed = Some(format!("approval: {error}"));
-                    }
-                    if failed.is_none()
-                        && let Err(error) = merge_requests
-                            .merge(&project, merge_request_id, owner_id)
-                            .await
-                    {
-                        failed = Some(format!("merge: {error}"));
-                    }
-                    if let Some(reason) = failed {
-                        if attempt >= MAX_AUTO_MERGE_ATTEMPTS {
-                            tracing::error!(
-                                project_id = %project_id,
-                                merge_request_id = %merge_request_id,
-                                attempt,
-                                reason,
-                                "auto design merge keeps failing; no longer retrying it"
-                            );
-                        } else {
-                            tracing::warn!(
-                                project_id = %project_id,
-                                merge_request_id = %merge_request_id,
-                                attempt,
-                                reason,
-                                "auto design merge failed; retrying"
-                            );
-                        }
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(%error, "auto design merge scan failed"),
-        }
         match dispatcher.dispatch_ready().await {
             Ok(0) => {}
             Ok(count) => tracing::debug!(count, "woke ready tasks"),

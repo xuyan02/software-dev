@@ -172,6 +172,28 @@ impl ArcheProvisioner for ArcheRepositoryProvisioner {
     }
 }
 
+/// The Arche branch a task of `workflow` publishes to, or `None` for workflows
+/// that do not write to the Arche repository.
+///
+/// This is the `workflow -> branch` table the delivery reconciliation asks
+/// about: it lives next to the repository code that creates and reads those
+/// branches rather than in the composition root.
+pub(crate) fn branch_for_workflow(workflow: &str, task_id: uuid::Uuid) -> Option<String> {
+    match workflow {
+        "goal_clarification" => Some(format!("project-document-{task_id}")),
+        "requirements_analysis" | "requirement_design" => Some(format!("requirements/{task_id}")),
+        "interaction_design" => Some(format!("interaction/{task_id}")),
+        "visual_design" => Some(format!("visual/{task_id}")),
+        "architecture_design" => Some(format!("architecture/{task_id}")),
+        "detailed_design" => Some(format!("detail/{task_id}")),
+        "design" => Some(format!("design/{task_id}")),
+        "design_change" => Some(format!("design-change/{task_id}")),
+        "design_correction" => Some(format!("design-correction/{task_id}")),
+        "design_baseline" => Some(format!("design-baseline/{task_id}")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
