@@ -30,10 +30,9 @@ cargo test --workspace --locked
 # deny.toml (`licenses`, `advisories`) and deny-layers.toml (dependency direction)
 # are policy, not documentation: they only hold if a gate reads them. The layer
 # rule and why it lives in its own file are described in `deny-layers.toml`; this
-# is the check that enforces it against the member manifests. The manifest shapes
-# it reads are enumerated in its header, and the self-test pins one fixture per
-# shape it covers, so a hole in one of those shapes fails here instead of leaving
-# the lists green.
+# is the check that enforces it against the dependency graph cargo reports. The
+# self-test pins one fixture per manifest shape that graph can carry, so a hole in
+# one of those shapes fails here instead of leaving the lists green.
 scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
 cargo deny check

@@ -54,8 +54,11 @@ cargo 悄悄改写。所以生成完成后直接 `scripts/check-all.sh` 就是�
 形态，而不是等下一次 `scripts/check-all.sh` 在根 `Cargo.toml` 上报错。同一规则由
 `scripts/check-deny-coverage.sh` 在门禁里复核：`deny-layers.toml` 的每一层都必须为每个 member 作出取舍
 （层看不到的 member 必须被该层点名，层能到达的 member 不能点名），点名的名字必须是 member，也不能是
-该层自己；member 之间的可达性由各 `Cargo.toml` 的 workspace 内依赖推出，与 `cargo deny check`
-检查的那张图一致。`deny.toml` 本身只放 cargo-deny 能接受的策略（license/公告/重复版本）。
+该层自己；member 之间的可达性取自 `cargo metadata --no-deps` 里各成员声明的依赖（含 dev/build、各
+target 与可选依赖），改名（`gl = { package = "graph-lang" }`，包括从 `[workspace.dependencies]` 继承的
+改名）按真实包名计入——手写解析 manifest 会漏掉这些合法写法，规则就有一个门禁看不见的洞。读这份 JSON 需要
+`python3`（CI 的 ubuntu runner 自带，`scripts/bootstrap.sh` 会检查）。`deny.toml` 本身只放 cargo-deny
+能接受的策略（license/公告/重复版本）。
 
 ## 分支与提交
 
@@ -76,11 +79,9 @@ cargo test --workspace --locked
 （`clippy`/`test` 带 `--locked`：依赖或成员变了而 `Cargo.lock` 没更新时门禁失败，不会用「CI 顺手改写
 锁」的方式让这次变绿；`cargo fmt` 不解析依赖，没有这个参数。）
 
-或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、
-`scripts/check-deny-coverage-selftest.sh`（`check-deny-coverage.sh` 读取的 manifest 依赖写法回归）、
-`scripts/check-deny-coverage.sh`（每一层是否点名了它看不到的每个 member，声明见 `deny-layers.toml`）、
-`cargo deny check`（`licenses` / `advisories` / `multiple-versions` 策略，见 `deny.toml`）与
-`scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
+或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、`scripts/check-deny-coverage.sh`
+（每一层是否为每个 member 作出取舍）、`cargo deny check`（license/公告/重复版本策略，见
+`deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
 workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
