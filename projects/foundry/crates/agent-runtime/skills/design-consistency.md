@@ -4,7 +4,7 @@
 
 一次评审必须覆盖当前任务要求的全部范围：先读完全部相关对象、变更和证据，再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修改阶段反复返工。
 
-本技能说明 `design_consistency_maintenance` 根任务中各角色的职责。该流程已停用（`DISABLED_WORKFLOWS`），只为 pin 到旧版本的历史任务保留；`code_summary_group` 组任务同样只出现在这些历史任务里。当前阶段以任务上下文中的 `stage` 为准；只执行当前阶段的操作，不要越过当前阶段。
+本技能说明 `design_consistency_maintenance` 根任务中各角色的职责。该流程已停用（`DISABLED_WORKFLOWS`）：外部创建一律 422，唯一还能出现新实例的入口是创建项目时把根流程显式指向它（`ProjectService::create` 只要求流程已发布，不检查这份清单）；其余都是 pin 到旧版本的历史任务，`code_summary_group` 组任务也只出现在这些历史任务里。当前阶段以任务上下文中的 `stage` 为准；只执行当前阶段的操作，不要越过当前阶段。
 
 ## 1. 共同规则
 
@@ -33,13 +33,24 @@ design-consistency/<根任务 id>
 4. 在基础同步**之前**使用 `arche source changes` 找出变化文件。
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
 6. 没有变化：发送 `dispatch:no_changes`。
-7. 扫描和基础同步完成：发送 `dispatch:groups_created`。新建任务只有这一条前进路径，阶段靠它进入结构盘点。
+7. 扫描和基础同步完成：发送 `dispatch:groups_created`，随后用 `task_get` 确认任务的 `stage` 已不是 `dispatch`。
+   这是本版本 `dispatch` 推进到结构盘点的唯一路径，也是判断任务是否 pin 到旧版本的唯一手段（见下）。
 8. 失败：发送 `dispatch:failed`。
 
 本阶段不分组，也不创建 `code_summary_group` 子任务：`design_consistency_maintenance` 已停用，
 `code_summary_group` 也已停用，`task_spawn_children` 对它返回 422；组是按扫描结果动态切分的，定义期无法
 枚举，所以 `dispatch` 不声明 `create_child`。不要调用 `task_spawn_children`。变化文件由后续
 `structure_survey` 的全量盘点和 `structure_synthesis` 的设计更新吸收，不需要先切成文件组。
+
+上面的步骤只属于本版本的 `dispatch`：它声明 `scanned` 变量，并有 `scanned → structure_survey` 这条不依赖
+子任务的出口。pin 到更早版本的任务继续跑旧 AST（发布式版本，见 `docs/domain/builtin-workflows.md` 的
+「修改内置流程」）：旧版 `groups_created` 的 action 为空，出口只有 `count_children('code_summary_group') > 0`，
+所以没有组子任务时发送它不产生任何转移，任务停在 `dispatch`，也不会进 `dispatch_failed`；而阶段的操作
+列表和任务字段在旧版本上与本版本完全一样，发出去之前无法分辨自己 pin 的是哪一版。因此第 7 步的 `task_get` 是
+判定手段：任务仍在 `dispatch`、又没有 `code_summary_group` 子任务（`task_children`）时，就是这种旧版本任务。
+此时不要重扫、不要再发一次 `groups_created`、也不要发 `no_changes`（旧版会把它当成“设计空间已经和代码一致”
+收尾，而设计对象从未处理），在任务评论里写明它 pin 的旧版本没有本出口，需要把 pin 迁移到当前版本、或由
+维护者 abandon 之后按新版本重建，然后结束本轮。
 
 #### 命令参考
 

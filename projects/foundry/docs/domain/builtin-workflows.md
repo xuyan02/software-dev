@@ -95,8 +95,9 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 `software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），
 不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单
-（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史
-任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。
+（`trigger_workflow_options`）与流程列表也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；
+它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。唯一还能出现新实例的入口是
+把项目的根流程显式指向它：`ProjectService::create` 解析已发布的平台流程时不检查这份清单。
 
 `dispatch` 阶段由 Scanner 智能体完成基础同步和变化扫描，完成后直接发送 `dispatch:groups_created` 进入结构
 盘点，新建任务不创建 `code_summary_group` 子任务。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
@@ -106,6 +107,17 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 `code_summary_group` 子任务的历史任务，以及重试重新进入 `dispatch` 时仍有在飞组任务的情况：前者的
 `groups_created` 之后存在组子任务就进 `waiting` 等它们结束，后者只要有活跃组就直接进 `waiting`，不再重扫
 一遍。历史任务的组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+
+`scanned` 变量和上面这条不依赖子任务的出口是本版本新发布的语义，只对拿到本版本的任务生效：pin 到更早版本
+的任务继续跑旧 AST，旧版 `groups_created` 的 action 为空、出口只有 `count_children('code_summary_group') > 0`，
+所以没有组子任务时发送它不产生任何转移——任务停在 `dispatch`，既不会进 `dispatch_failed`，也没有事件再唤醒
+Scanner。阶段的操作列表和任务字段在旧版本上与本版本完全相同，Scanner 在发送前分辨不出自己 pin 的是哪一版；
+技能文本又随二进制提供、不随工作流版本化（`crates/agent-runtime/src/skills.rs`），所以
+`skills/design-consistency.md` 要求 Scanner 在 `dispatch:groups_created` 之后用 `task_get` 确认 `stage` 已离开
+`dispatch`，仍停在 `dispatch` 且没有组子任务时不要重扫，也不要再发 `groups_created` 或 `no_changes`（旧版会把
+后者当成“设计空间已经和代码一致”收尾），只在任务评论里报告并结束本轮。这类在途任务必须显式处理：把它们
+的 pin 迁移到本版本，或 abandon 之后按新版本重建（见本文件「修改内置流程」）；在迁移之前不要按新步骤再跑
+一轮。
 
 进入 `structure_survey` 后（历史任务是等所有组完成后），模块架构师先盘点系统和元素，再执行
 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个
