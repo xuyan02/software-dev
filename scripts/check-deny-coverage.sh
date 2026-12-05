@@ -98,15 +98,21 @@ is_member() {
 #   alias = { package = "name", ... }  the edge goes to `name`, not to the local alias
 #   [dependencies.alias] + package = "name"     the same rename, written as a table
 #
+# A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
+# rename written there is invisible in the member's own manifest: the member names the alias,
+# the edge goes to the package. So the root's renames are read once (`mode=renames`) and every
+# name a member manifest yields goes through them.
+#
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
 # `dependencies` / `dev-dependencies` / `build-dependencies` starts a dependency table. If it is
 # the last segment, the table holds the `key = ...` lines; otherwise the next segment names the
 # dependency. `package = "..."` names the real package behind a local alias.
-internal_deps() {
-  local manifest="$1"
-  [[ -n "$manifest" ]] || return 0
-  awk -v sq="'" '
+#
+# `mode=deps` prints the dependency names a manifest declares; `mode=renames` prints the
+# `alias<TAB>package` pairs of the root's `[workspace.dependencies]`. Both modes read the table
+# shapes above through the same code.
+dep_reader_awk="$(cat <<'AWK'
     function trim(s) {
       gsub(/^[[:space:]]+/, "", s)
       gsub(/[[:space:]]+$/, "", s)
@@ -177,7 +183,14 @@ internal_deps() {
     # Deferring the print to the end of the table (the next header, or END) is what lets that
     # line replace the local alias with the real package; see the `pending != ""` rule below.
     function flush_pending() {
-      if (pending != "") print pending
+      if (pending == "") return
+      if (mode == "renames") {
+        # Only a rename is printed in this mode: the alias is the name the member writes, the
+        # package is the edge it declares through `workspace = true`.
+        if (pending_workspace && pending != pending_alias) print pending_alias "\t" pending
+      } else {
+        print pending
+      }
       pending = ""
     }
     # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "".
@@ -231,18 +244,24 @@ internal_deps() {
     /^[[:space:]]*\[/ {
       flush_pending()
       in_deps = 0
+      in_workspace = 0
       header = uncomment($0)
       sub(/^[[:space:]]*\[+/, "", header)
       sub(/\]+[[:space:]]*$/, "", header)
       count = keypath(header)
       for (i = 1; i <= count; i++) {
         if (SEG[i] != "dependencies" && SEG[i] != "dev-dependencies" && SEG[i] != "build-dependencies") continue
+        # The root's own `[workspace.dependencies]` is where a member's `name.workspace =
+        # true` line gets its package: that table is read for renames only.
+        in_workspace = (i == 2 && SEG[1] == "workspace")
         if (i == count) {
           in_deps = 1
         } else {
           # Not printed here: the lines of the table follow, and a `package = ...` in them
           # may still rename this alias, so the name is only flushed at the end of the table.
           pending = SEG[i + 1]
+          pending_alias = pending
+          pending_workspace = in_workspace
         }
         break
       }
@@ -254,7 +273,12 @@ internal_deps() {
       if (key == "") next
       # A dependency may itself be named `package`; only a `package = ...` key renames one.
       pkg = (key == "package" ? "" : package_name(line))
-      print (pkg != "" ? pkg : key)
+      name = (pkg != "" ? pkg : key)
+      if (mode == "renames") {
+        if (in_workspace && name != key) print key "\t" name
+        next
+      }
+      print name
       next
     }
     pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
@@ -262,8 +286,28 @@ internal_deps() {
       if (pkg != "") pending = pkg
     }
     END { flush_pending() }
-  ' "$manifest"
+AWK
+)"
+
+internal_deps() {
+  local manifest="$1" mode="${2:-deps}" name
+  [[ -n "$manifest" ]] || return 0
+  if [[ "$mode" == "renames" ]]; then
+    awk -v sq="'" -v mode="$mode" "$dep_reader_awk" "$manifest"
+    return 0
+  fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    printf '%s\n' "${ws_rename["$name"]:-$name}"
+  done < <(awk -v sq="'" -v mode="$mode" "$dep_reader_awk" "$manifest")
 }
+
+# The renames the workspace root applies, as `alias<TAB>package`, read from the same `Cargo.toml`
+# the members were listed in. A member that depends on such an alias depends on the package.
+declare -A ws_rename=()
+while IFS=$'\t' read -r alias pkg; do
+  [[ -n "$alias" ]] && ws_rename["$alias"]="$pkg"
+done < <(internal_deps "$ROOT/Cargo.toml" renames)
 
 # Transitive closure of workspace-internal dependencies: the members this package can reach,
 # sorted one per line.

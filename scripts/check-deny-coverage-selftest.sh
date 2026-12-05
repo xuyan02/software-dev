@@ -6,9 +6,10 @@
 # the workspace-internal closure from the member manifests, and an edge it cannot read is an
 # edge the layer lists are never compared against - the gate stays green while a reversed edge
 # passes. Cargo writes the same edge in several shapes (`[dependencies]`,
-# `[target.'cfg(unix)'.dependencies]`, `[dependencies.<name>]`, ...), so each shape is pinned
-# here against a fixture workspace: a shape the parser loses makes a case below stop failing
-# (a denied edge is then taken as legal) or makes the covered case fail.
+# `[target.'cfg(unix)'.dependencies]`, `[dependencies.<name>]`, a rename inherited from the root's
+# `[workspace.dependencies]`, ...), so each shape is pinned here against a fixture workspace: a
+# shape the parser loses makes a case below stop failing (a denied edge is then taken as legal) or
+# makes the covered case fail.
 #
 # Both halves of the rule are pinned here: an edge the parser reads must be compared against the
 # layer lists (`layer ... denies ...`), and a layer that names no member it cannot reach must be
@@ -29,14 +30,16 @@ CHECK="$ROOT/scripts/check-deny-coverage.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# The fixture is a chain, one manifest shape per link: `ws` -> `ren` -> `tab` -> `plain` ->
-# `target` -> `triple` -> `table` -> `builddep` -> `build`. A link the parser loses breaks the
-# chain (the members after it stop being reachable), so the covered case and that link's own
-# case fail. The chain alone cannot show a shape read under a name that is not a member (the
-# check drops such a name silently), so every link also carries its own case below.
+# The fixture is a chain, one manifest shape per link: `inherit` -> `ws` -> `ren` -> `tab` ->
+# `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build`. A link the parser loses
+# breaks the chain (the members after it stop being reachable), so the covered case and that
+# link's own case fail. The first link is a rename the root applies in `[workspace.dependencies]`,
+# which the member's own manifest cannot show: `inherit` writes `inherited.workspace = true` and
+# the edge goes to `ws`. The chain alone cannot show a shape read under a name that is not a
+# member (the check drops such a name silently), so every link also carries its own case below.
 fixture() {
   local dir="$1"
-  mkdir -p "$dir"/{ws,ren,tab,plain,target,triple,table,builddep,build}
+  mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build}
   # The root is also a workspace Cargo itself accepts: members inherit `version` and the shared
   # dependencies from these tables, so the fixture stays usable for a `cargo metadata` based
   # reader (the shapes stay the point, not this manifest).
@@ -45,6 +48,7 @@ fixture() {
 resolver = "3"
 
 members = [
+    "inherit",
     "ws",
     "ren",
     "tab",
@@ -60,6 +64,9 @@ members = [
 version = "0.0.0"
 
 [workspace.dependencies]
+ws = { path = "ws" }
+inherit = { path = "inherit" }
+inherited = { package = "ws", path = "ws" }
 ren = { path = "ren" }
 tab = { path = "tab" }
 plain = { path = "plain" }
@@ -68,6 +75,15 @@ triple = { path = "triple" }
 table = { path = "table" }
 builddep = { path = "builddep" }
 build = { path = "build" }
+EOF
+  # A rename the root applies: the member's manifest only names the alias it inherits.
+  cat >"$dir/inherit/Cargo.toml" <<'EOF'
+[package]
+name = "inherit"
+version.workspace = true
+
+[dependencies]
+inherited.workspace = true
 EOF
   # Spaces inside the table header and a quoted dependency key.
   cat >"$dir/ws/Cargo.toml" <<'EOF'
@@ -153,7 +169,7 @@ EOF
 # nothing before it, so each layer denies exactly the members earlier in the chain; the check
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
-order=(ws ren tab plain target triple table builddep build)
+order=(inherit ws ren tab plain target triple table builddep build)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -239,6 +255,8 @@ status=0
 
 run_case deny covered "" "" 0 \
   "every layer names every workspace member it cannot see" || status=1
+run_case deny inherit-denies-ws inherit ws 1 \
+  "layer inherit denies ws, which it depends on" || status=1
 run_case deny ws-denies-ren ws ren 1 \
   "layer ws denies ren, which it depends on" || status=1
 run_case deny ren-denies-tab ren tab 1 \
