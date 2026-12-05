@@ -319,12 +319,11 @@ fn validate_node_defs(
             ));
         }
 
-        if let Some(llm) = definition.as_any().downcast_ref::<LlmNodeDef>() {
-            if let Some(schema) = &llm.llm_schema {
-                if !schemas.contains_key(schema) {
-                    return Err(BuildError::UnknownSchema(schema.clone()));
-                }
-            }
+        if let Some(llm) = definition.as_any().downcast_ref::<LlmNodeDef>()
+            && let Some(schema) = &llm.llm_schema
+            && !schemas.contains_key(schema)
+        {
+            return Err(BuildError::UnknownSchema(schema.clone()));
         }
     }
 

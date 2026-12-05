@@ -159,7 +159,7 @@ pub fn run_lua(source: &str, context: LuaContext<'_>) -> Result<LuaOutcome, Stri
         .map_err(lua_error)?;
 
     let counts = context.child_counts.clone();
-    let count_functions: [(&str, fn(&ChildCounts) -> i64); 4] = [
+    let count_functions: [CountFunction; 4] = [
         ("count_children", all_children),
         ("count_active_children", active_children),
         ("count_failed_children", failed_children),
@@ -216,6 +216,9 @@ pub fn run_lua(source: &str, context: LuaContext<'_>) -> Result<LuaOutcome, Stri
         transition,
     })
 }
+
+/// One Lua global that answers one of the child counts for a workflow name.
+type CountFunction = (&'static str, fn(&ChildCounts) -> i64);
 
 fn all_children(counts: &ChildCounts) -> i64 {
     counts.all

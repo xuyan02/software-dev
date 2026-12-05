@@ -254,9 +254,11 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
         let scripts = validate_stage(
             stage,
             &stage_path,
-            &declared_roles,
-            &known_stage_names,
-            &task_var_types,
+            StageDeclarations {
+                declared_roles: &declared_roles,
+                stage_names: &known_stage_names,
+                task_var_types: &task_var_types,
+            },
             is_known,
             body.schema_version == LUA_SCHEMA_VERSION,
             &mut validation,
@@ -308,16 +310,30 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
     validation
 }
 
+/// The workflow-level declarations a stage is validated against.
+///
+/// The three are always passed together from the one caller, and bundling them
+/// keeps `validate_stage` within clippy's argument limit without dropping a
+/// distinct parameter into a bag of options.
+struct StageDeclarations<'a> {
+    declared_roles: &'a [String],
+    stage_names: &'a HashSet<&'a str>,
+    task_var_types: &'a BTreeMap<String, VarType>,
+}
+
 fn validate_stage(
     stage: &WorkflowStage,
     path: &str,
-    declared_roles: &[String],
-    stage_names: &HashSet<&str>,
-    task_var_types: &BTreeMap<String, VarType>,
+    declarations: StageDeclarations<'_>,
     is_known: &dyn Fn(&str) -> bool,
     lua: bool,
     validation: &mut Validation,
 ) -> StageScripts {
+    let StageDeclarations {
+        declared_roles,
+        stage_names,
+        task_var_types,
+    } = declarations;
     let mut active_roles = HashSet::new();
     for (role_index, role) in stage.active_roles.iter().enumerate() {
         let role_path = format!("{path}.active_roles[{role_index}]");

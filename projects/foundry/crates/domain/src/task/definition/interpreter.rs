@@ -452,13 +452,12 @@ impl DefinitionWorkflow {
         event: Option<EventData<'_>>,
         mut conn: Option<&mut sqlx::PgConnection>,
     ) -> Result<(), TaskError> {
-        if let Some(spec) = stage.events.iter().find(|event| event.event == kind) {
-            if self
+        if let Some(spec) = stage.events.iter().find(|event| event.event == kind)
+            && self
                 .run_lua_source(ctx, stage, &spec.action, event.clone(), reborrow(&mut conn))
                 .await?
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         self.run_lua_actions(ctx, stage, event, reborrow(&mut conn))
             .await?;
