@@ -194,13 +194,21 @@ impl CodeCommentRepository for InMemoryStore {
         at: OffsetDateTime,
     ) -> Result<(), RepoError> {
         // `code_comments.resolved_by` and `closed_by` are `references accounts (id)` too
-        // (`0088_code_comments.sql`): Postgres refuses a state change whose actor is gone,
-        // and `map_write_error` answers that key with `NotFound`. The write path re-checks
-        // the same row, `accounts` first and then `code_comments`, the order `insert_comment`
-        // takes the two locks in.
-        let accounts = self.accounts.read().expect("lock poisoned");
-        if !accounts.contains_key(&actor_id) {
-            return Err(RepoError::NotFound);
+        // (`0088_code_comments.sql`), but only `resolved` and `closed` write the actor into
+        // one of them: Postgres binds the same id for `open` and stores it in no column, so a
+        // change to `open` - what `CodeCommentService::reopen` does - succeeds even when the
+        // actor's row is gone. The two states that do record the actor are refused for an
+        // unknown one with `NotFound`, the answer `map_write_error` gives the same
+        // foreign-key error.
+        //
+        // Lock order: `accounts` before `code_comments`, never the reverse - the order
+        // `insert_comment` takes the same two locks in. Only one guard is held at a time
+        // here: the account check is over before the write starts.
+        if !matches!(state, CodeCommentState::Open) {
+            let accounts = self.accounts.read().expect("lock poisoned");
+            if !accounts.contains_key(&actor_id) {
+                return Err(RepoError::NotFound);
+            }
         }
         let mut comments = self.code_comments.write().expect("lock poisoned");
         let comment = comments.get_mut(&id).ok_or(RepoError::NotFound)?;
@@ -507,6 +515,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.resolved_by, Some(author.id));
+    }
+
+    /// Only `resolved` and `closed` write the actor into `resolved_by` / `closed_by`: a change
+    /// to `open` (what `CodeCommentService::reopen` does) stores it in no column, so Postgres
+    /// accepts it even when the actor's row is gone. This store refused it before, which made
+    /// a reopen that Postgres allowed fail; the answer has to be the same in both backends.
+    #[tokio::test]
+    async fn save_state_open_does_not_need_the_actor_row() {
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        CodeCommentRepository::save_state(
+            &store,
+            comment.id,
+            CodeCommentState::Resolved,
+            author.id,
+            now,
+        )
+        .await
+        .unwrap();
+
+        CodeCommentRepository::save_state(
+            &store,
+            comment.id,
+            CodeCommentState::Open,
+            Uuid::now_v7(),
+            now,
+        )
+        .await
+        .unwrap();
+        let stored = CodeCommentRepository::get_comment(&store, comment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, CodeCommentState::Open);
+        assert!(stored.resolved_by.is_none());
+        assert!(stored.resolved_at.is_none());
     }
 
     /// `insert_reply` now takes `accounts`, then `code_comments`, then

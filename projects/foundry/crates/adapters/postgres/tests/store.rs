@@ -915,6 +915,113 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
         .unwrap();
     assert_eq!(stored.state, CodeCommentState::Open);
     assert!(stored.resolved_by.is_none());
+
+    // A change to `open` writes neither `resolved_by` nor `closed_by`, so it stores the actor
+    // id in no column and an actor who is gone is not a foreign-key error - the memory
+    // adapter's `save_state_open_does_not_need_the_actor_row` pins the same answer for
+    // reopening a comment.
+    CodeCommentRepository::save_state(
+        &store,
+        comment.id,
+        CodeCommentState::Open,
+        Uuid::now_v7(),
+        now,
+    )
+    .await
+    .unwrap();
+    let stored = CodeCommentRepository::get_comment(&store, comment.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, CodeCommentState::Open);
+    assert!(stored.resolved_by.is_none());
+}
+
+/// `code_comments` has two independent foreign keys - `project_id references projects (id)`
+/// and `task_id references tasks (id)`, both `on delete cascade` (`0088_code_comments.sql`) -
+/// so a comment may name one project while its task belongs to another. Deleting the task's
+/// project removes the task and, through it, the comment; the memory adapter's
+/// `deleting_a_project_removes_the_comments_of_its_tasks` pins the same visible state.
+#[tokio::test]
+async fn a_comment_follows_the_task_its_project_owns() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("cascade-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let kept = Project::new(
+        format!("Kept project {}", suffix()),
+        None,
+        "git@example.com:test/kept.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &kept).await.unwrap();
+    let removed = Project::new(
+        format!("Removed project {}", suffix()),
+        None,
+        "git@example.com:test/removed.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &removed).await.unwrap();
+    let task = TaskDAO::new(
+        removed.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Removed project goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let comment = CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        task_id: task.id,
+        branch: kept.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        commit: "head".to_string(),
+        body: "follows the task".to_string(),
+        author_id: owner.id,
+        author_kind: owner.kind.as_str().to_string(),
+        state: CodeCommentState::Open,
+        outdated: false,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+    CodeCommentRepository::insert_comment(&store, &comment)
+        .await
+        .unwrap();
+
+    ProjectRepository::delete(&store, removed.id, removed.version)
+        .await
+        .unwrap();
+
+    assert!(
+        ProjectRepository::get(&store, kept.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        CodeCommentRepository::get_comment(&store, comment.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// The memory adapter's `duplicate_issue_id_is_a_duplicate` and

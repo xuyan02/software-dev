@@ -112,19 +112,25 @@ impl ProjectRepository for InMemoryStore {
             .expect("lock poisoned")
             .retain(|_, diff| diff.project_id != id);
         // `code_comments.project_id references projects (id) on delete cascade` and
-        // `code_comment_replies.comment_id references code_comments (id) on delete cascade`
-        // (`0088_code_comments.sql`): the replies go with the comments this delete takes, not
-        // with the project they never name. Left behind, a comment stayed readable through
-        // nothing at all - `list_threads` filters by task, `list_project_threads` by project -
-        // while its id still resolved through `get_thread`.
+        // `code_comments.task_id references tasks (id) on delete cascade` are two independent
+        // foreign keys (`0088_code_comments.sql`), and `insert_comment` checks them as such: a
+        // comment may name this project while its task belongs to another one. Postgres
+        // removes the project's tasks first, so such a comment goes with the task's project
+        // too. Left behind, it stayed readable by id while every query that filters by task
+        // (`list_threads`) or by project (`list_project_threads`) had lost it.
+        // `code_comment_replies.comment_id references code_comments (id) on delete cascade`:
+        // the replies go with the comments this delete takes, not with the project they never
+        // name.
         let removed_comments: Vec<Uuid> = {
             let mut comments = self.code_comments.write().expect("lock poisoned");
             let removed = comments
                 .values()
-                .filter(|comment| comment.project_id == id)
+                .filter(|comment| comment.project_id == id || task_ids.contains(&comment.task_id))
                 .map(|comment| comment.id)
                 .collect::<Vec<_>>();
-            comments.retain(|_, comment| comment.project_id != id);
+            comments.retain(|_, comment| {
+                comment.project_id != id && !task_ids.contains(&comment.task_id)
+            });
             removed
         };
         self.code_comment_replies
@@ -327,5 +333,44 @@ mod tests {
         .await
         .unwrap();
         assert!(threads.is_empty());
+    }
+
+    /// `code_comments` carries two independent foreign keys - `project_id references
+    /// projects (id)` and `task_id references tasks (id)`, both `on delete cascade`
+    /// (`0088_code_comments.sql`) - so a comment may name one project while its task belongs
+    /// to another. `insert_comment` checks the two columns separately, so that row can exist.
+    /// Postgres deletes the project's tasks first and the comment goes with the task it names;
+    /// filtering on `project_id` alone left it behind, readable by id while no listing could
+    /// reach it.
+    #[tokio::test]
+    async fn deleting_a_project_removes_the_comments_of_its_tasks() {
+        use crate::code_comment::test_support::{draft_comment, store_with_task};
+        use foundry_app::CodeCommentRepository;
+
+        let (store, removed, task, author) = store_with_task().await;
+        let kept = Project::new("Kept", None, "git@example.com:test/kept.git", author.id).unwrap();
+        ProjectRepository::insert(&store, &kept).await.unwrap();
+        let mut comment = draft_comment(&kept, &task, &author);
+        comment.project_id = kept.id;
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+
+        ProjectRepository::delete(&store, removed.id, removed.version)
+            .await
+            .unwrap();
+
+        assert!(
+            ProjectRepository::get(&store, kept.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            CodeCommentRepository::get_comment(&store, comment.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
