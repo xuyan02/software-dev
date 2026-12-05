@@ -13,7 +13,7 @@ mod ast;
 mod builtin;
 mod interpreter;
 mod title;
-mod validate;
+pub mod validate;
 
 pub use ast::*;
 pub use builtin::*;

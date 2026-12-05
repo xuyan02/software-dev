@@ -21,7 +21,7 @@ pub struct ReadyTaskView {
 pub struct ReadyTaskRoleView {
     /// Local role name, unique within the task.
     pub name: String,
-    pub kind: crate::RoleKind,
+    pub kind: crate::task::workflow::RoleKind,
     /// Agent workflow for agent roles; human identity for human roles.
     pub assignment: String,
     /// The agent currently assigned to this role, if any.

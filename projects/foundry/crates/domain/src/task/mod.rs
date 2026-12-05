@@ -5,11 +5,11 @@
 //! one event to one aggregate and returns a mutation; it may perform I/O when
 //! the rule requires it.
 
-mod definition;
+pub mod definition;
 mod model;
 mod runtime;
 pub mod script;
-mod workflow;
+pub mod workflow;
 
 #[cfg(test)]
 mod tests;
