@@ -11,9 +11,9 @@
 或复用已有检出：`git -C /home/project fetch origin <git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
 下文记录的证据 commit 就是这次检出的 `git -C /home/project rev-parse HEAD`，L3/L4/L5 用同一个分支 head。
 本角色的胶囊由项目的 `test_capsule` 决定（`cli` / `api` / `web` / `desktop`）。与产物相关的工具是
-`shell`、`read_image` 与服务胶囊工具 `service_start` / `service_status` / `service_logs` /
-`service_stop`（角色图声明 `capsule shell` 或 `capsule service` 时才注册）；运行时没有 `artifact_*`、`browser`、
-`desktop_*` 工具，调用只会得到 unknown tool。有服务端时用 `service_start` 在独立服务胶囊启动
+`shell` 与 `read_image`（角色图声明 `capsule shell` 时才注册），以及服务胶囊工具 `service_start` /
+`service_status` / `service_logs` / `service_stop`（角色图声明 `capsule shell` 或 `capsule service` 时注册）；
+运行时没有 `artifact_*`、`browser`、`desktop_*` 工具，调用只会得到 unknown tool。有服务端时用 `service_start` 在独立服务胶囊启动
 （监听 0.0.0.0，返回容器 url 与 log），客户端在本胶囊里用 `shell` 后台启动
 （`nohup <启动命令> > /tmp/<名字>.log 2>&1 &`，PID 写进 `/tmp/<名字>.pid`），用 `curl` 探测就绪、
 `tail` 读日志、`kill` 停止；截图写成 PNG/JPEG 文件后用 `read_image` 查看。按产物类型：

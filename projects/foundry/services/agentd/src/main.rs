@@ -1908,6 +1908,39 @@ mod tests {
         }
     }
 
+    /// The skills write `task_links_list` as a bare call ("find the Issue of the
+    /// current task"), and the tool reads the task the agent is running. If
+    /// `task_id` becomes required in the schema again, that first step fails for
+    /// seven shipped skills, so the shape is pinned next to the coverage test.
+    #[test]
+    fn the_registry_keeps_the_bare_task_links_list_call_the_skills_write() {
+        let client = Arc::new(FoundryClient::new(
+            "http://127.0.0.1:1",
+            "test-token",
+            "project-1",
+        ));
+        let tools = build_tools(&client, None, None)
+            .expect("build_tools registers a unique name for every tool");
+        let definition = tools
+            .definition("task_links_list")
+            .expect("task_links_list is registered");
+
+        let required = definition
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array);
+        assert!(
+            required.is_none_or(|required| required.is_empty()),
+            "the skills call task_links_list with no arguments: {:?}",
+            definition.input_schema
+        );
+        assert!(
+            definition.description.contains("task the agent is running"),
+            "the description has to say where task_id comes from: {}",
+            definition.description
+        );
+    }
+
     /// `build_tools` returns a registration error instead of dropping it. The
     /// old `let _ = register(...)` swallowed the duplicate error, so only the
     /// first implementation stayed in the registry and the second vanished with

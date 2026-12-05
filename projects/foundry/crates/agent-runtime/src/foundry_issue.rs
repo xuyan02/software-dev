@@ -22,11 +22,11 @@ impl Tool for TaskLinksListTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_links_list".to_string(),
-            description: "List the links attached to a Task, including its clarification Issue."
+            description: "List the links attached to a Task, including its clarification Issue. \
+                          Falls back to the task the agent is running when task_id is omitted."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
-                "required": ["task_id"],
                 "properties": {
                     "task_id": { "type": "string", "format": "uuid" }
                 }
@@ -34,12 +34,8 @@ impl Tool for TaskLinksListTool {
         }
     }
 
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let task_id = parse_uuid(&arguments, "task_id")?;
+    async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let task_id = current_task_id(&arguments, context)?;
         let links = self
             .client
             .list_task_links(task_id)
@@ -140,6 +136,30 @@ impl Tool for IssueCommentTool {
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         pretty(issue)
     }
+}
+
+/// The task a "current task" tool applies to.
+///
+/// Seven shipped skills write `task_links_list` as their first step with no
+/// arguments ("find the Issue of the current task"), so `task_id` is optional
+/// in the schema: when the call omits it the id comes from the task the agent is
+/// running (`ToolContext::task_id`). An explicit `task_id` still wins, so a task
+/// that looks at another task can say so; only when neither side names a task is
+/// the call invalid, and the error says which one to pass instead of a bare
+/// "missing task_id".
+fn current_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, ToolError> {
+    let raw = match arguments.get("task_id") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidArguments("task_id must be a string".to_string()))?,
+        None => context.task_id.as_deref().ok_or_else(|| {
+            ToolError::InvalidArguments(
+                "missing task_id: pass task_id, or call task_links_list from a task".to_string(),
+            )
+        })?,
+    };
+    raw.parse()
+        .map_err(|_| ToolError::InvalidArguments(format!("invalid task_id: {raw}")))
 }
 
 fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
@@ -486,5 +506,112 @@ impl Tool for IssueTriageResultTool {
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         pretty(issue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `task_links_list` is the first call of seven shipped skills, and they
+    //! write it as a bare call ("find the Issue of the current task"). These
+    //! tests run that exact argument set against a one-request stub, so a tool
+    //! that starts demanding `task_id` (or reads the wrong task) fails here
+    //! instead of at the model's first call.
+    use super::*;
+    use crate::test_http::one_request_stub;
+
+    fn tool(base_url: &str) -> TaskLinksListTool {
+        TaskLinksListTool::new(Arc::new(FoundryClient::new(
+            base_url,
+            "test-token",
+            "project-1",
+        )))
+    }
+
+    fn context(task_id: Option<Uuid>) -> ToolContext {
+        ToolContext {
+            run_id: "run-1".to_string(),
+            agent_id: Some("agent-1".to_string()),
+            task_id: task_id.map(|id| id.to_string()),
+            project_id: Some("project-1".to_string()),
+        }
+    }
+
+    /// The call the skills write: `task_links_list` with no arguments. It has to
+    /// read the task the agent is running, not answer "missing task_id".
+    #[tokio::test]
+    async fn the_bare_call_reads_the_task_the_agent_is_running() {
+        let task_id = Uuid::now_v7();
+        let (base_url, stub) = one_request_stub("200 OK", "[]").await;
+
+        let output = tool(&base_url)
+            .call(json!({}), &context(Some(task_id)))
+            .await
+            .expect("task_links_list answers");
+
+        assert!(!output.is_error, "{}", output.content);
+        let request = stub.await.expect("stub task");
+        assert!(
+            request.starts_with(&format!("GET /api/v1/tasks/{task_id}/links ")),
+            "{request}"
+        );
+    }
+
+    /// An explicit `task_id` still wins over the context: a task that reads
+    /// another task's links keeps working.
+    #[tokio::test]
+    async fn an_explicit_task_id_wins_over_the_context_task() {
+        let context_task = Uuid::now_v7();
+        let requested_task = Uuid::now_v7();
+        let (base_url, stub) = one_request_stub("200 OK", "[]").await;
+
+        tool(&base_url)
+            .call(
+                json!({ "task_id": requested_task }),
+                &context(Some(context_task)),
+            )
+            .await
+            .expect("task_links_list answers");
+
+        let request = stub.await.expect("stub task");
+        assert!(
+            request.starts_with(&format!("GET /api/v1/tasks/{requested_task}/links ")),
+            "{request}"
+        );
+    }
+
+    /// Neither the call nor the context names a task: the one case that is an
+    /// argument error, and the message says what to pass.
+    #[tokio::test]
+    async fn a_call_without_any_task_id_is_an_argument_error() {
+        let error = tool("http://127.0.0.1:1")
+            .call(json!({}), &context(None))
+            .await
+            .expect_err("no task anywhere must be rejected");
+
+        assert_eq!(error.code, crate::tool::codes::INVALID_ARGUMENTS);
+        assert!(error.message.contains("task_id"), "{}", error.message);
+    }
+
+    /// The id has to be a UUID whichever side supplies it; a typo must not be
+    /// answered by silently using the other task.
+    #[test]
+    fn a_malformed_task_id_is_rejected_on_both_sides() {
+        let context_task = Uuid::now_v7();
+        let error = current_task_id(
+            &json!({ "task_id": "not-a-uuid" }),
+            &context(Some(context_task)),
+        )
+        .expect_err("a malformed explicit id must not fall back");
+        assert!(error.message.contains("not-a-uuid"), "{}", error.message);
+
+        let error = current_task_id(
+            &json!({}),
+            &ToolContext {
+                task_id: Some("not-a-uuid".to_string()),
+                ..context(None)
+            },
+        )
+        .expect_err("a malformed context id must be reported");
+        assert!(error.message.contains("not-a-uuid"), "{}", error.message);
     }
 }

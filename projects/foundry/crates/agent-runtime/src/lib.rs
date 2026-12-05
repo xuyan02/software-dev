@@ -22,6 +22,9 @@ pub mod skills;
 pub mod tool;
 pub mod tool_shell;
 
+#[cfg(test)]
+mod test_http;
+
 pub use code_tool::CodeTool;
 pub use context::*;
 pub use error::*;
