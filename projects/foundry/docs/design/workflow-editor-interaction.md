@@ -445,7 +445,7 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 - 左侧的 grip 只在可编辑模式显示；它和 `grab` 光标一起表达“可拖动”。
 - **operation 不进入图形。** 每个 operation 在画布上用 stage 顶边上方的标签表示（见 11.10）。允许发送它的角色不画在画布上，只在检查器显示。
 - 事件、进入效果和转移都在右侧检查器中查看和编辑（见 12.3–12.5）。点击 stage 图形打开 stage 检查器，里面按“事件 → 进入效果 → 转移”列出对象；点击列表项进入对应编辑器。
-- 校验问题不再显示在图形上；通过校验面板定位，stage 导航列表按 stage 汇总错误/警告数量。stage 检查器只就地标出有字段归属的问题（stage name、`display_name` / `description`、roles、stage 变量行，见 §13.1 与 §12.7）；`unreachable_stage` 这类 stage 级问题没有检查器内的位置，只能在校验面板和导航角标里看到，是 §21 记录的差距。
+- 校验问题不再显示在图形上；通过校验面板定位，stage 导航列表按 stage 汇总错误/警告数量。stage 检查器只就地标出有字段归属的问题（stage name、`display_name` / `description`、roles、stage 变量行，见 §13.1 与 §12.7）；`unreachable_stage` 这类 stage 级问题没有检查器内的位置，只能在校验面板和导航角标里看到，是 [实现状态与验收](workflow-editor-implementation-status.md) 记录的差距。
 - 不要在图形里加 `+ 事件`、`+ 操作` 或 `+ 转移`，也不要恢复任何行列表。
 
 ### 11.10 对象工具栏与 operation 标签
@@ -575,9 +575,9 @@ operation 从画布上的标签选中；event、进入效果和转移从检查�
 
 ### 12.8 全员确认模板
 
-RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节按第 7 行的约定分成「现状」（已实现，标出代码位置）与「目标」（仍未实现）。
+RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节描述目标行为；仍未实现的部分见 [实现状态与验收](workflow-editor-implementation-status.md)。
 
-**现状（已实现）。**
+**行为要求。**
 
 - 入口：stage 检查器“进入效果”区域下方的 `添加全员确认` 开关，stage 没有 active roles 且表单未展开时禁用（`web/workflow-editor/src/Inspector.tsx` 的 `StageInspector`）。表单内联展开，不弹大向导；开关是收起表单的唯一控件，所以已展开时始终可点，即使最后一个 active role 刚被取消勾选。
 - 参数表单：角色（当前 stage 的 active role 单选；stage 的 active roles 在表单打开期间被改掉时回退到剩余的第一个，而不是让 `<select>` 显示空白再用一个已不存在的角色去生成）、operation 名称、目标（任意已声明 stage 或 `结束（ended）`；表单打开期间目标因撤销改名等变化而不再声明时回退到 `ended`，而不是让 `<select>` 显示空白再用一个已不存在的目标生成）。与角色同口径，`model.ts::applyApprovalTemplate` 本身也拒绝未声明的目标（`unknown_transition_stage` 会让发布失败、`deriveEdges` 也不画这条边），是给所有调用方的守卫。
@@ -586,11 +586,6 @@ RFC 0006 §7.5 要求 stage 面板提供“添加全员确认”模板。本节�
 - 生成后的呈现：三项都是普通 AST 对象，可以分别编辑、移动、删除，不存在“模板对象”。转移列表用 `model.ts::approvalPattern` 的识别结果加“模板”小标记和语义标签“所有 {role} 确认后 → {target}”；选中该转移时顶部的 `ApprovalBanner` 显示同样的标签，并提供“查看 operation”“查看变量”的跳转；任何一项被改动到不再匹配时自动回退为普通表达式显示。
 - 目标是 `ended` 时，转移检查器提示在 action 中写入 `result`；这条提示属于转移本身，不限于模板生成的转移。
 - 表单状态属于当前 stage：`StageInspector` 以 `key={stage.name}` 挂载，开关每次切换都复位 role / operation 名称 / 目标并清空上一次的错误（见 §13.2）。
-
-**目标（仍未实现）。**
-
-- **生成预览。** 创建前显示将要生成的三项实际值：stage 变量名与 display_name（冲突时是 `approved_2` / `已批准 2`）、operation 的 name（冲突时是 `review_approved_2`）、转移的 `on` 与 `to`。当前表单只有一句固定文本“变量 approved（actor_set），operation 的 roles 只包含所选角色，转移追加到末尾。名称冲突时会自动追加后缀。”，既不显示这次实际会写入的名称，也不显示将要写入的 `on` / `to`。
-- 生成后的两条提示：stage 已有其他转移时提示“新转移追加在末尾，如需优先判断请上移”；stage 还有其他 active role 时提示“模板只允许所选角色发送此 operation；其他角色需要手动加入 roles 和 on”。
 
 ### 12.9 创建后的校验预期
 
