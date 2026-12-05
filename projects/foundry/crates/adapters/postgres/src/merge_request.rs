@@ -60,6 +60,12 @@ impl MergeRequestRepository for PostgresStore {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut tx = self.pool().begin().await.map_err(backend)?;
+        // The task of a merge request is a task row like any other, and `TaskRepository::insert`
+        // asks the same question before it writes one: `InMemoryStore::insert_with_task` goes
+        // through `write_task`, which checks the project and the parent. Asking it here as well
+        // keeps the two adapters answering one write the same way - a task whose parent is not
+        // there is `NotFound` on both, and a parent of another project `Invalid` on both.
+        crate::task::check_task_references(&mut tx, task, &[]).await?;
         crate::task::insert_task(&mut tx, task).await?;
         for actor in actors {
             crate::task::insert_task_actor(

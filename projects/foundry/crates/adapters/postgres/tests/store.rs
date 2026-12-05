@@ -1565,6 +1565,81 @@ async fn task_parent_and_dependencies_are_checked_against_the_project() {
         .unwrap();
 }
 
+/// The memory adapter's `a_merge_request_is_not_written_for_a_task_whose_parent_is_gone`: the
+/// task of a merge request is a task row like any other, so `insert_with_task` asks the same
+/// question `TaskRepository::insert` asks before it writes one. Without the check this path was
+/// left to the two keys of 0086 (`tasks_parent_id_fkey` from 0006 fires as well), where a parent
+/// that is not there and a parent of another project share one `foreign_key_violation`, so the
+/// answer depended on which constraint fired first.
+#[tokio::test]
+async fn a_merge_request_is_not_written_for_a_task_whose_parent_is_gone() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("merge-request-parent-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Merge request parent {}", suffix()),
+        None,
+        "git@example.com:test/merge-request-parent.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let mut task = TaskDAO::new(
+        project.id,
+        Some(Uuid::now_v7()),
+        WorkflowId::new("project"),
+        1,
+        "Review a change",
+        OffsetDateTime::now_utc(),
+    );
+    task.state = TaskState::InProgress;
+    let now = OffsetDateTime::now_utc();
+    let request = ArcheMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        title: "Merge the change".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        source_commit: "a".repeat(64),
+        target_commit: "b".repeat(64),
+        task_id: task.id,
+        merge_commit: None,
+        approved_content_digest: None,
+        approved_source_commit: None,
+        approved_by: None,
+        approved_at: None,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        MergeRequestRepository::insert_with_task(&store, &request, &task, &[], &[]).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
+        .bind(task.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0, "the refused write must not store the task");
+    let requests: i64 =
+        sqlx::query_scalar("select count(*) from arche_merge_requests where id = $1")
+            .bind(request.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(requests, 0, "the refused write must not store the request");
+}
+
 /// The memory adapter's `a_missing_project_is_not_found_before_a_parent_or_dependency`: a write
 /// that names a project that is not there *and* a parent (or a dependency) of another project
 /// is the project's `NotFound` in both adapters. `check_task_references` reads the project row

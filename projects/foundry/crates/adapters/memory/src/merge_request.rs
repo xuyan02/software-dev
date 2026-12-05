@@ -375,6 +375,40 @@ mod tests {
         );
     }
 
+    /// A merge request is not written for a task whose parent is not there, even when the
+    /// task itself would be a new row of a live project.
+    ///
+    /// The request's task is a task row like any other (`arche_merge_requests.task_id
+    /// references tasks (id)`), so the call has to answer the question `tasks.parent_id`
+    /// asks before it writes anything: `MemoryTasks::write_task` answers `NotFound`. Postgres
+    /// used to leave this write path to the two keys of 0086, where a missing parent and a
+    /// parent of another project share one `foreign_key_violation` (and 0006's single-column
+    /// key fires as well), so the answer depended on which constraint fired first.
+    #[tokio::test]
+    async fn a_merge_request_is_not_written_for_a_task_whose_parent_is_gone() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+
+        let mut task = review_task(project.id);
+        task.parent_id = Some(Uuid::now_v7());
+        let merge_request = request(project.id, task.id);
+        assert!(matches!(
+            store
+                .insert_with_task(&merge_request, &task, &[], &[event(&task)])
+                .await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            store.merge_requests.read().unwrap().is_empty(),
+            "the request of a task whose parent is not there was stored"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of a request that was refused was stored"
+        );
+    }
+
     /// The request row is written while the project and task rows it points at are still
     /// checked - one critical section, not two.
     ///

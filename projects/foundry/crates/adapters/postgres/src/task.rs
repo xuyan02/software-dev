@@ -1559,7 +1559,11 @@ pub(crate) async fn insert_task(
 /// and the project mismatch - while the memory adapter answered `NotFound` from the project
 /// check that runs before them. Both refuse the row, but the two answers belong in the same
 /// bucket.
-async fn check_task_references(
+///
+/// Every write path that stores a task row asks this before it does: `TaskRepository::insert`
+/// and `MergeRequestRepository::insert_with_task` (the merge request's task is a task row like
+/// any other, and `InMemoryStore::insert_with_task` goes through the same `write_task`).
+pub(crate) async fn check_task_references(
     tx: &mut Transaction<'_, Postgres>,
     task: &TaskDAO,
     dependencies: &[Uuid],
