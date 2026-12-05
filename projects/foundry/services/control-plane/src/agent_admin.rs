@@ -63,6 +63,62 @@ impl PostgresAgentAdmin {
         Ok(account)
     }
 
+    /// A human platform administrator.
+    ///
+    /// `require_admin` answers "does this actor hold the admin role", and every managed agent
+    /// account does: it is created with `AccountRole::Admin` so it can call this surface at
+    /// all. That made the role check alone a check that any agent passed, so an agent of one
+    /// project could read another project's agents and create agents in it. The platform-wide
+    /// answers (`project_id` omitted) are for people, so they ask for this instead.
+    fn is_human_admin(account: &Account) -> bool {
+        account.kind == AccountKind::Human && account.role == AccountRole::Admin
+    }
+
+    /// The project a write or a project-scoped read is allowed to touch.
+    ///
+    /// A human administrator may act on any project. An agent may act only inside the project
+    /// that owns it (the definition created for it carries `project_id`); anything else is
+    /// another project's agents and tasks.
+    async fn require_project_scope(
+        &self,
+        account: &Account,
+        project_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        if Self::is_human_admin(account) {
+            return Ok(());
+        }
+        let owned = self
+            .store
+            .list_project_agent_definitions(project_id)
+            .await?
+            .iter()
+            .any(|definition| definition.account_id == account.id);
+        if owned {
+            return Ok(());
+        }
+        Err(ServiceError::Forbidden(format!(
+            "{} may only manage agents of its own project",
+            account.handle
+        )))
+    }
+
+    /// Refuse a platform-wide question asked by an agent.
+    ///
+    /// `agents`/`overview`/`ready_tasks` answer for a project when `project_id` is given and
+    /// for the whole installation otherwise; the second form is an administrator's view.
+    fn require_project_or_admin(
+        account: &Account,
+        project_id: Option<Uuid>,
+    ) -> Result<(), ServiceError> {
+        if project_id.is_some() || Self::is_human_admin(account) {
+            return Ok(());
+        }
+        Err(ServiceError::Forbidden(
+            "listing every project's agents requires a project or a human administrator"
+                .to_string(),
+        ))
+    }
+
     /// Validate a `workflow:role` key against the task's workflow and the
     /// workflow's role kind.
     async fn validate_task_role(
@@ -114,7 +170,11 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         actor: Actor,
         project_id: Option<Uuid>,
     ) -> Result<AgentOverview, ServiceError> {
-        self.require_admin(&actor).await?;
+        let account = self.require_admin(&actor).await?;
+        Self::require_project_or_admin(&account, project_id)?;
+        if let Some(project_id) = project_id {
+            self.require_project_scope(&account, project_id).await?;
+        }
         let definitions = self.store.list_agent_definitions().await?;
         let Some(project_id) = project_id else {
             return Ok(AgentOverview {
@@ -154,12 +214,16 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         actor: Actor,
         project_id: Option<Uuid>,
     ) -> Result<Vec<AgentDefinition>, ServiceError> {
-        self.require_admin(&actor).await?;
+        let account = self.require_admin(&actor).await?;
+        Self::require_project_or_admin(&account, project_id)?;
         match project_id {
-            Some(project_id) => Ok(self
-                .store
-                .list_project_agent_definitions(project_id)
-                .await?),
+            Some(project_id) => {
+                self.require_project_scope(&account, project_id).await?;
+                Ok(self
+                    .store
+                    .list_project_agent_definitions(project_id)
+                    .await?)
+            }
             None => Ok(self.store.list_agent_definitions().await?),
         }
     }
@@ -169,7 +233,11 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         actor: Actor,
         project_id: Option<Uuid>,
     ) -> Result<Vec<ReadyTaskView>, ServiceError> {
-        self.require_admin(&actor).await?;
+        let account = self.require_admin(&actor).await?;
+        Self::require_project_or_admin(&account, project_id)?;
+        if let Some(project_id) = project_id {
+            self.require_project_scope(&account, project_id).await?;
+        }
         Ok(self.store.list_ready_tasks(project_id).await?)
     }
 
@@ -210,10 +278,11 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         actor: Actor,
         command: CreateAgentFromTemplate,
     ) -> Result<AgentDefinition, ServiceError> {
-        self.require_admin(&actor).await?;
+        let account = self.require_admin(&actor).await?;
         let (project_id, workflow_id, role_name) = self
             .validate_task_role(command.task_id, &command.role)
             .await?;
+        self.require_project_scope(&account, project_id).await?;
         let template = platform_agents::template(&command.template_id).ok_or_else(|| {
             ServiceError::Validation(format!("unknown agent template {}", command.template_id))
         })?;
@@ -285,10 +354,11 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         actor: Actor,
         command: AssignAgentToTask,
     ) -> Result<(), ServiceError> {
-        self.require_admin(&actor).await?;
+        let account = self.require_admin(&actor).await?;
         let (project_id, _workflow_id, _role_name) = self
             .validate_task_role(command.task_id, &command.role)
             .await?;
+        self.require_project_scope(&account, project_id).await?;
         let definition = self
             .store
             .agent_definition(command.agent_definition_id)
@@ -362,7 +432,39 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
 
 #[cfg(test)]
 mod tests {
-    use super::agent_handle_suffix;
+    use super::{PostgresAgentAdmin, agent_handle_suffix};
+    use foundry_app::ServiceError;
+    use foundry_domain::{Account, AccountKind, AccountRole};
+    use uuid::Uuid;
+
+    fn account(kind: AccountKind, role: AccountRole) -> Account {
+        Account::new("actor", "Actor", kind, role, None, Some("hash".to_string())).unwrap()
+    }
+
+    #[test]
+    fn only_a_human_administrator_may_ask_platform_wide_questions() {
+        let human_admin = account(AccountKind::Human, AccountRole::Admin);
+        let agent_admin = account(AccountKind::Agent, AccountRole::Admin);
+        let human_member = account(AccountKind::Human, AccountRole::Member);
+
+        assert!(PostgresAgentAdmin::is_human_admin(&human_admin));
+        // A managed agent is stored as an administrator so it can reach this surface at all,
+        // which is exactly why the role alone cannot decide the platform-wide answers.
+        assert!(!PostgresAgentAdmin::is_human_admin(&agent_admin));
+        assert!(!PostgresAgentAdmin::is_human_admin(&human_member));
+
+        assert!(PostgresAgentAdmin::require_project_or_admin(&human_admin, None).is_ok());
+        assert!(PostgresAgentAdmin::require_project_or_admin(&human_member, None).is_err());
+        assert!(matches!(
+            PostgresAgentAdmin::require_project_or_admin(&agent_admin, None),
+            Err(ServiceError::Forbidden(_))
+        ));
+        // With a project named, the project scope decides instead.
+        assert!(
+            PostgresAgentAdmin::require_project_or_admin(&agent_admin, Some(Uuid::now_v7()))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn agent_handle_suffix_is_random_in_the_same_time_window() {
