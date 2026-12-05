@@ -209,7 +209,7 @@ impl<'a> WorkflowContext<'a> {
     ///
     /// This is what the completion gate reads (a child in flight keeps the parent open, whether
     /// the table already holds it or not). A count is a different question: it takes the stored
-    /// half from the table and only `created_children` from here (`script::child_count`).
+    /// half from the table and only `created_children` from here (`script::count::child_count`).
     pub fn children(&self) -> &[ChildState] {
         &self.children
     }
@@ -219,7 +219,7 @@ impl<'a> WorkflowContext<'a> {
     /// Their rows in the `tasks` table are newer than these states: the events this mutation
     /// applies are read after the children snapshot, so a child that changed state in between
     /// is counted here as it was before. A count that has a connection therefore asks the table
-    /// for them and never falls back to this slice (see `script::child_count`).
+    /// for them and never falls back to this slice (see `script::count::child_count`).
     pub fn stored_children(&self) -> &[ChildState] {
         &self.children[..self.stored_children]
     }
@@ -651,7 +651,7 @@ impl<'a> WorkflowContext<'a> {
 
     /// Adopt the child a `create_issue` statement created while the action ran.
     ///
-    /// The statement creates the child itself (`script::Statement::CreateIssue`), so the counts
+    /// The statement creates the child itself (`script::ast::Statement::CreateIssue`), so the counts
     /// and titles after it in the same action already saw it; here the mutation takes it under the
     /// same id, which is what makes "the child a count saw" and "the child storage gets" one
     /// child rather than two.

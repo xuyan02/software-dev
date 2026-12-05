@@ -2180,11 +2180,10 @@ fn validator_rejects_an_issue_title_template_that_counts_an_unknown_workflow() {
 
 #[test]
 fn validator_rejects_deeply_nested_expressions() {
-    // The parser only counted `{}`/`()` nesting, so operator chains built an
-    // arbitrarily deep AST that the checker and evaluator then walked
-    // recursively.  The compiled depth is checked after parsing now; the prefix
-    // operators (`not` / `-`) that recurse inside the parser itself are counted
-    // while parsing - see `validator_rejects_a_chain_of_prefix_operators`.
+    // The parser builds `+`/`and`/`or` chains iteratively, so it cannot bound them while parsing:
+    // the finished tree is measured after parsing instead (`script::limits::check_program`), which
+    // is what the checker and the evaluator later rely on - see
+    // `validator_counts_statement_nesting_and_expression_depth_together`.
     let chain = std::iter::repeat_n("1", crate::task::script::MAX_DEPTH + 8)
         .collect::<Vec<_>>()
         .join(" + ");
@@ -2216,10 +2215,11 @@ fn validator_rejects_deeply_nested_expressions() {
 
 #[test]
 fn validator_rejects_a_chain_of_prefix_operators() {
-    // `not_expression` and `unary` recurse once per operator and used to count nothing, so a
-    // script inside `MAX_SOURCE_BYTES` could still build thousands of parser frames - the depth
-    // check ran only after parsing, i.e. after the stack was already gone. `-` is the cheapest
-    // token the limit allows (`-` x 16000 + `1` is still inside 16 KiB), `not ` the next.
+    // `-` and `not ` are the cheapest tokens the source limit allows (`-` x 16000 + `1` is still
+    // inside 16 KiB), so a prefix run is the cheapest way to build depth: the parser collects the
+    // run in a loop (no frame per operator) and each operator still becomes one node, which the
+    // finished-tree check refuses. Also see
+    // `validator_counts_statement_nesting_and_expression_depth_together`.
     let deep = crate::task::script::MAX_DEPTH + 8;
     let body = |on: &str| -> WorkflowBody {
         serde_json::from_str(&format!(
@@ -2265,11 +2265,10 @@ fn validator_rejects_a_chain_of_prefix_operators() {
 
 #[test]
 fn validator_rejects_a_chain_of_else_if_branches() {
-    // `if …{} else if …{}` recurses inside `if_statement`, not through `statement`, and the
-    // condition's expression has already left its depth by the time the `else` is read, so an
-    // uncounted recursion there kept `MAX_DEPTH` at the baseline for the whole chain: `else if
-    // true{}` is one link per 14 bytes, i.e. ~1100 links inside `MAX_SOURCE_BYTES`, each a parser
-    // frame and one frame per later walk of the AST (the depth check, `Checker`, run time).
+    // `if …{} else if …{}` is one more statement per link (`else if true{}` is 14 bytes, i.e.
+    // ~1100 links inside `MAX_SOURCE_BYTES`): it goes back through `Parser::statement`, the single
+    // place that pays the budget, so the chain is refused instead of spending one parser frame -
+    // and one frame in every later walk of the tree - per link.
     let deep = crate::task::script::MAX_DEPTH + 8;
     let body = |action: &str| -> WorkflowBody {
         serde_json::from_value(serde_json::json!({
@@ -2310,6 +2309,58 @@ fn validator_rejects_a_chain_of_else_if_branches() {
             .iter()
             .any(|issue| issue.code == "script_too_deep"),
         "an else-if chain {depth} deep is inside MAX_DEPTH: {:?}",
+        validation.errors
+    );
+}
+
+#[test]
+fn validator_counts_statement_nesting_and_expression_depth_together() {
+    // One budget, one owner: the depth of a script is the nesting of its statements *and* of the
+    // expressions inside them, because both the checker and the evaluator recurse over that one
+    // shape. Twenty nested blocks and a twenty-deep `not` chain are each inside `MAX_DEPTH` on
+    // their own; together they are not.
+    let half = crate::task::script::MAX_DEPTH / 2 + 4;
+    let body = |action: &str| -> WorkflowBody {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "roles": [],
+            "initial_stage": "work",
+            "stages": [{
+                "name": "work",
+                "vars": {"x": {"type": "bool", "display_name": "X"}},
+                "events": [{"event": "task.created", "action": action}]
+            }]
+        }))
+        .unwrap()
+    };
+    let nested = |blocks: usize, nots: usize| -> String {
+        format!(
+            "{}x = {}true{}",
+            "{".repeat(blocks),
+            "not ".repeat(nots),
+            "}".repeat(blocks)
+        )
+    };
+    for (blocks, nots) in [(half, 0), (0, half)] {
+        let action = nested(blocks, nots);
+        let validation = validate(&body(&action), &|_| true);
+        assert!(
+            !validation
+                .errors
+                .iter()
+                .any(|issue| issue.code == "script_too_deep"),
+            "{blocks} blocks and {nots} `not`s are each inside MAX_DEPTH: {:?}",
+            validation.errors
+        );
+    }
+    let action = nested(half, half);
+    let validation = validate(&body(&action), &|_| true);
+    assert!(
+        validation
+            .errors
+            .iter()
+            .any(|issue| issue.code == "script_too_deep"),
+        "expected script_too_deep for {half} blocks around a {half}-deep expression, got {:?}",
         validation.errors
     );
 }
