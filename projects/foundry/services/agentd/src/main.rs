@@ -1593,7 +1593,8 @@ fn build_runtime(
 /// with `read_image` instead of promising tools the model cannot call. The
 /// registry test below fails on any tool-shaped name the shipped instructions
 /// use that this function does not register, so that promise cannot drift
-/// again.
+/// again; the only names it subtracts are the test's `UNAVAILABLE_TOOL_NAMES`,
+/// whose every mention has to read as "the runtime does not have it".
 ///
 /// Registration errors are returned rather than dropped: `ToolRegistry::register`
 /// rejects a duplicate name, and the previous `let _ = register(...)` swallowed
@@ -1731,7 +1732,24 @@ mod tests {
     /// Single-word tool names that the shape rule below could not recognise on
     /// its own. It is an exception list, not the registry: a new single-word
     /// tool has to be added here, and a multi-word one needs no entry.
-    const SINGLE_WORD_TOOL_NAMES: &[&str] = &["project", "code", "shell"];
+    ///
+    /// `browser` is here although it is not a tool: the instructions name it to
+    /// say the runtime does not have it, and a name the scan cannot shape-match
+    /// is dropped from `referenced` altogether - which is how it left the
+    /// regression net the moment it moved from the yes-list to a "no such tool"
+    /// sentence. It is listed in `UNAVAILABLE_TOOL_NAMES` instead, so the scan
+    /// keeps seeing it and
+    /// `the_unavailable_tools_the_instructions_name_are_never_registered` pins
+    /// both halves: never registered, and only ever written as unavailable.
+    const SINGLE_WORD_TOOL_NAMES: &[&str] = &["project", "code", "shell", "browser"];
+
+    /// Tool names that have a tool shape and appear in the shipped instructions
+    /// only in a sentence that says the runtime does not have them (no
+    /// implementation exists). The registry coverage test subtracts them from
+    /// the referenced set, and
+    /// `the_unavailable_tools_the_instructions_name_are_never_registered` fails
+    /// if one is registered or is named on a line that does not say so.
+    const UNAVAILABLE_TOOL_NAMES: &[&str] = &["browser"];
 
     fn markdown_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
@@ -1748,7 +1766,7 @@ mod tests {
 
     /// Whether an inline span could be a tool name: a lowercase ASCII
     /// identifier that contains an underscore, or a single-word name from
-    /// `SINGLE_WORD_TOOL_NAMES` (`project`/`code`/`shell`). The rule is deliberately broad -
+    /// `SINGLE_WORD_TOOL_NAMES` (`project`/`code`/`shell`/`browser`). The rule is deliberately broad -
     /// `tasks_list`, `tasks_ready_list`, `read_file`, `write_file`,
     /// `edit_file`, `service_start` and `desktop_screenshot` all match it -
     /// because a referenced tool name the scan ignores is the failure the
@@ -1819,19 +1837,23 @@ mod tests {
         names
     }
 
-    fn tool_names_in_instructions() -> BTreeSet<String> {
+    /// Every shipped instruction the runtime reads, labelled with what an
+    /// assertion should print for it: the skills from the runtime's own table
+    /// plus the prompt files and `workflows/agents.md`.
+    ///
+    /// The skills come from `skills::all()` instead of walking
+    /// `crates/agent-runtime/skills`: `skills.rs` decides what an agent
+    /// actually receives, and one of its `include_str!`s points outside that
+    /// directory (`docs/design/project-document-writing-guide.md`). A directory
+    /// walk would silently stop covering it the moment it names a tool, which is
+    /// the drift this suite exists to catch.
+    fn instruction_sources() -> Vec<(String, String)> {
         let foundry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
-        // Read the skills from the runtime's own table instead of walking
-        // `crates/agent-runtime/skills`: `skills.rs` decides what an agent
-        // actually receives, and one of its `include_str!`s points outside that
-        // directory (`docs/design/project-document-writing-guide.md`). A
-        // directory walk would silently stop covering it the moment it names a
-        // tool, which is the drift this test exists to catch.
-        let mut names = BTreeSet::new();
-        for skill in foundry_agent_runtime::skills::all() {
-            names.extend(tool_names_in_markdown(skill.prompt));
-        }
+        let mut sources: Vec<(String, String)> = foundry_agent_runtime::skills::all()
+            .iter()
+            .map(|skill| (format!("skills/{}", skill.id), skill.prompt.to_string()))
+            .collect();
 
         // Prompts and the workflow description are files the runtime reads
         // directly, so they have no table to derive them from.
@@ -1841,6 +1863,14 @@ mod tests {
         for file in files {
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+            sources.push((file.display().to_string(), source));
+        }
+        sources
+    }
+
+    fn tool_names_in_instructions() -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for (_, source) in instruction_sources() {
             names.extend(tool_names_in_markdown(&source));
         }
         names
@@ -1892,9 +1922,16 @@ mod tests {
             "the scan found no tool names at all; it would pass on any typo"
         );
 
-        // Every name the instructions use has to resolve: there is no list of
-        // allowed gaps, because a tool the model cannot see is not a tool.
-        let missing: Vec<&String> = referenced.difference(&registered).collect();
+        // Every name the instructions use has to resolve. The only names this
+        // test lets past are `UNAVAILABLE_TOOL_NAMES`, and those are not a list
+        // of allowed gaps: `the_unavailable_tools_the_instructions_name_are_never_registered`
+        // asserts each of them is missing from the registry and is written only
+        // in a sentence that says the runtime does not have it.
+        let unavailable: BTreeSet<&str> = UNAVAILABLE_TOOL_NAMES.iter().copied().collect();
+        let missing: Vec<&String> = referenced
+            .difference(&registered)
+            .filter(|name| !unavailable.contains(name.as_str()))
+            .collect();
         assert!(
             missing.is_empty(),
             "instructions name tools the registry does not have: {missing:?}\n             registered: {registered:?}"
@@ -1904,6 +1941,56 @@ mod tests {
             assert!(
                 registered.contains(name),
                 "{name} must be registered for an agent whose graph declares a shell"
+            );
+        }
+    }
+
+    /// The names in `UNAVAILABLE_TOOL_NAMES` are the ones the instructions
+    /// name only to say the runtime does not have them. The coverage test above
+    /// subtracts them, so this one keeps that subtraction honest in both
+    /// directions: the scan still sees the name (it was dropped silently while
+    /// `browser` had no shape entry), no registry registers it, and every line
+    /// that writes it says it is unavailable. Writing "open the url with
+    /// browser and take a screenshot" back into a skill as a callable step, or
+    /// registering a browser tool, fails here.
+    #[test]
+    fn the_unavailable_tools_the_instructions_name_are_never_registered() {
+        let registered = registered_names(true);
+        let without_capsules = registered_names_for(false, false);
+        let referenced = tool_names_in_instructions();
+
+        for name in UNAVAILABLE_TOOL_NAMES {
+            assert!(
+                referenced.contains(*name),
+                "the scan no longer sees {name}; an unavailable tool name it cannot \
+                 shape-match is a blind spot, not a negative assertion"
+            );
+            for registry in [&registered, &without_capsules] {
+                assert!(
+                    !registry.contains(*name),
+                    "{name} has no implementation, so no registry may list it: {registry:?}"
+                );
+            }
+
+            let marker = format!("`{name}`");
+            let mut mentions = 0;
+            for (label, source) in instruction_sources() {
+                for (index, line) in source.lines().enumerate() {
+                    if !line.contains(&marker) {
+                        continue;
+                    }
+                    mentions += 1;
+                    assert!(
+                        line.contains("没有") || line.contains("unknown tool"),
+                        "{}:{} names {marker} on a line that does not say the runtime lacks it: {line}",
+                        label,
+                        index + 1
+                    );
+                }
+            }
+            assert!(
+                mentions > 0,
+                "no instruction mentions {marker}; drop it from UNAVAILABLE_TOOL_NAMES"
             );
         }
     }
