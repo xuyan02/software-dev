@@ -87,16 +87,27 @@ if [[ ! -d "$WORKSPACE" ]]; then
   exit 1
 fi
 # A directory that is not a workspace is the same kind of input as one that does not exist: both
-# files are needed, and both are read inside `$(...)` below, where a missing file would terminate
-# the script with awk's own exit code (2) and an awk message - the code the contract above keeps
-# for a wrong command line, so a caller could not tell the two apart. Naming the missing file here
-# also makes the `cannot read ...` messages below mean what they say (present, unreadable).
+# files are needed, and both are read inside `$(...)` below, where a file that is missing or cannot
+# be opened would terminate the script with awk's own exit code (2) and an awk message - the code
+# the contract above keeps for a wrong command line, so a caller could not tell the two apart. The
+# two failures are separate inputs, so they are named separately: `has no ...` for a file that is
+# not there, `cannot be read` for one that is (no read permission, a read-only mount). Both exit 1
+# like every other `error:` line, and naming them here is what makes the `cannot read ...` messages
+# below mean what they say: present, but with content the reader could not use.
 if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
   echo "error: $WORKSPACE has no Cargo.toml" >&2
   exit 1
 fi
+if [[ ! -r "$WORKSPACE/Cargo.toml" ]]; then
+  echo "error: $WORKSPACE/Cargo.toml cannot be read" >&2
+  exit 1
+fi
 if [[ ! -f "$WORKSPACE/deny.toml" ]]; then
   echo "error: $WORKSPACE has no deny.toml" >&2
+  exit 1
+fi
+if [[ ! -r "$WORKSPACE/deny.toml" ]]; then
+  echo "error: $WORKSPACE/deny.toml cannot be read" >&2
   exit 1
 fi
 # Absolute before the `cd`: the root `Cargo.toml` is read again below (for the renames the root
@@ -128,6 +139,12 @@ for member in $members; do
   manifest="$member/Cargo.toml"
   if [[ ! -f "$manifest" ]]; then
     echo "error: member $member has no Cargo.toml" >&2
+    exit 1
+  fi
+  # Same input error as the two workspace files above, for the same reason: this manifest is read
+  # inside `$(...)` too, so an unreadable one would end the run with awk's 2 instead of this 1.
+  if [[ ! -r "$manifest" ]]; then
+    echo "error: $manifest cannot be read" >&2
     exit 1
   fi
   name="$(awk -F'"' '/^name *=/{print $2; exit}' "$manifest")"
@@ -392,16 +409,22 @@ dep_reader_awk="$(cat <<'AWK'
     # Whether the declaration leaves the target to the root: `name.workspace = true`, or
     # `name = { workspace = true, ... }`. Any other line - a `path = ...`, a `package = ...`, a
     # version - names the dependency itself, so the root's alias of the same spelling is not it.
+    # The inline-table form runs the same scan as a continuation line, for the same two bounds: the
+    # pair has to stand at a key position and outside quotes. A regex over the raw line would let
+    # an element of a `features` array that reads `workspace = true` count as the pair, and the root
+    # rename it then applies turns a dependency the member declares itself into a package that is
+    # not a member - the edge is dropped and the layer lists stay green. Whether that happened
+    # would depend on the spacing inside the array, which is why both paths share the scan.
     function inherits_workspace(rest) {
       if (rest ~ /^[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) return 1
-      if (rest ~ /=[[:space:]]*\{/ && \
-          rest ~ /[{,[:space:]]workspace[[:space:]]*=[[:space:]]*true/) return 1
+      if (rest ~ /=[[:space:]]*\{/ && inherits_in_continuation(rest)) return 1
       return 0
     }
-    # Whether a continuation line - one of the lines an array value spans - still says the
-    # dependency inherits from the root: `], workspace = true }` closes the array and the inline
-    # table's remaining pair in one line, so it is a shape Cargo accepts, not a stray line. Two
-    # bounds make it a key, not a coincidence:
+    # Whether a line of a dependency's value - the declaration line itself or a continuation line,
+    # one of the lines an array value spans - still says the dependency inherits from the root.
+    # `], workspace = true }` closes the array and the inline table's remaining pair in one line,
+    # so it is a shape Cargo accepts, not a stray line. Two bounds make it a key, not a
+    # coincidence:
     #   - the `workspace` stands at a key position, i.e. after the start of the line, a `{` or a
     #     `,`; a `workspace = true` nested anywhere else is not this table's pair;
     #   - it stands outside quotes: a `features` array may hold the string "workspace = true", and

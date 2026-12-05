@@ -33,18 +33,18 @@ trap 'rm -rf "$tmp"' EXIT
 # The fixture is a chain, one manifest shape per link: `inherit` -> `ws` -> `ren` -> `tab` ->
 # `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build` -> `spread` ->
 # `spreadtail` -> `override` -> `shadowed` -> `tblreal` -> `inlinetail` -> `tailws` ->
-# `quotedws`. A link the parser loses breaks the chain (the members after it stop being
-# reachable), so the covered case and that link's own case fail. The first link is a rename the
-# root applies in `[workspace.dependencies]`, which the member's own manifest cannot show:
-# `inherit` writes `inherited.workspace = true` and the edge goes to `ws`. The chain says that a
-# shape broke, not which one, and only a `deny` case reaches the `denies` branch: the covered case
-# runs the chain's default lists, which never pair a reachable member with a denied one, so a lost
-# edge there fails as `has no entry` and never proves that a read edge is compared. Each link
-# therefore carries its own case below.
+# `quotedws` -> `singlews`. A link the parser loses breaks the chain (the members after it stop
+# being reachable), so the covered case and that link's own case fail. The first link is a
+# rename the root applies in `[workspace.dependencies]`, which the member's own manifest cannot
+# show: `inherit` writes `inherited.workspace = true` and the edge goes to `ws`. The chain says
+# that a shape broke, not which one, and only a `deny` case reaches the `denies` branch: the
+# covered case runs the chain's default lists, which never pair a reachable member with a denied
+# one, so a lost edge there fails as `has no entry` and never proves that a read edge is compared.
+# Each link therefore carries its own case below.
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build,spread,spreadtail}
-  mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail,tailws,quotedws}
+  mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail,tailws,quotedws,singlews}
   # The shapes are the point, not these tables: the members inherit `version` and their shared
   # dependencies, so the way those tables are written is one Cargo accepts - including the
   # spanned shapes below, where an inline table stays on one line but an array value inside it
@@ -77,6 +77,7 @@ members = [
     "inlinetail",
     "tailws",
     "quotedws",
+    "singlews",
 ]
 
 [workspace.package]
@@ -119,6 +120,11 @@ tail_alias = { package = "tailws", path = "tailws" }
 # to the member `quotedws` and this `package = "outsider"` is not it - reading that quoted element
 # as an inheritance marker would apply the rename and drop the edge.
 quotedws = { package = "outsider", path = "outsider" }
+# The same rename, reached from an inline table that stays on one line: `quotedws` also writes
+# `singlews = { path = ..., features = [ " workspace = true" ] }`, and only the quotes - not the
+# whitespace inside them - may hide that element from the inheritance scan. The leading space in
+# the element is what a scan that reads the raw line mistakes for the pair's key position.
+singlews = { package = "stranger", path = "stranger" }
 EOF
   # A rename the root applies: the member's manifest only names the alias it inherits.
   cat >"$dir/inherit/Cargo.toml" <<'EOF'
@@ -286,9 +292,20 @@ quotedws = { path = "../quotedws", features = [
     "workspace = true",
 ] }
 EOF
+  # The same shape as `tailws`, but with the whole inline table on one line: a `features` array of
+  # one string element that only reads like an inheritance marker. The quotations are what hide it,
+  # so a scan that stops at whitespace instead of at the quote drops the edge to `singlews`.
   cat >"$dir/quotedws/Cargo.toml" <<'EOF'
 [package]
 name = "quotedws"
+version.workspace = true
+
+[dependencies]
+singlews = { path = "../singlews", features = [ " workspace = true" ] }
+EOF
+  cat >"$dir/singlews/Cargo.toml" <<'EOF'
+[package]
+name = "singlews"
 version.workspace = true
 EOF
 }
@@ -298,7 +315,7 @@ EOF
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
 order=(inherit ws ren tab plain target triple table builddep build spread spreadtail
-       override shadowed tblreal inlinetail tailws quotedws)
+       override shadowed tblreal inlinetail tailws quotedws singlews)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -423,6 +440,17 @@ run_case_help() {
   expect help "$out" "$rc" 0 "usage: check-deny-coverage.sh"
 }
 
+# The other half of the exit-code contract: help is the one argument that is not a command line,
+# and 2 is what a command line that is wrong gets - more than one directory, or an option that is
+# not `-h`/`--help`. Both print the same text as an error, on stderr.
+run_case_usage() {
+  local label="$1" want_text="$2"
+  shift 2
+  local out rc=0
+  out="$("$CHECK" "$@" 2>&1)" || rc=$?
+  expect "$label" "$out" "$rc" 2 "$want_text"
+}
+
 fixture "$tmp/base"
 status=0
 
@@ -435,6 +463,8 @@ run_case_relative covered-relative 0 \
 run_case_missing_file no-cargo-toml Cargo.toml "has no Cargo.toml" || status=1
 run_case_missing_file no-deny-toml deny.toml "has no deny.toml" || status=1
 run_case_help || status=1
+run_case_usage two-directories "usage: check-deny-coverage.sh" one two || status=1
+run_case_usage unknown-option "usage: check-deny-coverage.sh" --nope || status=1
 run_case deny inherit-denies-ws inherit ws 1 \
   "layer inherit denies ws, which it depends on" || status=1
 run_case deny ws-denies-ren ws ren 1 \
@@ -469,6 +499,8 @@ run_case deny inlinetail-denies-tailws inlinetail tailws 1 \
   "layer inlinetail denies tailws, which it depends on" || status=1
 run_case deny tailws-denies-quotedws tailws quotedws 1 \
   "layer tailws denies quotedws, which it depends on" || status=1
+run_case deny quotedws-denies-singlews quotedws singlews 1 \
+  "layer quotedws denies singlews, which it depends on" || status=1
 run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 
