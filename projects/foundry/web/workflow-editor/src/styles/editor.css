@@ -1,0 +1,170 @@
+/* Editor chrome: toolbar, banners, status bar.
+   The shell around the canvas: title block, save-state badges, publish controls and links.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+.editor {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.toolbar .back {
+  font-weight: 600;
+}
+
+.title-block {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.title-block h1 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.badge.readonly {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.badge.save-saved {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.badge.save-dirty,
+.badge.save-saving {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.badge.save-failed,
+.badge.save-conflict {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.version-select {
+  max-width: 130px;
+}
+
+.copy-title {
+  width: 200px;
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+
+.banner.error {
+  color: var(--danger);
+  background: rgba(207, 34, 46, 0.08);
+}
+
+.banner.warning {
+  color: var(--warning);
+  background: rgba(154, 103, 0, 0.1);
+}
+
+.banner.ok {
+  color: var(--ok);
+  background: rgba(26, 127, 55, 0.08);
+}
+
+.banner .spacer {
+  flex: 1;
+}
+
+.main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.statusbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 5px 14px;
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--line);
+}
+
+.badge.draft {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.badge.save-retrying {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.publish-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.publish-reason {
+  font-size: 12px;
+  color: var(--muted);
+  max-width: 220px;
+}
+
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -40px;
+  z-index: 20;
+  padding: 4px 10px;
+  background: var(--panel-raised);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+}
+
+.skip-link:focus {
+  top: 8px;
+}

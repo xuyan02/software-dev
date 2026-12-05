@@ -1,0 +1,30 @@
+/* Dialog surface.
+   The keyboard connection dialog.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+/* Keyboard connection dialog */
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.dialog {
+  width: min(380px, calc(100vw - 32px));
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.25);
+}
+
+.dialog h2 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}

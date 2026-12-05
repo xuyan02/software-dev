@@ -1,0 +1,30 @@
+/* Motion.
+   The only animation, and how it turns off when motion is reduced.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+.field-flash {
+  animation: field-flash 1.5s ease-out;
+}
+
+@keyframes field-flash {
+  from {
+    box-shadow: 0 0 0 3px var(--accent);
+    background: var(--accent-soft);
+  }
+  to {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .field-flash {
+    animation: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  * {
+    scroll-behavior: auto !important;
+  }
+}

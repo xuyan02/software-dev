@@ -1,0 +1,490 @@
+/* Canvas: React Flow overrides, stage cards, object palette, operation labels.
+   Everything drawn over or by React Flow, plus the palette that creates stages and operations.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+.canvas-wrap {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  background: var(--bg);
+}
+
+.canvas-stack {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* React Flow measures this element; without a non-zero height the graph
+   renders into a zero-height box and nothing appears to be on the canvas. */
+.flow-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The object toolbar sits at the top of the inspector sidebar and stays put
+   while the graph pans and zooms. Dragging 阶段 to blank canvas creates a
+   stage; dragging 操作 or 子任务 to a stage creates the corresponding AST
+   object there. */
+.object-palette-slot {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  margin: -12px -12px 0;
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.object-palette-slot:empty {
+  display: none;
+}
+
+.object-palette {
+  display: flex;
+  gap: 8px;
+}
+
+.palette-item {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 64px;
+  padding: 8px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-raised);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.palette-item:hover {
+  border-color: var(--accent);
+}
+
+.palette-item.dragging {
+  cursor: grabbing;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.palette-item.armed {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+  background: var(--accent-soft);
+}
+
+.palette-icon {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.palette-item .palette-icon {
+  color: var(--accent);
+}
+
+.palette-icon-fill {
+  fill: currentColor;
+  stroke: none;
+}
+
+.palette-armed-hint {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.palette-drag-ghost {
+  position: fixed;
+  z-index: 1001;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 12px;
+  pointer-events: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+
+.palette-drag-ghost.droppable {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 2px var(--accent-soft),
+    0 2px 10px rgba(0, 0, 0, 0.18);
+}
+
+.palette-drag-name {
+  font-weight: 600;
+}
+
+.palette-drag-hint {
+  color: var(--muted);
+}
+
+/* Operations are drawn over the flow: one compact label per operation above
+   its stage, connected by a short stem. The layer itself passes clicks
+   through; labels opt back in. */
+.operation-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.operation-line-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.operation-stem {
+  stroke: var(--accent);
+  stroke-width: 1;
+  opacity: 0.5;
+}
+
+.operation-port {
+  fill: var(--panel-raised);
+  stroke: var(--accent);
+  stroke-width: 1.25;
+  opacity: 0.8;
+}
+
+.operation-view.hovered .operation-stem {
+  opacity: 0.85;
+}
+
+.operation-view.selected .operation-stem {
+  stroke-width: 1.5;
+  opacity: 1;
+}
+
+.operation-view.selected .operation-port {
+  fill: var(--accent);
+  opacity: 1;
+}
+
+.operation-label {
+  position: absolute;
+  box-sizing: border-box;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-raised);
+  color: var(--fg);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.operation-label .palette-icon {
+  width: 10px;
+  height: 10px;
+  color: var(--muted);
+}
+
+.operation-label:hover,
+.operation-label.hovered {
+  border-color: var(--accent);
+}
+
+.operation-label:hover .palette-icon,
+.operation-label.hovered .palette-icon,
+.operation-label.selected .palette-icon {
+  color: var(--accent);
+}
+
+.operation-label.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  font-weight: 600;
+}
+
+.operation-label-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Flow nodes */
+
+.stage-node {
+  background: var(--panel-raised);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+.stage-node.initial {
+  border-color: var(--accent);
+}
+
+.stage-node.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.stage-node.palette-drop-stage {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent);
+}
+
+.stage-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 42px;
+  padding: 0 10px;
+  background: var(--panel);
+}
+
+/* Only editable canvases allow moving stage cards. Read-only views keep the
+   default cursor so the header does not suggest a drag that will pan instead. */
+.react-flow__node.draggable .stage-header {
+  cursor: grab;
+}
+
+.react-flow__node.draggable.dragging .stage-header {
+  cursor: grabbing;
+}
+
+.pill {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+
+.row-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.row-detail {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.marker-node {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 74px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.marker-start {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.marker-end {
+  border-color: var(--muted);
+  color: var(--muted);
+}
+
+.marker-disconnected {
+  border-style: dashed;
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.marker-draggable {
+  cursor: grab;
+}
+
+.react-flow__node.dragging .marker-draggable {
+  cursor: grabbing;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+}
+
+.react-flow__handle {
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border: 1px solid var(--panel-raised);
+}
+
+/* 只读视图保留手柄供连线定位，但不显示也不能交互。 */
+.react-flow__handle.handle-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.react-flow__edge-text {
+  font-size: 10px;
+}
+
+.react-flow__edge-textbg {
+  fill: var(--panel);
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+/* Canvas overlays */
+
+.canvas-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  pointer-events: none;
+  color: var(--muted);
+}
+
+.canvas-empty button {
+  pointer-events: auto;
+}
+
+.canvas-hint {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--warning);
+  color: var(--warning);
+  background: var(--panel);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.canvas-mode-hint {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 8px;
+  pointer-events: none;
+}
+
+/* Stage card */
+
+.stage-node.contains-selection {
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 0 0 3px var(--accent-soft);
+}
+
+.stage-node.readonly {
+  cursor: default;
+}
+
+.stage-grip {
+  color: var(--muted);
+  font-size: 12px;
+  cursor: grab;
+  user-select: none;
+}
+
+.react-flow__node.dragging .stage-grip {
+  cursor: grabbing;
+}
+
+.react-flow__node.dragging .stage-node {
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.2);
+}
+
+.issue-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: #fff;
+}
+
+.issue-count.error {
+  background: var(--danger);
+}
+
+.issue-count.warning {
+  background: var(--warning);
+}
+
+.template-mark {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 500;
+  vertical-align: 1px;
+}
+
+.react-flow__edge.edge-selected .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.react-flow__edge.edge-selected .react-flow__edge-text {
+  fill: var(--accent);
+  font-weight: 600;
+}
+
+.react-flow__edge.edge-selected .react-flow__edge-textbg {
+  fill: var(--accent-soft);
+}

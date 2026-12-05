@@ -1,0 +1,28 @@
+/* The one narrow-screen breakpoint.
+   Both halves of `max-width: 900px` used to sit at opposite ends of the stylesheet; they are
+   kept together here and this file is imported last so they still win over the base rules.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+@media (max-width: 900px) {
+  .main {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: auto;
+    max-height: 45vh;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 900px) {
+  .canvas-wrap {
+    min-height: 50vh;
+  }
+
+  .publish-reason {
+    max-width: none;
+  }
+}

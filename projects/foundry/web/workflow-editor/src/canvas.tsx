@@ -262,7 +262,7 @@ function StageNodeView({ data, selected }: NodeProps<StageNode>) {
             ⠿
           </span>
         )}
-        <span className="stage-key">{data.name}</span>
+        <span className="key-name">{data.name}</span>
         {data.isInitial && <span className="pill">初始</span>}
       </header>
       <Handle

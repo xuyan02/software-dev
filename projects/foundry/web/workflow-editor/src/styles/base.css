@@ -1,0 +1,161 @@
+/* Design tokens, elements and shared controls.
+   Colour variables (light and dark), the element defaults, buttons/inputs and the one
+   label style that the stage cards and the inspector both use on purpose.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+:root {
+  color-scheme: light dark;
+  --fg: #1b1f23;
+  --muted: #57606a;
+  --bg: #ffffff;
+  --panel: #f6f8fa;
+  --panel-raised: #ffffff;
+  --line: #d0d7de;
+  --accent: #0969da;
+  --accent-soft: rgba(9, 105, 218, 0.09);
+  --danger: #cf222e;
+  --warning: #9a6700;
+  --ok: #1a7f37;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6edf3;
+    --muted: #8b949e;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-raised: #1c2128;
+    --line: #30363d;
+    --accent: #4493f8;
+    --accent-soft: rgba(68, 147, 248, 0.13);
+    --danger: #f85149;
+    --warning: #d29922;
+    --ok: #3fb950;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font:
+    14px/1.5 ui-sans-serif,
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+button,
+.button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+
+button,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+
+button.secondary,
+.button.secondary {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--line);
+}
+
+button.danger {
+  background: transparent;
+  color: var(--danger);
+  border: 1px solid var(--danger);
+}
+
+button.icon {
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  font-size: 13px;
+}
+
+button.link {
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  border: 0;
+  font-size: 13px;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+select,
+input,
+textarea {
+  color: var(--fg);
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 7px;
+  min-width: 0;
+}
+
+/* The name of a workflow object, wherever it is shown as a heading: a stage card on the canvas and
+   the role header in the inspector. It lives here rather than in `canvas.css` because sharing it is
+   a decision, not a leak — a stage card and a role header are the same kind of label, and changing
+   one should change both. */
+.key-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.full-screen {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--muted);
+}
+
+/* Interaction design additions */
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

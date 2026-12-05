@@ -2232,7 +2232,7 @@ function RoleInspector({
   return (
     <section className="inspector-section">
       <h3>角色</h3>
-      <p className="stage-key" data-field="role-name">
+      <p className="key-name" data-field="role-name">
         {role.name}
       </p>
       <p className="hint">

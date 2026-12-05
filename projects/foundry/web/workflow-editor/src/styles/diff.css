@@ -1,0 +1,82 @@
+/* Diff panel.
+   The change list and its grouping by kind.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+.diff-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diff-list button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  border-radius: 6px;
+  padding: 5px 7px;
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.diff-list button:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
+
+.diff-added button {
+  border-left-color: var(--ok);
+}
+
+.diff-removed button {
+  border-left-color: var(--danger);
+}
+
+.diff-changed button {
+  border-left-color: var(--warning);
+}
+
+.diff-kind {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.diff-added .diff-kind {
+  color: var(--ok);
+}
+
+.diff-removed .diff-kind {
+  color: var(--danger);
+}
+
+.diff-changed .diff-kind {
+  color: var(--warning);
+}
+
+.diff-scope {
+  color: var(--muted);
+  margin-right: 6px;
+}
+
+/* Diff groups */
+
+.diff-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.diff-group h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}

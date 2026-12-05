@@ -1,0 +1,414 @@
+/* Sidebar panels: fields, roles, variables, title editor, document mode.
+   The inspector sidebar and the shared form controls it is built from.
+   The editor is one page and every rule here reaches every surface, so cascade order is
+   global; `styles.css` fixes the order and each file keeps its own rules. */
+
+.sidebar {
+  width: 380px;
+  flex: none;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sidebar-empty {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 4px 2px;
+}
+
+.panel,
+.inspector-section {
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.panel h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.inspector-section h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.field,
+.field-label {
+  display: block;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.field input,
+.field select,
+.field textarea {
+  display: block;
+  width: 100%;
+  margin-top: 3px;
+  color: var(--fg);
+}
+
+.field-label {
+  margin-bottom: 4px;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  margin: 4px 0;
+}
+
+.role-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.role-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+button.role {
+  width: 100%;
+  justify-content: space-between;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid transparent;
+}
+
+button.role:hover {
+  background: var(--bg);
+  border-color: var(--line);
+}
+
+button.role.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.role-add {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.role-add input {
+  flex: 1;
+  min-width: 60px;
+}
+
+.row-actions,
+.action-add,
+.title-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.script-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.var-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.var-row > .field {
+  flex: 1;
+  margin: 0;
+}
+
+.var-row > select {
+  width: 96px;
+  flex: none;
+}
+
+.var-row > input,
+.var-row > .checkbox {
+  flex: 1;
+  min-width: 60px;
+}
+
+.var-row > input.var-initial {
+  flex: none;
+  width: 84px;
+  min-width: 0;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.title-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.title-segment {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.title-segment input {
+  min-width: 0;
+  flex: 1;
+}
+
+.title-segment input[type='number'] {
+  flex: none;
+  width: 64px;
+}
+
+.title-preview,
+.code-block {
+  margin: 4px 0 0;
+  padding: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.code-block {
+  max-height: 160px;
+  overflow: auto;
+}
+
+/* Inspector document mode */
+
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.crumb-sep {
+  color: var(--muted);
+}
+
+.crumb-leaf {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.doc-field {
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+.doc-label {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.doc-list {
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.doc-var {
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.doc-var dt {
+  font-size: 12px;
+}
+
+.doc-var dd {
+  margin: 1px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.doc-key {
+  margin-left: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.chip-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chip {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  background: var(--bg);
+}
+
+.invalid-roles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0;
+}
+
+.invalid-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border: 1px solid var(--danger);
+  border-radius: 999px;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.reference-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+}
+
+.stage-nav-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stage-nav-item {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid transparent;
+  font-size: 12px;
+  text-align: left;
+  padding: 5px 7px;
+}
+
+.stage-nav-item:hover {
+  background: var(--bg);
+  border-color: var(--line);
+}
+
+.stage-nav-item .hint {
+  white-space: nowrap;
+}
+
+.selection-list {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.selection-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  padding: 4px 7px;
+  text-align: left;
+}
+
+/* Script helper tokens */
+
+.script-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.token {
+  padding: 0 5px;
+  background: var(--bg);
+  color: var(--accent);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+}
+
+/* Full-confirmation template */
+
+.template-block {
+  margin-top: 10px;
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+}
+
+.template-form {
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.template-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 8px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.template-links {
+  display: flex;
+  gap: 12px;
+}
