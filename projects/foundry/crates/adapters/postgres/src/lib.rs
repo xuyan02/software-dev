@@ -305,7 +305,7 @@ fn map_write_error(error: sqlx::Error) -> RepoError {
         // parent and the dependencies up before it writes, so on that path only a task
         // deleted between the read and the insert still lands here - the keys mean "not a
         // task of this project", which is `Invalid`.
-        if database.code().as_deref() == Some("23503") {
+        if database.is_foreign_key_violation() {
             return match database.constraint() {
                 Some("tasks_parent_same_project") => {
                     RepoError::Invalid("the parent task belongs to another project".to_owned())

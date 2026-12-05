@@ -264,6 +264,7 @@ mod tests {
         .unwrap();
         assert_eq!(both.len(), 1);
     }
+
     /// `code_comments` and `file_quality_scores` cascade from the project in Postgres
     /// (`0088_code_comments.sql`, `0089_file_quality_scores.sql`), and
     /// `code_comment_replies` cascades from the comment. The memory delete left all three

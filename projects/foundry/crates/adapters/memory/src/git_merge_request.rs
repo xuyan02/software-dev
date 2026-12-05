@@ -601,7 +601,7 @@ mod tests {
     /// with the same comment id is a `Duplicate` there.
     #[tokio::test]
     async fn insert_thread_rejects_a_duplicate_comment_id() {
-        let (store, request, first_thread) = store_with_thread().await;
+        let (store, request, _first_thread) = store_with_thread().await;
         let second_thread = draft_thread(&request);
         let mut second_comment = draft_comment(&second_thread);
         let stored = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
@@ -625,8 +625,6 @@ mod tests {
             .is_none(),
             "the refused thread is not stored either"
         );
-
-        assert!(!first_thread.id.is_nil());
     }
 
     /// `git_review_comments.id` is the primary key in Postgres; a second `add_comment` with an

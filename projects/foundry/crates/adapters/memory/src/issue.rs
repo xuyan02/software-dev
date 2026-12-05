@@ -393,6 +393,7 @@ mod tests {
         .unwrap();
         assert!(past_end.is_empty());
     }
+
     /// `issues.id` is the primary key in Postgres, where the second insert is a unique
     /// violation and `map_write_error` answers `Duplicate`. The memory adapter answered
     /// `Backend` - a 500 for the request the other adapter rejects as a conflict.
