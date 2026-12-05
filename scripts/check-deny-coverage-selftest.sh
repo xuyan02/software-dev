@@ -253,10 +253,27 @@ run_case() {
   expect "$label" "$out" "$rc" "$want_rc" "$want_text"
 }
 
+# One case with the workspace given as a relative path: the check `cd`s into it and then still
+# reads the root `Cargo.toml` for the renames it applies, so a relative path has to be made
+# absolute once instead of being resolved a second time against itself. The cases above pass an
+# absolute path and pin the reader; this one pins the entry point that takes the directory.
+run_case_relative() {
+  local label="$1" want_rc="$2" want_text="$3"
+  local dir out rc=0
+  dir="$tmp/$label"
+  cp -R "$tmp/base" "$dir"
+  reset_deny
+  write_deny_toml "$dir/deny.toml"
+  out="$(cd "$tmp" && "$CHECK" "$label" 2>&1)" || rc=$?
+  expect "$label" "$out" "$rc" "$want_rc" "$want_text"
+}
+
 fixture "$tmp/base"
 status=0
 
 run_case deny covered "" "" 0 \
+  "every layer names every workspace member it cannot see" || status=1
+run_case_relative covered-relative 0 \
   "every layer names every workspace member it cannot see" || status=1
 run_case deny inherit-denies-ws inherit ws 1 \
   "layer inherit denies ws, which it depends on" || status=1

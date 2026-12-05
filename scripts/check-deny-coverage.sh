@@ -39,6 +39,12 @@ if [[ ! -d "$ROOT" ]]; then
   echo "error: $ROOT is not a directory" >&2
   exit 1
 fi
+# Absolute before the `cd`: the root `Cargo.toml` is read again below (for the renames the root
+# applies), and `$ROOT/Cargo.toml` after the `cd` would resolve a relative `$ROOT` against
+# `$ROOT` itself - `check-deny-coverage.sh repo` would read `repo/repo/Cargo.toml`. The missing
+# file only reaches stderr from inside a process substitution, so the renames would be empty and
+# every edge written as an inherited alias silently dropped.
+ROOT="$(cd "$ROOT" && pwd)"
 cd "$ROOT"
 
 members="$(
