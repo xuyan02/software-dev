@@ -110,6 +110,9 @@ is_member() {
 #   [ dependencies ]                   spaces around the keys are ignored, as TOML allows
 #   "name" = ... / 'name' = ...        a quoted key names the same dependency
 #   alias = { package = "name", ... }  the edge goes to `name`, not to the local alias
+#   alias = {                          the same inline table may be spread over lines: the
+#       package = "name", ...          continuation lines belong to `alias` and are not
+#   }                                  dependency names of their own
 #   [dependencies.alias] + package = "name"     the same rename, written as a table
 #
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
@@ -208,6 +211,46 @@ dep_reader_awk="$(cat <<'AWK'
       }
       pending = ""
     }
+    # Prints one dependency read from a `key = ...` line of a dependency table, in the shape the
+    # mode asks for: the name as declared (`declared_dep_names`), or the root's alias/package
+    # pair when the line renames one (`workspace_renames`).
+    function emit_row(key, name) {
+      if (mode == "renames") {
+        if (in_workspace && name != key) print key "\t" name
+        return
+      }
+      print name
+    }
+    # The number of `{` / `[` a line opens minus the ones it closes, outside quotes. A value
+    # that ends the line still open continues on the following lines.
+    function bracket_delta(line,   i, c, quote, open) {
+      open = 0
+      quote = ""
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (quote != "") {
+          if (c == quote) quote = ""
+          continue
+        }
+        if (c == "\"" || c == sq) {
+          quote = c
+          continue
+        }
+        if (c == "{" || c == "[") open++
+        else if (c == "}" || c == "]") open--
+      }
+      return open
+    }
+    # A dependency whose inline table is still open (`alias = {`, the `}` on a later line) is
+    # held in `row_key`/`row_pkg` instead of printed at its first line: the continuation lines
+    # belong to it, and a `package = "..."` among them still names the edge. Read as rows of
+    # their own they would invent dependencies called `package`, `path`, `version`, ...
+    function flush_row() {
+      if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key))
+      row_key = ""
+      row_pkg = ""
+      row_open = 0
+    }
     # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "".
     function deps_key(line,   s, c, quote, i, key, closed) {
       s = line
@@ -257,6 +300,9 @@ dep_reader_awk="$(cat <<'AWK'
       return ""
     }
     /^[[:space:]]*\[/ {
+      # Both deferrals are resolved before the table they belong to is left: `flush_row` still
+      # needs `in_workspace` of that table, `flush_pending` the mode.
+      flush_row()
       flush_pending()
       in_deps = 0
       in_workspace = 0
@@ -284,28 +330,46 @@ dep_reader_awk="$(cat <<'AWK'
     }
     in_deps {
       line = uncomment($0)
+      # A continuation line of an inline table that is still open is not a dependency row: the
+      # only thing it can still say about the edge is `package = "..."`.
+      if (row_open > 0) {
+        if (row_pkg == "") {
+          pkg = package_name(line)
+          if (pkg != "") row_pkg = pkg
+        }
+        row_open += bracket_delta(line)
+        if (row_open <= 0) flush_row()
+        next
+      }
       key = deps_key(line)
       if (key == "") next
       # A dependency may itself be named `package`; only a `package = ...` key renames one.
       pkg = (key == "package" ? "" : package_name(line))
-      name = (pkg != "" ? pkg : key)
-      if (mode == "renames") {
-        if (in_workspace && name != key) print key "\t" name
-        next
-      }
-      print name
+      row_key = key
+      row_pkg = pkg
+      row_open = bracket_delta(line)
+      if (row_open > 0) next
+      emit_row(key, (pkg != "" ? pkg : key))
+      row_key = ""
+      row_pkg = ""
       next
     }
     pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
       pkg = package_name(uncomment($0))
       if (pkg != "") pending = pkg
     }
-    END { flush_pending() }
+    END {
+      flush_row()
+      flush_pending()
+    }
 AWK
 )"
 
 # The dependency names `manifest` declares, external ones included, with the rename the workspace
-# root applies already applied; `reachable` keeps the ones that are members.
+# root applies already applied; `reachable` keeps the ones that are members. The root's map is
+# applied to every name, including one the member overrides with its own `path = ...` instead of
+# inheriting it: the resulting wrong name is not silent, the check reports it as `denies ..., which
+# it depends on`, so the cheaper rule is kept and this is the known trade-off.
 declared_dep_names() {
   local manifest="$1" name
   [[ -n "$manifest" ]] || return 0

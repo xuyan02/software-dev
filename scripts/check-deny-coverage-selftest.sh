@@ -31,17 +31,18 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # The fixture is a chain, one manifest shape per link: `inherit` -> `ws` -> `ren` -> `tab` ->
-# `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build`. A link the parser loses
-# breaks the chain (the members after it stop being reachable), so the covered case and that
-# link's own case fail. The first link is a rename the root applies in `[workspace.dependencies]`,
-# which the member's own manifest cannot show: `inherit` writes `inherited.workspace = true` and
-# the edge goes to `ws`. The chain says that a shape broke, not which one, and only a `deny` case
-# reaches the `denies` branch: the covered case runs the chain's default lists, which never pair a
-# reachable member with a denied one, so a lost edge there fails as `has no entry` and never proves
-# that a read edge is compared. Each link therefore carries its own case below.
+# `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build` -> `spread` ->
+# `spreadtail`. A link the parser loses breaks the chain (the members after it stop being
+# reachable), so the covered case and that link's own case fail. The first link is a rename the
+# root applies in `[workspace.dependencies]`, which the member's own manifest cannot show:
+# `inherit` writes `inherited.workspace = true` and the edge goes to `ws`. The chain says that a
+# shape broke, not which one, and only a `deny` case reaches the `denies` branch: the covered case
+# runs the chain's default lists, which never pair a reachable member with a denied one, so a lost
+# edge there fails as `has no entry` and never proves that a read edge is compared. Each link
+# therefore carries its own case below.
 fixture() {
   local dir="$1"
-  mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build}
+  mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build,spread,spreadtail}
   # The shapes are the point, not these tables: the members inherit `version` and their shared
   # dependencies, so the way those tables are written is one Cargo accepts. The fixture as a
   # whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
@@ -61,6 +62,8 @@ members = [
     "table",
     "builddep",
     "build",
+    "spread",
+    "spreadtail",
 ]
 
 [workspace.package]
@@ -78,6 +81,12 @@ triple = { path = "triple" }
 table = { path = "table" }
 builddep = { path = "builddep" }
 build = { path = "build" }
+# A rename the root applies, written as an inline table over several lines: `spread` names the
+# alias `rootmulti`, the edge goes to `spreadtail`.
+rootmulti = {
+    package = "spreadtail",
+    path = "spreadtail",
+}
 EOF
   # A rename the root applies: the member's manifest only names the alias it inherits.
   cat >"$dir/inherit/Cargo.toml" <<'EOF'
@@ -161,9 +170,31 @@ version.workspace = true
 [build-dependencies.build]
 path = "../build"
 EOF
+  # A rename written as an inline table over several lines: the continuation lines belong to the
+  # dependency, they are not dependency names (`package`, `path`) of their own.
   cat >"$dir/build/Cargo.toml" <<'EOF'
 [package]
 name = "build"
+version.workspace = true
+
+[dependencies]
+spread_alias = {
+    package = "spread",
+    path = "../spread",
+}
+EOF
+  # A rename inherited from the root, where the root wrote it over several lines.
+  cat >"$dir/spread/Cargo.toml" <<'EOF'
+[package]
+name = "spread"
+version.workspace = true
+
+[dependencies]
+rootmulti.workspace = true
+EOF
+  cat >"$dir/spreadtail/Cargo.toml" <<'EOF'
+[package]
+name = "spreadtail"
 version.workspace = true
 EOF
 }
@@ -172,7 +203,7 @@ EOF
 # nothing before it, so each layer denies exactly the members earlier in the chain; the check
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
-order=(inherit ws ren tab plain target triple table builddep build)
+order=(inherit ws ren tab plain target triple table builddep build spread spreadtail)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -293,6 +324,10 @@ run_case deny table-denies-builddep table builddep 1 \
   "layer table denies builddep, which it depends on" || status=1
 run_case deny builddep-denies-build builddep build 1 \
   "layer builddep denies build, which it depends on" || status=1
+run_case deny build-denies-spread build spread 1 \
+  "layer build denies spread, which it depends on" || status=1
+run_case deny spread-denies-spreadtail spread spreadtail 1 \
+  "layer spread denies spreadtail, which it depends on" || status=1
 run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 
