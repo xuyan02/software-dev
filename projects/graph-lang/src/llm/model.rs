@@ -4,9 +4,6 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::time::Duration;
 
-/// Tool rounds one LLM node may run before it must produce a final answer.
-pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 16;
-
 #[derive(Debug, Clone, Default)]
 pub struct LlmParams {
     pub temperature: Option<f32>,
@@ -14,7 +11,8 @@ pub struct LlmParams {
     /// Per-request deadline. The gateway's own timeout is client-wide; this
     /// lets one node ask for a shorter or longer budget.
     pub timeout: Option<Duration>,
-    /// Overrides [`DEFAULT_MAX_TOOL_ROUNDS`] for one node.
+    /// Caps the tool rounds one node may run before it must answer. `None`
+    /// runs until the model produces a final answer.
     pub max_tool_rounds: Option<usize>,
 }
 
