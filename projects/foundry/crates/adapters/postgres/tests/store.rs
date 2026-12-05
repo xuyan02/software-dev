@@ -797,7 +797,7 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
     AccountRepository::insert(&store, &author, &[])
         .await
         .unwrap();
-    let project = Project::new(
+    let mut project = Project::new(
         format!("Comments project {}", suffix()),
         None,
         "git@example.com:test/repo.git",
@@ -825,7 +825,6 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
             "dependencies": [],
         }),
     );
-    let mut project = project;
     project.root_task_id = Some(root.id);
     ProjectRepository::insert_with_root(&store, &project, &root, &[root_event])
         .await
