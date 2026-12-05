@@ -165,7 +165,7 @@ dep_reader_awk="$(cat <<'AWK'
       return out
     }
     # Split a table header into key segments on `.` outside quotes, so a quoted target scope
-    # keeps its dots. The segments land in SEG; the count is returned.
+    # keeps its dots. The segments land in seg; the count is returned.
     function keypath(header,   i, c, quote, cur, n) {
       n = 1
       cur = ""
@@ -183,13 +183,13 @@ dep_reader_awk="$(cat <<'AWK'
           continue
         }
         if (c == ".") {
-          SEG[n++] = unquote(cur)
+          seg[n++] = unquote(cur)
           cur = ""
           continue
         }
         cur = cur c
       }
-      SEG[n] = unquote(cur)
+      seg[n] = unquote(cur)
       return n
     }
     # A table-form dependency name is held in `pending` instead of printed as soon as the
@@ -265,16 +265,16 @@ dep_reader_awk="$(cat <<'AWK'
       sub(/\]+[[:space:]]*$/, "", header)
       count = keypath(header)
       for (i = 1; i <= count; i++) {
-        if (SEG[i] != "dependencies" && SEG[i] != "dev-dependencies" && SEG[i] != "build-dependencies") continue
+        if (seg[i] != "dependencies" && seg[i] != "dev-dependencies" && seg[i] != "build-dependencies") continue
         # The root's own `[workspace.dependencies]` is where a member's `name.workspace =
         # true` line gets its package: that table is read for renames only.
-        in_workspace = (i == 2 && SEG[1] == "workspace")
+        in_workspace = (i == 2 && seg[1] == "workspace")
         if (i == count) {
           in_deps = 1
         } else {
           # Not printed here: the lines of the table follow, and a `package = ...` in them
           # may still rename this alias, so the name is only flushed at the end of the table.
-          pending = SEG[i + 1]
+          pending = seg[i + 1]
           pending_alias = pending
           pending_workspace = in_workspace
         }
@@ -311,23 +311,24 @@ declared_dep_names() {
   [[ -n "$manifest" ]] || return 0
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    printf '%s\n' "${workspace_rename["$name"]:-$name}"
+    printf '%s\n' "${workspace_rename_of["$name"]:-$name}"
   done < <(awk -v sq="'" "$dep_reader_awk" "$manifest")
 }
 
-# The renames the workspace root applies, as `alias<TAB>package`, read from the same `Cargo.toml`
-# the members were listed in. A member that depends on such an alias depends on the package.
+# Prints the renames the workspace root applies, as `alias<TAB>package` pairs, read from the same
+# `Cargo.toml` the members were listed in. The pairs fill `workspace_rename_of`; a member that
+# depends on such an alias depends on the package.
 workspace_renames() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
   awk -v sq="'" -v mode=renames "$dep_reader_awk" "$manifest"
 }
 
-# `alias` -> `package`, read once from the root `[workspace.dependencies]`; a name that is not in
-# the table passes through unchanged.
-declare -A workspace_rename=()
+# The `alias` -> `package` map, filled once from the root `[workspace.dependencies]` by
+# `workspace_renames`; a name that is not in the map passes through unchanged.
+declare -A workspace_rename_of=()
 while IFS=$'\t' read -r alias pkg; do
-  [[ -n "$alias" ]] && workspace_rename["$alias"]="$pkg"
+  [[ -n "$alias" ]] && workspace_rename_of["$alias"]="$pkg"
 done < <(workspace_renames "$ROOT/Cargo.toml")
 
 # Transitive closure of workspace-internal dependencies: the members this package can reach,
