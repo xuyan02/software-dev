@@ -21,12 +21,23 @@
 # "Can reach" is the transitive closure of the workspace-internal `dependencies`,
 # `dev-dependencies` and `build-dependencies` of each member, read from the manifests - which
 # is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
+# Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
+# `[dependencies.<name>]` table, ...) and `internal_deps` reads all of them; missing one would
+# not fail this check, it would silently remove the edge from the closure, so the shapes are
+# pinned by `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
 # generated project starts out denied where the others are.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The workspace to check is the repository root, or the directory named on the command line.
+# The self-test (`scripts/check-deny-coverage-selftest.sh`) uses the latter to point the check
+# at a fixture workspace; nothing else passes an argument.
+ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [[ ! -d "$ROOT" ]]; then
+  echo "error: $ROOT is not a directory" >&2
+  exit 1
+fi
 cd "$ROOT"
 
 members="$(
@@ -71,18 +82,68 @@ is_member() {
 }
 
 # Workspace-internal dependencies of one member: the dependency names it declares, kept only
-# where they name another member. `.workspace = true`, `{ workspace = true }` and
-# `{ path = ... }` all start the line with the dependency name.
+# where they name another member. Cargo writes the same edge in more than one shape, and an
+# edge this function cannot read is an edge the closure below silently loses - the layer lists
+# then stay green while a reversed edge passes unreported:
+#
+#   [dependencies]                     name.workspace = true / name = { path = ... }
+#   [dev-dependencies] / [build-dependencies]   the same, other kinds
+#   [target.'cfg(unix)'.dependencies]  the same table, scoped to a target
+#   [target.x86_64-unknown-linux-gnu.dependencies]
+#   [dependencies.<name>]              the dependency as a table of its own
+#   [dev-dependencies.<name>] / [build-dependencies.<name>]   the same, other kinds
+#
+# So the header is split on `.` after its quotes are dropped (the target scopes are quoted
+# keys), and a segment named `dependencies` / `dev-dependencies` / `build-dependencies` starts
+# a dependency table: as the last segment the table holds `name = ...` lines, with segments
+# after it the segment itself is the dependency name.
 internal_deps() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
-  awk '
-    /^\[/ {
-      in_deps = ($0 ~ /^\[(build-|dev-)?dependencies\]$/)
+  awk -v sq="'" '
+    # A trailing # starts a comment in a table header, unless it is inside a quoted key such
+    # as the target scope, so the quotes are tracked.
+    function uncomment(line,   i, c, quote, out) {
+      out = ""
+      quote = ""
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (quote != "") {
+          if (c == quote) quote = ""
+          out = out c
+          continue
+        }
+        if (c == "\"" || c == sq) {
+          quote = c
+          out = out c
+          continue
+        }
+        if (c == "#") break
+        out = out c
+      }
+      return out
+    }
+    /^[[:space:]]*\[/ {
+      header = uncomment($0)
+      sub(/^[[:space:]]*\[/, "", header)
+      sub(/\][[:space:]]*$/, "", header)
+      gsub(/"/, "", header)
+      gsub(sq, "", header)
+      count = split(header, segment, "\\.")
+      in_deps = 0
+      for (i = 1; i <= count; i++) {
+        if (segment[i] != "dependencies" && segment[i] != "dev-dependencies" && segment[i] != "build-dependencies") continue
+        if (i == count) {
+          in_deps = 1
+        } else {
+          print segment[i + 1]
+        }
+        break
+      }
       next
     }
-    in_deps && /^[A-Za-z0-9_-]+[[:space:]]*(\.|=)/ {
-      match($0, /^[A-Za-z0-9_-]+/)
+    in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*(\.|=)/ {
+      match($0, /[A-Za-z0-9_-]+/)
       print substr($0, RSTART, RLENGTH)
     }
   ' "$manifest"

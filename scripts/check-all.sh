@@ -23,7 +23,11 @@ cargo test --workspace
 # deny.toml (licenses, advisories, dependency directions) is policy, not
 # documentation: it only holds if a gate reads it. `cargo deny check` cannot see
 # a member the file never mentions, so the coverage of the layer lists is
-# checked separately.
+# checked separately. The manifest shapes that check reads (target-specific
+# tables, table-form dependencies) are pinned by its self-test first, so a
+# parse hole fails here instead of leaving the lists green; the self-test needs
+# `bash` and `awk` only.
+scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
 cargo deny check
 
