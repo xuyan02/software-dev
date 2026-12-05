@@ -11,8 +11,8 @@
 use crate::RepoError;
 use async_trait::async_trait;
 use foundry_domain::{
-    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitReviewAnchor,
-    GitReviewCommentDAO, GitReviewThreadDAO,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+    GitMergeRequestRevisionDAO, GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -162,6 +162,42 @@ pub trait GitMergeRequestRepository: Send + Sync {
         project_id: Uuid,
         merge_request_id: Uuid,
     ) -> Result<Option<GitMergeRequestDiffDAO>, RepoError>;
+
+    /// Append the next revision for a merge request.
+    async fn append_revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        base_commit: &str,
+        head_commit: &str,
+        patch: &str,
+        now: OffsetDateTime,
+    ) -> Result<GitMergeRequestRevisionDAO, RepoError>;
+
+    async fn list_revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, RepoError>;
+
+    async fn revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, RepoError>;
+
+    /// Fill the patch of the revision whose head matches, if one exists.
+    async fn set_revision_patch(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        head_commit: &str,
+        patch: &str,
+    ) -> Result<bool, RepoError>;
+
+    /// Drop the merge request's revision history after it is merged.
+    async fn clear_revision_history(&self, project_id: Uuid, id: Uuid) -> Result<(), RepoError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

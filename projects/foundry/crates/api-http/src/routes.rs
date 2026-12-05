@@ -3365,11 +3365,18 @@ pub async fn tasks_index(
         Ok(session) => session,
         Err(response) => return response,
     };
-    let filter = match query.into_filter() {
+    let selected = match query.state.as_deref() {
+        None => "unfinished".to_string(),
+        Some(value) if value.is_empty() || value == "all" => String::new(),
+        Some(value) => value.to_string(),
+    };
+    let mut filter = match query.into_filter() {
         Ok(filter) => filter,
         Err(message) => return auth::web_error(ServiceError::Validation(message)),
     };
-    let selected_state = filter.state;
+    if selected == "unfinished" {
+        filter.unfinished = true;
+    }
     let tasks = match state
         .tasks
         .list(session.project.id, filter, web_task_viewer(&session))
@@ -3378,12 +3385,7 @@ pub async fn tasks_index(
         Ok(tasks) => tasks,
         Err(error) => return auth::web_error(error),
     };
-    Html(foundry_web::tasks_page(
-        &session.context,
-        &tasks,
-        selected_state,
-    ))
-    .into_response()
+    Html(foundry_web::tasks_page(&session.context, &tasks, &selected)).into_response()
 }
 
 pub async fn task_page(
@@ -4774,6 +4776,21 @@ pub async fn get_git_merge_request(
     ))
 }
 
+pub async fn list_git_merge_request_revisions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, merge_request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<foundry_domain::GitMergeRequestRevisionDAO>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    let _ = state.projects.detail(session.actor(), project_id).await?;
+    Ok(Json(
+        state
+            .git_merge_requests
+            .revisions(project_id, merge_request_id)
+            .await?,
+    ))
+}
+
 pub async fn list_git_review_threads(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4999,10 +5016,19 @@ pub async fn git_merge_request_page(
         Ok(detail) => detail,
         Err(error) => return auth::web_error(error),
     };
+    let revisions = match state
+        .git_merge_requests
+        .revisions(project.id, merge_request_id)
+        .await
+    {
+        Ok(revisions) => revisions,
+        Err(error) => return auth::web_error(error),
+    };
     Html(foundry_web::git_merge_request_page(
         &session.context,
         &project,
         &detail,
+        &revisions,
         None,
     ))
     .into_response()

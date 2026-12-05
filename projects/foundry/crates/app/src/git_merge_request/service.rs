@@ -172,6 +172,18 @@ impl GitMergeRequestService {
         self.repository
             .outdate_threads(project_id, id, &head_commit)
             .await?;
+        if updated.head_commit != updated.base_commit {
+            self.repository
+                .append_revision(
+                    project_id,
+                    id,
+                    &updated.base_commit,
+                    &updated.head_commit,
+                    "",
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+        }
         self.get(project_id, id).await
     }
 
@@ -272,6 +284,11 @@ impl GitMergeRequestService {
             return Err(ServiceError::Validation(
                 "merge request was already merged".to_string(),
             ));
+        }
+        // The revision history exists for review; once merged it has no reader
+        // and no retention path.
+        if let Err(error) = self.repository.clear_revision_history(project_id, id).await {
+            tracing::warn!(merge_request_id = %id, %error, "cannot clear revision history after merge");
         }
         self.get(project_id, id).await
     }
@@ -441,7 +458,20 @@ impl GitMergeRequestService {
         // Replaces the diff of the previous head: the table holds the review object, and
         // every reader (`latest_diff`, `detail`) asks for the current one.
         self.repository.save_diff(&diff).await?;
+        self.repository
+            .set_revision_patch(project_id, id, &diff.head_commit, &diff.patch)
+            .await?;
         Ok(diff)
+    }
+
+    /// Every recorded head of this merge request, oldest first.
+    pub async fn revisions(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<foundry_domain::GitMergeRequestRevisionDAO>, ServiceError> {
+        self.get(project_id, id).await?;
+        Ok(self.repository.list_revisions(project_id, id).await?)
     }
 
     pub async fn threads(

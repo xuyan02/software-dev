@@ -7,7 +7,8 @@
 #
 # Plan:
 #   - selects the comments and Issues for this round, creates one development
-#     task, links the Issues and enters waiting.
+#     task, links the Issues and sends `done`;
+#   - the operation enters waiting when a child was created, otherwise idle.
 #
 # Waiting:
 #   - waits until every development child has settled.
@@ -41,28 +42,16 @@ workflow development_iteration {
   stage plan {
     active planner
 
-    operation planned
-      "开发任务已创建"
-      "已选取本轮要处理的评论和 Issue，创建了一个开发任务。"
+    operation done
+      "本轮规划完成"
+      "已创建开发任务，或确认本轮没有可做的工作。"
       by planner
     {
-      enter("waiting")
-    }
-
-    operation nothing
-      "没有可开发的议题"
-      "开发池与主分支评论中没有本轮可以立即开始的工作。"
-      by planner
-    {
-      enter("idle")
-    }
-
-    operation failed
-      "分派失败"
-      "读取开发池、评论或创建开发任务失败，本轮不继续。"
-      by planner
-    {
-      enter("idle")
+      if count_children("code_develop") > 0 then
+        enter("waiting")
+      else
+        enter("idle")
+      end
     }
   }
 

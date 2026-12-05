@@ -154,6 +154,7 @@ impl TaskRepository for PostgresStore {
                  from tasks t \
                  where t.project_id = $1 \
                    and ($2::text is null or t.state = $2) \
+                   and (not $11::boolean or t.state in ('pending', 'in_progress')) \
                    and ($3::uuid is null or t.parent_id = $3) \
                    and ($4::text is null or strpos(lower(t.title), lower($4)) > 0) \
                    and ($5::text is null or t.stage = $5) \
@@ -186,6 +187,7 @@ impl TaskRepository for PostgresStore {
         .bind(dispatch_state)
         .bind(filter.workflow.as_ref().map(foundry_domain::WorkflowId::as_str))
         .bind(filter.limit.unwrap_or(100))
+        .bind(filter.unfinished)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;

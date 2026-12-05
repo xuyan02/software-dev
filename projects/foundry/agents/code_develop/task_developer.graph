@@ -38,9 +38,43 @@ def llm foundry.agent.code.developer {
   }
 }
 
+def fn foundry.agent.code.publish {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  local mr = tool("git_merge_request", { action = "get_for_task" })
+  local base = mr.base_commit
+  local head = mr.head_commit
+  if head == nil or base == nil or head == base then
+    error("MR head did not advance; nothing to publish")
+  end
+  local diff = tool("shell", {
+    command = string.format(
+      "cd /home/project && git fetch origin --prune >/dev/null 2>&1; git diff %s %s --",
+      base, head
+    )
+  })
+  local patch = diff.stdout or ""
+  if patch == "" then
+    error("MR diff is empty; nothing to publish")
+  end
+  tool("git_merge_request", {
+    action = "set_diff",
+    merge_request_id = mr.id,
+    base_commit = base,
+    head_commit = head,
+    body = patch
+  })
+  tool("task_operation", { task_id = ctx.state.task_id, operation = "develop:completed" })
+  return input
+  """
+}
+
 node foundry.agent.code.prepare prepare
 node foundry.agent.code.developer agent
+node foundry.agent.code.publish publish
 entry prepare
 exit foundry.agent.result
 edge prepare -> agent
-edge agent -> exit
+edge agent -> publish
+edge publish -> exit

@@ -4,8 +4,9 @@ use crate::InMemoryStore;
 use async_trait::async_trait;
 use foundry_app::{GitMergeRequestRepository, RepoError};
 use foundry_domain::{
-    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
-    GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+    GitMergeRequestRevisionDAO, GitMergeRequestStatus, GitReviewCommentDAO, GitReviewThreadDAO,
+    GitReviewThreadStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -433,5 +434,57 @@ impl GitMergeRequestRepository for InMemoryStore {
             })
             .max_by_key(|diff| diff.created_at)
             .cloned())
+    }
+
+    async fn append_revision(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        base_commit: &str,
+        head_commit: &str,
+        patch: &str,
+        now: OffsetDateTime,
+    ) -> Result<GitMergeRequestRevisionDAO, RepoError> {
+        Ok(GitMergeRequestRevisionDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            merge_request_id: id,
+            revision: 1,
+            base_commit: base_commit.to_string(),
+            head_commit: head_commit.to_string(),
+            patch: patch.to_string(),
+            created_at: now,
+        })
+    }
+
+    async fn list_revisions(
+        &self,
+        _project_id: Uuid,
+        _id: Uuid,
+    ) -> Result<Vec<GitMergeRequestRevisionDAO>, RepoError> {
+        Ok(Vec::new())
+    }
+
+    async fn revision(
+        &self,
+        _project_id: Uuid,
+        _id: Uuid,
+        _revision: u32,
+    ) -> Result<Option<GitMergeRequestRevisionDAO>, RepoError> {
+        Ok(None)
+    }
+
+    async fn set_revision_patch(
+        &self,
+        _project_id: Uuid,
+        _id: Uuid,
+        _head_commit: &str,
+        _patch: &str,
+    ) -> Result<bool, RepoError> {
+        Ok(false)
+    }
+
+    async fn clear_revision_history(&self, _project_id: Uuid, _id: Uuid) -> Result<(), RepoError> {
+        Ok(())
     }
 }

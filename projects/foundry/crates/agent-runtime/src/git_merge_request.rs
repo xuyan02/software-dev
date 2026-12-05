@@ -34,7 +34,7 @@ impl Tool for GitMergeRequestTool {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["create", "get", "get_for_task", "list", "update_head", "check", "set_diff", "threads", "comment", "reply", "resolve", "approve", "merge"]
+                        "enum": ["create", "get", "get_for_task", "list", "update_head", "check", "set_diff", "revisions", "threads", "comment", "reply", "resolve", "approve", "merge"]
                     },
                     "merge_request_id": { "type": "string", "format": "uuid" },
                     "thread_id": { "type": "string", "format": "uuid" },
@@ -152,6 +152,11 @@ impl Tool for GitMergeRequestTool {
                             "patch": required(&arguments, "body")?,
                         }),
                     )
+                    .await
+            }
+            "revisions" => {
+                self.client
+                    .git_merge_request_revisions(parse_uuid(&arguments, "merge_request_id")?)
                     .await
             }
             "threads" => {

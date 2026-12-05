@@ -437,6 +437,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&agents),
         Arc::clone(&task_use_cases),
+        Arc::clone(&supervisor),
     ));
     let state = AppState {
         issues,

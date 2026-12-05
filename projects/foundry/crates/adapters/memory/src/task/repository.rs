@@ -6,7 +6,7 @@ use foundry_app::{
     RepoError, TaskActorRow, TaskCommentRow, TaskDependencyRow, TaskFilter, TaskListRow,
     TaskRepository,
 };
-use foundry_domain::{DomainEvent, TaskCommentDAO, TaskDAO, TaskOperation};
+use foundry_domain::{DomainEvent, TaskCommentDAO, TaskDAO, TaskOperation, TaskState};
 use uuid::Uuid;
 
 /// A `limit`/`offset` as a count, closed over the whole `i64` domain a caller can hand in.
@@ -61,6 +61,10 @@ impl TaskRepository for InMemoryStore {
             .values()
             .filter(|task| task.project_id == project_id)
             .filter(|task| filter.state.is_none_or(|value| task.state == value))
+            .filter(|task| {
+                !filter.unfinished
+                    || matches!(task.state, TaskState::Pending | TaskState::InProgress)
+            })
             .filter(|task| {
                 filter
                     .stage

@@ -479,13 +479,31 @@ impl LinuxCapsule {
         workspace: impl Into<std::path::PathBuf>,
         labels: Vec<(String, String)>,
     ) -> Result<Self> {
+        Self::headless_with_image_workspace_labels_and_volumes(image, workspace, labels, Vec::new())
+            .await
+    }
+
+    /// Headless capsule with a persistent `/home` and caller-provided extra
+    /// `(host, container)` volume mounts.
+    pub async fn headless_with_image_workspace_labels_and_volumes(
+        image: impl Into<String>,
+        workspace: impl Into<std::path::PathBuf>,
+        labels: Vec<(String, String)>,
+        extra_volumes: Vec<(std::path::PathBuf, String)>,
+    ) -> Result<Self> {
+        let mut volumes = vec![VolumeMount {
+            host: workspace.into(),
+            container: "/home".to_string(),
+        }];
+        volumes.extend(
+            extra_volumes
+                .into_iter()
+                .map(|(host, container)| VolumeMount { host, container }),
+        );
         Self::create(LinuxCapsuleSpec {
             mode: LinuxCapsuleMode::Headless,
             image: image.into(),
-            volumes: vec![VolumeMount {
-                host: workspace.into(),
-                container: "/home".to_string(),
-            }],
+            volumes,
             labels,
             ..LinuxCapsuleSpec::default()
         })
@@ -499,14 +517,32 @@ impl LinuxCapsule {
         workspace: impl Into<std::path::PathBuf>,
         labels: Vec<(String, String)>,
     ) -> Result<Self> {
+        Self::desktop_with_image_workspace_labels_and_volumes(image, workspace, labels, Vec::new())
+            .await
+    }
+
+    /// Desktop capsule with a persistent `/home` and caller-provided extra
+    /// `(host, container)` volume mounts.
+    pub async fn desktop_with_image_workspace_labels_and_volumes(
+        image: impl Into<String>,
+        workspace: impl Into<std::path::PathBuf>,
+        labels: Vec<(String, String)>,
+        extra_volumes: Vec<(std::path::PathBuf, String)>,
+    ) -> Result<Self> {
+        let mut volumes = vec![VolumeMount {
+            host: workspace.into(),
+            container: "/home".to_string(),
+        }];
+        volumes.extend(
+            extra_volumes
+                .into_iter()
+                .map(|(host, container)| VolumeMount { host, container }),
+        );
         Self::create(LinuxCapsuleSpec {
             mode: LinuxCapsuleMode::Desktop,
             image: image.into(),
             app: Vec::new(),
-            volumes: vec![VolumeMount {
-                host: workspace.into(),
-                container: "/home".to_string(),
-            }],
+            volumes,
             labels,
             ..LinuxCapsuleSpec::default()
         })

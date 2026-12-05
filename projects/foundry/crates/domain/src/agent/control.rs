@@ -16,6 +16,8 @@ pub enum AgentdCommand {
         token: String,
         project_id: String,
     },
+    /// Ask one worker to rescan its assigned tasks now.
+    WakeAgent { agent_id: String },
     /// Stop one agent worker without affecting the others.
     RemoveAgent { agent_id: String },
     /// Stop every worker and exit.

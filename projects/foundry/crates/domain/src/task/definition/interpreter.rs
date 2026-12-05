@@ -10,6 +10,7 @@ use crate::script::{
     VariableValue, compile_action, compile_condition, eval_condition, run_action,
 };
 use crate::{TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext};
+use uuid::Uuid;
 
 /// Executes a declarative [`WorkflowBody`].
 ///
@@ -609,11 +610,34 @@ impl DefinitionWorkflow {
         let Some(source) = stage.wait_for_children.as_deref() else {
             return Ok(false);
         };
-        if ctx
-            .children()
+        // The table is authoritative for children a previous mutation left there;
+        // the aggregate snapshot can be older than rows this transaction reads.
+        // Children created by this mutation are not in the table yet, so they are
+        // added on top. This is the same join `count_active_children` performs.
+        let created: Vec<Uuid> = ctx
+            .created_children()
             .iter()
-            .any(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
-        {
+            .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
+            .map(|child| child.task_id)
+            .collect();
+        let stored_active: i64 = match conn.as_deref_mut() {
+            Some(conn) => sqlx::query_scalar::<_, i64>(
+                "select count(*) from tasks where parent_id = $1 \
+                 and state in ('pending', 'in_progress') and not (id = any($2))",
+            )
+            .bind(ctx.task().id)
+            .bind(&created)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|error| TaskError::Workflow(error.to_string()))?,
+            None => ctx
+                .children()
+                .iter()
+                .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
+                .filter(|child| !created.contains(&child.task_id))
+                .count() as i64,
+        };
+        if !created.is_empty() || stored_active > 0 {
             return Ok(false);
         }
         if !self

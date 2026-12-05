@@ -374,6 +374,23 @@ impl GitMergeRequestDiffDAO {
     }
 }
 
+/// One push/revision of a merge request. Revision 1 is the first head; every
+/// head update appends the next number. Patches are stored when `set_diff`
+/// runs for that head so any two revisions can be compared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitMergeRequestRevisionDAO {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub merge_request_id: Uuid,
+    pub revision: u32,
+    pub base_commit: String,
+    pub head_commit: String,
+    #[serde(default)]
+    pub patch: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitMergeRequestDetail {
     pub merge_request: GitMergeRequest,

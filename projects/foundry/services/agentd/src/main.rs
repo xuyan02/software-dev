@@ -9,9 +9,7 @@
 
 use async_trait::async_trait;
 use clap::Parser;
-use foundry_adapter_postgres::{
-    AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes,
-};
+use foundry_adapter_postgres::{AssignedTask, PostgresStore};
 use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
     GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
@@ -192,6 +190,7 @@ async fn run_agentd(store: Arc<PostgresStore>, config: Config) -> anyhow::Result
 /// One running agent inside this process.
 struct Worker {
     task: tokio::task::JoinHandle<()>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Worker {
@@ -323,6 +322,18 @@ async fn handle_control_connection_inner(
             };
             (reply, false)
         }
+        AgentdCommand::WakeAgent { agent_id } => match Uuid::parse_str(&agent_id) {
+            Ok(agent_id) => {
+                if let Some(worker) = workers.lock().await.get(&agent_id) {
+                    worker.wake.notify_one();
+                }
+                (AgentdReply::Ok, false)
+            }
+            Err(error) => (
+                AgentdReply::error(format!("invalid agent id: {error}")),
+                false,
+            ),
+        },
         AgentdCommand::RemoveAgent { agent_id } => match Uuid::parse_str(&agent_id) {
             Ok(agent_id) => {
                 if let Some(worker) = workers.lock().await.remove(&agent_id) {
@@ -366,6 +377,8 @@ fn start_worker(
     token: String,
 ) -> Worker {
     let worker_store = Arc::clone(&store);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let worker_wake = Arc::clone(&wake);
     // The span carries the id the per-agent log layer needs to route this
     // worker's events away from the shared agentd stream.
     let span = tracing::info_span!("agent", agent_id = %agent_id);
@@ -400,6 +413,7 @@ fn start_worker(
                 &token,
                 model,
                 shell,
+                worker_wake,
             )
             .await;
 
@@ -410,7 +424,7 @@ fn start_worker(
         .instrument(span),
     );
 
-    Worker { task }
+    Worker { task, wake }
 }
 
 /// Load one agent's definition and build its model and shell.
@@ -520,18 +534,21 @@ async fn create_shell(
         )
     })?;
     let labels = vec![("foundry.agent_id".to_string(), agent_id.to_string())];
+    let cargo_volumes = cargo_cache_volumes();
     let capsule = if capsule_profile == CapsuleProfile::Desktop {
-        LinuxCapsule::desktop_with_image_workspace_and_labels(
+        LinuxCapsule::desktop_with_image_workspace_labels_and_volumes(
             config.desktop_image.clone(),
             workspace,
             labels,
+            cargo_volumes,
         )
         .await?
     } else {
-        LinuxCapsule::headless_with_image_workspace_and_labels(
+        LinuxCapsule::headless_with_image_workspace_labels_and_volumes(
             config.shell_image.clone(),
             workspace,
             labels,
+            cargo_volumes,
         )
         .await?
     };
@@ -541,6 +558,55 @@ async fn create_shell(
         "capsule created"
     );
     Ok(Arc::new(CapsuleShell { capsule }))
+}
+
+/// Host cargo cache shared with capsules.
+///
+/// The registry, git db and cargo's own lock/global-cache files are mounted at
+/// the image's `CARGO_HOME` (`/usr/local/cargo`), so host and capsule builds
+/// coordinate through the same package-cache lock instead of racing.
+fn cargo_cache_volumes() -> Vec<(std::path::PathBuf, String)> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let cargo = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(home).join(".cargo"));
+    if !cargo.is_dir() {
+        return Vec::new();
+    }
+    let mut volumes = Vec::new();
+    for (name, container) in [
+        ("registry", "/usr/local/cargo/registry"),
+        ("git", "/usr/local/cargo/git"),
+    ] {
+        let path = cargo.join(name);
+        if std::fs::create_dir_all(&path).is_ok() {
+            volumes.push((path, container.to_string()));
+        }
+    }
+    for (name, container) in [
+        (".package-cache", "/usr/local/cargo/.package-cache"),
+        (
+            ".package-cache-mutate",
+            "/usr/local/cargo/.package-cache-mutate",
+        ),
+    ] {
+        let path = cargo.join(name);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .is_ok()
+        {
+            volumes.push((path, container.to_string()));
+        }
+    }
+    let global = cargo.join(".global-cache");
+    if global.is_file() {
+        volumes.push((global, "/usr/local/cargo/.global-cache".to_string()));
+    }
+    volumes
 }
 
 const RUNTIME_DIR: &str = "/run/foundry";
@@ -847,9 +913,8 @@ impl Shell for CapsuleShell {
     }
 }
 
-/// Agent mode: no durable queue. On startup, reconnect and every transient
-/// task/Issue notification, inspect the tasks where this definition is an
-/// active actor and decide what to do.
+/// Agent mode: no durable queue. Scan once on start, then whenever the
+/// control plane wakes this worker after a stage change.
 async fn run_agent_watcher(
     store: Arc<PostgresStore>,
     config: &Config,
@@ -857,58 +922,24 @@ async fn run_agent_watcher(
     token: &str,
     model: Arc<OpenAiCompatibleModel>,
     shell: Option<Arc<dyn Shell>>,
+    wake: Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<()> {
     let mut handled: HashMap<Uuid, TaskFingerprint> = HashMap::new();
     loop {
-        let mut notifications = match listen_foundry_changes(&config.database_url).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot listen for changes; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        loop {
-            scan_assigned_tasks(
-                Arc::clone(&store),
-                config,
-                definition,
-                token,
-                Arc::clone(&model),
-                shell.clone(),
-                &mut handled,
-            )
-            .await;
-            tokio::select! {
-                received = notifications.recv() => {
-                    match received {
-                        None => {
-                            tracing::warn!("change listener closed; reconnecting");
-                            break;
-                        }
-                        Some(FoundryChange::Issue) => {
-                            scan_assigned_tasks(
-                                Arc::clone(&store),
-                                config,
-                                definition,
-                                token,
-                                Arc::clone(&model),
-                                shell.clone(),
-                                &mut handled
-                            )
-                            .await;
-                        }
-                        Some(FoundryChange::Task) => {}
-                    }
-                }
-                _ = shutdown_requested() => return Ok(()),
-            }
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            // One scan sees every current assignment, so merge a burst of
-            // notifications instead of scanning once per event.
-            while notifications.try_recv().is_ok() {}
+        scan_assigned_tasks(
+            Arc::clone(&store),
+            config,
+            definition,
+            token,
+            Arc::clone(&model),
+            shell.clone(),
+            &mut handled,
+        )
+        .await;
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = shutdown_requested() => return Ok(()),
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

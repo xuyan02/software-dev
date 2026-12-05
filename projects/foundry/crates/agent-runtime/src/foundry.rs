@@ -835,6 +835,15 @@ impl FoundryClient {
         .await
     }
 
+    pub async fn git_merge_request_revisions(&self, id: Uuid) -> Result<Value, FoundryError> {
+        self.get(&format!(
+            "{}/api/v1/projects/{}/git-merge-requests/{id}/revisions",
+            self.base_url.trim_end_matches('/'),
+            self.project_id
+        ))
+        .await
+    }
+
     pub async fn list_git_merge_requests(&self) -> Result<Value, FoundryError> {
         self.get(&format!(
             "{}/api/v1/projects/{}/git-merge-requests",

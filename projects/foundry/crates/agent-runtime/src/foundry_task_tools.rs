@@ -592,7 +592,8 @@ fn encode(value: &str) -> String {
 fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
     let content = serde_json::to_string_pretty(&value)
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    Ok(ToolOutput::success(content))
+    // Lua fixed nodes read the structured value; the LLM still gets `content`.
+    Ok(ToolOutput::success(content).with_structured(value))
 }
 
 pub struct TaskSpawnChildrenTool {

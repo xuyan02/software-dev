@@ -957,7 +957,7 @@ async fn task_console_lists_the_tree_and_links_the_issue() {
     let (status, _, body) = send(&harness.router, request).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("goal_clarification"));
-    assert!(body.contains("该状态下没有任务"));
+    assert!(body.contains("该筛选下没有任务"));
 
     let request = Request::builder()
         .uri(format!("/tasks/{child_id}"))

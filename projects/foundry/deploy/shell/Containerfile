@@ -15,6 +15,7 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources && \
       > /etc/apt/sources.list
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
         ca-certificates \
         coreutils \
         curl \
@@ -22,8 +23,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nodejs \
         npm \
         openssh-client \
+        pkg-config \
         python3-pil \
     && rm -rf /var/lib/apt/lists/*
+
+# Rust toolchain matching rust-toolchain.toml in the project workspace.
+# Agent shells compile and test code locally instead of installing a toolchain
+# per task. The default Rust CDN is very slow from this network, so fetch the
+# installer and toolchain from rsproxy.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    RUST_VERSION=1.93.1 \
+    RUSTUP_DIST_SERVER=https://rsproxy.cn \
+    RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+        --default-toolchain "$RUST_VERSION" \
+        --component rustfmt --component clippy \
+    && rm -f /tmp/rustup-init.sh \
+    && rustc --version \
+    && cargo --version
+
+# Mount points for the host cargo cache shared with capsules. agentd binds the
+# host registry, git db and cargo lock/global-cache files over these paths.
+RUN mkdir -p /usr/local/cargo/git \
+    && touch /usr/local/cargo/.package-cache \
+             /usr/local/cargo/.package-cache-mutate \
+             /usr/local/cargo/.global-cache
 
 # Headless browser used by the test agent to operate the final artifact and
 # return screenshots to a vision-capable model.

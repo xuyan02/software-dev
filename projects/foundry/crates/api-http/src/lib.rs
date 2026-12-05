@@ -319,6 +319,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::get_git_merge_request),
         )
         .route(
+            "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/revisions",
+            get(routes::list_git_merge_request_revisions),
+        )
+        .route(
             "/api/v1/projects/{project}/git-merge-requests/{merge_request_id}/head",
             post(routes::update_git_merge_request_head),
         )

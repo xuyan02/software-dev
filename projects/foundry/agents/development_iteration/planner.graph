@@ -1,6 +1,28 @@
 # development_iteration:planner
+#
+# A fixed guard exits when this round already has a child task. The LLM plans
+# one development task; a fixed node sends `plan:done` either way.
 
 import "../agent.lib"
+
+def fn foundry.agent.development.planning.guard {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local children = tool("task_children", {})
+  local active = 0
+  for _, child in ipairs(children or {}) do
+    if child.state == "pending" or child.state == "in_progress" then
+      active = active + 1
+    end
+  end
+  if active > 0 then
+    tool("task_operation", { task_id = ctx.state.task_id, operation = "plan:done" })
+    return "done"
+  end
+  return input
+  """
+}
 
 def llm foundry.agent.development.planner {
   input lang.string
@@ -16,7 +38,21 @@ def llm foundry.agent.development.planner {
   }
 }
 
+def fn foundry.agent.development.planning.done {
+  input foundry.agent.result
+  output lang.string
+  script foundry.agent.result """
+  tool("task_operation", { task_id = ctx.state.task_id, operation = "plan:done" })
+  return "planned"
+  """
+}
+
+node foundry.agent.development.planning.guard guard
 node foundry.agent.development.planner agent
-entry agent
-exit foundry.agent.result
-edge agent -> exit
+node foundry.agent.development.planning.done done
+entry guard
+exit lang.string
+edge guard -> exit when output == "done"
+edge guard -> agent
+edge agent -> done
+edge done -> exit
