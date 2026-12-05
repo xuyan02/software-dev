@@ -513,51 +513,6 @@ impl Tool for TaskRemoveLinkTool {
     }
 }
 
-pub struct TaskAssignAgentTool {
-    client: Arc<FoundryClient>,
-}
-
-impl TaskAssignAgentTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for TaskAssignAgentTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "task_assign_agent".to_string(),
-            description: "Assign an agent to a task role.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["task_id", "role", "agent_definition_id"],
-                "properties": {
-                    "task_id": { "type": "string", "format": "uuid" },
-                    "role": { "type": "string" },
-                    "agent_definition_id": { "type": "string", "format": "uuid" }
-                }
-            }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let task_id = parse_uuid(&arguments, "task_id")?;
-        let role = parse_string(&arguments, "role")?;
-        let agent_definition_id = parse_uuid(&arguments, "agent_definition_id")?;
-        let result = self
-            .client
-            .assign_agent(task_id, &role, agent_definition_id)
-            .await
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(result)
-    }
-}
-
 fn optional_string(arguments: &Value, key: &str) -> Option<String> {
     arguments
         .get(key)
@@ -827,7 +782,8 @@ impl Tool for TaskBindActorTool {
         ToolSpec {
             name: "task_bind_actor".to_string(),
             description: "Bind an active human project member to a human task role. \
-                          Agent accounts are rejected; use task_assign_agent for agent roles."
+                          Agent accounts are rejected; agent roles are assigned by the \
+                          control plane's task assigner."
                 .to_string(),
             input_schema: json!({
                 "type": "object",

@@ -333,6 +333,7 @@ async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShellOutput;
 
     fn png(width: u32, height: u32, noise: bool) -> Vec<u8> {
         let image = RgbImage::from_fn(width, height, |x, y| {
@@ -377,5 +378,131 @@ mod tests {
         assert_eq!(limited.media_type, "image/jpeg");
         let (width, height) = image_dimensions(&limited.bytes).unwrap();
         assert!(width.max(height) <= MAX_IMAGE_DIMENSION);
+    }
+
+    fn context() -> ToolContext {
+        ToolContext {
+            run_id: "run-1".to_string(),
+            agent_id: Some("agent-1".to_string()),
+            task_id: None,
+            project_id: Some("project-1".to_string()),
+        }
+    }
+
+    /// A shell that serves one file through `download`, the fast path: the tool must
+    /// never fall back to a command, and the file it returns must be the exact bytes.
+    struct DownloadingShell {
+        bytes: Vec<u8>,
+        container_path: String,
+    }
+
+    #[async_trait]
+    impl Shell for DownloadingShell {
+        async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
+            Err(ToolError::Failed(format!(
+                "download worked, so {command:?} must not run"
+            )))
+        }
+
+        async fn upload(
+            &self,
+            _local: &std::path::Path,
+            _container_path: &str,
+        ) -> Result<(), ToolError> {
+            Err(ToolError::Failed(
+                "upload is not part of this test".to_string(),
+            ))
+        }
+
+        async fn download(
+            &self,
+            container_path: &str,
+            local: &std::path::Path,
+        ) -> Result<(), ToolError> {
+            assert_eq!(container_path, self.container_path);
+            std::fs::write(local, &self.bytes).map_err(|error| ToolError::Failed(error.to_string()))
+        }
+    }
+
+    /// A shell whose `download` keeps the trait's default error: `read_image` must fall
+    /// back to `base64` over stdout instead of failing, because capsules without a file
+    /// copy path were the reason that fallback exists.
+    struct StdoutShell {
+        bytes: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl Shell for StdoutShell {
+        async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
+            let stdout = if command.starts_with("wc -c") {
+                self.bytes.len().to_string()
+            } else if command.starts_with("base64 -w0") {
+                base64::engine::general_purpose::STANDARD.encode(&self.bytes)
+            } else {
+                return Err(ToolError::Failed(format!("unexpected command {command}")));
+            };
+            Ok(ShellOutput {
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        async fn upload(
+            &self,
+            _local: &std::path::Path,
+            _container_path: &str,
+        ) -> Result<(), ToolError> {
+            Err(ToolError::Failed(
+                "upload is not part of this test".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_downloaded_file_becomes_the_image_the_model_sees() {
+        let original = png(40, 30, false);
+        let tool = ReadImageTool::new(Arc::new(DownloadingShell {
+            bytes: original.clone(),
+            container_path: "/home/project/web/console.png".to_string(),
+        }));
+
+        let output = tool
+            .call(
+                json!({ "path": "/home/project/web/console.png" }),
+                &context(),
+            )
+            .await
+            .expect("read a downloaded image");
+
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].media_type, "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(output.images[0].data_base64.as_bytes())
+            .expect("valid base64");
+        assert_eq!(decoded, original);
+        assert!(output.content.contains("console.png"), "{}", output.content);
+    }
+
+    #[tokio::test]
+    async fn a_shell_without_download_still_sends_the_image_via_stdout() {
+        let original = png(40, 30, false);
+        let tool = ReadImageTool::new(Arc::new(StdoutShell {
+            bytes: original.clone(),
+        }));
+
+        let output = tool
+            .call(
+                json!({ "path": "/home/project/web/console.png" }),
+                &context(),
+            )
+            .await
+            .expect("fall back to base64 over stdout");
+
+        assert_eq!(output.images.len(), 1);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(output.images[0].data_base64.as_bytes())
+            .expect("valid base64");
+        assert_eq!(decoded, original);
     }
 }

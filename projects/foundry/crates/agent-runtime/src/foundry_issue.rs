@@ -344,12 +344,12 @@ impl Tool for IssueTriageBatchTool {
     }
 }
 
-/// Declares one of the "list the Issues waiting in pool X" tools.
+/// Declares the "list the Issues waiting in the development pool" tool.
 ///
-/// The eight pools differ only in the pool name they filter on and the sentence a model
-/// reads, so each is one declaration instead of a copy of the same `Tool` impl: the
-/// definition, the empty input schema and the call all come from here. Adding a pool is
-/// one line below plus the matching `IssuePool` variant.
+/// A pool batch tool has an empty input schema and answers with the Issues the server still
+/// reports as waiting in that pool. It exists because the development iteration's planner
+/// prompt names it as its first call; a tool no prompt or skill names is not registered, so
+/// this is the only pool tool the runtime has (the other pools' iteration workflows are gone).
 macro_rules! pool_batch_tool {
     ($tool:ident, $name:literal, $pool:literal, $description:literal) => {
         pub struct $tool {
@@ -383,49 +383,6 @@ macro_rules! pool_batch_tool {
     };
 }
 
-// `design` is no longer a pool an Issue can wait in: 0069 retired the iteration that read it and
-// 0085 rewrote the rows, so this tool only answers the disabled `design_iteration` path, which is
-// kept for tasks pinned to it. It returns an empty array for every current project.
-pool_batch_tool!(
-    DesignPoolBatchTool,
-    "design_pool_batch",
-    "design",
-    "Return every Issue waiting in the design pool. \
-     Call this once when planning a design iteration."
-);
-
-pool_batch_tool!(
-    ArchitectureDesignPoolBatchTool,
-    "architecture_design_pool_batch",
-    "architecture_design",
-    "Return every Issue waiting in the architecture design pool. \
-     Call this once when planning an architecture design iteration."
-);
-
-pool_batch_tool!(
-    DetailedDesignPoolBatchTool,
-    "detailed_design_pool_batch",
-    "detailed_design",
-    "Return every Issue waiting in the detailed design pool. \
-     Call this once when planning a detailed design iteration."
-);
-
-pool_batch_tool!(
-    InteractionPoolBatchTool,
-    "interaction_pool_batch",
-    "interaction",
-    "Return every Issue waiting in the interaction pool. \
-     Call this once when planning an interaction design iteration."
-);
-
-pool_batch_tool!(
-    VisualPoolBatchTool,
-    "visual_pool_batch",
-    "visual",
-    "Return every Issue waiting in the visual design pool. \
-     Call this once when planning a visual design iteration."
-);
-
 pool_batch_tool!(
     DevelopmentPoolBatchTool,
     "development_pool_batch",
@@ -434,26 +391,12 @@ pool_batch_tool!(
      Call this once when planning a development iteration."
 );
 
-pool_batch_tool!(
-    RequirementsPoolBatchTool,
-    "requirements_pool_batch",
-    "requirements",
-    "Return every Issue waiting in the requirements pool."
-);
-
-pool_batch_tool!(
-    TestsPoolBatchTool,
-    "tests_pool_batch",
-    "tests",
-    "Return every Issue waiting in the tests pool."
-);
-
 /// Answers one pool tool: the Issues in `pool` that are still waiting to be picked up.
 ///
 /// The pool filter is the server's query (`FoundryClient::list_pooled_issues`), so one call
-/// costs one bounded request per pool instead of downloading the project's whole Issue list
-/// and filtering it here. The eight pool tools below stay separate names because a workflow
-/// prompt names the tool it may call; the implementation behind them is this one function.
+/// costs one bounded request instead of downloading the project's whole Issue list and
+/// filtering it here. The development iteration's planner is the only prompt that names a
+/// pool tool, so `development_pool_batch` is the only one declared.
 async fn pooled_issues(client: &FoundryClient, pool: &str) -> Result<ToolOutput, ToolError> {
     let issues = client
         .list_pooled_issues(pool)

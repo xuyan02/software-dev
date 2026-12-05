@@ -357,9 +357,10 @@ AgentRun 队列、lease、checkpoint 和运行历史已移除；Agent 执行只�
   由智能体自己用 `git clone <git_repository> /home/project`（可重复写法见
   `crates/agent-runtime/skills/test-execution.md`）或 `arche source clone/fetch` 取到；
   项目删除时 `PurgeCleanup` 删掉整个 agent home。
-- Implementer 用 `shell` / `read_file` / `write_file` / `edit_file` 改代码、用 `shell` 跑构建和测试；
-  Reviewer 和 Test Executor 只读和运行测试。运行时**没有** `workspace_*` 工具注册给智能体，
-  也没有 `$FOUNDRY_SANDBOX_ROOT` 这个环境变量（它只属于 dev CLI `foundry-agent`）。
+- Implementer 用 `shell` 改代码、跑构建和测试，`code` 只读；Test Executor 用 `read_image` 把截图
+  作为图片交给模型；Reviewer 和 Test Executor 只读和运行测试。运行时**没有** `workspace_*`
+  工具注册给智能体，也没有 `$FOUNDRY_SANDBOX_ROOT` 这个环境变量（它只属于 dev CLI
+  `foundry-agent`）。
 - 工作区是本地开发目录，不是安全边界；生产部署应把它放进容器或 VM。
 
 ### 通过 API 验收

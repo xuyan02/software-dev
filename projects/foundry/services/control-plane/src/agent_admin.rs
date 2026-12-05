@@ -319,8 +319,9 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
                     model_name: self.model_name.clone(),
                     api_key_env: "OPENAI_API_KEY".to_string(),
                     system_prompt: String::new(),
-                    // Every agent gets the same tools; the shell tool follows the
-                    // capsule the role's graph declares.
+                    // Every agent gets the same tools; the shell-backed ones (the
+                    // shell and image reading) follow the capsule the role's graph
+                    // declares, not this list.
                     tools: Vec::new(),
                     shell: false,
                     skills: Vec::new(),

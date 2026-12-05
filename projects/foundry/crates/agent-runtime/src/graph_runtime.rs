@@ -58,9 +58,7 @@ impl gl::runtime::ToolRuntime for FoundryToolRuntime {
         if output.is_error {
             return Err(output.content);
         }
-        Ok(output
-            .structured
-            .unwrap_or_else(|| Value::String(output.content)))
+        Ok(output.structured.unwrap_or(Value::String(output.content)))
     }
 }
 
@@ -230,4 +228,234 @@ pub async fn run_graph(
     Ok(RunResult {
         final_message: Some(message),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The bridge is the only path from a graph's `tool(...)` call to a Foundry
+    //! tool, and these tests are the only place it is executed: the graph tests in
+    //! `tests/` run with an empty registry, so nothing above was ever asserted.
+    use super::*;
+    use crate::{ToolOutput, ToolRegistry};
+    use graph_lang::llm::{ScriptedModel, Tool as GraphToolTrait, ToolError as GraphToolError};
+    use std::sync::Mutex;
+
+    /// What a fake tool answers. `Failure` carries a `ToolError` so the code and
+    /// message can be checked on both sides of the bridge.
+    #[derive(Clone)]
+    enum Outcome {
+        Success(ToolOutput),
+        Failure(crate::ToolError),
+    }
+
+    type RecordedCalls = Arc<Mutex<Vec<(Value, crate::ToolContext)>>>;
+
+    /// Records every call it receives, at both layers: the graph-lang arguments
+    /// and the Foundry context the bridge built for it.
+    struct RecordingTool {
+        name: String,
+        outcome: Outcome,
+        calls: RecordedCalls,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Tool for RecordingTool {
+        fn definition(&self) -> crate::ToolDefinition {
+            crate::ToolDefinition {
+                name: self.name.clone(),
+                description: "records its arguments".to_string(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+            }
+        }
+
+        async fn call(
+            &self,
+            arguments: Value,
+            context: &crate::ToolContext,
+        ) -> Result<ToolOutput, crate::ToolError> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push((arguments, context.clone()));
+            match &self.outcome {
+                Outcome::Success(output) => Ok(output.clone()),
+                Outcome::Failure(error) => Err(error.clone()),
+            }
+        }
+    }
+
+    fn recording_tool(name: &str, outcome: Outcome) -> (Arc<RecordingTool>, RecordedCalls) {
+        let calls = RecordedCalls::default();
+        (
+            Arc::new(RecordingTool {
+                name: name.to_string(),
+                outcome,
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+
+    fn graph_context() -> gl::llm::ToolContext {
+        gl::llm::ToolContext {
+            run_id: "run-1".to_string(),
+            agent_id: Some("agent-1".to_string()),
+            task_id: Some("task-1".to_string()),
+            project_id: Some("project-1".to_string()),
+        }
+    }
+
+    /// A graph that calls `tool(name, { value = 9 })` and answers with the tool's
+    /// `value` field plus one, so a wrong value cannot pass as a right one.
+    async fn run_calling_graph(
+        tool_name: &str,
+        tools: Rc<gl::llm::ToolRegistry>,
+    ) -> Result<RunResult, RunError> {
+        let path = std::env::temp_dir().join(format!(
+            "foundry-graph-tool-bridge-{}.graph",
+            uuid::Uuid::now_v7()
+        ));
+        let source = format!(
+            r#"
+def fn foundry.test.calltool {{
+  input lang.string
+  output lang.string
+  script lang.string """
+  local result = tool("{tool_name}", {{ value = 9 }})
+  return "value:" .. result.value
+  """
+}}
+
+node foundry.test.calltool call
+entry call
+exit lang.string
+edge call -> exit
+"#
+        );
+        std::fs::write(&path, source).expect("write graph");
+        let request = AgentRunRequest::new("agent-1", "task-1", "system", "call it")
+            .with_project_id("project-1");
+        let model = Rc::new(ScriptedModel::new(Vec::new()));
+        let result = run_graph("test:bridge", &path, model, tools, &request).await;
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    /// The whole path in one test: a graph calls a tool, the bridge passes the
+    /// arguments and context through to the Foundry tool, and the tool's
+    /// `structured` value comes back into the graph.
+    #[tokio::test]
+    async fn a_graph_tool_call_passes_arguments_and_returns_structured_value() {
+        let (tool, calls) = recording_tool(
+            "fake_echo",
+            Outcome::Success(ToolOutput::success("ok").with_structured(json!({ "value": 10 }))),
+        );
+        let mut foundry_tools = ToolRegistry::new();
+        foundry_tools.register(tool).expect("register fake tool");
+
+        let result = run_calling_graph("fake_echo", tools_for_graph(&foundry_tools))
+            .await
+            .expect("run graph");
+
+        assert_eq!(result.final_message.as_deref(), Some("value:10"));
+        let calls = calls.lock().expect("calls lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, json!({ "value": 9 }));
+        assert_eq!(
+            calls[0].1,
+            crate::ToolContext {
+                run_id: "task-1".to_string(),
+                agent_id: Some("agent-1".to_string()),
+                task_id: Some("task-1".to_string()),
+                project_id: Some("project-1".to_string()),
+            }
+        );
+    }
+
+    /// A tool failure keeps its message on the way back into the graph; the
+    /// graph is what reports it, so the run fails instead of answering a value.
+    #[tokio::test]
+    async fn a_graph_tool_failure_reports_the_tool_message() {
+        let (tool, calls) = recording_tool(
+            "fake_fail",
+            Outcome::Failure(crate::ToolError::new(42, "boom from the tool")),
+        );
+        let mut foundry_tools = ToolRegistry::new();
+        foundry_tools.register(tool).expect("register fake tool");
+
+        let error = run_calling_graph("fake_fail", tools_for_graph(&foundry_tools))
+            .await
+            .expect_err("the graph must fail when the tool fails");
+
+        assert!(error.to_string().contains("boom from the tool"), "{error}");
+        assert_eq!(calls.lock().expect("calls lock").len(), 1);
+    }
+
+    /// `FoundryTool` is the exact point where Foundry's output becomes
+    /// graph-lang's: content, `structured`, `images` and the error code all have
+    /// to survive that conversion, and no graph-level assertion can see images.
+    #[tokio::test]
+    async fn foundry_tool_copies_structured_images_and_the_error_code() {
+        let image = crate::ToolImage {
+            media_type: "image/png".to_string(),
+            data_base64: "AAAA".to_string(),
+        };
+        let (tool, calls) = recording_tool(
+            "fake_image",
+            Outcome::Success(
+                ToolOutput::success("one screenshot")
+                    .with_structured(json!({ "ok": true }))
+                    .with_images(vec![image.clone()]),
+            ),
+        );
+        let foundry_tool = FoundryTool {
+            name: "fake_image".to_string(),
+            tool: tool.clone(),
+        };
+
+        let output = foundry_tool
+            .call(json!({ "path": "screenshot.png" }), &graph_context())
+            .await
+            .expect("tool answers");
+
+        assert_eq!(output.content, "one screenshot");
+        assert!(!output.is_error);
+        assert_eq!(output.structured, Some(json!({ "ok": true })));
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].media_type, image.media_type);
+        assert_eq!(output.images[0].data_base64, image.data_base64);
+        assert_eq!(
+            calls.lock().expect("calls lock")[0].1.agent_id.as_deref(),
+            Some("agent-1")
+        );
+
+        let (tool, _) = recording_tool(
+            "fake_fail",
+            Outcome::Failure(crate::ToolError::new(42, "boom from the tool")),
+        );
+        let foundry_tool = FoundryTool {
+            name: "fake_fail".to_string(),
+            tool,
+        };
+        let error: GraphToolError = foundry_tool
+            .call(json!({}), &graph_context())
+            .await
+            .expect_err("tool failure");
+        assert_eq!(error.code, 42);
+        assert_eq!(error.message, "boom from the tool");
+    }
+
+    /// A name the registry does not know must be an unknown-tool error at the
+    /// graph boundary, not a silent success.
+    #[tokio::test]
+    async fn an_unknown_tool_name_fails_the_graph() {
+        let foundry_tools = ToolRegistry::new();
+        let graph_tools = tools_for_graph(&foundry_tools);
+        assert!(graph_tools.names().is_empty());
+
+        let error = run_calling_graph("not_a_tool", graph_tools)
+            .await
+            .expect_err("an unregistered tool must fail the graph");
+        assert!(error.to_string().contains("not_a_tool"), "{error}");
+    }
 }

@@ -24,6 +24,13 @@ pub struct AgentDefinition {
     pub api_key_env: String,
     pub system_prompt: String,
     /// Tool names the process may register. Empty means the default set.
+    ///
+    /// The agent runtime does not filter on this list yet: `agentd::build_tools`
+    /// registers every implemented tool (the shell-backed ones only when the
+    /// role's graph declares the shell capsule), and the role's prompt is what
+    /// keeps an agent to the tools it needs. The field is recorded so a filter
+    /// can be added without a migration, but until then it must not be read as
+    /// a permission boundary.
     pub tools: Vec<String>,
     /// Whether the agent process keeps a persistent shell for its lifetime.
     #[serde(default)]

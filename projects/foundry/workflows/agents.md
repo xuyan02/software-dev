@@ -130,7 +130,7 @@ findings become Issues; they are not written as this MR's blocking comments.
 
 ### `code_develop:task_developer`
 
-- `shell`, `code`, `task_get`, `task_description`, `task_comment`,
+- `shell`, `code`, `task_get`, `task_links_list`, `task_comment`,
   `task_history`, `task_allowed_operations`, `task_operation`.
 - Read the task MR's open comments, implement the plan, run build/tests, commit
   and push, refresh the MR diff, reply to fixed comments and resolve them, then

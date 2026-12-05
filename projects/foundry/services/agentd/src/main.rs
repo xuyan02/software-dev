@@ -15,10 +15,11 @@ use foundry_adapter_postgres::{
 use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
     GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
-    IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, ProjectTool, Shell,
-    ShellOutput, ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskChildrenTool,
-    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskOperationTool,
-    TaskSpawnChildrenTool, ToolError, ToolRegistry,
+    IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, MergeRequestTool,
+    ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
+    TaskAllowedOperationsTool, TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool,
+    TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
+    ToolError, ToolRegistry, TriggerCreateTool, TriggerListTool,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -1521,8 +1522,23 @@ fn build_runtime(
     ))
 }
 
-/// Every agent gets the same tools. Whether the shell tool exists depends on
-/// the capsule the role's graph declares, not on the agent definition.
+/// Every agent gets the same tools. Whether the shell-backed tools exist depends
+/// on the capsule the role's graph declares, not on the agent definition.
+///
+/// `AgentDefinition::tools` is not a filter here: the field is recorded (the
+/// platform writes an empty list) but the runtime registers every tool a shipped
+/// instruction may call, and a role's prompt is what keeps it to the ones it
+/// needs. The registry follows the instructions: `task_links_list`,
+/// `merge_request`, `trigger_create`/`trigger_list` and the shell-backed
+/// `read_image` are here because a skill or prompt calls them. Conversely, the
+/// entries no shipped instruction names were deleted rather than left
+/// unregistered - the retired design-iteration pool tools, the dispatcher's
+/// `agents_list`/`agent_assign` module and the duplicate `task_assign_agent` -
+/// because an unreachable tool is not a capability. Five older definitions
+/// (`task_bind_actor`, `task_remove_link`, `tasks_list`, `tasks_ready_list`,
+/// `task_start`) are still in the crate and were never registered either; they
+/// stay out of this list, and the registry test fails if an instruction starts
+/// naming one.
 fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
@@ -1531,6 +1547,7 @@ fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> To
     let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
@@ -1543,10 +1560,14 @@ fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> To
     let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TriggerCreateTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TriggerListTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
     if let Some(shell) = shell {
-        let _ = tools.register(Arc::new(ShellTool::new(shell)));
+        let _ = tools.register(Arc::new(ShellTool::new(Arc::clone(&shell))));
+        let _ = tools.register(Arc::new(ReadImageTool::new(shell)));
     }
     tools
 }
@@ -1554,6 +1575,177 @@ fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> To
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    /// A shell that never runs anything: the registry test only needs the
+    /// shell-backed tools to exist, not a capsule to run them in.
+    struct NoShell;
+
+    #[async_trait]
+    impl Shell for NoShell {
+        async fn exec(&self, _command: &str) -> Result<ShellOutput, ToolError> {
+            Err(ToolError::Failed("no shell in tests".to_string()))
+        }
+
+        async fn upload(&self, _local: &Path, _container_path: &str) -> Result<(), ToolError> {
+            Err(ToolError::Failed("no shell in tests".to_string()))
+        }
+    }
+
+    /// Inline spans that have a tool-name shape but are payload fields, not
+    /// tools. `issue_id` is the task input field every Issue-related skill
+    /// names; keeping the exception explicit makes a new entry a decision.
+    const NOT_TOOLS: &[&str] = &["issue_id"];
+
+    /// The complete tool names a tool family can produce. `code` is exact
+    /// (matching it as a prefix would swallow `code_develop`), the rest are
+    /// families or exact names.
+    const TOOL_NAME_PREFIXES: &[&str] = &["task_", "issue_", "trigger_"];
+    const TOOL_NAME_SUFFIXES: &[&str] = &["_pool_batch"];
+    const TOOL_NAMES: &[&str] = &[
+        "project",
+        "code",
+        "shell",
+        "merge_request",
+        "git_merge_request",
+        "read_image",
+    ];
+
+    fn markdown_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in
+            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                markdown_files(&path, files);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("md") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// The tool names the shipped instructions ask a model to call.
+    ///
+    /// The scan is intentionally shallow: a fenced block is skipped (it holds
+    /// shell commands), then every inline `code` span that has a tool-name shape
+    /// is collected. It over-approximates - a payload field with a tool-name
+    /// shape has to be listed in `NOT_TOOLS` - because missing a referenced tool
+    /// is the failure that matters here.
+    fn tool_names_in_markdown(source: &str) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut in_fence = false;
+        for line in source.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else {
+                    break;
+                };
+                let name = &after[..end];
+                rest = &after[end + 1..];
+                let shaped = name.starts_with(|c: char| c.is_ascii_lowercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && (TOOL_NAME_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                        || TOOL_NAME_SUFFIXES
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                        || TOOL_NAMES.contains(&name));
+                if shaped && !NOT_TOOLS.contains(&name) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    fn tool_names_in_instructions() -> BTreeSet<String> {
+        let foundry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        markdown_files(&foundry.join("crates/agent-runtime/skills"), &mut files);
+        markdown_files(&foundry.join("agents/prompts"), &mut files);
+        files.push(foundry.join("workflows/agents.md"));
+
+        let mut names = BTreeSet::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+            names.extend(tool_names_in_markdown(&source));
+        }
+        names
+    }
+
+    fn registered_names(shell: Option<Arc<dyn Shell>>) -> BTreeSet<String> {
+        let client = Arc::new(FoundryClient::new(
+            "http://127.0.0.1:1",
+            "test-token",
+            "project-1",
+        ));
+        build_tools(&client, shell).names().into_iter().collect()
+    }
+
+    /// The regression the full-repository review asked for: every tool name a
+    /// shipped skill, prompt or `workflows/agents.md` tells a model to call must
+    /// resolve in the registry `build_tools` gives the graph. A misspelt or
+    /// unregistered name fails here instead of at the model's first call.
+    #[test]
+    fn the_registry_covers_every_tool_name_the_instructions_use() {
+        let registered = registered_names(Some(Arc::new(NoShell)));
+        let referenced = tool_names_in_instructions();
+        assert!(
+            !referenced.is_empty(),
+            "the scan found no tool names at all; it would pass on any typo"
+        );
+
+        let missing: Vec<&String> = referenced.difference(&registered).collect();
+        assert!(
+            missing.is_empty(),
+            "instructions name tools the registry does not have: {missing:?}\n             registered: {registered:?}"
+        );
+
+        for name in ["task_links_list", "merge_request", "read_image", "shell"] {
+            assert!(
+                registered.contains(name),
+                "{name} must be registered for an agent whose graph declares a shell"
+            );
+        }
+    }
+
+    /// The image and shell tools need a capsule, so an agent without one must not
+    /// see them; `read_image` used to be invisible to everyone, which is the
+    /// other half of the same bug.
+    #[test]
+    fn the_shell_backed_tools_follow_the_shell() {
+        let registered = registered_names(None);
+        assert!(!registered.contains("shell"));
+        assert!(!registered.contains("read_image"));
+        assert!(registered.contains("task_links_list"));
+        assert!(registered.contains("merge_request"));
+    }
+
+    /// The registry test is only as good as the scanner, so the scanner has its
+    /// own case: a one-letter typo is a name, a fenced command is not.
+    #[test]
+    fn the_scanner_finds_a_misspelt_tool_name_and_skips_fences() {
+        let names = tool_names_in_markdown(
+            "1. `task_links_listt` 找到当前任务的 Issue。\n\
+             ```bash\n\
+             `not_a_tool`\n\
+             ```\n",
+        );
+        assert!(names.contains("task_links_listt"));
+        assert!(!names.contains("not_a_tool"));
+    }
 
     /// A command line is logged, and only the credential parts may differ from
     /// what the agent typed.
