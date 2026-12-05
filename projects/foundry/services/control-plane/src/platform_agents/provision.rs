@@ -177,7 +177,7 @@ async fn ensure_agent_account(
         Some(hash),
     )
     .map_err(|error| error.to_string())?;
-    AccountRepository::insert(store, &account)
+    AccountRepository::insert(store, &account, &[])
         .await
         .map_err(|error| error.to_string())?;
     Ok(account)

@@ -2,7 +2,7 @@
 
 use crate::InMemoryStore;
 use foundry_app::{IssueFilter, IssueRepository, RepoError};
-use foundry_domain::Issue;
+use foundry_domain::{DomainEvent, Issue, IssueComment};
 use uuid::Uuid;
 
 #[async_trait::async_trait]
@@ -56,6 +56,37 @@ impl IssueRepository for InMemoryStore {
 
     async fn get(&self, id: Uuid) -> Result<Option<Issue>, RepoError> {
         Ok(self.issues.read().expect("lock poisoned").get(&id).cloned())
+    }
+
+    async fn add_comment(
+        &self,
+        issue_id: Uuid,
+        comment: &IssueComment,
+        expected_version: u32,
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
+        // Same checks as `save` (the project row and the caller's version), but the write
+        // appends the one comment instead of replacing the aggregate, and the events of that
+        // append go in with it.
+        let projects = self.projects.read().expect("lock poisoned");
+        let mut issues = self.issues.write().expect("lock poisoned");
+        let issue = issues.get_mut(&issue_id).ok_or(RepoError::NotFound)?;
+        if !projects.contains_key(&issue.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        if issue.version != expected_version {
+            return Err(RepoError::Conflict {
+                expected: expected_version,
+                actual: issue.version,
+            });
+        }
+        issue.comments.push(comment.clone());
+        issue.version += 1;
+        issue.updated_at = comment.created_at;
+        drop(issues);
+        drop(projects);
+        self.append_write_events(events);
+        Ok(())
     }
 
     async fn list(&self, project_id: Uuid, filter: IssueFilter) -> Result<Vec<Issue>, RepoError> {
@@ -219,6 +250,65 @@ mod tests {
         .unwrap();
         assert_eq!(pooled.len(), 1);
         assert_eq!(pooled[0].title, "池里的需求");
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_appended_without_rewriting_the_discussion() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let mut issue = issue(project.id, "退款太慢");
+        issue
+            .comment(Actor::human("reporter"), "第一条", false)
+            .unwrap();
+        IssueRepository::insert(&store, &issue).await.unwrap();
+        let first = issue.comments[0].clone();
+
+        let mut appended = issue.clone();
+        appended
+            .comment(Actor::human("pm"), "第二条", false)
+            .unwrap();
+        let second = appended.comments[1].clone();
+        let event = foundry_domain::DomainEvent::new(
+            foundry_domain::DomainEventKind::IssueCommented,
+            issue.id,
+            Actor::human("pm"),
+            serde_json::to_value(&second).unwrap(),
+        );
+        IssueRepository::add_comment(&store, issue.id, &second, issue.version, &[event])
+            .await
+            .unwrap();
+
+        let stored = IssueRepository::get(&store, issue.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.comments.len(), 2);
+        assert_eq!(
+            stored.comments[0], first,
+            "the earlier comment was rewritten"
+        );
+        assert_eq!(stored.comments[1], second);
+        assert_eq!(stored.version, issue.version + 1);
+        assert_eq!(store.write_events().len(), 1);
+
+        // The append still refuses a stale version, and the discussion keeps its two rows.
+        assert!(matches!(
+            IssueRepository::add_comment(&store, issue.id, &second, issue.version, &[]).await,
+            Err(RepoError::Conflict {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert_eq!(
+            IssueRepository::get(&store, issue.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .comments
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

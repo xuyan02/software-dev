@@ -165,7 +165,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
     store.seed_builtin_workflows().unwrap();
 
     let issues = IssueService::new(Arc::clone(&store), Arc::clone(&events), policy);
-    let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
+    let accounts = Arc::new(AccountService::new(Arc::clone(&store)));
 
     let admin = accounts
         .create_first_admin("admin", "Administrator", "admin-password")
@@ -1784,7 +1784,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
     let store = Arc::new(InMemoryStore::new());
     store.seed_builtin_workflows().unwrap();
     let events = Arc::new(InMemoryEventSink::new());
-    let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
+    let accounts = Arc::new(AccountService::new(Arc::clone(&store)));
     let catalog: Arc<dyn WorkflowCatalog> = store.clone();
     let dispatcher = Arc::new(InMemoryTaskDispatcher::new(Arc::clone(&store)));
     let projects = Arc::new(ProjectService::new(
@@ -2076,8 +2076,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
 #[tokio::test]
 async fn create_first_admin_requires_an_empty_account_table() {
     let store = Arc::new(InMemoryStore::new());
-    let events = Arc::new(InMemoryEventSink::new());
-    let accounts = AccountService::new(Arc::clone(&store), Arc::clone(&events));
+    let accounts = AccountService::new(Arc::clone(&store));
 
     assert!(accounts.setup_required().await.unwrap());
     assert!(
@@ -2110,6 +2109,9 @@ async fn create_first_admin_requires_an_empty_account_table() {
         .await
         .unwrap();
     assert_eq!(all.len(), 1);
+    // The account row and its event are one write, so the refused second setup wrote neither:
+    // one row, one `AccountCreated`.
+    assert_eq!(store.write_events().len(), 1);
 }
 
 #[tokio::test]
@@ -3992,7 +3994,7 @@ async fn human_task_roles_reject_agent_accounts() {
         None,
     )
     .unwrap();
-    AccountRepository::insert(harness.store.as_ref(), &agent)
+    AccountRepository::insert(harness.store.as_ref(), &agent, &[])
         .await
         .unwrap();
     let mut stored = ProjectRepository::get(harness.store.as_ref(), project_id)

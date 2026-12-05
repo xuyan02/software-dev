@@ -95,7 +95,9 @@ async fn aggregates_round_trip_with_optimistic_concurrency() {
     };
 
     let alice = account("alice");
-    AccountRepository::insert(&store, &alice).await.unwrap();
+    AccountRepository::insert(&store, &alice, &[])
+        .await
+        .unwrap();
     let loaded = AccountRepository::get(&store, alice.id)
         .await
         .unwrap()
@@ -110,7 +112,7 @@ async fn aggregates_round_trip_with_optimistic_concurrency() {
         alice.id
     );
     assert!(matches!(
-        AccountRepository::insert(&store, &alice).await,
+        AccountRepository::insert(&store, &alice, &[]).await,
         Err(RepoError::Duplicate(_))
     ));
 
@@ -215,7 +217,9 @@ async fn task_workflow_persists_effects_events_and_input_idempotency() {
     let tasks = TaskService::new(repository, dispatcher.clone(), workflows);
 
     let owner = account("owner");
-    AccountRepository::insert(&*store, &owner).await.unwrap();
+    AccountRepository::insert(&*store, &owner, &[])
+        .await
+        .unwrap();
     let mut project = Project::new(
         format!("Tasks {}", suffix()),
         None,
@@ -338,7 +342,7 @@ async fn task_workflow_persists_effects_events_and_input_idempotency() {
         Some("hash".to_string()),
     )
     .unwrap();
-    AccountRepository::insert(&*store, &clarifier_account)
+    AccountRepository::insert(&*store, &clarifier_account, &[])
         .await
         .unwrap();
     let clarifier = store
@@ -551,7 +555,9 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
     };
 
     let owner = account("delete-owner");
-    AccountRepository::insert(&store, &owner).await.unwrap();
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
     let mut project = Project::new(
         format!("Delete project {}", suffix()),
         None,
@@ -673,7 +679,9 @@ async fn ready_tasks_include_pending_role_less_workflows() {
     };
     let store = Arc::new(store);
     let owner = account("owner");
-    AccountRepository::insert(&*store, &owner).await.unwrap();
+    AccountRepository::insert(&*store, &owner, &[])
+        .await
+        .unwrap();
     let mut project = Project::new(
         format!("Roleless {}", suffix()),
         None,

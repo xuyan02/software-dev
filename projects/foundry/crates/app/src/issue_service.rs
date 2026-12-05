@@ -4,7 +4,7 @@ use crate::ports::{
     Action, ActionContext, EventSink, IssueFilter, IssueRepository, PolicyEngine, Resource,
 };
 use foundry_domain::{
-    Actor, DomainEvent, DomainEventKind, Issue, IssueKind, IssueStatus, IssueTriage,
+    Actor, DomainEvent, DomainEventKind, Issue, IssueComment, IssueKind, IssueStatus, IssueTriage,
     TransitionEvidence,
 };
 use std::sync::Arc;
@@ -126,9 +126,26 @@ where
         issue
             .comment(actor.clone(), command.body, command.internal)
             .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        let comment = issue
+            .comments
+            .last()
+            .expect("`Issue::comment` appends one comment")
+            .clone();
 
-        self.repository.save(&issue, previous_version).await?;
-        self.emit(DomainEventKind::IssueCommented, &issue, actor)
+        // One append: the comment row, the issue's version and the event of that comment are
+        // written together, and the discussion that was already there is not rewritten. The
+        // event carries the appended comment, not the aggregate, so its payload does not grow
+        // with the discussion either.
+        let payload = IssueCommented {
+            issue_id: issue.id,
+            project_id: issue.project_id,
+            comment: &comment,
+        };
+        let payload = serde_json::to_value(&payload)
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let event = DomainEvent::new(DomainEventKind::IssueCommented, issue.id, actor, payload);
+        self.repository
+            .add_comment(issue.id, &comment, previous_version, &[event])
             .await?;
         Ok(issue)
     }
@@ -220,6 +237,17 @@ where
         self.events.publish(&[event]).await?;
         Ok(())
     }
+}
+
+/// The payload of `IssueCommented`: the one comment the append recorded.
+///
+/// The event used to carry the whole issue, every earlier comment included, so the payload of
+/// the Nth comment grew with N - and so did the event row and every consumer of it.
+#[derive(serde::Serialize)]
+struct IssueCommented<'a> {
+    issue_id: Uuid,
+    project_id: Uuid,
+    comment: &'a IssueComment,
 }
 
 fn check_version(issue: &Issue, expected: Option<u32>) -> Result<(), ServiceError> {

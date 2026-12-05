@@ -1,8 +1,8 @@
 use crate::error::{EventError, RepoError, ServiceError};
 use foundry_domain::{
-    Account, AccountKind, AccountStatus, Actor, DomainEvent, Issue, IssueKind, IssuePool,
-    IssueSourceKind, IssueStatus, Project, ProjectQuality, ProjectQualityHistory, ProjectStatus,
-    QualityStage, Session,
+    Account, AccountKind, AccountStatus, Actor, DomainEvent, Issue, IssueComment, IssueKind,
+    IssuePool, IssueSourceKind, IssueStatus, Project, ProjectQuality, ProjectQualityHistory,
+    ProjectStatus, QualityStage, Session,
 };
 use uuid::Uuid;
 
@@ -38,6 +38,27 @@ pub trait IssueRepository: Send + Sync {
 
     /// Listing always requires a project. There is no cross-project query path.
     async fn list(&self, project_id: Uuid, filter: IssueFilter) -> Result<Vec<Issue>, RepoError>;
+
+    /// Append one comment to an issue.
+    ///
+    /// A discussion row is append-only, so adding one must not rewrite the aggregate: `save`
+    /// stores the whole snapshot - including every earlier comment and its `issue_comments`
+    /// rows, which the Postgres adapter deletes and re-inserts one by one - so the cost of the
+    /// N-th comment grew with N, and two people commenting at the same time collided on the
+    /// issue's `version` even though their rows do not conflict. This write checks
+    /// `expected_version` for the commenter who asked, appends the row and bumps the version,
+    /// and leaves the other comments alone.
+    ///
+    /// `events` are the events of this one append (a single `IssueCommented` carrying the new
+    /// comment): the row and its event are one write, so a caller that sees success also knows
+    /// the event was recorded.
+    async fn add_comment(
+        &self,
+        issue_id: Uuid,
+        comment: &IssueComment,
+        expected_version: u32,
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,12 +76,16 @@ pub struct IssueFilter {
 
 #[async_trait::async_trait]
 pub trait AccountRepository: Send + Sync {
-    async fn insert(&self, account: &Account) -> Result<(), RepoError>;
-
-    async fn save(&self, account: &Account, expected_version: u32) -> Result<(), RepoError>;
+    /// Insert an account together with the events the write produces.
+    ///
+    /// The account row and its `AccountCreated` event are one unit of work. Publishing the
+    /// event afterwards made the two answers independent: `POST /api/v1/accounts` returned
+    /// `500` although the row was already stored (the retry answered "handle already exists"),
+    /// and the audit event was missing for good.
+    async fn insert(&self, account: &Account, events: &[DomainEvent]) -> Result<(), RepoError>;
 
     /// Save `account`, refusing a write that would leave the platform without an
-    /// active administrator.
+    /// active administrator, and append the events of that write.
     ///
     /// Demoting or suspending the last active administrator cannot be undone through the
     /// API (`create`/`update`/`list` all require an administrator whose row is active), so
@@ -75,6 +100,7 @@ pub trait AccountRepository: Send + Sync {
         &self,
         account: &Account,
         expected_version: u32,
+        events: &[DomainEvent],
     ) -> Result<(), RepoError>;
 
     /// Insert the first administrator, but only while the account table is empty.
@@ -83,7 +109,11 @@ pub trait AccountRepository: Send + Sync {
     /// `setup_required` and inserting afterwards lets two requests that arrive together
     /// both see an empty table and write two administrators, so the emptiness check
     /// belongs inside the same write as the insert.
-    async fn insert_first_admin(&self, account: &Account) -> Result<(), RepoError>;
+    async fn insert_first_admin(
+        &self,
+        account: &Account,
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError>;
 
     async fn get(&self, id: Uuid) -> Result<Option<Account>, RepoError>;
 

@@ -138,7 +138,7 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
     let store = Arc::new(InMemoryStore::new());
     store.seed_builtin_workflows().unwrap();
     let events = Arc::new(InMemoryEventSink::new());
-    let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
+    let accounts = Arc::new(AccountService::new(Arc::clone(&store)));
     let admin = accounts
         .create_first_admin("admin", "Administrator", "admin-password")
         .await

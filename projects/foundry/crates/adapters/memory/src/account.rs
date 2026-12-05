@@ -2,12 +2,15 @@
 
 use crate::InMemoryStore;
 use foundry_app::{AccountFilter, AccountRepository, RepoError};
-use foundry_domain::Account;
+use foundry_domain::{Account, DomainEvent};
 use uuid::Uuid;
 
 #[async_trait::async_trait]
 impl AccountRepository for InMemoryStore {
-    async fn insert(&self, account: &Account) -> Result<(), RepoError> {
+    async fn insert(&self, account: &Account, events: &[DomainEvent]) -> Result<(), RepoError> {
+        // The row and its events are appended inside one write: the events go in only after
+        // the row was accepted, so a refused insert (a duplicate handle, a duplicate id)
+        // records nothing. The Postgres adapter does the same in one transaction.
         let mut accounts = self.accounts.write().expect("lock poisoned");
         if accounts.contains_key(&account.id) {
             return Err(RepoError::Duplicate(format!("account id {}", account.id)));
@@ -22,28 +25,8 @@ impl AccountRepository for InMemoryStore {
             )));
         }
         accounts.insert(account.id, account.clone());
-        Ok(())
-    }
-
-    async fn save(&self, account: &Account, expected_version: u32) -> Result<(), RepoError> {
-        let mut accounts = self.accounts.write().expect("lock poisoned");
-        if accounts
-            .values()
-            .any(|stored| stored.id != account.id && stored.handle == account.handle)
-        {
-            return Err(RepoError::Duplicate(format!(
-                "account handle {}",
-                account.handle
-            )));
-        }
-        let stored = accounts.get(&account.id).ok_or(RepoError::NotFound)?;
-        if stored.version != expected_version {
-            return Err(RepoError::Conflict {
-                expected: expected_version,
-                actual: stored.version,
-            });
-        }
-        accounts.insert(account.id, account.clone());
+        drop(accounts);
+        self.append_write_events(events);
         Ok(())
     }
 
@@ -51,6 +34,7 @@ impl AccountRepository for InMemoryStore {
         &self,
         account: &Account,
         expected_version: u32,
+        events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut accounts = self.accounts.write().expect("lock poisoned");
         if accounts
@@ -83,10 +67,16 @@ impl AccountRepository for InMemoryStore {
             ));
         }
         accounts.insert(account.id, account.clone());
+        drop(accounts);
+        self.append_write_events(events);
         Ok(())
     }
 
-    async fn insert_first_admin(&self, account: &Account) -> Result<(), RepoError> {
+    async fn insert_first_admin(
+        &self,
+        account: &Account,
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
         let mut accounts = self.accounts.write().expect("lock poisoned");
         if !accounts.is_empty() {
             return Err(RepoError::Duplicate(
@@ -94,6 +84,8 @@ impl AccountRepository for InMemoryStore {
             ));
         }
         accounts.insert(account.id, account.clone());
+        drop(accounts);
+        self.append_write_events(events);
         Ok(())
     }
 
@@ -153,6 +145,59 @@ mod tests {
     use foundry_domain::{Account, AccountKind, AccountRole, Project};
 
     #[tokio::test]
+    async fn a_write_records_the_events_it_was_given_and_a_refused_write_records_none() {
+        let store = InMemoryStore::new();
+        let account = Account::new(
+            "alice",
+            "Alice",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let event = foundry_domain::DomainEvent::new(
+            foundry_domain::DomainEventKind::AccountCreated,
+            account.id,
+            foundry_domain::Actor::System,
+            serde_json::json!({ "handle": "alice" }),
+        );
+        AccountRepository::insert(&store, &account, std::slice::from_ref(&event))
+            .await
+            .unwrap();
+        let recorded = store.write_events();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].id, event.id);
+        assert_eq!(recorded[0].aggregate_id, account.id);
+
+        let duplicate = Account::new(
+            "alice",
+            "Another Alice",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let refused = foundry_domain::DomainEvent::new(
+            foundry_domain::DomainEventKind::AccountCreated,
+            duplicate.id,
+            foundry_domain::Actor::System,
+            serde_json::json!({ "handle": "another-alice" }),
+        );
+        assert!(
+            AccountRepository::insert(&store, &duplicate, &[refused])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.write_events().len(),
+            1,
+            "a refused write must not record its event"
+        );
+    }
+
+    #[tokio::test]
     async fn duplicate_handles_and_project_ids_are_rejected() {
         let store = InMemoryStore::new();
         let first = Account::new(
@@ -164,7 +209,9 @@ mod tests {
             Some("hash".to_string()),
         )
         .unwrap();
-        AccountRepository::insert(&store, &first).await.unwrap();
+        AccountRepository::insert(&store, &first, &[])
+            .await
+            .unwrap();
 
         let duplicate = Account::new(
             "Alice",
@@ -176,7 +223,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            AccountRepository::insert(&store, &duplicate).await,
+            AccountRepository::insert(&store, &duplicate, &[]).await,
             Err(RepoError::Duplicate(_))
         ));
 
@@ -202,7 +249,7 @@ mod tests {
             Some("hash".to_string()),
         )
         .unwrap();
-        AccountRepository::insert_first_admin(&store, &admin)
+        AccountRepository::insert_first_admin(&store, &admin, &[])
             .await
             .unwrap();
         let second = Account::new(
@@ -216,18 +263,20 @@ mod tests {
         .unwrap();
         assert!(
             matches!(
-                AccountRepository::insert_first_admin(&store, &second).await,
+                AccountRepository::insert_first_admin(&store, &second, &[]).await,
                 Err(RepoError::Duplicate(_))
             ),
             "setup must refuse once an account exists"
         );
-        AccountRepository::insert(&store, &second).await.unwrap();
+        AccountRepository::insert(&store, &second, &[])
+            .await
+            .unwrap();
 
         // Demoting one of two administrators is allowed.
         let mut demoted = admin.clone();
         demoted.role = AccountRole::Member;
         demoted.version += 1;
-        AccountRepository::save_keeping_an_active_admin(&store, &demoted, admin.version)
+        AccountRepository::save_keeping_an_active_admin(&store, &demoted, admin.version, &[])
             .await
             .unwrap();
 
@@ -237,7 +286,8 @@ mod tests {
         last.role = AccountRole::Member;
         last.version += 1;
         assert!(matches!(
-            AccountRepository::save_keeping_an_active_admin(&store, &last, second.version).await,
+            AccountRepository::save_keeping_an_active_admin(&store, &last, second.version, &[])
+                .await,
             Err(RepoError::Invalid(_))
         ));
         let stored = AccountRepository::get(&store, second.id)
@@ -251,7 +301,7 @@ mod tests {
         let mut renamed = demoted.clone();
         renamed.display_name = "Renamed".to_string();
         renamed.version += 1;
-        AccountRepository::save_keeping_an_active_admin(&store, &renamed, demoted.version)
+        AccountRepository::save_keeping_an_active_admin(&store, &renamed, demoted.version, &[])
             .await
             .unwrap();
     }

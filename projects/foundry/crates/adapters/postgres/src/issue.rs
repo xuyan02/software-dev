@@ -3,7 +3,7 @@
 use crate::{PostgresStore, actor_kind, backend, enum_text, from_json, map_write_error, to_json};
 use async_trait::async_trait;
 use foundry_app::{IssueFilter, IssueRepository, RepoError};
-use foundry_domain::{Actor, Issue};
+use foundry_domain::{Actor, Issue, IssueComment};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -102,6 +102,47 @@ impl IssueRepository for PostgresStore {
         body.map(from_json).transpose()
     }
 
+    async fn add_comment(
+        &self,
+        issue_id: Uuid,
+        comment: &IssueComment,
+        expected_version: u32,
+        events: &[foundry_domain::DomainEvent],
+    ) -> Result<(), RepoError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // One update: bump the version and append to the snapshot's comment list. The comment
+        // rows of the earlier comments are untouched - appending through `save` deleted and
+        // re-inserted all of them, so the Nth comment cost N inserts.
+        let comment_value =
+            serde_json::to_value(comment).map_err(|error| RepoError::Backend(error.to_string()))?;
+        let project_id: Option<Uuid> = sqlx::query_scalar(
+            "update issues \
+             set version = version + 1, updated_at = $3, \
+                 body = jsonb_set(body, '{comments}', \
+                                  coalesce(body -> 'comments', '[]'::jsonb) || jsonb_build_array($4::jsonb)) \
+             where id = $1 and version = $2 \
+             returning project_id",
+        )
+        .bind(issue_id)
+        .bind(expected_version as i32)
+        .bind(comment.created_at)
+        .bind(comment_value)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        let Some(project_id) = project_id else {
+            return Err(
+                PostgresStore::cas_error(&mut *tx, "issues", issue_id, expected_version).await,
+            );
+        };
+        insert_comment_row(&mut tx, issue_id, comment).await?;
+        // The comment row and the `IssueCommented` event of that one comment are written in
+        // the same transaction, so a caller that sees success also knows the event exists.
+        crate::task::append_events(&mut tx, project_id, events).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(())
+    }
+
     async fn list(&self, project_id: Uuid, filter: IssueFilter) -> Result<Vec<Issue>, RepoError> {
         let status = filter.status.map(|status| status.as_str().to_string());
         let kind = filter.kind.map(|kind| kind.as_str().to_string());
@@ -138,21 +179,32 @@ async fn sync_comments(tx: &mut Transaction<'_, Postgres>, issue: &Issue) -> Res
         .await
         .map_err(backend)?;
     for comment in &issue.comments {
-        sqlx::query(
-            "insert into issue_comments \
-             (id, issue_id, author_kind, author_id, body, internal, created_at) \
-             values ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(comment.id)
-        .bind(issue.id)
-        .bind(actor_kind(&comment.author))
-        .bind(comment.author.id())
-        .bind(&comment.body)
-        .bind(comment.internal)
-        .bind(comment.created_at)
-        .execute(&mut **tx)
-        .await
-        .map_err(backend)?;
+        insert_comment_row(tx, issue.id, comment).await?;
     }
+    Ok(())
+}
+
+/// Append one `issue_comments` row - the projection `IssueRepository::add_comment` grows by one
+/// row per comment instead of rewriting the discussion.
+async fn insert_comment_row(
+    tx: &mut Transaction<'_, Postgres>,
+    issue_id: Uuid,
+    comment: &IssueComment,
+) -> Result<(), RepoError> {
+    sqlx::query(
+        "insert into issue_comments \
+         (id, issue_id, author_kind, author_id, body, internal, created_at) \
+         values ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(comment.id)
+    .bind(issue_id)
+    .bind(actor_kind(&comment.author))
+    .bind(comment.author.id())
+    .bind(&comment.body)
+    .bind(comment.internal)
+    .bind(comment.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
     Ok(())
 }

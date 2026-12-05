@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&events),
         Arc::clone(&policy),
     ));
-    let accounts = Arc::new(AccountService::new(Arc::clone(&store), Arc::clone(&events)));
+    let accounts = Arc::new(AccountService::new(Arc::clone(&store)));
     let arche_ssh_base = config
         .arche_ssh_url
         .clone()

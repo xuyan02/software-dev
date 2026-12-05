@@ -89,6 +89,15 @@ pub struct InMemoryStore {
     /// ever grew would keep one `Arc<Mutex<()>>` per task this process ever dispatched, long
     /// after `delete_project` removed the task from the store.
     pub(crate) partition_locks: std::sync::Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
+    /// The events an aggregate write recorded in the same step as its rows.
+    ///
+    /// `AccountRepository::insert` and `IssueRepository::add_comment` take the events of the
+    /// write; the Postgres adapter inserts them in that write's transaction. This store has no
+    /// durable log of its own, so it keeps them here, next to the rows they describe, for a
+    /// test that wants to read what a write recorded. Task events are not here: they belong to
+    /// the aggregate's operation history (`MemoryTasks::events`) because the dispatcher
+    /// replays them.
+    write_events: RwLock<Vec<foundry_domain::DomainEvent>>,
 }
 
 impl InMemoryStore {
@@ -106,5 +115,21 @@ impl InMemoryStore {
 
     pub fn project_count(&self) -> usize {
         self.projects.read().expect("lock poisoned").len()
+    }
+
+    /// The events the aggregate writes recorded, in the order the writes happened.
+    pub fn write_events(&self) -> Vec<foundry_domain::DomainEvent> {
+        self.write_events.read().expect("lock poisoned").clone()
+    }
+
+    /// Record the events of a write that already stored its rows.
+    pub(crate) fn append_write_events(&self, events: &[foundry_domain::DomainEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        self.write_events
+            .write()
+            .expect("lock poisoned")
+            .extend_from_slice(events);
     }
 }

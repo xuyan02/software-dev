@@ -1,23 +1,26 @@
 use crate::auth::hash_password_off_thread;
 use crate::commands::{CreateAccount, UpdateAccount};
 use crate::error::{RepoError, ServiceError};
-use crate::ports::{AccountFilter, AccountRepository, EventSink};
+use crate::ports::{AccountFilter, AccountRepository};
 use foundry_domain::{Account, Actor, DomainEvent, DomainEventKind};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub struct AccountService<A, E> {
+/// Account use cases.
+///
+/// The service writes no events itself: every account write takes the events it produces, so
+/// the row and its `AccountCreated`/`AccountUpdated` event are stored by one repository call
+/// (see `AccountRepository::insert`).
+pub struct AccountService<A> {
     accounts: Arc<A>,
-    events: Arc<E>,
 }
 
-impl<A, E> AccountService<A, E>
+impl<A> AccountService<A>
 where
     A: AccountRepository,
-    E: EventSink,
 {
-    pub fn new(accounts: Arc<A>, events: Arc<E>) -> Self {
-        Self { accounts, events }
+    pub fn new(accounts: Arc<A>) -> Self {
+        Self { accounts }
     }
 
     pub async fn create(
@@ -37,9 +40,8 @@ where
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
 
-        self.accounts.insert(&account).await?;
-        self.emit(DomainEventKind::AccountCreated, &account, admin.actor())
-            .await?;
+        let event = self.event(DomainEventKind::AccountCreated, &account, admin.actor())?;
+        self.accounts.insert(&account, &[event]).await?;
         Ok(account)
     }
 
@@ -73,17 +75,16 @@ where
         // "Another active administrator remains" is checked inside the write: reading the
         // count here and saving afterwards lets two administrators demote each other and
         // leave the platform without one, which no API call can repair.
+        let event = self.event(DomainEventKind::AccountUpdated, &account, admin.actor())?;
         match self
             .accounts
-            .save_keeping_an_active_admin(&account, previous_version)
+            .save_keeping_an_active_admin(&account, previous_version, &[event])
             .await
         {
             Ok(()) => {}
             Err(RepoError::Invalid(message)) => return Err(ServiceError::Validation(message)),
             Err(error) => return Err(error.into()),
         }
-        self.emit(DomainEventKind::AccountUpdated, &account, admin.actor())
-            .await?;
         Ok(account)
     }
 
@@ -142,7 +143,8 @@ where
             Some(password_hash),
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
-        match self.accounts.insert_first_admin(&account).await {
+        let event = self.event(DomainEventKind::AccountCreated, &account, Actor::System)?;
+        match self.accounts.insert_first_admin(&account, &[event]).await {
             Ok(()) => {}
             Err(RepoError::Duplicate(_)) => {
                 return Err(ServiceError::Forbidden(
@@ -151,8 +153,6 @@ where
             }
             Err(error) => return Err(error.into()),
         }
-        self.emit(DomainEventKind::AccountCreated, &account, Actor::System)
-            .await?;
         Ok(account)
     }
 
@@ -193,18 +193,16 @@ where
         Ok(account)
     }
 
-    async fn emit(
+    /// The event of an account write, built here and stored by the write itself.
+    fn event(
         &self,
         kind: DomainEventKind,
         account: &Account,
         actor: Actor,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<DomainEvent, ServiceError> {
         let payload = serde_json::to_value(account)
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
-        self.events
-            .publish(&[DomainEvent::new(kind, account.id, actor, payload)])
-            .await?;
-        Ok(())
+        Ok(DomainEvent::new(kind, account.id, actor, payload))
     }
 }
 
@@ -225,10 +223,9 @@ pub trait AccountUseCases: Send + Sync {
 }
 
 #[async_trait::async_trait]
-impl<A, E> AccountUseCases for AccountService<A, E>
+impl<A> AccountUseCases for AccountService<A>
 where
     A: AccountRepository,
-    E: EventSink,
 {
     async fn create(&self, actor: Actor, command: CreateAccount) -> Result<Account, ServiceError> {
         AccountService::create(self, actor, command).await

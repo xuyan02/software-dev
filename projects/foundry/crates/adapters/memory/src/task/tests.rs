@@ -1000,7 +1000,7 @@ async fn a_page_of_actors_is_answered_for_the_whole_page_at_once() {
         None,
     )
     .unwrap();
-    foundry_app::AccountRepository::insert(&*store, &account)
+    foundry_app::AccountRepository::insert(&*store, &account, &[])
         .await
         .unwrap();
     {

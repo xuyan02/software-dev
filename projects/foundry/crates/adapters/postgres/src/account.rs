@@ -6,45 +6,20 @@ use crate::{
 };
 use async_trait::async_trait;
 use foundry_app::{AccountFilter, AccountRepository, RepoError};
-use foundry_domain::Account;
+use foundry_domain::{Account, DomainEvent};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[async_trait]
 impl AccountRepository for PostgresStore {
-    async fn insert(&self, account: &Account) -> Result<(), RepoError> {
-        insert_account_row(&self.pool, account).await
-    }
-
-    async fn save(&self, account: &Account, expected_version: u32) -> Result<(), RepoError> {
-        let result = sqlx::query(
-            "update accounts set handle = $3, display_name = $4, kind = $5, role = $6, \
-             status = $7, email = $8, password_hash = $9, version = $10, updated_at = $11 \
-             where id = $1 and version = $2",
-        )
-        .bind(account.id)
-        .bind(expected_version as i32)
-        .bind(&account.handle)
-        .bind(&account.display_name)
-        .bind(account.kind.as_str())
-        .bind(account.role.as_str())
-        .bind(account.status.as_str())
-        .bind(&account.email)
-        .bind(&account.password_hash)
-        .bind(account.version as i32)
-        .bind(account.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_write_error)?;
-        if result.rows_affected() == 0 {
-            return Err(PostgresStore::cas_error(
-                &self.pool,
-                "accounts",
-                account.id,
-                expected_version,
-            )
-            .await);
-        }
+    async fn insert(&self, account: &Account, events: &[DomainEvent]) -> Result<(), RepoError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        insert_account_row(&mut *tx, account).await?;
+        // The account row and the event it produced are one transaction: a caller that reads
+        // the row back finds its `AccountCreated`, and a failed event write takes the row with
+        // it instead of leaving an account no audit row mentions.
+        append_account_events(&mut tx, events).await?;
+        tx.commit().await.map_err(map_write_error)?;
         Ok(())
     }
 
@@ -52,6 +27,7 @@ impl AccountRepository for PostgresStore {
         &self,
         account: &Account,
         expected_version: u32,
+        events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         lock_account_invariants(&mut tx).await?;
@@ -110,11 +86,16 @@ impl AccountRepository for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
+        append_account_events(&mut tx, events).await?;
         tx.commit().await.map_err(map_write_error)?;
         Ok(())
     }
 
-    async fn insert_first_admin(&self, account: &Account) -> Result<(), RepoError> {
+    async fn insert_first_admin(
+        &self,
+        account: &Account,
+        events: &[DomainEvent],
+    ) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         lock_account_invariants(&mut tx).await?;
         let existing: i64 = sqlx::query_scalar("select count(*) from accounts")
@@ -127,6 +108,7 @@ impl AccountRepository for PostgresStore {
             ));
         }
         insert_account_row(&mut *tx, account).await?;
+        append_account_events(&mut tx, events).await?;
         tx.commit().await.map_err(map_write_error)?;
         Ok(())
     }
@@ -217,6 +199,35 @@ where
     .execute(executor)
     .await
     .map_err(map_write_error)?;
+    Ok(())
+}
+
+/// Append the events of an account write in the write's own transaction.
+///
+/// Account events are not project-scoped (`events.project_id` stays null), so this cannot use
+/// the task helper, which takes a project to key the row by.
+async fn append_account_events(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    events: &[DomainEvent],
+) -> Result<(), RepoError> {
+    for event in events {
+        let kind = crate::enum_text(&event.kind)?;
+        let actor = serde_json::to_value(&event.actor)
+            .map_err(|error| RepoError::Backend(error.to_string()))?;
+        sqlx::query(
+            "insert into events (id, project_id, aggregate_id, kind, actor, payload, occurred_at) \
+             values ($1, null, $2, $3, $4, $5, $6)",
+        )
+        .bind(event.id)
+        .bind(event.aggregate_id)
+        .bind(kind)
+        .bind(actor)
+        .bind(&event.payload)
+        .bind(event.occurred_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+    }
     Ok(())
 }
 
