@@ -294,6 +294,16 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !belongs {
             return Ok(false);
         }
+        // `git_review_comments.id` is the primary key in Postgres, so reusing an id is a
+        // unique violation that `map_write_error` reports as `Duplicate`. Checked after
+        // `belongs`, the order Postgres takes: a comment on a missing or closed thread
+        // returns `Ok(false)` without ever reaching the insert.
+        if comments.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git review comment {}",
+                comment.id
+            )));
+        }
         comments.insert(comment.id, comment.clone());
         Ok(true)
     }
@@ -615,6 +625,35 @@ mod tests {
             .is_none(),
             "the refused thread is not stored either"
         );
+
         assert!(!first_thread.id.is_nil());
+    }
+
+    /// `git_review_comments.id` is the primary key in Postgres; a second `add_comment` with an
+    /// id that is already stored is a unique violation and reaches the caller as `Duplicate`,
+    /// with the first row untouched. The memory store used to overwrite the row and report
+    /// success, so the two backends disagreed on the very same call.
+    #[tokio::test]
+    async fn add_comment_rejects_a_duplicate_id() {
+        let (store, request, thread) = store_with_thread().await;
+        let stored = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        let mut duplicate = draft_comment(&thread);
+        duplicate.id = stored[0].id;
+        duplicate.body = "overwrite the first comment".to_string();
+
+        let result = GitMergeRequestRepository::add_comment(&*store, &duplicate).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+
+        let after = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1, "the refused write must not add a row");
+        assert_eq!(
+            after[0].body, "Please fix this",
+            "the stored comment must keep its body"
+        );
     }
 }

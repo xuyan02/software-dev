@@ -16,15 +16,17 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, CodeCommentRepository, EventSink, IssueFilter, IssueRepository,
-    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
-    TaskService, TaskViewer, WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, GitMergeRequestRepository, IssueFilter,
+    IssueRepository, ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository,
+    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, CodeCommentDAO, CodeCommentReplyDAO,
-    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, Issue, IssueComment,
-    IssueKind, IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey,
-    StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
+    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, GitMergeRequestDAO,
+    GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO,
+    GitReviewThreadStatus, Issue, IssueComment, IssueKind, IssueSource, IssueSourceKind,
+    OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind,
+    TaskLinkRelation, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -939,4 +941,96 @@ async fn duplicate_issue_and_task_ids_are_duplicate() {
         TaskRepository::insert(&store, &task, &[], &[]).await,
         Err(RepoError::Duplicate(_))
     ));
+}
+
+/// The memory adapter's `add_comment_rejects_a_duplicate_id`: `git_review_comments.id` is the
+/// primary key, so reusing an id is a unique violation that has to reach the caller as
+/// `Duplicate` and leave the first comment untouched in both backends.
+#[tokio::test]
+async fn add_comment_rejects_a_duplicate_id() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("review-comment-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Review comments project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let request = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Review the change".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(&store, &request)
+        .await
+        .unwrap();
+
+    let thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        thread_id: thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "first comment".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &thread, &comment)
+        .await
+        .unwrap();
+
+    let mut duplicate = comment.clone();
+    duplicate.body = "overwrite the first comment".to_string();
+    assert!(matches!(
+        GitMergeRequestRepository::add_comment(&store, &duplicate).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let stored = GitMergeRequestRepository::comments(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "the refused write must not add a row");
+    assert_eq!(stored[0].body, "first comment");
 }
