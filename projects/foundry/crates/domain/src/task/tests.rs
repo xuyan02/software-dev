@@ -1660,7 +1660,7 @@ fn integration_test_retry_clears_the_failed_levels() {
 }
 
 #[test]
-fn project_walks_lifecycle_numbers_iterations_and_completes() {
+fn project_walks_lifecycle_and_completes() {
     let workflow = builtin("project");
     let root = task("project", TaskState::Pending, None);
     let mut state = aggregate(root, vec![], vec![], vec![]);
@@ -1690,19 +1690,9 @@ fn project_walks_lifecycle_numbers_iterations_and_completes() {
         Some("iteration")
     );
     assert_eq!(state.children.last().unwrap().state, TaskState::Pending);
-    let first_iteration = state.children.last().unwrap().task_id;
-    assert_eq!(state.children.last().unwrap().task_id, first_iteration);
+    let iteration = state.children.last().unwrap().task_id;
 
-    let (updated, mutation) =
-        child_changed(&workflow, state, first_iteration, "iteration", "needs_more");
-    assert_eq!(mutation.task.stage.as_deref(), Some("iteration"));
-    assert_eq!(mutation.children.len(), 1);
-    assert_eq!(mutation.children[0].task.title, "Iteration 2");
-    state = absorb(updated, mutation);
-
-    let last_iteration = state.children.last().unwrap().task_id;
-    let (updated, mutation) =
-        child_changed(&workflow, state, last_iteration, "iteration", "approved");
+    let (updated, mutation) = child_changed(&workflow, state, iteration, "iteration", "approved");
     assert_eq!(mutation.task.stage.as_deref(), Some("test_execution"));
     assert_eq!(mutation.children.len(), 1);
     assert_eq!(
@@ -1830,6 +1820,32 @@ fn project_treats_an_abandoned_child_as_a_failed_stage() {
     );
     assert_eq!(mutation.task.state, TaskState::Completed);
     assert_eq!(mutation.task.result.as_deref(), Some("failed"));
+}
+
+#[test]
+fn project_abandoned_iteration_fails_the_stage_instead_of_starting_another_round() {
+    // `iteration` ended its chain with `else if <failure results> {} else { next = true }`,
+    // and `abandoned` - the result `abandon` writes on a completed child - was not in that
+    // list, so giving up on a round was read as "nothing more to do": `next` re-entered
+    // `iteration` and created another `Iteration` child, once per abandon. The stage now
+    // fails on every completed result it does not recognise as success, like the other
+    // stages of the lifecycle.
+    let workflow = builtin("project");
+    let root = task("project", TaskState::InProgress, Some("iteration"));
+    let (_, mutation) = child_changed(
+        &workflow,
+        aggregate(root, vec![], vec![], vec![]),
+        Uuid::now_v7(),
+        "iteration",
+        "abandoned",
+    );
+    assert_eq!(mutation.task.stage.as_deref(), Some("iteration"));
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(mutation.task.result.as_deref(), Some("failed"));
+    assert!(
+        mutation.children.is_empty(),
+        "an abandoned round must not start another iteration"
+    );
 }
 
 #[test]

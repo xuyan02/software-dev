@@ -209,10 +209,10 @@ Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组�
 | `architecture` | `architecture_design` | `approved` → `detailed_design`；失败结果 → 完成任务，`result = 'failed'` |
 | `detailed_design` | `detailed_design` | `approved` → `test_planning`；失败结果 → 完成任务，`result = 'failed'` |
 | `test_planning` | `test_planning` | `approved` → `iteration`；失败结果 → 完成任务，`result = 'failed'` |
-| `iteration` | `iteration` | `approved` → `test_execution`；失败结果 → 完成任务，`result = 'failed'`；其他结果 → 自转移并创建下一个迭代 |
+| `iteration` | `iteration` | `approved` → `test_execution`；其他完成结果（含 `abandoned`）→ 完成任务，`result = 'failed'` |
 | `test_execution` | `test_execution` | `approved` → 完成任务，`result = 'approved'`；失败结果 → 完成任务，`result = 'failed'` |
 
-失败结果指 `failed`、`infeasible` 或 `obsolete`。`iteration` 的自转移会重新执行 `created`，标题为 `Iteration {count_children('iteration') + 1}`，所以编号按已创建的子 Task 递增。
+失败结果指 `failed`、`infeasible` 或 `obsolete`；`iteration` 只把 `completed`/`approved` 当成功，其余完成结果（`abandoned` 等）一律按失败收尾，所以放弃一轮迭代不会重开下一轮，根 Task 直接以 `result = 'failed'` 结束——与 `autonomous_software_development` 的 `development` 一致。该阶段只创建一个子 Task，标题仍按 `Iteration {count_children('iteration') + 1}` 生成（即为 `Iteration 1`）。
 
 根 Task 不会自动重试失败；它以 `failed` 完成后停在固定版本，等待人工处理。
 

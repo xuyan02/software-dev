@@ -124,8 +124,7 @@
     {
       "name": "iteration",
       "vars": {
-        "outcome": {"type": "string", "display_name": "Outcome"},
-        "next": {"type": "bool", "display_name": "Next iteration"}
+        "outcome": {"type": "string", "display_name": "Outcome"}
       },
       "created": [
         {"create_child": {"workflow": "iteration", "title": "Iteration {count_children('iteration') + 1}"}}
@@ -133,13 +132,12 @@
       "events": [
         {
           "event": "child.state_changed",
-          "action": "if event.child.workflow == 'iteration' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else if event.child.result == 'failed' or event.child.result == 'infeasible' or event.child.result == 'obsolete' { outcome = 'failed' } else { next = true } } }"
+          "action": "if event.child.workflow == 'iteration' { if event.child.state == 'failed' { outcome = 'failed' } if event.child.state == 'completed' { if event.child.result == 'completed' or event.child.result == 'approved' { outcome = 'approved' } else { outcome = 'failed' } } }"
         }
       ],
       "transitions": [
         {"on": "outcome == 'approved'", "to": "test_execution"},
-        {"on": "outcome == 'failed'", "action": "result = 'failed'", "to": "ended"},
-        {"on": "next", "to": "iteration"}
+        {"on": "outcome == 'failed'", "action": "result = 'failed'", "to": "ended"}
       ]
     },
     {
