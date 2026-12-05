@@ -84,7 +84,13 @@ async fn main() -> anyhow::Result<()> {
     let policy = Arc::new(DemoPolicy);
     let workflow_dir = std::env::var("FOUNDRY_WORKFLOW_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("workflows"));
+        .unwrap_or_else(|_| {
+            if Path::new("workflows").is_dir() {
+                PathBuf::from("workflows")
+            } else {
+                PathBuf::from("projects/foundry/workflows")
+            }
+        });
     match foundry_domain::task::definition::files::load_directory(&workflow_dir) {
         Ok(count) => tracing::info!(
             directory = %workflow_dir.display(),

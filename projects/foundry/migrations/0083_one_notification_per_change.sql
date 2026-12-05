@@ -64,13 +64,19 @@ end;
 $$ language plpgsql;
 
 drop trigger if exists foundry_issue_change on issues;
+drop trigger if exists foundry_issue_change_insert on issues;
+drop trigger if exists foundry_issue_change_update on issues;
 
-create trigger foundry_issue_change
-after insert or update on issues
+create trigger foundry_issue_change_insert
+after insert on issues
+for each row
+execute function foundry_notify_issue_change();
+
+create trigger foundry_issue_change_update
+after update on issues
 for each row
 when (
-    tg_op = 'INSERT'
-    or new.body is distinct from old.body
+    new.body is distinct from old.body
     or new.status is distinct from old.status
     or new.pool is distinct from old.pool
     or new.assignee_id is distinct from old.assignee_id
