@@ -124,9 +124,9 @@ is_member() {
   [[ -n "${manifest_of["$candidate"]:-}" ]]
 }
 
-# The awk program below reads the dependency tables of one manifest: `declared_dep_names` runs it
+# The awk program below reads the dependency tables of one manifest: `dependency_targets` runs it
 # for a member's declarations, `workspace_renames` for the root's renames. It prints the names as
-# written - the root's renames are applied by `declared_dep_names`, not here. Cargo writes the same
+# written - the root's renames are applied by `dependency_targets`, not here. Cargo writes the same
 # workspace-internal edge in more than one shape, and an edge this reader cannot read is an edge
 # the closure below silently loses - the layer lists then stay green while a reversed edge passes
 # unreported:
@@ -173,7 +173,7 @@ is_member() {
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
 # rename written there is invisible in the member's own manifest: the member names the alias,
 # the edge goes to the package. So the root's renames are read once (`workspace_renames`) and
-# applied to the names a member inherits (`declared_dep_names`). A dependency the member writes
+# applied to the names a member inherits (`dependency_targets`). A dependency the member writes
 # itself (`path = ...`, a version, `package = ...`) names its own target: the root's alias of the
 # same spelling is a different dependency, and Cargo resolves the member's own line.
 #
@@ -193,10 +193,11 @@ is_member() {
 # dependency. `package = "..."` names the real package behind a local alias.
 #
 # The awk variable `mode` selects what it prints: unset prints the dependency names a manifest
-# declares (`declared_dep_names`), with a `<TAB>1` after each name the member inherits from the
-# root; `mode=renames` prints the `alias<TAB>package` pairs of the root's
-# `[workspace.dependencies]` (`workspace_renames`). Both outputs are read from the table shapes
-# above through the same code.
+# declares, with a `<TAB>1` after each name the member inherits from the root, and
+# `dependency_targets` then resolves those inherited names through the root's renames, so what
+# it returns are packages rather than the names as written; `mode=renames` prints the
+# `alias<TAB>package` pairs of the root's `[workspace.dependencies]` (`workspace_renames`). Both
+# outputs are read from the table shapes above through the same code.
 dep_reader_awk="$(cat <<'AWK'
     function trim(s) {
       gsub(/^[[:space:]]+/, "", s)
@@ -281,8 +282,8 @@ dep_reader_awk="$(cat <<'AWK'
       pending_inherit = 0
     }
     # Prints one dependency read from a `key = ...` line of a dependency table, in the shape the
-    # mode asks for: the name as declared (`declared_dep_names`), or the root's alias/package
-    # pair when the line renames one (`workspace_renames`).
+    # mode asks for: the name as declared, for `dependency_targets` to resolve, or the root's
+    # alias/package pair when the line renames one (`workspace_renames`).
     function emit_row(key, name, inherited) {
       if (mode == "renames") {
         if (in_workspace && name != key) print key "\t" name
@@ -290,10 +291,11 @@ dep_reader_awk="$(cat <<'AWK'
       }
       print_name(name, inherited)
     }
-    # Prints one dependency name for `declared_dep_names`, which also has to know whether the
-    # member inherits the name from the root (`name.workspace = true`): only an inherited name is
-    # the root's to rename, so it carries the flag as a second, tab-separated field. A name the
-    # member writes itself is printed alone.
+    # Prints one dependency name, flagged when inherited, for `dependency_targets` to resolve:
+    # that caller has to know whether the member inherits the name from the root
+    # (`name.workspace = true`), because only an inherited name is the root's to rename, so the
+    # flag travels as a second, tab-separated field. A name the member writes itself is printed
+    # alone.
     function print_name(name, inherited) {
       if (inherited) print name "\t1"
       else print name
@@ -500,13 +502,14 @@ dep_reader_awk="$(cat <<'AWK'
 AWK
 )"
 
-# The dependency names `manifest` declares, external ones included; `reachable` keeps the ones
-# that are members. The root's renames apply only to a name the member inherits with
+# The packages each dependency line of `manifest` points at - an inherited alias resolved to the
+# package the root renames it to - external ones included; `reachable` keeps the ones that are
+# members. The root's renames apply only to a name the member inherits with
 # `workspace = true` (the reader marks those): a member that writes the dependency itself - its
 # own `path = ...`, its own version - names its own target, and running the root's map over it
 # would replace a real member with the alias' package. That name is usually not a member, so the
 # edge would be dropped in `reachable` without a word.
-declared_dep_names() {
+dependency_targets() {
   local manifest="$1" name inherited
   [[ -n "$manifest" ]] || return 0
   while IFS=$'\t' read -r name inherited; do
@@ -522,7 +525,7 @@ declared_dep_names() {
 # Prints the renames the workspace root applies, as `alias<TAB>package` pairs, read from the same
 # `Cargo.toml` the members were listed in. The pairs fill `workspace_rename_of`; a member that
 # inherits such an alias (`name.workspace = true`) depends on the package, one that declares the
-# name itself does not (see `declared_dep_names`).
+# name itself does not (see `dependency_targets`).
 workspace_renames() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
@@ -554,7 +557,7 @@ reachable() {
         [[ -n "${seen["$dep"]:-}" ]] && continue
         seen["$dep"]=1
         next+=("$dep")
-      done < <(declared_dep_names "${manifest_of["$name"]:-}")
+      done < <(dependency_targets "${manifest_of["$name"]:-}")
     done
     frontier=("${next[@]}")
   done
