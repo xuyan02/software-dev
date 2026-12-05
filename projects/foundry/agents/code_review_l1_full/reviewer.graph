@@ -1,8 +1,9 @@
 # code_review_l1_full:reviewer
 #
-# A fixed node selects the batch to review; the LLM only reads the files it
-# is given. The gate awards the batch and continues with the next batch of
-# the same score tier until that tier is exhausted.
+# A fixed node chooses the batch: files at the lowest score, padded from the
+# previous tier to ten, or ten random files when every file is at the cap.
+# The LLM only reviews the files it is given; the gate awards the same batch
+# and loops until the starting tier is exhausted.
 
 import "../agent.lib"
 
@@ -10,40 +11,98 @@ def fn foundry.agent.review.full.select.l1 {
   input lang.string
   output lang.string
   script lang.string """
+  local function rng(seed)
+    local state = seed
+    return function(limit)
+      state = (state * 1103515245 + 12345) % 2147483648
+      return (state % limit) + 1
+    end
+  end
+
+  local function seed_of(text)
+    local seed = 0
+    for index = 1, #text do
+      seed = (seed * 31 + string.byte(text, index)) % 2147483647
+    end
+    return seed
+  end
+
+  local function shuffle(list, random)
+    for index = #list, 2, -1 do
+      local other = random(index)
+      list[index], list[other] = list[other], list[index]
+    end
+  end
+
+  local function done()
+    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
+    return "completed"
+  end
+
+  if input == "done" then
+    return done()
+  end
   local stop = nil
   if string.sub(input, 1, 5) == "tier=" then
     stop = tonumber(string.sub(input, 6))
   end
   local files = tool("code", { action = "files", level = 1 })
   local entries = files.entries or {}
-  local minimum = nil
+  if #entries == 0 then
+    return done()
+  end
+  local minimum = 25
   for _, entry in ipairs(entries) do
-    if minimum == nil or entry.score < minimum then
+    if entry.score < minimum then
       minimum = entry.score
     end
   end
-  if minimum == nil or (stop ~= nil and minimum >= stop) then
-    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
-    return "completed"
+  if stop ~= nil and minimum >= stop then
+    return done()
   end
-  table.sort(entries, function(left, right)
-    if left.score ~= right.score then
-      return left.score < right.score
+  local random = rng(seed_of(tostring(ctx.state.task_id)))
+  local selected = {}
+  if minimum == 25 then
+    local pool = {}
+    for _, entry in ipairs(entries) do
+      pool[#pool + 1] = entry
     end
-    return left.path < right.path
-  end)
+    shuffle(pool, random)
+    for index = 1, math.min(10, #pool) do
+      selected[#selected + 1] = pool[index]
+    end
+  else
+    local tier = {}
+    for _, entry in ipairs(entries) do
+      if entry.score == minimum then
+        tier[#tier + 1] = entry
+      end
+    end
+    table.sort(tier, function(left, right) return left.path < right.path end)
+    for index = 1, math.min(10, #tier) do
+      selected[#selected + 1] = tier[index]
+    end
+    if #selected < 10 and minimum >= 5 then
+      local previous = {}
+      for _, entry in ipairs(entries) do
+        if entry.score == minimum - 5 then
+          previous[#previous + 1] = entry
+        end
+      end
+      shuffle(previous, random)
+      local index = 1
+      while #selected < 10 and index <= #previous do
+        selected[#selected + 1] = previous[index]
+        index = index + 1
+      end
+    end
+  end
+  if #selected == 0 then
+    return done()
+  end
   local lines = {}
-  for _, entry in ipairs(entries) do
-    if #lines >= 10 then
-      break
-    end
-    if entry.score == minimum then
-      lines[#lines + 1] = string.format("%s (score %d)", entry.path, entry.score)
-    end
-  end
-  if #lines == 0 then
-    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
-    return "completed"
+  for _, entry in ipairs(selected) do
+    lines[#lines + 1] = string.format("%s (score %d)", entry.path, entry.score)
   end
   local task = ""
   if stop == nil then
@@ -72,39 +131,88 @@ def fn foundry.agent.review.full.gate.l1 {
   input foundry.agent.result
   output lang.string
   script foundry.agent.result """
+  local function rng(seed)
+    local state = seed
+    return function(limit)
+      state = (state * 1103515245 + 12345) % 2147483648
+      return (state % limit) + 1
+    end
+  end
+
+  local function seed_of(text)
+    local seed = 0
+    for index = 1, #text do
+      seed = (seed * 31 + string.byte(text, index)) % 2147483647
+    end
+    return seed
+  end
+
+  local function shuffle(list, random)
+    for index = #list, 2, -1 do
+      local other = random(index)
+      list[index], list[other] = list[other], list[index]
+    end
+  end
+
   local files = tool("code", { action = "files", level = 1 })
   local entries = files.entries or {}
-  local minimum = nil
+  local minimum = 25
   for _, entry in ipairs(entries) do
-    if minimum == nil or entry.score < minimum then
+    if entry.score < minimum then
       minimum = entry.score
     end
   end
-  if minimum == nil then
-    return "tier=0"
-  end
-  table.sort(entries, function(left, right)
-    if left.score ~= right.score then
-      return left.score < right.score
-    end
-    return left.path < right.path
-  end)
+  local random = rng(seed_of(tostring(ctx.state.task_id)))
   local selected = {}
-  for _, entry in ipairs(entries) do
-    if #selected >= 10 then
-      break
+  if minimum == 25 then
+    local pool = {}
+    for _, entry in ipairs(entries) do
+      pool[#pool + 1] = entry
     end
-    if entry.score == minimum then
-      selected[#selected + 1] = {
+    shuffle(pool, random)
+    for index = 1, math.min(10, #pool) do
+      selected[#selected + 1] = pool[index]
+    end
+  else
+    local tier = {}
+    for _, entry in ipairs(entries) do
+      if entry.score == minimum then
+        tier[#tier + 1] = entry
+      end
+    end
+    table.sort(tier, function(left, right) return left.path < right.path end)
+    for index = 1, math.min(10, #tier) do
+      selected[#selected + 1] = tier[index]
+    end
+    if #selected < 10 and minimum >= 5 then
+      local previous = {}
+      for _, entry in ipairs(entries) do
+        if entry.score == minimum - 5 then
+          previous[#previous + 1] = entry
+        end
+      end
+      shuffle(previous, random)
+      local index = 1
+      while #selected < 10 and index <= #previous do
+        selected[#selected + 1] = previous[index]
+        index = index + 1
+      end
+    end
+  end
+  if #selected > 0 then
+    local files_to_score = {}
+    for _, entry in ipairs(selected) do
+      files_to_score[#files_to_score + 1] = {
         path = entry.path,
         blob_sha = entry.blob_sha,
       }
     end
-  end
-  if #selected > 0 then
-    tool("code", { action = "scores", level = 1, files = selected })
+    tool("code", { action = "scores", level = 1, files = files_to_score })
   end
   tool("code", { action = "prune_scores" })
+  if minimum == 25 then
+    return "done"
+  end
   return "tier=" .. tostring(minimum + 5)
   """
 }
