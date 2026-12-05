@@ -1,11 +1,13 @@
 //! In-memory persistence for Git merge requests.
 //!
 //! Lock order: `projects` -> `tasks` -> `git_merge_requests` -> `git_review_threads` ->
-//! `git_review_comments` (the checks and the diff of a request are taken after the request
-//! itself, like the request row does not need them). Every write here follows it, so two of
-//! them cannot wait for each other's locks: `insert_thread` stores the thread under
-//! `git_review_threads` and only then the comment under `git_review_comments`, and
-//! `ProjectRepository::delete` takes the same pair in the same order.
+//! `git_review_comments`, with the checks and the diff of a request taken after the request
+//! they belong to (`git_merge_requests` -> `git_merge_request_checks` in `insert_check`,
+//! `git_merge_requests` -> `git_merge_request_diffs` in `save_diff`).
+//! `ProjectRepository::delete` takes the same locks and clears the same rows in that order.
+//! Every write here follows it, so two of them cannot wait for each other's locks:
+//! `insert_thread` stores the thread under `git_review_threads` and only then the comment
+//! under `git_review_comments`, and `add_comment` takes that same pair in the same order.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;

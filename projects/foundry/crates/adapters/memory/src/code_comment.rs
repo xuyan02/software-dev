@@ -26,10 +26,13 @@ impl CodeCommentRepository for InMemoryStore {
         // `author_id ... references accounts (id)`), so they are re-checked under the critical
         // section that stores the comment, in the crate's `projects` -> `tasks` ->
         // `code_comments` order (the order `ProjectRepository::delete` takes its locks in).
-        // Written without the checks, a comment could point at a project or a task a delete
-        // had already removed - nothing would read it, since `list_project_threads` needs a
-        // live project id, and the delete never runs twice - or at an author that does not
-        // exist, which the read paths now skip (Postgres joins the accounts table away).
+        // Written without the checks, a comment could point at a project or a task that a
+        // delete had already removed: the delete never runs twice, so nothing reclaims the
+        // row, and neither read path checks for a live project - `get_thread` reads by comment
+        // id, `list_project_threads` filters on `project_id` alone - so the comment of a
+        // deleted project stayed readable (which is why `ProjectRepository::delete` clears
+        // `code_comments` too). The author is the other half: a thread whose account is
+        // missing is skipped by the read paths instead (the accounts join of `thread_view`).
         //
         // The id is a primary key there too: a second `insert_comment` with an id that is
         // already stored must not silently replace the comment (body, author, audit columns)
@@ -370,7 +373,8 @@ mod tests {
     /// `code_comments.project_id references projects (id)`, `task_id references tasks (id)` and
     /// `author_id references accounts (id)` (`migrations/0088_code_comments.sql`): a write that
     /// names a row that is not there is an error there and stores nothing, and here it used to
-    /// store a comment no read path could reach (`list_project_threads` needs a live project).
+    /// store a comment that outlived the project or task it named (no path reclaims it, and
+    /// `get_thread`/`list_project_threads` still return it).
     #[tokio::test]
     async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone() {
         let (store, project, task, author) = store_with_task().await;
@@ -507,11 +511,14 @@ mod tests {
         assert_eq!(
             threads.len(),
             1,
-            "the comment of the missing author is shown"
+            "the comment with a missing author is listed"
         );
-        assert_eq!(threads[0].id, kept.id);
+        let kept_thread = threads
+            .iter()
+            .find(|thread| thread.id == kept.id)
+            .expect("the kept comment was dropped from the listing");
         assert!(
-            threads[0].replies.is_empty(),
+            kept_thread.replies.is_empty(),
             "a reply whose author is gone is shown"
         );
 
@@ -519,13 +526,14 @@ mod tests {
             store.get_thread(dangling.id).await.unwrap().is_none(),
             "a comment whose author is gone is returned as a thread"
         );
-        assert!(
+        assert_eq!(
             store
                 .list_project_threads(project.id, "code/task-1", None, None)
                 .await
                 .unwrap()
-                .len()
-                == 1
+                .len(),
+            1,
+            "the project listing does not hold exactly the kept comment"
         );
     }
 }
