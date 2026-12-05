@@ -100,7 +100,10 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 这份清单。已有的历史任务继续按自己 pin 的版本解析运行。
 
 `dispatch` 阶段由 Scanner 智能体完成基础同步和变化扫描，完成后直接发送 `dispatch:groups_created` 进入结构
-盘点，新建任务不创建 `code_summary_group` 子任务。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
+盘点，新建任务不创建 `code_summary_group` 子任务。操作名沿用 `groups_created` 而不是改成「扫描完成」：
+技能文本随二进制提供、不随工作流版本化（`crates/agent-runtime/src/skills.rs`），pin 到旧版本的任务和当前
+的发送方发的都是这个名字，改名会让技能里的发送名和新定义对不上；本版本里这个名字只表示「扫描完成」，
+不再创建组。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
 描结果动态切分、定义期无法枚举的，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建
 任务走不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
 → `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于 pin 到旧版本、已经带着
