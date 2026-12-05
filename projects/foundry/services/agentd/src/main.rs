@@ -1752,12 +1752,23 @@ mod tests {
 
     fn tool_names_in_instructions() -> BTreeSet<String> {
         let foundry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // Read the skills from the runtime's own table instead of walking
+        // `crates/agent-runtime/skills`: `skills.rs` decides what an agent
+        // actually receives, and one of its `include_str!`s points outside that
+        // directory (`docs/design/project-document-writing-guide.md`). A
+        // directory walk would silently stop covering it the moment it names a
+        // tool, which is the drift this test exists to catch.
+        let mut names = BTreeSet::new();
+        for skill in foundry_agent_runtime::skills::all() {
+            names.extend(tool_names_in_markdown(skill.prompt));
+        }
+
+        // Prompts and the workflow description are files the runtime reads
+        // directly, so they have no table to derive them from.
         let mut files = Vec::new();
-        markdown_files(&foundry.join("crates/agent-runtime/skills"), &mut files);
         markdown_files(&foundry.join("agents/prompts"), &mut files);
         files.push(foundry.join("workflows/agents.md"));
-
-        let mut names = BTreeSet::new();
         for file in files {
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));

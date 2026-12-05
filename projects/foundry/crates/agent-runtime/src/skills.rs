@@ -98,6 +98,17 @@ pub fn skill(id: &str) -> Option<&'static Skill> {
     SKILLS.iter().find(|skill| skill.id == id)
 }
 
+/// Every skill the runtime can compose into a system prompt.
+///
+/// This is the authoritative list: a prompt is shipped only if it appears here,
+/// so tests that police what the instructions may ask a model to call read the
+/// prompts from this table rather than from the `skills/` directory. The two are
+/// not the same set - `project-document-writing-guide` lives under
+/// `docs/design/` - and a directory walk silently skips every prompt outside it.
+pub fn all() -> &'static [Skill] {
+    SKILLS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillError(pub String);
 
