@@ -44,9 +44,12 @@ set -euo pipefail
 
 # The one place the contract is spelled out: the workspace directory is the only argument, and an
 # argument that is not understood is a different error from a directory that does not exist, so the
-# two are not merged. The text goes to stderr for an error and to stdout for `-h` (the second word
-# after the function name), because help is the one path whose output is the point - a caller that
-# pipes it (`| grep`, `| less`) gets nothing otherwise.
+# two are not merged. The text goes to stderr for an error and to stdout when the argument is
+# `stdout`, because help is the one path whose output is the point - a caller that pipes it
+# (`| grep`, `| less`) gets nothing otherwise. `scripts/check-migrations.sh` deliberately differs,
+# writing both its `usage()` and its `-h` output to stderr; aligning the two scripts belongs to a
+# change of its own. The name is spelled out below instead of taken from `$(basename "$0")` as that
+# script does, so the line a caller reads is the same however the check was reached.
 usage() {
   local fd=2
   [[ "${1:-}" == stdout ]] && fd=1

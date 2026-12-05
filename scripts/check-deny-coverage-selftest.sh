@@ -457,6 +457,8 @@ run_case deny build-denies-spread build spread 1 \
   "layer build denies spread, which it depends on" || status=1
 run_case deny spread-denies-spreadtail spread spreadtail 1 \
   "layer spread denies spreadtail, which it depends on" || status=1
+run_case deny spreadtail-denies-override spreadtail override 1 \
+  "layer spreadtail denies override, which it depends on" || status=1
 run_case deny override-denies-shadowed override shadowed 1 \
   "layer override denies shadowed, which it depends on" || status=1
 run_case deny shadowed-denies-tblreal shadowed tblreal 1 \
