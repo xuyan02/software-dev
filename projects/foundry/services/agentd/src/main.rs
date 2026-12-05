@@ -1538,7 +1538,22 @@ fn build_runtime(
 /// (`task_bind_actor`, `task_remove_link`, `tasks_list`, `tasks_ready_list`,
 /// `task_start`) are still in the crate and were never registered either; they
 /// stay out of this list, and the registry test fails if an instruction starts
-/// naming one.
+/// naming one (the scan collects every tool-shaped inline name, not only names
+/// matching a prefix, so `tasks_list` is not a blind spot).
+///
+/// `trigger_create`/`trigger_list` are registered because
+/// `skills/design-consistency.md` tells the design-consistency maintenance
+/// roles to create the periodic-scan trigger. The registry is shared by every
+/// role, so triage sees the same tool; `skills/issue-loop.md` and
+/// `workflows/agents.md` therefore state the rule as a role constraint
+/// ("triage does not create triggers"), not as a missing capability.
+///
+/// The capsule scenario toolset (`service_*`, `artifact_*`, `browser`,
+/// `desktop_*`) that `skills/test-execution.md` describes is *not* registered
+/// here: agentd does not wire it up (the `Service*Tool`s in `agentd::services`
+/// are not even compiled), and implementing new tools is outside this change.
+/// The registry test names that gap explicitly instead of dropping those
+/// instructions' tool names silently.
 fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
@@ -1592,24 +1607,83 @@ mod tests {
         }
     }
 
-    /// Inline spans that have a tool-name shape but are payload fields, not
-    /// tools. `issue_id` is the task input field every Issue-related skill
-    /// names; keeping the exception explicit makes a new entry a decision.
-    const NOT_TOOLS: &[&str] = &["issue_id"];
-
-    /// The complete tool names a tool family can produce. `code` is exact
-    /// (matching it as a prefix would swallow `code_develop`), the rest are
-    /// families or exact names.
-    const TOOL_NAME_PREFIXES: &[&str] = &["task_", "issue_", "trigger_"];
-    const TOOL_NAME_SUFFIXES: &[&str] = &["_pool_batch"];
-    const TOOL_NAMES: &[&str] = &[
-        "project",
-        "code",
-        "shell",
-        "merge_request",
-        "git_merge_request",
-        "read_image",
+    /// Inline spans that have a tool-name shape but are not tools. Grouped by
+    /// what they are, so that a new entry is a decision and not a patch that
+    /// makes a red test green. `the_scanner_exclusions_are_not_registered_tools`
+    /// fails if one of these is ever registered, and
+    /// `the_registry_covers_every_tool_name_the_instructions_use` fails when a
+    /// tool-shaped name is neither registered nor listed here or in
+    /// `TOOLS_OUTSIDE_THE_REGISTRY`.
+    const NOT_TOOLS: &[&str] = &[
+        // Fields and values the instructions pass to a tool or read from an
+        // object: `issue_get`'s argument, Arche object fields, MR fields.
+        "app_form",
+        "arche_branch",
+        "arche_url",
+        "display_name",
+        "duplicate_of",
+        "empty_output",
+        "git_branch",
+        "git_repository",
+        "issue_id",
+        "known_hosts",
+        "merge_request_id",
+        "return_value",
+        "source_commit",
+        "test_capsule",
+        "update_text",
+        // `merge_request` actions rather than tool names; the test asserts they
+        // are in the registered tool's action enum.
+        "create_for_task",
+        "delete_branch",
+        "get_for_task",
+        // Workflow, stage, role and group names (`code_develop`,
+        // `design_iteration`, `style_inspection`, ...).
+        "architecture_design_iteration",
+        "code_develop",
+        "code_summary_group",
+        "cohesion_inspection",
+        "conflict_resolution",
+        "consistency_inspection",
+        "design_baseline",
+        "design_change",
+        "design_consistency_maintenance",
+        "design_correction",
+        "design_inspection",
+        "design_iteration",
+        "detailed_design_iteration",
+        "development_iteration",
+        "in_progress",
+        "logic_inspection",
+        "requirements_analysis",
+        "style_inspection",
     ];
+
+    /// Tool names the shipped instructions call that this registry does not
+    /// provide: the capsule scenario toolset in `skills/test-execution.md`
+    /// (services, artifacts, browser, desktop). agentd never registers them -
+    /// the `Service*Tool`s in `services/agentd/src/services.rs` are not even
+    /// compiled - and this change registers existing tools only, so the gap is
+    /// recorded here instead of being dropped by a shape filter. The registry
+    /// test asserts the set of referenced-but-unregistered names is exactly this
+    /// list, so a new gap cannot hide behind it.
+    const TOOLS_OUTSIDE_THE_REGISTRY: &[&str] = &[
+        "artifact_logs",
+        "artifact_start",
+        "artifact_status",
+        "artifact_stop",
+        "browser",
+        "desktop_input",
+        "desktop_screenshot",
+        "service_logs",
+        "service_start",
+        "service_status",
+        "service_stop",
+    ];
+
+    /// Exact tool names without an underscore, which the shape rule below could
+    /// not recognise on its own. A new single-word tool has to be added here.
+    const TOOL_NAMES: &[&str] = &["project", "code", "shell"];
 
     fn markdown_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
@@ -1624,13 +1698,33 @@ mod tests {
         }
     }
 
+    /// Whether an inline span could be a tool name: a lowercase ASCII
+    /// identifier that contains an underscore, or a single-word name from one of
+    /// the exact lists (`project`/`code`/`shell` are registered, `browser` is
+    /// part of the recorded capsule gap). The rule is deliberately broad -
+    /// `tasks_list`, `tasks_ready_list`, `read_file`, `write_file` and
+    /// `edit_file` all match it - because a referenced tool name the scan
+    /// ignores is the failure the registry test exists to catch. Non-tools that
+    /// match it are listed in `NOT_TOOLS`; a new single-word tool name has to be
+    /// added to `TOOL_NAMES` or `TOOLS_OUTSIDE_THE_REGISTRY`.
+    fn has_tool_name_shape(name: &str) -> bool {
+        let identifier = name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        identifier
+            && (name.contains('_')
+                || TOOL_NAMES.contains(&name)
+                || TOOLS_OUTSIDE_THE_REGISTRY.contains(&name))
+    }
+
     /// The tool names the shipped instructions ask a model to call.
     ///
     /// The scan is intentionally shallow: a fenced block is skipped (it holds
-    /// shell commands), then every inline `code` span that has a tool-name shape
-    /// is collected. It over-approximates - a payload field with a tool-name
-    /// shape has to be listed in `NOT_TOOLS` - because missing a referenced tool
-    /// is the failure that matters here.
+    /// shell commands and payloads), then every inline `code` span that has a
+    /// tool-name shape is collected. It over-approximates - any other inline
+    /// identifier with an underscore has to be listed in `NOT_TOOLS` - because
+    /// missing a referenced tool is the failure that matters here.
     fn tool_names_in_markdown(source: &str) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         let mut in_fence = false;
@@ -1650,18 +1744,7 @@ mod tests {
                 };
                 let name = &after[..end];
                 rest = &after[end + 1..];
-                let shaped = name.starts_with(|c: char| c.is_ascii_lowercase())
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                    && (TOOL_NAME_PREFIXES
-                        .iter()
-                        .any(|prefix| name.starts_with(*prefix))
-                        || TOOL_NAME_SUFFIXES
-                            .iter()
-                            .any(|suffix| name.ends_with(*suffix))
-                        || TOOL_NAMES.contains(&name));
-                if shaped && !NOT_TOOLS.contains(&name) {
+                if has_tool_name_shape(name) && !NOT_TOOLS.contains(&name) {
                     names.insert(name.to_string());
                 }
             }
@@ -1707,7 +1790,12 @@ mod tests {
             "the scan found no tool names at all; it would pass on any typo"
         );
 
-        let missing: Vec<&String> = referenced.difference(&registered).collect();
+        // The only referenced names allowed to be missing are the recorded gap
+        // below; everything else has to resolve in the registry.
+        let missing: Vec<&String> = referenced
+            .difference(&registered)
+            .filter(|name| !TOOLS_OUTSIDE_THE_REGISTRY.contains(&name.as_str()))
+            .collect();
         assert!(
             missing.is_empty(),
             "instructions name tools the registry does not have: {missing:?}\n             registered: {registered:?}"
@@ -1717,6 +1805,74 @@ mod tests {
             assert!(
                 registered.contains(name),
                 "{name} must be registered for an agent whose graph declares a shell"
+            );
+        }
+    }
+
+    /// The gap has to stay exactly the listed capsule toolset in both
+    /// directions: a referenced tool the registry lacks must be declared, and a
+    /// declared name must still be referenced (otherwise the entry is stale and
+    /// silently excuses a future name).
+    #[test]
+    fn the_tool_gap_is_exactly_the_listed_capsule_toolset() {
+        let registered = registered_names(Some(Arc::new(NoShell)));
+        let referenced = tool_names_in_instructions();
+        let missing: BTreeSet<String> = referenced.difference(&registered).cloned().collect();
+        let declared: BTreeSet<String> = TOOLS_OUTSIDE_THE_REGISTRY
+            .iter()
+            .filter(|name| referenced.contains(**name))
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            missing, declared,
+            "referenced-but-unregistered tools must be exactly TOOLS_OUTSIDE_THE_REGISTRY"
+        );
+        for name in TOOLS_OUTSIDE_THE_REGISTRY {
+            assert!(
+                referenced.contains(*name),
+                "{name} is declared as a gap but no instruction names it any more"
+            );
+        }
+    }
+
+    /// Neither exclusion list may hide a tool that is actually registered: that
+    /// would look like coverage while the registry test never sees the name.
+    #[test]
+    fn the_scanner_exclusions_are_not_registered_tools() {
+        let registered = registered_names(Some(Arc::new(NoShell)));
+        for name in NOT_TOOLS.iter().chain(TOOLS_OUTSIDE_THE_REGISTRY) {
+            assert!(
+                !registered.contains(*name),
+                "{name} is registered and must not be filtered out of the scan"
+            );
+        }
+    }
+
+    /// The `merge_request` action names the skills pass in `action` are not tool
+    /// names; they are asserted against the registered tool's schema so a
+    /// renamed action fails here too.
+    #[test]
+    fn the_merge_request_actions_the_instructions_use_are_in_the_schema() {
+        let client = Arc::new(FoundryClient::new(
+            "http://127.0.0.1:1",
+            "test-token",
+            "project-1",
+        ));
+        let tools = build_tools(&client, Some(Arc::new(NoShell)));
+        let schema = tools
+            .definition("merge_request")
+            .expect("merge_request is registered")
+            .input_schema;
+        let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("the merge_request tool declares its actions")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for action in ["create_for_task", "get_for_task", "delete_branch"] {
+            assert!(
+                actions.contains(&action),
+                "skills call merge_request {action}; the tool declares {actions:?}"
             );
         }
     }
@@ -1734,16 +1890,34 @@ mod tests {
     }
 
     /// The registry test is only as good as the scanner, so the scanner has its
-    /// own case: a one-letter typo is a name, a fenced command is not.
+    /// own case: a one-letter typo is a name, so is a name outside the
+    /// `task_`/`issue_`/`trigger_` families and a file-tool name, while a fenced
+    /// command and a payload field are not.
     #[test]
-    fn the_scanner_finds_a_misspelt_tool_name_and_skips_fences() {
+    fn the_scanner_finds_every_shaped_tool_name_and_skips_fences() {
         let names = tool_names_in_markdown(
             "1. `task_links_listt` 找到当前任务的 Issue。\n\
+             2. `tasks_list`、`tasks_ready_list`、`read_file`、`write_file`、`edit_file`、`service_start`。\n\
+             3. `issue_id` 是参数，不是工具。\n\
              ```bash\n\
              `not_a_tool`\n\
              ```\n",
         );
-        assert!(names.contains("task_links_listt"));
+        for name in [
+            "task_links_listt",
+            "tasks_list",
+            "tasks_ready_list",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "service_start",
+        ] {
+            assert!(
+                names.contains(name),
+                "the scanner dropped {name}: {names:?}"
+            );
+        }
+        assert!(!names.contains("issue_id"));
         assert!(!names.contains("not_a_tool"));
     }
 
