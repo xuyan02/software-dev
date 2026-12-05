@@ -6,14 +6,16 @@ cd "$ROOT"
 
 # Workspaces that are deliberately not members of the root workspace: each one
 # carries `[workspace]` in its own Cargo.toml (see docs/projects.md). Because
-# `--workspace` below never reaches them, their fmt/clippy/test and their
-# licenses, advisories and duplicate-version check has to be run here
-# explicitly, or nothing in any gate would look at them. Dependency direction is
-# deliberately not checked for them: `deny-layers.toml` names the root
-# workspace's members only, and these two are not members. Every directory
-# listed here must carry a `[workspace]` of its own; a member crate does not
-# belong in this list (the root `--workspace` above already covers it, and
-# `cargo` would climb up to the root workspace and re-run everything).
+# `--workspace` below never reaches them, their fmt/clippy/test and their `cargo
+# deny check` have to be run here explicitly, or nothing in any gate would look
+# at them. Of the policies that check reads, only `licenses` and `advisories` can
+# fail this step - `multiple-versions` is `warn` in `deny.toml`, so it is
+# reported but is not a failure condition. Dependency direction is deliberately
+# not checked for them: `deny-layers.toml` names the root workspace's members
+# only, and these two are not members. Every directory listed here must carry a
+# `[workspace]` of its own; a member crate does not belong in this list (the root
+# `--workspace` above already covers it, and `cargo` would climb up to the root
+# workspace and re-run everything).
 STANDALONE=(
   projects/foundry/capsules/android-capsule
   projects/foundry/capsules/browser-capsule
@@ -27,15 +29,16 @@ STANDALONE=(
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-# deny.toml (`licenses`, `advisories`) and deny-layers.toml (dependency direction)
-# are policy, not documentation: they only hold if a gate reads them. The layer
-# rule and why it lives in its own file are described in `deny-layers.toml`; the
-# check below fails while that declaration and the dependency graph cargo reports
-# disagree (a missing entry, an entry for a member the layer can reach, a layer
-# naming itself). It cannot tell a legitimate direction change from a violation, so
-# a direction change has to edit the declaration, and the review decides there. The
-# self-test pins one fixture per manifest shape that graph can carry, so a hole in
-# one of those shapes fails here instead of leaving the lists green.
+# deny.toml (`licenses`, `advisories`, `multiple-versions`) and deny-layers.toml
+# (dependency direction) are policy, not documentation: they only hold if a gate
+# reads them. The layer rule and why it lives in its own file are described in
+# `deny-layers.toml`; the check below fails while that declaration and the
+# dependency graph cargo reports disagree (a missing entry, an entry for a member
+# the layer can reach, a layer naming itself). It cannot tell a legitimate
+# direction change from a violation, so a direction change has to edit the
+# declaration, and the review decides there. The self-test pins one fixture per
+# manifest shape that graph can carry, so a hole in one of those shapes fails here
+# instead of leaving the lists green.
 scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
 cargo deny check
@@ -57,7 +60,8 @@ for dir in "${STANDALONE[@]}"; do
     cargo test --workspace --locked
     # Same policy as the root: these crates ship, and their dependency trees
     # are not part of the root lock file, so `cargo deny check` above never
-    # looks at them.
+    # looks at them. `licenses` and `advisories` can fail this step; the
+    # `multiple-versions` warning is reported, and as in the root run it does not.
     cargo deny check
   )
 done
