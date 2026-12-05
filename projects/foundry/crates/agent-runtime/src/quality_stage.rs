@@ -16,6 +16,7 @@ use crate::arche_upload::ArcheUploadNode;
 use crate::quality_gate::QualityGate;
 use crate::quality_review::{CommentSnapshotNode, QualityGateNode};
 use crate::tool_shell::{call_shell, command_error, quote};
+use crate::workspace::{self, Project, Target, ToolCommands};
 use crate::{AgentRunRequest, RunError, RunResult, TaskCompleteNode};
 use async_trait::async_trait;
 use graph_agent::{
@@ -446,38 +447,33 @@ struct StagePrepareNode {
 impl Node for StagePrepareNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let task_id = ctx.var::<String>("task_id")?;
-        let project = project_info(ctx).await?;
-        let result = match prepare_arche(
-            ctx,
-            &project,
-            &task_id,
-            self.spec.branch_prefix,
-            self.create_branch,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => return Ok(json!({ "failed": true, "error": error })),
+        let project = Project::read(ctx).await?;
+        // Only the conflict round needs the target branch in this branch: every other
+        // stage starts from it and its own commits are the design work. `--onto` walks
+        // the same three-way object merge as `pull --rebase`, so an object both sides
+        // changed still ends the round with a named conflict instead of a merge request
+        // that can never be fast-forwarded.
+        let stage = ctx.var::<String>("stage").unwrap_or_default();
+        let onto = (stage.trim() == "conflict_resolution").then_some(project.arche_branch.as_str());
+        let target = Target {
+            branch_prefix: self.spec.branch_prefix,
+            create_branch: self.create_branch,
+            onto,
         };
-        if let Some(workspace) = result.get("workspace").and_then(Value::as_str) {
-            ctx.set_var("workspace", workspace.to_owned())?;
-        }
-        if let Some(arche_workspace) = result.get("arche_workspace").and_then(Value::as_str) {
-            ctx.set_var("arche_workspace", arche_workspace.to_owned())?;
-        }
-        for (var, field) in [
-            ("project_id", "id"),
-            ("arche_url", "arche_url"),
-            ("arche_branch", "arche_branch"),
-        ] {
-            if let Some(value) = project.get(field).and_then(Value::as_str) {
-                ctx.set_var(var, value.to_owned())?;
-            }
-        }
-        if let Some(branch) = result.get("branch").and_then(Value::as_str) {
-            ctx.set_var("task_branch", branch.to_owned())?;
-        }
-        Ok(result)
+        let prepared =
+            match workspace::prepare(&mut ToolCommands(ctx), &project, &task_id, &target).await {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(json!({ "failed": true, "error": error })),
+            };
+        workspace::publish(ctx, &project, Some(&prepared))?;
+        Ok(json!({
+            "failed": false,
+            "workspace": workspace::WORKSPACE,
+            "arche_workspace": workspace::WORKSPACE,
+            "branch": prepared.branch,
+            "created": prepared.created,
+            "remote_branch": prepared.remote_branch,
+        }))
     }
 
     fn to(&self, output: &Value, _ctx: &Context) -> Result<TransitionIndex, NodeError> {
@@ -535,324 +531,6 @@ impl Node for StageVerifyNode {
     fn transition_count(&self) -> usize {
         2
     }
-}
-
-/// Sync an existing branch before the agent starts working.
-///
-/// `onto` is the branch this work merges into. A merge request is fast-forwarded,
-/// which needs the target to be an ancestor of the source branch; a source that
-/// fell behind the target (another task merged first) can never satisfy that, and
-/// `arche pull --rebase` alone only brings the commits of the branch itself. So the
-/// sync rebases the branch onto the remote tip of `onto`, which is what makes the
-/// next merge a fast-forward instead of a conflict round that repeats unchanged.
-///
-/// Prepared workspaces are disposable. If pulling fails for any reason, take
-/// the remote branch as-is and discard the local branch commit, index and
-/// worktree changes.
-async fn pull_before_work(
-    ctx: &mut Context,
-    workspace: &str,
-    onto: Option<&str>,
-) -> Result<(), String> {
-    let onto = onto.map(str::trim).filter(|branch| !branch.is_empty());
-    let command = match onto {
-        Some(branch) => format!("arche pull --rebase --onto {}", quote(branch)),
-        None => "arche pull --rebase".to_owned(),
-    };
-    let output = call_shell(ctx, &format!("cd {} && {command}", quote(workspace))).await?;
-    if output.exit_code == Some(0) {
-        return Ok(());
-    }
-    let pull_error = command_error(&command, &output);
-    let discard = call_shell(
-        ctx,
-        &format!("cd {} && arche pull --discard", quote(workspace)),
-    )
-    .await?;
-    if discard.exit_code == Some(0) {
-        return Ok(());
-    }
-    Err(format!(
-        "{pull_error}\n{}",
-        command_error("arche pull --discard", &discard)
-    ))
-}
-
-async fn prepare_arche(
-    ctx: &mut Context,
-    project: &Value,
-    task_id: &str,
-    branch_prefix: &str,
-    create_branch: bool,
-) -> Result<Value, String> {
-    let workspace = "/home/project".to_owned();
-    let arche_workspace = workspace.clone();
-    let url = project
-        .get("arche_url")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let base = project
-        .get("arche_branch")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if url.trim().is_empty() {
-        return Err("project has no Arche design remote".to_owned());
-    }
-    // Only the conflict round needs the target branch in this branch: every other
-    // stage starts from it and its own commits are the design work. `--onto` walks
-    // the same three-way object merge as `pull --rebase`, so an object both sides
-    // changed still ends the round with a named conflict instead of a merge request
-    // that can never be fast-forwarded.
-    let stage = ctx.var::<String>("stage").unwrap_or_default();
-    let rebase_onto = if stage.trim() == "conflict_resolution" {
-        Some(base.clone())
-    } else {
-        None
-    };
-    let branch = if branch_prefix.ends_with('/') || branch_prefix.ends_with('-') {
-        format!("{}{}", branch_prefix, task_id.trim())
-    } else {
-        format!("{}-{}", branch_prefix.trim_end_matches('-'), task_id.trim())
-    };
-
-    let project_exists = shell_ok(ctx, format!("test -d {}", quote(&workspace))).await?;
-    let healthy = project_exists && is_healthy(ctx, &arche_workspace, &url).await?;
-    if project_exists && !healthy {
-        shell_run(ctx, format!("rm -rf {}", quote(&workspace))).await?;
-    }
-    if !project_exists || !healthy {
-        shell_run(ctx, format!("mkdir -p {}", quote(&workspace))).await?;
-        let clone = if base.trim().is_empty() {
-            format!("arche clone {} {}", quote(&url), quote(&arche_workspace))
-        } else {
-            format!(
-                "arche clone {} {} --branch {}",
-                quote(&url),
-                quote(&arche_workspace),
-                quote(&base)
-            )
-        };
-        shell_run(ctx, clone).await?;
-    } else {
-        shell_run(
-            ctx,
-            format!("cd {} && arche fetch", quote(&arche_workspace)),
-        )
-        .await?;
-    }
-
-    let head_path = format!("{}/.arche/HEAD", arche_workspace);
-    let on_branch = shell_ok(
-        ctx,
-        format!(
-            "test \"$(cat {})\" = {}",
-            quote(&head_path),
-            quote(&format!("ref: refs/heads/{branch}"))
-        ),
-    )
-    .await?;
-
-    let remote_branch = format!("{}/.arche/refs/remotes/origin/{}", arche_workspace, branch);
-    let remote_exists = shell_ok(ctx, format!("test -f {}", quote(&remote_branch))).await?;
-    let local_branch = format!("{}/.arche/refs/heads/{}", arche_workspace, branch);
-    let local_exists = shell_ok(ctx, format!("test -f {}", quote(&local_branch))).await?;
-    let mut created = false;
-    if remote_exists {
-        // Reusing an existing branch: never discard the agent's workspace.
-        // Already being on the branch is the normal retry/reviewer case.
-        if !on_branch {
-            shell_run(
-                ctx,
-                format!(
-                    "cd {} && arche checkout {}",
-                    quote(&arche_workspace),
-                    quote(&branch)
-                ),
-            )
-            .await?;
-            pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
-        } else {
-            // A previous run may have left the workspace on the branch while
-            // another agent advanced the remote. Fast-forward when the
-            // workspace is clean; keep uncommitted work otherwise.
-            let report = status(ctx, &arche_workspace).await?;
-            if report.staged.is_empty() && report.unstaged.is_empty() {
-                pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
-            }
-        }
-    } else {
-        if !create_branch {
-            return Ok(json!({
-                "failed": true,
-                "error": format!(
-                    "remote branch {branch} does not exist and create_branch is false"
-                ),
-                "workspace": workspace,
-                "arche_workspace": arche_workspace,
-                "branch": branch,
-            }));
-        }
-        if !on_branch {
-            // Creating a fresh work branch is the only case that discards
-            // leftovers: start from the current base branch, never from
-            // whatever the workspace happened to check out last.
-            shell_run(
-                ctx,
-                format!("cd {} && arche reset --hard", quote(&arche_workspace)),
-            )
-            .await?;
-            if !base.trim().is_empty() {
-                shell_run(
-                    ctx,
-                    format!(
-                        "cd {} && arche checkout {}",
-                        quote(&arche_workspace),
-                        quote(&base)
-                    ),
-                )
-                .await?;
-                pull_before_work(ctx, &arche_workspace, rebase_onto.as_deref()).await?;
-            }
-            if local_exists {
-                shell_run(
-                    ctx,
-                    format!(
-                        "cd {} && arche branch delete {}",
-                        quote(&arche_workspace),
-                        quote(&branch)
-                    ),
-                )
-                .await?;
-            }
-            shell_run(
-                ctx,
-                format!(
-                    "cd {} && arche checkout -b {}",
-                    quote(&arche_workspace),
-                    quote(&branch)
-                ),
-            )
-            .await?;
-            // Create the remote task branch now, at the base commit. The
-            // agent commits and uploads onto this branch later.
-            shell_run(ctx, format!("cd {} && arche push", quote(&arche_workspace))).await?;
-            created = true;
-        } else {
-            // Already on a local-only task branch: keep the workspace, but
-            // publish the branch now so later uploads can pull from it.
-            shell_run(ctx, format!("cd {} && arche push", quote(&arche_workspace))).await?;
-        }
-    }
-
-    Ok(json!({
-        "failed": false,
-        "workspace": workspace,
-        "arche_workspace": arche_workspace,
-        "branch": branch,
-        "created": created,
-        "remote_branch": remote_exists,
-    }))
-}
-
-#[derive(Debug, Default)]
-struct StatusReport {
-    branch: String,
-    staged: Vec<String>,
-    unstaged: Vec<String>,
-}
-
-async fn status(ctx: &mut Context, workspace: &str) -> Result<StatusReport, String> {
-    let output = call_shell(ctx, &format!("cd {} && arche status", quote(workspace))).await?;
-    if output.exit_code != Some(0) {
-        return Err(command_error("arche status", &output));
-    }
-    Ok(parse_status(&output.stdout))
-}
-
-fn parse_status(stdout: &str) -> StatusReport {
-    let mut report = StatusReport::default();
-    let mut section = 0;
-    for line in stdout.lines() {
-        if let Some(branch) = line.strip_prefix("branch: ") {
-            report.branch = branch.trim().to_owned();
-            continue;
-        }
-        let line = line.trim();
-        if line == "Changes to be committed:" {
-            section = 1;
-            continue;
-        }
-        if line == "Changes not staged for commit:" {
-            section = 2;
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        match section {
-            1 => report.staged.push(line.to_owned()),
-            2 => report.unstaged.push(line.to_owned()),
-            _ => {}
-        }
-    }
-    report
-}
-
-pub(crate) async fn is_healthy(
-    ctx: &mut Context,
-    arche_workspace: &str,
-    expected_remote: &str,
-) -> Result<bool, String> {
-    if expected_remote.trim().is_empty() {
-        return Ok(false);
-    }
-    let commands = [
-        format!("test -d {}", quote(&format!("{arche_workspace}/.arche"))),
-        format!("cd {} && arche status", quote(arche_workspace)),
-        format!("cd {} && arche log --limit 1", quote(arche_workspace)),
-        format!("cd {} && arche ls >/dev/null", quote(arche_workspace)),
-    ];
-    for command in commands {
-        if !shell_ok(ctx, command).await? {
-            return Ok(false);
-        }
-    }
-    let remote = call_shell(
-        ctx,
-        &format!("cd {} && arche remote show", quote(arche_workspace)),
-    )
-    .await?;
-    if remote.exit_code != Some(0) {
-        return Ok(false);
-    }
-    Ok(remote.stdout.trim().trim_end_matches('/') == expected_remote.trim().trim_end_matches('/'))
-}
-
-pub(crate) async fn project_info(ctx: &mut Context) -> Result<Value, NodeError> {
-    let registry = ctx.tool_registry()?.clone();
-    let output = registry
-        .call("project", json!({"action": "get"}), ctx.tool_context())
-        .await
-        .map_err(|error| NodeError::failed(error.message))?;
-    if output.is_error {
-        return Err(NodeError::failed(output.content));
-    }
-    serde_json::from_str(&output.content)
-        .map_err(|error| NodeError::failed(format!("project json: {error}")))
-}
-
-pub(crate) async fn shell_ok(ctx: &mut Context, command: String) -> Result<bool, String> {
-    Ok(call_shell(ctx, &command).await?.exit_code == Some(0))
-}
-
-pub(crate) async fn shell_run(ctx: &mut Context, command: String) -> Result<(), String> {
-    let output = call_shell(ctx, &command).await?;
-    if output.exit_code != Some(0) {
-        return Err(command_error(&command, &output));
-    }
-    Ok(())
 }
 
 fn workspace(ctx: &Context) -> Result<String, NodeError> {

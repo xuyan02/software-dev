@@ -26,6 +26,7 @@
 //! LLM node reapplies the local changes on top of the remote tip before push.
 
 use crate::tool_shell::{ShellResult, call_shell, command_error, quote};
+use crate::workspace::parse_status;
 use async_trait::async_trait;
 use graph_agent::{
     Context, Graph, GraphError, GraphNode, LlmConfig, LlmNode, LlmParams, ModelProfileRef, Node,
@@ -570,42 +571,6 @@ impl Node for ArchePushNode {
     fn transition_count(&self) -> usize {
         2
     }
-}
-
-#[derive(Debug, Default)]
-struct StatusReport {
-    branch: String,
-    staged: Vec<String>,
-    unstaged: Vec<String>,
-}
-
-fn parse_status(stdout: &str) -> StatusReport {
-    let mut report = StatusReport::default();
-    let mut section = 0;
-    for line in stdout.lines() {
-        if let Some(branch) = line.strip_prefix("branch: ") {
-            report.branch = branch.trim().to_owned();
-            continue;
-        }
-        let line = line.trim();
-        if line == "Changes to be committed:" {
-            section = 1;
-            continue;
-        }
-        if line == "Changes not staged for commit:" {
-            section = 2;
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        match section {
-            1 => report.staged.push(line.to_owned()),
-            2 => report.unstaged.push(line.to_owned()),
-            _ => {}
-        }
-    }
-    report
 }
 
 async fn local_head(ctx: &mut Context, workspace: &str) -> Result<String, String> {

@@ -54,6 +54,7 @@ pub mod tool_shell;
 pub mod tools;
 pub mod visual_design_merge_request;
 pub mod visual_quality;
+pub mod workspace;
 
 pub use arche_prepare::*;
 pub use arche_upload::*;

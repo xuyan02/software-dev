@@ -5,6 +5,7 @@
 //! result before committing and pushing.
 
 use crate::tool_shell::quote;
+use crate::workspace::{self, Commands, Project, ShellCommands};
 use crate::{AgentRunRequest, RunError, RunResult, Shell, ShellOutput};
 use async_trait::async_trait;
 use graph_agent::{
@@ -129,15 +130,6 @@ fn round_input(round: Round, ctx: &Context) -> Result<Option<GroupInput>, NodeEr
         }
         Round::Project => Ok(None),
     }
-}
-
-#[derive(Debug, Clone)]
-struct ProjectInfo {
-    id: String,
-    git_repository: String,
-    git_branch: String,
-    arche_url: String,
-    arche_branch: String,
 }
 
 fn stage_system(base: &str, stage: &str) -> String {
@@ -358,6 +350,51 @@ async fn arche_source(
     Ok(output.stdout)
 }
 
+/// Put the checkout on `base_branch` and align its Git worktree.
+///
+/// A checkout that is healthy for this project but cannot reach `base_branch`
+/// is replaced: the workspace is disposable, and a branch left over from
+/// another task would otherwise be carried into every later step.
+async fn prepare_checkout(
+    commands: &mut ShellCommands<'_>,
+    project: &Project,
+    base_branch: &str,
+) -> Result<(), String> {
+    workspace::ensure_cloned(commands, project, Some(base_branch)).await?;
+    let reset = commands
+        .run(&format!(
+            "cd {} && arche reset --hard",
+            quote(workspace::WORKSPACE)
+        ))
+        .await?;
+    let checkout = commands
+        .run(&format!(
+            "cd {} && arche checkout {}",
+            quote(workspace::WORKSPACE),
+            quote(base_branch)
+        ))
+        .await?;
+    if !reset.ok() || !checkout.ok() {
+        commands
+            .run(&format!("rm -rf {}", quote(workspace::WORKSPACE)))
+            .await?;
+        workspace::ensure_cloned(commands, project, Some(base_branch)).await?;
+    } else {
+        // Both are best effort: the branch may be local-only, and a pull that
+        // fails is answered by the stage's own conflict handling.
+        let _ = commands
+            .run(&format!(
+                "cd {} && arche fetch",
+                quote(workspace::WORKSPACE)
+            ))
+            .await;
+        let _ = commands
+            .run(&format!("cd {} && arche pull", quote(workspace::WORKSPACE)))
+            .await;
+    }
+    workspace::align_source(commands, project).await
+}
+
 fn workspace(ctx: &Context) -> Result<String, NodeError> {
     Ok(ctx.var("arche_workspace")?)
 }
@@ -398,25 +435,13 @@ struct PrepareNode {
 impl Node for PrepareNode {
     async fn run(&self, _input: Value, ctx: &mut Context) -> Result<Value, NodeError> {
         let project = project_info(ctx).await?;
-        let workspace = "/home/project".to_owned();
-        let arche_workspace = workspace.clone();
-        exec(&self.shell, format!("mkdir -p {}", quote(&workspace))).await?;
-
-        let exists = exec(
-            &self.shell,
-            format!("test -d {}/.arche", quote(&arche_workspace)),
-        )
-        .await?
-        .exit_code
-            == Some(0);
-
         let group = round_input(self.round, ctx)?;
         let base_branch = group
             .as_ref()
             .map(|group| group.target_branch.trim())
             .filter(|branch| !branch.is_empty())
             .unwrap_or(project.arche_branch.as_str())
-            .to_string();
+            .to_owned();
         let source_branch = if group.is_some() {
             ctx.var::<String>("task_id")
                 .map(|task_id| format!("design-consistency-groups/{task_id}"))
@@ -425,80 +450,49 @@ impl Node for PrepareNode {
             base_branch.clone()
         };
 
-        if exists {
-            let reset = arche(&self.shell, &arche_workspace, "reset --hard".to_owned()).await?;
-            let checkout = arche(
-                &self.shell,
-                &arche_workspace,
-                format!("checkout {}", quote(&base_branch)),
-            )
-            .await?;
-            if reset.exit_code != Some(0) || checkout.exit_code != Some(0) {
-                exec(&self.shell, format!("rm -rf {}", quote(&arche_workspace))).await?;
-                clone_workspace(&self.shell, &arche_workspace, &project, &base_branch).await?;
-            } else {
-                let _ = arche(&self.shell, &arche_workspace, "fetch".to_owned()).await;
-                let _ = arche(&self.shell, &arche_workspace, "pull".to_owned()).await;
-                let _ = arche_ok(
-                    &self.shell,
-                    &arche_workspace,
-                    format!("source set-url {}", quote(&project.git_repository)),
-                )
-                .await;
-                arche_source(&self.shell, &arche_workspace, "fetch".to_owned()).await?;
-                arche_source(
-                    &self.shell,
-                    &arche_workspace,
-                    format!("checkout {}", quote(&project.git_branch)),
-                )
-                .await?;
-            }
-        } else {
-            clone_workspace(&self.shell, &arche_workspace, &project, &base_branch).await?;
-        }
-
-        ctx.set_var("workspace", workspace.clone())?;
-        ctx.set_var("arche_workspace", arche_workspace.clone())?;
-        ctx.set_var("project_id", project.id.clone())?;
-        ctx.set_var("git_branch", project.git_branch.clone())?;
-        ctx.set_var("git_repository", project.git_repository.clone())?;
-        ctx.set_var("arche_url", project.arche_url.clone())?;
+        // The checkout, its health and the source alignment are the shared
+        // workspace rules (`crate::workspace`); this stage only adds the group
+        // branch on top.
+        prepare_checkout(&mut ShellCommands(&self.shell), &project, &base_branch)
+            .await
+            .map_err(NodeError::failed)?;
+        workspace::publish(ctx, &project, None)?;
         ctx.set_var("seen", Vec::<String>::new())?;
 
         if let Some(group) = group {
             if !group.source_git_commit.is_empty() {
                 arche_source(
                     &self.shell,
-                    &arche_workspace,
+                    workspace::WORKSPACE,
                     format!("checkout {}", quote(&group.source_git_commit)),
                 )
                 .await?;
             }
             // Reuse an existing group branch on retry; otherwise create it at
             // the integration base.
-            let _ = arche(&self.shell, &arche_workspace, "pull".to_owned()).await;
+            let _ = arche(&self.shell, workspace::WORKSPACE, "pull".to_owned()).await;
             let checkout = arche(
                 &self.shell,
-                &arche_workspace,
+                workspace::WORKSPACE,
                 format!("checkout {}", quote(&source_branch)),
             )
             .await?;
             if checkout.exit_code != Some(0) {
                 let _ = arche(
                     &self.shell,
-                    &arche_workspace,
+                    workspace::WORKSPACE,
                     format!("checkout {}", quote(&base_branch)),
                 )
                 .await;
                 arche_ok(
                     &self.shell,
-                    &arche_workspace,
+                    workspace::WORKSPACE,
                     format!("branch create {}", quote(&source_branch)),
                 )
                 .await?;
                 arche_ok(
                     &self.shell,
-                    &arche_workspace,
+                    workspace::WORKSPACE,
                     format!("checkout {}", quote(&source_branch)),
                 )
                 .await?;
@@ -533,7 +527,7 @@ impl Node for PrepareNode {
             ctx.set_var("design_branch", project.arche_branch.clone())?;
             // Align File/Directory objects with the source tree. Pending work
             // is derived from Arche status, not from an in-memory queue.
-            arche_ok(&self.shell, &arche_workspace, "source sync".to_owned()).await?;
+            arche_ok(&self.shell, workspace::WORKSPACE, "source sync".to_owned()).await?;
         }
 
         Ok(json!({"next":"select"}))
@@ -776,76 +770,17 @@ impl Node for SelectItemNode {
     }
 }
 
-async fn clone_workspace(
-    shell: &Arc<dyn Shell>,
-    arche_workspace: &str,
-    project: &ProjectInfo,
-    branch: &str,
-) -> Result<(), NodeError> {
-    exec(shell, format!("rm -rf {}", quote(arche_workspace))).await?;
-    let output = exec(
-        shell,
-        format!(
-            "arche clone {} {} --branch {}",
-            quote(&project.arche_url),
-            quote(arche_workspace),
-            quote(branch)
-        ),
-    )
-    .await?;
-    if output.exit_code != Some(0) {
-        return Err(NodeError::failed(format!(
-            "arche clone failed:\n{}",
-            output.stderr
-        )));
-    }
-    arche_source(shell, arche_workspace, "fetch".to_owned()).await?;
-    arche_source(
-        shell,
-        arche_workspace,
-        format!("checkout {}", quote(&project.git_branch)),
-    )
-    .await?;
-    Ok(())
-}
-
-async fn project_info(ctx: &mut Context) -> Result<ProjectInfo, NodeError> {
-    let registry = ctx.tool_registry()?.clone();
-    let output = registry
-        .call("project", json!({ "action": "get" }), ctx.tool_context())
-        .await
-        .map_err(|error| NodeError::failed(error.message))?;
-    if output.is_error {
-        return Err(NodeError::failed(output.content));
-    }
-    let text = output.content;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| NodeError::failed(format!("project json: {error}")))?;
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let project = ProjectInfo {
-        id: field("id"),
-        git_repository: field("git_repository"),
-        git_branch: field("git_branch"),
-        arche_url: field("arche_url"),
-        arche_branch: field("arche_branch"),
-    };
-    if project.git_repository.is_empty() {
-        return Err(NodeError::failed(
-            "project has no git repository; set it before running CodeSummary".to_string(),
-        ));
-    }
-    if project.arche_url.is_empty() {
-        return Err(NodeError::failed(
-            "project has no Arche repository; create the project repository before running CodeSummary"
-                .to_string(),
-        ));
-    }
+/// The project this run works on, with the fields this stage cannot work without.
+async fn project_info(ctx: &mut Context) -> Result<Project, NodeError> {
+    let project = Project::read(ctx).await?;
+    project.require_source().map_err(|error| {
+        NodeError::failed(format!("{error}; set it before running CodeSummary"))
+    })?;
+    project.require_arche().map_err(|error| {
+        NodeError::failed(format!(
+            "{error}; create the project repository before running CodeSummary"
+        ))
+    })?;
     Ok(project)
 }
 

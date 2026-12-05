@@ -4,8 +4,8 @@
 //! deterministically first: the Arche repository is cloned or fetched, then
 //! `arche source fetch` synchronizes the project's Git worktree.
 
-use crate::quality_stage::{is_healthy, project_info, shell_ok, shell_run};
 use crate::tool_shell::quote;
+use crate::workspace::{self, Commands, Project, ToolCommands};
 use crate::{AgentRunRequest, RunError, RunResult};
 use async_trait::async_trait;
 use graph_agent::{
@@ -122,92 +122,31 @@ impl Node for CodePrepareNode {
 }
 
 async fn prepare(ctx: &mut Context) -> Result<Value, String> {
-    let project = project_info(ctx).await.map_err(|error| error.to_string())?;
-    let url = project
-        .get("arche_url")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let arche_branch = project
-        .get("arche_branch")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if url.trim().is_empty() {
-        return Err("project has no Arche design remote".to_owned());
-    }
-
-    let workspace = "/home/project".to_owned();
-    let arche_workspace = workspace.clone();
-    let exists = shell_ok(ctx, format!("test -d {}", quote(&workspace))).await?;
-    let healthy = exists && is_healthy(ctx, &arche_workspace, &url).await?;
-    if exists && !healthy {
-        shell_run(ctx, format!("rm -rf {}", quote(&workspace))).await?;
-    }
-    if !exists || !healthy {
-        shell_run(ctx, format!("mkdir -p {}", quote(&workspace))).await?;
-        let clone = if arche_branch.trim().is_empty() {
-            format!("arche clone {} {}", quote(&url), quote(&arche_workspace))
-        } else {
-            format!(
-                "arche clone {} {} --branch {}",
-                quote(&url),
-                quote(&arche_workspace),
-                quote(&arche_branch)
-            )
-        };
-        shell_run(ctx, clone).await?;
-    } else {
-        shell_run(
-            ctx,
-            format!("cd {} && arche fetch", quote(&arche_workspace)),
-        )
-        .await?;
-    }
-
-    shell_run(
-        ctx,
-        format!("cd {} && arche source fetch", quote(&arche_workspace)),
-    )
-    .await?;
-    if !shell_ok(
-        ctx,
-        format!(
+    let project = Project::read(ctx)
+        .await
+        .map_err(|error| error.to_string())?;
+    // The design checkout and the Git worktree are prepared by the shared
+    // workspace rules, not by this stage: the same `/home/project` is handed to
+    // every later node.
+    let mut commands = ToolCommands(ctx);
+    workspace::ensure_cloned(&mut commands, &project, None).await?;
+    workspace::align_source(&mut commands, &project).await?;
+    let worktree = commands
+        .run(&format!(
             "git -C {} rev-parse --is-inside-work-tree",
-            quote(&workspace)
-        ),
-    )
-    .await?
-    {
+            quote(workspace::WORKSPACE)
+        ))
+        .await?;
+    if !worktree.ok() {
         return Err("arche source fetch did not create a Git worktree".to_owned());
     }
-
-    set_context_vars(ctx, &project)?;
+    workspace::publish(ctx, &project, None).map_err(|error| error.to_string())?;
     Ok(json!({
         "failed": false,
-        "workspace": workspace,
-        "arche_workspace": arche_workspace,
-        "arche_branch": arche_branch,
+        "workspace": workspace::WORKSPACE,
+        "arche_workspace": workspace::WORKSPACE,
+        "arche_branch": project.arche_branch,
     }))
-}
-
-fn set_context_vars(ctx: &mut Context, project: &Value) -> Result<(), String> {
-    for (var, field) in [
-        ("project_id", "id"),
-        ("arche_url", "arche_url"),
-        ("arche_branch", "arche_branch"),
-        ("git_branch", "git_branch"),
-    ] {
-        if let Some(value) = project.get(field).and_then(Value::as_str) {
-            ctx.set_var(var, value.to_owned())
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    ctx.set_var("workspace", "/home/project".to_owned())
-        .map_err(|error| error.to_string())?;
-    ctx.set_var("arche_workspace", "/home/project".to_owned())
-        .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 struct PromptNode {
