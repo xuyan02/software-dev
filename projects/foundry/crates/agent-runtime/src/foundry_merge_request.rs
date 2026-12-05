@@ -326,6 +326,46 @@ mod tests {
         );
     }
 
+    /// The call the skill writes: `create_for_task` with a title, the source
+    /// branch and the target branch, and no `task_id`. `title` was required by
+    /// the tool while `skills/design-consistency.md` never passed it, so the
+    /// model's first call failed with `missing title` even after the action and
+    /// the task fallback were fixed. Running that exact argument set against the
+    /// stub pins both the route and the body a skill-written call produces.
+    #[tokio::test]
+    async fn create_for_task_posts_the_fields_the_skill_passes() {
+        let task_id = Uuid::now_v7();
+        let (base_url, stub) =
+            one_request_stub("200 OK", r#"{"merge_request": {"id": "mr-1"}}"#).await;
+
+        let output = tool(&base_url)
+            .call(
+                json!({
+                    "action": "create_for_task",
+                    "title": "Design consistency: root-task",
+                    "source_branch": "design-consistency/root-task",
+                    "target_branch": "main",
+                }),
+                &context(Some(task_id)),
+            )
+            .await
+            .expect("create_for_task answers");
+
+        assert!(!output.is_error, "{}", output.content);
+        let request = stub.await.expect("stub task");
+        assert!(
+            request.starts_with(&format!("POST /api/v1/tasks/{task_id}/merge-requests ")),
+            "{request}"
+        );
+        let body = request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default();
+        assert!(body.contains("Design consistency: root-task"), "{body}");
+        assert!(body.contains("design-consistency/root-task"), "{body}");
+        assert!(body.contains(r#""target_branch":"main""#), "{body}");
+    }
+
     /// Neither the call nor the context names a task: that is the one case that
     /// is an argument error, and the message says what to pass.
     #[tokio::test]

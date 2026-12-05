@@ -1980,9 +1980,14 @@ mod tests {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        // Every action `skills/design-consistency.md` calls, with the fields the
-        // skill's call passes. `merge` and `delete_branch` used to be asserted
-        // without their required field, which is how a renamed field could pass.
+        // Every action `skills/design-consistency.md` and `skills/issue-loop.md`
+        // call, with the fields their calls pass. This only asserts that the
+        // schema declares those properties: whether a skill-written argument set
+        // actually reaches the route is exercised end to end in
+        // `foundry_merge_request`'s tests, and the skill text itself is checked
+        // by `every_skill_create_for_task_call_passes_its_required_fields`
+        // below. `merge` and `delete_branch` used to be asserted without their
+        // required field, which is how a renamed field could pass.
         let actions_and_fields = [
             (
                 "create_for_task",
@@ -2015,6 +2020,103 @@ mod tests {
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert_eq!(required, vec!["action"], "task_id stays optional");
+    }
+
+    /// `create_for_task` requires more than the schema's `required` list:
+    /// `foundry_merge_request.rs` reads `title`, `source_branch` and
+    /// `target_branch`, and `title` was the field the skill left out, so the
+    /// model's first `create_for_task` failed with `missing title`. The schema
+    /// test above cannot catch that - a declared property says nothing about
+    /// the arguments a skill writes - so this reads the shipped skills and
+    /// requires every `create_for_task` call to name the three fields on, or
+    /// directly under, the line that writes the call. The call with exactly
+    /// those arguments runs against a stub in `foundry_merge_request`'s tests.
+    #[test]
+    fn every_skill_create_for_task_call_passes_its_required_fields() {
+        const REQUIRED: [&str; 3] = ["title", "source_branch", "target_branch"];
+        let mut calls = 0;
+        for skill in foundry_agent_runtime::skills::all() {
+            let lines: Vec<&str> = skill.prompt.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("create_for_task") {
+                    continue;
+                }
+                calls += 1;
+                // The call continues until a blank line, a fence or the next
+                // step/bullet at column 0: `design-consistency` writes it as a
+                // numbered step with indented bullets, `issue-loop` the same,
+                // and `project-document-content-review` as a fenced JSON body.
+                let mut end = index + 1;
+                while end < lines.len() && end <= index + 12 {
+                    let next = lines[end];
+                    let nested = next.starts_with("  ") || next.starts_with('\t');
+                    if next.trim().is_empty() || next.trim_start().starts_with("```") {
+                        break;
+                    }
+                    if !nested
+                        && (next.starts_with("- ")
+                            || next.starts_with("* ")
+                            || is_markdown_step(next))
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let call = lines[index..end].join("\n");
+                for field in REQUIRED {
+                    assert!(
+                        call.contains(field),
+                        "{}:{}: the create_for_task call does not pass {field}:\n{call}",
+                        skill.id,
+                        index + 1
+                    );
+                }
+            }
+        }
+        assert!(
+            calls >= 4,
+            "only {calls} create_for_task calls were found in the shipped skills"
+        );
+    }
+
+    /// A markdown numbered step ("2. ...") at column 0 ends the window a
+    /// `create_for_task` call is read from; indented bullets do not.
+    fn is_markdown_step(line: &str) -> bool {
+        line.split_once(". ").is_some_and(|(number, _)| {
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+        })
+    }
+
+    /// `trigger_create` requires `name`, `workflow_id` and `schedule`
+    /// (`foundry_issue.rs`), and `skills/design-consistency.md` used to name the
+    /// tool without any of them, so "create a trigger when periodic checks are
+    /// needed" was not a call a model could make. Every `trigger_create` call in
+    /// that skill now has to name all three, with the values the skill writes.
+    #[test]
+    fn every_skill_trigger_create_call_passes_its_required_fields() {
+        const REQUIRED: [&str; 3] = ["name", "workflow_id", "schedule"];
+        let skill = foundry_agent_runtime::skills::all()
+            .iter()
+            .find(|skill| skill.id == "design-consistency")
+            .expect("the design-consistency skill ships with the runtime");
+        let mut calls = 0;
+        for line in skill
+            .prompt
+            .lines()
+            .filter(|line| line.contains("`trigger_create`"))
+        {
+            calls += 1;
+            for field in REQUIRED {
+                assert!(
+                    line.contains(field),
+                    "the trigger_create call does not pass {field}: {line}"
+                );
+            }
+        }
+        assert_eq!(
+            calls, 1,
+            "skills/design-consistency.md writes one trigger_create call"
+        );
     }
 
     /// The capsule-backed tools follow the capsule the graph declares: `shell`
