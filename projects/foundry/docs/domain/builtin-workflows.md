@@ -94,10 +94,10 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 ## 技术设计一致性维护
 
 `software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），
-不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单
-（`trigger_workflow_options`）与流程列表也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；
-它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。唯一还能出现新实例的入口是
-把项目的根流程显式指向它：`ProjectService::create` 解析已发布的平台流程时不检查这份清单。
+外部入口全部拒绝：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单
+（`trigger_workflow_options`）与流程列表也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝。
+唯一还能出现新实例的入口是把项目的根流程显式指向它：`ProjectService::create` 解析已发布的平台流程时不检查
+这份清单。已有的历史任务继续按自己 pin 的版本解析运行。
 
 `dispatch` 阶段由 Scanner 智能体完成基础同步和变化扫描，完成后直接发送 `dispatch:groups_created` 进入结构
 盘点，新建任务不创建 `code_summary_group` 子任务。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
