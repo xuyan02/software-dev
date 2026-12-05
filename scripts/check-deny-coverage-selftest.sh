@@ -42,9 +42,10 @@ trap 'rm -rf "$tmp"' EXIT
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build}
-  # The root is also a workspace Cargo itself accepts: members inherit `version` and the shared
-  # dependencies from these tables, so the fixture stays usable for a `cargo metadata` based
-  # reader (the shapes stay the point, not this manifest).
+  # The shapes are the point, not these tables: the members inherit `version` and their shared
+  # dependencies, so the way those tables are written is one Cargo accepts. The fixture as a
+  # whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
+  # `[lib]`), so a `cargo metadata` based reader would have to add them first.
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
@@ -279,8 +280,8 @@ run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 
 if (( status != 0 )); then
-  echo "error: scripts/check-deny-coverage.sh no longer reads every manifest shape" >&2
+  echo "error: scripts/check-deny-coverage.sh no longer behaves as the fixture expects (see the FAIL case above)" >&2
   exit 1
 fi
 
-echo "scripts/check-deny-coverage.sh: every manifest shape is read"
+echo "scripts/check-deny-coverage.sh: every manifest shape is read and every layer list is compared"

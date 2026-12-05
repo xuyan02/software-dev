@@ -23,8 +23,8 @@
 # is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
 # Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
 # `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
-# rename, ...) and `internal_deps` reads all of them; missing one would not fail this check, it
-# would silently remove the edge from the closure, so the shapes are pinned by
+# rename, ...) and the manifest reader below reads all of them; missing one would not fail this
+# check, it would silently remove the edge from the closure, so the shapes are pinned by
 # `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
@@ -83,9 +83,11 @@ is_member() {
 }
 
 # The dependency names one member's manifest declares, external ones included; `reachable`
-# keeps the ones that are members. Cargo writes the same workspace-internal edge in more than
-# one shape, and an edge this function cannot read is an edge the closure below silently loses -
-# the layer lists then stay green while a reversed edge passes unreported:
+# keeps the ones that are members. It is read by `declared_dep_names` (every name a manifest
+# declares) and by `workspace_renames` (the root's renames). Cargo writes the same
+# workspace-internal edge in more than one shape, and an edge this reader cannot read is an edge
+# the closure below silently loses - the layer lists then stay green while a reversed edge passes
+# unreported:
 #
 #   [dependencies]                     name.workspace = true / name = { path = ... }
 #   [dev-dependencies] / [build-dependencies]   the same, other kinds
@@ -100,8 +102,8 @@ is_member() {
 #
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
 # rename written there is invisible in the member's own manifest: the member names the alias,
-# the edge goes to the package. So the root's renames are read once (`mode=renames`) and every
-# name a member manifest yields goes through them.
+# the edge goes to the package. So the root's renames are read once (`workspace_renames`) and
+# every name a member manifest yields goes through them (`declared_dep_names`).
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
@@ -109,8 +111,9 @@ is_member() {
 # the last segment, the table holds the `key = ...` lines; otherwise the next segment names the
 # dependency. `package = "..."` names the real package behind a local alias.
 #
-# `mode=deps` prints the dependency names a manifest declares; `mode=renames` prints the
-# `alias<TAB>package` pairs of the root's `[workspace.dependencies]`. Both modes read the table
+# The awk variable `mode` selects the output: unset prints the dependency names a manifest
+# declares (`declared_dep_names`), `mode=renames` prints the `alias<TAB>package` pairs of the
+# root's `[workspace.dependencies]` (`workspace_renames`). Both outputs are read from the table
 # shapes above through the same code.
 dep_reader_awk="$(cat <<'AWK'
     function trim(s) {
@@ -289,25 +292,29 @@ dep_reader_awk="$(cat <<'AWK'
 AWK
 )"
 
-internal_deps() {
-  local manifest="$1" mode="${2:-deps}" name
+# The dependency names `manifest` declares, external ones included, with the rename the workspace
+# root applies already applied; `reachable` keeps the ones that are members.
+declared_dep_names() {
+  local manifest="$1" name
   [[ -n "$manifest" ]] || return 0
-  if [[ "$mode" == "renames" ]]; then
-    awk -v sq="'" -v mode="$mode" "$dep_reader_awk" "$manifest"
-    return 0
-  fi
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     printf '%s\n' "${ws_rename["$name"]:-$name}"
-  done < <(awk -v sq="'" -v mode="$mode" "$dep_reader_awk" "$manifest")
+  done < <(awk -v sq="'" "$dep_reader_awk" "$manifest")
 }
 
 # The renames the workspace root applies, as `alias<TAB>package`, read from the same `Cargo.toml`
 # the members were listed in. A member that depends on such an alias depends on the package.
+workspace_renames() {
+  local manifest="$1"
+  [[ -n "$manifest" ]] || return 0
+  awk -v sq="'" -v mode=renames "$dep_reader_awk" "$manifest"
+}
+
 declare -A ws_rename=()
 while IFS=$'\t' read -r alias pkg; do
   [[ -n "$alias" ]] && ws_rename["$alias"]="$pkg"
-done < <(internal_deps "$ROOT/Cargo.toml" renames)
+done < <(workspace_renames "$ROOT/Cargo.toml")
 
 # Transitive closure of workspace-internal dependencies: the members this package can reach,
 # sorted one per line.
@@ -327,7 +334,7 @@ reachable() {
         [[ -n "${seen["$dep"]:-}" ]] && continue
         seen["$dep"]=1
         next+=("$dep")
-      done < <(internal_deps "${manifest_of["$name"]:-}")
+      done < <(declared_dep_names "${manifest_of["$name"]:-}")
     done
     frontier=("${next[@]}")
   done
