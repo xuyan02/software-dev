@@ -42,9 +42,10 @@ git -C /home/project checkout --detach FETCH_HEAD
 ```
 
 与产物测试有关的工具是 `shell`、`read_image` 与四个服务胶囊工具（`service_start` /
-`service_status` / `service_logs` / `service_stop`）。这四个与 `shell`、`read_image` 一样，只在角色图
-声明 `capsule shell` 时注册；工具清单里没有它们，说明本角色没有胶囊，把最终产物验收记为阻塞并写明
-原因（不要改成读源码，也不要用 curl 输出冒充验收证据）。
+`service_status` / `service_logs` / `service_stop`）。`shell`、`read_image` 只在角色图声明
+`capsule shell` 时注册；四个服务胶囊工具在声明 `capsule shell` 或 `capsule service` 时注册。
+工具清单里没有它们，说明本角色没有对应胶囊，把最终产物验收记为阻塞并写明原因（不要改成读源码，
+也不要用 curl 输出冒充验收证据）。
 
 运行时**没有** `artifact_*`、`browser`、`desktop_*` 工具，调用只会得到 unknown tool。客户端
 （CLI 或桌面程序）在本角色胶囊里用 `shell` 后台启动；有服务端时，服务端必须运行在独立服务胶囊。

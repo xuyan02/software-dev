@@ -4,7 +4,8 @@
 //! component. The test agent's own capsule is the client; these tools start
 //! the server in its own capsule on the same Podman network, so the client
 //! (whatever runs in the agent's capsule) can reach it by container name. The
-//! tools are registered by `build_tools` together with `shell`/`read_image`.
+//! tools are registered by `build_tools` when the role's graph declares the
+//! `shell` or `service` capsule (see `build_tools` and `prepare_worker`).
 
 use async_trait::async_trait;
 use foundry_agent_runtime::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -19,39 +20,23 @@ use tokio::sync::Mutex;
 /// tool call (and the task) forever.
 const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Creating a service capsule may pull its image, so it gets the long deadline
+/// above; stopping and removing one must not: `podman stop -t 2` plus
+/// `podman rm -f` answer in seconds unless podman itself is wedged.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Which image a service capsule may run.
 ///
 /// `service_start`'s `image` argument comes from the model, and the capsule it creates mounts
 /// the agent's workspace, joins the capsule network and runs whatever entrypoint the image
-/// carries. The only image the platform vetted is the one agentd was configured with
-/// (`config.shell_image`), so a name the model supplies is accepted only when it is that one
-/// (or a digest-pinned reference to the same repository): anything else would let a prompt
-/// injection pull and run an arbitrary image with the workspace and the network of the
-/// project. Compared by normalised name so surrounding spaces and a digest pin do not change
-/// the answer, while a different tag or repository is refused.
+/// carries. The only image the platform vetted is the exact reference agentd was configured
+/// with (`config.shell_image`), so a name the model supplies is accepted only when it is that
+/// one: anything else would let a prompt injection pull and run an arbitrary image with the
+/// workspace and the network of the project. Surrounding spaces are ignored, but a different
+/// tag, repository or digest is refused - a digest pins one manifest of a repository, which
+/// need not be the build the platform vetted.
 fn image_is_allowed(requested: &str, configured: &str) -> bool {
-    let requested = requested.trim();
-    if requested == configured.trim() {
-        return true;
-    }
-    // A digest-pinned reference names the exact image, so the same repository
-    // is the same image even if the configured reference carries a tag.
-    requested.contains('@') && image_repository(requested) == image_repository(configured)
-}
-
-/// The repository part of an image reference: the name before a digest, or
-/// before a tag. A tag never contains `/`, which keeps a registry port
-/// (`localhost:5000/shell`) from being mistaken for one.
-fn image_repository(image: &str) -> &str {
-    let image = image.trim();
-    if let Some((repository, _digest)) = image.split_once('@') {
-        return repository;
-    }
-    match image.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => repository,
-        _ => image,
-    }
+    requested.trim() == configured.trim()
 }
 
 pub struct ServiceCapsules {
@@ -63,10 +48,10 @@ pub struct ServiceCapsules {
 
 /// Runs `work` under `deadline`, turning a miss into `timeout_message`.
 ///
-/// `podman exec`, `podman create` and `podman close` do not take a deadline of
-/// their own; a stuck container must not hang the tool call (and the task)
-/// forever. The helper is separate so the timeout branch has a test that does
-/// not need podman.
+/// `podman exec`, `podman create` and `podman stop`/`rm -f` do not take a
+/// deadline of their own; a stuck container must not hang the tool call (and
+/// the task) forever. The helper is separate so the timeout branch has a test
+/// that does not need podman.
 async fn with_timeout<T>(
     deadline: std::time::Duration,
     work: impl std::future::Future<Output = Result<T, String>>,
@@ -98,6 +83,30 @@ async fn exec_with_timeout(
         },
     )
     .await
+}
+
+/// Stop and remove a capsule under [`CLOSE_TIMEOUT`].
+///
+/// `LinuxCapsule::close` runs `podman stop -t 2` and `podman rm -f` without a
+/// deadline on this side. On a miss the future is dropped together with the
+/// capsule, and `Drop` gives the same `rm -f` a bounded wait, so a wedged podman
+/// costs at most the deadline plus that wait instead of parking the worker (and
+/// the task heartbeat behind it) forever.
+async fn close_with_timeout(capsule: LinuxCapsule) -> Result<(), String> {
+    let container = capsule.name().to_string();
+    with_timeout(
+        CLOSE_TIMEOUT,
+        async move { capsule.close().await.map_err(|error| error.to_string()) },
+        || close_timeout_message(&container),
+    )
+    .await
+}
+
+fn close_timeout_message(container: &str) -> String {
+    format!(
+        "podman stop/rm of {container} did not finish within {}s; the container is removed by the drop-time cleanup",
+        CLOSE_TIMEOUT.as_secs()
+    )
 }
 
 impl ServiceCapsules {
@@ -133,29 +142,106 @@ impl ServiceCapsules {
             Some(requested) => requested.to_string(),
             None => self.image.clone(),
         };
+        tracing::info!(
+            agent_id = %self.agent_id,
+            handle = %handle,
+            image = %image,
+            project = project_id.unwrap_or_default(),
+            port = ?port,
+            cwd = cwd.unwrap_or_default(),
+            command = %crate::redact_credentials(command),
+            "starting service capsule"
+        );
         // Creating the capsule may pull the image; it must not happen under the
         // `services` lock, which `service_stop` needs to reclaim a stuck service.
-        let capsule = with_timeout(
-            CREATE_TIMEOUT,
-            async {
-                LinuxCapsule::headless_with_image_workspace_and_labels(
-                    image,
-                    self.workspace.clone(),
-                    vec![
-                        ("foundry.agent_id".to_string(), self.agent_id.clone()),
-                        ("foundry.service".to_string(), handle.clone()),
-                        (
-                            "foundry.project".to_string(),
-                            project_id.unwrap_or_default().to_string(),
-                        ),
-                    ],
-                )
+        //
+        // `LinuxCapsule::create` is not cancel-safe: dropping its future after it
+        // has run `podman create`/`podman start` leaves the container and the
+        // session directory behind, because the `LinuxCapsule` that removes them
+        // in `Drop` was never constructed. Running it as its own task means
+        // neither the deadline below nor a cancelled tool call can drop a
+        // half-built capsule: whichever task receives it either registers it or
+        // closes it (and `Drop` removes the container in the timeout branch).
+        let workspace = self.workspace.clone();
+        let labels = vec![
+            ("foundry.agent_id".to_string(), self.agent_id.clone()),
+            ("foundry.service".to_string(), handle.clone()),
+            (
+                "foundry.project".to_string(),
+                project_id.unwrap_or_default().to_string(),
+            ),
+        ];
+        let mut creation = tokio::spawn(async move {
+            LinuxCapsule::headless_with_image_workspace_and_labels(image, workspace, labels)
                 .await
                 .map_err(|error| error.to_string())
-            },
-            || format!("service {handle} image was not ready in time"),
-        )
-        .await?;
+        });
+        let capsule = match tokio::time::timeout(CREATE_TIMEOUT, &mut creation).await {
+            Ok(Ok(Ok(capsule))) => capsule,
+            Ok(Ok(Err(error))) => {
+                tracing::error!(
+                    agent_id = %self.agent_id,
+                    handle = %handle,
+                    error = %error,
+                    "service capsule could not be created"
+                );
+                return Err(error);
+            }
+            Ok(Err(error)) => {
+                tracing::error!(
+                    agent_id = %self.agent_id,
+                    handle = %handle,
+                    error = %error,
+                    "service capsule creation task ended"
+                );
+                return Err(format!("service {handle} capsule creation failed: {error}"));
+            }
+            Err(_) => {
+                // The creation keeps running in its own task, so the capsule it
+                // eventually builds has an owner that removes it instead of
+                // leaking a container nobody can reach through `service_stop`.
+                let agent_id = self.agent_id.clone();
+                let cleanup_handle = handle.clone();
+                tokio::spawn(async move {
+                    match creation.await {
+                        Ok(Ok(capsule)) => {
+                            let container = capsule.name().to_string();
+                            match close_with_timeout(capsule).await {
+                                Ok(()) => tracing::warn!(
+                                    agent_id = %agent_id,
+                                    handle = %cleanup_handle,
+                                    container = %container,
+                                    "service capsule appeared after its start timed out; removed it"
+                                ),
+                                Err(error) => tracing::error!(
+                                    agent_id = %agent_id,
+                                    handle = %cleanup_handle,
+                                    container = %container,
+                                    error = %error,
+                                    "service capsule appeared after its start timed out and could not be removed"
+                                ),
+                            }
+                        }
+                        Ok(Err(error)) => tracing::warn!(
+                            agent_id = %agent_id,
+                            handle = %cleanup_handle,
+                            error = %error,
+                            "service capsule creation failed after its start timed out"
+                        ),
+                        Err(error) => tracing::warn!(
+                            agent_id = %agent_id,
+                            handle = %cleanup_handle,
+                            error = %error,
+                            "service capsule creation task ended after its start timed out"
+                        ),
+                    }
+                });
+                return Err(format!(
+                    "service {handle} image was not ready within {}s; the capsule is removed if it still appears",
+                    CREATE_TIMEOUT.as_secs()
+                ));
+            }
+        };
         let container = capsule.name().to_string();
         let cwd = cwd
             .map(str::to_string)
@@ -169,9 +255,45 @@ impl ServiceCapsules {
             log = quote(&log),
             handle = handle,
         );
-        let output = exec_with_timeout(&capsule, &script).await?;
+        let output = match exec_with_timeout(&capsule, &script).await {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::error!(
+                    agent_id = %self.agent_id,
+                    handle = %handle,
+                    container = %container,
+                    error = %error,
+                    "service failed to start"
+                );
+                if let Err(error) = close_with_timeout(capsule).await {
+                    tracing::error!(
+                        agent_id = %self.agent_id,
+                        handle = %handle,
+                        container = %container,
+                        error = %error,
+                        "service capsule could not be removed after a failed start"
+                    );
+                }
+                return Err(format!("service {handle} failed to start: {error}"));
+            }
+        };
         if !output.success() {
-            let _ = capsule.close().await;
+            tracing::error!(
+                agent_id = %self.agent_id,
+                handle = %handle,
+                container = %container,
+                status = ?output.status,
+                "service command exited without staying up"
+            );
+            if let Err(error) = close_with_timeout(capsule).await {
+                tracing::error!(
+                    agent_id = %self.agent_id,
+                    handle = %handle,
+                    container = %container,
+                    error = %error,
+                    "service capsule could not be removed after a failed start"
+                );
+            }
             return Err(format!(
                 "service {handle} failed to start:\n{}\n{}",
                 output.stdout_string(),
@@ -180,10 +302,32 @@ impl ServiceCapsules {
         }
         let mut services = self.services.lock().await;
         if services.contains_key(&handle) {
-            let _ = capsule.close().await;
+            tracing::error!(
+                agent_id = %self.agent_id,
+                handle = %handle,
+                container = %container,
+                "service was started twice at the same time"
+            );
+            drop(services);
+            if let Err(error) = close_with_timeout(capsule).await {
+                tracing::error!(
+                    agent_id = %self.agent_id,
+                    handle = %handle,
+                    container = %container,
+                    error = %error,
+                    "service capsule could not be removed after a duplicate start"
+                );
+            }
             return Err(format!("service {handle} already exists"));
         }
         services.insert(handle.clone(), Arc::new(capsule));
+        tracing::info!(
+            agent_id = %self.agent_id,
+            handle = %handle,
+            container = %container,
+            port = ?port,
+            "service capsule started"
+        );
         Ok(json!({
             "handle": handle,
             "container": container,
@@ -263,11 +407,26 @@ impl ServiceCapsules {
             }
         };
         let container = capsule.name().to_string();
-        // `close` runs `podman stop` and `podman rm -f`, neither of which has a
-        // deadline on this side: holding the lock across it would block
-        // `service_start`/`status`/`logs` - and the retry this function tells the
-        // caller to make - behind a container that is stuck.
-        capsule.close().await.map_err(|error| error.to_string())?;
+        // `close` runs `podman stop` and `podman rm -f`; the deadline keeps a
+        // wedged podman from parking the worker here, and the lock is already
+        // released so `service_start`/`status`/`logs` and the retry this
+        // function tells the caller to make are not queued behind it.
+        if let Err(error) = close_with_timeout(capsule).await {
+            tracing::error!(
+                agent_id = %self.agent_id,
+                handle = %handle,
+                container = %container,
+                error = %error,
+                "service capsule could not be stopped"
+            );
+            return Err(error);
+        }
+        tracing::info!(
+            agent_id = %self.agent_id,
+            handle = %handle,
+            container = %container,
+            "service capsule stopped"
+        );
         Ok(format!("stopped service {handle} ({container})"))
     }
 }
@@ -500,20 +659,30 @@ mod tests {
 
     /// The agent may only run the image agentd was configured with: the model
     /// supplies `image`, and the capsule mounts the workspace and joins the
-    /// project network, so any other name would run unvetted code there.
+    /// project network, so any other name would run unvetted code there. A
+    /// digest pins one manifest of a repository - it is not the reference the
+    /// platform vetted, so a configuration carrying a tag refuses it too.
     #[test]
     fn only_the_configured_image_is_allowed() {
         let configured = "registry/foundry-shell:1";
         assert!(image_is_allowed(configured, configured));
         assert!(image_is_allowed(" registry/foundry-shell:1 ", configured));
-        // A digest-pinned reference to the same repository is the same image.
-        assert!(image_is_allowed(
+        assert!(!image_is_allowed(
             "registry/foundry-shell@sha256:abc",
             configured
         ));
         assert!(!image_is_allowed("other/shell:1", configured));
         assert!(!image_is_allowed("registry/foundry-shell:2", configured));
         assert!(!image_is_allowed("", configured));
+
+        // Digest-pinned configuration: only that digest is the vetted image.
+        let pinned = "registry/foundry-shell@sha256:abc";
+        assert!(image_is_allowed(pinned, pinned));
+        assert!(!image_is_allowed(
+            "registry/foundry-shell@sha256:def",
+            pinned
+        ));
+        assert!(!image_is_allowed("registry/foundry-shell:1", pinned));
     }
 
     fn services(image: &str) -> Arc<ServiceCapsules> {
@@ -583,5 +752,28 @@ mod tests {
         .await
         .expect_err("a command that never finishes must time out");
         assert_eq!(error, "podman exec did not finish within 120s");
+    }
+
+    /// `stop` used to await `podman stop` + `podman rm -f` with no deadline at
+    /// all, so a wedged container parked the agent forever. The close path now
+    /// goes through the same helper with its own message; this covers the
+    /// branch a podman-backed test could not reach (a close that never returns).
+    #[tokio::test]
+    async fn a_stuck_close_hits_its_deadline_with_the_service_message() {
+        let error = with_timeout(
+            std::time::Duration::from_millis(1),
+            std::future::pending::<Result<(), String>>(),
+            || close_timeout_message("linux-capsule-abc"),
+        )
+        .await
+        .expect_err("a close that never finishes must time out");
+        assert!(
+            error.starts_with("podman stop/rm of linux-capsule-abc did not finish within "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&CLOSE_TIMEOUT.as_secs().to_string()),
+            "{error}"
+        );
     }
 }

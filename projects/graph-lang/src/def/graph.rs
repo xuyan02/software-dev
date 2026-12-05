@@ -32,7 +32,9 @@ pub enum CapsuleKind {
     Browser,
     /// Desktop GUI with screenshot and input.
     Desktop,
-    /// Service capsule used by artifact tests.
+    /// Service capsule used by artifact tests: agentd builds the service
+    /// capsules and registers the `service_*` tools when a graph declares this
+    /// (or `Shell`, which carries the same tools).
     Service,
 }
 

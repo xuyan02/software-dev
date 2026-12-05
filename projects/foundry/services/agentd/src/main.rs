@@ -461,6 +461,10 @@ async fn prepare_worker(
     let capsules =
         foundry_agent_runtime::graph_runtime::graph_capsules(&agents_dir().join(relative)).await?;
     let needs_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
+    // A graph may ask for the service capsule on its own: the service tools
+    // only need the agent's workspace and the configured image, not the shell
+    // container they are reached through.
+    let needs_services = needs_shell || capsules.contains(&graph_lang::def::CapsuleKind::Service);
     let capsule_profile = CapsuleProfile::Cli;
     let shell = if needs_shell {
         let shell = create_shell(&config, agent_id, capsule_profile).await?;
@@ -472,19 +476,22 @@ async fn prepare_worker(
     };
     // The service capsules belong to the agent, not to one task: a service
     // started in one round must still be readable and stoppable in the next.
-    let services = shell.as_ref().map(|_| {
-        ServiceCapsules::new(
+    let services = if needs_services {
+        Some(ServiceCapsules::new(
             agent_id.to_string(),
             config.shell_image.clone(),
             foundry_shared::default_agent_workspace_dir(&agent_id.to_string()),
-        )
-    });
+        ))
+    } else {
+        None
+    };
 
     tracing::info!(
         agent = %definition.name,
         agent_id = %agent_id,
         role = %definition.role,
         shell = needs_shell,
+        services = needs_services,
         "agent worker starting"
     );
 
@@ -910,10 +917,11 @@ impl Shell for CapsuleShell {
 
 /// The capsule-backed capabilities of one agent worker.
 ///
-/// `shell` is `Some` only when the role's graph declares the shell capsule; the
-/// service capsules and the `service_*` tools exist under the same condition and
-/// live as long as the worker (not one task), so a service started in one round
-/// can still be inspected or stopped in the next.
+/// `shell` is `Some` only when the role's graph declares the `shell` capsule.
+/// The service capsules and the `service_*` tools are built when the graph
+/// declares `shell` or `service` (the service tools need only the workspace and
+/// the configured image), and live as long as the worker (not one task), so a
+/// service started in one round can still be inspected or stopped in the next.
 #[derive(Clone)]
 struct AgentCapsules {
     shell: Option<Arc<dyn Shell>>,
@@ -1235,7 +1243,7 @@ fn redact_log_line(text: &str) -> String {
     truncate_log_line(&redact_credentials(&text))
 }
 
-fn redact_credentials(command: &str) -> String {
+pub(crate) fn redact_credentials(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut rest = command;
     while let Some(index) = rest.find("://") {
@@ -1574,8 +1582,9 @@ fn build_runtime(
 /// The four `service_*` tools (`services.rs`) run a server component in its own
 /// capsule on the shared Podman network, so a web/desktop/API client can reach
 /// it by container name. They hold a `ServiceCapsules`, which needs the agent's
-/// workspace and the configured shell image, so they are registered under the
-/// same condition as `shell` and `read_image`.
+/// workspace and the configured shell image but not the shell container, so
+/// they follow the graph's `capsule shell` or `capsule service` declaration -
+/// `shell` and `read_image` follow `capsule shell` alone.
 ///
 /// There is no artifact, browser or desktop tool: no `artifact_*`, `browser` or
 /// `desktop_*` implementation exists, so `skills/test-execution.md` runs the
@@ -1847,13 +1856,21 @@ mod tests {
     }
 
     fn registered_names(shell: bool) -> BTreeSet<String> {
+        registered_names_for(shell, shell)
+    }
+
+    /// The registry for one graph's capsule declarations: `shell` and
+    /// `services` are what `prepare_worker` passes, which are not the same
+    /// condition (`capsule service` alone builds the service capsules but no
+    /// shell).
+    fn registered_names_for(shell: bool, services: bool) -> BTreeSet<String> {
         let client = Arc::new(FoundryClient::new(
             "http://127.0.0.1:1",
             "test-token",
             "project-1",
         ));
         let shell: Option<Arc<dyn Shell>> = shell.then(|| Arc::new(NoShell) as Arc<dyn Shell>);
-        let services = shell.as_ref().map(|_| test_services());
+        let services = services.then(test_services);
         build_tools(&client, shell, services)
             .expect("build_tools registers a unique name for every tool")
             .names()
@@ -1962,46 +1979,73 @@ mod tests {
         }
     }
 
-    /// The capsule-backed tools need a shell, so an agent without one must not
-    /// see them; `read_image` and the `service_*` tools used to be invisible to
-    /// everyone, which is the other half of the same bug.
+    /// The capsule-backed tools follow the capsule the graph declares: `shell`
+    /// and `read_image` need the shell container, the `service_*` tools need
+    /// only a service capsule (which `capsule shell` also provides). An agent
+    /// that declares neither must not see them; `read_image` and the
+    /// `service_*` tools used to be invisible to everyone, which is the other
+    /// half of the same bug.
     #[test]
-    fn the_shell_backed_tools_follow_the_shell() {
-        let without = registered_names(false);
-        for name in [
-            "shell",
-            "read_image",
-            "service_start",
-            "service_status",
-            "service_logs",
-            "service_stop",
-        ] {
-            assert!(!without.contains(name), "{name} needs a shell capsule");
+    fn the_capsule_backed_tools_follow_the_capsule_the_graph_declares() {
+        let without = registered_names_for(false, false);
+        for &name in CAPSULE_TOOL_NAMES {
+            assert!(
+                !without.contains(name),
+                "{name} needs a capsule the graph did not declare"
+            );
         }
         assert!(without.contains("task_links_list"));
         assert!(without.contains("merge_request"));
 
-        let with = registered_names(true);
+        let with_shell = registered_names_for(true, true);
+        for &name in CAPSULE_TOOL_NAMES {
+            assert!(
+                with_shell.contains(name),
+                "{name} must follow a `capsule shell` declaration"
+            );
+        }
+
+        // `capsule service` on its own: the service tools exist, the shell and
+        // the image reader do not (there is no shell container to read from).
+        let with_service = registered_names_for(false, true);
         for name in [
-            "shell",
-            "read_image",
             "service_start",
             "service_status",
             "service_logs",
             "service_stop",
         ] {
-            assert!(with.contains(name), "{name} must follow the shell capsule");
+            assert!(
+                with_service.contains(name),
+                "{name} must follow a `capsule service` declaration"
+            );
+        }
+        for name in ["shell", "read_image"] {
+            assert!(
+                !with_service.contains(name),
+                "{name} must not appear without a `capsule shell` declaration"
+            );
         }
     }
 
+    /// The tools that need a capsule, with the declaration each one follows.
+    const CAPSULE_TOOL_NAMES: &[&str] = &[
+        "shell",
+        "read_image",
+        "service_start",
+        "service_status",
+        "service_logs",
+        "service_stop",
+    ];
+
     /// The registry test above runs `build_tools` with a fabricated shell; these
     /// assertions check the real roles instead. Every graph under `agents/` is
-    /// one role, and whether it declares `capsule shell` is what decides if the
-    /// capsule-backed tools exist, so an instruction that needs `shell` and is
-    /// composed for a shell-less role fails here rather than at the model's
-    /// first call.
+    /// one role, and its capsule declarations decide which capsule-backed tools
+    /// exist: `shell`/`read_image` follow `capsule shell`, the `service_*` tools
+    /// follow `capsule shell` or `capsule service`. An instruction that needs
+    /// one and is composed for a role without it fails here rather than at the
+    /// model's first call.
     #[tokio::test]
-    async fn every_role_graph_gets_the_capsule_tools_only_when_it_declares_the_shell_capsule() {
+    async fn every_role_graph_gets_the_capsule_tools_its_capsules_declare() {
         let agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
         let mut graphs = Vec::new();
         graph_files(&agents, &mut graphs);
@@ -2016,10 +2060,17 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
             let has_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
-            let registered = registered_names(has_shell);
+            let has_service = capsules.contains(&graph_lang::def::CapsuleKind::Service);
+            let registered = registered_names_for(has_shell, has_shell || has_service);
+            for name in ["shell", "read_image"] {
+                assert_eq!(
+                    registered.contains(name),
+                    has_shell,
+                    "{}: {name} registered but the graph declares capsule shell = {has_shell}",
+                    graph.display()
+                );
+            }
             for name in [
-                "shell",
-                "read_image",
                 "service_start",
                 "service_status",
                 "service_logs",
@@ -2027,8 +2078,8 @@ mod tests {
             ] {
                 assert_eq!(
                     registered.contains(name),
-                    has_shell,
-                    "{}: {name} registered but the graph declares capsule shell = {has_shell}",
+                    has_shell || has_service,
+                    "{}: {name} registered but the graph declares capsule shell = {has_shell},                      capsule service = {has_service}",
                     graph.display()
                 );
             }

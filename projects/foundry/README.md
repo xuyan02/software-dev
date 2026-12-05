@@ -80,7 +80,7 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 - 迭代任务清空池后会停在 `waiting` 阶段而不是退出；新的 Issue 进入对应池时，控制平面通过 `foundry_issue_changes` 通知唤醒它立即重新分派，因此不需要触发器或轮询。
 - 同一个触发器上一轮任务未结束（未 `Completed`）时不会创建新任务；手动运行和定时运行都受此限制。
 - 发布阶段约定项目工作区提供这些脚本（存在时执行）：`scripts/release.sh`、`scripts/verify.sh`、`scripts/deploy.sh`、`scripts/observe.sh`。没有部署/观察脚本时发布不会伪造成功。
-- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择测试胶囊：`cli` / `api` / `web` / `desktop`。与产物相关的工具是 `shell`、`read_image` 与服务胶囊工具 `service_start` / `service_status` / `service_logs` / `service_stop`（角色图声明 `capsule shell` 时才注册）。有服务端的产物必须把服务端放在独立服务胶囊：`service_start` 在共享 Podman 网络启动后端（绑定 0.0.0.0），返回容器 hostname/url；客户端在本角色胶囊里用 `shell` 启动并通过该 url 访问。不能把服务端塞进客户端胶囊。
+- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择测试胶囊：`cli` / `api` / `web` / `desktop`。与产物相关的工具是 `shell`、`read_image` 与服务胶囊工具 `service_start` / `service_status` / `service_logs` / `service_stop`（角色图声明 `capsule shell` 时注册全部，只声明 `capsule service` 时只注册四个 `service_*`；工具清单里没有某个工具说明本角色没有对应胶囊）。有服务端的产物必须把服务端放在独立服务胶囊：`service_start` 在共享 Podman 网络启动后端（绑定 0.0.0.0），返回容器 hostname/url；客户端在本角色胶囊里用 `shell` 启动并通过该 url 访问。不能把服务端塞进客户端胶囊。
 - 运行时没有产物、浏览器、桌面工具：`artifact_*`、`browser`、`desktop_*` 都未注册，调用只会得到 unknown tool。客户端用 `shell` 后台启动（日志落 `/tmp`，用 `curl` 探测就绪、`tail` 读日志、`kill` 停止）；胶囊里没有可用的浏览器或截图命令时，可视验收记为阻塞，不能用 curl 输出冒充截图证据。
 - 截图写成 PNG/JPEG 后用 `read_image` 交给多模态模型查看，`openai_model` 必须是支持视觉输入的模型。无法启动、操作或观察时测试失败，不能伪造通过。
 
