@@ -1621,5 +1621,4 @@ mod tests {
         );
         assert_eq!(redact_credentials("no url here"), "no url here");
     }
-
 }

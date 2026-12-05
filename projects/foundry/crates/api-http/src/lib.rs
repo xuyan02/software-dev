@@ -76,6 +76,14 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/select", post(routes::select_project_form))
         .route("/projects/{id}", get(routes::project_page))
         .route(
+            "/projects/{id}/git-import",
+            get(routes::project_git_import_status),
+        )
+        .route(
+            "/projects/{id}/git-import/retry",
+            post(routes::retry_project_git_import),
+        )
+        .route(
             "/projects/{id}/arche",
             get(routes::arche_page),
         )

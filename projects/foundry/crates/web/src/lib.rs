@@ -2996,8 +2996,9 @@ pub fn projects_page(
     let root_field = format!(
         r#"<div class="field"><label for="root_workflow_id">根流程 *</label><select id="root_workflow_id" name="root_workflow_id" required>{root_options}</select><p class="hint">项目创建时固定根 Task 的已发布版本；之后流程的修改不会影响这个项目。</p></div>"#
     );
-    let git_field = input_field("git_repository", "Git 仓库 *", "", true);
-    let git_branch_field = input_field("git_branch", "Git 分支 *", "main", true);
+    let git_field = input_field("git_repository", "上游仓库", "", false);
+    let git_branch_field = input_field("git_branch", "上游分支", "main", false);
+    let git_hint = r#"<p class="hint">项目会创建自己的 Fornax Git 仓库。填写上游仓库时，创建后会只拉取指定分支；拉取完成前项目不可操作。留空则创建空仓库。</p>"#;
 
     let body = format!(
         r#"<h1>项目</h1>
@@ -3013,6 +3014,7 @@ pub fn projects_page(
   {description}
   {git_field}
   {git_branch_field}
+  {git_hint}
   {root_field}
   <p class="hint">创建者成为项目 Owner。项目名称可以修改。</p>
   <div class="actions"><button type="submit">创建项目</button></div>
@@ -3022,6 +3024,123 @@ pub fn projects_page(
         description = textarea_field("description", "描述", "", None),
     );
     layout(ctx, Section::Projects, "项目", &body)
+}
+
+/// Shown while the project's upstream repository is being imported.
+pub fn project_git_import_page(
+    ctx: &ConsoleContext,
+    project: &Project,
+    state: &str,
+    progress: u8,
+    detail: &str,
+    error: &str,
+) -> String {
+    let failed = state == "failed";
+    let label = if failed {
+        "拉取失败"
+    } else {
+        "正在拉取代码"
+    };
+    let retry = if failed {
+        format!(
+            r#"<form method="post" action="/projects/{id}/git-import/retry">
+<div class="actions"><button type="submit">重试拉取</button></div>
+</form>"#,
+            id = project.id,
+        )
+    } else {
+        String::new()
+    };
+    let script = if failed {
+        String::new()
+    } else {
+        format!(
+            r#"<script>
+(function () {{
+  const projectId = "{id}";
+  const stateEl = document.getElementById("git-import-state");
+  const bar = document.getElementById("git-import-bar");
+  const percent = document.getElementById("git-import-percent");
+  const detailEl = document.getElementById("git-import-detail");
+  const errorEl = document.getElementById("git-import-error");
+  async function tick() {{
+    try {{
+      const response = await fetch(`/projects/${{projectId}}/git-import`, {{
+        headers: {{ accept: "application/json" }},
+        credentials: "same-origin"
+      }});
+      if (!response.ok) return;
+      const status = await response.json();
+      if (status.state === "ready" || status.state === "failed") {{
+        window.location.reload();
+        return;
+      }}
+      const value = Math.max(0, Math.min(100, status.progress || 0));
+      if (stateEl) {{
+        stateEl.textContent = status.state === "fetching" ? "正在拉取代码" : "等待拉取";
+      }}
+      if (bar) bar.style.width = value + "%";
+      if (percent) percent.textContent = value + "%";
+      if (detailEl) {{
+        detailEl.textContent = status.detail || "";
+        detailEl.style.display = status.detail ? "" : "none";
+      }}
+      if (errorEl) {{
+        errorEl.textContent = status.error || "";
+        errorEl.style.display = status.error ? "" : "none";
+      }}
+    }} catch (_) {{}}
+    setTimeout(tick, 2000);
+  }}
+  setTimeout(tick, 2000);
+}})();
+</script>"#,
+            id = project.id,
+        )
+    };
+    let body = format!(
+        r#"<h1>{name}</h1>
+<div class="field">
+  <span class="badge" id="git-import-state">{label}</span>
+  <div style="margin: 12px 0; height: 12px; border-radius: 6px; background: #e5e7eb; overflow: hidden">
+    <div id="git-import-bar" style="height: 100%; width: {progress}%; background: #2563eb; transition: width 0.3s"></div>
+  </div>
+  <p class="hint" id="git-import-percent">{progress}%</p>
+</div>
+<p class="sub" id="git-import-detail" style="{detail_style}">{detail}</p>
+<div class="error" id="git-import-error" style="{error_style}">{error}</div>
+<p class="sub">代码拉取完成前项目不可操作。{refresh_hint}</p>
+{retry}
+{script}"#,
+        name = escape(&project.name),
+        label = label,
+        progress = progress,
+        detail = escape(detail.trim()),
+        detail_style = if detail.trim().is_empty() {
+            "display:none"
+        } else {
+            ""
+        },
+        error = escape(error.trim()),
+        error_style = if error.trim().is_empty() {
+            "display:none; white-space:pre-wrap"
+        } else {
+            "white-space:pre-wrap"
+        },
+        refresh_hint = if failed {
+            "修正上游地址后重试，或删除项目。"
+        } else {
+            "进度会自动更新。"
+        },
+        script = script,
+    );
+    layout_page(
+        ctx,
+        Section::Projects,
+        &format!("{} · 准备中", project.name),
+        &body,
+        false,
+    )
 }
 
 pub fn project_page(

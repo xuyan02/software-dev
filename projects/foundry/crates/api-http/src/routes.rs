@@ -276,11 +276,7 @@ fn project_path(path: &str) -> Option<(Uuid, bool)> {
     None
 }
 
-fn allowed_while_importing(
-    path: &str,
-    method: &axum::http::Method,
-    is_api: bool,
-) -> bool {
+fn allowed_while_importing(path: &str, method: &axum::http::Method, is_api: bool) -> bool {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let root = if is_api { 4 } else { 2 };
     let is_root = segments.len() == root;
@@ -1314,6 +1310,20 @@ pub async fn project_page(
     };
     match state.projects.detail(session.account.actor(), id).await {
         Ok(detail) => {
+            if let Some(import) = state.git_import.as_ref()
+                && let Ok(Some(status)) = import.status(id).await
+                && !status.ready()
+            {
+                return Html(foundry_web::project_git_import_page(
+                    &session.context,
+                    &detail.project,
+                    &status.state,
+                    status.progress,
+                    &status.detail,
+                    &status.error,
+                ))
+                .into_response();
+            }
             let members = member_infos(&detail);
             let triggers = state
                 .triggers
@@ -2133,6 +2143,20 @@ async fn project_detail_error(
     let message = error.to_string();
     match state.projects.detail(session.account.actor(), id).await {
         Ok(detail) => {
+            if let Some(import) = state.git_import.as_ref()
+                && let Ok(Some(status)) = import.status(id).await
+                && !status.ready()
+            {
+                return Html(foundry_web::project_git_import_page(
+                    &session.context,
+                    &detail.project,
+                    &status.state,
+                    status.progress,
+                    &status.detail,
+                    &status.error,
+                ))
+                .into_response();
+            }
             let members = member_infos(&detail);
             let triggers = state
                 .triggers
@@ -5725,6 +5749,55 @@ pub async fn list_code_comments(
             )
             .await?,
     ))
+}
+
+pub async fn project_git_import_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectGitImportStatus>, ApiError> {
+    let session = auth::web_account_session(&state, &headers)
+        .await
+        .map_err(|response| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                response.status().to_string(),
+            )
+        })?;
+    state.projects.detail(session.account.actor(), id).await?;
+    let status = match state.git_import.as_ref() {
+        Some(import) => import.status(id).await.map_err(|error| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "git_import", error)
+        })?,
+        None => None,
+    };
+    Ok(Json(status.unwrap_or(ProjectGitImportStatus {
+        state: "ready".to_string(),
+        progress: 100,
+        detail: String::new(),
+        error: String::new(),
+    })))
+}
+
+pub async fn retry_project_git_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let session = match auth::web_account_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.projects.detail(session.account.actor(), id).await {
+        return auth::web_error(error);
+    }
+    if let Some(import) = state.git_import.as_ref()
+        && let Err(error) = import.retry(id).await
+    {
+        tracing::warn!(project_id = %id, %error, "cannot retry the Git import");
+    }
+    Redirect::to(&format!("/projects/{id}")).into_response()
 }
 
 pub async fn get_project_git_import(
