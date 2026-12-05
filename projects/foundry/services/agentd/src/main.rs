@@ -4,7 +4,7 @@
 //! (`--agent-id` plus `FOUNDRY_AGENTD_FOUNDRY_TOKEN`) or, in the normal
 //! deployment, starts one process with `--control-socket` and sends it
 //! [`AgentdCommand`]s. In control mode it loads each agent's definition,
-//! model, prompt, tool whitelist and session token from the supervisor and
+//! model, prompt, recorded tool list and session token from the supervisor and
 //! runs one worker per agent in this process.
 
 use async_trait::async_trait;

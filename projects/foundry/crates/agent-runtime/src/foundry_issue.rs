@@ -348,8 +348,16 @@ impl Tool for IssueTriageBatchTool {
 ///
 /// A pool batch tool has an empty input schema and answers with the Issues the server still
 /// reports as waiting in that pool. It exists because the development iteration's planner
-/// prompt names it as its first call; a tool no prompt or skill names is not registered, so
-/// this is the only pool tool the runtime has (the other pools' iteration workflows are gone).
+/// prompt names it as its first call, and it is the only pool tool any shipped instruction
+/// names: no graph under `agents/`, no `skills/*.md` and no `agents/prompts/*.md` mentions
+/// `requirements_pool_batch`, `architecture_design_pool_batch` or the five other pool tools.
+///
+/// Those pools are still Issue states, and the iteration workflows that would run them are
+/// still in the catalog (`DISABLED_WORKFLOWS` does not list
+/// `requirements_iteration`/`architecture_design_iteration`/...), but none of their roles has
+/// a graph: `graph_file_for_role` resolves `agents/<workflow>/<role>.graph` and `agents/` only
+/// holds `code_develop`, `code_review_l*_full`, `development_iteration` and `triage`. A pool
+/// tool no runnable role can call is not a capability, so only the development pool is kept.
 macro_rules! pool_batch_tool {
     ($tool:ident, $name:literal, $pool:literal, $description:literal) => {
         pub struct $tool {

@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The managed configuration of one agent: the account it acts as, the model it
-/// calls, its prompt and its tool whitelist.
+/// calls, its prompt and the tool list recorded for it (recorded, not a filter).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDefinition {
     pub id: Uuid,

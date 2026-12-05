@@ -16,8 +16,9 @@ AgentRuntime
 
 ## 工具
 
-工具契约定义在 `src/tool.rs`，不依赖 graph-agent。agentd 先无条件注册 `project`，再按
-Agent 定义的 `tools` 白名单注册对应工具；`shell = true` 时额外注册 `shell`。
+工具契约定义在 `src/tool.rs`，不依赖 graph-agent。agentd 的 `build_tools` 给每个 agent 注册同一套
+已实现的工具；只有依赖胶囊的工具（`shell` 与 `read_image`）随角色图声明的胶囊注册。`AgentDefinition.tools`
+只被记录下来，不参与过滤，也不是权限边界 —— 限定一个 agent 调用哪些工具的是它的角色提示词。
 
 `graph_runtime::tools_for_graph` 把 Foundry 工具适配成 graph-lang 的工具。适配只发生在这里，
 新路径的其他部分不接触 graph-agent。
@@ -25,5 +26,5 @@ Agent 定义的 `tools` 白名单注册对应工具；`shell = true` 时额外�
 ## 图
 
 每个角色一个图文件，位于 `projects/foundry/agents/`，由 `FOUNDRY_AGENT_DIR` 指定根目录。
-图通过 `ctx.state.system_prompt` 接收 Agent 定义里的系统提示词；工具白名单和胶囊之外的运行时
-配置仍由 AgentDefinition 提供。
+图通过 `ctx.state.system_prompt` 接收 Agent 定义里的系统提示词；除上面说明工具注册规则之外，
+运行时配置（模型、密钥环境变量、技能、启用状态）仍由 AgentDefinition 提供。
