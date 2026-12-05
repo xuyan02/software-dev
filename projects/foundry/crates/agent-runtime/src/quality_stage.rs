@@ -96,6 +96,22 @@ pub struct CheckSpec {
     pub empty_output: bool,
 }
 
+/// The checks a code-summary group branch must pass before it is submitted.
+///
+/// Declared next to `StageVerifyNode`, which owns "what counts as passing", so the
+/// list has one owner. `codesummary`'s `VerifyNode` runs this same list; before,
+/// both spelled the two commands and their pass rule out separately.
+pub const CODE_SUMMARY_CHECKS: &[CheckSpec] = &[
+    CheckSpec {
+        command: "arche check",
+        empty_output: true,
+    },
+    CheckSpec {
+        command: "arche structure check",
+        empty_output: false,
+    },
+];
+
 /// Immutable per-stage configuration. The workflow, prompts and standards are
 /// still hardcoded by each stage; this only names the deterministic parts.
 #[derive(Clone)]

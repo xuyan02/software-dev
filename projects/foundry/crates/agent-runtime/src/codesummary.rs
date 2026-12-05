@@ -1302,7 +1302,14 @@ async fn ahead_of_target(
 }
 
 async fn verify_worktree(shell: &Arc<dyn Shell>, workspace: &str) -> Result<(), String> {
-    for command in ["check", "structure check"] {
+    // The commands and their pass rule live in `quality_stage::CODE_SUMMARY_CHECKS`, next to
+    // the stage verify node that owns "what counts as passing"; a new check (or a change to
+    // `empty_output`) must not have to be made twice.
+    for check in crate::quality_stage::CODE_SUMMARY_CHECKS {
+        let command = check
+            .command
+            .strip_prefix("arche ")
+            .unwrap_or(check.command);
         let output = arche(shell, workspace, command.to_owned())
             .await
             .map_err(|error| error.to_string())?;
@@ -1310,7 +1317,7 @@ async fn verify_worktree(shell: &Arc<dyn Shell>, workspace: &str) -> Result<(), 
         // stdout. `arche structure check` still reports failure through its
         // exit status and prints `ok` on success.
         let passed = output.exit_code == Some(0)
-            && (command != "check"
+            && (!check.empty_output
                 || (output.stdout.trim().is_empty() && output.stderr.trim().is_empty()));
         if !passed {
             let message = if output.stderr.trim().is_empty() {

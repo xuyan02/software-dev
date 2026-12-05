@@ -9,11 +9,28 @@ use crate::{
     TaskError, TaskEvent, TaskMutation, TaskResult, TaskState, TaskWorkflow, WorkflowContext,
     WorkflowId,
 };
+use std::sync::OnceLock;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
+}
+
+/// The runtime the synchronous tests in this module run transitions on.
+///
+/// Building one runtime per `apply` call costs a reactor and the time/IO drivers
+/// every time; a transition is called tens of times per test and there are
+/// hundreds of calls in this module, so the fixed cost grew with the number of
+/// assertions. One runtime for the whole module keeps that cost constant.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a tokio runtime for the transition tests")
+    })
 }
 
 /// Run the async runtime from the synchronous tests in this module. No test
@@ -24,11 +41,7 @@ fn apply(
     event: TaskEvent,
     now: OffsetDateTime,
 ) -> Result<TaskMutation, TaskError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(super::apply(workflow, aggregate, event, None, now))
+    runtime().block_on(super::apply(workflow, aggregate, event, None, now))
 }
 
 fn builtin(id: &str) -> DefinitionWorkflow {
