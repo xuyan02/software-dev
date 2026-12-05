@@ -427,8 +427,9 @@ run_case_missing_file() {
   expect "$label" "$out" "$rc" 1 "$want_text"
 }
 
-# `-h` is the one success path that prints text, so the text has to reach stdout and stderr has to
-# stay empty; a caller piping the help gets nothing when it is written to stderr.
+# `-h` is the one success path whose text *is* the output (a green run only prints its summary
+# line), so it has to reach stdout and stderr has to stay empty; a caller piping the help gets
+# nothing when it is written to stderr.
 run_case_help() {
   local out err rc=0
   out="$("$CHECK" --help 2>"$tmp/help.stderr")" || rc=$?

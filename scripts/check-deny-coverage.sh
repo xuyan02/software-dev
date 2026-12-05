@@ -91,9 +91,10 @@ fi
 # be opened would terminate the script with awk's own exit code (2) and an awk message - the code
 # the contract above keeps for a wrong command line, so a caller could not tell the two apart. The
 # two failures are separate inputs, so they are named separately: `has no ...` for a file that is
-# not there, `cannot be read` for one that is (no read permission, a read-only mount). Both exit 1
-# like every other `error:` line, and naming them here is what makes the `cannot read ...` messages
-# below mean what they say: present, but with content the reader could not use.
+# not there, `cannot be read` for one that is (no read permission, or a directory on the path is
+# not searchable). Both exit 1 like every other `error:` line, and naming them here is what makes
+# the `cannot read ...` messages below mean what they say: present, but with content the reader
+# could not use.
 if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
   echo "error: $WORKSPACE has no Cargo.toml" >&2
   exit 1
