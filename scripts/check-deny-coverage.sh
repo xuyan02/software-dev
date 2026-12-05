@@ -110,9 +110,10 @@ is_member() {
 #   [ dependencies ]                   spaces around the keys are ignored, as TOML allows
 #   "name" = ... / 'name' = ...        a quoted key names the same dependency
 #   alias = { package = "name", ... }  the edge goes to `name`, not to the local alias
-#   alias = {                          the same inline table may be spread over lines: the
-#       package = "name", ...          continuation lines belong to `alias` and are not
-#   }                                  dependency names of their own
+#   alias = { ..., features = [        an inline table stays on one line, but an array value
+#       "x",                           inside it may span lines (the root's `sqlx` is written
+#   ] }                                that way): the continuation lines belong to `alias`
+#                                      and are not dependency names of their own
 #   [dependencies.alias] + package = "name"     the same rename, written as a table
 #
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
@@ -254,9 +255,10 @@ dep_reader_awk="$(cat <<'AWK'
       }
       return open
     }
-    # A dependency whose inline table is still open (`alias = {`, the `}` on a later line) is
-    # held in `row_key`/`row_pkg`/`row_inherit` instead of printed at its first line: the
-    # continuation lines belong to it, and a `package = "..."` or a `workspace = true` among
+    # A dependency row whose inline table has not closed yet (`alias = { ..., features = [`, the
+    # `] }` on a later line - the table itself is on one line, only an array value in it spans
+    # lines) is held in `row_key`/`row_pkg`/`row_inherit` instead of printed at its first line:
+    # the continuation lines belong to it, and a `package = "..."` or a `workspace = true` among
     # them still says where the edge goes. Read as rows of their own they would invent
     # dependencies called `package`, `path`, `version`, ...
     function flush_row() {
@@ -359,8 +361,9 @@ dep_reader_awk="$(cat <<'AWK'
     }
     in_deps {
       line = uncomment($0)
-      # A continuation line of an inline table that is still open is not a dependency row: the
-      # only thing it can still say about the edge is `package = "..."`.
+      # A continuation line of a row whose inline table is still open (an array value spans
+      # lines) is not a dependency row: the only thing it can still say about the edge is
+      # `package = "..."` or `workspace = true`.
       if (row_open > 0) {
         if (row_pkg == "") {
           pkg = package_name(line)

@@ -46,8 +46,10 @@ fixture() {
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build,spread,spreadtail}
   mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail}
   # The shapes are the point, not these tables: the members inherit `version` and their shared
-  # dependencies, so the way those tables are written is one Cargo accepts. The fixture as a
-  # whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
+  # dependencies, so the way those tables are written is one Cargo accepts - including the
+  # spanned shapes below, where an inline table stays on one line but an array value inside it
+  # continues on the following lines (the shape the root `Cargo.toml`'s `sqlx` uses). The fixture
+  # as a whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
   # `[lib]`), so a `cargo metadata` based reader would have to add them first.
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
@@ -87,12 +89,12 @@ triple = { path = "triple" }
 table = { path = "table" }
 builddep = { path = "builddep" }
 build = { path = "build" }
-# A rename the root applies, written as an inline table over several lines: `spread` names the
-# alias `rootmulti`, the edge goes to `spreadtail`.
-rootmulti = {
-    package = "spreadtail",
-    path = "spreadtail",
-}
+# A rename the root applies whose `features` array spans lines inside the inline table (the
+# inline table itself is on one line, only the array value continues): `spread` names the alias
+# `rootmulti`, the edge goes to `spreadtail`.
+rootmulti = { package = "spreadtail", path = "spreadtail", features = [
+    "x",
+] }
 # A rename under a name a member also declares itself: `override` writes `shadowed` with its own
 # `path`, so its edge goes to the member `shadowed` and this `package = "outsider"` is not it -
 # `outsider` is not a member, so applying this rename to that line would drop the edge.
@@ -186,20 +188,20 @@ version.workspace = true
 [build-dependencies.build]
 path = "../build"
 EOF
-  # A rename written as an inline table over several lines: the continuation lines belong to the
-  # dependency, they are not dependency names (`package`, `path`) of their own.
+  # A rename whose `features` array spans lines inside the inline table: the row runs until the
+  # closing line, and the continuation lines belong to the dependency - they are not dependency
+  # names (`package`, `path`) of their own.
   cat >"$dir/build/Cargo.toml" <<'EOF'
 [package]
 name = "build"
 version.workspace = true
 
 [dependencies]
-spread_alias = {
-    package = "spread",
-    path = "../spread",
-}
+spread_alias = { package = "spread", path = "../spread", features = [
+    "x",
+] }
 EOF
-  # A rename inherited from the root, where the root wrote it over several lines.
+  # A rename inherited from the root, whose inline table carries a spanned `features` array.
   cat >"$dir/spread/Cargo.toml" <<'EOF'
 [package]
 name = "spread"
