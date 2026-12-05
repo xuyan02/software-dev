@@ -1,4 +1,11 @@
 //! In-memory persistence for Git merge requests.
+//!
+//! Lock order: `projects` -> `tasks` -> `git_merge_requests` -> `git_review_threads` ->
+//! `git_review_comments` (the checks and the diff of a request are taken after the request
+//! itself, like the request row does not need them). Every write here follows it, so two of
+//! them cannot wait for each other's locks: `insert_thread` stores the thread under
+//! `git_review_threads` and only then the comment under `git_review_comments`, and
+//! `ProjectRepository::delete` takes the same pair in the same order.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
@@ -272,8 +279,13 @@ impl GitMergeRequestRepository for InMemoryStore {
         // between them and leave a comment whose thread was gone - the foreign key
         // `git_review_comments.thread_id ... references git_review_threads (id)` rejects that
         // write in Postgres.
-        let mut comments = self.git_review_comments.write().expect("lock poisoned");
+        //
+        // The locks are taken in the module's order, `git_review_threads` before
+        // `git_review_comments`. Taken the other way round, this function and `insert_thread`
+        // (threads -> comments) each held the lock the other needed, so two concurrent
+        // requests - one creating a thread, one replying to another - blocked for ever.
         let threads = self.git_review_threads.read().expect("lock poisoned");
+        let mut comments = self.git_review_comments.write().expect("lock poisoned");
         let belongs = threads.get(&comment.thread_id).is_some_and(|thread| {
             thread.project_id == comment.project_id
                 && thread.merge_request_id == comment.merge_request_id
@@ -433,5 +445,211 @@ impl GitMergeRequestRepository for InMemoryStore {
             })
             .max_by_key(|diff| diff.created_at)
             .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InMemoryStore;
+    use foundry_app::ProjectRepository;
+    use foundry_domain::{GitReviewAnchor, GitReviewSide, Project};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn project() -> Project {
+        Project::new(
+            "Foundry",
+            None,
+            "git@example.com:test/repo.git",
+            Uuid::now_v7(),
+        )
+        .unwrap()
+    }
+
+    fn merge_request(project_id: Uuid) -> GitMergeRequestDAO {
+        let now = OffsetDateTime::now_utc();
+        GitMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            task_id: None,
+            title: "Code: fix login".to_string(),
+            description: String::new(),
+            source_branch: "code/task-1".to_string(),
+            target_branch: "main".to_string(),
+            base_commit: "a".repeat(64),
+            head_commit: "b".repeat(64),
+            status: GitMergeRequestStatus::Open,
+            created_by: Uuid::now_v7(),
+            created_at: now,
+            updated_at: now,
+            approved_by: None,
+            approved_at: None,
+            merge_commit: None,
+            merged_by: None,
+            merged_at: None,
+            delivery_url: None,
+        }
+    }
+
+    fn thread(request: &GitMergeRequestDAO, author_id: Uuid) -> GitReviewThreadDAO {
+        GitReviewThreadDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            anchor_commit: request.head_commit.clone(),
+            anchor: GitReviewAnchor::FileLine {
+                path: "src/login.rs".to_string(),
+                line: 12,
+                side: GitReviewSide::Head,
+                blob_sha: "c".repeat(64),
+            },
+            status: GitReviewThreadStatus::Open,
+            author_kind: "human".to_string(),
+            author_id,
+            blocking: false,
+            created_at: OffsetDateTime::now_utc(),
+            resolved_by: None,
+            resolved_at: None,
+            resolution: None,
+        }
+    }
+
+    fn comment(thread: &GitReviewThreadDAO, author_id: Uuid, body: &str) -> GitReviewCommentDAO {
+        GitReviewCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: thread.project_id,
+            merge_request_id: thread.merge_request_id,
+            thread_id: thread.id,
+            author_kind: "human".to_string(),
+            author_id,
+            body: body.to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    /// A store holding one project, one merge request and one open review thread.
+    async fn store_with_thread() -> (Arc<InMemoryStore>, GitMergeRequestDAO, GitReviewThreadDAO) {
+        let store = Arc::new(InMemoryStore::new());
+        let project = project();
+        ProjectRepository::insert(&*store, &project).await.unwrap();
+        let request = merge_request(project.id);
+        GitMergeRequestRepository::insert(&*store, &request)
+            .await
+            .unwrap();
+        let thread = thread(&request, Uuid::now_v7());
+        let first = comment(&thread, Uuid::now_v7(), "This branch drops the error path.");
+        store.insert_thread(&thread, &first).await.unwrap();
+        (store, request, thread)
+    }
+
+    /// `add_comment` takes `git_review_threads` before `git_review_comments`.
+    ///
+    /// The crate's one lock order is `git_merge_requests` -> `git_review_threads` ->
+    /// `git_review_comments` (see the module doc): `insert_thread` takes the thread lock and
+    /// then the comment lock, and `ProjectRepository::delete` takes the same pair in the same
+    /// order. `add_comment` used to take them the other way round, so one request creating a
+    /// thread and one replying each held the lock the other needed, and both blocked for ever.
+    ///
+    /// The thread lock is held here, which stops `add_comment` at its first acquisition. The
+    /// comment lock must still be free: a writer that took it before waiting for the thread
+    /// lock would hold it here, which is exactly the reverse order.
+    // The thread lock is held across the awaits below on purpose: it is what stops
+    // `add_comment` at its first acquisition, and the test has to look at the comment lock
+    // while it waits.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adding_a_comment_takes_the_thread_lock_before_the_comment_lock() {
+        let (store, _request, thread) = store_with_thread().await;
+        let reply = comment(
+            &thread,
+            Uuid::now_v7(),
+            "Fixed and added a regression test.",
+        );
+
+        let held = store.git_review_threads.write().expect("lock poisoned");
+        let writer = {
+            let store = Arc::clone(&store);
+            let reply = reply.clone();
+            tokio::spawn(async move { store.add_comment(&reply).await })
+        };
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !writer.is_finished(),
+            "add_comment finished although the thread lock is held"
+        );
+        assert!(
+            store.git_review_comments.try_write().is_ok(),
+            "add_comment held git_review_comments while it waited for git_review_threads, the \
+             reverse of insert_thread's threads -> comments order: two concurrent writers \
+             deadlock"
+        );
+        drop(held);
+        assert!(
+            writer
+                .await
+                .expect("the writing task does not panic")
+                .expect("the comment is stored")
+        );
+        assert!(
+            store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&reply.id)
+        );
+    }
+
+    /// A thread create and a reply to another thread, started together, both finish.
+    ///
+    /// This is the pair that used to deadlock: `insert_thread` is `threads` -> `comments` and
+    /// took both write locks, `add_comment` was `comments` -> `threads`. The timeout reports a
+    /// deadlock instead of hanging the test binary - the two writers block two worker threads
+    /// of the four, so the timer still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_thread_and_a_reply_started_together_both_finish() {
+        for _ in 0..16 {
+            let (store, request, existing) = store_with_thread().await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let creating = {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let thread = thread(&request, Uuid::now_v7());
+                let first = comment(&thread, Uuid::now_v7(), "A comment on a new thread.");
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    store.insert_thread(&thread, &first).await
+                })
+            };
+            let replying = {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let reply = comment(&existing, Uuid::now_v7(), "A reply on the existing thread.");
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    store.add_comment(&reply).await
+                })
+            };
+
+            let joined = tokio::time::timeout(Duration::from_secs(10), async {
+                (creating.await, replying.await)
+            })
+            .await;
+            let (created, replied) = joined.expect(
+                "a new review thread and a reply started together never finished: the writers \
+                 wait for each other's locks",
+            );
+            created
+                .expect("the creating task does not panic")
+                .expect("the thread is stored");
+            assert!(
+                replied
+                    .expect("the replying task does not panic")
+                    .expect("the reply is stored")
+            );
+        }
     }
 }

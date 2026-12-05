@@ -111,6 +111,32 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .retain(|_, diff| diff.project_id != id);
+        // `code_comments`, their replies and `file_quality_scores` are project-scoped rows that
+        // cascade in Postgres (`migrations/0088_code_comments.sql`: `project_id ... references
+        // projects (id) on delete cascade` and `code_comment_replies.comment_id ... references
+        // code_comments (id) on delete cascade`; `migrations/0089_file_quality_scores.sql`:
+        // `project_id ... references projects (id) on delete cascade`). Left behind, a deleted
+        // project's threads stayed readable (`get_thread`/`list_project_threads` only need the
+        // comment row) and its scores stayed in the store for the life of the process, since
+        // `retain_file_quality_scores` only prunes by blob and no other path reclaims them.
+        let removed_comments: Vec<Uuid> = {
+            let mut comments = self.code_comments.write().expect("lock poisoned");
+            let removed = comments
+                .values()
+                .filter(|comment| comment.project_id == id)
+                .map(|comment| comment.id)
+                .collect::<Vec<_>>();
+            comments.retain(|_, comment| comment.project_id != id);
+            removed
+        };
+        self.code_comment_replies
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, reply| !removed_comments.contains(&reply.comment_id));
+        self.file_quality_scores
+            .write()
+            .expect("lock poisoned")
+            .retain(|(project_id, _, _), _| *project_id != id);
         self.quality.write().expect("lock poisoned").remove(&id);
         self.quality_history
             .write()
@@ -237,5 +263,139 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(both.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cascade_tests {
+    use super::*;
+    use crate::InMemoryStore;
+    use foundry_app::{
+        AccountRepository, CodeCommentRepository, FileQualityScoreRepository, ProjectRepository,
+        TaskRepository,
+    };
+    use foundry_domain::{
+        Account, AccountKind, AccountRole, CodeCommentDAO, CodeCommentReplyDAO, CodeCommentState,
+        Project, TaskDAO, WorkflowId,
+    };
+    use time::OffsetDateTime;
+
+    /// Deleting a project takes every row scoped to it, including the ones that only exist
+    /// because Postgres cascades them.
+    ///
+    /// `code_comments` (and through it `code_comment_replies`) and `file_quality_scores` are
+    /// `references projects (id) on delete cascade` in `migrations/0088_code_comments.sql` and
+    /// `migrations/0089_file_quality_scores.sql`. The in-memory delete cleared the other tables
+    /// by hand and missed these three: a deleted project's threads stayed readable through
+    /// `get_thread` and its scores stayed in the store for the life of the process.
+    #[tokio::test]
+    async fn deleting_a_project_takes_its_code_comments_replies_and_file_quality_scores() {
+        let store = InMemoryStore::new();
+        let author = Account::new(
+            "reviewer",
+            "Reviewer",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        AccountRepository::insert(&store, &author, &[])
+            .await
+            .unwrap();
+        let project =
+            Project::new("Foundry", None, "git@example.com:test/repo.git", author.id).unwrap();
+        let task = TaskDAO::new(
+            project.id,
+            None,
+            WorkflowId::new("development_iteration"),
+            1,
+            "iteration".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        ProjectRepository::insert_with_root(&store, &project, &task, &[])
+            .await
+            .unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        let comment = CodeCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: project.id,
+            task_id: task.id,
+            branch: "code/task-1".to_string(),
+            path: "src/login.rs".to_string(),
+            line: 12,
+            commit: "b".repeat(64),
+            body: "This branch drops the error path.".to_string(),
+            author_id: author.id,
+            author_kind: "human".to_string(),
+            state: CodeCommentState::Open,
+            outdated: false,
+            created_at: now,
+            updated_at: now,
+            resolved_by: None,
+            resolved_at: None,
+            closed_by: None,
+            closed_at: None,
+        };
+        store.insert_comment(&comment).await.unwrap();
+        store
+            .insert_reply(&CodeCommentReplyDAO {
+                id: Uuid::now_v7(),
+                comment_id: comment.id,
+                author_id: author.id,
+                author_kind: "human".to_string(),
+                body: "Fixed.".to_string(),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let blob = "a".repeat(40);
+        store
+            .award_file_quality_scores(project.id, 1, std::slice::from_ref(&blob))
+            .await
+            .unwrap();
+        assert!(store.get_thread(comment.id).await.unwrap().is_some());
+
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .expect("the project is deleted");
+
+        assert!(
+            store.get_thread(comment.id).await.unwrap().is_none(),
+            "a deleted project's review thread is still readable"
+        );
+        assert!(
+            store
+                .list_project_threads(project.id, "code/task-1", None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a deleted project's review threads are still listed"
+        );
+        assert!(
+            store.code_comment_replies.read().unwrap().is_empty(),
+            "a deleted project's comment replies stayed in the store"
+        );
+        assert!(
+            store.file_quality_scores.read().unwrap().is_empty(),
+            "a deleted project's file quality scores stayed in the store"
+        );
+        assert!(
+            store
+                .file_quality_scores(project.id, None, std::slice::from_ref(&blob))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The task delete ran too: a project delete that leaves its tasks behind would keep
+        // the task's row and the comment's task id pointing at it.
+        assert!(
+            TaskRepository::get(&store, task.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a deleted project's task stayed in the store"
+        );
     }
 }

@@ -23,11 +23,10 @@ impl IssueRepository for InMemoryStore {
         if !projects.contains_key(&issue.project_id) {
             return Err(RepoError::NotFound);
         }
+        // `issues.id` is a primary key in Postgres, and a duplicate comes back as SQLSTATE
+        // 23505, which `map_write_error` maps to `RepoError::Duplicate` (a 409, not a 500).
         if issues.contains_key(&issue.id) {
-            return Err(RepoError::Backend(format!(
-                "issue {} already exists",
-                issue.id
-            )));
+            return Err(RepoError::Duplicate(format!("issue {}", issue.id)));
         }
         issues.insert(issue.id, issue.clone());
         Ok(())
@@ -392,5 +391,22 @@ mod tests {
         .await
         .unwrap();
         assert!(past_end.is_empty());
+    }
+    /// A duplicate issue id is a conflict, like every other duplicate primary key in the crate.
+    ///
+    /// `issues.id` is a primary key in Postgres: the second `insert` is SQLSTATE 23505, which
+    /// the adapter maps to `RepoError::Duplicate` (409). Answering `Backend` here made the two
+    /// adapters disagree on the same write - 500 in memory, 409 in Postgres.
+    #[tokio::test]
+    async fn a_duplicate_issue_id_is_a_conflict() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let issue = issue(project.id, "退款太慢");
+        IssueRepository::insert(&store, &issue).await.unwrap();
+        assert!(matches!(
+            IssueRepository::insert(&store, &issue).await,
+            Err(RepoError::Duplicate(_))
+        ));
     }
 }
