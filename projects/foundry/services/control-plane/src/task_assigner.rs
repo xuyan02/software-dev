@@ -14,7 +14,6 @@ use foundry_domain::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 
 pub async fn run(
     store: Arc<PostgresStore>,
@@ -58,6 +57,9 @@ async fn assign_ready_tasks(
     let actor = admin.actor();
     for task in agents.ready_tasks(actor.clone(), None).await? {
         let mut can_start = true;
+        let mut project_agents = agents
+            .agents(actor.clone(), Some(task.project_id))
+            .await?;
 
         for role in &task.roles {
             match role.kind {
@@ -66,11 +68,8 @@ async fn assign_ready_tasks(
                         continue;
                     }
                     let role_key = format!("{}:{}", task.workflow, role.name);
-                    let project_agents = agents
-                        .agents(actor.clone(), Some(task.project_id))
-                        .await?;
                     let existing = project_agents
-                        .into_iter()
+                        .iter()
                         .find(|definition| definition.enabled && definition.role == role_key);
 
                     let agent_id = match existing {
@@ -88,7 +87,7 @@ async fn assign_ready_tasks(
                                 can_start = false;
                                 continue;
                             };
-                            agents
+                            let definition = agents
                                 .create_from_template(
                                     actor.clone(),
                                     CreateAgentFromTemplate {
@@ -97,8 +96,10 @@ async fn assign_ready_tasks(
                                         template_id: template.id.clone(),
                                     },
                                 )
-                                .await?
-                                .id
+                                .await?;
+                            let id = definition.id;
+                            project_agents.push(definition);
+                            id
                         }
                     };
 
@@ -146,11 +147,7 @@ async fn assign_ready_tasks(
                     task.task_id,
                     admin.id,
                     OperationName::new(START_OPERATION),
-                    format!(
-                        "assign:{}:{}",
-                        task.task_id,
-                        Uuid::now_v7()
-                    ),
+                    format!("assign:{}", task.task_id),
                 )
                 .await?;
         }

@@ -21,7 +21,11 @@ def fn foundry.agent.development.inspect {
       tool("task_operation", { task_id = ctx.state.task_id, operation = "idle:done" })
       return "work"
     end
-    tool("shell", { command = "sleep 600" })
+    -- The shell capsule runs each command with a two-minute timeout, so wait
+    -- in one-minute steps instead of a single ten-minute sleep.
+    for _ = 1, 10 do
+      tool("shell", { command = "sleep 60" })
+    end
   end
   """
 }
