@@ -17,17 +17,17 @@ use foundry_adapter_postgres::{
 };
 use foundry_app::{
     AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
-    GitMergeRequestRepository, IssueFilter, IssueRepository, ProjectRepository, RepoError,
-    TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer,
-    WorkflowCatalog,
+    GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestRepository,
+    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
+    TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, Actor, CodeCommentDAO, CodeCommentReplyDAO,
-    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, GitMergeRequestDAO,
-    GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO,
-    GitReviewThreadStatus, Issue, IssueComment, IssueKind, IssueSource, IssueSourceKind,
-    OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind,
-    TaskLinkRelation, TaskState, WorkflowId,
+    Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
+    CodeCommentReplyDAO, CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
+    GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue,
+    IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project, ProjectRole,
+    RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -1060,6 +1060,236 @@ async fn deleting_a_project_removes_the_comments_of_its_tasks() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+/// The memory adapter's `deleting_a_project_removes_the_requests_and_threads_of_its_tasks`:
+/// `arche_merge_requests` keys `project_id` and `task_id` to the two rows independently (both
+/// `on delete cascade`), `git_merge_requests.task_id` is `on delete set null` and its threads,
+/// comments, checks and diffs cascade from the request (`0048`, `0072`). A request may name one
+/// project while its task belongs to another; deleting the task's project takes the arche
+/// request with the task, keeps the git request without the task, and takes the threads,
+/// comments, checks and diff of a request of the deleted project even when they name the kept
+/// one. Both adapters have to end at the same visible state.
+#[tokio::test]
+async fn deleting_a_project_removes_the_requests_and_threads_of_its_tasks() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("request-cascade-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let kept = Project::new(
+        format!("Kept project {}", suffix()),
+        None,
+        "git@example.com:test/kept.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &kept).await.unwrap();
+    let removed = Project::new(
+        format!("Removed project {}", suffix()),
+        None,
+        "git@example.com:test/removed.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &removed).await.unwrap();
+    let task = TaskDAO::new(
+        removed.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Removed project goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    // `(kept, removed's task)`: the arche request cascades from the task.
+    let arche_request = ArcheMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        title: "Merge the removal".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        source_commit: "a".repeat(64),
+        target_commit: "b".repeat(64),
+        task_id: task.id,
+        merge_commit: None,
+        approved_content_digest: None,
+        approved_source_commit: None,
+        approved_by: None,
+        approved_at: None,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+    };
+    MergeRequestRepository::insert(&store, &arche_request)
+        .await
+        .unwrap();
+    let git_request = |project_id: Uuid, task_id: Option<Uuid>| GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id,
+        task_id,
+        title: "Review the removal".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    // `(kept, removed's task)` again, on the git side: this task column is
+    // `on delete set null`, so the request stays.
+    let kept_request = git_request(kept.id, Some(task.id));
+    GitMergeRequestRepository::insert(&store, &kept_request)
+        .await
+        .unwrap();
+    // A request of `removed` whose thread, comment, check and diff all name `kept`.
+    let removed_request = git_request(removed.id, None);
+    GitMergeRequestRepository::insert(&store, &removed_request)
+        .await
+        .unwrap();
+    let thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        anchor_commit: removed_request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        thread_id: thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "follows the request".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &thread, &comment)
+        .await
+        .unwrap();
+    let check = GitMergeRequestCheckDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        kind: "test".to_string(),
+        command: "cargo test".to_string(),
+        exit_code: Some(0),
+        summary: String::new(),
+        log: String::new(),
+        commit: removed_request.head_commit.clone(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_check(&store, &check)
+        .await
+        .unwrap();
+    let diff = GitMergeRequestDiffDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        patch: String::new(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::save_diff(&store, &diff)
+        .await
+        .unwrap();
+
+    ProjectRepository::delete(&store, removed.id, removed.version)
+        .await
+        .unwrap();
+
+    assert!(
+        ProjectRepository::get(&store, kept.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        MergeRequestRepository::get(&store, kept.id, arche_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the arche request of a deleted task was left behind"
+    );
+    let stored_request = GitMergeRequestRepository::get(&store, kept.id, kept_request.id)
+        .await
+        .unwrap();
+    assert!(
+        stored_request.is_some(),
+        "the git request naming the kept project was deleted with the task"
+    );
+    assert_eq!(
+        stored_request.and_then(|request| request.task_id),
+        None,
+        "the git request of a deleted task kept its task id"
+    );
+    assert!(
+        GitMergeRequestRepository::get(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the git request of the deleted project was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::thread(&store, kept.id, removed_request.id, thread.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the thread of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::comments(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the comment of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::checks_at_commit(
+            &store,
+            kept.id,
+            removed_request.id,
+            &removed_request.head_commit
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "the check of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::latest_diff(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the diff of the deleted project's request was left behind"
     );
 }
 
