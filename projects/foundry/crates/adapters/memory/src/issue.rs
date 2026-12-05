@@ -392,6 +392,7 @@ mod tests {
         .unwrap();
         assert!(past_end.is_empty());
     }
+
     /// A duplicate issue id is a conflict, like every other duplicate primary key in the crate.
     ///
     /// `issues.id` is a primary key in Postgres: the second `insert` is SQLSTATE 23505, which
