@@ -3591,9 +3591,11 @@ fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
     // group children. Now that `dispatch` decides a finished batch itself (only an in-flight
     // group is handed to `waiting`), the bad-ending check `waiting` used to receive has to
     // happen here, before both exits that report a finished round (`scanned` and `no_changes`).
-    // Without it a round whose group was abandoned would end as `result = 'no_changes'` - the
-    // project told the design space already matches the code although that group's design
-    // never landed.
+    // The guard comes first, so a round whose group was abandoned stops in `waiting_failed`
+    // (`retry_to: waiting`) instead of taking the entries below it: `no_changes and
+    // count_children('code_summary_group') > 0 → structure_survey` (an abandoned group is
+    // `completed`, so it is not active) would let the round go through the survey, the reviews
+    // and the merge and report success, although that group's design never landed.
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(
@@ -3622,11 +3624,12 @@ fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
 
 #[test]
 fn a_no_changes_round_whose_group_failed_stops_in_its_failure_stage() {
-    // The same hole from the other side: with a `failed` group the round took the
-    // `no_changes` exit and tried to end as `result = 'no_changes'`, which the completion gate
-    // refuses because a `failed` child is not terminal - the scanner got an error its skill
-    // never describes and the round stayed in `dispatch`. The guard decides before that exit,
-    // so the round stops where the failed group can be retried.
+    // The same hole from the other side: a `failed` group is not an active child either, so
+    // without the guard the round would take `no_changes and count_children(...) > 0 →
+    // structure_survey` and go through the survey, the reviews and the merge; only the
+    // completion gate at the very end would refuse it, because a `failed` child is not
+    // terminal - a full trip through the round for a batch that cannot succeed. The guard
+    // decides before that entry, so the round stops where the failed group can be retried.
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(
