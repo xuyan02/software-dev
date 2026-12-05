@@ -54,7 +54,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 | `project_review` | Project review | 项目复盘 | 已停用 |
 | `arche_merge` | Arche merge | 设计空间合并请求的人类审核与快进合并 | 已实现 |
 | `code_summary_group` | Code summary group | 按文件组总结设计，经过文风和内容审查后自动合入集成分支 | 已停用 |
-| `design_consistency_maintenance` | Technical design consistency | 扫描代码变化、分组、驱动组任务、集成审查、人类审批和最终合入 | 已停用 |
+| `design_consistency_maintenance` | Technical design consistency | 扫描代码变化、结构盘点与设计更新、集成审查、人类审批和最终合入；分组与 `code_summary_group` 组任务只出现在 pin 到旧版本的历史任务里 | 已停用 |
 | `issue_triage` | Issue triage | 分诊 Issue、判断根因、创建设计/开发任务 | 已停用 |
 | `design_change` | Design change | 分析设计影响、修改设计空间、设计审查 | 已停用 |
 | `code_develop` | Code development | Develop → test → Git MR → L2/L3/L4/L5 reviewers → human review → merge → finalize → cleanup | 已实现 |
