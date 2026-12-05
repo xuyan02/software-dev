@@ -17,10 +17,10 @@
 #
 # The fixture is a temporary directory with hand-written manifests: no dependency is resolved,
 # no lock file is read. This script itself runs only `bash` and the usual coreutils (`mktemp`,
-# `cp`, `mkdir`, `cat`, `rm`), and the check it calls adds `awk` - so running the pair needs
-# `bash`, `awk` and those coreutils. This header is the one place that lists the requirement;
-# `scripts/check-all.sh` points here instead of repeating a list that can drift. The fixture is
-# removed on exit.
+# `cp`, `mkdir`, `cat`, `rm`, `dirname`), and the check it calls adds `awk` and `sort` - so the
+# pair needs `bash`, `awk`, `sort` and those coreutils. This header is the one place that lists
+# the requirement; `scripts/check-all.sh` points here instead of repeating a list that can
+# drift. The fixture is removed on exit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
