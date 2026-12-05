@@ -4745,6 +4745,20 @@ pub async fn create_git_merge_request(
             .get(project_id, task_id, TaskViewer::system())
             .await?;
     }
+    // The merge request names a branch in the hosted repository. Create it at
+    // the base ref when it does not exist yet, and record the resolved commits
+    // instead of letting a ref name (such as `master`) into the row.
+    let mut base_commit = body.base_commit;
+    let mut head_commit = body.head_commit;
+    if !body.source_branch.trim().is_empty() && !base_commit.trim().is_empty() {
+        let branch = state
+            .code
+            .ensure_branch(project_id, &body.source_branch, &base_commit)
+            .await
+            .map_err(code_error)?;
+        base_commit = branch.base_commit;
+        head_commit = branch.head_commit;
+    }
     let request = state
         .git_merge_requests
         .create(
@@ -4756,8 +4770,8 @@ pub async fn create_git_merge_request(
                 description: body.description,
                 source_branch: body.source_branch,
                 target_branch: body.target_branch,
-                base_commit: body.base_commit,
-                head_commit: body.head_commit,
+                base_commit,
+                head_commit,
             },
         )
         .await?;
