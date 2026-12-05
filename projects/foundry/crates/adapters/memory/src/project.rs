@@ -350,8 +350,10 @@ mod tests {
         let (store, removed, task, author) = store_with_task().await;
         let kept = Project::new("Kept", None, "git@example.com:test/kept.git", author.id).unwrap();
         ProjectRepository::insert(&store, &kept).await.unwrap();
-        let mut comment = draft_comment(&kept, &task, &author);
-        comment.project_id = kept.id;
+        // `draft_comment` names `kept` as the comment's project and `task` as its task, and the
+        // task belongs to `removed`: the two columns of the row point at different projects,
+        // which is what `insert_comment` checks them separately for.
+        let comment = draft_comment(&kept, &task, &author);
         CodeCommentRepository::insert_comment(&store, &comment)
             .await
             .unwrap();

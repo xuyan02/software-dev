@@ -282,6 +282,15 @@ fn backend(error: sqlx::Error) -> RepoError {
     }
 }
 
+/// The answer both adapters give when a task names a parent that belongs to another project.
+/// 0086's `tasks_parent_same_project` key rejects that row in Postgres, and
+/// `check_task_references` answers it before the insert; the message lives here so the key's
+/// mapping and the pre-check cannot drift apart.
+pub(crate) const PARENT_IN_ANOTHER_PROJECT: &str = "the parent task belongs to another project";
+
+/// The same answer for a dependency, on 0086's `task_dependencies_dep_same_project` key.
+pub(crate) const DEPENDENCY_IN_ANOTHER_PROJECT: &str = "a dependency belongs to another project";
+
 fn map_write_error(error: sqlx::Error) -> RepoError {
     if let sqlx::Error::Database(database) = &error {
         // `unique_violation`: the row this write names already exists. The memory adapter's
@@ -308,10 +317,10 @@ fn map_write_error(error: sqlx::Error) -> RepoError {
         if database.is_foreign_key_violation() {
             return match database.constraint() {
                 Some("tasks_parent_same_project") => {
-                    RepoError::Invalid("the parent task belongs to another project".to_owned())
+                    RepoError::Invalid(PARENT_IN_ANOTHER_PROJECT.to_owned())
                 }
                 Some("task_dependencies_dep_same_project") => {
-                    RepoError::Invalid("a dependency belongs to another project".to_owned())
+                    RepoError::Invalid(DEPENDENCY_IN_ANOTHER_PROJECT.to_owned())
                 }
                 _ => RepoError::NotFound,
             };

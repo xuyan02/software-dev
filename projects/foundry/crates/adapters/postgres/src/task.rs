@@ -1,6 +1,6 @@
 use crate::{
-    PostgresStore, backend, enum_text, insert_issue_row, insert_task_link_row, map_write_error,
-    parse_enum,
+    DEPENDENCY_IN_ANOTHER_PROJECT, PARENT_IN_ANOTHER_PROJECT, PostgresStore, backend, enum_text,
+    insert_issue_row, insert_task_link_row, map_write_error, parse_enum,
 };
 use async_trait::async_trait;
 use foundry_app::{
@@ -1574,9 +1574,7 @@ async fn check_task_references(
         match project_of.get(&parent_id) {
             None => return Err(RepoError::NotFound),
             Some(project_id) if *project_id != task.project_id => {
-                return Err(RepoError::Invalid(
-                    "the parent task belongs to another project".to_owned(),
-                ));
+                return Err(RepoError::Invalid(PARENT_IN_ANOTHER_PROJECT.to_owned()));
             }
             Some(_) => {}
         }
@@ -1585,9 +1583,7 @@ async fn check_task_references(
         match project_of.get(dependency) {
             None => return Err(RepoError::NotFound),
             Some(project_id) if *project_id != task.project_id => {
-                return Err(RepoError::Invalid(
-                    "a dependency belongs to another project".to_owned(),
-                ));
+                return Err(RepoError::Invalid(DEPENDENCY_IN_ANOTHER_PROJECT.to_owned()));
             }
             Some(_) => {}
         }

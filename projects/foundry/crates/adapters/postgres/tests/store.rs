@@ -777,10 +777,13 @@ async fn ready_tasks_include_pending_role_less_workflows() {
     assert_eq!(view.workflow, "software_development");
 }
 
-/// The memory adapter's `insert_comment_rejects_an_unknown_author` /
-/// `insert_comment_rejects_duplicate_id` / `insert_reply_rejects_*` counterparts: the foreign
-/// keys and the primary keys are what the memory store re-checks by hand, and a violation has
-/// to reach the caller as `NotFound`/`Duplicate` rather than as a backend error.
+/// The memory adapter's `insert_comment_rejects_an_unknown_author`,
+/// `insert_comment_rejects_an_unknown_task_or_project`,
+/// `insert_comment_rejects_a_duplicate_id`, `insert_reply_rejects_a_missing_comment_or_author`,
+/// `insert_reply_rejects_a_duplicate_id`, `save_state_rejects_an_unknown_actor` and
+/// `save_state_open_does_not_need_the_actor_row` counterparts: the foreign keys and the primary
+/// keys are what the memory store re-checks by hand, and a violation has to reach the caller as
+/// `NotFound`/`Duplicate` rather than as a backend error.
 #[tokio::test]
 async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
     let Some(store) = test_store().await else {
@@ -943,7 +946,7 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
 /// project removes the task and, through it, the comment; the memory adapter's
 /// `deleting_a_project_removes_the_comments_of_its_tasks` pins the same visible state.
 #[tokio::test]
-async fn a_comment_follows_the_task_its_project_owns() {
+async fn deleting_a_project_removes_the_comments_of_its_tasks() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
