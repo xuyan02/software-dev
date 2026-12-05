@@ -3,6 +3,13 @@
 # Check that `deny.toml` names, in every layer, exactly the workspace members that layer
 # may not see.
 #
+# usage: scripts/check-deny-coverage.sh [workspace-dir]
+#
+# The workspace to check is the repository root, or the directory named on the command line: both
+# `Cargo.toml` (the members, and the renames the root applies under `[workspace.dependencies]`) and
+# `deny.toml` (the layer lists) are read from that directory, never from the repository this script
+# lives in. Only `scripts/check-deny-coverage-selftest.sh` passes one - a fixture workspace.
+#
 # `deny.toml` is the only place the dependency direction of each layer is checked, and
 # `cargo deny check` can only report an edge whose package it is told about: a member that
 # appears nowhere in a layer's list is a hole in the rule while the check stays green.
@@ -31,9 +38,8 @@
 # generated project starts out denied where the others are.
 set -euo pipefail
 
-# The workspace to check is the repository root, or the directory named on the command line.
-# The self-test (`scripts/check-deny-coverage-selftest.sh`) uses the latter to point the check
-# at a fixture workspace; nothing else passes an argument.
+# The workspace directory: the repository root unless one is named on the command line (see
+# `usage` at the top); `Cargo.toml` and `deny.toml` are both read from it.
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [[ ! -d "$ROOT" ]]; then
   echo "error: $ROOT is not a directory" >&2
@@ -305,7 +311,7 @@ declared_dep_names() {
   [[ -n "$manifest" ]] || return 0
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    printf '%s\n' "${ws_rename["$name"]:-$name}"
+    printf '%s\n' "${workspace_rename["$name"]:-$name}"
   done < <(awk -v sq="'" "$dep_reader_awk" "$manifest")
 }
 
@@ -317,9 +323,11 @@ workspace_renames() {
   awk -v sq="'" -v mode=renames "$dep_reader_awk" "$manifest"
 }
 
-declare -A ws_rename=()
+# `alias` -> `package`, read once from the root `[workspace.dependencies]`; a name that is not in
+# the table passes through unchanged.
+declare -A workspace_rename=()
 while IFS=$'\t' read -r alias pkg; do
-  [[ -n "$alias" ]] && ws_rename["$alias"]="$pkg"
+  [[ -n "$alias" ]] && workspace_rename["$alias"]="$pkg"
 done < <(workspace_renames "$ROOT/Cargo.toml")
 
 # Transitive closure of workspace-internal dependencies: the members this package can reach,
