@@ -6,8 +6,6 @@ workflow code_review_l4_full {
 
   role reviewer agent code_review_l4_full
 
-  var done: bool "检查完成"
-  var failed: bool "检查失败"
 
   stage review {
     active reviewer
@@ -17,7 +15,8 @@ workflow code_review_l4_full {
       "全仓风格、命名与注释检查已完成。"
       by reviewer
     {
-      vars.done = true
+      vars.result = "completed"
+      enter("ended")
     }
 
     operation failed
@@ -25,15 +24,6 @@ workflow code_review_l4_full {
       "读取仓库或写入检查结果失败。"
       by reviewer
     {
-      vars.failed = true
-    }
-
-    action vars.done == true {
-      vars.result = "completed"
-      enter("ended")
-    }
-
-    action vars.failed == true {
       enter("failed")
     }
   }

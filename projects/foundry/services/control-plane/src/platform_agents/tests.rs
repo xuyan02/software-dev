@@ -4,6 +4,7 @@ use super::templates::{TEMPLATES, template, template_for_role};
 
 const ROLES: &[&str] = &[
     "triage:classifier",
+    "development_iteration:inspector",
     "development_iteration:planner",
     "development_iteration:checker",
     "code_develop:task_merge_request_creator",

@@ -1357,7 +1357,7 @@ async fn execute_task(
             return Err(error);
         }
     };
-    let runtime = match build_runtime(definition, model, tools) {
+    let runtime = match build_runtime(definition, model, tools, Arc::clone(&client)) {
         Ok(runtime) => runtime,
         Err(error) => {
             finish_unstartable(&client, task, definition).await;
@@ -1556,10 +1556,43 @@ async fn finish_deterministic(
         finish_codesummary(client, task, succeeded, final_message).await;
     }
     finish_review(client, task, definition, succeeded).await;
+    finish_inspector(client, task, definition, succeeded).await;
     if definition.role == "design_baseline:architect" {
         finish_design_baseline(client, task, succeeded).await;
     } else if definition.role.starts_with("design_baseline:") {
         finish_design_baseline_review(client, task, definition, succeeded).await;
+    }
+}
+
+/// The iterator inspector sends `done` after it finds work.
+async fn finish_inspector(
+    client: &FoundryClient,
+    task: &AssignedTask,
+    definition: &AgentDefinition,
+    succeeded: bool,
+) {
+    if !definition.role.ends_with(":inspector") || !succeeded {
+        return;
+    }
+    let Some(stage) = task.stage.as_deref().filter(|stage| !stage.is_empty()) else {
+        return;
+    };
+    let key = format!(
+        "inspector-finish:{}:{}:{}",
+        task.task_id,
+        stage,
+        task.updated_at.unix_timestamp_nanos()
+    );
+    match client
+        .send_task_operation(task.task_id, &format!("{stage}:done"), &key)
+        .await
+    {
+        Ok(_) => tracing::info!(task_id = %task.task_id, "inspector found work"),
+        Err(error) => tracing::warn!(
+            task_id = %task.task_id,
+            error = %error,
+            "cannot finish inspector stage"
+        ),
     }
 }
 
@@ -2070,7 +2103,18 @@ fn build_runtime(
     definition: &AgentDefinition,
     model: Arc<OpenAiCompatibleModel>,
     tools: ToolRegistry,
+    client: Arc<FoundryClient>,
 ) -> anyhow::Result<AgentRuntime> {
+    if definition.role.ends_with(":inspector") {
+        return Ok(AgentRuntime::new_inspector(
+            definition.role.clone(),
+            PathBuf::new(),
+            model,
+            Arc::new(tools),
+            client,
+        ));
+    }
+
     let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
         .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
     let directory = std::env::var("FOUNDRY_AGENT_DIR")

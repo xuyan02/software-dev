@@ -19,6 +19,7 @@ struct IterationSpec {
     pool: &'static str,
     title: &'static str,
     description: &'static str,
+    wake_role: &'static str,
 }
 
 const ITERATIONS: &[IterationSpec] = &[
@@ -27,42 +28,42 @@ const ITERATIONS: &[IterationSpec] = &[
         pool: "requirements",
         title: "需求设计迭代",
         description: "处理需求池中的 Issue。",
+        wake_role: "dispatcher",
     },
     IterationSpec {
         workflow: "interaction_design_iteration",
         pool: "interaction",
         title: "交互设计迭代",
         description: "处理交互池中的 Issue。",
+        wake_role: "dispatcher",
     },
     IterationSpec {
         workflow: "visual_design_iteration",
         pool: "visual",
         title: "视觉设计迭代",
         description: "处理视觉设计池中的 Issue。",
+        wake_role: "dispatcher",
     },
     IterationSpec {
         workflow: "architecture_design_iteration",
         pool: "architecture_design",
         title: "架构设计迭代",
         description: "处理架构设计池中的 Issue。",
+        wake_role: "dispatcher",
     },
     IterationSpec {
         workflow: "detailed_design_iteration",
         pool: "detailed_design",
         title: "详细设计迭代",
         description: "处理详细设计池中的 Issue。",
-    },
-    IterationSpec {
-        workflow: "development_iteration",
-        pool: "development",
-        title: "开发迭代",
-        description: "处理开发池中的 Issue。",
+        wake_role: "dispatcher",
     },
     IterationSpec {
         workflow: "test_iteration",
         pool: "tests",
         title: "测试迭代",
         description: "处理测试池中的 Issue。",
+        wake_role: "dispatcher",
     },
 ];
 
@@ -193,7 +194,7 @@ async fn ensure_iteration_task(
     let Some(actor) = task
         .actors
         .iter()
-        .find(|actor| actor.role_key.as_str() == "dispatcher" && actor.active)
+        .find(|actor| actor.role_key.as_str() == spec.wake_role && actor.active)
     else {
         tracing::warn!(task_id = %task.id, "waiting iteration has no active dispatcher");
         return;

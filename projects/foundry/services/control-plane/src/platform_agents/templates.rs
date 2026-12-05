@@ -58,6 +58,16 @@ pub(crate) static TEMPLATES: LazyLock<Vec<PlatformTemplate>> = LazyLock::new(|| 
             skills: &["issue-loop"],
         },
         PlatformTemplate {
+            id: "development-iteration-inspector",
+            name: "Development Iteration Inspector",
+            role: "development_iteration:inspector",
+            description: "Polls the development pool and main-branch comments every ten minutes",
+            system_prompt: String::new(),
+            tools: &[],
+            shell: false,
+            skills: &[],
+        },
+        PlatformTemplate {
             id: "development-iteration-planner",
             name: "Development Iteration Planner",
             role: "development_iteration:planner",
