@@ -14,14 +14,18 @@ use uuid::Uuid;
 #[async_trait]
 impl CodeCommentRepository for InMemoryStore {
     async fn insert_comment(&self, comment: &CodeCommentDAO) -> Result<(), RepoError> {
-        // `migrations/0088_code_comments.sql` makes the rows this one names foreign keys -
+        // `migrations/0088_code_comments.sql` makes every row this one names a foreign key -
         // `project_id references projects (id)`, `task_id references tasks (id)` and
-        // `author_id references accounts (id)` - so Postgres rejects a comment whose project,
-        // task or author is missing, and rejects a second `id`. This store has no foreign keys
-        // or primary keys, so the same rows are re-checked here, under the same critical
-        // section that stores the comment, in the `projects` -> `tasks` -> `accounts` ->
-        // `code_comments` order the other writers use (`ProjectRepository::delete` takes
-        // `projects` then `tasks` before it reaches this table).
+        // `author_id`, `resolved_by`, `closed_by` all `references accounts (id)` - so Postgres
+        // rejects a comment whose project, task or one of those accounts is missing, and
+        // rejects a second `id`. This store has no foreign keys or primary keys, so the same
+        // rows are re-checked here, under the same critical section that stores the comment,
+        // in the `projects` -> `tasks` -> `accounts` -> `code_comments` order the other writers
+        // use (`ProjectRepository::delete` takes `projects` then `tasks` before it reaches this
+        // table). `resolved_by` / `closed_by` are part of the contract even though
+        // `CodeCommentService::create` stores `None` in both: a caller that restores or imports
+        // a comment keeps its resolution, and Postgres would answer that write for a missing
+        // account exactly as it answers a missing author.
         //
         // Without the checks a comment on a missing task was stored and could never be read
         // back (`list_threads` filters by `task_id`), and one with a missing author made
@@ -38,6 +42,16 @@ impl CodeCommentRepository for InMemoryStore {
         let accounts = self.accounts.read().expect("lock poisoned");
         if !accounts.contains_key(&comment.author_id) {
             return Err(RepoError::NotFound);
+        }
+        // Only `Some(..)` names an account; `None` is the state `create` writes and is always
+        // accepted, the same way Postgres treats a null foreign-key column.
+        for actor in [comment.resolved_by, comment.closed_by]
+            .into_iter()
+            .flatten()
+        {
+            if !accounts.contains_key(&actor) {
+                return Err(RepoError::NotFound);
+            }
         }
         let mut comments = self.code_comments.write().expect("lock poisoned");
         if comments.contains_key(&comment.id) {
@@ -401,6 +415,50 @@ mod tests {
         comment.author_id = Uuid::now_v7();
         let result = CodeCommentRepository::insert_comment(&store, &comment).await;
         assert!(matches!(result, Err(RepoError::NotFound)));
+    }
+
+    /// `code_comments.resolved_by` / `closed_by` are `references accounts (id)` too, and the
+    /// insert writes whatever the DAO carries: a comment arriving already resolved or closed by
+    /// an account this store does not have was stored with the dangling id, while Postgres
+    /// refuses it and reports the missing row. `None` names no account and is accepted.
+    #[tokio::test]
+    async fn insert_comment_rejects_an_unknown_resolved_or_closed_actor() {
+        let (store, project, task, author) = store_with_task().await;
+        let unknown = Uuid::now_v7();
+
+        let mut resolved = draft_comment(&project, &task, &author);
+        resolved.state = CodeCommentState::Resolved;
+        resolved.resolved_by = Some(unknown);
+        let result = CodeCommentRepository::insert_comment(&store, &resolved).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+        assert!(
+            CodeCommentRepository::get_comment(&store, resolved.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut closed = draft_comment(&project, &task, &author);
+        closed.state = CodeCommentState::Closed;
+        closed.closed_by = Some(unknown);
+        let result = CodeCommentRepository::insert_comment(&store, &closed).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+        assert!(
+            CodeCommentRepository::get_comment(&store, closed.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A comment that names the same account in all three columns is the write `create`
+        // makes minus the resolution: both foreign keys are satisfied.
+        let mut known = draft_comment(&project, &task, &author);
+        known.state = CodeCommentState::Closed;
+        known.resolved_by = Some(author.id);
+        known.closed_by = Some(author.id);
+        CodeCommentRepository::insert_comment(&store, &known)
+            .await
+            .unwrap();
     }
 
     /// `code_comments.task_id references tasks (id)`: a comment on a missing task was stored

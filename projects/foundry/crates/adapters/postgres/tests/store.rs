@@ -779,6 +779,7 @@ async fn ready_tasks_include_pending_role_less_workflows() {
 }
 
 /// The memory adapter's `insert_comment_rejects_an_unknown_author`,
+/// `insert_comment_rejects_an_unknown_resolved_or_closed_actor`,
 /// `insert_comment_rejects_an_unknown_task_or_project`,
 /// `insert_comment_rejects_a_duplicate_id`, `insert_reply_rejects_a_missing_comment_or_author`,
 /// `insert_reply_rejects_a_duplicate_id`, `save_state_rejects_an_unknown_actor` and
@@ -874,6 +875,40 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
         CodeCommentRepository::insert_comment(&store, &unknown_task).await,
         Err(RepoError::NotFound)
     ));
+
+    // `resolved_by` / `closed_by` are `references accounts (id)` as well, and the insert stores
+    // them as the DAO carries them - the memory adapter's
+    // `insert_comment_rejects_an_unknown_resolved_or_closed_actor` pins the same answer. A
+    // comment that arrives already resolved or closed by an account nobody has is the same
+    // foreign-key error as a comment by a missing author.
+    let mut unknown_resolved = comment.clone();
+    unknown_resolved.id = Uuid::now_v7();
+    unknown_resolved.state = CodeCommentState::Resolved;
+    unknown_resolved.resolved_by = Some(Uuid::now_v7());
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &unknown_resolved).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let mut unknown_closed = comment.clone();
+    unknown_closed.id = Uuid::now_v7();
+    unknown_closed.state = CodeCommentState::Closed;
+    unknown_closed.closed_by = Some(Uuid::now_v7());
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &unknown_closed).await,
+        Err(RepoError::NotFound)
+    ));
+
+    // Naming an account that is there - even in both columns - is accepted, so the check is
+    // about the row and not about a comment being born open.
+    let mut closed_by_the_author = comment.clone();
+    closed_by_the_author.id = Uuid::now_v7();
+    closed_by_the_author.state = CodeCommentState::Closed;
+    closed_by_the_author.resolved_by = Some(author.id);
+    closed_by_the_author.closed_by = Some(author.id);
+    CodeCommentRepository::insert_comment(&store, &closed_by_the_author)
+        .await
+        .unwrap();
 
     let reply = CodeCommentReplyDAO {
         id: Uuid::now_v7(),
