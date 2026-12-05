@@ -32,9 +32,10 @@ jobs:
   # promoted to a member stayed in the matrix. One caller, one definition.
   check:
     runs-on: ubuntu-latest
-    # `scripts/check-all.sh` builds, tests and runs two `cargo deny` passes over the whole
-    # workspace; a hung step (a database wait, a lock) must fail the job instead of holding
-    # the runner for the default six hours.
+    # `scripts/check-all.sh` builds and tests the root workspace and runs `cargo deny check`
+    # once over it, then the same set for each standalone workspace (three passes today);
+    # a hung step (a database wait, a lock) must fail the job instead of holding the runner
+    # for the default six hours.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -605,7 +605,7 @@ for layer in "${!layers[@]}"; do
     [[ "$name" == "$layer" ]] && continue
     if [[ -n "${reach["$name"]:-}" ]]; then
       if [[ -n "${denied["$layer|$name"]:-}" ]]; then
-        echo "error: layer $layer denies $name, which it depends on; the reversed edge must not exist" >&2
+        echo "error: layer $layer denies $name, but it depends on it; remove the entry from that layer's list" >&2
         status=1
       fi
       continue
