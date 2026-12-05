@@ -1561,16 +1561,19 @@ fn build_runtime(
 /// instruction may call, and a role's prompt is what keeps it to the ones it
 /// needs. The registry follows the instructions: `task_links_list`,
 /// `merge_request` and the shell-backed `read_image` are here because a skill or
-/// prompt calls them. Conversely, the entries no shipped instruction names were
-/// deleted rather than left unregistered - the retired design-iteration pool
-/// tools, the dispatcher's `agents_list`/`agent_assign` module, the duplicate
-/// `task_assign_agent`, and `trigger_create`/`trigger_list` - because an
-/// unreachable tool is not a capability. Five older definitions
-/// (`task_bind_actor`, `task_remove_link`, `tasks_list`, `tasks_ready_list`,
-/// `task_start`) are still in the crate and were never registered either; they
-/// stay out of this list, and the registry test fails if an instruction starts
-/// naming one (the scan collects every tool-shaped inline name, not only names
-/// matching a prefix, so `tasks_list` is not a blind spot).
+/// prompt calls them. Conversely, every implementation no shipped instruction
+/// names was deleted rather than left unregistered - the retired
+/// design-iteration pool tools, the dispatcher's `agents_list`/`agent_assign`
+/// module, the duplicate `task_assign_agent`, the dispatcher-era
+/// `tasks_ready_list`/`tasks_list`/`task_start`/`task_bind_actor`/
+/// `task_remove_link` tools (task dispatch is the control plane's job, in
+/// `control-plane`'s task assigner, not an agent tool), and
+/// `trigger_create`/`trigger_list` - because an unreachable tool is not a
+/// capability. There is no third state: an implemented tool is either in this
+/// list or gone. The registry test fails if an instruction starts naming a name
+/// this function does not register, and the scan collects every tool-shaped
+/// inline name rather than names matching a prefix, so a deleted name coming
+/// back in a skill is caught.
 ///
 /// The trigger tools were deleted together with the instruction that named
 /// them: `skills/design-consistency.md` told the maintenance roles to create the
@@ -1697,6 +1700,7 @@ mod tests {
         "git_repository",
         "issue_id",
         "known_hosts",
+        "media_type",
         "merge_request_id",
         "return_value",
         "source_commit",
@@ -1707,6 +1711,9 @@ mod tests {
         "create_for_task",
         "delete_branch",
         "get_for_task",
+        // A `project` action rather than a tool name; the test asserts it is in
+        // that tool's action enum.
+        "quality_get",
         // Workflow, stage, role and group names (`code_develop`,
         // `design_iteration`, `style_inspection`, ...).
         "architecture_design_iteration",
@@ -1838,8 +1845,10 @@ mod tests {
     }
 
     /// Every shipped instruction the runtime reads, labelled with what an
-    /// assertion should print for it: the skills from the runtime's own table
-    /// plus the prompt files and `workflows/agents.md`.
+    /// assertion should print for it: the skills from the runtime's own table,
+    /// the prompt files under `agents/prompts`, the control-plane role prompts
+    /// (the system prompts written into agent definitions) and
+    /// `workflows/agents.md`.
     ///
     /// The skills come from `skills::all()` instead of walking
     /// `crates/agent-runtime/skills`: `skills.rs` decides what an agent
@@ -1859,6 +1868,7 @@ mod tests {
         // directly, so they have no table to derive them from.
         let mut files = Vec::new();
         markdown_files(&foundry.join("agents/prompts"), &mut files);
+        markdown_files(&foundry.join("services/control-plane/prompts"), &mut files);
         files.push(foundry.join("workflows/agents.md"));
         for file in files {
             let source = std::fs::read_to_string(&file)
@@ -1945,6 +1955,66 @@ mod tests {
         }
     }
 
+    /// The coverage test is only as wide as its source list, and the role
+    /// prompts under `services/control-plane/prompts` are the instructions the
+    /// control plane writes into an agent definition. This MR edits those files
+    /// (`integration-test-l2..l5`), so the scan has to read them: a tool name
+    /// that moves in a role prompt is otherwise invisible to the registry test.
+    #[test]
+    fn the_scan_reads_the_role_prompts_the_control_plane_writes() {
+        let labels: Vec<String> = instruction_sources()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        for prompt in [
+            "services/control-plane/prompts/integration-test-l2/system.md",
+            "services/control-plane/prompts/visual-designer/system.md",
+        ] {
+            assert!(
+                labels.iter().any(|label| label.ends_with(prompt)),
+                "the scan does not read {prompt}: {labels:?}"
+            );
+        }
+    }
+
+    /// `quality_get`/`quality_set` are `project` actions, not tool names, and
+    /// the role prompts write them as `project` actions ("用 `project` 工具的
+    /// `quality_get`"). The scanner filters them out, so this pins that they
+    /// really are in that tool's action enum instead of being a silently
+    /// misclassified tool name.
+    #[test]
+    fn the_project_actions_the_prompts_use_are_in_the_schema() {
+        let client = Arc::new(FoundryClient::new(
+            "http://127.0.0.1:1",
+            "test-token",
+            "project-1",
+        ));
+        let tools = build_tools(&client, None, None)
+            .expect("build_tools registers a unique name for every tool");
+        let actions: Vec<String> = tools
+            .definition("project")
+            .expect("project is registered")
+            .input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("the project tool declares its actions")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        for action in ["quality_get", "quality_set"] {
+            assert!(
+                actions.contains(&action.to_string()),
+                "quality_get/quality_set are project actions; the tool declares {actions:?}"
+            );
+        }
+        // Only `quality_get` is written in the shipped prompts, so only it has to
+        // be in the exclusion list; the test above fails if it is ever dropped.
+        assert!(
+            NOT_TOOLS.contains(&"quality_get"),
+            "quality_get is a project action, so the scanner has to filter it"
+        );
+    }
+
     /// The names in `UNAVAILABLE_TOOL_NAMES` are the ones the instructions
     /// name only to say the runtime does not have them. The coverage test above
     /// subtracts them, so this one keeps that subtraction honest in both
@@ -1975,14 +2045,26 @@ mod tests {
             let marker = format!("`{name}`");
             let mut mentions = 0;
             for (label, source) in instruction_sources() {
-                for (index, line) in source.lines().enumerate() {
+                let lines: Vec<&str> = source.lines().collect();
+                for (index, line) in lines.iter().enumerate() {
                     if !line.contains(&marker) {
                         continue;
                     }
                     mentions += 1;
+                    // A sentence that says the runtime lacks the tool is often
+                    // wrapped, so the phrase may sit on the previous line (the
+                    // role prompts break lines this way).
+                    let previous = index
+                        .checked_sub(1)
+                        .and_then(|previous| lines.get(previous))
+                        .copied()
+                        .unwrap_or_default();
+                    let says_so =
+                        |text: &str| text.contains("没有") || text.contains("unknown tool");
                     assert!(
-                        line.contains("没有") || line.contains("unknown tool"),
-                        "{}:{} names {marker} on a line that does not say the runtime lacks it: {line}",
+                        says_so(line) || says_so(previous),
+                        "{}:{} names {marker} where neither it nor the line above says the \
+                         runtime lacks it: {line}",
                         label,
                         index + 1
                     );

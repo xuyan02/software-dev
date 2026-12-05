@@ -65,15 +65,6 @@ impl FoundryClient {
     ///
     /// agentd uses this instead of reading `agent_definitions` itself: the
     /// control plane owns the definition and hands out the agent's copy.
-    pub async fn project_agents(&self) -> Result<Value, FoundryError> {
-        self.get(&format!(
-            "{}/api/v1/agent-dispatch/agents?project_id={}",
-            self.base_url.trim_end_matches('/'),
-            self.project_id
-        ))
-        .await
-    }
-
     /// One agent definition by id. An agent account may read its own.
     pub async fn agent_definition(&self, id: Uuid) -> Result<Value, FoundryError> {
         self.get(&format!(
@@ -518,62 +509,6 @@ impl FoundryClient {
         .await
     }
 
-    pub async fn dispatch_agents(&self, project_id: Option<Uuid>) -> Result<Value, FoundryError> {
-        let mut url = format!(
-            "{}/api/v1/agent-dispatch/agents",
-            self.base_url.trim_end_matches('/')
-        );
-        if let Some(project_id) = project_id {
-            url.push_str(&format!("?project_id={project_id}"));
-        }
-        self.get(&url).await
-    }
-
-    pub async fn assign_agent(
-        &self,
-        task_id: Uuid,
-        role: &str,
-        agent_definition_id: Uuid,
-    ) -> Result<Value, FoundryError> {
-        self.post(
-            &format!(
-                "{}/api/v1/agent-dispatch/assign",
-                self.base_url.trim_end_matches('/')
-            ),
-            serde_json::json!({
-                "task_id": task_id,
-                "role": role,
-                "agent_definition_id": agent_definition_id,
-            }),
-            None,
-        )
-        .await
-    }
-
-    pub async fn ready_tasks(&self, project_id: Option<Uuid>) -> Result<Value, FoundryError> {
-        let mut url = format!(
-            "{}/api/v1/agent-dispatch/tasks",
-            self.base_url.trim_end_matches('/')
-        );
-        if let Some(project_id) = project_id {
-            url.push_str(&format!("?project_id={project_id}"));
-        }
-        self.get(&url).await
-    }
-
-    pub async fn start_task(&self, task_id: Uuid) -> Result<Value, FoundryError> {
-        self.post_scoped(
-            &format!(
-                "{}/api/v1/tasks/{task_id}/start",
-                self.base_url.trim_end_matches('/')
-            ),
-            serde_json::json!({}),
-            None,
-            None,
-        )
-        .await
-    }
-
     pub async fn list_tasks(
         &self,
         project: Option<&str>,
@@ -679,23 +614,6 @@ impl FoundryClient {
             ),
             serde_json::json!({ "body": body }),
             None,
-            None,
-        )
-        .await
-    }
-
-    pub async fn bind_task_actor(
-        &self,
-        task_id: Uuid,
-        role: &str,
-        account_id: Uuid,
-    ) -> Result<Value, FoundryError> {
-        self.post(
-            &format!(
-                "{}/api/v1/tasks/{task_id}/actors",
-                self.base_url.trim_end_matches('/')
-            ),
-            serde_json::json!({ "role": role, "account_id": account_id }),
             None,
         )
         .await
@@ -1021,21 +939,6 @@ impl FoundryClient {
         .await
     }
 
-    pub async fn remove_task_link(
-        &self,
-        task_id: Uuid,
-        link_id: Uuid,
-    ) -> Result<Value, FoundryError> {
-        self.delete_scoped(
-            &format!(
-                "{}/api/v1/tasks/{task_id}/links/{link_id}",
-                self.base_url.trim_end_matches('/')
-            ),
-            None,
-        )
-        .await
-    }
-
     async fn get(&self, url: &str) -> Result<Value, FoundryError> {
         self.get_scoped(url, None).await
     }
@@ -1076,19 +979,6 @@ impl FoundryClient {
         }
         if let Some(revision) = expected_revision {
             request = request.header("If-Match", format!("\"{revision}\""));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| FoundryError::Http(error.to_string()))?;
-        parse_response(response).await
-    }
-
-    async fn delete_scoped(&self, url: &str, project: Option<&str>) -> Result<Value, FoundryError> {
-        let mut request = self.http.delete(url).bearer_auth(&self.token);
-        let project = project.unwrap_or(self.project_id.as_str());
-        if !project.is_empty() {
-            request = request.header("X-Foundry-Project", project);
         }
         let response = request
             .send()

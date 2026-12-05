@@ -295,12 +295,14 @@ cargo xtask check
 
 每个项目有自己的 Task Dispatcher（任务调度员）；它每次扫描只看本项目的任务：
 
-1. `tasks_ready_list`：每个任务一行，携带所有角色、当前绑定和人类候选者；
+1. 读取项目中所有 Ready 任务，每个任务一行，携带所有角色、当前绑定和人类候选者；
 2. 对没有 enabled agent 的智能体角色，按 `assignment:name` 分配已有 Agent，或按模板创建后再分配；
 3. 对人类角色，只有一个候选者时直接绑定；多个候选者留给模型选择；
-4. 所有角色都绑定后调用 `task_start`（保留操作 `start`）把任务从 `Pending` 置为 `InProgress`。
+4. 所有角色都绑定后把任务从 `Pending` 置为 `InProgress`（保留操作 `start`）。
 
-`task_start` 是平台通用操作，不是 workflow 定义的；它只接受 Ready 任务，且要求每个角色都恰好有一个 actor。所有角色在任务启动前一起绑定；之后进入新的 stage 时不会重新走分配。后续阶段角色的 task actor 先以 inactive 状态绑定，进入对应 stage 时再激活。没有角色的任务直接启动。
+这些步骤是控制面派发器（`services/control-plane/src/task_assigner.rs`）的调用，不是智能体工具：运行时
+没有 `tasks_ready_list` / `tasks_list` / `task_start` / `task_bind_actor` 这些工具，它们曾经是派发器
+留在 agent-runtime 里的实现，已随派发器进入控制面而删除。启动是平台通用操作，不是 workflow 定义的；它只接受 Ready 任务，且要求每个角色都恰好有一个 actor。所有角色在任务启动前一起绑定；之后进入新的 stage 时不会重新走分配。后续阶段角色的 task actor 先以 inactive 状态绑定，进入对应 stage 时再激活。没有角色的任务直接启动。
 
 人类角色引用的是身份而不是具体账户。项目创建者默认拥有所有身份，可以通过
 `PUT /api/v1/projects/{id}/identities/{identity}`（`{"enabled": false}`）取消自己的某个身份，再用同样的接口恢复。其他用户暂不参与候选；一个角色有多个候选者时，Task Dispatcher 把任务描述、输入和候选者列表交给模型选择。
