@@ -17,7 +17,7 @@
 |---|---|
 | `create_issue` | 创建议题，参数同 REST（无 `actor`） |
 | `get_issue` | `{ "id": "..." }` |
-| `list_issues` | `{ "status"?, "kind"?, "source"?, "assignee"?, "text"? }` |
+| `list_issues` | `{ "status"?, "kind"?, "source"?, "assignee"?, "text"?, "limit"? }`，返回 `{ "returned", "truncated", "issues" }`：一页最多 `limit`（默认 50，上限 200）条，`truncated` 说明还有匹配的议题 |
 | `comment_issue` | `{ "id", "body", "internal"?, "expected_version"? }` |
 | `transition_issue` | `{ "id", "to", "resolution"?, "duplicate_of"?, "pool"?, "expected_version"? }` |
 | `list_task_links` | `{ "task_id" }`，等价于 `GET /api/v1/tasks/{task_id}/links` |

@@ -144,6 +144,9 @@ impl ProjectRepository for InMemoryStore {
             .values()
             .filter(|project| {
                 filter.status.is_none_or(|status| project.status == status)
+                    && filter
+                        .member
+                        .is_none_or(|account_id| project.member(account_id).is_some())
                     && filter.text.as_ref().is_none_or(|text| {
                         let needle = text.to_lowercase();
                         project.name.to_lowercase().contains(&needle)
@@ -152,7 +155,7 @@ impl ProjectRepository for InMemoryStore {
             .cloned()
             .collect();
         result.sort_by_key(|project| project.created_at);
-        Ok(result)
+        Ok(crate::page::window(result, filter.offset, filter.limit))
     }
 }
 
@@ -182,5 +185,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.role_of(owner.id), Some(ProjectRole::Owner));
+    }
+
+    #[tokio::test]
+    async fn project_list_filters_by_member_in_the_query() {
+        let store = InMemoryStore::new();
+        let alice = Account::new(
+            "alice",
+            "Alice",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let bob = Account::new(
+            "bob",
+            "Bob",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let hers = Project::new("Hers", None, "git@example.com:a/hers.git", alice.id).unwrap();
+        let his = Project::new("His", None, "git@example.com:b/his.git", bob.id).unwrap();
+        ProjectRepository::insert(&store, &hers).await.unwrap();
+        ProjectRepository::insert(&store, &his).await.unwrap();
+
+        // `ProjectService::list_visible` filters on membership; asking the adapter for the
+        // member keeps the rows read tied to the projects that member can see.
+        let hers_only = ProjectRepository::list(
+            &store,
+            ProjectFilter {
+                member: Some(bob.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hers_only.len(), 1);
+        assert_eq!(hers_only[0].id, his.id);
+
+        let both = ProjectRepository::list(
+            &store,
+            ProjectFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(both.len(), 1);
     }
 }

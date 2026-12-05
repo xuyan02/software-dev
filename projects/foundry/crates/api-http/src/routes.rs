@@ -2830,12 +2830,10 @@ pub async fn issue_triage_batch(
         .list(
             session.project.id,
             IssueFilter {
-                status: None,
-                kind: None,
-                source: None,
-                assignee: None,
-                pool: None,
-                text: None,
+                // The triage queue answers with the issues it read (`open_issues`) and with
+                // the ones among them that still need triage, so a page would drop entries of
+                // both lists; it stays the one read that asks for every matching issue.
+                ..Default::default()
             },
         )
         .await?;
@@ -2888,6 +2886,16 @@ pub async fn list_issues(
         }
         None => session.project.id,
     };
+    // The listing is bounded the way the MCP tool's `list_issues` is, but the bound is part
+    // of the query (`IssueFilter::limit`/`offset`) instead of a window over the answer: the
+    // port used to return every matching issue and this handler kept the first page of it,
+    // so one request was sized by the project's whole history. One extra row is asked for so
+    // `x-foundry-truncated` still says whether the answer is a prefix - a caller can tell
+    // "these are all of them" from "there are more" inside the same response shape.
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ISSUE_LIST_LIMIT)
+        .clamp(1, MAX_ISSUE_LIST_LIMIT) as usize;
     let mut issues = state
         .issues
         .list(
@@ -2899,17 +2907,11 @@ pub async fn list_issues(
                 assignee: query.assignee,
                 pool: query.pool,
                 text: query.text,
+                limit: Some(limit + 1),
+                offset: query.offset.map(|offset| offset as usize),
             },
         )
         .await?;
-    // The listing is bounded the way the MCP tool's `list_issues` is: the port answers with
-    // every issue the filter matches, so without a bound one request is sized by the project's
-    // whole history. `x-foundry-truncated` says the answer is a prefix, so a caller can tell
-    // "these are all of them" from "there are more" inside the same response shape.
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_ISSUE_LIST_LIMIT)
-        .clamp(1, MAX_ISSUE_LIST_LIMIT) as usize;
     let truncated = issues.len() > limit;
     issues.truncate(limit);
     let mut response = Json(issues).into_response();

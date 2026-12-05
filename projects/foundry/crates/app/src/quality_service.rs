@@ -4,6 +4,14 @@ use foundry_domain::{ProjectQuality, ProjectQualityHistory, QualityStage};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// How much grade history one request may answer with.
+///
+/// Each `raise`/`set` appends a row and nothing removes one, so a project that has been
+/// graded for a year has thousands of entries while the page that shows them is a fixed
+/// size. The cap is applied by the query (`project_quality_history` takes it), so the work
+/// follows the page rather than the project's age.
+pub const QUALITY_HISTORY_LIMIT: usize = 200;
+
 #[async_trait::async_trait]
 pub trait QualityUseCases: Send + Sync {
     async fn get(&self, project_id: Uuid) -> Result<ProjectQuality, ServiceError>;
@@ -53,7 +61,10 @@ where
     }
 
     async fn history(&self, project_id: Uuid) -> Result<Vec<ProjectQualityHistory>, ServiceError> {
-        Ok(self.quality.project_quality_history(project_id).await?)
+        Ok(self
+            .quality
+            .project_quality_history(project_id, QUALITY_HISTORY_LIMIT)
+            .await?)
     }
 
     async fn raise(

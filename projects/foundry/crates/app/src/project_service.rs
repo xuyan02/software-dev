@@ -17,6 +17,13 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// How many projects one `list_visible` answer may carry.
+///
+/// A project list is a page in the console and a lookup for the session's project, not an
+/// export: the cap keeps one request's work tied to the page instead of the installation's
+/// history.
+pub const PROJECT_LIST_LIMIT: usize = 500;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectMemberView {
     pub account_id: Uuid,
@@ -305,10 +312,18 @@ where
 
     pub async fn list_visible(&self, actor: Actor) -> Result<Vec<Project>, ServiceError> {
         let account = self.require_account(&actor).await?;
-        let mut projects = self.projects.list(ProjectFilter::default()).await?;
-        if !account.is_admin() {
-            projects.retain(|project| project.member(account.id).is_some());
-        }
+        // The membership condition is part of the query: `list` used to read every project
+        // and every member row and then `retain` on membership, so a member's project list
+        // cost the whole table. The answer is the same; the rows read are not. A platform
+        // administrator still sees every project, so the condition is left out for them.
+        let mut projects = self
+            .projects
+            .list(ProjectFilter {
+                member: (!account.is_admin()).then_some(account.id),
+                limit: Some(PROJECT_LIST_LIMIT),
+                ..Default::default()
+            })
+            .await?;
         projects.sort_by_key(|project| project.created_at);
         Ok(projects)
     }

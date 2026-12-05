@@ -72,6 +72,15 @@ pub struct IssueFilter {
     pub pool: Option<IssuePool>,
     /// Case-insensitive substring match on title and description.
     pub text: Option<String>,
+    /// Most rows this query may answer with; `None` asks for every match.
+    ///
+    /// The inbox of a long-lived project only grows, and `list` is the read path behind the
+    /// issue page, the JSON listing and the pool tools, so a filter without a bound turns
+    /// each of those requests into a copy of the project's whole history. Adapters apply
+    /// this in the query rather than after reading every row.
+    pub limit: Option<usize>,
+    /// Rows to skip before the first answer, for the pages after the first.
+    pub offset: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -164,9 +173,16 @@ pub trait ProjectRepository: Send + Sync {
 pub trait QualityRepository: Send + Sync {
     async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError>;
 
+    /// The newest `limit` entries of the project's grade history.
+    ///
+    /// Every `raise`/`set` appends a row and nothing removes one, so "the history of this
+    /// project" is unbounded while the page that shows it is fixed in size. The bound
+    /// belongs to the query (newest first, then `limit`) instead of being applied to a
+    /// vector that has already read the whole table.
     async fn project_quality_history(
         &self,
         project_id: Uuid,
+        limit: usize,
     ) -> Result<Vec<ProjectQualityHistory>, RepoError>;
 
     async fn raise_project_quality(
@@ -195,6 +211,16 @@ pub struct ProjectFilter {
     pub status: Option<ProjectStatus>,
     /// Case-insensitive substring match on the project name.
     pub text: Option<String>,
+    /// Only the projects this account is a member of.
+    ///
+    /// `ProjectService::list_visible` used to read every project (and every member row) and
+    /// then `retain` on membership, so a member's project list cost the whole table. The
+    /// condition belongs to the query: the answer is the same, the rows read are not.
+    pub member: Option<Uuid>,
+    /// Most rows this query may answer with; `None` asks for every match.
+    pub limit: Option<usize>,
+    /// Rows to skip before the first answer.
+    pub offset: Option<usize>,
 }
 
 #[async_trait::async_trait]

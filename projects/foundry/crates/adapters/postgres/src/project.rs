@@ -182,15 +182,23 @@ impl ProjectRepository for PostgresStore {
 
     async fn list(&self, filter: ProjectFilter) -> Result<Vec<Project>, RepoError> {
         let status = filter.status.map(|status| status.as_str().to_string());
+        // Membership and paging are part of the query: `list_visible` used to read every
+        // project (with every member row) and then `retain` on membership, so a member's
+        // project list was paid for by the whole table.
         let rows = sqlx::query_as::<_, ProjectRow>(
             "select id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
              from projects \
              where ($1::text is null or status = $1) \
              and ($2::text is null or strpos(lower(name), lower($2)) > 0) \
-             order by created_at",
+             and ($3::uuid is null or exists (select 1 from project_members m where m.project_id = projects.id and m.account_id = $3)) \
+             order by created_at \
+             limit $4 offset $5",
         )
         .bind(status)
         .bind(filter.text)
+        .bind(filter.member)
+        .bind(filter.limit.map(|limit| limit as i64))
+        .bind(filter.offset.unwrap_or(0) as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;

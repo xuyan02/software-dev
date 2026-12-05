@@ -146,13 +146,18 @@ impl PostgresStore {
     pub async fn project_quality_history(
         &self,
         project_id: Uuid,
+        limit: usize,
     ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
+        // The table only grows (each `raise`/`set` appends a row and nothing removes one),
+        // so the page size is part of the query instead of a window over the whole history.
         let rows = sqlx::query(
             "select id, stage, old_level, new_level, source, task_id, evidence, created_at \
              from project_quality_history where project_id = $1 \
-             order by created_at desc, id desc",
+             order by created_at desc, id desc \
+             limit $2",
         )
         .bind(project_id)
+        .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
@@ -198,8 +203,9 @@ impl QualityRepository for PostgresStore {
     async fn project_quality_history(
         &self,
         project_id: Uuid,
+        limit: usize,
     ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
-        PostgresStore::project_quality_history(self, project_id).await
+        PostgresStore::project_quality_history(self, project_id, limit).await
     }
 
     async fn raise_project_quality(

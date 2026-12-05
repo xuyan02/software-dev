@@ -180,6 +180,14 @@ async fn call_tool(
         "list_issues" => {
             let args: ListIssuesArgs =
                 serde_json::from_value(arguments).map_err(|error| error.to_string())?;
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_LIST_LIMIT)
+                .clamp(1, MAX_LIST_LIMIT) as usize;
+            // The page size goes into the query, not onto the answer: asking the port for
+            // every matching issue and then keeping `limit` of them sized the request by the
+            // project's history. One extra row is asked for so "there are more" is still
+            // visible without a second count.
             let items = issues
                 .list(
                     caller.project_id,
@@ -190,23 +198,20 @@ async fn call_tool(
                         assignee: args.assignee,
                         pool: None,
                         text: args.text,
+                        limit: Some(limit + 1),
+                        ..Default::default()
                     },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            let limit = args
-                .limit
-                .unwrap_or(DEFAULT_LIST_LIMIT)
-                .clamp(1, MAX_LIST_LIMIT) as usize;
-            let total = items.len();
-            let truncated = total > limit;
+            let truncated = items.len() > limit;
             let items = items.into_iter().take(limit).collect::<Vec<_>>();
-            // The reply says how much of the list it carries: a silently shortened list makes a
-            // caller believe it has seen every matching issue.
+            // The reply says whether the list it carries is the whole answer: a silently
+            // shortened list makes a caller believe it has seen every matching issue.
             serde_json::to_value(serde_json::json!({
-                "issues": items,
-                "total": total,
+                "returned": items.len(),
                 "truncated": truncated,
+                "issues": items,
             }))
             .map_err(|error| error.to_string())
         }

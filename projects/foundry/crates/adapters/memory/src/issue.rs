@@ -114,7 +114,7 @@ impl IssueRepository for InMemoryStore {
             .collect();
         // Newest first: the issue inbox is a queue, not an archive.
         result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        Ok(result)
+        Ok(crate::page::window(result, filter.offset, filter.limit))
     }
 }
 
@@ -340,5 +340,57 @@ mod tests {
             0,
             "an issue of a deleted project was stored"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_list_honours_limit_and_offset() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        for index in 0..5 {
+            IssueRepository::insert(&store, &issue(project.id, &format!("问题 {index}")))
+                .await
+                .unwrap();
+        }
+
+        // The page is taken from the adapter, not by the caller: five rows exist and a
+        // request for two must cost two.
+        let page = IssueRepository::list(
+            &store,
+            project.id,
+            IssueFilter {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 2);
+
+        let tail = IssueRepository::list(
+            &store,
+            project.id,
+            IssueFilter {
+                offset: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tail.len(), 1);
+
+        // An offset past the end is an empty page, not the whole list.
+        let past_end = IssueRepository::list(
+            &store,
+            project.id,
+            IssueFilter {
+                offset: Some(9),
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(past_end.is_empty());
     }
 }

@@ -13,7 +13,8 @@
 //! The store is one type over one struct of rows, and each aggregate's
 //! repository is its own module, the way the Postgres adapter's are: `task`,
 //! `issue`, `project`, `account`, `session`, `quality`, `trigger`, `workflow`,
-//! `task_link`, `merge_request` and `git_merge_request`. A module owns the rules
+//! `task_link`, `merge_request`, `git_merge_request`, and `page` for the shared
+//! `limit`/`offset` window. A module owns the rules
 //! of its aggregate - which rows a write re-checks and in which lock order - so
 //! changing one aggregate is not read through the others.
 
@@ -28,6 +29,7 @@ mod events;
 mod git_merge_request;
 mod issue;
 mod merge_request;
+mod page;
 mod project;
 mod quality;
 mod session;

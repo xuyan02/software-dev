@@ -148,6 +148,9 @@ impl IssueRepository for PostgresStore {
         let kind = filter.kind.map(|kind| kind.as_str().to_string());
         let source = filter.source.map(|source| source.as_str().to_string());
         let pool = filter.pool.map(|pool| pool.as_str().to_string());
+        // `limit`/`offset` are part of the query, not a window applied to the answer: the
+        // issue inbox of a long-lived project only grows, so "read every match and keep the
+        // first fifty" was sized by the project's history rather than by the page.
         let bodies: Vec<Value> = sqlx::query_scalar(
             "select body from issues where project_id = $1 \
              and ($2::text is null or status = $2) \
@@ -156,7 +159,8 @@ impl IssueRepository for PostgresStore {
              and ($5::text is null or assignee_id = $5) \
              and ($6::text is null or strpos(lower(title || ' ' || coalesce(body->>'description', '')), lower($6)) > 0) \
              and ($7::text is null or pool = $7) \
-             order by created_at desc",
+             order by created_at desc \
+             limit $8 offset $9",
         )
         .bind(project_id)
         .bind(status)
@@ -165,6 +169,8 @@ impl IssueRepository for PostgresStore {
         .bind(filter.assignee)
         .bind(filter.text)
         .bind(pool)
+        .bind(filter.limit.map(|limit| limit as i64))
+        .bind(filter.offset.unwrap_or(0) as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;

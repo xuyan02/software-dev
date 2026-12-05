@@ -28,6 +28,7 @@ impl QualityRepository for InMemoryStore {
     async fn project_quality_history(
         &self,
         project_id: Uuid,
+        limit: usize,
     ) -> Result<Vec<ProjectQualityHistory>, RepoError> {
         let mut result = self
             .quality_history
@@ -38,7 +39,7 @@ impl QualityRepository for InMemoryStore {
             .cloned()
             .collect::<Vec<_>>();
         result.sort_by_key(|entry| std::cmp::Reverse((entry.created_at, entry.id)));
-        Ok(result)
+        Ok(crate::page::window(result, None, Some(limit)))
     }
 
     async fn raise_project_quality(
@@ -189,11 +190,40 @@ mod tests {
             assert!(matches!(written, Err(RepoError::NotFound)));
         }
         assert!(
-            QualityRepository::project_quality_history(&store, project.id)
+            QualityRepository::project_quality_history(&store, project.id, 10)
                 .await
                 .unwrap()
                 .is_empty(),
             "the grade of a deleted project was stored"
         );
+    }
+
+    #[tokio::test]
+    async fn quality_history_answers_the_newest_page() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        for level in 1..=3 {
+            QualityRepository::raise_project_quality(
+                &store,
+                project.id,
+                QualityStage::Code,
+                level,
+                "test",
+                None,
+                "",
+            )
+            .await
+            .unwrap();
+        }
+
+        // Newest first, and only the page that was asked for: the table only grows, so the
+        // bound has to come from the query.
+        let page = QualityRepository::project_quality_history(&store, project.id, 2)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].new_level, 3);
+        assert_eq!(page[1].new_level, 2);
     }
 }

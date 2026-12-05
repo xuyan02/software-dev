@@ -162,6 +162,9 @@ pub struct IssueListQuery {
     /// project's whole history.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// How many matching issues to skip, for the pages after the first.
+    #[serde(default)]
+    pub offset: Option<u32>,
 }
 
 /// HTML form submission for creating an issue from the web console.
