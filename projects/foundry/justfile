@@ -5,17 +5,26 @@ default: check
 fmt:
     cargo fmt --all
 
-# `check` must not rewrite the tree: formatting is verified, not applied.
+# No recipe here rewrites the tree: `fmt-check` verifies formatting instead of applying it, and
+# `lint`/`test` read `Cargo.lock` with `--locked` (same flags as `scripts/check-all.sh:24-31`), so a
+# member whose manifest gained a dependency without the regenerated lock fails instead of being
+# "fixed" by the run that was meant to check it.
 fmt-check:
     cargo fmt --all -- --check
 
 lint:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 test:
-    cargo test --workspace
+    cargo test --workspace --locked
 
-check: fmt-check lint test
+# `check` is the gate, and the gate is one command: the repository's script, which is also what CI
+# and `cargo xtask check` run. It used to be `fmt-check lint test` alone, so `just check` answered
+# green while `deny.toml`'s licenses/advisories, the dependency-direction rule in `deny-layers.toml`,
+# the migration checksums, the two standalone workspaces and the editor build were never looked at -
+# the same "a check by another name is greener than the gate" problem `cargo xtask check` had.
+check:
+    bash ../../scripts/check-all.sh
 
 # The control plane starts `foundry-agentd` from its own directory, so both
 # binaries have to exist before it runs (README "本地启动").
