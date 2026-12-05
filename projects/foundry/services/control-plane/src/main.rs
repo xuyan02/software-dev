@@ -17,7 +17,6 @@
 use foundry_adapter_policy::DemoPolicy;
 use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
-    listen_issue_changes,
 };
 use foundry_api_http::{AppState, SetupState};
 use foundry_app::{
@@ -43,7 +42,6 @@ mod git_delivery;
 mod git_gateway;
 mod git_ssh;
 mod github_app;
-mod iterations;
 mod migrations;
 mod platform_agents;
 mod project_purge;
@@ -407,46 +405,6 @@ async fn main() -> anyhow::Result<()> {
             if let Err(error) = scheduler.run_due(time::OffsetDateTime::now_utc()).await {
                 tracing::warn!(%error, "trigger scheduler sweep failed");
             }
-        }
-    });
-    let wake_store = Arc::clone(&store);
-    let wake_tasks = Arc::clone(&task_use_cases);
-    let wake_issues = Arc::clone(&issues);
-    let wake_database_url = config.database_url.clone();
-    tokio::spawn(async move {
-        loop {
-            let mut notifications = match listen_issue_changes(&wake_database_url).await {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot listen for issue changes");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
-            iterations::reconcile_iterations(
-                wake_store.as_ref(),
-                wake_tasks.as_ref(),
-                wake_issues.as_ref(),
-            )
-            .await;
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    notification = notifications.recv() => {
-                        if notification.is_none() {
-                            break;
-                        }
-                    }
-                }
-                iterations::reconcile_iterations(
-                    wake_store.as_ref(),
-                    wake_tasks.as_ref(),
-                    wake_issues.as_ref(),
-                )
-                .await;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
     let project_purger: Arc<dyn foundry_api_http::ProjectPurger> =

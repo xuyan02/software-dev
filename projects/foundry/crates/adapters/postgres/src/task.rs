@@ -523,7 +523,7 @@ impl PostgresTaskDispatcher {
         &self,
         task_id: Uuid,
     ) -> Result<(WorkflowId, u32), TaskDispatchError> {
-        let row: Option<(String, i64)> =
+        let row: Option<(String, i32)> =
             sqlx::query_as("select workflow, workflow_version from tasks where id = $1")
                 .bind(task_id)
                 .fetch_optional(&self.pool)

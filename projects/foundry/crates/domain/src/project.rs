@@ -270,9 +270,6 @@ impl Project {
         if self.members.is_empty() {
             errors.push("project must have at least one member".to_string());
         }
-        if let Some(problem) = git_repository_problem(&self.git_repository) {
-            errors.push(problem);
-        }
         if !self
             .members
             .iter()
@@ -567,14 +564,12 @@ mod tests {
     }
 
     #[test]
-    fn new_project_requires_a_git_repository() {
-        let error = Project::new("Payments", None, "  ", Uuid::now_v7()).unwrap_err();
-        assert!(
-            error
-                .0
-                .iter()
-                .any(|message| message.contains("git repository"))
-        );
+    fn new_project_allows_an_empty_upstream() {
+        // The hosted repository URL is assigned by the Git provisioner; the
+        // upstream URL is optional.
+        let project = Project::new("Payments", None, "  ", Uuid::now_v7()).unwrap();
+        assert!(project.git_repository.is_empty());
+        assert!(project.git_upstream.is_empty());
     }
 
     #[test]

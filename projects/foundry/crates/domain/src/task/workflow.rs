@@ -628,7 +628,7 @@ impl<'a> WorkflowContext<'a> {
             result: None,
             stage_variables: Default::default(),
             task_variables: Default::default(),
-            input: serde_json::Value::Null,
+            input: serde_json::json!({}),
             created_at: self.now,
             updated_at: self.now,
             completed_at: None,

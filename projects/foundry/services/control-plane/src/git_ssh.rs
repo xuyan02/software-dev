@@ -275,7 +275,7 @@ impl GitSsh {
         let rows = sqlx::query(
             "select i.project_id, p.git_upstream, p.git_branch \
              from project_git_import i join projects p on p.id = i.project_id \
-             where i.state in ('pending', 'fetching')",
+             where i.state in ('pending', 'fetching', 'failed')",
         )
         .fetch_all(&self.pool)
         .await;
