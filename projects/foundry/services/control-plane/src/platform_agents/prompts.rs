@@ -88,10 +88,5 @@ pub(crate) const CODE_TASK_MERGER_TOOLS: &[&str] = &[
     "task_operation",
 ];
 
-pub(crate) const CODE_FULL_REVIEW_TOOLS: &[&str] = &[
-    "task_operation",
-    "code",
-    "project",
-    "issue_create",
-    "task_get",
-];
+pub(crate) const CODE_FULL_REVIEW_TOOLS: &[&str] =
+    &["task_operation", "code", "project", "task_get"];
