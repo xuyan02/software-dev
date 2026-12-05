@@ -48,15 +48,18 @@ fi
 # (`scripts/check-all.sh` runs both), so cargo-deny is required: a `cargo install` line that
 # carries it together with the optional tools and swallows the failure (`... || true`) leaves
 # the next command failing with `error: no such command: deny`, long after the cause.
-# The version is pinned like the one in `.github/workflows/ci.yml`: `deny.toml` is written
-# against the keys of one cargo-deny release (an unknown key is a hard error), so installing
-# "latest" here would let the local gate turn red while CI stays green - the two-gates problem
-# `scripts/check-all.sh` exists to prevent. Bump this together with the workflow and `deny.toml`.
+# The version is pinned to the exact release used in `.github/workflows/ci.yml`: `deny.toml` is
+# written against the keys of one cargo-deny release (an unknown key is a hard error), so
+# installing "latest" here would let the local gate turn red while CI stays green - the
+# two-gates problem `scripts/check-all.sh` exists to prevent. Bump this together with the
+# workflow and `deny.toml`. `cargo install --version` takes a semver requirement, so the `=`
+# below is what makes this an exact version rather than a caret range that would accept a
+# newer patch release than the one CI installs.
 # The version lives in this one variable: the line below prints it and `cargo install` installs
 # it, so a bump cannot update one without the other.
 CARGO_DENY_VERSION=0.22.3
 echo "==> installing cargo-deny $CARGO_DENY_VERSION (required by scripts/check-all.sh)"
-cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+cargo install --locked cargo-deny --version "=$CARGO_DENY_VERSION"
 
 # The rest is convenience, and each one only affects itself: `cargo test` (not nextest),
 # `cargo deny check` (which covers advisories) and `just migrate` (sqlx-cli) are what the
