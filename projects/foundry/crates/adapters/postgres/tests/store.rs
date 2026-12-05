@@ -1719,6 +1719,111 @@ async fn a_missing_project_is_not_found_before_a_parent_or_dependency() {
     );
 }
 
+/// The memory adapter's `a_root_task_with_a_parent_the_project_cannot_hold_is_refused`:
+/// `ProjectRepository::insert_with_root` stores a task row, so it asks the question
+/// `tasks.parent_id` asks before it writes one - after the project row it names is written, in
+/// this same transaction. Without the check this path was left to the two keys of 0086
+/// (`tasks_parent_id_fkey` from 0006 fires as well), where a parent that is not there and a
+/// parent of another project share one `foreign_key_violation`, so the answer depended on
+/// which constraint fired first. The refused transaction stores neither row.
+#[tokio::test]
+async fn a_root_task_with_a_parent_the_project_cannot_hold_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("root-task-parent-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let other = Project::new(
+        format!("Root task other {}", suffix()),
+        None,
+        "git@example.com:test/root-task-other.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &other).await.unwrap();
+    let foreign_parent = TaskDAO::new(
+        other.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Other project goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &foreign_parent, &[], &[])
+        .await
+        .unwrap();
+
+    let missing_parent = Project::new(
+        format!("Root task missing {}", suffix()),
+        None,
+        "git@example.com:test/root-task-missing.git",
+        owner.id,
+    )
+    .unwrap();
+    let mut root = TaskDAO::new(
+        missing_parent.id,
+        Some(Uuid::now_v7()),
+        WorkflowId::new("project"),
+        1,
+        "Project goal",
+        OffsetDateTime::now_utc(),
+    );
+    root.state = TaskState::Pending;
+    assert!(matches!(
+        ProjectRepository::insert_with_root(&store, &missing_parent, &root, &[]).await,
+        Err(RepoError::NotFound)
+    ));
+    let projects: i64 = sqlx::query_scalar("select count(*) from projects where id = $1")
+        .bind(missing_parent.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(projects, 0, "the refused write must not store the project");
+    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
+        .bind(root.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0, "the refused write must not store the root task");
+
+    let foreign = Project::new(
+        format!("Root task foreign {}", suffix()),
+        None,
+        "git@example.com:test/root-task-foreign.git",
+        owner.id,
+    )
+    .unwrap();
+    let mut root = TaskDAO::new(
+        foreign.id,
+        Some(foreign_parent.id),
+        WorkflowId::new("project"),
+        1,
+        "Project goal",
+        OffsetDateTime::now_utc(),
+    );
+    root.state = TaskState::Pending;
+    assert!(matches!(
+        ProjectRepository::insert_with_root(&store, &foreign, &root, &[]).await,
+        Err(RepoError::Invalid(_))
+    ));
+    let projects: i64 = sqlx::query_scalar("select count(*) from projects where id = $1")
+        .bind(foreign.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(projects, 0, "the refused write must not store the project");
+    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
+        .bind(root.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0, "the refused write must not store the root task");
+}
+
 /// `file_quality_scores.project_id references projects (id) on delete cascade`
 /// (`0089_file_quality_scores.sql`): a score names a project that is there, and a write for a
 /// missing one is the foreign key's `NotFound`. The memory adapter's

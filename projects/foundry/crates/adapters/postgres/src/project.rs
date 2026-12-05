@@ -26,6 +26,13 @@ impl ProjectRepository for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         PostgresStore::insert_project_row(&mut tx, project).await?;
         PostgresStore::insert_members(&mut tx, project).await?;
+        // The root task is a task row like any other, and this call stores one: ask the same
+        // question `TaskRepository::insert` asks, after the project row it names is written
+        // (memory's `insert_with_root` inserts the project row and then calls `write_task`,
+        // which checks it in that order). Left to the keys, a missing parent and a parent of
+        // another project would share one `foreign_key_violation` and the answer would depend
+        // on which constraint fired first.
+        crate::task::check_task_references(&mut tx, root, &[]).await?;
         crate::task::insert_task(&mut tx, root).await?;
         crate::task::append_events(&mut tx, project.id, events).await?;
         tx.commit().await.map_err(backend)?;

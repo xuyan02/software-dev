@@ -1560,9 +1560,13 @@ pub(crate) async fn insert_task(
 /// check that runs before them. Both refuse the row, but the two answers belong in the same
 /// bucket.
 ///
-/// Every write path that stores a task row asks this before it does: `TaskRepository::insert`
-/// and `MergeRequestRepository::insert_with_task` (the merge request's task is a task row like
-/// any other, and `InMemoryStore::insert_with_task` goes through the same `write_task`).
+/// Every write path that stores a task row asks this before it does: `TaskRepository::insert`,
+/// `MergeRequestRepository::insert_with_task` (the merge request's task is a task row like any
+/// other, and `InMemoryStore::insert_with_task` goes through the same `write_task`) and
+/// `ProjectRepository::insert_with_root` (the project row is written first, in this same
+/// transaction, and the root task is checked against it - the order
+/// `InMemoryStore::insert_with_root` uses when it stores the project row and then calls
+/// `write_task`).
 pub(crate) async fn check_task_references(
     tx: &mut Transaction<'_, Postgres>,
     task: &TaskDAO,

@@ -616,14 +616,20 @@ mod tests {
         assert!(stored.resolved_at.is_none());
     }
 
-    /// `insert_reply` now takes `accounts`, then `code_comments`, then
-    /// `code_comment_replies`; `thread_view` used to hold `code_comment_replies` while it
-    /// took `accounts` for each reply author - the reverse of the order, so a reply being
-    /// written and a thread being read at the same time could each wait for the lock the
-    /// other held and never finish. The write and the read never meet in a single-threaded
-    /// test, so this one runs them on four threads and fails if they do not all finish.
+    /// `insert_reply` takes `accounts`, then `code_comments`, then `code_comment_replies`;
+    /// `thread_view` copies the reply rows out under one read guard and resolves their authors
+    /// after dropping it, so a thread read never holds `code_comment_replies` while it takes
+    /// `accounts` - the reverse of the writer's order, where a reply write and a thread read
+    /// could each wait for a lock the other held.
+    ///
+    /// The write and the read never meet in a single-threaded test, so this one runs them on
+    /// four threads: two write fifty replies each, two read the thread. It fails if they do not
+    /// all finish, if a write is refused, or if fewer replies are stored than were written - a
+    /// write dropped by the locking would show up exactly that way.
     #[test]
     fn concurrent_reply_writes_and_thread_reads_do_not_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -633,12 +639,14 @@ mod tests {
             .block_on(CodeCommentRepository::insert_comment(&store, &comment))
             .unwrap();
         let store = std::sync::Arc::new(store);
+        let written = std::sync::Arc::new(AtomicUsize::new(0));
         let (finished, wait) = std::sync::mpsc::channel();
         for worker in 0..4 {
             let store = store.clone();
             let comment = comment.clone();
             let author = author.clone();
             let finished = finished.clone();
+            let written = written.clone();
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
@@ -646,11 +654,14 @@ mod tests {
                 for _ in 0..50 {
                     if worker % 2 == 0 {
                         let reply = draft_reply(&comment, &author);
-                        let _ =
+                        let result =
                             runtime.block_on(CodeCommentRepository::insert_reply(&*store, &reply));
+                        assert!(result.is_ok(), "a reply write was refused: {result:?}");
+                        written.fetch_add(1, Ordering::SeqCst);
                     } else {
-                        let _ = runtime
-                            .block_on(CodeCommentRepository::get_thread(&*store, comment.id));
+                        runtime
+                            .block_on(CodeCommentRepository::get_thread(&*store, comment.id))
+                            .expect("a thread read failed");
                     }
                 }
                 let _ = finished.send(());
@@ -660,5 +671,15 @@ mod tests {
             wait.recv_timeout(std::time::Duration::from_secs(30))
                 .expect("insert_reply and get_thread deadlocked on the two locks");
         }
+        assert_eq!(written.load(Ordering::SeqCst), 100);
+        assert_eq!(
+            store
+                .code_comment_replies
+                .read()
+                .expect("lock poisoned")
+                .len(),
+            100,
+            "a reply write was lost"
+        );
     }
 }

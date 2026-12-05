@@ -696,4 +696,99 @@ mod tests {
             "the diff of the deleted project's request was left behind"
         );
     }
+
+    /// `ProjectRepository::insert_with_root` stores a task row, so it asks the question
+    /// `tasks.parent_id` asks before it writes one: a root task whose parent is not there is
+    /// `NotFound` and one whose parent belongs to another project is `Invalid`. The refused call
+    /// leaves neither row behind - this adapter removes the project row it had already written,
+    /// Postgres rolls the transaction back. The memory adapter reaches the check through
+    /// `InMemoryStore::write_task`; the Postgres adapter left this path to the two keys of 0086,
+    /// where the two answers were one `foreign_key_violation`.
+    #[tokio::test]
+    async fn a_root_task_with_a_parent_the_project_cannot_hold_is_refused() {
+        use foundry_app::TaskRepository;
+        use foundry_domain::WorkflowId;
+        use time::OffsetDateTime;
+
+        let store = InMemoryStore::new();
+        let owner = review_owner();
+        let other =
+            Project::new("Other", None, "git@example.com:test/other.git", owner.id).unwrap();
+        ProjectRepository::insert(&store, &other).await.unwrap();
+        let foreign_parent = TaskDAO::new(
+            other.id,
+            None,
+            WorkflowId::new("project"),
+            1,
+            "Other project goal",
+            OffsetDateTime::now_utc(),
+        );
+        TaskRepository::insert(&store, &foreign_parent, &[], &[])
+            .await
+            .unwrap();
+
+        let missing_parent = Project::new(
+            "Missing",
+            None,
+            "git@example.com:test/missing.git",
+            owner.id,
+        )
+        .unwrap();
+        let mut root = TaskDAO::new(
+            missing_parent.id,
+            Some(Uuid::now_v7()),
+            WorkflowId::new("project"),
+            1,
+            "Project goal",
+            OffsetDateTime::now_utc(),
+        );
+        root.state = foundry_domain::TaskState::Pending;
+        assert!(matches!(
+            ProjectRepository::insert_with_root(&store, &missing_parent, &root, &[]).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            ProjectRepository::get(&store, missing_parent.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the project row of a refused root task was left behind"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(root.id),
+            "the root task of a refused project was stored"
+        );
+
+        let foreign = Project::new(
+            "Foreign",
+            None,
+            "git@example.com:test/foreign.git",
+            owner.id,
+        )
+        .unwrap();
+        let mut root = TaskDAO::new(
+            foreign.id,
+            Some(foreign_parent.id),
+            WorkflowId::new("project"),
+            1,
+            "Project goal",
+            OffsetDateTime::now_utc(),
+        );
+        root.state = foundry_domain::TaskState::Pending;
+        assert!(matches!(
+            ProjectRepository::insert_with_root(&store, &foreign, &root, &[]).await,
+            Err(RepoError::Invalid(_))
+        ));
+        assert!(
+            ProjectRepository::get(&store, foreign.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the project row of a refused root task was left behind"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(root.id),
+            "the root task of a refused project was stored"
+        );
+    }
 }
