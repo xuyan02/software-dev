@@ -644,7 +644,8 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
     let remaining: i64 = sqlx::query_scalar(
         "select (select count(*) from project_members where project_id = $1) \
               + (select count(*) from issue_comments where issue_id = $2) \
-              + (select count(*) from task_links where task_id = $3) \
+              + (select count(*) from issue_task_relations where task_id = $3) \
+              + (select count(*) from code_comment_task_relations where task_id = $3) \
               + (select count(*) from events \
                  where project_id = $1 or aggregate_id in ($1, $2, $3))",
     )

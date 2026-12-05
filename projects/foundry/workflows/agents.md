@@ -26,7 +26,8 @@ Behavior:
 
 ## `development_iteration:planner`
 
-Plan development work continuously, up to 5 active `code_develop` children.
+Plan development work for up to 5 concurrently running `code_develop`
+children.
 
 Behavior:
 
@@ -37,12 +38,16 @@ Behavior:
 3. Call `task children` and, for each active child, `task get`; collect the
    Issues and comments in `relations` and exclude them from the candidates.
 4. Select up to the free slots worth of work (about 1 person-day each).
-5. For each unit call `task spawn_children` with `workflow=code_develop`, a
-   title and a description containing the goal, scope, related Issue/comments,
-   acceptance criteria, verification steps and out-of-scope items.
-6. Bind the selected Issues and comments to the new task with
-   `task bind_issue` / `task bind_comment`. Issues stay `pooled`; the binding
-   is what makes them "in process".
+5. Call `task spawn_children` **once**, with every new task in one `tasks`
+   array (`workflow=code_develop`). The children run concurrently and each
+   owns one non-overlapping scope; use a short descriptive title, and a
+   description containing the goal, scope, related Issue/comments, acceptance
+   criteria, verification steps and out-of-scope items. Do not create a
+   replacement task to correct one that was just created.
+6. `spawn_children` returns the created tasks in `tasks` order. Bind each
+   task's selected Issues and comments with `task bind_issue` /
+   `task bind_comment`. Issues stay `pooled`; the binding is what makes them
+   "in process".
 7. Do not modify code; do not call `task operation` (the fixed node sends
    `plan:done`).
 

@@ -21,8 +21,9 @@ def fn foundry.agent.development.planning.guard {
     tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
     return "done"
   end
-  return "当前有 " .. active .. " 个活跃的开发任务，本轮最多还可以创建 "
-    .. (5 - active) .. " 个任务。\n\n" .. input
+  return "当前有 " .. active .. " 个 code_develop 任务在并发运行，最多同时运行 5 个，"
+    .. "所以还可以创建 " .. (5 - active) .. " 个。若创建多个任务，只调用一次 "
+    .. "spawn_children，把所有任务放进同一个 tasks 数组。\n\n" .. input
   """
 }
 

@@ -133,6 +133,8 @@ def fn foundry.agent.review.full.gate.l2 {
   input foundry.agent.result
   output lang.string
   script foundry.agent.result """
+  local project = tool("project", { action = "get" })
+  local branch = project.git_branch
   local function rng(seed)
     local state = seed
     return function(limit)

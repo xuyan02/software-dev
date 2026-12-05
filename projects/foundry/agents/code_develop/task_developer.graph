@@ -44,19 +44,47 @@ def fn foundry.agent.code.publish {
   script foundry.agent.result """
   local mr = tool("git_merge_request", { action = "get_for_task" })
   local base = mr.base_commit
-  local head = mr.head_commit
-  if head == nil or base == nil or head == base then
+  local branch = mr.source_branch
+  if base == nil or branch == nil then
+    error("MR is missing base_commit or source_branch")
+  end
+  -- The MR row still holds the head from creation; the developer's push
+  -- only moves origin/<branch>. Resolve the pushed head here, then record it
+  -- before publishing the diff, otherwise the node compares base with the
+  -- stale MR head and reports "nothing to publish" for a real push.
+  local resolved = tool("shell", {
+    command = string.format(
+      "cd /home/project && git fetch origin --prune >/dev/null 2>&1 && git rev-parse --verify origin/%s",
+      branch
+    )
+  })
+  if resolved.exit_code ~= 0 then
+    error("cannot resolve origin/" .. branch .. ": " .. (resolved.stderr or resolved.stdout or ""))
+  end
+  local head = (resolved.stdout or ""):gsub("%s+$", "")
+  if head == "" or head == base then
     error("MR head did not advance; nothing to publish")
   end
   local diff = tool("shell", {
     command = string.format(
-      "cd /home/project && git fetch origin --prune >/dev/null 2>&1; git diff %s %s --",
+      "cd /home/project && git diff %s %s --",
       base, head
     )
   })
+  if diff.exit_code ~= 0 then
+    error("git diff failed: " .. (diff.stderr or diff.stdout or ""))
+  end
   local patch = diff.stdout or ""
   if patch == "" then
     error("MR diff is empty; nothing to publish")
+  end
+  if mr.head_commit ~= head then
+    tool("git_merge_request", {
+      action = "update_head",
+      merge_request_id = mr.id,
+      base_commit = base,
+      head_commit = head
+    })
   end
   tool("git_merge_request", {
     action = "set_diff",
