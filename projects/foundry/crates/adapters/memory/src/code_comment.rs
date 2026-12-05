@@ -14,18 +14,63 @@ use uuid::Uuid;
 #[async_trait]
 impl CodeCommentRepository for InMemoryStore {
     async fn insert_comment(&self, comment: &CodeCommentDAO) -> Result<(), RepoError> {
-        self.code_comments
-            .write()
-            .expect("lock poisoned")
-            .insert(comment.id, comment.clone());
+        // `migrations/0088_code_comments.sql` makes the rows this one names foreign keys -
+        // `project_id references projects (id)`, `task_id references tasks (id)` and
+        // `author_id references accounts (id)` - so Postgres rejects a comment whose project,
+        // task or author is missing, and rejects a second `id`. This store has no foreign keys
+        // or primary keys, so the same rows are re-checked here, under the same critical
+        // section that stores the comment, in the `projects` -> `tasks` -> `accounts` ->
+        // `code_comments` order the other writers use (`ProjectRepository::delete` takes
+        // `projects` then `tasks` before it reaches this table).
+        //
+        // Without the checks a comment on a missing task was stored and could never be read
+        // back (`list_threads` filters by `task_id`), and one with a missing author made
+        // `list_threads` fail with a backend error - a 500 for a request whose input was
+        // wrong, where Postgres answers the same write with a foreign-key error.
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&comment.project_id) {
+            return Err(RepoError::NotFound);
+        }
+        let tasks = self.tasks.read().expect("lock poisoned");
+        if !tasks.contains(comment.task_id) {
+            return Err(RepoError::NotFound);
+        }
+        let accounts = self.accounts.read().expect("lock poisoned");
+        if !accounts.contains_key(&comment.author_id) {
+            return Err(RepoError::NotFound);
+        }
+        let mut comments = self.code_comments.write().expect("lock poisoned");
+        if comments.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!("code comment {}", comment.id)));
+        }
+        comments.insert(comment.id, comment.clone());
         Ok(())
     }
 
     async fn insert_reply(&self, reply: &CodeCommentReplyDAO) -> Result<(), RepoError> {
-        self.code_comment_replies
-            .write()
-            .expect("lock poisoned")
-            .insert(reply.id, reply.clone());
+        // `code_comment_replies.comment_id references code_comments (id) on delete cascade`
+        // and `author_id references accounts (id)`: both are re-checked under the write that
+        // stores the reply, in the `accounts` -> `code_comments` -> `code_comment_replies`
+        // order `insert_comment` takes them. A reply whose comment had been deleted would
+        // otherwise stay in the store, counted by nothing (`thread_view` looks replies up by
+        // comment id) and never removed. `id` is the primary key there, so a second reply with
+        // the same id is a `Duplicate`.
+        let accounts = self.accounts.read().expect("lock poisoned");
+        if !accounts.contains_key(&reply.author_id) {
+            return Err(RepoError::NotFound);
+        }
+        let comments = self.code_comments.read().expect("lock poisoned");
+        if !comments.contains_key(&reply.comment_id) {
+            return Err(RepoError::NotFound);
+        }
+        let mut replies = self.code_comment_replies.write().expect("lock poisoned");
+        if replies.contains_key(&reply.id) {
+            return Err(RepoError::Duplicate(format!(
+                "code comment reply {}",
+                reply.id
+            )));
+        }
+        replies.insert(reply.id, reply.clone());
         Ok(())
     }
 
@@ -173,23 +218,33 @@ impl CodeCommentRepository for InMemoryStore {
 impl InMemoryStore {
     fn thread_view(&self, comment: CodeCommentDAO) -> Result<CodeComment, RepoError> {
         let author = self.comment_author(comment.author_id)?;
-        let mut replies: Vec<CodeCommentReply> = self
+        // The reply rows are copied out under one read guard, and their authors are resolved
+        // after it is dropped: the author lookup takes `accounts`, and holding
+        // `code_comment_replies` while taking it would be the reverse of the order
+        // `insert_reply` takes the same two locks in, which is how two concurrent writers
+        // deadlock. `accounts` first, then `code_comments`, then `code_comment_replies` is the
+        // order the comment writers use.
+        let mut stored: Vec<CodeCommentReplyDAO> = self
             .code_comment_replies
             .read()
             .expect("lock poisoned")
             .values()
             .filter(|reply| reply.comment_id == comment.id)
+            .cloned()
+            .collect();
+        stored.sort_by_key(|reply| reply.created_at);
+        let replies: Vec<CodeCommentReply> = stored
+            .into_iter()
             .map(|reply| {
                 Ok(CodeCommentReply {
                     id: reply.id,
                     comment_id: reply.comment_id,
                     author: self.comment_author(reply.author_id)?,
-                    body: reply.body.clone(),
+                    body: reply.body,
                     created_at: reply.created_at,
                 })
             })
             .collect::<Result<_, RepoError>>()?;
-        replies.sort_by_key(|reply| reply.created_at);
         Ok(CodeComment {
             id: comment.id,
             project_id: comment.project_id,
@@ -218,5 +273,230 @@ impl InMemoryStore {
             display_name: account.display_name,
             kind: account.kind.as_str().to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::InMemoryStore;
+    use foundry_app::{AccountRepository, ProjectRepository, TaskRepository};
+    use foundry_domain::{Account, AccountKind, AccountRole, Project, TaskDAO, WorkflowId};
+
+    pub(crate) fn account(handle: &str) -> Account {
+        Account::new(
+            handle,
+            handle,
+            AccountKind::Agent,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap()
+    }
+
+    pub(crate) async fn store_with_task() -> (InMemoryStore, Project, TaskDAO, Account) {
+        let store = InMemoryStore::new();
+        let author = account("comment-author");
+        AccountRepository::insert(&store, &author, &[])
+            .await
+            .unwrap();
+        let project =
+            Project::new("Foundry", None, "git@example.com:test/repo.git", author.id).unwrap();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let task = TaskDAO::new(
+            project.id,
+            None,
+            WorkflowId::new("code_develop"),
+            1,
+            "Review the change",
+            OffsetDateTime::now_utc(),
+        );
+        TaskRepository::insert(&store, &task, &[], &[])
+            .await
+            .unwrap();
+        (store, project, task, author)
+    }
+
+    pub(crate) fn draft_comment(
+        project: &Project,
+        task: &TaskDAO,
+        author: &Account,
+    ) -> CodeCommentDAO {
+        let now = OffsetDateTime::now_utc();
+        CodeCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: project.id,
+            task_id: task.id,
+            branch: "code/task".to_string(),
+            path: "src/lib.rs".to_string(),
+            line: 12,
+            commit: "head".to_string(),
+            body: "This branch needs a test".to_string(),
+            author_id: author.id,
+            author_kind: author.kind.as_str().to_string(),
+            state: CodeCommentState::Open,
+            outdated: false,
+            created_at: now,
+            updated_at: now,
+            resolved_by: None,
+            resolved_at: None,
+            closed_by: None,
+            closed_at: None,
+        }
+    }
+
+    pub(crate) fn draft_reply(comment: &CodeCommentDAO, author: &Account) -> CodeCommentReplyDAO {
+        CodeCommentReplyDAO {
+            id: Uuid::now_v7(),
+            comment_id: comment.id,
+            author_id: author.id,
+            author_kind: author.kind.as_str().to_string(),
+            body: "Fixed".to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use foundry_app::CodeCommentRepository;
+
+    /// `code_comments.author_id references accounts (id)`: Postgres rejects the write, and the
+    /// reader used to turn the stored row into a backend error - a 500 for a bad request.
+    #[tokio::test]
+    async fn insert_comment_rejects_an_unknown_author() {
+        let (store, project, task, _author) = store_with_task().await;
+        let unknown = account("unknown-author");
+        let mut comment = draft_comment(&project, &task, &unknown);
+
+        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+        assert!(
+            CodeCommentRepository::get_comment(&store, comment.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        comment.author_id = Uuid::now_v7();
+        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+    }
+
+    /// `code_comments.task_id references tasks (id)`: a comment on a missing task was stored
+    /// and could never be read again (`list_threads` filters by `task_id`).
+    #[tokio::test]
+    async fn insert_comment_rejects_an_unknown_task_or_project() {
+        let (store, project, task, author) = store_with_task().await;
+        let mut comment = draft_comment(&project, &task, &author);
+        comment.task_id = Uuid::now_v7();
+        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+
+        let mut comment = draft_comment(&project, &task, &author);
+        comment.project_id = Uuid::now_v7();
+        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+    }
+
+    /// `code_comments.id` is the primary key; the Postgres adapter answers the second insert
+    /// with `Duplicate`.
+    #[tokio::test]
+    async fn insert_comment_rejects_a_duplicate_id() {
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+
+        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+    }
+
+    /// `code_comment_replies` cascades from the comment and points at the author: a reply to a
+    /// missing comment stayed in the store, read and removed by nothing.
+    #[tokio::test]
+    async fn insert_reply_rejects_a_missing_comment_or_author() {
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+
+        let mut reply = draft_reply(&comment, &author);
+        reply.comment_id = Uuid::now_v7();
+        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+
+        let mut reply = draft_reply(&comment, &author);
+        reply.author_id = Uuid::now_v7();
+        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+    }
+
+    /// `code_comment_replies.id` is a primary key as well.
+    #[tokio::test]
+    async fn insert_reply_rejects_a_duplicate_id() {
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+        let reply = draft_reply(&comment, &author);
+        CodeCommentRepository::insert_reply(&store, &reply)
+            .await
+            .unwrap();
+
+        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+    }
+
+    /// `insert_reply` now takes `accounts`, then `code_comments`, then
+    /// `code_comment_replies`; `thread_view` used to hold `code_comment_replies` while it
+    /// took `accounts` for each reply author - the reverse of the order, so a reply being
+    /// written and a thread being read at the same time could each wait for the lock the
+    /// other held and never finish. The two writes never meet in a single-threaded test, so
+    /// this one runs them on four threads and fails if they do not all finish.
+    #[test]
+    fn concurrent_reply_writes_and_thread_reads_do_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (store, project, task, author) = runtime.block_on(store_with_task());
+        let comment = draft_comment(&project, &task, &author);
+        runtime
+            .block_on(CodeCommentRepository::insert_comment(&store, &comment))
+            .unwrap();
+        let store = std::sync::Arc::new(store);
+        let (finished, wait) = std::sync::mpsc::channel();
+        for worker in 0..4 {
+            let store = store.clone();
+            let comment = comment.clone();
+            let author = author.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                for _ in 0..50 {
+                    if worker % 2 == 0 {
+                        let reply = draft_reply(&comment, &author);
+                        let _ =
+                            runtime.block_on(CodeCommentRepository::insert_reply(&*store, &reply));
+                    } else {
+                        let _ = runtime
+                            .block_on(CodeCommentRepository::get_thread(&*store, comment.id));
+                    }
+                }
+                let _ = finished.send(());
+            });
+        }
+        for _ in 0..4 {
+            wait.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("insert_reply and get_thread deadlocked on the two locks");
+        }
     }
 }

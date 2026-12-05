@@ -16,15 +16,15 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, EventSink, IssueFilter, IssueRepository, ProjectRepository, RepoError,
-    TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer,
-    WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, IssueFilter, IssueRepository,
+    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
+    TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, Actor, CreateAgentDefinition, DomainEvent, DomainEventKind,
-    Issue, IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project,
-    ProjectRole, RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState,
-    WorkflowId,
+    Account, AccountKind, AccountRole, Actor, CodeCommentDAO, CodeCommentReplyDAO,
+    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, Issue, IssueComment,
+    IssueKind, IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey,
+    StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -629,6 +629,52 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
     .await
     .unwrap();
 
+    let now = OffsetDateTime::now_utc();
+    let comment = CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: root.id,
+        branch: project.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        commit: "head".to_string(),
+        body: "delete with the project".to_string(),
+        author_id: owner.id,
+        author_kind: owner.kind.as_str().to_string(),
+        state: CodeCommentState::Open,
+        outdated: false,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+    CodeCommentRepository::insert_comment(&store, &comment)
+        .await
+        .unwrap();
+    CodeCommentRepository::insert_reply(
+        &store,
+        &CodeCommentReplyDAO {
+            id: Uuid::now_v7(),
+            comment_id: comment.id,
+            author_id: owner.id,
+            author_kind: owner.kind.as_str().to_string(),
+            body: "reply".to_string(),
+            created_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into file_quality_scores (project_id, blob_sha, level, score) values ($1, $2, 2, 7)",
+    )
+    .bind(project.id)
+    .bind("a".repeat(40))
+    .execute(store.pool())
+    .await
+    .unwrap();
+
     let stale = ProjectRepository::delete(&store, project.id, project.version + 1).await;
     assert!(matches!(stale, Err(RepoError::Conflict { .. })));
 
@@ -659,12 +705,16 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
         "select (select count(*) from project_members where project_id = $1) \
               + (select count(*) from issue_comments where issue_id = $2) \
               + (select count(*) from task_links where task_id = $3) \
+              + (select count(*) from code_comments where project_id = $1) \
+              + (select count(*) from code_comment_replies where comment_id = $4) \
+              + (select count(*) from file_quality_scores where project_id = $1) \
               + (select count(*) from events \
                  where project_id = $1 or aggregate_id in ($1, $2, $3))",
     )
     .bind(project.id)
     .bind(issue.id)
     .bind(root.id)
+    .bind(comment.id)
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -723,4 +773,170 @@ async fn ready_tasks_include_pending_role_less_workflows() {
         .expect("role-less task is ready");
     assert!(view.roles.is_empty());
     assert_eq!(view.workflow, "software_development");
+}
+
+/// The memory adapter's `insert_comment_rejects_an_unknown_author` /
+/// `insert_comment_rejects_duplicate_id` / `insert_reply_rejects_*` counterparts: the foreign
+/// keys and the primary keys are what the memory store re-checks by hand, and a violation has
+/// to reach the caller as `NotFound`/`Duplicate` rather than as a backend error.
+#[tokio::test]
+async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let author = account("comment-author");
+    AccountRepository::insert(&store, &author, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Comments project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        author.id,
+    )
+    .unwrap();
+    let mut root = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Project goal",
+        OffsetDateTime::now_utc(),
+    );
+    root.state = TaskState::Pending;
+    let root_event = DomainEvent::new(
+        DomainEventKind::TaskCreated,
+        root.id,
+        Actor::System,
+        json!({
+            "workflow": root.workflow,
+            "workflow_version": root.workflow_version,
+            "title": root.title,
+            "parent_id": null,
+            "dependencies": [],
+        }),
+    );
+    let mut project = project;
+    project.root_task_id = Some(root.id);
+    ProjectRepository::insert_with_root(&store, &project, &root, &[root_event])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let comment = CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: root.id,
+        branch: project.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line: 3,
+        commit: "head".to_string(),
+        body: "needs a test".to_string(),
+        author_id: author.id,
+        author_kind: author.kind.as_str().to_string(),
+        state: CodeCommentState::Open,
+        outdated: false,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+    CodeCommentRepository::insert_comment(&store, &comment)
+        .await
+        .unwrap();
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &comment).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let mut unknown_author = comment.clone();
+    unknown_author.id = Uuid::now_v7();
+    unknown_author.author_id = Uuid::now_v7();
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &unknown_author).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let mut unknown_task = comment.clone();
+    unknown_task.id = Uuid::now_v7();
+    unknown_task.task_id = Uuid::now_v7();
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &unknown_task).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let reply = CodeCommentReplyDAO {
+        id: Uuid::now_v7(),
+        comment_id: comment.id,
+        author_id: author.id,
+        author_kind: author.kind.as_str().to_string(),
+        body: "fixed".to_string(),
+        created_at: now,
+    };
+    CodeCommentRepository::insert_reply(&store, &reply)
+        .await
+        .unwrap();
+    assert!(matches!(
+        CodeCommentRepository::insert_reply(&store, &reply).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let mut orphan = reply.clone();
+    orphan.id = Uuid::now_v7();
+    orphan.comment_id = Uuid::now_v7();
+    assert!(matches!(
+        CodeCommentRepository::insert_reply(&store, &orphan).await,
+        Err(RepoError::NotFound)
+    ));
+}
+
+/// The memory adapter's `duplicate_issue_id_is_a_duplicate` and
+/// `duplicate_task_id_is_a_duplicate`: both ids are primary keys, so the second insert is a
+/// unique violation that the adapter reports as `Duplicate` in either backend.
+#[tokio::test]
+async fn duplicate_issue_and_task_ids_are_duplicate() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("duplicate-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Duplicate project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let issue = issue(project.id, "duplicate id");
+    IssueRepository::insert(&store, &issue).await.unwrap();
+    assert!(matches!(
+        IssueRepository::insert(&store, &issue).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let task = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "duplicate id",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        TaskRepository::insert(&store, &task, &[], &[]).await,
+        Err(RepoError::Duplicate(_))
+    ));
 }

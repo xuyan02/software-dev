@@ -79,10 +79,10 @@ impl MemoryTasks {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         if self.tasks.contains_key(&task.id) {
-            return Err(RepoError::Backend(format!(
-                "task {} already exists",
-                task.id
-            )));
+            // `tasks.id` is the primary key in Postgres: the second insert is a unique
+            // violation there and `map_write_error` turns it into `Duplicate`. A `Backend`
+            // here was a 500 for the same request the other adapter rejects as a conflict.
+            return Err(RepoError::Duplicate(format!("task {}", task.id)));
         }
         self.put_task(task.clone());
         if !dependencies.is_empty() {

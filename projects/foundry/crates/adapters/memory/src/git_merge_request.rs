@@ -251,6 +251,7 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !requests.contains_key(&thread.merge_request_id) {
             return Err(RepoError::NotFound);
         }
+        // Lock order: `git_review_threads` then `git_review_comments`, as in `add_comment`.
         let mut threads = self.git_review_threads.write().expect("lock poisoned");
         if threads.contains_key(&thread.id) {
             return Err(RepoError::Duplicate(format!(
@@ -258,11 +259,15 @@ impl GitMergeRequestRepository for InMemoryStore {
                 thread.id
             )));
         }
+        let mut comments = self.git_review_comments.write().expect("lock poisoned");
+        if comments.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git review comment {}",
+                comment.id
+            )));
+        }
         threads.insert(thread.id, thread.clone());
-        self.git_review_comments
-            .write()
-            .expect("lock poisoned")
-            .insert(comment.id, comment.clone());
+        comments.insert(comment.id, comment.clone());
         Ok(())
     }
 
@@ -272,8 +277,15 @@ impl GitMergeRequestRepository for InMemoryStore {
         // between them and leave a comment whose thread was gone - the foreign key
         // `git_review_comments.thread_id ... references git_review_threads (id)` rejects that
         // write in Postgres.
-        let mut comments = self.git_review_comments.write().expect("lock poisoned");
+        //
+        // The lock order is `git_review_threads` then `git_review_comments`, the order
+        // `insert_thread` takes the same two locks in. This call used to take them the other
+        // way round, so an `insert_thread` and an `add_comment` running at the same time could
+        // each hold the lock the other was waiting for and both blocked for good. Every writer
+        // that touches both rows has to follow this order; a writer of one table alone cannot
+        // close a cycle.
         let threads = self.git_review_threads.read().expect("lock poisoned");
+        let mut comments = self.git_review_comments.write().expect("lock poisoned");
         let belongs = threads.get(&comment.thread_id).is_some_and(|thread| {
             thread.project_id == comment.project_id
                 && thread.merge_request_id == comment.merge_request_id
@@ -433,5 +445,176 @@ impl GitMergeRequestRepository for InMemoryStore {
             })
             .max_by_key(|diff| diff.created_at)
             .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InMemoryStore;
+    use foundry_app::ProjectRepository;
+    use foundry_domain::{GitReviewAnchor, Project};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn merge_request(project_id: Uuid) -> GitMergeRequestDAO {
+        let now = OffsetDateTime::now_utc();
+        GitMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            task_id: None,
+            title: "Review the change".to_string(),
+            description: String::new(),
+            source_branch: "code/task".to_string(),
+            target_branch: "master".to_string(),
+            base_commit: "base".to_string(),
+            head_commit: "head".to_string(),
+            status: GitMergeRequestStatus::Open,
+            created_by: Uuid::now_v7(),
+            created_at: now,
+            updated_at: now,
+            approved_by: None,
+            approved_at: None,
+            merge_commit: None,
+            merged_by: None,
+            merged_at: None,
+            delivery_url: None,
+        }
+    }
+
+    fn draft_thread(request: &GitMergeRequestDAO) -> GitReviewThreadDAO {
+        GitReviewThreadDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            anchor_commit: request.head_commit.clone(),
+            anchor: GitReviewAnchor::General,
+            status: GitReviewThreadStatus::Open,
+            author_kind: "agent".to_string(),
+            author_id: Uuid::now_v7(),
+            blocking: false,
+            created_at: OffsetDateTime::now_utc(),
+            resolved_by: None,
+            resolved_at: None,
+            resolution: None,
+        }
+    }
+
+    fn draft_comment(thread: &GitReviewThreadDAO) -> GitReviewCommentDAO {
+        GitReviewCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: thread.project_id,
+            merge_request_id: thread.merge_request_id,
+            thread_id: thread.id,
+            author_kind: "agent".to_string(),
+            author_id: Uuid::now_v7(),
+            body: "Please fix this".to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    async fn store_with_thread() -> (
+        std::sync::Arc<InMemoryStore>,
+        GitMergeRequestDAO,
+        GitReviewThreadDAO,
+    ) {
+        let store = std::sync::Arc::new(InMemoryStore::new());
+        let project = Project::new(
+            "Foundry",
+            None,
+            "git@example.com:test/repo.git",
+            Uuid::now_v7(),
+        )
+        .unwrap();
+        ProjectRepository::insert(&*store, &project).await.unwrap();
+        let request = merge_request(project.id);
+        GitMergeRequestRepository::insert(&*store, &request)
+            .await
+            .unwrap();
+        let thread = draft_thread(&request);
+        let first = draft_comment(&thread);
+        GitMergeRequestRepository::insert_thread(&*store, &thread, &first)
+            .await
+            .unwrap();
+        (store, request, thread)
+    }
+
+    /// `insert_thread` takes `git_review_threads` and then `git_review_comments`;
+    /// `add_comment` took the two locks the other way round. One `insert_thread` and one
+    /// `add_comment` running at the same time could each hold the lock the other was waiting
+    /// for, and both blocked until the process was restarted - the two writes never meet in a
+    /// single-threaded test, so this one runs them on four threads and fails if they do not
+    /// all finish.
+    #[test]
+    fn concurrent_thread_writes_and_comment_writes_do_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (store, request, thread) = runtime.block_on(store_with_thread());
+        let (finished, wait) = mpsc::channel();
+        for worker in 0..4 {
+            let store = store.clone();
+            let request = request.clone();
+            let thread = thread.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                for _ in 0..50 {
+                    if worker % 2 == 0 {
+                        let new_thread = draft_thread(&request);
+                        let new_comment = draft_comment(&new_thread);
+                        let _ = runtime.block_on(GitMergeRequestRepository::insert_thread(
+                            &*store,
+                            &new_thread,
+                            &new_comment,
+                        ));
+                    } else {
+                        let new_comment = draft_comment(&thread);
+                        let _ = runtime.block_on(GitMergeRequestRepository::add_comment(
+                            &*store,
+                            &new_comment,
+                        ));
+                    }
+                }
+                let _ = finished.send(());
+            });
+        }
+        for _ in 0..4 {
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("insert_thread and add_comment deadlocked on the two locks");
+        }
+    }
+
+    /// `git_review_comments.id` is the primary key in Postgres; the second `insert_thread`
+    /// with the same comment id is a `Duplicate` there.
+    #[tokio::test]
+    async fn insert_thread_rejects_a_duplicate_comment_id() {
+        let (store, request, first_thread) = store_with_thread().await;
+        let second_thread = draft_thread(&request);
+        let mut second_comment = draft_comment(&second_thread);
+        let stored = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+            .await
+            .unwrap();
+        second_comment.id = stored[0].id;
+
+        let result =
+            GitMergeRequestRepository::insert_thread(&*store, &second_thread, &second_comment)
+                .await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+        assert!(
+            GitMergeRequestRepository::thread(
+                &*store,
+                request.project_id,
+                request.id,
+                second_thread.id
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "the refused thread is not stored either"
+        );
+        assert!(!first_thread.id.is_nil());
     }
 }

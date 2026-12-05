@@ -111,6 +111,32 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .retain(|_, diff| diff.project_id != id);
+        // `code_comments.project_id references projects (id) on delete cascade` and
+        // `code_comment_replies.comment_id references code_comments (id) on delete cascade`
+        // (`0088_code_comments.sql`): the replies go with the comments this delete takes, not
+        // with the project they never name. Left behind, a comment stayed readable through
+        // nothing at all - `list_threads` filters by task, `list_project_threads` by project -
+        // while its id still resolved through `get_thread`.
+        let removed_comments: Vec<Uuid> = {
+            let mut comments = self.code_comments.write().expect("lock poisoned");
+            let removed = comments
+                .values()
+                .filter(|comment| comment.project_id == id)
+                .map(|comment| comment.id)
+                .collect::<Vec<_>>();
+            comments.retain(|_, comment| comment.project_id != id);
+            removed
+        };
+        self.code_comment_replies
+            .write()
+            .expect("lock poisoned")
+            .retain(|_, reply| !removed_comments.contains(&reply.comment_id));
+        // `file_quality_scores` is keyed by project and cascades from it as well
+        // (`0089_file_quality_scores.sql`).
+        self.file_quality_scores
+            .write()
+            .expect("lock poisoned")
+            .retain(|(project_id, _, _), _| *project_id != id);
         self.quality.write().expect("lock poisoned").remove(&id);
         self.quality_history
             .write()
@@ -237,5 +263,68 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(both.len(), 1);
+    }
+    /// `code_comments` and `file_quality_scores` cascade from the project in Postgres
+    /// (`0088_code_comments.sql`, `0089_file_quality_scores.sql`), and
+    /// `code_comment_replies` cascades from the comment. The memory delete left all three
+    /// behind: the comments were gone from every query (they filter by project or task) but
+    /// still reachable by id, and a later project with the same id would have inherited them.
+    #[tokio::test]
+    async fn deleting_a_project_removes_its_code_comments_and_file_quality_scores() {
+        use crate::code_comment::test_support::{draft_comment, draft_reply, store_with_task};
+        use foundry_app::CodeCommentRepository;
+        use foundry_domain::{CodeCommentScope, CodeCommentState};
+
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+        let reply = draft_reply(&comment, &author);
+        CodeCommentRepository::insert_reply(&store, &reply)
+            .await
+            .unwrap();
+        store
+            .file_quality_scores
+            .write()
+            .expect("lock poisoned")
+            .insert((project.id, "a".repeat(40), 2), 7);
+
+        ProjectRepository::delete(&store, project.id, project.version)
+            .await
+            .unwrap();
+
+        assert!(
+            CodeCommentRepository::get_comment(&store, comment.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .code_comment_replies
+                .read()
+                .expect("lock poisoned")
+                .is_empty()
+        );
+        assert!(
+            store
+                .file_quality_scores
+                .read()
+                .expect("lock poisoned")
+                .is_empty()
+        );
+        let threads = CodeCommentRepository::list_threads(
+            &store,
+            task.id,
+            author.id,
+            None,
+            None,
+            Some(CodeCommentState::Open),
+            CodeCommentScope::All,
+        )
+        .await
+        .unwrap();
+        assert!(threads.is_empty());
     }
 }

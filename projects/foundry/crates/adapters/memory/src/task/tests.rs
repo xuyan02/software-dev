@@ -1046,3 +1046,17 @@ async fn a_page_of_actors_is_answered_for_the_whole_page_at_once() {
     assert_eq!(grouped.get(&first.id).map(Vec::len), Some(1));
     assert_eq!(grouped.get(&second.id).map(Vec::len), Some(0));
 }
+
+/// `tasks.id` is the primary key in Postgres, where a second insert of one id is a unique
+/// violation and `map_write_error` answers `Duplicate`; the memory adapter answered `Backend`.
+#[tokio::test]
+async fn duplicate_task_id_is_a_duplicate() {
+    let (store, project) = store_with_project().await;
+    let task = running_task(project.id, None, "project", "design");
+    TaskRepository::insert(&*store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let result = TaskRepository::insert(&*store, &task, &[], &[]).await;
+    assert!(matches!(result, Err(RepoError::Duplicate(_))));
+}

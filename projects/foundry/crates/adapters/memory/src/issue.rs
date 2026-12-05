@@ -24,10 +24,10 @@ impl IssueRepository for InMemoryStore {
             return Err(RepoError::NotFound);
         }
         if issues.contains_key(&issue.id) {
-            return Err(RepoError::Backend(format!(
-                "issue {} already exists",
-                issue.id
-            )));
+            // `issues.id` is the primary key in Postgres, where a second insert of one id is
+            // a unique violation and `map_write_error` answers `Duplicate`; the two adapters
+            // have to answer the same request with the same error.
+            return Err(RepoError::Duplicate(format!("issue {}", issue.id)));
         }
         issues.insert(issue.id, issue.clone());
         Ok(())
@@ -392,5 +392,20 @@ mod tests {
         .await
         .unwrap();
         assert!(past_end.is_empty());
+    }
+    /// `issues.id` is the primary key in Postgres, where the second insert is a unique
+    /// violation and `map_write_error` answers `Duplicate`. The memory adapter answered
+    /// `Backend` - a 500 for the request the other adapter rejects as a conflict.
+    #[tokio::test]
+    async fn duplicate_issue_id_is_a_duplicate() {
+        let store = InMemoryStore::new();
+        let project = project();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let entry = issue(project.id, "重复的 id");
+        IssueRepository::insert(&store, &entry).await.unwrap();
+
+        let result = IssueRepository::insert(&store, &entry).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+        assert_eq!(store.issue_count(), 1);
     }
 }

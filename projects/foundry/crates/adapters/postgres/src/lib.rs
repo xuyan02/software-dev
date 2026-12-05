@@ -283,14 +283,24 @@ fn backend(error: sqlx::Error) -> RepoError {
 }
 
 fn map_write_error(error: sqlx::Error) -> RepoError {
-    if let sqlx::Error::Database(database) = &error
-        && database.code().as_deref() == Some("23505")
-    {
-        let detail = database
-            .constraint()
-            .map(str::to_string)
-            .unwrap_or_else(|| "unique value".to_string());
-        return RepoError::Duplicate(detail);
+    if let sqlx::Error::Database(database) = &error {
+        // `unique_violation`: the row this write names already exists. The memory adapter's
+        // row checks answer `Duplicate` for the same write.
+        if database.is_unique_violation() {
+            let detail = database
+                .constraint()
+                .map(str::to_string)
+                .unwrap_or_else(|| "unique value".to_string());
+            return RepoError::Duplicate(detail);
+        }
+        // `foreign_key_violation`: a row this write names is not there. Without this the
+        // request came back as a 500 from the database alone while the memory adapter -
+        // which re-checks the same rows - answered it as a missing row: a review comment
+        // whose author or task is gone, a task under a deleted project, and every other
+        // write that points at a row it does not own.
+        if database.code().as_deref() == Some("23503") {
+            return RepoError::NotFound;
+        }
     }
     backend(error)
 }
